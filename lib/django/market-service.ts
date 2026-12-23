@@ -13,6 +13,8 @@ export const MARKET_COMMANDS_PATH = "/api/market/commands";
 export const MARKET_IMPORTS_PATH = "/api/market/imports";
 export const MARKET_ANALYSIS_OPTIONS_PATH = "/api/market/analysis-options";
 export const MARKET_ANALYSIS_CONTINUATION_PATH = "/api/market/analysis-records/continuation";
+export const MARKET_BENCHMARK_GROUPS_PATH = "/api/market/benchmark-groups";
+export const MARKET_MONTHLY_COVERAGE_PATH = "/api/market/monthly-coverage";
 
 const READER_PATHS = new Set([MARKET_QUERIES_PATH, MARKET_CONSUMER_QUERY_PATH]);
 const WRITER_PATHS = new Set([MARKET_COMMANDS_PATH, MARKET_IMPORTS_PATH]);
@@ -352,6 +354,125 @@ export async function requestMarketAnalysisContinuation(
     if (error instanceof PublicApiError) throw error;
     if (error instanceof BoundedFetchError && error.code === "response_too_large")
       throw new PublicApiError(413, "payload_too_large", "市场续读完整页超过容量");
+    throw unavailable();
+  }
+}
+
+export async function requestMarketBenchmarkGroups<T>(
+  principal: AppPrincipal,
+  input: {
+    method: "GET" | "POST" | "PATCH" | "DELETE";
+    query?: URLSearchParams;
+    payload?: Record<string, unknown>;
+  },
+  options: DjangoMarketServiceOptions = {},
+): Promise<DjangoMarketServiceResult<T>> {
+  const config = normalizedConfig(options.config ?? await loadConfig());
+  const method = input.method;
+  const rawQuery = input.query ? input.query.toString() : "";
+  const body = method === "GET" || !input.payload
+    ? new Uint8Array()
+    : encoder.encode(JSON.stringify(input.payload));
+  if (body.byteLength > config.maxRequestBytes) {
+    throw new PublicApiError(413, "payload_too_large", "对标组请求体积超过内部上限。");
+  }
+  const bodySha256 = await salesGatewayBodySha256(body);
+  const headers = await createMarketGatewayAuthHeaders({
+    secret: config.internalSecret,
+    principal,
+    method,
+    path: MARKET_BENCHMARK_GROUPS_PATH,
+    rawQuery,
+    bodySha256,
+    timestamp: Math.floor((options.now ?? Date.now)() / 1_000),
+    requestId: (options.requestId ?? (() => crypto.randomUUID()))(),
+  });
+  if (body.byteLength > 0) {
+    headers.set("content-type", "application/json; charset=utf-8");
+  }
+  const baseUrl = method === "GET" ? config.readerBaseUrl : config.writerBaseUrl;
+  const target = new URL(MARKET_BENCHMARK_GROUPS_PATH, baseUrl);
+  if (rawQuery) target.search = rawQuery;
+  try {
+    const { response, data } = await fetchBoundedJson({
+      url: target.toString(),
+      init: {
+        method,
+        headers,
+        ...(body.byteLength > 0 ? { body } : {}),
+        cache: "no-store",
+        redirect: "manual",
+      },
+      timeoutMs: config.timeoutMs,
+      maxBytes: config.maxResponseBytes,
+      fetcher: options.fetchImpl,
+      signal: options.signal,
+    });
+    if (!jsonContentType(response.headers.get("content-type")) || !isRecord(data)) {
+      throw unavailable();
+    }
+    if (!response.ok) {
+      throw upstreamError(response.status, data);
+    }
+    const revision = response.headers.get("x-market-data-revision") ?? "";
+    if (!/^\d+:[a-f0-9]{12}$/.test(revision)) {
+      throw unavailable();
+    }
+    return {
+      status: response.status,
+      data: data as T,
+      replayed: response.headers.get("x-teruisi-write-replay") === "1",
+      revision,
+    };
+  } catch (error) {
+    if (error instanceof PublicApiError) throw error;
+    if (error instanceof BoundedFetchError) throw unavailable();
+    throw unavailable();
+  }
+}
+
+export async function requestMarketMonthlyCoverage<T>(
+  principal: AppPrincipal,
+  query: URLSearchParams,
+  options: DjangoMarketServiceOptions = {},
+): Promise<DjangoMarketServiceResult<T>> {
+  const config = normalizedConfig(options.config ?? await loadConfig());
+  const rawQuery = query.toString();
+  const headers = await createMarketGatewayAuthHeaders({
+    secret: config.internalSecret,
+    principal,
+    method: "GET",
+    path: MARKET_MONTHLY_COVERAGE_PATH,
+    rawQuery,
+    bodySha256: await salesGatewayBodySha256(new Uint8Array()),
+    timestamp: Math.floor((options.now ?? Date.now)() / 1_000),
+    requestId: (options.requestId ?? (() => crypto.randomUUID()))(),
+  });
+  const target = new URL(MARKET_MONTHLY_COVERAGE_PATH, config.readerBaseUrl);
+  if (rawQuery) target.search = rawQuery;
+  try {
+    const { response, data } = await fetchBoundedJson({
+      url: target.toString(),
+      init: { method: "GET", headers, cache: "no-store", redirect: "manual" },
+      timeoutMs: config.timeoutMs,
+      maxBytes: Math.min(config.maxResponseBytes, 131_072),
+      fetcher: options.fetchImpl,
+      signal: options.signal,
+    });
+    if (!jsonContentType(response.headers.get("content-type")) || !isRecord(data)) {
+      throw unavailable();
+    }
+    if (!response.ok) {
+      throw upstreamError(response.status, data);
+    }
+    const revision = response.headers.get("x-market-data-revision") ?? "";
+    if (!/^\d+:[a-f0-9]{12}$/.test(revision)) {
+      throw unavailable();
+    }
+    return { status: response.status, data: data as T, replayed: false, revision };
+  } catch (error) {
+    if (error instanceof PublicApiError) throw error;
+    if (error instanceof BoundedFetchError) throw unavailable();
     throw unavailable();
   }
 }

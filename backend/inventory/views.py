@@ -15,12 +15,24 @@ from django.views.decorators.http import require_GET, require_POST, require_http
 
 from sales.auth import Principal, PrincipalEnvelopeError, verify_principal
 
+from . import bulk_hold
 from .consumers import execute_consumer_query, validate_consumer_request
 from .dingtalk_sync import sync_replenishment_plan
 from .dingtalk_group_message import preview_group_message, send_group_message
 from .errors import InventoryApiError
 from .import_service import import_inventory_payload, list_import_batches, record_edge_rejection
-from .plans import get_plan, import_plans, plan_field_options, plan_payload, plan_summary, query_plans, update_plan, upsert_plan
+from .plans import (
+    build_0915_replenishment_summary,
+    commit_confirmed_dispatch_plans,
+    get_plan,
+    import_plans,
+    plan_field_options,
+    plan_payload,
+    plan_summary,
+    query_plans,
+    update_plan,
+    upsert_plan,
+)
 from .query import inventory_age_analysis, inventory_inbound_monitor, inventory_overview, replenishment_plan_sources
 from .revisions import revision_value
 from .read_cache import snapshot
@@ -667,3 +679,213 @@ def warehouse_mappings(request: HttpRequest) -> JsonResponse:
         )
     except Exception as error:
         return _error(error, "仓库映射处理失败")
+
+
+@require_http_methods(["GET", "POST", "PATCH", "DELETE"])
+def bulk_holds(request: HttpRequest) -> JsonResponse:
+    try:
+        if request.method == "GET":
+            _principal(request, {"viewer", "analyst", "operator", "admin"})
+            _unknown(
+                request,
+                {"warehouseType", "shopName", "holdReason", "activeOnly", "q", "page", "pageSize"},
+                "停补名单",
+            )
+            active_only_raw = _one(request, "activeOnly")
+            if active_only_raw not in {None, "true", "false"}:
+                raise InventoryApiError("activeOnly 必须是 true 或 false")
+            options = {
+                "warehouse_type": _one(request, "warehouseType"),
+                "shop_name": _one(request, "shopName"),
+                "hold_reason": _one(request, "holdReason"),
+                "active_only": active_only_raw != "false",
+                "q": _one(request, "q"),
+                "page": _positive(_one(request, "page"), 1, "page", 10_000),
+                "page_size": _positive(_one(request, "pageSize"), 50, "pageSize", 200),
+            }
+            payload, revision = _consistent_read(lambda: bulk_hold.list_holds(**options))
+            return _json(payload, revision=revision)
+
+        principal = _principal(request, {"operator", "admin"})
+        body = _body(request)
+        actor = principal.email.strip().lower()
+
+        if request.method == "POST":
+            allowed = {"warehouseType", "shopName", "skuCodes", "items", "holdReason", "note"}
+            if set(body) - allowed or not body.get("warehouseType"):
+                raise InventoryApiError("新增停补名单请求无效")
+            items = body.get("items") if "items" in body else body.get("skuCodes")
+            return _replay_write(
+                request,
+                principal,
+                lambda: (
+                    bulk_hold.add_holds(
+                        warehouse_type=str(body["warehouseType"]),
+                        shop_name=str(body.get("shopName") or ""),
+                        items=items,
+                        hold_reason=str(body.get("holdReason") or "manual_hold"),
+                        note=str(body.get("note") or ""),
+                        actor_email=actor,
+                    ),
+                    201,
+                ),
+            )
+
+        if request.method == "PATCH":
+            if body.get("action") == "release":
+                if set(body) - {"action", "ids", "warehouseType", "shopName", "skuCodes"}:
+                    raise InventoryApiError("移出停补名单请求无效")
+                return _replay_write(
+                    request,
+                    principal,
+                    lambda: (
+                        bulk_hold.release_holds(
+                            hold_ids=body.get("ids"),
+                            warehouse_type=body.get("warehouseType") if isinstance(body.get("warehouseType"), str) else None,
+                            shop_name=body.get("shopName") if isinstance(body.get("shopName"), str) else None,
+                            sku_codes=body.get("skuCodes"),
+                            actor_email=actor,
+                        ),
+                        200,
+                    ),
+                )
+            if set(body) != {"id", "note"}:
+                raise InventoryApiError("更新停补备注请求无效")
+            return _replay_write(
+                request,
+                principal,
+                lambda: (
+                    bulk_hold.update_hold_note(
+                        body.get("id"),  # type: ignore[arg-type]
+                        body.get("note"),  # type: ignore[arg-type]
+                        actor,
+                    ),
+                    200,
+                ),
+            )
+
+        # DELETE
+        if set(body) - {"ids", "warehouseType", "shopName", "skuCodes"}:
+            raise InventoryApiError("删除停补名单请求无效")
+        return _replay_write(
+            request,
+            principal,
+            lambda: (
+                bulk_hold.release_holds(
+                    hold_ids=body.get("ids"),
+                    warehouse_type=body.get("warehouseType") if isinstance(body.get("warehouseType"), str) else None,
+                    shop_name=body.get("shopName") if isinstance(body.get("shopName"), str) else None,
+                    sku_codes=body.get("skuCodes"),
+                    actor_email=actor,
+                ),
+                200,
+            ),
+        )
+    except Exception as error:
+        return _error(error, "停补名单处理失败")
+
+
+@require_POST
+def bulk_hold_age_lock(request: HttpRequest) -> JsonResponse:
+    try:
+        principal = _principal(request, {"operator", "admin"})
+        body = _body(request) if request.body else {}
+        if set(body) - {"autoLock", "ageRows", "warehouseType", "shopName"}:
+            raise InventoryApiError("库龄锁仓检查请求无效")
+        auto_lock = body.get("autoLock", True)
+        if not isinstance(auto_lock, bool):
+            raise InventoryApiError("autoLock 必须是布尔值")
+        age_rows = body.get("ageRows")
+        if age_rows is not None and not isinstance(age_rows, list):
+            raise InventoryApiError("ageRows 必须是数组")
+        return _replay_write(
+            request,
+            principal,
+            lambda: (
+                bulk_hold.evaluate_age_locks_and_warnings(
+                    age_rows,
+                    auto_lock=auto_lock,
+                    actor_email=principal.email.strip().lower(),
+                    warehouse_type_default=str(body.get("warehouseType") or "own_warehouse"),
+                    shop_name=str(body.get("shopName") or ""),
+                ),
+                200,
+            ),
+        )
+    except Exception as error:
+        return _error(error, "库龄锁仓与预警检查失败")
+
+
+@require_http_methods(["GET", "POST"])
+def replenishment_summary_view(request: HttpRequest) -> JsonResponse:
+    try:
+        if request.method == "GET":
+            _principal(request, {"viewer", "analyst", "operator", "admin"})
+            _unknown(request, {"asOfDate"}, "09:15 备货汇总")
+            as_of_raw = _one(request, "asOfDate")
+            as_of = None
+            if as_of_raw is not None:
+                try:
+                    as_of = date.fromisoformat(as_of_raw)
+                except ValueError as err:
+                    raise InventoryApiError("asOfDate 必须是 YYYY-MM-DD") from err
+            payload, revision = _consistent_read(
+                lambda: build_0915_replenishment_summary(as_of_date=as_of, auto_lock_age=False)
+            )
+            return _json(payload, revision=revision)
+
+        principal = _principal(request, {"operator", "admin"})
+        body = _body(request) if request.body else {}
+        if set(body) - {"asOfDate", "autoLockAge"}:
+            raise InventoryApiError("09:15 备货汇总请求无效")
+        as_of = _body_date(body, "asOfDate", "asOfDate")
+        auto_lock_age = body.get("autoLockAge", True)
+        if not isinstance(auto_lock_age, bool):
+            raise InventoryApiError("autoLockAge 必须是布尔值")
+        return _replay_write(
+            request,
+            principal,
+            lambda: (
+                build_0915_replenishment_summary(
+                    as_of_date=as_of,
+                    auto_lock_age=auto_lock_age,
+                    actor_email=principal.email.strip().lower(),
+                ),
+                200,
+            ),
+        )
+    except Exception as error:
+        return _error(error, "09:15 备货汇总计算失败")
+
+
+@require_POST
+def replenishment_dispatch_confirm(request: HttpRequest) -> JsonResponse:
+    try:
+        principal = _principal(request, {"operator", "admin"})
+        body = _body(request)
+        allowed = {
+            "asOfDate",
+            "planIds",
+            "items",
+            "sourceBatchId",
+            "payloadSha256",
+            "expectedSha256",
+            "dryRun",
+            "syncDingTalk",
+            "notifyGroup",
+            "skipFreshnessCheck",
+            "targetGroupName",
+            "robotName",
+        }
+        if set(body) - allowed:
+            raise InventoryApiError("备货派单确认请求包含未知字段")
+        return _replay_write(
+            request,
+            principal,
+            lambda: (
+                commit_confirmed_dispatch_plans(body, principal.email.strip().lower()),
+                200,
+            ),
+        )
+    except Exception as error:
+        return _error(error, "备货派单确认执行失败")

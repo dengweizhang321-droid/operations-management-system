@@ -2,13 +2,13 @@
 import base64
 import json
 import re
-from datetime import datetime, timedelta, timezone as utc
+from datetime import datetime, time as dt_time, timedelta, timezone as utc
 from zoneinfo import ZoneInfo
 
 from django.utils import timezone
 from sales.auth import Principal
 
-from . import chat, dingtalk, dingtalk_settings, models as m, reports, scheduled_page_capture, schedule_monitor, transport
+from . import action_drafts, chat, dingtalk, dingtalk_settings, models as m, reports, scheduled_page_capture, schedule_monitor, system_actions, transport
 from .configuration import resolve_model
 from .dingtalk_transport import DingTalkDeliveryError
 from .model_capabilities import options as generation_options
@@ -22,6 +22,19 @@ SHANGHAI = ZoneInfo("Asia/Shanghai")
 # whole queue for hours on 2026-12-19. The slowest delivered run took 328 s; an
 # on-time run may start 5 minutes late, and its queued sibling expires after 20.
 ANALYSIS_LIMIT_SECONDS = 12 * 60
+
+DETERMINISTIC_EXECUTION_MODES = (
+    "ops_daily_gap_reconcile",
+    "ops_jackyun_link_check",
+    "market_benchmark_sentinel",
+    "daily_sales_report",
+    "netshop_weekly_report",
+    "cs_weekly_insights",
+    "finance_drive_poll",
+    "inventory_replenishment_summary",
+    "jzt_daily_patrol",
+)
+VALID_EXECUTION_MODES = ("open_analysis", "guangdong_monitor", *DETERMINISTIC_EXECUTION_MODES)
 
 
 def next_slot(cadence, hour, minute, day, after):
@@ -71,7 +84,7 @@ def save(body, principal):
     content_type = body.get("contentType", "text")
     source_ref = body.get("sourceRef", "")
     mode = body.get("executionMode", "open_analysis")
-    if mode not in ("open_analysis", "guangdong_monitor") or (mode != "open_analysis" and content_type != "text"):
+    if mode not in VALID_EXECUTION_MODES or (mode != "open_analysis" and content_type != "text"):
         raise AiError("执行模式无效")
     model_id = body.get("modelId", "")
     if not isinstance(model_id, str) or (content_type != "text" and model_id):
@@ -239,6 +252,263 @@ def _accepted_delivery(receipt):
             "receiptSha256": sha, "recipientObservation": "unavailable"}
 
 
+def _create_schedule_draft(
+    *,
+    action_kind: str,
+    title: str,
+    summary: str,
+    payload: dict,
+    principal,
+) -> dict:
+    created = action_drafts.create_draft(
+        {
+            "actionKind": action_kind,
+            "title": str(title)[:200],
+            "summary": str(summary)[:800],
+            "payload": payload,
+            "sourceChannel": "dingtalk",
+        },
+        principal,
+    )
+    return created["item"]
+
+
+def _format_draft_confirm_block(draft_item: dict) -> list[str]:
+    code = draft_item.get("confirmCode") or ""
+    return [
+        f"· 【{draft_item['title']}】（确认码：{code}）",
+        f"  {draft_item.get('summary') or ''}".strip(),
+        f"  回复「确认 {code}」立即执行，回复「取消 {code}」驳回。",
+    ]
+
+
+def _run_deterministic_schedule(row, run, principal, channel_guard):
+    """Execute a deterministic Stage 2/3 schedule mode without invoking any LLM."""
+    mode = row.execution_mode
+    local_now = run.scheduled_at.astimezone(SHANGHAI)
+    local_date = local_now.date()
+
+    if mode == "ops_daily_gap_reconcile":
+        res = system_actions.run_ops_daily_gap_reconcile({"date": local_date.isoformat()}, principal)
+        channel_guard()
+        facts = {
+            "mode": mode,
+            "date": res.get("date"),
+            "status": res.get("status"),
+            "shouldNotify": bool(res.get("shouldNotify")),
+            "gapDigest": res.get("gapDigest"),
+            "counts": res.get("counts"),
+        }
+        if not res.get("shouldNotify"):
+            return "schedule_no_alerts", facts, "", None, {}
+        return None, facts, dingtalk.plain_reply(str(res.get("digestText") or ""), truncate=True), None, {}
+
+    if mode == "ops_jackyun_link_check":
+        res = system_actions.run_ops_jackyun_link_check({"date": local_date.isoformat()}, principal)
+        channel_guard()
+        facts = {
+            "mode": mode,
+            "date": res.get("date"),
+            "status": res.get("status"),
+            "shouldNotify": bool(res.get("shouldNotify")),
+            "digestHash": res.get("digestHash"),
+            "counts": res.get("counts"),
+        }
+        if not res.get("shouldNotify"):
+            return "schedule_no_alerts", facts, "", None, {}
+        return None, facts, dingtalk.plain_reply(str(res.get("digestText") or ""), truncate=True), None, {}
+
+    if mode == "market_benchmark_sentinel":
+        res = system_actions.run_market_benchmark_sentinel(principal)
+        channel_guard()
+        facts = {
+            "mode": mode,
+            "asOfDate": res.get("asOfDate"),
+            "groupsScanned": res.get("groupsScanned"),
+            "anomalyCount": res.get("anomalyCount"),
+        }
+        if int(res.get("anomalyCount") or 0) == 0:
+            return "schedule_no_alerts", facts, "", None, {}
+        return None, facts, dingtalk.plain_reply(str(res.get("digest") or ""), truncate=True), None, {}
+
+    if mode == "daily_sales_report":
+        report_date = local_date - timedelta(days=1)
+        res = system_actions.run_daily_sales_report({"date": report_date.isoformat()}, principal)
+        channel_guard()
+        facts = {
+            "mode": mode,
+            "date": res.get("date"),
+            "status": res.get("status"),
+            "completeness": res.get("completeness"),
+            "missingSources": res.get("missingSources") or [],
+        }
+        if res.get("status") == "waiting":
+            deadline_str = str((res.get("readiness") or {}).get("deadline") or "12:30")
+            return "waiting_completeness", facts, "", None, {"deadline": deadline_str}
+        png_b64 = res.get("pngBase64")
+        if isinstance(png_b64, str) and png_b64:
+            try:
+                png_bytes = base64.b64decode(png_b64, validate=True)
+            except Exception as err:
+                raise AiError("销售额日报返回的 PNG 图片编码无效", "daily_sales_report_invalid_png", 502) from err
+        elif isinstance(res.get("png"), (bytes, bytearray)):
+            png_bytes = bytes(res["png"])
+        else:
+            raise AiError("销售额日报未返回有效 PNG 图片数据", "daily_sales_report_invalid_png", 502)
+        missing_labels = (res.get("readiness") or {}).get("missingLabels") or []
+        warn = f"\n（缺数提示：{'、'.join(str(x) for x in missing_labels)}）" if missing_labels else ""
+        caption = dingtalk.plain_reply(f"【自品牌项目组 销售额日报表 · {res['date']}】{warn}", truncate=True)
+        attachment = (png_bytes, f"销售额日报-{res['date']}.png", "image")
+        return None, facts, caption, attachment, {}
+
+    if mode == "netshop_weekly_report":
+        res = system_actions.run_netshop_weekly_report({}, principal)
+        channel_guard()
+        meta = res.get("meta") or {}
+        facts = {
+            "mode": mode,
+            "status": res.get("status"),
+            "filename": res.get("filename"),
+            "sizeBytes": res.get("sizeBytes"),
+            "sha256": res.get("sha256"),
+        }
+        lines = [
+            f"【网店周会 Excel 归档 · {meta.get('endDate', local_date.isoformat())}】",
+            f"范围：{meta.get('scopeLabel', '全店')} | 覆盖周数：{meta.get('weeks', 0)}",
+            f"文件：{res.get('filename')}（{res.get('sizeBytes', 0)} 字节）",
+            f"SHA-256：{str(res.get('sha256') or '')[:16]}",
+        ]
+        return None, facts, dingtalk.plain_reply("\n".join(lines), truncate=True), None, {}
+
+    if mode == "cs_weekly_insights":
+        res = system_actions.run_cs_weekly_insights(principal)
+        channel_guard()
+        facts = {
+            "mode": mode,
+            "weekStart": res.get("weekStart"),
+            "weekEnd": res.get("weekEnd"),
+            "excludedCount": res.get("excludedCount"),
+            "summary": res.get("summary"),
+        }
+        return None, facts, dingtalk.plain_reply(str(res.get("markdown") or ""), truncate=True), None, {}
+
+    if mode == "finance_drive_poll":
+        res = system_actions.poll_finance_drive({}, principal)
+        channel_guard()
+        candidates = res.get("drafts") or []
+        rejected = res.get("rejectedFiles") or []
+        created_drafts = []
+        for cand in candidates:
+            if not isinstance(cand, dict) or not isinstance(cand.get("payload"), dict):
+                continue
+            created_drafts.append(
+                _create_schedule_draft(
+                    action_kind="finance_workbook_import_draft",
+                    title=str(cand.get("title") or f"钉盘财报导入确认：{cand.get('fileName') or 'workbook.xlsx'}"),
+                    summary=str(cand.get("summary") or ""),
+                    payload=cand["payload"],
+                    principal=principal,
+                )
+            )
+        facts = {
+            "mode": mode,
+            "polledCount": res.get("polledCount", 0),
+            "skippedSeenCount": res.get("skippedSeenCount", 0),
+            "createdDraftIds": [d["id"] for d in created_drafts],
+            "rejectedCount": len(rejected),
+        }
+        if not created_drafts and not rejected:
+            return "schedule_no_alerts", facts, "", None, {}
+        lines = [f"【钉盘财报轮询预检 · {local_date.isoformat()}】发现待确认 {len(created_drafts)} 份，预检未通过 {len(rejected)} 份"]
+        for d in created_drafts:
+            lines.extend(_format_draft_confirm_block(d))
+        for rej in rejected[:5]:
+            lines.append(f"· 预检拒绝：{rej.get('fileName')}（{rej.get('errors')}）")
+        return None, facts, dingtalk.plain_reply("\n".join(lines), truncate=True), None, {}
+
+    if mode == "inventory_replenishment_summary":
+        res = system_actions.fetch_replenishment_summary({"asOfDate": local_date.isoformat()}, principal)
+        channel_guard()
+        draft_item = None
+        if not res.get("locked") and res.get("canDispatch") and res.get("items"):
+            summary_text = str(res.get("summaryText") or "")
+            draft_item = _create_schedule_draft(
+                action_kind="replenishment_dispatch_draft",
+                title=f"09:15 自营全仓备货派单确认（{res.get('asOfDate', local_date.isoformat())}）",
+                summary=summary_text,
+                payload={
+                    "asOfDate": res["asOfDate"],
+                    "items": res["items"],
+                    "payloadSha256": res["payloadSha256"],
+                    "expectedSha256": res["payloadSha256"],
+                },
+                principal=principal,
+            )
+        facts = {
+            "mode": mode,
+            "asOfDate": res.get("asOfDate"),
+            "locked": bool(res.get("locked")),
+            "canDispatch": bool(res.get("canDispatch")),
+            "totals": res.get("totals"),
+            "draftId": draft_item["id"] if draft_item else None,
+        }
+        if draft_item:
+            lines = [str(res.get("summaryText") or ""), "", *_format_draft_confirm_block(draft_item)]
+            return None, facts, dingtalk.plain_reply("\n".join(lines), truncate=True), None, {}
+        summary_text = str(res.get("summaryText") or "").strip()
+        if not summary_text:
+            return "schedule_no_alerts", facts, "", None, {}
+        return None, facts, dingtalk.plain_reply(summary_text, truncate=True), None, {}
+
+    if mode == "jzt_daily_patrol":
+        res = system_actions.run_jzt_patrol({"asOf": local_date.isoformat()}, principal)
+        channel_guard()
+        runs = res.get("runs") or []
+        created_drafts = []
+        run_lines = []
+        for r in runs:
+            if not isinstance(r, dict):
+                continue
+            shop = r.get("shopName") or ""
+            status = r.get("status") or ""
+            is_dry = bool(r.get("dryRun"))
+            neg_draft = r.get("negativeDraft")
+            blocked_cnt = len(r.get("blockedProtectedTerms") or [])
+            fuse_info = r.get("fuse") or {}
+            roi_info = r.get("matureRoi") or {}
+            roi_val = roi_info.get("maturedRoi")
+            roi_txt = f"{float(roi_val):.2f}" if roi_val is not None else "未知"
+            run_lines.append(
+                f"· {shop}：状态={status}（{'影子模式' if is_dry else '实盘模式'}）"
+                f" | 成熟ROI={roi_txt} | 熔断={'是' if fuse_info.get('fused') else '否'}"
+                f" | 保护词拦截={blocked_cnt}"
+            )
+            if not is_dry and status == "pending_confirm" and isinstance(neg_draft, dict) and isinstance(neg_draft.get("payload"), dict):
+                draft_item = _create_schedule_draft(
+                    action_kind="jzt_negative_keyword_draft",
+                    title=str(neg_draft.get("title") or f"京准通否词工单草稿 · {shop}"),
+                    summary=str(neg_draft.get("summary") or ""),
+                    payload=neg_draft["payload"],
+                    principal=principal,
+                )
+                created_drafts.append(draft_item)
+        facts = {
+            "mode": mode,
+            "patrolDate": res.get("patrolDate"),
+            "runCount": res.get("runCount", len(runs)),
+            "createdDraftIds": [d["id"] for d in created_drafts],
+        }
+        if not runs:
+            return "schedule_no_alerts", facts, "", None, {}
+        lines = [f"【京准通每日巡检 · {res.get('patrolDate', local_date.isoformat())}】共巡检 {len(runs)} 店", *run_lines]
+        for d in created_drafts:
+            lines.append("")
+            lines.extend(_format_draft_confirm_block(d))
+        return None, facts, dingtalk.plain_reply("\n".join(lines), truncate=True), None, {}
+
+    raise AiError(f"不支持的定时执行模式：{mode}", "invalid_request", 400)
+
+
 def _admit_due_schedules(now):
     """Claim all schedules due at `now` in one transaction so same-minute siblings
     are admitted on time instead of starving past the 5-minute window behind an earlier slow run."""
@@ -365,64 +635,104 @@ def step(config_reader, sender, media_sender=None, *, min_dispatch_interval_seco
                 raise AiError("本次绑定的模型配置已变化", "schedule_model_changed", 409)
             return dingtalk.guard(session, config_reader())
         if row.content_type == "text":
-            bound_model = resolve_model(row.model_id or None)
-            snapshot = model_snapshot(bound_model)
-            with mutation(principal):
-                run.model_snapshot_json = canonical(snapshot)
-                run.save(update_fields=["model_snapshot_json"])
-            channel_guard()
-            analysis_args = {}
-            if row.execution_mode == "guangdong_monitor":
+            if row.execution_mode in DETERMINISTIC_EXECUTION_MODES:
                 active_phase = "data"
                 stage(run, "data", "running")
-                business_date = run.scheduled_at.astimezone(SHANGHAI).date().isoformat()
-                facts = schedule_monitor.collect(principal, run.id, business_date, channel_guard)
+                no_op_code, det_facts, content, attachment, extra_meta = _run_deterministic_schedule(
+                    row, run, principal, channel_guard
+                )
                 channel_guard()
                 with mutation(principal):
-                    run.facts_json = canonical(facts)
+                    run.facts_json = canonical(det_facts)
                     run.save(update_fields=["facts_json"])
                 stage(run, "data", "succeeded")
-                if not schedule_monitor.alerts(facts):
-                    # Existing terminal denied state represents this explicit
-                    # no-op; never claim a message was sent or call the model.
+                if no_op_code:
                     channel_guard()
                     with mutation(principal):
                         locked_task = m.AiDingTalkSchedule.objects.select_for_update().get(pk=row.id)
                         locked_run = m.AiDingTalkScheduleRun.objects.select_for_update().get(pk=run.id)
                         if not locked_task.enabled or locked_task.version != version or locked_run.status != "running":
                             raise AiError("任务或执行槽已变化", "access_denied", 403)
-                        stage(run, "analysis", "not_required", "schedule_no_alerts")
-                        stage(run, "delivery", "not_required", "schedule_no_alerts")
-                        run.status, run.error_code, run.completed_at = "denied", "schedule_no_alerts", timezone.now()
+                        stage(run, "analysis", "not_required", no_op_code)
+                        stage(run, "delivery", "not_required", no_op_code)
+                        run.status, run.error_code, run.completed_at = "denied", no_op_code, timezone.now()
                         run.save(update_fields=["status", "error_code", "completed_at"])
-                        locked_task.last_run_at = run.scheduled_at
-                        locked_task.save(update_fields=["last_run_at"])
+                        if no_op_code == "waiting_completeness":
+                            now_sh = timezone.now().astimezone(SHANGHAI)
+                            hh, mm = (int(x) for x in str(extra_meta.get("deadline") or "12:30").split(":"))
+                            deadline_utc = datetime.combine(
+                                now_sh.date(), dt_time(hh, mm), tzinfo=SHANGHAI
+                            ).astimezone(utc.utc)
+                            retry_at = min(timezone.now() + timedelta(minutes=15), deadline_utc)
+                            if retry_at > timezone.now() and (
+                                locked_task.next_run_at is None or locked_task.next_run_at > retry_at
+                            ):
+                                locked_task.next_run_at = retry_at
+                                locked_task.save(update_fields=["next_run_at"])
+                        else:
+                            locked_task.last_run_at = run.scheduled_at
+                            locked_task.save(update_fields=["last_run_at"])
                     return True
-                analysis_args["scheduled_analysis"] = {"facts": facts, "systemPrompt": schedule_monitor.SYSTEM_PROMPT}
+                stage(run, "analysis", "not_required", "deterministic_execution")
             else:
-                stage(run, "data", "not_required", "data_within_open_analysis")
-            active_phase = "analysis"
-            stage(run, "analysis", "running")
-            with transport.request_budget(ANALYSIS_LIMIT_SECONDS):
-                answer = chat.answer({"clientRequestId": "ding-scheduled-" + run.id, "message": row.prompt,
-                    "modelId": bound_model.id,
-                    "conversationId": session.conversation_id, "workspaceModule": "ai", "title": "志高助手 · 定时任务"},
-                    principal, run.id, dingtalk_session=session, channel_guard=channel_guard, channel_time=run.scheduled_at,
-                    scheduled_thinking_level=row.thinking_level, is_scheduled=True, **analysis_args)
-            if row.thinking_level:
-                # Record requested + effective alongside the existing model
-                # config fingerprint; channel_guard keeps comparing against
-                # the in-memory snapshot captured before this call, so this
-                # update cannot affect that fencing.
+                bound_model = resolve_model(row.model_id or None)
+                snapshot = model_snapshot(bound_model)
                 with mutation(principal):
-                    run.refresh_from_db(fields=["model_snapshot_json"])
-                    run.model_snapshot_json = canonical({**json.loads(run.model_snapshot_json),
-                        "requestedThinkingLevel": row.thinking_level,
-                        "effectiveThinkingLevel": (answer.get("scheduledThinkingLevel") or {}).get("effective")})
+                    run.model_snapshot_json = canonical(snapshot)
                     run.save(update_fields=["model_snapshot_json"])
-            content = dingtalk.plain_reply(schedule_monitor.render(facts, answer["reply"]), truncate=False) if facts else dingtalk.plain_reply(answer["reply"])
-            stage(run, "analysis", "succeeded")
-            attachment = None
+                channel_guard()
+                analysis_args = {}
+                if row.execution_mode == "guangdong_monitor":
+                    active_phase = "data"
+                    stage(run, "data", "running")
+                    business_date = run.scheduled_at.astimezone(SHANGHAI).date().isoformat()
+                    facts = schedule_monitor.collect(principal, run.id, business_date, channel_guard)
+                    channel_guard()
+                    with mutation(principal):
+                        run.facts_json = canonical(facts)
+                        run.save(update_fields=["facts_json"])
+                    stage(run, "data", "succeeded")
+                    if not schedule_monitor.alerts(facts):
+                        # Existing terminal denied state represents this explicit
+                        # no-op; never claim a message was sent or call the model.
+                        channel_guard()
+                        with mutation(principal):
+                            locked_task = m.AiDingTalkSchedule.objects.select_for_update().get(pk=row.id)
+                            locked_run = m.AiDingTalkScheduleRun.objects.select_for_update().get(pk=run.id)
+                            if not locked_task.enabled or locked_task.version != version or locked_run.status != "running":
+                                raise AiError("任务或执行槽已变化", "access_denied", 403)
+                            stage(run, "analysis", "not_required", "schedule_no_alerts")
+                            stage(run, "delivery", "not_required", "schedule_no_alerts")
+                            run.status, run.error_code, run.completed_at = "denied", "schedule_no_alerts", timezone.now()
+                            run.save(update_fields=["status", "error_code", "completed_at"])
+                            locked_task.last_run_at = run.scheduled_at
+                            locked_task.save(update_fields=["last_run_at"])
+                        return True
+                    analysis_args["scheduled_analysis"] = {"facts": facts, "systemPrompt": schedule_monitor.SYSTEM_PROMPT}
+                else:
+                    stage(run, "data", "not_required", "data_within_open_analysis")
+                active_phase = "analysis"
+                stage(run, "analysis", "running")
+                with transport.request_budget(ANALYSIS_LIMIT_SECONDS):
+                    answer = chat.answer({"clientRequestId": "ding-scheduled-" + run.id, "message": row.prompt,
+                        "modelId": bound_model.id,
+                        "conversationId": session.conversation_id, "workspaceModule": "ai", "title": "志高助手 · 定时任务"},
+                        principal, run.id, dingtalk_session=session, channel_guard=channel_guard, channel_time=run.scheduled_at,
+                        scheduled_thinking_level=row.thinking_level, is_scheduled=True, **analysis_args)
+                if row.thinking_level:
+                    # Record requested + effective alongside the existing model
+                    # config fingerprint; channel_guard keeps comparing against
+                    # the in-memory snapshot captured before this call, so this
+                    # update cannot affect that fencing.
+                    with mutation(principal):
+                        run.refresh_from_db(fields=["model_snapshot_json"])
+                        run.model_snapshot_json = canonical({**json.loads(run.model_snapshot_json),
+                            "requestedThinkingLevel": row.thinking_level,
+                            "effectiveThinkingLevel": (answer.get("scheduledThinkingLevel") or {}).get("effective")})
+                        run.save(update_fields=["model_snapshot_json"])
+                content = dingtalk.plain_reply(schedule_monitor.render(facts, answer["reply"]), truncate=False) if facts else dingtalk.plain_reply(answer["reply"])
+                stage(run, "analysis", "succeeded")
+                attachment = None
         elif row.content_type == "screenshot":
             active_phase = "data"
             stage(run, "data", "running")
@@ -471,7 +781,7 @@ def step(config_reader, sender, media_sender=None, *, min_dispatch_interval_seco
             receipt = sender(session, content, before_send=delivery_guard)
         elif media_sender is None:
             raise AiError("机器人媒体投递器不可用", "channel_unavailable", 503)
-        elif row.content_type == "screenshot" and content:
+        elif content:
             receipt = media_sender(session, *attachment, content, before_send=delivery_guard)
         else:
             receipt = media_sender(session, *attachment, before_send=delivery_guard)

@@ -23,6 +23,8 @@ export const WORKFLOW_AUTOIMPORT_CLAIM_PATH = "/api/workflow/autoimport/claim";
 export const WORKFLOW_AUTOIMPORT_HEARTBEAT_PATH = "/api/workflow/autoimport/heartbeat";
 export const WORKFLOW_AUTOIMPORT_REPORT_PATH = "/api/workflow/autoimport/report";
 export const WORKFLOW_AUTOIMPORT_REQUEUE_PATH = "/api/workflow/autoimport/requeue";
+export const WORKFLOW_AUTOIMPORT_PAUSE_TRIAL_TODAY_PATH = "/api/workflow/autoimport/pause-trial-today";
+export const WORKFLOW_AUTOIMPORT_TRIAL_STATE_PATH = "/api/workflow/autoimport/trial-state";
 export const WORKFLOW_TEMPLATES_PATH = "/api/workflow/templates";
 export const WORKFLOW_OPERATION_RECORDS_PATH = "/api/workflow/operations-records";
 export const WORKFLOW_ATTACHMENT_CLEANUP_PATH = "/api/workflow/attachment-cleanup";
@@ -223,10 +225,12 @@ function validateRequest(input: WorkflowServiceRequest) {
   const automationRunAttempts = AUTOMATION_RUN_ATTEMPTS_PATH_RE.test(input.path);
   const automationRunModuleResults = AUTOMATION_RUN_MODULE_RESULTS_PATH_RE.test(input.path);
   const autoimportWrite = input.path === WORKFLOW_AUTOIMPORT_CLAIM_PATH || input.path === WORKFLOW_AUTOIMPORT_HEARTBEAT_PATH
-    || input.path === WORKFLOW_AUTOIMPORT_REPORT_PATH || input.path === WORKFLOW_AUTOIMPORT_REQUEUE_PATH;
+    || input.path === WORKFLOW_AUTOIMPORT_REPORT_PATH || input.path === WORKFLOW_AUTOIMPORT_REQUEUE_PATH
+    || input.path === WORKFLOW_AUTOIMPORT_PAUSE_TRIAL_TODAY_PATH;
   const allowed = input.service === "reader"
     ? (input.method === "GET" && (collection || project || productLines || productLineImage || productLineLearning || weeklyFollowup || weeklyReportConfig
-      || input.path === WORKFLOW_IMPORT_CHAIN_STATUS_PATH || input.path === WORKFLOW_IMPORT_CHAIN_SUCCESS_PATH || tasks || taskSubresource || taskAttachment || templates || records || record || recordActivity
+      || input.path === WORKFLOW_IMPORT_CHAIN_STATUS_PATH || input.path === WORKFLOW_IMPORT_CHAIN_SUCCESS_PATH || input.path === WORKFLOW_AUTOIMPORT_TRIAL_STATE_PATH
+      || tasks || taskSubresource || taskAttachment || templates || records || record || recordActivity
       || automationRuns || automationExceptions || automationRunAttempts || automationRunModuleResults))
       || (input.method === "POST" && consumer)
     : (input.method === "GET" && (learningOperation || attachmentCleanup))

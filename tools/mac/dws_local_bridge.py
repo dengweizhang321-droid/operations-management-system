@@ -73,6 +73,23 @@ def _clean_str(val: Any, max_len: int = 2000) -> str:
     return s[:max_len]
 
 
+_SAFE_NODE_ID_RE = re.compile(r"^[A-Za-z0-9._:=+-]{1,240}$")
+
+
+def _validate_node_id(raw_value: Any) -> str:
+    node_id = _clean_str(raw_value, 240)
+    if (
+        not node_id
+        or node_id.startswith("-")
+        or ".." in node_id
+        or "/" in node_id
+        or "\\" in node_id
+        or not _SAFE_NODE_ID_RE.fullmatch(node_id)
+    ):
+        raise ValueError("invalid_node_id")
+    return node_id
+
+
 def _ms_to_iso(ts_ms: Any) -> str | None:
     try:
         n = int(ts_ms)
@@ -404,7 +421,16 @@ def _handle_smart_doc_read(p: dict[str, Any]) -> tuple[int, dict[str, Any]]:
             return 200, {"ok": True, "command": "doc.read", "result": parsed}
         return 422, {"ok": False, "nonRetryable": True, "error": "doc_fetch_failed", "message": f"按标题读取失败（可能为钉盘 Excel/Word/PDF 或多候选，请先 doc.search 获取 nodeId）：{err[:300]}"}
 
-    resolved_id, meta = _resolve_dlink(node)
+    try:
+        validated_node = _validate_node_id(node)
+    except ValueError:
+        return 422, {"ok": False, "nonRetryable": True, "error": "invalid_node_id", "message": "nodeId 包含非法字符、路径穿越片段或以连字符开头"}
+
+    resolved_id, meta = _resolve_dlink(validated_node)
+    try:
+        resolved_id = _validate_node_id(resolved_id)
+    except ValueError:
+        return 422, {"ok": False, "nonRetryable": True, "error": "invalid_node_id", "message": "解析后的 nodeId 非法"}
     ext = str(meta.get("extension") or "").lower()
     node_type = str(meta.get("type") or "").upper()
 
@@ -958,6 +984,168 @@ WRITE_COMMANDS = frozenset({
 })
 
 
+def _sanitize_file_name(raw_name: Any, fallback: str = "downloaded.bin") -> str:
+    base = str(raw_name or "").replace("\\", "/").rsplit("/", 1)[-1]
+    cleaned = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', "_", base).strip(". ")
+    if not cleaned or ".." in cleaned:
+        return fallback
+    return cleaned[:180]
+
+
+def _extract_drive_items(payload: Any) -> list[dict[str, Any]]:
+    if not isinstance(payload, dict):
+        return []
+    candidates = None
+    for container in (
+        payload,
+        payload.get("data") if isinstance(payload.get("data"), dict) else None,
+        (payload.get("data") or {}).get("data")
+        if isinstance(payload.get("data"), dict) and isinstance((payload.get("data") or {}).get("data"), dict)
+        else None,
+    ):
+        if not isinstance(container, dict):
+            continue
+        for key in ("items", "files", "documents"):
+            if isinstance(container.get(key), list):
+                candidates = container[key]
+                break
+        if candidates is not None:
+            break
+    if not candidates:
+        return []
+    out: list[dict[str, Any]] = []
+    for item in candidates:
+        if not isinstance(item, dict):
+            continue
+        entry = dict(item)
+        if entry.get("modifyTime") and not entry.get("modifyTimeIso"):
+            entry["modifyTimeIso"] = _ms_to_iso(entry["modifyTime"])
+        if entry.get("createTime") and not entry.get("createTimeIso"):
+            entry["createTimeIso"] = _ms_to_iso(entry["createTime"])
+        out.append(entry)
+    return out
+
+
+def _handle_drive_list_endpoint(p: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    limit = _clamp_int(p.get("limit"), 20, 1, 50)
+    folder_raw = p.get("folder") if p.get("folder") is not None else p.get("folderId")
+    folder = ""
+    if folder_raw is not None and str(folder_raw).strip():
+        try:
+            folder = _validate_node_id(folder_raw)
+        except ValueError:
+            return 422, {"ok": False, "nonRetryable": True, "error": "invalid_folder_id", "message": "folderId 包含非法字符或路径穿越片段"}
+    query = _clean_str(p.get("query"), 200)
+    cursor = _clean_str(p.get("cursor"), 400)
+    if "\x00" in query or "\x00" in cursor:
+        return 422, {"ok": False, "nonRetryable": True, "error": "invalid_params", "message": "查询参数包含非法字符"}
+
+    if query and not folder:
+        args = ["drive", "+search", "--query", query, "--limit", str(limit)]
+        if cursor:
+            args += ["--cursor", cursor]
+        args += ["--format", "json"]
+    else:
+        args = ["drive", "+list", "--limit", str(limit)]
+        if folder:
+            args += ["--folder", folder]
+        if cursor:
+            args += ["--cursor", cursor]
+        args += ["--format", "json"]
+    try:
+        rc, parsed, err_text = _run_dws(args, timeout=25)
+    except Exception as err:
+        return 502, {"ok": False, "error": f"exec_failed: {err}"}
+    if rc != 0:
+        err_obj = parsed.get("error") if isinstance(parsed, dict) and isinstance(parsed.get("error"), dict) else {}
+        cat = str(err_obj.get("category") or err_obj.get("type") or "").lower()
+        http_status = 422 if cat in ("validation", "permission", "not_found", "auth") else 502
+        msg = str(err_obj.get("message") or err_text[:400])
+        return http_status, {"ok": False, "error": "dws_nonzero_exit", "message": msg, "returncode": rc}
+    items = _extract_drive_items(parsed)
+    return 200, {"ok": True, "command": "drive.list", "items": items, "result": parsed}
+
+
+def _handle_drive_download_endpoint(p: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    try:
+        node_id = _validate_node_id(p.get("nodeId") or p.get("node"))
+    except ValueError:
+        return 422, {"ok": False, "nonRetryable": True, "error": "invalid_node_id", "message": "nodeId 缺失或包含非法路径字符"}
+
+    max_bytes = _clamp_int(p.get("maxBytes"), MAX_DRIVE_DOWNLOAD_BYTES, 1, MAX_DRIVE_DOWNLOAD_BYTES)
+    resolved_id, meta = _resolve_dlink(node_id)
+    try:
+        resolved_id = _validate_node_id(resolved_id)
+    except ValueError:
+        return 422, {"ok": False, "nonRetryable": True, "error": "invalid_node_id", "message": "解析后的 nodeId 非法"}
+
+    meta_size = int(meta.get("fileSize") or 0) if isinstance(meta, dict) and str(meta.get("fileSize") or "").isdigit() else 0
+    if meta_size > max_bytes:
+        return 422, {
+            "ok": False,
+            "nonRetryable": True,
+            "error": "file_too_large",
+            "message": f"钉盘文件大小 ({meta_size} bytes) 超过上限 ({max_bytes} bytes)",
+        }
+
+    ext = re.sub(r"[^a-z0-9]", "", str((meta or {}).get("extension") or "").lower())[:12]
+    hint_name = _sanitize_file_name((meta or {}).get("name") or p.get("fileName") or (f"{resolved_id}.{ext}" if ext else f"{resolved_id}.bin"))
+    if not ext and "." in hint_name:
+        ext = re.sub(r"[^a-z0-9]", "", hint_name.rsplit(".", 1)[-1].lower())[:12]
+    if ext and not hint_name.lower().endswith(f".{ext}"):
+        hint_name = f"{hint_name}.{ext}"
+    safe_local_name = f"downloaded.{ext}" if ext else "downloaded.bin"
+
+    with tempfile.TemporaryDirectory(prefix="teruisi-dws-dl-") as tmpdir:
+        tmp_root = os.path.realpath(tmpdir)
+        local_path = os.path.realpath(os.path.join(tmp_root, safe_local_name))
+        if not local_path.startswith(tmp_root + os.sep):
+            return 422, {"ok": False, "nonRetryable": True, "error": "unsafe_path", "message": "下载路径越界"}
+        try:
+            rc, parsed, err = _run_dws(
+                ["drive", "+download", "--node", resolved_id, "--output", safe_local_name, "--format", "json"],
+                cwd=tmpdir,
+                timeout=30,
+            )
+        except Exception as exc:
+            return 502, {"ok": False, "error": f"exec_failed: {exc}"}
+        if rc != 0 or not os.path.isfile(local_path) or os.path.islink(local_path):
+            err_obj = parsed.get("error") if isinstance(parsed, dict) and isinstance(parsed.get("error"), dict) else {}
+            msg = str(err_obj.get("message") or err[:300] or "下载钉盘文件失败")
+            return 422, {
+                "ok": False,
+                "nonRetryable": True,
+                "error": "drive_download_failed",
+                "message": msg,
+            }
+        raw = Path(local_path).read_bytes()
+
+    if len(raw) == 0:
+        return 422, {"ok": False, "nonRetryable": True, "error": "empty_file", "message": "下载的钉盘文件为空"}
+    if len(raw) > max_bytes:
+        return 422, {
+            "ok": False,
+            "nonRetryable": True,
+            "error": "file_too_large",
+            "message": f"下载文件实际大小 ({len(raw)} bytes) 超过上限 ({max_bytes} bytes)",
+        }
+
+    digest = hashlib.sha256(raw).hexdigest()
+    return 200, {
+        "ok": True,
+        "command": "drive.download",
+        "result": {
+            "nodeId": resolved_id,
+            "name": hint_name,
+            "extension": ext,
+            "fileSize": len(raw),
+            "sha256": digest,
+            "modifyTimeIso": _ms_to_iso((meta or {}).get("modifyTime")),
+            "contentBase64": base64.b64encode(raw).decode("ascii"),
+        },
+    }
+
+
 def _verify(ts: str, body: bytes, sig: str) -> bool:
     if not SECRET or len(SECRET) < 16:
         return False
@@ -983,32 +1171,66 @@ class BridgeHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
 
-    def do_GET(self) -> None:
-        if self.path == "/health":
-            dws_bin = resolve_dws_bin()
-            dws_found = os.path.isfile(dws_bin) or bool(shutil.which(dws_bin))
-            self._send(200, {"ok": True, "host": HOST, "port": PORT, "dwsFound": dws_found, "pid": os.getpid()})
-            return
-        self._send(404, {"error": "not_found"})
-
-    def do_POST(self) -> None:
-        if self.path != "/v1/dws":
-            self._send(404, {"error": "not_found"})
-            return
-        length = int(self.headers.get("Content-Length", "0") or 0)
+    def _read_authenticated_json(self) -> dict[str, Any] | None:
+        raw_len = (self.headers.get("Content-Length") or "0").strip()
+        try:
+            length = int(raw_len)
+        except ValueError:
+            self._send(400, {"error": "invalid_content_length"})
+            return None
         if length <= 0 or length > 24 * 1024 * 1024:
             self._send(413, {"error": "invalid_payload_size"})
-            return
+            return None
         body = self.rfile.read(length)
         ts = self.headers.get("X-Teruisi-Timestamp", "")
         sig = self.headers.get("X-Teruisi-Signature", "")
         if not _verify(ts, body, sig):
             self._send(403, {"error": "invalid_hmac_signature"})
-            return
+            return None
         try:
             req = json.loads(body.decode("utf-8"))
         except ValueError:
             self._send(400, {"error": "invalid_json"})
+            return None
+        if not isinstance(req, dict):
+            self._send(400, {"error": "invalid_json"})
+            return None
+        return req
+
+    def do_GET(self) -> None:
+        if self.path == "/health":
+            dws_bin = resolve_dws_bin()
+            dws_found = os.path.isfile(dws_bin) or bool(shutil.which(dws_bin))
+            self._send(
+                200,
+                {
+                    "ok": True,
+                    "host": HOST,
+                    "port": PORT,
+                    "dwsFound": dws_found,
+                    "pid": os.getpid(),
+                    "driveEndpoints": ["/drive/list", "/drive/download"],
+                },
+            )
+            return
+        self._send(404, {"error": "not_found"})
+
+    def do_POST(self) -> None:
+        if self.path not in ("/v1/dws", "/drive/list", "/drive/download"):
+            self._send(404, {"error": "not_found"})
+            return
+        req = self._read_authenticated_json()
+        if req is None:
+            return
+        if self.path == "/drive/list":
+            params = req.get("params") if isinstance(req.get("params"), dict) else req
+            status, payload = _handle_drive_list_endpoint(params)
+            self._send(status, payload)
+            return
+        if self.path == "/drive/download":
+            params = req.get("params") if isinstance(req.get("params"), dict) else req
+            status, payload = _handle_drive_download_endpoint(params)
+            self._send(status, payload)
             return
         command = str(req.get("command") or "")
         params = req.get("params") if isinstance(req.get("params"), dict) else {}

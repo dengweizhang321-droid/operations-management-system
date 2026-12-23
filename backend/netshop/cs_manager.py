@@ -10,6 +10,8 @@ from __future__ import annotations
 
 from collections import defaultdict
 from datetime import date, timedelta
+import json
+from pathlib import Path
 import re
 
 from django.db.models import Count, Exists, FloatField, OuterRef, Q, Sum
@@ -286,6 +288,49 @@ def _order_page(spec: dict, promoted_qs, recommended_qs) -> dict[str, object]:
     return {"type": spec["orderType"], "page": page, "pageSize": size, "total": total, "returned": len(items), "items": items}
 
 
+def _expected_cs_manager_stores() -> list[str]:
+    """Return enabled JD shop names configured with `cs_manager` autoimport."""
+    root = Path(__file__).resolve().parents[2]
+    accounts_path = root / "config" / "jd-store-accounts.json"
+    rules_path = root / "backend" / "workflow" / "autoimport_rules.json"
+    store_by_key: dict[str, str] = {}
+    try:
+        raw_accounts = json.loads(accounts_path.read_text(encoding="utf-8"))
+        for item in raw_accounts.get("stores", []) if isinstance(raw_accounts, dict) else []:
+            if (
+                isinstance(item, dict)
+                and item.get("platform") == PLATFORM
+                and item.get("enabled", True) is not False
+                and isinstance(item.get("storeKey"), str)
+                and isinstance(item.get("shopName"), str)
+                and item["shopName"].strip()
+            ):
+                store_by_key[item["storeKey"].strip()] = item["shopName"].strip()
+    except (OSError, ValueError):
+        return []
+    if not store_by_key:
+        return []
+    try:
+        raw_rules = json.loads(rules_path.read_text(encoding="utf-8"))
+        configured: set[str] = set()
+        for rule in raw_rules.get("rules", []) if isinstance(raw_rules, dict) else []:
+            if (
+                isinstance(rule, dict)
+                and rule.get("enabled", True) is not False
+                and rule.get("chain") == "jd_products"
+                and isinstance(rule.get("sources"), list)
+                and "cs_manager" in rule["sources"]
+            ):
+                key = str(rule.get("accountKey") or "").strip()
+                if key in store_by_key:
+                    configured.add(store_by_key[key])
+        if configured:
+            return sorted(configured)
+    except (OSError, ValueError):
+        pass
+    return sorted(set(store_by_key.values()))
+
+
 def read_cs_manager(spec: dict[str, object]) -> dict[str, object]:
     shop, start, end = spec["shop"], spec["start"], spec["end"]
     days = (end - start).days + 1
@@ -298,25 +343,55 @@ def read_cs_manager(spec: dict[str, object]) -> dict[str, object]:
     )
     totals_rows = list(
         _rows(RECEPTION, shop, start, end).filter(warehouse_type="店铺合计")
-        .values_list("business_date", "metrics_json")[:ROW_HARD_LIMIT]
+        .values_list("shop_name", "business_date", "metrics_json")[:ROW_HARD_LIMIT]
     )
     previous_rows = list(
         _rows(RECEPTION, shop, previous_start, previous_end).filter(warehouse_type="店铺合计")
         .values_list("metrics_json", flat=True)[:ROW_HARD_LIMIT]
     )
-    covered = sorted({row[0] for row in totals_rows if row[0]})
-    current_totals = _totals_of(row[1] for row in totals_rows)
+    dates_by_store: dict[str, set[str]] = defaultdict(set)
+    for shop_name, business_date, _metrics in totals_rows:
+        if shop_name and business_date:
+            dates_by_store[shop_name].add(business_date)
+
+    if shop:
+        target_stores = [shop]
+        covered = sorted(dates_by_store.get(shop, set()))
+    else:
+        expected_stores = _expected_cs_manager_stores()
+        target_stores = sorted(set(expected_stores) | set(dates_by_store))
+        if expected_stores:
+            all_expected_dates = set().union(*(dates_by_store.get(name, set()) for name in expected_stores))
+            covered = sorted(
+                day for day in all_expected_dates
+                if all(day in dates_by_store.get(name, set()) for name in expected_stores)
+            )
+        else:
+            covered = sorted({row[1] for row in totals_rows if row[1]})
+
+    store_coverage = {}
+    for store_name in target_stores:
+        store_dates = sorted(dates_by_store.get(store_name, set()))
+        store_coverage[store_name] = {
+            "coveredDays": len(store_dates),
+            "requestedDays": days,
+            "missingDays": days - len(store_dates),
+            "latestDate": store_dates[-1] if store_dates else None,
+        }
+
+    current_totals = _totals_of(row[2] for row in totals_rows)
     kpis = _kpi_block(_kpi_values(current_totals), _kpi_values(_totals_of(previous_rows)))
 
     per_day: dict[str, _Totals] = {}
-    for business_date, metrics in totals_rows:
+    for _shop_name, business_date, metrics in totals_rows:
         per_day.setdefault(business_date, _Totals()).add(metrics if isinstance(metrics, dict) else {})
+    covered_set = set(covered)
     daily = []
     for offset in range(days):
         day = (start + timedelta(days=offset)).isoformat()
         totals = per_day.get(day)
         daily.append({
-            "date": day, "covered": totals is not None,
+            "date": day, "covered": day in covered_set,
             "consultCount": totals.total("consultCount") if totals else None,
             "receptionCount": totals.total("receptionCount") if totals else None,
             "promotedCustomers": totals.total("promotedCustomers") if totals else None,
@@ -340,7 +415,13 @@ def read_cs_manager(spec: dict[str, object]) -> dict[str, object]:
         "shop": shop,
         "period": {"startDate": start.isoformat(), "endDate": end.isoformat(), "days": days,
                    "previousStartDate": previous_start.isoformat(), "previousEndDate": previous_end.isoformat()},
-        "coverage": {"coveredDays": len(covered), "requestedDays": days, "latestDate": covered[-1] if covered else None},
+        "coverage": {
+            "coveredDays": len(covered),
+            "requestedDays": days,
+            "latestDate": covered[-1] if covered else None,
+            "storeCoverage": store_coverage,
+        },
+        "storeCoverage": store_coverage,
         "kpis": kpis,
         "daily": daily,
         "promotedVsRecommended": {

@@ -35,6 +35,8 @@ ALLOWED_SUFFIX_ROLE = {
     ".tsv": "data",
     ".yaml": "data",
     ".yml": "data",
+    ".xml": "data",
+    ".xsd": "data",
     ".xlsx": "template",
     ".docx": "template",
     ".pptx": "template",
@@ -45,7 +47,13 @@ ALLOWED_SUFFIX_ROLE = {
     ".webp": "asset",
     ".svg": "asset",
 }
-TEXT_SUFFIXES = frozenset({".md", ".txt", ".py", ".sh", ".mjs", ".js", ".json", ".csv", ".tsv", ".yaml", ".yml", ".html", ".svg"})
+SPECIAL_FILENAME_ROLE = {
+    "NOTICE": "reference",
+    "LICENSE": "reference",
+}
+TEXT_SUFFIXES = frozenset({
+    ".md", ".txt", ".py", ".sh", ".mjs", ".js", ".json", ".csv", ".tsv", ".yaml", ".yml", ".xml", ".xsd", ".html", ".svg",
+})
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,63}$")
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -101,6 +109,8 @@ def _validate_rel_path(rel: str) -> tuple[str, str, bool]:
     if any(p in FORBIDDEN_PATH_PARTS or p.startswith(".") for p in parts):
         raise AiError(f"技能包包含禁止目录或隐藏文件：{norm}", "invalid_skill_package", 400)
     suffix = Path(norm).suffix.lower()
+    if not suffix and Path(norm).name in SPECIAL_FILENAME_ROLE:
+        return norm, SPECIAL_FILENAME_ROLE[Path(norm).name], True
     if suffix not in ALLOWED_SUFFIX_ROLE:
         raise AiError(f"技能包包含不受支持的文件类型：{norm}", "invalid_skill_package", 400)
     role = "instructions" if norm == "SKILL.md" else ALLOWED_SUFFIX_ROLE[suffix]
@@ -288,22 +298,35 @@ def export_skill_zip(pkg_id_or_slug: str) -> tuple[str, bytes]:
     return f"{pkg.slug}-v{pkg.version}.zip", buf.getvalue()
 
 
-def _read_local_skill_dir(skill_dir: Path) -> dict[str, Any]:
+def _read_local_skill_dir(skill_dir: Path, *, strict: bool = False) -> dict[str, Any]:
     entries: list[dict[str, Any]] = []
     total_bytes = 0
     for path in sorted(skill_dir.rglob("*"), key=lambda p: p.relative_to(skill_dir).as_posix()):
         if path.is_dir() or path.is_symlink():
             continue
         rel_str = path.relative_to(skill_dir).as_posix()
+        rel_parts = Path(rel_str).parts
+        if any(p in FORBIDDEN_PATH_PARTS or p.startswith(".") for p in rel_parts):
+            continue
         try:
             rel_path, role, is_text = _validate_rel_path(rel_str)
         except AiError:
+            if strict:
+                raise
             continue
         data = path.read_bytes()
         if len(data) > MAX_SINGLE_FILE_BYTES:
+            if strict:
+                raise AiError(f"单文件超过 2 MiB 上限：{skill_dir.name}/{rel_path}", "payload_too_large", 413)
             continue
+        if len(entries) >= MAX_PACKAGE_FILES:
+            if strict:
+                raise AiError(f"技能包文件数超过上限（{MAX_PACKAGE_FILES}）：{skill_dir.name}", "payload_too_large", 413)
+            break
         total_bytes += len(data)
         if total_bytes > MAX_PACKAGE_TOTAL_BYTES:
+            if strict:
+                raise AiError(f"技能包总大小超过 12 MiB 上限：{skill_dir.name}", "payload_too_large", 413)
             break
         mime = mimetypes.guess_type(rel_path)[0] or ("text/plain" if is_text else "application/octet-stream")
         entries.append({
@@ -332,6 +355,25 @@ def _read_local_skill_dir(skill_dir: Path) -> dict[str, Any]:
     }
 
 
+def discover_local_skill_packages(
+    repo_root: Path | None = None,
+    *,
+    strict: bool = True,
+) -> list[dict[str, Any]]:
+    """Discover and validate all repository .agents/skills/* packages."""
+    root = (repo_root or REPO_ROOT) / ".agents" / "skills"
+    if not root.is_dir():
+        return []
+    packages: list[dict[str, Any]] = []
+    for directory in sorted(root.iterdir(), key=lambda p: p.name):
+        if not directory.is_dir() or directory.name.startswith(".") or not (directory / "SKILL.md").is_file():
+            continue
+        parsed = _read_local_skill_dir(directory, strict=strict)
+        parsed["sourceDirName"] = directory.name
+        packages.append(parsed)
+    return packages
+
+
 def sync_local_skills(
     *,
     repo_root: Path | None = None,
@@ -344,10 +386,8 @@ def sync_local_skills(
         return {"root": str(root), "found": 0, "created": 0, "updated": 0, "unchanged": 0, "items": []}
     results = []
     counts = {"created": 0, "updated": 0, "unchanged": 0}
-    for directory in sorted(root.iterdir(), key=lambda p: p.name):
-        if not directory.is_dir() or directory.name.startswith(".") or not (directory / "SKILL.md").is_file():
-            continue
-        parsed = _read_local_skill_dir(directory)
+    for parsed in discover_local_skill_packages(repo_root=repo_root, strict=True):
+        dir_name = str(parsed.get("sourceDirName") or parsed["slug"])
         if dry_run:
             existing = AiSkillPackage.objects.filter(slug=parsed["slug"]).first()
             outcome = (
@@ -361,7 +401,7 @@ def sync_local_skills(
             pkg, outcome = _upsert_package(
                 parsed,
                 source_kind="local_sync",
-                source_path=f".agents/skills/{directory.name}",
+                source_path=f".agents/skills/{dir_name}",
                 actor_email=actor_email,
                 overwrite=True,
             )

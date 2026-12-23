@@ -12,10 +12,17 @@ read_patterns = [
     path("conversations/auto-analysis", views.auto_analysis, name="customer-service-auto-analysis"),
     path("conversations/snapshots", views.snapshots, name="customer-service-snapshots"),
     path("consumers/query", views.consumers, name="customer-service-consumers"),
+    path("settings", views.shop_settings, name="customer-service-settings"),
+    path("agent-groups", views.agent_groups, name="customer-service-agent-groups"),
+    path("exclusions", views.exclusions, name="customer-service-exclusions"),
+    path("insights", views.insights, name="customer-service-insights"),
 ]
 write_patterns = [
     path("uploads", views.uploads, name="customer-service-uploads"),
     path("uploads/chunk", views.upload_chunk, name="customer-service-upload-chunk"),
+    path("settings", views.shop_settings, name="customer-service-settings-write"),
+    path("agent-groups", views.agent_groups, name="customer-service-agent-groups-write"),
+    path("exclusions", views.exclusions, name="customer-service-exclusions-write"),
 ]
 
 urlpatterns: list[object] = []

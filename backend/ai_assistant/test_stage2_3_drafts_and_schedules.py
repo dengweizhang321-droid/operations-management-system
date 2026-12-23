@@ -1,0 +1,825 @@
+"""M9 Integration Tests: Stage 2/3 Action Drafts, HMAC Cross-Domain Dispatch & Deterministic Schedules."""
+from __future__ import annotations
+
+import ast
+import base64
+import hashlib
+import io
+import json
+from datetime import datetime, timedelta, timezone as dt_timezone
+from pathlib import Path
+from unittest.mock import Mock, patch
+from zoneinfo import ZoneInfo
+
+from django.db import IntegrityError
+from django.test import RequestFactory, TestCase, override_settings
+from django.utils import timezone
+
+from customer_service import views as cs_views
+from finance import views as finance_views
+from inventory import views as inventory_views
+from inventory.models import InventoryWriteAuthority
+from market import views as market_views
+from netshop import views as netshop_views
+from netshop.models import JztAutopilotConfig, NetshopExclusion
+from workflow import autoimport_views as workflow_autoimport_views
+
+from . import (
+    action_drafts,
+    dingtalk,
+    dingtalk_schedules as schedules,
+    dingtalk_settings,
+    dingtalk_transport as platform,
+    models as m,
+    system_actions,
+    tests as ai_tests,
+)
+from .policy import AiError, canonical
+from .project_models import AiConfirmedActionDraft
+
+SHANGHAI = ZoneInfo("Asia/Shanghai")
+INTERNAL_SECRET = "m9-stage2-3-integration-hmac-secret-at-least-32-bytes"
+SCOPED_OPERATOR_SCOPE = {"warehouses": [], "channels": [], "platforms": ["京东"]}
+
+
+def _accepted_delivery(*args, before_send):
+    before_send()
+    return platform.validate_receipt({"processQueryKey": "synthetic-accepted-m9"})
+
+
+class _FakeHttpResponse:
+    def __init__(self, status: int, body_bytes: bytes) -> None:
+        self.status = status
+        self._buf = io.BytesIO(body_bytes)
+
+    def read(self, n: int = -1) -> bytes:
+        return self._buf.read(n)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+
+def _invoke_django_view(rf: RequestFactory, req, view_fn):
+    from urllib.parse import urlsplit
+    import urllib.error
+
+    parsed = urlsplit(req.full_url)
+    method = req.get_method().upper()
+    headers = {k: v for k, v in req.header_items()}
+    if method == "GET":
+        target_path = f"{parsed.path}?{parsed.query}" if parsed.query else parsed.path
+        django_req = rf.get(target_path, headers=headers)
+    else:
+        django_req = rf.post(
+            parsed.path,
+            data=req.data or b"{}",
+            content_type="application/json",
+            headers=headers,
+        )
+    resp = view_fn(django_req)
+    if resp.status_code >= 400:
+        raise urllib.error.HTTPError(
+            req.full_url,
+            resp.status_code,
+            "HTTP Error",
+            {},
+            io.BytesIO(resp.content),
+        )
+    return _FakeHttpResponse(resp.status_code, resp.content)
+
+
+def _route_to_django_view(rf: RequestFactory, view_fn):
+    """Forward urllib.request.Request directly to a real Django view with verified HMAC headers."""
+    def _opener(req, timeout=30):
+        return _invoke_django_view(rf, req, view_fn)
+
+    return _opener
+
+
+def _route_map(rf: RequestFactory, routes: dict[tuple[str, str], object]):
+    """Route `(METHOD, /api/...)` urllib requests to real Django views with full HMAC verification."""
+    from urllib.parse import urlsplit
+
+    def _opener(req, timeout=30):
+        parsed = urlsplit(req.full_url)
+        key = (req.get_method().upper(), parsed.path)
+        view_fn = routes.get(key)
+        if view_fn is None:
+            raise AssertionError(f"Unexpected HMAC route: {key} ({req.full_url})")
+        return _invoke_django_view(rf, req, view_fn)
+
+    return _opener
+
+
+@override_settings(DJANGO_PROCESS_ROLE="development", DJANGO_ENVIRONMENT="test")
+class Stage23DraftsAndHmacDispatchTests(TestCase):
+    user = ai_tests.AiDomainTests.user
+
+    def setUp(self):
+        ai_tests.AiDomainTests.setUp(self)
+        self.rf = RequestFactory()
+        self.l1_admin = self.user("boss-m9@example.invalid", "admin", None)
+        self.l2_operator = self.user("op-m9@example.invalid", "operator", None)
+        InventoryWriteAuthority.objects.update_or_create(
+            id=1,
+            defaults={
+                "status": "postgres",
+                "authority_epoch": "11111111-1111-1111-1111-111111111111",
+                "cutover_id": "m9-test-cutover",
+                "migration_verify_run_id": "inventory-apply-00000000000000000000000000000000",
+                "activated_at": timezone.now(),
+            },
+        )
+        self.env_patch = patch.dict(
+            "os.environ",
+            {
+                "TERUISI_DJANGO_INTERNAL_SECRET": INTERNAL_SECRET,
+                "TERUISI_DJANGO_FINANCE_WRITER_BASE_URL": "http://127.0.0.1:8012",
+                "TERUISI_DJANGO_INVENTORY_WRITER_BASE_URL": "http://127.0.0.1:8052",
+                "TERUISI_DJANGO_NETSHOP_WRITER_BASE_URL": "http://127.0.0.1:8022",
+            },
+        )
+        self.env_patch.start()
+        self.addCleanup(self.env_patch.stop)
+
+    def test_0104_constraint_allows_4_new_kinds_and_rejects_unknown(self):
+        for kind in (
+            "finance_workbook_import_draft",
+            "replenishment_dispatch_draft",
+            "netshop_exclusion_draft",
+            "jzt_negative_keyword_draft",
+        ):
+            row = AiConfirmedActionDraft.objects.create(
+                id=f"ck-{kind}",
+                owner_email=self.l1_admin.email,
+                action_kind=kind,
+                title=kind,
+                payload_json="{}",
+                payload_digest="a" * 64,
+            )
+            self.assertEqual(row.action_kind, kind)
+        with self.assertRaises(IntegrityError):
+            AiConfirmedActionDraft.objects.create(
+                id="ck-bad",
+                owner_email=self.l1_admin.email,
+                action_kind="unknown_future_draft_kind",
+                title="bad",
+                payload_json="{}",
+                payload_digest="a" * 64,
+            )
+
+    def test_finance_workbook_import_draft_hmac_dispatch_via_confirm_code(self):
+        raw_hash = "b" * 64
+        draft = action_drafts.create_draft(
+            {
+                "actionKind": "finance_workbook_import_draft",
+                "title": "钉盘财报导入确认：2026-10.xlsx",
+                "summary": "预检通过",
+                "sourceChannel": "dingtalk",
+                "payload": {
+                    "workbookKind": "monthly_finance",
+                    "nodeId": "node-123",
+                    "fileName": "2026-10.xlsx",
+                    "rawFileHash": raw_hash,
+                    "normalizedPayload": {"rawFileHash": raw_hash, "months": []},
+                },
+            },
+            self.l1_admin,
+        )["item"]
+        self.assertEqual(len(draft["confirmCode"]), 4)
+        self.assertTrue(all(ch in action_drafts._CONFIRM_ALPHABET for ch in draft["confirmCode"]))
+
+        # Operator cannot create L1-admin finance draft
+        with self.assertRaises(AiError) as deny:
+            action_drafts.create_draft(
+                {
+                    "actionKind": "finance_workbook_import_draft",
+                    "title": "越权财报",
+                    "payload": {
+                        "workbookKind": "monthly_finance",
+                        "nodeId": "node-1",
+                        "rawFileHash": raw_hash,
+                    },
+                },
+                self.l2_operator,
+            )
+        self.assertEqual(deny.exception.status, 403)
+
+        # Verify HMAC dispatch reaches real finance_views.drive_ingest_confirm & verify_principal succeeds
+        expected_resp = {
+            "ok": True,
+            "workbookKind": "monthly_finance",
+            "status": "imported",
+            "rawFileHash": raw_hash,
+        }
+        with patch("finance.drive_ingest.confirm_drive_import", return_value=expected_resp) as mock_confirm, \
+                patch("ai_assistant.system_actions.urllib.request.urlopen", side_effect=_route_to_django_view(self.rf, finance_views.drive_ingest_confirm)) as mock_open:
+            res = action_drafts.confirm_by_code(draft["confirmCode"], self.l1_admin)
+
+        self.assertEqual(res["item"]["status"], "executed")
+        self.assertEqual(res["item"]["receipt"]["channel"], "domain_writer_hmac")
+        self.assertEqual(res["item"]["receipt"]["result"]["status"], "imported")
+        mock_confirm.assert_called_once()
+        sent_req = mock_open.call_args.args[0]
+        self.assertEqual(sent_req.full_url, "http://127.0.0.1:8012/api/finance/drive-ingest/confirm")
+        req_headers = {k.lower(): v for k, v in sent_req.header_items()}
+        self.assertEqual(req_headers["x-teruisi-content-sha256"], hashlib.sha256(sent_req.data).hexdigest())
+        self.assertTrue(req_headers["x-teruisi-signature"].startswith("v1="))
+
+        # Idempotent replay on second confirm
+        replayed = action_drafts.confirm_by_code(draft["confirmCode"], self.l1_admin)
+        self.assertTrue(replayed["replayed"])
+        self.assertEqual(mock_confirm.call_count, 1)
+
+    def test_replenishment_dispatch_draft_hmac_dispatch_to_inventory_writer(self):
+        sha = "c" * 64
+        draft = action_drafts.create_draft(
+            {
+                "actionKind": "replenishment_dispatch_draft",
+                "title": "09:15 备货派单确认",
+                "payload": {
+                    "asOfDate": "2026-12-23",
+                    "items": [{"skuCode": "SKU-1", "productCode": "P-1", "plannedQuantity": 10}],
+                    "payloadSha256": sha,
+                    "expectedSha256": sha,
+                    "dryRun": True,
+                },
+            },
+            self.l2_operator,
+        )["item"]
+
+        mock_reply = {"ok": True, "dryRun": True, "committedCount": 1, "planIds": ["plan-1"]}
+        with patch("inventory.views.commit_confirmed_dispatch_plans", return_value=mock_reply) as mock_commit, \
+                patch("ai_assistant.system_actions.urllib.request.urlopen", side_effect=_route_to_django_view(self.rf, inventory_views.replenishment_dispatch_confirm)) as mock_open:
+            res = action_drafts.confirm_by_code(draft["confirmCode"], self.l2_operator)
+
+        self.assertEqual(res["item"]["status"], "executed")
+        self.assertEqual(res["item"]["receipt"]["result"]["committedCount"], 1)
+        self.assertEqual(mock_open.call_args.args[0].full_url, "http://127.0.0.1:8052/api/inventory/replenishment/dispatch-confirm")
+        mock_commit.assert_called_once()
+
+    def test_netshop_exclusion_draft_hmac_dispatch_and_aov_spike_rejected(self):
+        # AOV spike trigger must be rejected right at draft creation
+        with self.assertRaises(AiError) as bad:
+            action_drafts.create_draft(
+                {
+                    "actionKind": "netshop_exclusion_draft",
+                    "title": "禁止客单突刺剔除",
+                    "payload": {
+                        "platform": "京东",
+                        "shopName": "志高商用设备旗舰店",
+                        "businessDate": "2026-12-22",
+                        "codeType": "sku",
+                        "code": "1001",
+                        "triggerSource": "aov_spike",
+                    },
+                },
+                self.l1_admin,
+            )
+        self.assertEqual(bad.exception.status, 422)
+
+        draft = action_drafts.create_draft(
+            {
+                "actionKind": "netshop_exclusion_draft",
+                "title": "刷刷仓异常剔除确认",
+                "payload": {
+                    "platform": "京东",
+                    "shopName": "志高商用设备旗舰店",
+                    "businessDate": "2026-12-22",
+                    "codeType": "sku",
+                    "code": "1001",
+                    "salesDeductCents": 50000,
+                    "qtyDeduct": 2,
+                    "triggerSource": "brush_warehouse",
+                    "note": "刷刷仓测试",
+                },
+            },
+            self.l1_admin,
+        )["item"]
+
+        with patch("ai_assistant.system_actions.urllib.request.urlopen", side_effect=_route_to_django_view(self.rf, netshop_views.exclusions_confirm)) as mock_open:
+            res = action_drafts.confirm_by_code(draft["confirmCode"], self.l1_admin)
+
+        self.assertEqual(res["item"]["status"], "executed")
+        self.assertEqual(res["item"]["receipt"]["result"]["status"], "applied")
+        self.assertEqual(mock_open.call_args.args[0].full_url, "http://127.0.0.1:8022/api/netshop/exclusions/confirm")
+        excl = NetshopExclusion.objects.get(draft_id=draft["id"])
+        self.assertEqual(excl.status, "applied")
+        self.assertEqual(excl.sales_deduct_cents, 50000)
+
+    def test_jzt_negative_keyword_draft_hmac_dispatch_and_tamper_rejected(self):
+        JztAutopilotConfig.objects.create(
+            shop_name="志高商用设备旗舰店",
+            account_id="acc-701455",
+            dry_run=True,
+            enabled=True,
+        )
+        draft = action_drafts.create_draft(
+            {
+                "actionKind": "jzt_negative_keyword_draft",
+                "title": "京准通否词工单：志高商用设备旗舰店",
+                "payload": {
+                    "action": "confirm_negative_draft",
+                    "shopName": "志高商用设备旗舰店",
+                    "items": [
+                        {
+                            "campaign_id": "cmp-1",
+                            "adgroup_id": "ag-1",
+                            "words": [{"word": "家用迷你小配件", "match": "exact"}],
+                            "reason": "成熟期0单",
+                        }
+                    ],
+                },
+            },
+            self.l1_admin,
+        )["item"]
+
+        # Tampering payload_json in DB must fail SHA-256 verification before dispatch
+        AiConfirmedActionDraft.objects.filter(pk=draft["id"]).update(
+            payload_json=canonical({"action": "reset_fuse", "shopName": "志高商用设备旗舰店"})
+        )
+        with self.assertRaises(AiError) as tampered:
+            action_drafts.confirm_by_code(draft["confirmCode"], self.l1_admin)
+        self.assertEqual(tampered.exception.code, "digest_mismatch")
+
+        # Restore valid payload and confirm via mocked netshop jzt_confirm
+        AiConfirmedActionDraft.objects.filter(pk=draft["id"]).update(
+            payload_json=canonical(draft["payload"])
+        )
+        mock_jzt_reply = {"ok": True, "action": "confirm_negative_draft", "status": "open"}
+        with patch("netshop.jzt_autopilot.confirm_jzt_action", return_value=mock_jzt_reply) as mock_jzt, \
+                patch("ai_assistant.system_actions.urllib.request.urlopen", side_effect=_route_to_django_view(self.rf, netshop_views.jzt_confirm)) as mock_open:
+            res = action_drafts.confirm_by_code(draft["confirmCode"], self.l1_admin)
+
+        self.assertEqual(res["item"]["status"], "executed")
+        self.assertEqual(res["item"]["receipt"]["result"]["status"], "open")
+        self.assertEqual(mock_open.call_args.args[0].full_url, "http://127.0.0.1:8022/api/netshop/jzt/confirm")
+        mock_jzt.assert_called_once()
+
+    def test_scoped_operator_rejected_and_confirm_code_prioritizes_active_draft(self):
+        scoped_op = self.user("scoped-op@example.invalid", "operator", SCOPED_OPERATOR_SCOPE)
+        excl_payload = {
+            "platform": "京东",
+            "shopName": "志高商用设备旗舰店",
+            "businessDate": "2026-12-22",
+            "codeType": "sku",
+            "code": "1001",
+            "salesDeductCents": 1000,
+            "qtyDeduct": 1,
+            "triggerSource": "brush_warehouse",
+        }
+        jzt_payload = {
+            "action": "confirm_negative_draft",
+            "shopName": "志高商用设备旗舰店",
+            "items": [{"campaign_id": "c1", "adgroup_id": "a1", "words": [{"word": "玩具", "match": "exact"}]}],
+        }
+        disp_payload = {
+            "asOfDate": "2026-12-23",
+            "items": [{"skuCode": "SKU-1", "productCode": "P-1", "plannedQuantity": 5}],
+            "payloadSha256": "d" * 64,
+            "expectedSha256": "d" * 64,
+            "dryRun": True,
+        }
+
+        for kind, title, payload in (
+            ("netshop_exclusion_draft", "越权剔除", excl_payload),
+            ("jzt_negative_keyword_draft", "越权否词", jzt_payload),
+            ("replenishment_dispatch_draft", "越权派单", disp_payload),
+        ):
+            with self.assertRaises(AiError) as deny_create:
+                action_drafts.create_draft(
+                    {"actionKind": kind, "title": title, "payload": payload},
+                    scoped_op,
+                )
+            self.assertEqual(deny_create.exception.status, 403)
+
+            with self.assertRaises(AiError) as deny_dispatch:
+                system_actions.dispatch_confirmed_domain_action(
+                    kind,
+                    payload,
+                    "a" * 64,
+                    scoped_op,
+                    draft_id="draft-scoped",
+                )
+            self.assertEqual(deny_dispatch.exception.status, 403)
+
+        # Direct system_actions entrypoints reject scoped operator before any HTTP call
+        with self.assertRaises(AiError) as deny_jzt:
+            system_actions.run_jzt_patrol({"asOf": "2026-12-23"}, scoped_op)
+        self.assertEqual(deny_jzt.exception.status, 403)
+
+        with self.assertRaises(AiError) as deny_inv:
+            system_actions.fetch_replenishment_summary({"asOfDate": "2026-12-23"}, scoped_op)
+        self.assertEqual(deny_inv.exception.status, 403)
+
+        with self.assertRaises(AiError) as deny_weekly:
+            system_actions.run_netshop_weekly_report({}, scoped_op)
+        self.assertEqual(deny_weekly.exception.status, 403)
+
+        # confirm_by_code / reject_by_code must prioritize status="draft" over older non-draft row with same code
+        active_draft = action_drafts.create_draft(
+            {"actionKind": "netshop_exclusion_draft", "title": "新活跃草稿", "payload": excl_payload},
+            self.l1_admin,
+        )["item"]
+        shared_code = active_draft["confirmCode"]
+        now = timezone.now()
+        # Insert an executed row with a NEWER created_at sharing the same code to verify status="draft" priority
+        AiConfirmedActionDraft.objects.create(
+            id="older-executed-same-code",
+            owner_email=self.l1_admin.email.lower(),
+            action_kind="netshop_exclusion_draft",
+            title="已执行旧单",
+            payload_json=canonical(excl_payload),
+            payload_digest="e" * 64,
+            confirm_code=shared_code,
+            status="executed",
+            created_at=now + timedelta(seconds=5),
+            updated_at=now + timedelta(seconds=5),
+        )
+        rejected = action_drafts.reject_by_code(shared_code, self.l1_admin, reason="优先命中活跃草稿")
+        self.assertEqual(rejected["item"]["id"], active_draft["id"])
+        self.assertEqual(rejected["item"]["status"], "rejected")
+
+        # Now active draft is gone; looking up the code falls back to the remaining non-draft row cleanly
+        replayed = action_drafts.confirm_by_code(shared_code, self.l1_admin)
+        self.assertEqual(replayed["item"]["id"], "older-executed-same-code")
+        self.assertTrue(replayed["replayed"])
+
+
+@override_settings(DJANGO_PROCESS_ROLE="development", DJANGO_ENVIRONMENT="test")
+class Stage23DeterministicSchedulesTests(TestCase):
+    user = ai_tests.AiDomainTests.user
+
+    def setUp(self):
+        ai_tests.AiDomainTests.setUp(self)
+        self.rf = RequestFactory()
+        self.l1_admin = self.user("sched-admin@example.invalid", "admin", None)
+        InventoryWriteAuthority.objects.update_or_create(
+            id=1,
+            defaults={
+                "status": "postgres",
+                "authority_epoch": "11111111-1111-1111-1111-111111111111",
+                "cutover_id": "m9-test-cutover",
+                "migration_verify_run_id": "inventory-apply-00000000000000000000000000000000",
+                "activated_at": timezone.now(),
+            },
+        )
+        self.config = {
+            "version": 1,
+            "enabled": True,
+            "profile": "corp:operator",
+            "corpId": "corp",
+            "unifiedAppId": "app",
+            "robotCode": "robot",
+            "robotName": "志高助手",
+            "groups": [{"id": "group", "name": "运营群"}],
+            "bindings": [
+                {"senderId": "boss", "ownerEmail": self.l1_admin.email, "role": "admin", "scope": None},
+            ],
+        }
+        dingtalk_settings.initialize(self.config)
+        self.env_patch = patch.dict(
+            "os.environ",
+            {
+                "TERUISI_DJANGO_INTERNAL_SECRET": INTERNAL_SECRET,
+                "TERUISI_DJANGO_WORKFLOW_WRITER_BASE_URL": "http://127.0.0.1:8062",
+                "TERUISI_DJANGO_MARKET_READER_BASE_URL": "http://127.0.0.1:8031",
+                "TERUISI_DJANGO_CUSTOMER_SERVICE_READER_BASE_URL": "http://127.0.0.1:8071",
+                "TERUISI_DJANGO_FINANCE_WRITER_BASE_URL": "http://127.0.0.1:8012",
+                "TERUISI_DJANGO_INVENTORY_WRITER_BASE_URL": "http://127.0.0.1:8052",
+                "TERUISI_DJANGO_NETSHOP_WRITER_BASE_URL": "http://127.0.0.1:8022",
+            },
+        )
+        self.env_patch.start()
+        self.addCleanup(self.env_patch.stop)
+
+    def _create_and_queue(self, mode: str, *, hour: int = 9, minute: int = 0):
+        item = schedules.save(
+            {
+                "name": f"任务-{mode}",
+                "prompt": f"执行 {mode}",
+                "executionMode": mode,
+                "cadence": "daily",
+                "hour": hour,
+                "minute": minute,
+                "day": 1,
+                "targetType": "group",
+                "targetId": "group",
+                "senderId": "boss",
+                "enabled": True,
+            },
+            self.l1_admin,
+        )["item"]
+        queued = schedules.run_now({"id": item["id"], "expectedVersion": item["version"]}, self.l1_admin)
+        return item, queued
+
+    def test_save_rejects_invalid_execution_mode_and_accepts_all_9_modes(self):
+        with self.assertRaises(AiError):
+            schedules.save(
+                {
+                    "name": "非法模式",
+                    "prompt": "x",
+                    "executionMode": "unknown_mode",
+                    "cadence": "daily",
+                    "hour": 9,
+                    "minute": 0,
+                    "day": 1,
+                    "targetType": "group",
+                    "targetId": "group",
+                    "senderId": "boss",
+                    "enabled": True,
+                },
+                self.l1_admin,
+            )
+        for idx, mode in enumerate(schedules.DETERMINISTIC_EXECUTION_MODES):
+            item = schedules.save(
+                {
+                    "name": f"模式-{idx}",
+                    "prompt": f"提示-{mode}",
+                    "executionMode": mode,
+                    "cadence": "daily",
+                    "hour": 8,
+                    "minute": idx,
+                    "day": 1,
+                    "targetType": "group",
+                    "targetId": "group",
+                    "senderId": "boss",
+                    "enabled": False,
+                },
+                self.l1_admin,
+            )["item"]
+            self.assertEqual(item["executionMode"], mode)
+
+    def test_no_in_process_cross_domain_imports_in_schedules_or_actions(self):
+        forbidden_roots = {"workflow", "market", "netshop", "customer_service", "finance", "inventory"}
+        base_dir = Path(__file__).resolve().parent
+        for fname in ("dingtalk_schedules.py", "system_actions.py"):
+            tree = ast.parse((base_dir / fname).read_text(encoding="utf-8"), filename=fname)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        self.assertNotIn(alias.name.split(".")[0], forbidden_roots, f"{fname} imports {alias.name}")
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    self.assertNotIn(node.module.split(".")[0], forbidden_roots, f"{fname} imports from {node.module}")
+
+    def test_ops_gap_jackyun_links_and_benchmark_sentinel(self):
+        reader = lambda: dingtalk_settings.effective(self.config)
+        routes = {
+            ("POST", "/api/workflow/ops-checks/gap"): workflow_autoimport_views.ops_checks_gap,
+            ("POST", "/api/workflow/ops-checks/jackyun-links"): workflow_autoimport_views.ops_checks_jackyun_links,
+            ("GET", "/api/market/benchmark-groups"): market_views.benchmark_groups,
+        }
+
+        # 1) ops_daily_gap_reconcile via HMAC HTTP: no alerts -> denied/schedule_no_alerts, then gap -> sent
+        _, q1 = self._create_and_queue("ops_daily_gap_reconcile", hour=12, minute=30)
+        sender = Mock(side_effect=_accepted_delivery)
+        with patch("workflow.autoimport_daily_gap.run_daily_gap_reconcile", return_value={"date": "2026-12-23", "status": "ok_no_gap", "shouldNotify": False, "gapDigest": "ok", "counts": {"missing": 0}, "digestText": ""}), \
+                patch("ai_assistant.system_actions.urllib.request.urlopen", side_effect=_route_map(self.rf, routes)) as mock_open:
+            schedules.step(reader, sender)
+        sender.assert_not_called()
+        self.assertEqual(mock_open.call_args.args[0].full_url, "http://127.0.0.1:8062/api/workflow/ops-checks/gap")
+        self.assertEqual(m.AiDingTalkScheduleRun.objects.get(pk=q1["id"]).error_code, "schedule_no_alerts")
+
+        _, q2 = self._create_and_queue("ops_daily_gap_reconcile", hour=12, minute=31)
+        with patch("workflow.autoimport_daily_gap.run_daily_gap_reconcile", return_value={"date": "2026-12-23", "status": "gaps_found", "shouldNotify": True, "gapDigest": "abc123", "counts": {"missing": 1}, "digestText": "【12:30 自动导入日对账】真缺失 1 项"}), \
+                patch("ai_assistant.system_actions.urllib.request.urlopen", side_effect=_route_map(self.rf, routes)):
+            schedules.step(reader, sender)
+        self.assertEqual(m.AiDingTalkScheduleRun.objects.get(pk=q2["id"]).status, "sent")
+        self.assertIn("真缺失", sender.call_args.args[1])
+
+        # 2) ops_jackyun_link_check via HMAC HTTP
+        _, q3 = self._create_and_queue("ops_jackyun_link_check", hour=0, minute=10)
+        sender.reset_mock()
+        with patch("workflow.autoimport_daily_gap.run_jackyun_post_import_link_check", return_value={"date": "2026-12-23", "status": "issues_found", "shouldNotify": True, "digestHash": "def456", "counts": {"unmappedErpCodes": 2}, "digestText": "【00:10 吉客云入库后跨表断链核查】未映射 2"}), \
+                patch("ai_assistant.system_actions.urllib.request.urlopen", side_effect=_route_map(self.rf, routes)) as mock_open:
+            schedules.step(reader, sender)
+        self.assertEqual(mock_open.call_args.args[0].full_url, "http://127.0.0.1:8062/api/workflow/ops-checks/jackyun-links")
+        self.assertEqual(m.AiDingTalkScheduleRun.objects.get(pk=q3["id"]).status, "sent")
+        self.assertIn("跨表断链", sender.call_args.args[1])
+
+        # 3) market_benchmark_sentinel via HMAC GET HTTP
+        _, q4 = self._create_and_queue("market_benchmark_sentinel", hour=10, minute=50)
+        sender.reset_mock()
+        with patch("market.benchmarks.run_benchmark_anomaly_sentinel", return_value={"status": "ok", "asOfDate": "2026-12-23", "groupsScanned": 1, "anomalyCount": 1, "digest": "【市场对标哨兵】价格异动 1 条"}), \
+                patch("ai_assistant.system_actions.urllib.request.urlopen", side_effect=_route_map(self.rf, routes)) as mock_open:
+            schedules.step(reader, sender)
+        self.assertEqual(mock_open.call_args.args[0].full_url, "http://127.0.0.1:8031/api/market/benchmark-groups?action=sentinel")
+        self.assertEqual(mock_open.call_args.args[0].get_method(), "GET")
+        self.assertEqual(m.AiDingTalkScheduleRun.objects.get(pk=q4["id"]).status, "sent")
+        self.assertIn("价格异动", sender.call_args.args[1])
+
+    def test_daily_sales_report_wait_retry_and_png_delivery(self):
+        reader = lambda: dingtalk_settings.effective(self.config)
+        routes = {("POST", "/api/workflow/reports/daily-sales"): workflow_autoimport_views.reports_daily_sales}
+        item, q_wait = self._create_and_queue("daily_sales_report", hour=11, minute=0)
+        sender = Mock(side_effect=_accepted_delivery)
+        media_sender = Mock(side_effect=_accepted_delivery)
+
+        fixed_now = datetime(2026, 12, 23, 11, 0, tzinfo=SHANGHAI).astimezone(dt_timezone.utc)
+        wait_res = {
+            "status": "waiting",
+            "date": "2026-12-22",
+            "completeness": {"jackyun": "ok", "trade_summary": "missing", "jzt": "ok", "alimama_report": "ok"},
+            "missingSources": ["trade_summary"],
+            "readiness": {"deadline": "12:30", "missingLabels": ["京东商智·交易概况"]},
+        }
+        with patch.object(schedules.timezone, "now", return_value=fixed_now), \
+                patch("workflow.daily_sales_report.run_daily_sales_report", return_value=wait_res), \
+                patch("ai_assistant.system_actions.urllib.request.urlopen", side_effect=_route_map(self.rf, routes)) as mock_open:
+            schedules.step(reader, sender, media_sender)
+
+        media_sender.assert_not_called()
+        self.assertEqual(mock_open.call_args.args[0].full_url, "http://127.0.0.1:8062/api/workflow/reports/daily-sales")
+        run_wait = m.AiDingTalkScheduleRun.objects.get(pk=q_wait["id"])
+        self.assertEqual((run_wait.status, run_wait.error_code), ("denied", "waiting_completeness"))
+        sched = m.AiDingTalkSchedule.objects.get(pk=item["id"])
+        self.assertEqual(sched.next_run_at, fixed_now + timedelta(minutes=15))
+
+        # Now data is ready -> endpoint encodes png -> pngBase64 -> dingtalk_schedules decodes -> media_sender receives bytes
+        _, q_ready = self._create_and_queue("daily_sales_report", hour=11, minute=15)
+        raw_png = b"\x89PNG\r\n\x1a\n" + b"0" * 64
+        ready_res = {
+            "status": "ready",
+            "date": "2026-12-22",
+            "completeness": {"jackyun": "ok", "trade_summary": "ok", "jzt": "ok", "alimama_report": "ok"},
+            "missingSources": [],
+            "readiness": {"deadline": "12:30", "missingLabels": []},
+            "png": raw_png,
+        }
+        with patch("workflow.daily_sales_report.run_daily_sales_report", return_value=ready_res), \
+                patch("ai_assistant.system_actions.urllib.request.urlopen", side_effect=_route_map(self.rf, routes)):
+            schedules.step(reader, sender, media_sender)
+
+        self.assertEqual(m.AiDingTalkScheduleRun.objects.get(pk=q_ready["id"]).status, "sent")
+        media_sender.assert_called_once()
+        self.assertEqual(media_sender.call_args.args[1], raw_png)
+        self.assertEqual(media_sender.call_args.args[2], "销售额日报-2026-12-22.png")
+        self.assertEqual(media_sender.call_args.args[3], "image")
+
+    def test_netshop_weekly_report_and_cs_weekly_insights(self):
+        reader = lambda: dingtalk_settings.effective(self.config)
+        sender = Mock(side_effect=_accepted_delivery)
+        routes = {
+            ("POST", "/api/netshop/weekly-report/archive"): netshop_views.weekly_report_archive,
+            ("GET", "/api/customer-service/insights"): cs_views.insights,
+        }
+
+        _, q1 = self._create_and_queue("netshop_weekly_report", hour=9, minute=30)
+        with patch("netshop.weekly_report.archive_monday_weekly_report", return_value={
+            "status": "archived",
+            "filename": "汇总-网店周会数据报表20261221.xlsx",
+            "sizeBytes": 12345,
+            "sha256": "d" * 64,
+            "meta": {"scopeLabel": "汇总(4家店)", "endDate": "2026-12-21", "weeks": 12},
+        }), patch("ai_assistant.system_actions.urllib.request.urlopen", side_effect=_route_map(self.rf, routes)) as mock_open:
+            schedules.step(reader, sender)
+        self.assertEqual(mock_open.call_args.args[0].full_url, "http://127.0.0.1:8022/api/netshop/weekly-report/archive")
+        self.assertEqual(m.AiDingTalkScheduleRun.objects.get(pk=q1["id"]).status, "sent")
+        self.assertIn("网店周会 Excel 归档", sender.call_args.args[1])
+
+        _, q2 = self._create_and_queue("cs_weekly_insights", hour=9, minute=40)
+        sender.reset_mock()
+        with patch("customer_service.metrics_insights.generate_weekly_cs_insights", return_value={
+            "weekStart": "2026-12-15",
+            "weekEnd": "2026-12-21",
+            "excludedCount": 2,
+            "summary": {"sessions": 50},
+            "markdown": "### 《24h 慢响应与未转化高频问题榜》\n- 有效会话：50 通",
+        }), patch("ai_assistant.system_actions.urllib.request.urlopen", side_effect=_route_map(self.rf, routes)) as mock_open:
+            schedules.step(reader, sender)
+        self.assertEqual(mock_open.call_args.args[0].full_url, "http://127.0.0.1:8071/api/customer-service/insights?weeklyDigest=1")
+        self.assertEqual(mock_open.call_args.args[0].get_method(), "GET")
+        self.assertEqual(m.AiDingTalkScheduleRun.objects.get(pk=q2["id"]).status, "sent")
+        self.assertIn("24h 慢响应", sender.call_args.args[1])
+
+    def test_finance_drive_poll_and_inventory_summary_create_confirm_drafts(self):
+        reader = lambda: dingtalk_settings.effective(self.config)
+        sender = Mock(side_effect=_accepted_delivery)
+        routes = {
+            ("POST", "/api/finance/drive-ingest/poll"): finance_views.drive_ingest_poll,
+            ("POST", "/api/inventory/replenishment/summary"): inventory_views.replenishment_summary_view,
+        }
+
+        raw_hash = "e" * 64
+        _, q_fin = self._create_and_queue("finance_drive_poll", hour=10, minute=0)
+        poll_resp = {
+            "ok": True,
+            "polledCount": 1,
+            "skippedSeenCount": 0,
+            "drafts": [
+                {
+                    "title": "钉盘财报导入确认：11月财报.xlsx",
+                    "summary": "预检通过：11月财报",
+                    "fileName": "11月财报.xlsx",
+                    "payload": {
+                        "workbookKind": "monthly_finance",
+                        "nodeId": "node-99",
+                        "fileName": "11月财报.xlsx",
+                        "rawFileHash": raw_hash,
+                        "normalizedPayload": {"rawFileHash": raw_hash, "months": []},
+                    },
+                }
+            ],
+            "rejectedFiles": [],
+        }
+        with patch("finance.drive_ingest.poll_drive_folder", return_value=poll_resp), \
+                patch("ai_assistant.system_actions.urllib.request.urlopen", side_effect=_route_map(self.rf, routes)) as mock_open:
+            schedules.step(reader, sender)
+        self.assertEqual(mock_open.call_args.args[0].full_url, "http://127.0.0.1:8012/api/finance/drive-ingest/poll")
+        self.assertEqual(m.AiDingTalkScheduleRun.objects.get(pk=q_fin["id"]).status, "sent")
+        fin_draft = AiConfirmedActionDraft.objects.get(action_kind="finance_workbook_import_draft")
+        self.assertIn(f"确认 {fin_draft.confirm_code}", sender.call_args.args[1])
+
+        # Inventory 09:15 summary via HMAC POST creates replenishment_dispatch_draft
+        _, q_inv = self._create_and_queue("inventory_replenishment_summary", hour=9, minute=15)
+        sender.reset_mock()
+        inv_summary = {
+            "ok": True,
+            "locked": False,
+            "canDispatch": True,
+            "asOfDate": "2026-12-23",
+            "items": [{"skuCode": "SKU-9", "productCode": "P-9", "plannedQuantity": 20}],
+            "totals": {"skuCount": 1, "totalPlannedQuantity": 20},
+            "summaryText": "09:15 自营全仓备货汇总：拟备货 1 个 SKU、共 20 件。",
+            "payloadSha256": "f" * 64,
+        }
+        with patch("inventory.views.build_0915_replenishment_summary", return_value=inv_summary), \
+                patch("ai_assistant.system_actions.urllib.request.urlopen", side_effect=_route_map(self.rf, routes)) as mock_open:
+            schedules.step(reader, sender)
+        self.assertEqual(mock_open.call_args.args[0].full_url, "http://127.0.0.1:8052/api/inventory/replenishment/summary")
+        self.assertEqual(m.AiDingTalkScheduleRun.objects.get(pk=q_inv["id"]).status, "sent")
+        inv_draft = AiConfirmedActionDraft.objects.get(action_kind="replenishment_dispatch_draft")
+        self.assertIn(f"确认 {inv_draft.confirm_code}", sender.call_args.args[1])
+
+    def test_jzt_daily_patrol_shadow_vs_pending_confirm(self):
+        reader = lambda: dingtalk_settings.effective(self.config)
+        sender = Mock(side_effect=_accepted_delivery)
+        routes = {("POST", "/api/netshop/jzt/patrol"): netshop_views.jzt_patrol}
+
+        # Shadow mode via HMAC POST: must NOT create jzt_negative_keyword_draft
+        _, q_shadow = self._create_and_queue("jzt_daily_patrol", hour=10, minute=30)
+        shadow_res = {
+            "ok": True,
+            "patrolDate": "2026-12-23",
+            "runCount": 1,
+            "runs": [
+                {
+                    "shopName": "志高商用设备旗舰店",
+                    "dryRun": True,
+                    "status": "shadow_logged",
+                    "matureRoi": {"maturedRoi": 2.45},
+                    "fuse": {"fused": False},
+                    "blockedProtectedTerms": [{"word": "商用净水器"}],
+                    "negativeDraft": {
+                        "title": "影子草稿不应转实盘",
+                        "summary": "shadow",
+                        "payload": {"shopName": "志高商用设备旗舰店", "ticketIds": [1]},
+                    },
+                }
+            ],
+        }
+        with patch("netshop.jzt_autopilot.run_daily_patrol", return_value=shadow_res), \
+                patch("ai_assistant.system_actions.urllib.request.urlopen", side_effect=_route_map(self.rf, routes)) as mock_open:
+            schedules.step(reader, sender)
+        self.assertEqual(mock_open.call_args.args[0].full_url, "http://127.0.0.1:8022/api/netshop/jzt/patrol")
+        self.assertEqual(m.AiDingTalkScheduleRun.objects.get(pk=q_shadow["id"]).status, "sent")
+        self.assertEqual(AiConfirmedActionDraft.objects.filter(action_kind="jzt_negative_keyword_draft").count(), 0)
+        self.assertIn("影子模式", sender.call_args.args[1])
+
+        # Live mode via HMAC POST (dryRun=False, status="pending_confirm"): creates jzt_negative_keyword_draft
+        _, q_live = self._create_and_queue("jzt_daily_patrol", hour=10, minute=35)
+        sender.reset_mock()
+        live_res = {
+            "ok": True,
+            "patrolDate": "2026-12-23",
+            "runCount": 1,
+            "runs": [
+                {
+                    "shopName": "志高商用设备旗舰店",
+                    "dryRun": False,
+                    "status": "pending_confirm",
+                    "matureRoi": {"maturedRoi": 2.80},
+                    "fuse": {"fused": False},
+                    "blockedProtectedTerms": [],
+                    "negativeDraft": {
+                        "title": "京准通否词工单草稿 · 志高商用设备旗舰店",
+                        "summary": "拟添加 1 个否定词",
+                        "payload": {
+                            "shopName": "志高商用设备旗舰店",
+                            "ticketIds": [42],
+                            "items": [{"campaign_id": "c1", "adgroup_id": "a1", "words": [{"word": "玩具", "match": "exact"}]}],
+                        },
+                    },
+                }
+            ],
+        }
+        with patch("netshop.jzt_autopilot.run_daily_patrol", return_value=live_res), \
+                patch("ai_assistant.system_actions.urllib.request.urlopen", side_effect=_route_map(self.rf, routes)) as mock_open:
+            schedules.step(reader, sender)
+        self.assertEqual(mock_open.call_args.args[0].full_url, "http://127.0.0.1:8022/api/netshop/jzt/patrol")
+        self.assertEqual(m.AiDingTalkScheduleRun.objects.get(pk=q_live["id"]).status, "sent")
+        jzt_draft = AiConfirmedActionDraft.objects.get(action_kind="jzt_negative_keyword_draft")
+        self.assertIn(f"确认 {jzt_draft.confirm_code}", sender.call_args.args[1])

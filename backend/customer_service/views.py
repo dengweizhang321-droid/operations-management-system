@@ -17,6 +17,18 @@ from sales.auth import Principal, PrincipalEnvelopeError, verify_principal
 
 from .errors import CustomerServiceApiError
 from .import_service import import_customer_service, list_import_batches, record_edge_rejection
+from .metrics_insights import (
+    build_weekly_slow_and_unconverted_insights,
+    create_exclusion,
+    delete_agent_group,
+    delete_exclusion,
+    generate_weekly_cs_insights,
+    list_agent_groups,
+    list_exclusions,
+    list_settings,
+    upsert_agent_group,
+    upsert_setting,
+)
 from .query import (
     auto_analysis_candidates,
     customer_search,
@@ -327,3 +339,133 @@ def upload_chunk(request: HttpRequest) -> HttpResponse:
         return _replay_write(request, principal, lambda: ({"ok": True, **receive_chunk(upload_id, index, request.body, principal.email.strip().lower())}, 200))
     except Exception as error:
         return _error(error, "客服分片上传失败", import_shape=True)
+
+
+@require_http_methods(["GET", "POST", "PUT"])
+def shop_settings(request: HttpRequest) -> JsonResponse:
+    try:
+        if request.method == "GET":
+            _require_process("customer_service_reader")
+            _principal(request, {"viewer", "analyst", "operator", "admin"})
+            _unknown(request, {"shopName"}, "店铺客服配置")
+            shop_name = _one(request, "shopName")
+            payload, revision = _consistent_read(lambda: list_settings(shop_name=shop_name))
+            return _json(payload, revision=revision)
+        _require_process("customer_service_writer")
+        principal = _principal(request, {"admin"})
+        body = _body(request)
+        return _replay_write(
+            request,
+            principal,
+            lambda: ({"ok": True, **upsert_setting(body, principal.email.strip().lower())}, 200),
+        )
+    except Exception as error:
+        return _error(error, "店铺客服配置请求失败")
+
+
+@require_http_methods(["GET", "POST", "PUT", "DELETE"])
+def agent_groups(request: HttpRequest) -> JsonResponse:
+    try:
+        if request.method == "GET":
+            _require_process("customer_service_reader")
+            _principal(request, {"viewer", "analyst", "operator", "admin"})
+            _unknown(request, {"shopName", "groupType"}, "客服分组配置")
+            shop_name = _one(request, "shopName")
+            group_type = _one(request, "groupType")
+            payload, revision = _consistent_read(
+                lambda: list_agent_groups(shop_name=shop_name, group_type=group_type)
+            )
+            return _json(payload, revision=revision)
+        _require_process("customer_service_writer")
+        principal = _principal(request, {"admin"})
+        body = _body(request)
+        if request.method == "DELETE":
+            return _replay_write(
+                request,
+                principal,
+                lambda: ({"ok": True, **delete_agent_group(body)}, 200),
+            )
+        return _replay_write(
+            request,
+            principal,
+            lambda: ({"ok": True, **upsert_agent_group(body, principal.email.strip().lower())}, 200),
+        )
+    except Exception as error:
+        return _error(error, "客服分组配置请求失败")
+
+
+@require_http_methods(["GET", "POST", "DELETE"])
+def exclusions(request: HttpRequest) -> JsonResponse:
+    try:
+        if request.method == "GET":
+            _require_process("customer_service_reader")
+            _principal(request, {"viewer", "analyst", "operator", "admin"})
+            _unknown(request, {"shopName", "reason"}, "客服排除账号列表")
+            shop_name = _one(request, "shopName")
+            reason = _one(request, "reason")
+            payload, revision = _consistent_read(
+                lambda: list_exclusions(shop_name=shop_name, reason=reason)
+            )
+            return _json(payload, revision=revision)
+        _require_process("customer_service_writer")
+        principal = _principal(request, {"admin"})
+        body = _body(request)
+        if request.method == "DELETE":
+            return _replay_write(
+                request,
+                principal,
+                lambda: ({"ok": True, **delete_exclusion(body)}, 200),
+            )
+        return _replay_write(
+            request,
+            principal,
+            lambda: ({"ok": True, **create_exclusion(body, principal.email.strip().lower())}, 201),
+        )
+    except Exception as error:
+        return _error(error, "客服排除账号请求失败")
+
+
+@require_GET
+def insights(request: HttpRequest) -> JsonResponse:
+    try:
+        _require_process("customer_service_reader")
+        _principal(request, {"viewer", "analyst", "operator", "admin"})
+        _unknown(
+            request,
+            {"shopName", "startDate", "endDate", "recalculate", "topLimit", "weeklyDigest", "action"},
+            "客服洞察",
+        )
+        shop_name = _one(request, "shopName")
+        start_date = _one(request, "startDate")
+        end_date = _one(request, "endDate")
+        recalc_raw = _one(request, "recalculate")
+        if recalc_raw not in {None, "true", "false"}:
+            raise CustomerServiceApiError("recalculate 必须是 true 或 false")
+        weekly_digest = _one(request, "weeklyDigest")
+        if weekly_digest not in {None, "0", "1"}:
+            raise CustomerServiceApiError("weeklyDigest 必须是 0 或 1")
+        action = _one(request, "action")
+        if action not in {None, "weekly_digest"}:
+            raise CustomerServiceApiError("action 超出允许范围")
+        top_limit = _positive(_one(request, "topLimit"), 20, "topLimit", 100)
+
+        def _load():
+            if (weekly_digest == "1" or action == "weekly_digest") and not start_date:
+                return generate_weekly_cs_insights(
+                    shop_name=shop_name,
+                    end_date=end_date,
+                    recalculate=recalc_raw != "false",
+                    top_limit=top_limit,
+                )
+            return build_weekly_slow_and_unconverted_insights(
+                shop_name=shop_name,
+                start_date=start_date,
+                end_date=end_date,
+                recalculate=recalc_raw != "false",
+                top_limit=top_limit,
+            )
+
+        payload, revision = _consistent_read(_load)
+        return _json(payload, revision=revision)
+    except Exception as error:
+        return _error(error, "读取客服洞察失败")

@@ -30,6 +30,15 @@ description: 对店铺推广做深度诊断与规划：近30天或本月推广�
 - 推广缺日不当作 0 消耗，也不按日均外推。
 - 财报“推广费用”与推广后台花费可能不同，需要时都列。
 - 消费券按漏斗看（手册第七节），重点查券门槛与主力件单价是否匹配。
+- **同一笔推广费多源不相加**：京准通直连与人工导入明细是同一笔钱，只取主口径不相加；成交额归因参数不同也不互相校验。
+- **ROI 必须先汇总再相除**：ROI = Σ成交额 ÷ Σ花费，严禁对各计划 ROI 求平均；大盘汇总混有全店推广（按店归因）与快车（按物料归因），需拆产品线/计划对比。
+- **智能投放与参数波动诊断**：针对近 30 天“智能出价/智能推广”托管波动，重点核查计划维度的日花费稳定性、出价/CPC 稳定性与转化稳定性，结合 B 端（企业购）与旺季窗口给出有证据支撑的试点调整建议（只出建议，不触发出价/预算写接口）。
+
+## 系统取数与复盘参考
+
+- 优先调用 `get_netshop_promotion_insights`（`overview`/`rankings`/`list`）、`get_netshop_promotion_object_detail`、`get_jd_promotion_diagnostic`（单店 1–31 天计划/商品/关键词/搜索词证据）、`get_netshop_insights_context`、`get_netshop_performance`；关联店铺销售与商品时配合 `get_sales_category_analysis`、`get_netshop_erp_comparison`、`get_market_overview`。
+- 批量数据集导出与口径核对使用 `describe_system_datasets`、`start_pi_dataset_export` / `get_pi_dataset_export`（或 `request_codex_dataset`、`run_pandas_analysis`）、`search_system_knowledge`。
+- 推广 ROI 复盘完整结构与近 30 天诊断口径详参：`references/promo-roi-report.md`。
 
 ## 交付前自检
 

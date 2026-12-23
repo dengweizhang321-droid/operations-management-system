@@ -22,6 +22,7 @@ from .import_service import import_finance_payload, list_import_batches
 from .models import FinanceDataRevision, FinanceWriteRequestReceipt
 from .annual_progress import annual_progress, validate_year
 from . import business_evidence_page as evidence_page
+from . import drive_ingest
 from . import raw_workbook_attestation_v2 as workbook_attestation
 from .target_service import delete_target, import_annual_targets, list_targets, target_options, upsert_target
 from business_analysis.contracts import canonical
@@ -448,3 +449,36 @@ def business_evidence_page(request: HttpRequest) -> HttpResponse:
         return response
     except Exception as error:
         return _error(error, "财报证据分页读取失败。")
+
+
+@require_POST
+def drive_ingest_poll(request: HttpRequest) -> JsonResponse:
+    """Poll Drive folder via 5792 bridge, run zero-write dry-run precheck, and emit draft payloads."""
+    try:
+        _principal(request, {"admin"})
+        payload = _body(request) if request.body.strip() else {}
+        result = drive_ingest.poll_drive_folder(payload)
+        return _json(result, 200)
+    except Exception as error:
+        return _error(error, "钉盘财报轮询预检失败。")
+
+
+@require_POST
+def drive_ingest_confirm(request: HttpRequest) -> JsonResponse:
+    """Commit a confirmed Drive finance/shipping-rate workbook import and generate reconciliations."""
+    try:
+        principal = _principal(request, {"admin"})
+        payload = _body(request)
+
+        def execute() -> tuple[dict[str, object], int]:
+            result = drive_ingest.confirm_drive_import(
+                payload,
+                actor_email=principal.email,
+                principal=principal,
+            )
+            status = 201 if result.get("status") == "imported" else 200
+            return result, status
+
+        return _replay_fenced_write(request, principal, execute)
+    except Exception as error:
+        return _error(error, "钉盘财报确认导入失败。", import_shape=True)

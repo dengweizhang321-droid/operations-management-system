@@ -1,0 +1,550 @@
+from __future__ import annotations
+
+from datetime import date, datetime
+import hashlib
+from io import StringIO
+import json
+from pathlib import Path
+import tempfile
+from unittest.mock import patch
+from uuid import uuid4
+from zoneinfo import ZoneInfo
+
+from django.core.management import call_command
+from django.db.models import F
+from django.test import TestCase, override_settings
+
+from finance.models import FinanceDataRevision, FinanceErpTarget, FinanceTarget
+from netshop.models import NetshopDataRevision, NetshopImportBatch, NetshopPromotionShopDaily, NetshopRow
+from sales.models import SalesImportBatch, SalesOrderLine
+from workflow import daily_sales_report as dsr
+from workflow.automation_models import AutomationLogicalRun, AutomationModuleResult
+from workflow.weekly_report_image import render_weekly_report_png, upload_file_to_drive
+
+
+SHANGHAI = ZoneInfo("Asia/Shanghai")
+
+
+def _bump_netshop_revision(seed: str) -> None:
+    NetshopDataRevision.objects.get_or_create(
+        domain="netshop",
+        defaults={"revision": 0, "source_digest": "0" * 64},
+    )
+    NetshopDataRevision.objects.filter(domain="netshop").update(
+        revision=F("revision") + 1,
+        source_digest=hashlib.sha256(f"{seed}:{uuid4().hex}".encode("utf-8")).hexdigest(),
+    )
+
+
+def _bump_finance_revision(seed: str) -> None:
+    FinanceDataRevision.objects.get_or_create(
+        domain="finance",
+        defaults={"revision": 0, "source_digest": "0" * 64},
+    )
+    FinanceDataRevision.objects.filter(domain="finance").update(
+        revision=F("revision") + 1,
+        source_digest=hashlib.sha256(f"{seed}:{uuid4().hex}".encode("utf-8")).hexdigest(),
+    )
+
+
+def _create_sales_batch(batch_id: str = "sales-b1") -> None:
+    SalesImportBatch.objects.create(
+        id=batch_id,
+        source="jackyun",
+        file_name="sales.xlsx",
+        file_size_bytes=1024,
+        file_hash=f"hash-{batch_id}",
+        sheet_name="明细",
+        status="completed",
+        row_count=1,
+        inserted_count=1,
+        duplicate_count=0,
+        warning_count=0,
+        created_at="2026-12-01 10:00:00",
+        completed_at="2026-12-01 10:05:00",
+    )
+
+
+def _add_sale(
+    *,
+    key: str,
+    bdate: date,
+    platform: str,
+    shop: str,
+    category: str = "商用净水机",
+    qty: int = 2,
+    amount_cents: int = 200_000,
+    cost_cents: int = 120_000,
+    warehouse: str = "主仓",
+    batch_id: str = "sales-b1",
+) -> None:
+    SalesOrderLine.objects.create(
+        source_line_key=key,
+        source_row_hash=f"rh-{key}",
+        first_import_batch_id=batch_id,
+        last_import_batch_id=batch_id,
+        source_row_number=1,
+        order_no=f"ORD-{key}",
+        online_order_no=f"ON-{key}",
+        channel=shop,
+        platform=platform,
+        shop_name=shop,
+        logistics_company="顺丰",
+        warehouse=warehouse,
+        product_code=f"P-{key}",
+        product_name=f"产品-{key}",
+        specification="标准",
+        barcode="",
+        supplier="",
+        category=category,
+        quantity=qty,
+        list_unit_price_cents=100_000,
+        cost_amount_cents=cost_cents,
+        allocated_unit_price_cents=100_000,
+        allocated_amount_cents=amount_cents,
+        fee_allocation_cents=0,
+        gross_profit_cents=amount_cents - cost_cents,
+        gross_margin_bps=4000,
+        untaxed_gross_profit_cents=amount_cents - cost_cents,
+        untaxed_gross_margin_bps=4000,
+        order_time=f"{bdate.isoformat()} 09:00:00",
+        sales_time=f"{bdate.isoformat()} 09:05:00",
+        ship_time=f"{bdate.isoformat()} 12:00:00",
+        line_ship_time=f"{bdate.isoformat()} 12:00:00",
+        business_type="销售",
+        created_at="2026-12-01 10:00:00",
+        updated_at="2026-12-01 10:00:00",
+        business_date=bdate,
+        platform_key=platform,
+        channel_key=shop,
+        shop_key=shop,
+        resolved_category=category,
+        order_identity=f"ORD-{key}",
+        is_business_row=warehouse != "刷刷仓",
+        is_net_sales_row=category not in {"配件", "赠品配件"},
+        is_net_quantity_row=category not in {"配件", "赠品配件"},
+    )
+
+
+def _create_netshop_batch(batch_id: str, source: str, dataset: str, platform: str, shop: str) -> None:
+    NetshopImportBatch.objects.create(
+        id=batch_id,
+        source=source,
+        dataset=dataset,
+        platform=platform,
+        shop_name=shop,
+        file_name=f"{batch_id}.xlsx",
+        file_size_bytes=512,
+        file_hash=f"fh-{batch_id}",
+        raw_file_hash=f"rfh-{batch_id}",
+        content_hash=f"ch-{batch_id}",
+        scope_key=f"sk-{batch_id}",
+        status="completed",
+        row_count=1,
+        created_at="2026-12-01 10:00:00",
+        completed_at="2026-12-01 10:05:00",
+    )
+    _bump_netshop_revision(f"batch:{batch_id}")
+
+
+def _add_netshop_product_day(
+    *,
+    batch_id: str,
+    source: str,
+    dataset: str,
+    platform: str,
+    shop: str,
+    bdate: date,
+    visitors: int,
+    buyers: int,
+) -> None:
+    NetshopRow.objects.create(
+        source_row_key=f"{batch_id}:{shop}:{bdate.isoformat()}",
+        source_row_hash=f"h-{batch_id}-{bdate.isoformat()}",
+        first_import_batch_id=batch_id,
+        last_import_batch_id=batch_id,
+        source_row_number=1,
+        source=source,
+        dataset=dataset,
+        platform=platform,
+        shop_name=shop,
+        business_date=bdate.isoformat(),
+        sku_id="SKU-1" if platform == "京东" else "",
+        spu_id="SPU-1",
+        product_code="P-1",
+        product_name="测试商品",
+        visitors=visitors,
+        transaction_customers=buyers,
+        transaction_quantity=buyers,
+        transaction_amount_cents=buyers * 100_000,
+        created_at="2026-12-01 10:00:00",
+        updated_at="2026-12-01 10:00:00",
+    )
+    _bump_netshop_revision(f"row:{batch_id}:{bdate.isoformat()}")
+
+
+class DailySalesReportTests(TestCase):
+    def tearDown(self) -> None:
+        _bump_netshop_revision(f"teardown:{self.id()}")
+        _bump_finance_revision(f"teardown:{self.id()}")
+        super().tearDown()
+
+    def setUp(self) -> None:
+        self.day1 = date(2026, 12, 1)
+        self.day2 = date(2026, 12, 2)
+        _create_sales_batch("sales-b1")
+        _create_netshop_batch("ns-jd-prod", "jd_sku_daily", "sku_daily", "京东", "志高商用设备旗舰店")
+        _create_netshop_batch("ns-tm-prod", "tmall_product_daily", "spu_daily", "天猫", "天猫-志高亿玖专卖店")
+
+        FinanceTarget.objects.create(
+            id="ft-jd-1",
+            period_type="month",
+            period_key="2026-12",
+            platform="京东",
+            shop_name="志高商用设备旗舰店",
+            category="",
+            manager="张三",
+            sales_target_cents=50_000_000,
+            promotion_fee_ratio_bps=600,
+            created_at="2026-12-01 00:00:00",
+            updated_at="2026-12-01 00:00:00",
+        )
+        FinanceErpTarget.objects.create(
+            id="fet-jd-1",
+            period_type="month",
+            period_key="2026-12",
+            platform="京东",
+            shop_name="志高商用设备旗舰店",
+            sales_target_cents=60_000_000,
+            created_at=datetime(2026, 12, 1, 0, 0, tzinfo=SHANGHAI),
+            updated_at=datetime(2026, 12, 1, 0, 0, tzinfo=SHANGHAI),
+            updated_by="admin@test",
+        )
+        _bump_finance_revision("setup:fet-jd-1")
+
+    def test_completeness_and_wait_window_gate(self) -> None:
+        # Initially all 4 sources are missing
+        comp = dsr.completeness(self.day2)
+        self.assertEqual(
+            comp,
+            {"jackyun": "missing", "trade_summary": "missing", "jzt": "missing", "alimama_report": "missing"},
+        )
+
+        # Before 12:30 deadline -> wait status, refuses to publish partial garbage
+        early = datetime(2026, 12, 3, 10, 30, tzinfo=SHANGHAI)
+        res_wait = dsr.run_daily_sales_report(self.day2, now=early)
+        self.assertEqual(res_wait["status"], "waiting")
+        self.assertFalse(res_wait["sent"])
+        self.assertEqual(len(res_wait["missingSources"]), 4)
+
+        # Populate jackyun, trade_summary, jzt, and alimama via AutomationModuleResult
+        _add_sale(key="k1", bdate=self.day2, platform="京东", shop="志高商用设备旗舰店")
+        _add_netshop_product_day(
+            batch_id="ns-jd-prod",
+            source="jd_sku_daily",
+            dataset="sku_daily",
+            platform="京东",
+            shop="志高商用设备旗舰店",
+            bdate=self.day2,
+            visitors=100,
+            buyers=5,
+        )
+        NetshopPromotionShopDaily.objects.create(
+            platform="京东",
+            shop_name="志高商用设备旗舰店",
+            business_date=self.day2.isoformat(),
+            source="jd_promotion",
+            spend_cents=50_000,
+            net_transaction_amount_cents=250_000,
+            source_batch_id="promo-jd-1",
+            rebuilt_at="2026-12-03 10:00:00",
+        )
+        # Missing alimama_report only -> after deadline publishes with missing warning
+        late = datetime(2026, 12, 3, 12, 35, tzinfo=SHANGHAI)
+        gate_late = dsr.evaluate_readiness(self.day2, now=late)
+        self.assertEqual(gate_late["action"], "publish_with_missing_warning")
+        self.assertEqual(gate_late["missingSources"], ["alimama_report"])
+
+        # Mark alimama_report verified via automation run
+        run = AutomationLogicalRun.objects.create(
+            chain_key="tmall_daily",
+            subject_key="tmall-yijiu",
+            plan_date=date(2026, 12, 3),
+            trigger_source="schedule",
+            overall_status="finished",
+        )
+        AutomationModuleResult.objects.create(
+            logical_run=run,
+            module_key="tmall_daily.promotion_daily",
+            subject_key="tmall-yijiu",
+            dataset="promotion_daily",
+            date_range=self.day2.isoformat(),
+            business_state="verified",
+        )
+        comp_ok = dsr.completeness(self.day2)
+        self.assertEqual(
+            comp_ok,
+            {"jackyun": "ok", "trade_summary": "ok", "jzt": "ok", "alimama_report": "ok"},
+        )
+        gate_ok = dsr.evaluate_readiness(self.day2, now=early)
+        self.assertEqual(gate_ok["action"], "publish")
+
+    def test_single_platform_complete_vs_missing_days_and_mixed_jd_tmall_conversion(self) -> None:
+        # 1. Single JD store with BOTH Dec 1 & Dec 2 covered -> non-null conversion rate
+        _add_sale(key="jd-1", bdate=self.day1, platform="京东", shop="志高商用设备旗舰店", qty=2, amount_cents=200_000)
+        _add_sale(key="jd-2", bdate=self.day2, platform="京东", shop="志高商用设备旗舰店", qty=3, amount_cents=300_000)
+        # Excluded brush warehouse row must not enter net sales
+        _add_sale(
+            key="jd-brush",
+            bdate=self.day2,
+            platform="京东",
+            shop="志高商用设备旗舰店",
+            warehouse="刷刷仓",
+            qty=10,
+            amount_cents=999_900,
+        )
+        _add_netshop_product_day(
+            batch_id="ns-jd-prod",
+            source="jd_sku_daily",
+            dataset="sku_daily",
+            platform="京东",
+            shop="志高商用设备旗舰店",
+            bdate=self.day1,
+            visitors=100,
+            buyers=4,
+        )
+        _add_netshop_product_day(
+            batch_id="ns-jd-prod",
+            source="jd_sku_daily",
+            dataset="sku_daily",
+            platform="京东",
+            shop="志高商用设备旗舰店",
+            bdate=self.day2,
+            visitors=100,
+            buyers=6,
+        )
+        NetshopPromotionShopDaily.objects.create(
+            platform="京东",
+            shop_name="志高商用设备旗舰店",
+            business_date=self.day2.isoformat(),
+            source="jd_promotion",
+            spend_cents=25_000,
+            net_transaction_amount_cents=150_000,
+            source_batch_id="promo-jd-2",
+            rebuilt_at="2026-12-03 10:00:00",
+        )
+
+        report_single = dsr.build(self.day2)
+        self.assertEqual(len(report_single["shops"]), 1)
+        jd_shop = report_single["shops"][0]
+        self.assertEqual(jd_shop["manager"], "张三")
+        self.assertEqual(jd_shop["target"], 600_000.0)
+        self.assertEqual(jd_shop["groups"][-1]["mtd_amount"], 5000.0)
+        self.assertEqual(jd_shop["groups"][-1]["mtd_qty"], 5)
+        self.assertAlmostEqual(jd_shop["visitor_conversion_rate"], 0.05, places=6)
+        self.assertAlmostEqual(report_single["total"]["visitor_conversion_rate"], 0.05, places=6)
+
+        # 2. Add Tmall store with ONLY Dec 2 covered (missing Dec 1!) ->
+        #    Tmall store conversion is None (missing days), AND total is None (mixed JD + Tmall)
+        _add_sale(key="tm-2", bdate=self.day2, platform="天猫", shop="天猫-志高亿玖专卖店", qty=1, amount_cents=100_000)
+        _add_netshop_product_day(
+            batch_id="ns-tm-prod",
+            source="tmall_product_daily",
+            dataset="spu_daily",
+            platform="天猫",
+            shop="天猫-志高亿玖专卖店",
+            bdate=self.day2,
+            visitors=200,
+            buyers=10,
+        )
+        report_mixed = dsr.build(self.day2)
+        tm_shop = next(s for s in report_mixed["shops"] if s["shop"] == "天猫-志高亿玖专卖店")
+        self.assertEqual(tm_shop["missing_days"], 1)
+        self.assertIsNone(tm_shop["visitor_conversion_rate"])
+        self.assertEqual(tm_shop["flags"]["conversion_blank_reason"], "missing_days")
+        self.assertIsNone(report_mixed["total"]["visitor_conversion_rate"])
+        self.assertIsNone(report_mixed["total"]["visitors"])
+        self.assertEqual(report_mixed["total"]["flags"]["conversion_blank_reason"], "mixed_jd_tmall")
+
+    def test_18_column_html_and_2x_png_rendering_and_cli(self) -> None:
+        _add_sale(key="jd-1", bdate=self.day1, platform="京东", shop="志高商用设备旗舰店", qty=2, amount_cents=200_000)
+        _add_sale(key="tm-1", bdate=self.day1, platform="天猫", shop="天猫-志高亿玖专卖店", qty=1, amount_cents=100_000)
+
+        data = dsr.build(self.day1, now=datetime(2026, 12, 2, 13, 0, tzinfo=SHANGHAI))
+        self.assertEqual(len(dsr.COLUMNS), 18)
+        doc, width, height = dsr.render_html(data)
+        self.assertIn("自品牌项目组 销售额日报表 2026-12-01", doc)
+        self.assertIn("#FCE4A6", doc)  # JD platform color
+        self.assertIn("#F4CCCC", doc)  # Tmall platform color
+        self.assertIn("<svg", doc)
+        self.assertIn("混合汇总置空", doc)
+        self.assertIn("数据未完整提示", doc)
+
+        # Verify 2x DPI PNG rendering via Chrome headless
+        png = dsr.render_png(data, scale_factor=2)
+        self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
+        px_w = int.from_bytes(png[16:20], "big")
+        px_h = int.from_bytes(png[20:24], "big")
+        self.assertEqual(px_w, width * 2)
+        self.assertEqual(px_h, height * 2)
+
+        # Verify management command --dry-run --output
+        with tempfile.TemporaryDirectory() as tmp:
+            out_png = Path(tmp) / "daily_sales.png"
+            stdout = StringIO()
+            call_command(
+                "run_daily_sales_report",
+                "--date",
+                "2026-12-01",
+                "--dry-run",
+                "--output",
+                str(out_png),
+                stdout=stdout,
+            )
+            payload = json.loads(stdout.getvalue())
+            self.assertEqual(payload["status"], "dry_run_ok")
+            self.assertEqual(payload["pixelWidth"], width * 2)
+            self.assertEqual(payload["pixelHeight"], height * 2)
+            self.assertTrue(out_png.is_file())
+            self.assertTrue(out_png.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
+
+            # Verify weekly_report_image shared helpers remain intact
+            weekly_png = Path(tmp) / "weekly.png"
+            weekly_meta = render_weekly_report_png(
+                {
+                    "timelineStart": "2026-08-03",
+                    "dataCutoffDate": "2026-12-01",
+                    "weeks": [{"label": "第1周", "dateRange": "11.24-11.30", "dataComplete": True}],
+                    "items": [{"brand": "志高", "name": "测试新品", "weeklyNetQuantities": [12]}],
+                },
+                weekly_png,
+            )
+            self.assertTrue(weekly_png.is_file())
+            self.assertEqual(weekly_meta["scaleFactor"], 1)
+
+            drive_res = upload_file_to_drive(
+                weekly_png,
+                folder_id="fld-1",
+                dws_runner=lambda args, timeout: {"ok": True, "dentryUuid": "u-1", "args": args},
+            )
+            self.assertEqual(drive_res["fileName"], "weekly.png")
+            self.assertEqual(drive_res["receipt"]["dentryUuid"], "u-1")
+
+    def test_tmall_prefix_normalization_and_jd_shop_overview_source(self) -> None:
+        # Jackyun sales row uses unprefixed "志高亿玖专卖店", while Netshop uses "天猫-志高亿玖专卖店"
+        _add_sale(key="tm-prefix-1", bdate=self.day1, platform="天猫", shop="志高亿玖专卖店", qty=2, amount_cents=200_000)
+        _add_netshop_product_day(
+            batch_id="ns-tm-prod",
+            source="tmall_product_daily",
+            dataset="spu_daily",
+            platform="天猫",
+            shop="天猫-志高亿玖专卖店",
+            bdate=self.day1,
+            visitors=100,
+            buyers=5,
+        )
+        NetshopPromotionShopDaily.objects.create(
+            platform="天猫",
+            shop_name="天猫-志高亿玖专卖店",
+            business_date=self.day1.isoformat(),
+            source="tmall_promotion",
+            spend_cents=10_000,
+            net_transaction_amount_cents=100_000,
+            source_batch_id="promo-tm-prefix",
+            rebuilt_at="2026-12-02 10:00:00",
+        )
+        # Also test jd_shop_overview / trade_overview completeness recognition
+        _create_netshop_batch("ns-jd-ov", "jd_shop_overview", "trade_overview", "京东", "志高商用设备旗舰店")
+        _add_netshop_product_day(
+            batch_id="ns-jd-ov",
+            source="jd_shop_overview",
+            dataset="trade_overview",
+            platform="京东",
+            shop="志高商用设备旗舰店",
+            bdate=self.day1,
+            visitors=80,
+            buyers=4,
+        )
+        comp = dsr.completeness(self.day1)
+        self.assertEqual(comp["trade_summary"], "ok")
+
+        report = dsr.build(self.day1)
+        tm_shop = next(s for s in report["shops"] if s["shop"] == "志高亿玖专卖店")
+        self.assertEqual(tm_shop["ad_day"], 100.0)
+        self.assertEqual(tm_shop["visitors"], 100)
+        self.assertAlmostEqual(tm_shop["visitor_conversion_rate"], 0.05, places=6)
+
+    def test_split_workflow_role_uses_hmac_loopback_dataset_records_http(self) -> None:
+        calls = []
+
+        class FakeResp:
+            def __init__(self, payload: dict):
+                self._raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, _n=None):
+                return self._raw
+
+        def fake_urlopen(req, timeout=15):
+            url = req.full_url
+            method = req.get_method()
+            body = json.loads(req.data.decode("utf-8")) if req.data else None
+            calls.append((method, url, body))
+            if url.startswith("http://127.0.0.1:8011/api/finance/erp-targets"):
+                return FakeResp({"items": [{"shopName": "志高商用设备旗舰店", "platform": "京东", "salesTargetCents": 50_000_000}]})
+            ds = (body or {}).get("dataset")
+            if ds == "rows_sales_import_batches":
+                return FakeResp({"rows": [{"id": "sb-1", "status": "completed"}], "hasMore": False})
+            if ds == "rows_sales_order_lines":
+                cols = body["query"]["columns"]
+                if cols == ["last_import_batch_id"]:
+                    return FakeResp({"rows": [{"last_import_batch_id": "sb-1"}], "hasMore": False})
+                if cols == ["shop_key", "platform_key"]:
+                    return FakeResp({"rows": [{"shop_key": "志高商用设备旗舰店", "platform_key": "京东"}], "hasMore": False})
+                return FakeResp({
+                    "rows": [{
+                        "shop_key": "志高商用设备旗舰店",
+                        "resolved_category": "净水设备",
+                        "business_date": "2026-12-01",
+                        "is_net_sales_row": True,
+                        "is_net_quantity_row": True,
+                        "allocated_amount_cents": 200_000,
+                        "cost_amount_cents": 100_000,
+                        "quantity": 2,
+                    }],
+                    "hasMore": False,
+                })
+            if ds == "rows_finance_targets_scoped":
+                return FakeResp({"rows": [{"shop_name": "志高商用设备旗舰店", "platform": "京东", "manager": "李四", "sales_target_cents": 40_000_000, "promotion_fee_ratio_bps": 600}], "hasMore": False})
+            if ds == "rows_netshop_import_batches":
+                return FakeResp({"rows": [{"id": "nb-1", "status": "completed"}], "hasMore": False})
+            if ds == "rows_netshop_promotion_shop_daily":
+                return FakeResp({"rows": [{"id": 1, "shop_name": "志高商用设备旗舰店", "business_date": "2026-12-01", "spend_cents": 15_000, "net_transaction_amount_cents": 90_000}], "hasMore": False})
+            if ds == "rows_netshop_rows":
+                return FakeResp({"rows": [{"last_import_batch_id": "nb-1", "shop_name": "志高商用设备旗舰店", "source": "jd_shop_overview", "dataset": "trade_overview", "business_date": "2026-12-01", "visitors": 100, "transaction_customers": 5}], "hasMore": False})
+            raise AssertionError(f"Unexpected HTTP call: {method} {url} {body}")
+
+        with (
+            override_settings(DJANGO_PROCESS_ROLE="workflow_reader"),
+            patch.dict("os.environ", {"TERUISI_DJANGO_INTERNAL_SECRET": "y" * 40}),
+            patch("urllib.request.urlopen", side_effect=fake_urlopen),
+        ):
+            data = dsr.build(self.day1, now=datetime(2026, 12, 2, 13, 0, tzinfo=SHANGHAI))
+
+        self.assertEqual(len(data["shops"]), 1)
+        shop = data["shops"][0]
+        self.assertEqual(shop["manager"], "李四")
+        self.assertEqual(shop["target"], 500_000.0)
+        self.assertEqual(shop["groups"][-1]["mtd_amount"], 2000.0)
+        self.assertEqual(shop["ad_day"], 150.0)
+        self.assertAlmostEqual(shop["visitor_conversion_rate"], 0.05, places=6)
+        urls_hit = {u for _m, u, _b in calls}
+        self.assertTrue(any("127.0.0.1:8001/api/ai/dataset-records" in u for u in urls_hit))
+        self.assertTrue(any("127.0.0.1:8021/api/ai/dataset-records" in u for u in urls_hit))
+        self.assertTrue(any("127.0.0.1:8011/api/ai/dataset-records" in u for u in urls_hit))
+        self.assertTrue(any("127.0.0.1:8011/api/finance/erp-targets" in u for u in urls_hit))

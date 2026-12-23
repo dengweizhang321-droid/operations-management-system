@@ -30,6 +30,13 @@ description: 填写周报、月度会议表和用户已有的Excel：志高项�
 - 系统查询可能返回相似编码，必须精确过滤。
 - 刷新单列时冻结原编码和分组，并在列头注明新窗口。
 - 订单号按文本保存，防止科学计数法。
+- **三套店铺口径互斥不相加**：默认可见视角、指定事业部全店、`erp_sales` 全公司口径互相重叠，跨数据集取数（网店/推广/ERP/客服）必须锁定同一店铺范围；`shop_daily` 缺导标记为假当日不进环比，不可当 0 处理。
+- **网店周报流量/搜索/客服口径红线**：流量来源（`ch1~ch4`）必须固定同一层级（`level`）或仅取叶子节点，禁止跨层相加；搜索词曝光/点击人数与店铺去重访客不可相加，也不拿搜索词单量总和占比全店；周报与长报告取数后先校验汇总守恒与异常点，对不上的数列入偏差说明、不进结论。
+
+## 周报与专项报表取数编排
+
+- **网店周报 / 周会数据报表**：覆盖周主表（平台成交/访客/转化/客单/UV 价值/推广花费及占比的环比与同比 + 近 8 周走势）、零售与 B 端企业购拆分、本周逐日、付费推广、单品近 8 周与明细、三级品类近 12 周、一级流量来源与搜索词结构、客服接待与转化（`get_jd_cs_manager` / `get_customer_service_conversations`）。
+- **工具与交付规范**：使用 `get_data_freshness`、`get_sales_summary`、`get_sales_category_analysis`、`get_sales_shop_detail`、`get_netshop_performance`、`get_netshop_page_data`、`get_netshop_insights_context`、`get_netshop_promotion_insights`、`get_netshop_sku_attributes`（商品图与商详链接元数据）、`search_system_knowledge`；批量导出与透视使用 `describe_system_datasets`、`start_pi_dataset_export` / `get_pi_dataset_export`（或 `request_codex_dataset` / `request_codex_domain_dataset`、`run_pandas_analysis`）。成品格式与数据呈现底线同时参考 `deliverable-spec` 技能。
 
 ## 交付前自检
 

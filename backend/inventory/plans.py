@@ -1,17 +1,40 @@
 from __future__ import annotations
 
+from datetime import date, timedelta
+import hashlib
+import json
 import re
 import uuid
+from zoneinfo import ZoneInfo
 
 from django.db import IntegrityError, transaction
 from django.db.models import Case, Count, IntegerField, Q, Sum, When
+from django.utils import timezone
 
-from .dingtalk_sync import NAME_SPLIT_RE
+from . import bulk_hold, selfop_restock_gates
+from .dingtalk_group_message import (
+    APPROVED_GROUP_NAME,
+    APPROVED_ROBOT_NAME,
+    MAX_PLAN_COUNT,
+    dispatch_buyer_notification,
+)
+from .dingtalk_sync import NAME_SPLIT_RE, sync_replenishment_plans
 from .errors import InventoryApiError
-from .models import InventoryImportScopeHead, InventoryStockLine, ReplenishmentPlanItem
+from .jd_logistics import SELF_OPERATED_KIND, SOURCE_KINDS
+from .jd_logistics_models import JdLogisticsBatch
+from .models import (
+    InventoryImportBatch,
+    InventoryImportScopeHead,
+    InventoryStockLine,
+    ReplenishmentPlanItem,
+)
 from .revisions import bump_revision
 from .replenishment_health import lock_stock_scope, start_cycle
+from .tmall_warehouse_models import TmallWarehouseBatch
 from .write_requests import lock_active_authority
+
+
+SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 
 
 STATUSES = frozenset({"draft", "confirmed", "completed", "cancelled"})
@@ -328,3 +351,479 @@ def update_plan(plan_id: str, status: str, planned_quantity: int | None) -> Repl
         plan.save()
         bump_revision({"kind": "replenishment_update", "planId": plan.id, "status": status})
         return plan
+
+
+def _shanghai_today(as_of_date: date | None = None) -> date:
+    if as_of_date is not None:
+        return as_of_date
+    return timezone.now().astimezone(SHANGHAI_TZ).date()
+
+
+def verify_three_warehouse_snapshots_fresh(as_of_date: date | None = None) -> dict[str, object]:
+    """Verify own-stock, Tmall warehouse, and JD warehouse snapshots are all updated to today/yesterday."""
+    ref_date = _shanghai_today(as_of_date)
+
+    own_batch = (
+        InventoryImportBatch.objects.filter(dataset="stock", status="completed")
+        .order_by("-snapshot_date", "-completed_at", "-id")
+        .first()
+    )
+    own_date = own_batch.snapshot_date if own_batch else None
+    own_fresh = own_date is not None and 0 <= (ref_date - own_date).days <= 1
+
+    tmall_batch = (
+        TmallWarehouseBatch.objects.filter(status="completed")
+        .order_by("-snapshot_date", "-created_at", "-id")
+        .first()
+    )
+    tmall_date = tmall_batch.snapshot_date if tmall_batch else None
+    tmall_fresh = tmall_date is not None and 0 <= (ref_date - tmall_date).days <= 1
+
+    jd_batch = (
+        JdLogisticsBatch.objects.filter(source_kind=SELF_OPERATED_KIND, status="imported")
+        .order_by("-range_start", "-collected_at", "-id")
+        .first()
+    )
+    if jd_batch is None:
+        jd_batch = (
+            JdLogisticsBatch.objects.filter(
+                source_kind__in=("inventory_snapshot", "realtime_inventory"),
+                status="imported",
+            )
+            .order_by("-range_start", "-collected_at", "-id")
+            .first()
+        )
+    if jd_batch is None:
+        jd_date = None
+    elif jd_batch.source_kind == "realtime_inventory" and jd_batch.collected_at is not None:
+        jd_date = jd_batch.collected_at.astimezone(SHANGHAI_TZ).date()
+    else:
+        jd_date = jd_batch.range_start
+    jd_fresh = jd_date is not None and 0 <= (ref_date - jd_date).days <= 1
+
+    snapshots = {
+        "own_stock": {
+            "fresh": own_fresh,
+            "snapshotDate": own_date.isoformat() if own_date else None,
+            "batchId": own_batch.id if own_batch else None,
+        },
+        "tmall_warehouse": {
+            "fresh": tmall_fresh,
+            "snapshotDate": tmall_date.isoformat() if tmall_date else None,
+            "batchId": str(tmall_batch.id) if tmall_batch else None,
+        },
+        "jd_warehouse": {
+            "fresh": jd_fresh,
+            "snapshotDate": jd_date.isoformat() if jd_date else None,
+            "batchId": str(jd_batch.id) if jd_batch else None,
+            "sourceKind": jd_batch.source_kind if jd_batch else None,
+        },
+    }
+    stale_warehouses = [name for name, info in snapshots.items() if not info["fresh"]]
+    return {
+        "fresh": len(stale_warehouses) == 0,
+        "asOfDate": ref_date.isoformat(),
+        "staleWarehouses": stale_warehouses,
+        "snapshots": snapshots,
+    }
+
+
+def _canonical_digest(payload: object) -> str:
+    raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def build_0915_replenishment_summary(
+    *,
+    as_of_date: date | None = None,
+    selfop_rows: list[dict[str, object]] | None = None,
+    age_rows: list[dict[str, object]] | None = None,
+    auto_lock_age: bool = True,
+    actor_email: str = "system:0915_summary",
+) -> dict[str, object]:
+    """Build 09:15 consolidated replenishment summary for M9 `replenishment_dispatch_draft`."""
+    freshness = verify_three_warehouse_snapshots_fresh(as_of_date)
+    if not freshness["fresh"]:
+        stale_list = ", ".join(str(name) for name in freshness["staleWarehouses"])
+        return {
+            "ok": False,
+            "locked": True,
+            "lockReason": "stale_warehouse_snapshots",
+            "canDispatch": False,
+            "asOfDate": freshness["asOfDate"],
+            "snapshots": freshness["snapshots"],
+            "staleWarehouses": freshness["staleWarehouses"],
+            "items": [],
+            "anomalies": [],
+            "ageLocksApplied": 0,
+            "ageWarnings": [],
+            "stopInboundWithGap": [],
+            "totals": {
+                "skuCount": 0,
+                "totalPlannedQuantity": 0,
+                "anomalyCount": 0,
+                "ageWarningCount": 0,
+                "stopInboundGapCount": 0,
+            },
+            "summaryText": (
+                f"【09:15 备货汇总已锁定】以下仓库快照未更新至今日/昨日：{stale_list}，"
+                "已按 fail-closed 拦截派单，请先完成快照同步。"
+            ),
+            "payloadSha256": "",
+            "draftKind": "replenishment_dispatch_draft",
+        }
+
+    age_result = bulk_hold.evaluate_age_locks_and_warnings(
+        age_rows,
+        auto_lock=auto_lock_age,
+        actor_email=actor_email,
+    )
+    inputs = (
+        selfop_restock_gates.load_latest_selfop_sku_inputs()
+        if selfop_rows is None
+        else selfop_rows
+    )
+    restock = selfop_restock_gates.evaluate_selfop_restock(inputs)
+
+    dispatch_items: list[dict[str, object]] = []
+    anomalies: list[dict[str, object]] = []
+    for item in restock["items"]:
+        planned_qty = int(item["plannedQuantity"])
+        if planned_qty <= 0:
+            continue
+        sales_30d = item.get("outbound30dQuantity")
+        exceeds_200 = bool(
+            sales_30d is not None
+            and (
+                (int(sales_30d) == 0 and planned_qty > 0)
+                or (int(sales_30d) > 0 and planned_qty > 2 * int(sales_30d))
+            )
+        )
+        ratio_pct = (
+            round(planned_qty / int(sales_30d) * 100, 1)
+            if sales_30d is not None and int(sales_30d) > 0
+            else None
+        )
+        anomaly_reason = ""
+        if exceeds_200:
+            if sales_30d == 0:
+                anomaly_reason = f"单 SKU 备货 {planned_qty} 件，近 30 日出库为 0（超 200% 警戒线）"
+            else:
+                anomaly_reason = (
+                    f"单 SKU 备货 {planned_qty} 件占近 30 日出库 {sales_30d} 件的 "
+                    f"{ratio_pct}%（超过 200% 警戒线）"
+                )
+        row_out = {
+            "skuCode": item["skuCode"],
+            "productCode": item["productCode"],
+            "productName": item["productName"],
+            "shopName": item["shopName"],
+            "brand": item["brand"],
+            "category": item["category"],
+            "supplier": item["supplier"],
+            "buyer": item["buyer"],
+            "operatorName": item["operatorName"],
+            "department": item["department"],
+            "warehouse": item["warehouse"],
+            "currentStockQuantity": item["availableQuantity"],
+            "inTransitQuantity": item["inTransitQuantity"],
+            "sales30dQuantity": sales_30d,
+            "capQuantity": item["capQuantity"],
+            "suggestedQuantity": item["suggestedQuantity"],
+            "plannedQuantity": planned_qty,
+            "decision": item["decision"],
+            "decisionLabel": item["decisionLabel"],
+            "limitingGate": item["gates"]["limitingGate"],
+            "exceeds200Pct": exceeds_200,
+            "ratioPct": ratio_pct,
+            "anomalyReason": anomaly_reason,
+        }
+        dispatch_items.append(row_out)
+        if exceeds_200:
+            anomalies.append(row_out)
+
+    age_warnings = list(age_result["earlyWarnings"])
+    stop_inbound_gaps = list(restock["stopInboundWithGap"])
+    total_qty = sum(int(item["plannedQuantity"]) for item in dispatch_items)
+
+    digest_source = {
+        "asOfDate": freshness["asOfDate"],
+        "snapshots": freshness["snapshots"],
+        "items": dispatch_items,
+        "anomalies": anomalies,
+        "ageWarnings": age_warnings,
+        "stopInboundWithGap": stop_inbound_gaps,
+    }
+    payload_sha256 = _canonical_digest(digest_source)
+
+    summary_lines = [
+        f"09:15 自营全仓备货汇总（{freshness['asOfDate']}）：三仓快照齐备，拟备货 {len(dispatch_items)} 个 SKU、共 {total_qty} 件。",
+        f"超 30 日销量 200% 异常 {len(anomalies)} 项；>180 天新锁仓 {age_result['newlyLockedCount']} 项；"
+        f"151–180 天零动销临线预警 {len(age_warnings)} 项；停止入仓仍有缺口 {len(stop_inbound_gaps)} 项。",
+    ]
+    return {
+        "ok": True,
+        "locked": False,
+        "canDispatch": len(dispatch_items) > 0,
+        "asOfDate": freshness["asOfDate"],
+        "snapshots": freshness["snapshots"],
+        "staleWarehouses": [],
+        "items": dispatch_items,
+        "anomalies": anomalies,
+        "ageLocksApplied": int(age_result["newlyLockedCount"]),
+        "ageAlreadyLockedCount": int(age_result["alreadyLockedCount"]),
+        "ageWarnings": age_warnings,
+        "stopInboundWithGap": stop_inbound_gaps,
+        "totals": {
+            "skuCount": len(dispatch_items),
+            "totalPlannedQuantity": total_qty,
+            "anomalyCount": len(anomalies),
+            "ageWarningCount": len(age_warnings),
+            "stopInboundGapCount": len(stop_inbound_gaps),
+        },
+        "summaryText": "\n".join(summary_lines),
+        "payloadSha256": payload_sha256,
+        "draftKind": "replenishment_dispatch_draft",
+    }
+
+
+def _parse_optional_iso_date(value: object, label: str) -> date | None:
+    if value is None or value == "":
+        return None
+    if not isinstance(value, str):
+        raise InventoryApiError(f"{label} 日期格式无效")
+    try:
+        parsed = date.fromisoformat(value)
+    except ValueError as error:
+        raise InventoryApiError(f"{label} 日期格式无效") from error
+    if parsed.isoformat() != value:
+        raise InventoryApiError(f"{label} 日期格式无效")
+    return parsed
+
+
+def commit_confirmed_dispatch_plans(
+    payload: dict[str, object],
+    actor_email: str,
+    *,
+    sync_gateway=None,
+    group_gateway=None,
+) -> dict[str, object]:
+    """Commit confirmed replenishment plans, sync AITable marker, and notify @采购员."""
+    if not isinstance(payload, dict):
+        raise InventoryApiError("派单确认载荷必须是 JSON 对象")
+
+    as_of = _parse_optional_iso_date(payload.get("asOfDate"), "asOfDate")
+    dry_run = bool(payload.get("dryRun", False))
+    sync_dingtalk = bool(payload.get("syncDingTalk", True))
+    notify_group = bool(payload.get("notifyGroup", True))
+    skip_freshness = bool(payload.get("skipFreshnessCheck", False))
+    target_group = str(payload.get("targetGroupName") or APPROVED_GROUP_NAME).strip()
+    robot_name = str(payload.get("robotName") or APPROVED_ROBOT_NAME).strip()
+
+    expected_sha = payload.get("expectedSha256")
+    payload_sha = payload.get("payloadSha256")
+    if expected_sha is not None and payload_sha is not None and str(expected_sha) != str(payload_sha):
+        raise InventoryApiError("备货汇总摘要 SHA-256 不匹配，已拒绝提交", code="digest_mismatch", status=409)
+
+    if not skip_freshness:
+        freshness = verify_three_warehouse_snapshots_fresh(as_of)
+        if not freshness["fresh"]:
+            stale = ", ".join(str(name) for name in freshness["staleWarehouses"])
+            raise InventoryApiError(
+                f"三仓快照未更新至今日/昨日（过期：{stale}），已按 fail-closed 锁定派单",
+                code="conflict",
+                status=409,
+            )
+
+    raw_plan_ids = payload.get("planIds")
+    raw_items = payload.get("items")
+    if not raw_plan_ids and not raw_items:
+        raise InventoryApiError("派单确认必须提供 planIds 或 items")
+
+    source_batch_id = str(payload.get("sourceBatchId") or f"dispatch-{(as_of or _shanghai_today()).isoformat()}").strip()[:128]
+    held_selfop = bulk_hold.active_hold_skus("jd_self_operated")
+    held_own = bulk_hold.active_hold_skus("own_warehouse")
+    all_held = held_selfop | held_own
+
+    committed_plans: list[ReplenishmentPlanItem] = []
+    with transaction.atomic():
+        lock_active_authority()
+        if isinstance(raw_plan_ids, list) and raw_plan_ids:
+            cleaned_ids: list[str] = []
+            for item in raw_plan_ids:
+                if not isinstance(item, str) or not item.strip():
+                    raise InventoryApiError("planIds 包含无效标识")
+                if item.strip() not in cleaned_ids:
+                    cleaned_ids.append(item.strip())
+            rows = {
+                p.id: p
+                for p in ReplenishmentPlanItem.objects.select_for_update().filter(id__in=cleaned_ids)
+            }
+            if len(rows) != len(cleaned_ids):
+                raise InventoryApiError("部分备货计划不存在", code="not_found", status=404)
+            for pid in cleaned_ids:
+                plan = rows[pid]
+                if plan.product_code in all_held:
+                    raise InventoryApiError(
+                        f"{plan.product_code} 在停补名单锁定中，拒绝确认补货",
+                        code="conflict",
+                        status=409,
+                    )
+                if plan.status == "draft":
+                    previous_qty = plan.planned_quantity
+                    plan.status = "confirmed"
+                    start_cycle(plan, previous_qty)
+                    plan.save()
+                elif plan.status != "confirmed":
+                    raise InventoryApiError(
+                        f"备货计划 {plan.id} 状态为 {plan.status}，无法确认派单",
+                        code="conflict",
+                        status=409,
+                    )
+                committed_plans.append(plan)
+
+        if isinstance(raw_items, list) and raw_items:
+            for idx, raw in enumerate(raw_items, start=1):
+                if not isinstance(raw, dict):
+                    raise InventoryApiError(f"第 {idx} 条备货明细无效")
+                product_code = str(raw.get("productCode") or raw.get("skuCode") or "").strip()
+                sku_code = str(raw.get("skuCode") or product_code).strip()
+                if not product_code or len(product_code) > 512:
+                    raise InventoryApiError(f"第 {idx} 条货品编码无效")
+                if sku_code in all_held or product_code in all_held:
+                    raise InventoryApiError(
+                        f"{sku_code} 在停补名单锁定中，拒绝确认补货",
+                        code="conflict",
+                        status=409,
+                    )
+                planned_qty = raw.get("plannedQuantity")
+                if isinstance(planned_qty, bool) or not isinstance(planned_qty, int) or planned_qty < 1:
+                    raise InventoryApiError(f"第 {idx} 条 plannedQuantity 必须是正整数")
+                warehouse = str(raw.get("warehouse") or "京东自营仓").strip()
+                existing = (
+                    ReplenishmentPlanItem.objects.select_for_update()
+                    .filter(
+                        source_batch_id=source_batch_id,
+                        warehouse=warehouse,
+                        product_code=product_code,
+                        status="confirmed",
+                    )
+                    .order_by("-created_at")
+                    .first()
+                )
+                if existing is not None and existing.planned_quantity == planned_qty:
+                    committed_plans.append(existing)
+                    continue
+                plan = _upsert_plan_locked(
+                    {
+                        "sourceBatchId": source_batch_id,
+                        "productCode": product_code,
+                        "productName": str(raw.get("productName") or product_code),
+                        "brand": str(raw.get("brand") or ""),
+                        "category": str(raw.get("category") or ""),
+                        "supplier": str(raw.get("supplier") or ""),
+                        "warehouse": warehouse,
+                        "buyer": str(raw.get("buyer") or ""),
+                        "operatorName": str(raw.get("operatorName") or ""),
+                        "department": str(raw.get("department") or ""),
+                        "planType": str(raw.get("planType") or "常规"),
+                        "orderDate": _parse_optional_iso_date(raw.get("orderDate"), "orderDate") or (as_of or _shanghai_today()),
+                        "expectedArrivalDate": _parse_optional_iso_date(raw.get("expectedArrivalDate"), "expectedArrivalDate"),
+                        "requiresInspection": bool(raw.get("requiresInspection", False)),
+                        "currentStockQuantity": int(raw.get("currentStockQuantity") or 0),
+                        "sales30dQuantity": int(raw["sales30dQuantity"]) if raw.get("sales30dQuantity") is not None else None,
+                        "suggestedQuantity": int(raw.get("suggestedQuantity") if raw.get("suggestedQuantity") is not None else planned_qty),
+                        "plannedQuantity": planned_qty,
+                        "coverageDays": raw.get("coverageDays"),
+                        "reason": str(raw.get("reason") or "09:15 汇总确认派单"),
+                        "notes": str(raw.get("notes") or ""),
+                        "status": "confirmed",
+                    },
+                    actor_email,
+                )
+                committed_plans.append(plan)
+
+        if committed_plans:
+            bump_revision(
+                {
+                    "kind": "replenishment_dispatch_confirm",
+                    "count": len(committed_plans),
+                    "planIds": [p.id for p in committed_plans],
+                }
+            )
+
+    committed_ids = [plan.id for plan in committed_plans]
+    sync_results: list[dict[str, object]] = []
+    if sync_dingtalk and committed_ids:
+        sync_results = sync_replenishment_plans(
+            committed_ids,
+            actor_email,
+            gateway=sync_gateway,
+            dry_run=dry_run,
+        )
+
+    group_result: dict[str, object] | None = None
+    if notify_group and committed_ids:
+        chunks = [
+            committed_ids[offset : offset + MAX_PLAN_COUNT]
+            for offset in range(0, len(committed_ids), MAX_PLAN_COUNT)
+        ]
+        if len(chunks) == 1:
+            group_result = dispatch_buyer_notification(
+                chunks[0],
+                actor_email,
+                target_group_name=target_group,
+                robot_name=robot_name,
+                gateway=group_gateway,
+                dry_run=dry_run,
+                sync_already_done=True,
+            )
+        else:
+            total_chunks = len(chunks)
+            chunk_results: list[dict[str, object]] = []
+            for idx, chunk_ids in enumerate(chunks, start=1):
+                chunk_results.append(
+                    dispatch_buyer_notification(
+                        chunk_ids,
+                        actor_email,
+                        target_group_name=target_group,
+                        robot_name=robot_name,
+                        gateway=group_gateway,
+                        dry_run=dry_run,
+                        sync_already_done=True,
+                        chunk_suffix=f"chunk-{idx}-of-{total_chunks}",
+                    )
+                )
+            group_result = {
+                "ok": all(bool(item.get("ok")) for item in chunk_results),
+                "status": chunk_results[-1].get("status"),
+                "dryRun": dry_run,
+                "chunked": True,
+                "chunkCount": total_chunks,
+                "planIds": committed_ids,
+                "planCount": len(committed_ids),
+                "targetGroupName": target_group,
+                "robotName": robot_name,
+                "buyerNames": sorted(
+                    {
+                        str(buyer)
+                        for item in chunk_results
+                        for buyer in (item.get("buyerNames") or [])
+                    },
+                    key=lambda value: value.casefold(),
+                ),
+                "message": "\n\n---\n\n".join(
+                    str(item.get("message") or "") for item in chunk_results
+                ),
+                "chunks": chunk_results,
+            }
+
+    return {
+        "ok": True,
+        "dryRun": dry_run,
+        "committedCount": len(committed_ids),
+        "planIds": committed_ids,
+        "plans": [plan_payload(p) for p in committed_plans],
+        "dingtalkSync": sync_results,
+        "groupNotification": group_result,
+    }

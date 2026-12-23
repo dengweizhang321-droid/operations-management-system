@@ -30,6 +30,12 @@ description: 分析财务数据：月度/季度各项费用的同比环比与异
 - 财务实际销售、吉客云发货净销售、平台 GMV 分列，不混用。
 - 费用率下降不代表费用金额减少；店铺分摊后亏损不直接等于投放亏损。
 - 用户问“这个数怎么来的”时，列出参与计算的明细和公式。
+- **毛利额与毛利率严谨口径**：保留明细中的历史实际成本与退货冲销符号，严禁拿今天的最新成本重算历史毛利；大毛利率 = 合计毛利 ÷ 合计销售额（分母为零标明无法计算），不可在截断的 Top N 样本中排全量毛利榜；负毛利或异常高毛利率货品须单列核查成本缺失或退货冲销。
+
+## 系统取数补充
+
+- 财报分析、目标与预估净利优先复用 `get_finance_page_data`、`get_netshop_erp_comparison`、`get_sales_summary`、`get_sales_category_analysis`、`get_product_performance`；核对可见店铺先查 `get_operating_settings_summary`，口径定义查 `search_system_knowledge`。
+- 需全量 SKU 毛利排序、成本或占比拆解时，使用 `describe_system_datasets` + `start_pi_dataset_export` / `get_pi_dataset_export`（或 `request_codex_erp_dataset` / `request_codex_domain_dataset`、`run_pandas_analysis`），只读不改。
 
 ## 交付前自检
 

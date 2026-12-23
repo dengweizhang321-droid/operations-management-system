@@ -818,3 +818,200 @@ def store_overview(request: HttpRequest) -> JsonResponse:
         return _json(payload, revision=payload["sourceRevisions"]["netshop"], timing=f"django;dur={(time.perf_counter() - started) * 1000.0:.1f}")
     except Exception as error:
         return _error(error, "读取网店均衡总览失败")
+
+
+@require_GET
+def exclusions(request: HttpRequest) -> JsonResponse:
+    from .exclusions import list_exclusions
+
+    try:
+        principal = _principal(request)
+        raw_platform = (request.GET.get("platform") or "").strip()
+        platforms = _platforms(principal, [raw_platform] if raw_platform else [])
+        if raw_platform and raw_platform not in platforms:
+            raise NetshopApiError("当前账号无权读取该平台剔除记录", code="access_denied", status=403)
+        shop_name = (request.GET.get("shopName") or "").strip() or None
+        business_date = (request.GET.get("businessDate") or "").strip() or None
+        status = (request.GET.get("status") or "").strip() or None
+        limit = positive(request.GET.get("limit"), 100, "limit", 500)
+        payload, revision = _consistent_read(
+            lambda: list_exclusions(
+                platform=raw_platform or None,
+                shop_name=shop_name,
+                business_date=business_date,
+                status=status,
+                limit=limit,
+            )
+        )
+        return _json(payload, revision=revision)
+    except Exception as error:
+        return _error(error, "读取网店异常剔除记录失败")
+
+
+def _require_unscoped(principal: Principal) -> None:
+    if principal.scope is not None:
+        raise NetshopApiError(
+            "当前网店管控操作仅向无数据范围限制的授权账号开放",
+            code="access_denied",
+            status=403,
+        )
+
+
+@require_POST
+def exclusions_propose(request: HttpRequest) -> JsonResponse:
+    from .exclusions import propose_exclusion_draft
+
+    try:
+        principal = _principal(request, {"operator", "admin"})
+        _require_unscoped(principal)
+        payload = _body(request)
+        return _json(propose_exclusion_draft(payload), 200)
+    except Exception as error:
+        return _error(error, "生成网店异常剔除草稿失败")
+
+
+@require_POST
+def exclusions_confirm(request: HttpRequest) -> JsonResponse:
+    from .exclusions import apply_exclusion_confirmed, revert_exclusion
+
+    try:
+        principal = _principal(request, {"operator", "admin"})
+        _require_unscoped(principal)
+        payload = _body(request)
+
+        def execute() -> tuple[dict[str, object], int]:
+            if payload.get("action") == "revert":
+                return revert_exclusion(payload, principal.email), 200
+            return apply_exclusion_confirmed(payload, principal.email), 200
+
+        return _replay_fenced_write(request, principal, execute)
+    except Exception as error:
+        return _error(error, "执行网店异常剔除确认失败")
+
+
+@require_GET
+def jzt_status(request: HttpRequest) -> JsonResponse:
+    from .jzt_autopilot import read_jzt_status
+
+    try:
+        principal = _principal(request)
+        _platforms(principal, ["京东"])
+        shop_name = (request.GET.get("shopName") or "").strip() or None
+        limit = positive(request.GET.get("limit"), 20, "limit", 50)
+        payload, revision = _consistent_read(
+            lambda: read_jzt_status(shop_name=shop_name, limit=limit)
+        )
+        return _json(payload, revision=revision)
+    except Exception as error:
+        return _error(error, "读取京准通托管状态失败")
+
+
+@require_POST
+def jzt_confirm(request: HttpRequest) -> JsonResponse:
+    from .jzt_autopilot import confirm_jzt_action
+
+    try:
+        principal = _principal(request, {"operator", "admin"})
+        _require_unscoped(principal)
+        payload = _body(request)
+
+        def execute() -> tuple[dict[str, object], int]:
+            return (
+                confirm_jzt_action(
+                    payload,
+                    principal.email,
+                    role=principal.role,
+                    scope=principal.scope,
+                ),
+                200,
+            )
+
+        return _replay_fenced_write(request, principal, execute)
+    except Exception as error:
+        return _error(error, "执行京准通托管确认失败")
+
+
+@require_POST
+def jzt_patrol(request: HttpRequest) -> JsonResponse:
+    from .jzt_autopilot import run_daily_patrol
+
+    try:
+        principal = _principal(request, {"operator", "admin"})
+        _require_unscoped(principal)
+        payload = _body(request)
+
+        def execute() -> tuple[dict[str, object], int]:
+            shop_name = str(payload.get("shopName") or "").strip() or None
+            as_of_raw = payload.get("asOf")
+            as_of_date = date.fromisoformat(str(as_of_raw)) if as_of_raw else None
+            dry_run_val = payload.get("dryRun")
+            if dry_run_val is not None and not isinstance(dry_run_val, bool):
+                raise NetshopApiError("dryRun 必须是布尔值", code="invalid_request", status=400)
+            result = run_daily_patrol(
+                shop_name=shop_name,
+                as_of=as_of_date,
+                dry_run=dry_run_val,
+            )
+            return result, 200
+
+        return _replay_fenced_write(request, principal, execute)
+    except Exception as error:
+        return _error(error, "执行京准通每日巡检失败")
+
+
+@require_POST
+def weekly_report_archive(request: HttpRequest) -> JsonResponse:
+    from .weekly_report import archive_monday_weekly_report
+
+    try:
+        principal = _principal(request, {"operator", "admin"})
+        _require_unscoped(principal)
+        payload = _body(request)
+        allowed_keys = {"shop", "shops", "platform", "end", "weeksCount", "dryRun", "folderId"}
+        if set(payload) - allowed_keys:
+            raise NetshopApiError("网店周报归档请求包含未知字段", code="invalid_request", status=400)
+
+        def execute() -> tuple[dict[str, object], int]:
+            shop = str(payload.get("shop") or "").strip() or None
+            shops_raw = payload.get("shops")
+            if shops_raw is not None and (
+                not isinstance(shops_raw, list) or any(not isinstance(item, str) for item in shops_raw)
+            ):
+                raise NetshopApiError("shops 必须是字符串数组", code="invalid_request", status=400)
+            platform = str(payload.get("platform") or "").strip() or None
+            end_val = str(payload.get("end") or "").strip() or None
+            weeks_raw = payload.get("weeksCount")
+            if weeks_raw is None:
+                weeks_count = 12
+            elif isinstance(weeks_raw, bool) or not isinstance(weeks_raw, int) or not 1 <= weeks_raw <= 52:
+                raise NetshopApiError("weeksCount 必须是 1 到 52 的整数", code="invalid_request", status=400)
+            else:
+                weeks_count = weeks_raw
+            dry_run = payload.get("dryRun", False)
+            if not isinstance(dry_run, bool):
+                raise NetshopApiError("dryRun 必须是布尔值", code="invalid_request", status=400)
+            folder_id = str(payload.get("folderId") or "").strip() or None
+            try:
+                raw_result = archive_monday_weekly_report(
+                    shop,
+                    shops=shops_raw,
+                    platform=platform,
+                    end=end_val,
+                    weeks_count=weeks_count,
+                    dry_run=dry_run,
+                    folder_id=folder_id,
+                )
+            except ValueError as err:
+                raise NetshopApiError(str(err), code="invalid_request", status=400) from err
+            clean_result = json.loads(
+                json.dumps(
+                    raw_result,
+                    ensure_ascii=False,
+                    default=lambda v: v.isoformat() if hasattr(v, "isoformat") else str(v),
+                )
+            )
+            return clean_result, 200
+
+        return _replay_fenced_write(request, principal, execute)
+    except Exception as error:
+        return _error(error, "执行网店周报归档失败")

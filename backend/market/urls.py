@@ -12,10 +12,13 @@ read_patterns = [
     path("analysis-options", views.analysis_options, name="market-analysis-options"),
     path("queries", views.queries, name="market-queries"),
     path("consumers/query", views.consumers, name="market-consumers"),
+    path("benchmark-groups", views.benchmark_groups, name="market-benchmark-groups-read"),
+    path("monthly-coverage", views.monthly_coverage, name="market-monthly-coverage"),
 ]
 write_patterns = [
     path("commands", views.commands, name="market-commands"),
     path("imports", views.imports, name="market-imports"),
+    path("benchmark-groups", views.benchmark_groups, name="market-benchmark-groups-write"),
 ]
 
 urlpatterns = []

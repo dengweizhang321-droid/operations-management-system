@@ -33,11 +33,25 @@ export const NETSHOP_ASSET_UPLOADS_PATH = "/api/netshop/asset-uploads";
 export const NETSHOP_ANALYSIS_RECORDS_PATH = "/api/netshop/analysis-records";
 export const NETSHOP_ANALYSIS_CONTINUATION_PATH = "/api/netshop/analysis-records/continuation";
 export const NETSHOP_ANALYSIS_OPTIONS_PATH = "/api/netshop/analysis-options";
+export const NETSHOP_EXCLUSIONS_PATH = "/api/netshop/exclusions";
+export const NETSHOP_EXCLUSIONS_PROPOSE_PATH = "/api/netshop/exclusions/propose";
+export const NETSHOP_EXCLUSIONS_CONFIRM_PATH = "/api/netshop/exclusions/confirm";
+export const NETSHOP_JZT_STATUS_PATH = "/api/netshop/jzt/status";
+export const NETSHOP_JZT_CONFIRM_PATH = "/api/netshop/jzt/confirm";
+export const NETSHOP_JZT_PATROL_PATH = "/api/netshop/jzt/patrol";
+export const NETSHOP_WEEKLY_REPORT_ARCHIVE_PATH = "/api/netshop/weekly-report/archive";
 
 const STATIC_PATHS = new Set([
   NETSHOP_ANALYSIS_RECORDS_PATH,
   NETSHOP_ANALYSIS_CONTINUATION_PATH,
   NETSHOP_ANALYSIS_OPTIONS_PATH,
+  NETSHOP_EXCLUSIONS_PATH,
+  NETSHOP_EXCLUSIONS_PROPOSE_PATH,
+  NETSHOP_EXCLUSIONS_CONFIRM_PATH,
+  NETSHOP_JZT_STATUS_PATH,
+  NETSHOP_JZT_CONFIRM_PATH,
+  NETSHOP_JZT_PATROL_PATH,
+  NETSHOP_WEEKLY_REPORT_ARCHIVE_PATH,
   NETSHOP_IMPORTS_PATH,
   NETSHOP_OVERVIEW_PATH,
   NETSHOP_STORE_OVERVIEW_PATH,
@@ -253,7 +267,15 @@ export async function requestDjangoNetshopService<T>(
   );
   const writerRequest = input.service === "writer"
     && input.method === "POST"
-    && (input.path === NETSHOP_IMPORTS_PATH || input.path === NETSHOP_ASSET_UPLOADS_PATH);
+    && (
+      input.path === NETSHOP_IMPORTS_PATH
+      || input.path === NETSHOP_ASSET_UPLOADS_PATH
+      || input.path === NETSHOP_EXCLUSIONS_PROPOSE_PATH
+      || input.path === NETSHOP_EXCLUSIONS_CONFIRM_PATH
+      || input.path === NETSHOP_JZT_CONFIRM_PATH
+      || input.path === NETSHOP_JZT_PATROL_PATH
+      || input.path === NETSHOP_WEEKLY_REPORT_ARCHIVE_PATH
+    );
   if (!readerRequest && !writerRequest) throw unavailable();
   if (input.method === "POST" && input.payload === undefined) throw unavailable();
   if (input.method === "GET" && input.payload !== undefined) throw unavailable();

@@ -50,8 +50,12 @@ this module).
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+import fcntl
 import json
+import os
 import re
+import tempfile
 import uuid
 from datetime import date, datetime, time as day_time, timedelta
 from pathlib import Path
@@ -278,6 +282,140 @@ def _rules_path() -> Path:
     return Path(__file__).with_name("autoimport_rules.json")
 
 
+def _trial_state_path() -> Path:
+    return Path(__file__).resolve().parents[2] / ".runtime" / "autoimport_trial_state.json"
+
+
+TRIAL_STATE_KEEP_DAYS = 14
+
+
+@contextmanager
+def _trial_state_lock(state_path: Path):
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = Path(f"{state_path}.lock")
+    with lock_path.open("a+", encoding="utf-8") as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
+def _read_trial_state_unlocked(state_path: Path) -> dict[str, dict[str, list[str]]]:
+    try:
+        raw = json.loads(state_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"dates": {}}
+    if not isinstance(raw, dict):
+        return {"dates": {}}
+    dates_raw = raw.get("dates")
+    if not isinstance(dates_raw, dict):
+        return {"dates": {}}
+    cleaned: dict[str, dict[str, list[str]]] = {}
+    for day_key, entry in dates_raw.items():
+        if not isinstance(day_key, str) or not isinstance(entry, dict):
+            continue
+        paused = entry.get("trial_paused_rules")
+        if isinstance(paused, list):
+            cleaned[day_key] = {
+                "trial_paused_rules": sorted(
+                    {str(item) for item in paused if isinstance(item, str) and RULE_KEY_RE.fullmatch(item)}
+                )
+            }
+    return {"dates": cleaned}
+
+
+def _write_trial_state_atomic(state_path: Path, payload: dict[str, dict[str, list[str]]]) -> None:
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".autoimport_trial_", suffix=".tmp", dir=str(state_path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, state_path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def load_paused_trial_rules(day: date | None = None) -> set[str]:
+    target_day = (day or _local_today()).isoformat()
+    state_path = _trial_state_path()
+    if not state_path.exists():
+        return set()
+    with _trial_state_lock(state_path):
+        state = _read_trial_state_unlocked(state_path)
+    entry = state["dates"].get(target_day) or {}
+    return set(entry.get("trial_paused_rules") or [])
+
+
+def get_trial_state(day: date | None = None) -> dict[str, object]:
+    target_day = day or _local_today()
+    rules = load_rules()
+    paused = load_paused_trial_rules(target_day)
+    trial_rule_keys = sorted(rule["ruleKey"] for rule in rules if rule.get("trial"))
+    return {
+        "date": target_day.isoformat(),
+        "trialRuleKeys": trial_rule_keys,
+        "trialPausedRules": sorted(paused & set(trial_rule_keys)),
+    }
+
+
+def pause_trial_today(rule_key: str) -> dict[str, object]:
+    if not isinstance(rule_key, str) or not RULE_KEY_RE.fullmatch(rule_key):
+        raise WorkflowApiError("ruleKey 无效", code="invalid_request", status=400)
+    rules = load_rules()
+    rule = next((item for item in rules if item["ruleKey"] == rule_key), None)
+    if rule is None:
+        raise WorkflowApiError("自动导入规则不存在", code="not_found", status=404)
+    if not rule.get("trial"):
+        raise WorkflowApiError("仅试用中规则支持今日停试", code="conflict", status=409)
+    today = _local_today()
+    today_key = today.isoformat()
+    state_path = _trial_state_path()
+    with _trial_state_lock(state_path):
+        state = _read_trial_state_unlocked(state_path)
+        dates_map = state["dates"]
+        existing_paused = set((dates_map.get(today_key) or {}).get("trial_paused_rules") or [])
+        existing_paused.add(rule_key)
+        dates_map[today_key] = {"trial_paused_rules": sorted(existing_paused)}
+        keep_keys = sorted(dates_map.keys())[-TRIAL_STATE_KEEP_DAYS:]
+        pruned = {"dates": {k: dates_map[k] for k in keep_keys}}
+        _write_trial_state_atomic(state_path, pruned)
+    with transaction.atomic():
+        runs = AutomationLogicalRun.objects.select_for_update().filter(
+            chain_key=rule["chain"],
+            subject_key=rule["accountKey"],
+            plan_date=today,
+            trigger_source__in=TASK_TRIGGERS,
+        )
+        for run in runs:
+            summary = dict(run.plan_summary) if isinstance(run.plan_summary, dict) else {}
+            if summary.get("ruleKey") not in {None, rule_key}:
+                continue
+            summary["trialPausedToday"] = True
+            is_partial = run.overall_status == "finished" and summary.get("finalOutcome") == "partial"
+            if run.overall_status == "pending_claim" or is_partial:
+                run.overall_status = "failed"
+                summary["finalOutcome"] = "failed"
+                summary["lastErrorClass"] = "TRIAL_PAUSED_TODAY"
+                summary["heartbeatAt"] = None
+                summary["currentAttemptId"] = ""
+                summary["notBeforeAt"] = None
+            run.plan_summary = summary
+            run.save(update_fields=["overall_status", "plan_summary", "updated_at"])
+    return {
+        "ruleKey": rule_key,
+        "planDate": today_key,
+        "paused": True,
+        "trialPausedRules": sorted(existing_paused),
+    }
+
+
 def load_rules() -> list[dict[str, object]]:
     """Reads and validates config/autoimport rules; never caches across requests.
 
@@ -312,6 +450,7 @@ def _validate_rule(entry: object) -> dict[str, object]:
     schedule = entry.get("schedule")
     retry = entry.get("retry")
     enabled = entry.get("enabled")
+    trial = entry.get("trial", False)
     if (
         not isinstance(rule_key, str) or not RULE_KEY_RE.fullmatch(rule_key)
         or not isinstance(chain, str) or chain not in CHAIN_PROFILES
@@ -330,6 +469,7 @@ def _validate_rule(entry: object) -> dict[str, object]:
             or not 1 <= retry["maxAttempts"] <= 1000
         )
         or not isinstance(enabled, bool)
+        or not isinstance(trial, bool)
     ):
         raise WorkflowApiError("自动导入规则条目字段无效", code="autoimport_rules_invalid", status=503)
     return {
@@ -340,6 +480,7 @@ def _validate_rule(entry: object) -> dict[str, object]:
             "maxAttempts": retry.get("maxAttempts", DEFAULT_RETRY_MAX_ATTEMPTS),
         },
         "enabled": enabled,
+        "trial": trial,
     }
 
 
@@ -474,7 +615,12 @@ def _reclaim_stale_running(now: datetime, rules_by_key: dict[str, dict[str, obje
         run.save(update_fields=["overall_status", "plan_summary", "updated_at"])
 
 
-def _create_due_tasks(now: datetime, today: date, rules: list[dict[str, object]]) -> None:
+def _create_due_tasks(
+    now: datetime,
+    today: date,
+    rules: list[dict[str, object]],
+    paused_rules: frozenset[str] | set[str] = frozenset(),
+) -> None:
     """到点建任务 (方案.md §5.2 item 1): for each enabled rule whose scheduled
     time has passed in local time and that has no task yet today, create one
     pending_claim logical run plus one not_started AutomationModuleResult row
@@ -484,7 +630,7 @@ def _create_due_tasks(now: datetime, today: date, rules: list[dict[str, object]]
     collision is treated as "already exists", not an error."""
     current_time = now.astimezone(BEIJING).time()
     for rule in rules:
-        if not rule["enabled"]:
+        if not rule["enabled"] or rule["ruleKey"] in paused_rules:
             continue
         if current_time < _parse_hhmm(rule["schedule"]["at"]):
             continue
@@ -524,31 +670,73 @@ def _history_gap(run: AutomationLogicalRun) -> dict[str, list[str]]:
     return {source: dates for source, dates in raw.items() if dates} if isinstance(raw, dict) else {}
 
 
-def _create_history_tasks(now: datetime, today: date, rules: list[dict[str, object]]) -> None:
-    """Creates today's backfill run for every rule whose own task finished all its
-    sources but left older days missing. Waiting for a fully finished task keeps
-    the two from ever alternating: a task that stopped for a person (captcha,
-    rejected password) never gets a second run that would sign in again. The
-    first attempt waits one retry interval, the same spacing the gap retries had
-    when they were part of the day's own task."""
-    by_key = {rule["ruleKey"]: rule for rule in rules if rule["enabled"]}
+def _create_history_tasks(
+    now: datetime,
+    today: date,
+    rules: list[dict[str, object]],
+    paused_rules: frozenset[str] | set[str] = frozenset(),
+) -> None:
+    """Creates today's backfill run for succeeded sources that left older days
+    missing, even when sibling sources in the same multi-source rule failed
+    (finalOutcome in ("finished", "partial")). A task that stopped for
+    needs_human (or failed across all sources) never gets a backfill run that
+    would sign in again. The first attempt waits one retry interval."""
+    by_key = {rule["ruleKey"]: rule for rule in rules if rule["enabled"] and rule["ruleKey"] not in paused_rules}
     chains = {rule["chain"] for rule in by_key.values()}
+    if not chains:
+        return
     finished = AutomationLogicalRun.objects.filter(
         chain_key__in=chains, plan_date=today, trigger_source="schedule",
-        overall_status="finished", plan_summary__finalOutcome="finished",
+        overall_status="finished", plan_summary__finalOutcome__in=["finished", "partial"],
     )
     with_gap = [(run, _history_gap(run)) for run in finished]
     with_gap = [(run, gap) for run, gap in with_gap if gap]
     if not with_gap:
         return
-    existing = set(
-        AutomationLogicalRun.objects.filter(chain_key__in=chains, plan_date=today, trigger_source=HISTORY_TRIGGER)
-        .values_list("chain_key", "subject_key")
-    )
+    existing = {
+        (row.chain_key, row.subject_key): row
+        for row in AutomationLogicalRun.objects.select_for_update().filter(
+            chain_key__in=chains, plan_date=today, trigger_source=HISTORY_TRIGGER,
+        )
+    }
     for run, gap in with_gap:
-        rule = by_key.get(run.plan_summary.get("ruleKey"))
-        sources = [source for source in rule["sources"] if source in gap] if rule is not None else []
-        if not sources or (run.chain_key, run.subject_key) in existing:
+        if isinstance(run.plan_summary, dict) and run.plan_summary.get("trialPausedToday"):
+            continue
+        rule = by_key.get(run.plan_summary.get("ruleKey") if isinstance(run.plan_summary, dict) else None)
+        if rule is None:
+            continue
+        succeeded_sources = set(
+            AutomationModuleResult.objects.filter(logical_run_id=run.logical_run_id)
+            .filter(Q(import_status="succeeded") | Q(business_state="verified"))
+            .values_list("dataset", flat=True)
+        )
+        sources = [source for source in rule["sources"] if source in gap and source in succeeded_sources]
+        if not sources:
+            continue
+        existing_run = existing.get((run.chain_key, run.subject_key))
+        if existing_run is not None:
+            if existing_run.overall_status == "pending_claim":
+                existing_sources = list(
+                    AutomationModuleResult.objects.filter(logical_run_id=existing_run.logical_run_id)
+                    .values_list("dataset", flat=True)
+                )
+                added = [source for source in sources if source not in existing_sources]
+                if added:
+                    summary = dict(existing_run.plan_summary) if isinstance(existing_run.plan_summary, dict) else {}
+                    merged_sources = [source for source in rule["sources"] if source in (set(existing_sources) | set(added))]
+                    merged_gap = {**(summary.get("historyGap") or {}), **{source: gap[source] for source in added}}
+                    for source in added:
+                        AutomationModuleResult.objects.get_or_create(
+                            logical_run_id=existing_run.logical_run_id,
+                            module_key=_module_key(run.chain_key, source),
+                            subject_key=run.subject_key,
+                            dataset=source,
+                            date_range=today.isoformat(),
+                        )
+                    summary["sources"] = merged_sources
+                    summary["historyGap"] = merged_gap
+                    existing_run.plan_summary = summary
+                    existing_run.save(update_fields=["plan_summary", "updated_at"])
             continue
         not_before = now + timedelta(minutes=rule["retry"]["intervalMinutes"])
         local_not_before = not_before.astimezone(BEIJING)
@@ -578,7 +766,12 @@ def _create_history_tasks(now: datetime, today: date, rules: list[dict[str, obje
             continue  # Another claim call created it first.
 
 
-def _requeue_due_retries(now: datetime, today: date, rules: list[dict[str, object]]) -> None:
+def _requeue_due_retries(
+    now: datetime,
+    today: date,
+    rules: list[dict[str, object]],
+    paused_rules: frozenset[str] | set[str] = frozenset(),
+) -> None:
     """失败重试 (方案.md §5.3 / 阻断2 / 建议修1): a `failed` task, or a
     `finished` task whose plan_summary.finalOutcome is `partial` (建议修1:
     "finished+partial 仍会重试" -- it is a terminal *attempt* state but not a
@@ -601,6 +794,8 @@ def _requeue_due_retries(now: datetime, today: date, rules: list[dict[str, objec
     ).filter(Q(overall_status="failed") | Q(overall_status="finished", plan_summary__finalOutcome="partial"))
     for run in candidates:
         rule_key = run.plan_summary.get("ruleKey") if isinstance(run.plan_summary, dict) else None
+        if rule_key in paused_rules or (isinstance(run.plan_summary, dict) and run.plan_summary.get("trialPausedToday")):
+            continue
         rule = by_key.get(rule_key)
         if rule is None or rule["chain"] != run.chain_key:
             continue
@@ -780,6 +975,7 @@ def tick_and_claim(worker_id: str, exclude_browser_groups: frozenset[str] | None
     rules_by_key = {rule["ruleKey"]: rule for rule in rules}
     now = django_timezone.now()
     today = _local_today()
+    paused_rules = load_paused_trial_rules(today)
     with transaction.atomic():
         # 并行调度 反审 可选3: serializes this entire tick (due-task creation,
         # recovery, retry, and claim) against any other concurrent
@@ -787,9 +983,9 @@ def tick_and_claim(worker_id: str, exclude_browser_groups: frozenset[str] | None
         # Held for the whole transaction below, released on commit/rollback.
         _lock_tick_and_claim()
         _reclaim_stale_running(now, rules_by_key)
-        _create_due_tasks(now, today, rules)
-        _create_history_tasks(now, today, rules)
-        _requeue_due_retries(now, today, rules)
+        _create_due_tasks(now, today, rules, paused_rules)
+        _create_history_tasks(now, today, rules, paused_rules)
+        _requeue_due_retries(now, today, rules, paused_rules)
         _expire_stale_pending_tasks(now, today, rules)
         chains = {rule["chain"] for rule in rules}
         running_subjects = _running_subjects_snapshot(chains)
@@ -810,14 +1006,23 @@ def tick_and_claim(worker_id: str, exclude_browser_groups: frozenset[str] | None
         # row in creation order instead, the same tolerant parse
         # _not_before_at uses elsewhere. The candidate list is bounded by how
         # many *distinct* subject_keys this chain has, never unbounded.
-        candidate = None
-        for row in (
+        rule_order = {rule["ruleKey"]: idx for idx, rule in enumerate(rules)}
+        pending_candidates = sorted(
             AutomationLogicalRun.objects.select_for_update(skip_locked=True)
             .filter(chain_key__in=chains, overall_status="pending_claim", plan_date=today)
-            .exclude(subject_key__in=running_subjects)
-            # The day's own tasks go first; history backfill only fills idle time.
-            .order_by(Case(When(trigger_source=HISTORY_TRIGGER, then=1), default=0), "created_at")
-        ):
+            .exclude(subject_key__in=running_subjects),
+            key=lambda row: (
+                1 if row.trigger_source == HISTORY_TRIGGER else 0,
+                row.created_at,
+                rule_order.get(
+                    row.plan_summary.get("ruleKey") if isinstance(row.plan_summary, dict) else "",
+                    len(rules),
+                ),
+                str(row.logical_run_id),
+            ),
+        )
+        candidate = None
+        for row in pending_candidates:
             not_before = _not_before_at(row)
             if not_before is not None and not_before > now:
                 continue
@@ -828,6 +1033,8 @@ def tick_and_claim(worker_id: str, exclude_browser_groups: frozenset[str] | None
             # file changed mid-day) falls through to the existing "rule is
             # None" guard further down, exactly as before this change.
             row_rule_key = row.plan_summary.get("ruleKey") if isinstance(row.plan_summary, dict) else None
+            if row_rule_key in paused_rules or (isinstance(row.plan_summary, dict) and row.plan_summary.get("trialPausedToday")):
+                continue
             row_rule = rules_by_key.get(row_rule_key)
             if row_rule is not None and row_rule["browserGroup"] in running_groups:
                 continue

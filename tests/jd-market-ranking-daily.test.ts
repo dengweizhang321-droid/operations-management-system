@@ -184,13 +184,13 @@ test("JD market runner follows the new seven UI steps and verifies native XLSX b
   assert.match(runner, /jdDateRangeSelectionPlan\(date, date\)/);
   assert.match(runner, /page\.waitForEvent\("download"/);
   assert.match(runner, /downloadProductRank\.ajax/);
-  assert.match(runner, /assertJdMarketNativeDownloadRequest\(nativeRequest, target, date\)/);
+  assert.match(runner, /assertJdMarketNativeDownloadRequest\(nativeRequest, target, date, \{ scope \}\)/);
   assert.match(runner, /suggestedName[\s\S]*\\\.xlsx/);
   assert.match(runner, /bytes\[0\] !== 0x50 \|\| bytes\[1\] !== 0x4b/);
   assert.match(runner, /原生下载只允许单个自然日分块/);
   assert.match(runner, /plan\.version !== 4/);
   assert.match(runner, /saveEvidenceScreenshot\(page, plan, targetPlan, "downloadReady"\)/);
-  assert.match(runner, /inspectSignedChunk\(runDirectory, config, target, chunk\)/);
+  assert.match(runner, /inspectSignedChunk\(runDirectory, config, target, chunk, targetScope\)/);
   assert.match(runner, /application\/vnd\.openxmlformats-officedocument\.spreadsheetml\.sheet/);
   assert.match(runner, /validateJdMarketImportResponse\(response\.status, body, evidence\)/);
   assert.match(runner, /assertJdMarketImportProof\(chunk\.importProof, evidence\)/);

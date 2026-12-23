@@ -112,6 +112,10 @@ ACTION_DRAFT_KINDS = (
     "system_config_update_draft",
     "jd_promotion_adjustment_draft",
     "replenishment_draft",
+    "finance_workbook_import_draft",
+    "replenishment_dispatch_draft",
+    "netshop_exclusion_draft",
+    "jzt_negative_keyword_draft",
 )
 
 

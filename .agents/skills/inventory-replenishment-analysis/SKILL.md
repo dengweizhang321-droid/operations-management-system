@@ -30,6 +30,13 @@ description: 分析库存与备货：库龄超过180天的积压清单与工厂�
 - 原计划备货量不等于实际未交量，未核实收货不全算现货。
 - 近 30 天均速不能直接外推整个旺季。
 - 预测与补货方案仅为当日分析，不作为下单授权。
+- **自有仓与京东自营仓两套账永不相加**：自有仓（POP/天猫/广东仓等）与京东自营仓分别统计、各自写明快照日期；「京东已下单未到」不等于在途。
+- **清单核货与组合装拆分**：核查多 SKU 或含组合装的发运/齐套能力时，先用 `lookup_erp_product_master`（`mode="combo_search"` / `"product_codes"`）拆解子件 BOM，按共用子件合并计算缺口，不重复分配库存；`get_inventory_health` / `get_inventory_page_data` 的翻页样本行不能直接加总充当全量。
+
+## 系统取数与月报参考
+
+- 使用 `get_inventory_health`（库存健康总览）、`get_inventory_page_data`（`view="age"`/`"inbound"`/`"guangdong"`/`"tmall_warehouse"`/`"jd_logistics"`）、`list_replenishment_plans`（只读备货计划）及 `lookup_erp_product_master`（组合装 BOM）；完整导出分析使用 `describe_system_datasets` + `start_pi_dataset_export` / `get_pi_dataset_export`（或 `request_codex_domain_dataset`、`run_pandas_analysis`），口径疑问查 `search_system_knowledge`。
+- 京东自营四道周转闸补货判断详参独立技能 `jd-selfop-restock`；库存健康度月报口径与必备指标详参同目录 `references/stock-health-report.md`。
 
 ## 交付前自检
 

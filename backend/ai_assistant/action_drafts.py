@@ -60,6 +60,20 @@ L1_ADMIN_ONLY_KINDS = frozenset(DWS_KIND_TO_COMMAND.keys()) | frozenset({
     "system_space_image_draft",
     "system_knowledge_ingest_draft",
     "system_config_update_draft",
+    "finance_workbook_import_draft",
+})
+
+DOMAIN_DISPATCH_KINDS = frozenset({
+    "finance_workbook_import_draft",
+    "replenishment_dispatch_draft",
+    "netshop_exclusion_draft",
+    "jzt_negative_keyword_draft",
+})
+
+UNSCOPED_OPERATOR_OR_ADMIN_KINDS = frozenset({
+    "replenishment_dispatch_draft",
+    "netshop_exclusion_draft",
+    "jzt_negative_keyword_draft",
 })
 
 RISK_BY_KIND = {
@@ -83,6 +97,10 @@ RISK_BY_KIND = {
     "system_config_update_draft": "high",
     "jd_promotion_adjustment_draft": "high",
     "replenishment_draft": "high",
+    "finance_workbook_import_draft": "high",
+    "replenishment_dispatch_draft": "high",
+    "netshop_exclusion_draft": "high",
+    "jzt_negative_keyword_draft": "high",
 }
 
 _CONFIRM_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
@@ -303,6 +321,64 @@ def _validate_kind_payload(action_kind: str, payload: dict[str, Any]) -> dict[st
         out = dict(payload)
         out["target"] = target
         return out
+    if action_kind == "finance_workbook_import_draft":
+        workbook_kind = choice(str(payload.get("workbookKind") or ""), ["monthly_finance", "shipping_rate"], "workbookKind")
+        raw_hash = str(payload.get("rawFileHash") or payload.get("fileDigest") or "").strip().lower()
+        if len(raw_hash) != 64 or any(c not in "0123456789abcdef" for c in raw_hash):
+            raise AiError("财报导入草稿缺少有效的 64 位 SHA-256 摘要（rawFileHash）", "invalid_request", 400)
+        if not isinstance(payload.get("normalizedPayload"), dict) and not str(payload.get("nodeId") or "").strip():
+            raise AiError("财报导入草稿必须提供 normalizedPayload 或 nodeId", "invalid_request", 400)
+        out = dict(payload)
+        out["workbookKind"] = workbook_kind
+        out["rawFileHash"] = raw_hash
+        return out
+    if action_kind == "replenishment_dispatch_draft":
+        unknown = set(payload) - system_actions._REPLENISHMENT_DISPATCH_ALLOWED_KEYS
+        if unknown:
+            raise AiError(f"备货派单草稿包含未授权字段：{sorted(unknown)[0]}", "invalid_request", 400)
+        plan_ids = payload.get("planIds")
+        items = payload.get("items")
+        has_plans = isinstance(plan_ids, list) and len(plan_ids) > 0
+        has_items = isinstance(items, list) and len(items) > 0
+        if not has_plans and not has_items:
+            raise AiError("备货派单草稿必须提供非空的 planIds 或 items", "invalid_request", 400)
+        if payload.get("payloadSha256") and payload.get("expectedSha256") and str(payload["payloadSha256"]) != str(payload["expectedSha256"]):
+            raise AiError("备货派单草稿摘要不一致", "digest_mismatch", 409)
+        return dict(payload)
+    if action_kind == "netshop_exclusion_draft":
+        if payload.get("action") == "revert":
+            if payload.get("exclusionId") is None and payload.get("id") is None:
+                raise AiError("撤销剔除草稿必须提供 exclusionId", "invalid_request", 400)
+            return dict(payload)
+        raw_items = payload.get("exclusions") if isinstance(payload.get("exclusions"), list) else [payload]
+        if not raw_items:
+            raise AiError("网店剔除草稿必须包含至少一条剔除明细", "invalid_request", 400)
+        forbidden = ("aov_spike", "order_amount_spike", "客单突刺", "客单价突刺", "客单异常")
+        for idx, item in enumerate(raw_items, 1):
+            if not isinstance(item, dict):
+                raise AiError(f"第 {idx} 条剔除明细格式无效", "invalid_request", 400)
+            for k in ("triggerSource", "trigger_source", "signalType", "signal_type", "autoRule", "reason"):
+                val = str(item.get(k) or "").strip().lower()
+                if any(tok in val for tok in forbidden):
+                    raise AiError("严禁按客单价突刺触发剔除", "forbidden_exclusion_trigger", 422)
+            text(str(item.get("platform") or ""), "platform", 32)
+            text(str(item.get("shopName") or item.get("shop_name") or ""), "shopName", 100)
+            text(str(item.get("businessDate") or item.get("business_date") or ""), "businessDate", 10)
+            text(str(item.get("code") or ""), "code", 200)
+            text(str(item.get("triggerSource") or item.get("trigger_source") or ""), "triggerSource", 32)
+        return dict(payload)
+    if action_kind == "jzt_negative_keyword_draft":
+        if not str(payload.get("shopName") or payload.get("shop_name") or "").strip() and not payload.get("configId") and not payload.get("config_id"):
+            raise AiError("京准通否词草稿必须提供 shopName 或 configId", "invalid_request", 400)
+        action_name = str(payload.get("action") or "confirm_negative_draft").strip()
+        if action_name not in {"confirm_negative_draft", "apply_negatives", "live_dispatch", "verify_negatives", "reset_fuse"}:
+            raise AiError("京准通草稿 action 无效", "invalid_request", 400)
+        if action_name in {"confirm_negative_draft", "apply_negatives", "live_dispatch"}:
+            has_items = isinstance(payload.get("items"), list) and len(payload["items"]) > 0
+            has_tickets = isinstance(payload.get("ticketIds"), list) and len(payload["ticketIds"]) > 0
+            if not has_items and not has_tickets:
+                raise AiError("京准通否词草稿必须提供 items 或 ticketIds", "invalid_request", 400)
+        return dict(payload)
     if action_kind in DWS_KIND_TO_COMMAND:
         title = text(str(payload.get("title") or ""), "title", 200)
         out = dict(payload)
@@ -321,6 +397,8 @@ def create_draft(body: dict[str, Any], principal) -> dict[str, Any]:
     action_kind = choice(body["actionKind"], list(ACTION_DRAFT_KINDS), "actionKind")
     if action_kind in L1_ADMIN_ONLY_KINDS:
         dws_bridge.require_l1_admin(principal)
+    elif action_kind in UNSCOPED_OPERATOR_OR_ADMIN_KINDS:
+        system_actions.require_unscoped_operator_or_admin(principal, "创建该业务确认草稿")
     title = text(body["title"], "title", 200)
     summary = text(body.get("summary", ""), "summary", 800, empty=True)
     project_id = identifier(body["projectId"], "projectId") if body.get("projectId") else None
@@ -359,6 +437,8 @@ def confirm_and_execute(body: dict[str, Any], principal, *, config_reader=None) 
     authorize_owner(row, principal)
     if row.action_kind in L1_ADMIN_ONLY_KINDS:
         dws_bridge.require_l1_admin(principal)
+    elif row.action_kind in UNSCOPED_OPERATOR_OR_ADMIN_KINDS:
+        system_actions.require_unscoped_operator_or_admin(principal, "确认执行该业务动作")
     if row.status == "executed":
         return {"item": draft_record(row), "replayed": True}
     if row.status != "draft":
@@ -369,18 +449,30 @@ def confirm_and_execute(body: dict[str, Any], principal, *, config_reader=None) 
     if str(body["expectedDigest"]) != row.payload_digest:
         raise AiError("草稿内容摘要不匹配，请刷新核对后再确认", "digest_mismatch", 409)
 
+    payload = json.loads(row.payload_json or "{}")
+    if digest({"actionKind": row.action_kind, "title": row.title, "payload": payload}) != row.payload_digest:
+        raise AiError("草稿载荷完整性校验失败，请重新生成后再确认", "digest_mismatch", 409)
+
     row.status = "confirmed"
     row.confirmed_at = now
     row.updated_at = now
     row.save(update_fields=["status", "confirmed_at", "updated_at"])
 
-    payload = json.loads(row.payload_json or "{}")
     delivery_attachment = None
     try:
         if row.action_kind in DWS_KIND_TO_COMMAND:
             cmd = DWS_KIND_TO_COMMAND[row.action_kind]
             bridge_res = dws_bridge.execute_confirmed_write(cmd, payload, row.payload_digest, principal)
             receipt = {"channel": "dws_loopback_bridge", "command": cmd, "bridgeResult": bridge_res}
+        elif row.action_kind in DOMAIN_DISPATCH_KINDS:
+            res = system_actions.dispatch_confirmed_domain_action(
+                row.action_kind,
+                payload,
+                row.payload_digest,
+                principal,
+                draft_id=row.id,
+            )
+            receipt = {"channel": "domain_writer_hmac", "actionKind": row.action_kind, "result": res}
         elif row.action_kind == "dingtalk_bot_notify_draft":
             reader = config_reader or _default_dingtalk_config_reader()
             notify_res = dingtalk_transport.send_proactive_bot_message(
@@ -435,20 +527,24 @@ def confirm_and_execute(body: dict[str, Any], principal, *, config_reader=None) 
     return out
 
 
+def _lookup_by_confirm_code(owner_email: str, norm_code: str) -> AiConfirmedActionDraft | None:
+    qs = AiConfirmedActionDraft.objects.filter(
+        owner_email=owner_email.lower(),
+        confirm_code=norm_code,
+    )
+    active = qs.filter(status="draft").order_by("-created_at").first()
+    if active is not None:
+        return active
+    return qs.order_by("-created_at").first()
+
+
 def confirm_by_code(code: str, principal, *, config_reader=None) -> dict[str, Any]:
     """Confirm and execute a pending action draft using its short 4-char confirmation code (in-DingTalk loop)."""
     current_principal(principal, write=True)
     norm_code = (code or "").strip().upper()
     if not norm_code or len(norm_code) > 12:
         raise AiError("确认码格式无效", "invalid_request", 400)
-    row = (
-        AiConfirmedActionDraft.objects.filter(
-            owner_email=principal.email.lower(),
-            confirm_code=norm_code,
-        )
-        .order_by("-created_at")
-        .first()
-    )
+    row = _lookup_by_confirm_code(principal.email, norm_code)
     if not row:
         raise AiError(f"未找到确认码 {norm_code} 对应的待确认草稿", "not_found", 404)
     return confirm_and_execute(
@@ -479,14 +575,7 @@ def reject_by_code(code: str, principal, reason: str = "钉钉对话内取消") 
     norm_code = (code or "").strip().upper()
     if not norm_code or len(norm_code) > 12:
         raise AiError("确认码格式无效", "invalid_request", 400)
-    row = (
-        AiConfirmedActionDraft.objects.filter(
-            owner_email=principal.email.lower(),
-            confirm_code=norm_code,
-        )
-        .order_by("-created_at")
-        .first()
-    )
+    row = _lookup_by_confirm_code(principal.email, norm_code)
     if not row:
         raise AiError(f"未找到确认码 {norm_code} 对应的草稿", "not_found", 404)
     return reject_draft({"action": "reject", "id": row.id, "reason": reason}, principal)

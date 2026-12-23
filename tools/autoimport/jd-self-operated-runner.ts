@@ -1,7 +1,14 @@
+import { createHash } from "node:crypto";
+import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { isJdChromiumRunLockBusyError } from "../../lib/jd/chromium-run-lock";
+import * as XLSX from "xlsx";
+import { isJdChromiumRunLockBusyError, withJdChromiumRunLock } from "../../lib/jd/chromium-run-lock";
 import { isJdInteractiveBrowserFailure } from "../../lib/jd/browser-mode";
+import { openOwnedJdPage } from "../../lib/jd/owned-page";
 import { getJdSelfOperatedAccount } from "../../lib/jd/self-operated-registry";
+import { closeChromeBrowser, launchDedicatedChrome } from "../../lib/jackyun/cdp-client";
+import { connectPlaywrightBrowser } from "../../lib/jackyun/playwright-client";
+import { normalizeJdLocalBaseUrl } from "../jd-n8n-pipeline";
 import { runJdSelfOperatedExport, type JdSelfOperatedExportOptions, type JdSelfOperatedExportResult } from "../jd-self-operated-export";
 import { runJdVcPurchaseExportAndImport } from "../jd-vc-purchase-export";
 import { runJdVcReconciliationExportAndImport } from "../jd-vc-reconciliation-export";
@@ -18,8 +25,10 @@ export const jdSelfOperatedSources = [
   "purchase_orders",
   "reconciliation",
   "enterprise_sales",
+  "vc_product_master",
 ] as const;
 export type JdSelfOperatedSource = (typeof jdSelfOperatedSources)[number];
+export const JD_VC_PRODUCT_MASTER_URL = "https://wares-jdm.jd.com/ware/wareList?businessModel=1&activeTab=AllWare";
 
 export function jdSelfOperatedHelperRequestError(
   stage: string,
@@ -162,6 +171,234 @@ export function classifyJdSelfOperatedError(error: unknown): { needsHuman: boole
   return { needsHuman: false, errorClass: failureCode("JD_SELF_OPERATED", "RUN", error) };
 }
 
+export type JdVcProductMasterRow = {
+  spuId: string;
+  skuId: string;
+  productName: string;
+  brand: string;
+  category: string;
+  salesman: string;
+  status: string;
+  imageUrl: string;
+  skuCount: number;
+  priceCents: number;
+};
+
+export type JdVcProductMasterExportResult = {
+  status: "imported" | "duplicate";
+  batchId: string;
+  departmentId: string;
+  rowCount: number;
+  spuCount: number;
+  snapshotDate: string;
+  rawFileSha256: string;
+  filePath: string;
+};
+
+function cleanVcText(value: unknown): string {
+  return value === null || value === undefined ? "" : String(value).trim();
+}
+
+function normalizeVcImageUrl(raw: unknown): string {
+  const text = cleanVcText(raw);
+  if (!text) return "";
+  if (/^https?:\/\//i.test(text)) return text;
+  if (text.startsWith("//")) return `https:${text}`;
+  const trimmed = text.replace(/^\/+/, "");
+  return `https://img10.360buyimg.com/n1/${trimmed}`;
+}
+
+export function mapJdVcWareProductRow(item: Record<string, unknown>): JdVcProductMasterRow | null {
+  const spuId = cleanVcText(item.productId ?? item.wareId ?? item.spuId);
+  if (!spuId) return null;
+  const brandVo = (item.brandVO && typeof item.brandVO === "object" ? item.brandVO : {}) as Record<string, unknown>;
+  const shopCategories = Array.isArray(item.shopCategoryPath)
+    ? item.shopCategoryPath.map((v) => cleanVcText(v)).filter(Boolean)
+    : [];
+  const rawPrice = Number(String(item.jdPrice ?? item.marketPrice ?? item.price ?? "0").replace(/[¥￥,\s]/g, "").trim());
+  const priceCents = Number.isFinite(rawPrice) ? Math.round(rawPrice * 100) : 0;
+  const skuCountRaw = Number(item.skuNum ?? item.skuCount ?? 1);
+  const skuCount = Number.isFinite(skuCountRaw) && skuCountRaw >= 0 ? Math.round(skuCountRaw) : 1;
+  return {
+    spuId,
+    skuId: cleanVcText(item.skuId),
+    productName: cleanVcText(item.productName ?? item.wareName ?? item.title),
+    brand: cleanVcText(brandVo.brandName ?? item.brandName),
+    category: shopCategories.join(" / ") || cleanVcText(item.categoryName ?? item.cid3Name),
+    salesman: cleanVcText(item.salerName ?? item.purchaser ?? item.salesman),
+    status: cleanVcText(item.wareStatusName ?? item.productStateName ?? item.productState) || "在售",
+    imageUrl: normalizeVcImageUrl(item.logo ?? item.mainPic ?? item.imageUrl),
+    skuCount,
+    priceCents,
+  };
+}
+
+export async function runJdVcProductMasterExportAndImport(options: {
+  root: string;
+  accountKey: string;
+  planDate: string;
+  artifactDir: string;
+  baseUrl: string;
+  request?: typeof fetch;
+  onProgress?: () => Promise<void>;
+}): Promise<JdVcProductMasterExportResult> {
+  const account = await getJdSelfOperatedAccount(options.accountKey, options.root);
+  const fetcher = options.request ?? fetch;
+  const baseUrl = normalizeJdLocalBaseUrl(options.baseUrl);
+
+  const rows = await withJdChromiumRunLock("jd-vc-product-master", async () => {
+    const launched = await launchDedicatedChrome({
+      executablePath: account.browser.executablePath,
+      profileDirectory: account.browser.userDataDir || account.browser.profileDir,
+      profileName: account.browser.profileName,
+      port: account.browser.debugPort,
+      headless: true,
+      startUrl: "about:blank",
+    });
+    if (!launched) {
+      throw new Error(`JD_CHROME_PORT_BUSY: 端口 ${account.browser.debugPort} 已被占用`);
+    }
+    try {
+      const browser = await connectPlaywrightBrowser(account.browser.debugPort);
+      try {
+        const page = await openOwnedJdPage(browser);
+        try {
+          const collected = new Map<string, JdVcProductMasterRow>();
+          let totalCount = 0;
+          let responseCounter = 0;
+          const capture = async (res: { url: () => string; json: () => Promise<unknown> }) => {
+            if (!/queryValidProductList/i.test(res.url())) return;
+            try {
+              const json = (await res.json()) as {
+                code?: number;
+                data?: { totalCount?: number; data?: Array<Record<string, unknown>> };
+              };
+              if (json?.code === 200 && Array.isArray(json?.data?.data)) {
+                if (typeof json.data.totalCount === "number" && json.data.totalCount > totalCount) {
+                  totalCount = json.data.totalCount;
+                }
+                for (const item of json.data.data) {
+                  const mapped = mapJdVcWareProductRow(item);
+                  if (mapped && !collected.has(mapped.spuId)) {
+                    collected.set(mapped.spuId, mapped);
+                  }
+                }
+                responseCounter += 1;
+              }
+            } catch {
+              /* ignore non-JSON */
+            }
+          };
+
+          page.on("response", capture);
+          await page.setViewportSize({ width: 1440, height: 1000 });
+          await page.goto(JD_VC_PRODUCT_MASTER_URL, { waitUntil: "domcontentloaded", timeout: 45_000 });
+          for (let waitTick = 0; waitTick < 60; waitTick += 1) {
+            if (responseCounter > 0) break;
+            if (/passport\.jd\.com|login\.jd\.com/i.test(page.url())) break;
+            await page.waitForTimeout(500);
+          }
+          if (/passport\.jd\.com|login\.jd\.com/i.test(page.url())) {
+            throw new Error(`JD_SELF_OPERATED_LOGIN_MANUAL_ACTION: VC 商品列表未登录 (${page.url()})`);
+          }
+
+          for (let step = 0; step < 60; step += 1) {
+            if (options.onProgress) await options.onProgress();
+            if (totalCount > 0 && collected.size >= totalCount) break;
+            const nextBtn = page.locator("button.btn-next:not([disabled])").first();
+            if ((await nextBtn.count()) === 0) break;
+            const prev = responseCounter;
+            await nextBtn.click().catch(() => undefined);
+            for (let tick = 0; tick < 30; tick += 1) {
+              if (responseCounter > prev) break;
+              await page.waitForTimeout(200);
+            }
+            if (responseCounter === prev) break;
+            await page.waitForTimeout(250);
+          }
+          page.off("response", capture);
+          if (collected.size === 0) {
+            throw new Error("JD_SELF_OPERATED_VC_MASTER_EMPTY: 未获取到 VC 自营商品主数据");
+          }
+          return [...collected.values()];
+        } finally {
+          await page.close().catch(() => undefined);
+        }
+      } finally {
+        await browser.close().catch(() => undefined);
+      }
+    } finally {
+      await closeChromeBrowser(account.browser.debugPort).catch(() => undefined);
+    }
+  });
+
+  await mkdir(account.browser.downloadDir, { recursive: true });
+  await mkdir(options.artifactDir, { recursive: true });
+  const wb = XLSX.utils.book_new();
+  const sheet = XLSX.utils.aoa_to_sheet([
+    ["SPU编码", "SKU编码", "商品名称", "品牌", "类目", "采销员", "状态", "SKU数", "价格(元)", "主图"],
+    ...rows.map((r) => [
+      r.spuId,
+      r.skuId,
+      r.productName,
+      r.brand,
+      r.category,
+      r.salesman,
+      r.status,
+      r.skuCount,
+      (r.priceCents / 100).toFixed(2),
+      r.imageUrl,
+    ]),
+  ]);
+  XLSX.utils.book_append_sheet(wb, sheet, "VC商品主数据");
+  const fileName = `vc-product-master-${account.supplierCode}-${options.planDate}.xlsx`;
+  const filePath = path.join(account.browser.downloadDir, fileName);
+  const bytes = new Uint8Array(XLSX.write(wb, { type: "buffer", bookType: "xlsx" }));
+  await writeFile(filePath, bytes);
+  const rawFileHash = createHash("sha256").update(bytes).digest("hex");
+
+  const importResponse = await fetcher(`${baseUrl}/api/inventory/jd-self-operated`, {
+    method: "POST",
+    redirect: "manual",
+    signal: AbortSignal.timeout(60_000),
+    headers: { accept: "application/json", "content-type": "application/json", origin: baseUrl },
+    body: JSON.stringify({
+      operation: "import_product_master",
+      supplierCode: account.supplierCode,
+      supplierName: account.supplierName,
+      snapshotDate: options.planDate,
+      fileName,
+      rawFileHash,
+      rows,
+    }),
+  });
+  const importJson = (await importResponse.json().catch(() => null)) as {
+    success?: boolean;
+    error?: string;
+    data?: {
+      batchId?: string;
+      departmentId?: string;
+      status?: "imported" | "duplicate";
+      rowCount?: number;
+      spuCount?: number;
+      snapshotDate?: string;
+    };
+  } | null;
+  if (!importResponse.ok || !importJson?.success || !importJson.data?.batchId) {
+    throw new Error(importJson?.error ?? `JD_VC_PRODUCT_MASTER_IMPORT_FAILED_${importResponse.status}`);
+  }
+  return {
+    status: importJson.data.status === "duplicate" ? "duplicate" : "imported",
+    batchId: importJson.data.batchId,
+    departmentId: importJson.data.departmentId ?? `jd-selfop-${account.supplierCode}`,
+    rowCount: importJson.data.rowCount ?? rows.length,
+    spuCount: importJson.data.spuCount ?? rows.length,
+    snapshotDate: importJson.data.snapshotDate ?? options.planDate,
+    rawFileSha256: rawFileHash,
+    filePath,
+  };
+}
+
 export type JdSelfOperatedRunnerDependencies = {
   baseUrl?: string;
   request?: typeof fetch;
@@ -170,6 +407,7 @@ export type JdSelfOperatedRunnerDependencies = {
   reconciliationExporter?: typeof runJdVcReconciliationExportAndImport;
   b2bExporter?: typeof runJdszB2bExportAndImport;
   b2bCoverageReader?: typeof readJdszB2bCoverage;
+  vcProductMasterExporter?: typeof runJdVcProductMasterExportAndImport;
   reportOverride?: (event: JdSelfOperatedReportEvent) => Promise<void>;
   heartbeatOverride?: () => Promise<void>;
 };
@@ -377,6 +615,33 @@ export async function runJdSelfOperatedAutoimportTask(
             ...(result.batchId ? { batchId: result.batchId } : {}),
             rowCount: result.rowCount,
             ...(result.rawFileSha256 ? { rawFileSha256: result.rawFileSha256 } : {}),
+          });
+        } else if (source === "vc_product_master") {
+          const result = await (deps.vcProductMasterExporter ?? runJdVcProductMasterExportAndImport)({
+            root,
+            accountKey: task.accountKey,
+            planDate: task.planDate,
+            artifactDir: path.join(artifactDir, "vc-product-master"),
+            baseUrl,
+            request: deps.request,
+            onProgress: heartbeat,
+          });
+          anySucceeded = true;
+          anyRealProgress = true;
+          verifySummary[source] = {
+            batchId: result.batchId,
+            rowCount: result.rowCount,
+            spuCount: result.spuCount,
+            snapshotDate: result.snapshotDate,
+          };
+          await report({
+            kind: "source",
+            source,
+            status: result.status,
+            stage: "verified",
+            batchId: result.batchId,
+            rowCount: result.rowCount,
+            rawFileSha256: result.rawFileSha256,
           });
         }
       } catch (error) {

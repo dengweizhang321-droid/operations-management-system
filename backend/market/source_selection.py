@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import calendar
 import re
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import date
 from typing import Any
 
+from .comparability import Board, board, check_period_comparability
 from .models import MarketRankingEntry
 
 ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -121,5 +123,151 @@ def resolve_category_month_source(
         "scope": scope,
         "rankingDimension": ranking_dimension,
         "yearMonth": year_month,
+        "boardGranularity": (
+            "daily" if decision["source"] == "daily_sum"
+            else "month" if decision["source"] == "monthly_top_snapshot"
+            else None
+        ),
         **decision,
+    }
+
+
+def _month_boards_for_category(
+    category: str,
+    scope: str,
+    ranking_dimension: str,
+    year_month: str,
+    price_band_filter: str,
+) -> tuple[dict[str, Any], list[Board]]:
+    expected_days = month_expected_days(year_month)
+    month_start = f"{year_month}-01"
+    month_end = f"{year_month}-{expected_days:02d}"
+    periods = list(
+        MarketRankingEntry.objects.filter(
+            category=category,
+            scope=scope,
+            ranking_dimension=ranking_dimension,
+            price_band_filter=price_band_filter,
+            period_start__gte=month_start,
+            period_end__lte=month_end,
+        )
+        .values_list("period_start", "period_end")
+        .distinct()
+    )
+    daily_dates = sorted({ps for ps, pe in periods if is_daily_period(ps, pe)})
+    has_monthly = any(ps == month_start and pe == month_end for ps, pe in periods)
+    decision = select_monthly_source(len(daily_dates), expected_days, has_monthly)
+    source_meta = {
+        "category": category,
+        "scope": scope,
+        "rankingDimension": ranking_dimension,
+        "yearMonth": year_month,
+        **decision,
+    }
+    if decision["source"] == "daily_sum":
+        boards = [
+            board({
+                "category": category,
+                "period_start": day,
+                "period_end": day,
+                "is_calendar_month": False,
+                "scope": scope,
+                "price_band_filter": price_band_filter,
+            })
+            for day in daily_dates
+        ]
+    elif decision["source"] == "monthly_top_snapshot":
+        boards = [
+            board({
+                "category": category,
+                "period_start": month_start,
+                "period_end": month_end,
+                "is_calendar_month": True,
+                "scope": scope,
+                "price_band_filter": price_band_filter,
+            })
+        ]
+    else:
+        boards = []
+    return source_meta, boards
+
+
+def assess_boards_comparability(
+    current_entries: Iterable[Any],
+    base_entries: Iterable[Any],
+    *,
+    start: date | str,
+    base_start: date | str,
+    owners: Mapping[str, str] | None = None,
+    monthly: bool = False,
+    kind: str = "mom",
+    max_dropped: float = 0.25,
+    cur_totals: Mapping[str, Any] | None = None,
+    base_totals: Mapping[str, Any] | None = None,
+    keys: Sequence[str] = ("gmv_wan",),
+) -> dict[str, Any]:
+    """Compare two market board collections with the 6-level comparability guard."""
+    return check_period_comparability(
+        current_entries,
+        base_entries,
+        start=start,
+        base_start=base_start,
+        owners=owners,
+        monthly=monthly,
+        kind=kind,
+        max_dropped=max_dropped,
+        cur_totals=cur_totals,
+        base_totals=base_totals,
+        keys=keys,
+    )
+
+
+def resolve_comparable_month_sources(
+    categories: Sequence[str],
+    scope: str,
+    ranking_dimension: str,
+    current_month: str,
+    base_month: str,
+    *,
+    kind: str = "mom",
+    price_band_filter: str = "全部",
+    max_dropped: float = 0.25,
+    base_scope: str | None = None,
+    cur_totals: Mapping[str, Any] | None = None,
+    base_totals: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Resolve current/base month sources per category and block daily-vs-month or pop-vs-self mixing."""
+    resolved_base_scope = base_scope or scope
+    cur_sources: list[dict[str, Any]] = []
+    base_sources: list[dict[str, Any]] = []
+    cur_boards: list[Board] = []
+    base_boards: list[Board] = []
+    for category in categories:
+        cur_meta, c_boards = _month_boards_for_category(
+            category, scope, ranking_dimension, current_month, price_band_filter
+        )
+        base_meta, b_boards = _month_boards_for_category(
+            category, resolved_base_scope, ranking_dimension, base_month, price_band_filter
+        )
+        cur_sources.append(cur_meta)
+        base_sources.append(base_meta)
+        cur_boards.extend(c_boards)
+        base_boards.extend(b_boards)
+
+    result = assess_boards_comparability(
+        cur_boards,
+        base_boards,
+        start=f"{current_month}-01",
+        base_start=f"{base_month}-01",
+        owners={cat: cat for cat in categories},
+        monthly=True,
+        kind=kind,
+        max_dropped=max_dropped,
+        cur_totals=cur_totals,
+        base_totals=base_totals,
+    )
+    return {
+        **result,
+        "currentSources": cur_sources,
+        "baseSources": base_sources,
     }

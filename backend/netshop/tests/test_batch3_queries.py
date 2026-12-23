@@ -6,39 +6,63 @@ import (see the source table in the batch 3 plan).
 from __future__ import annotations
 
 from datetime import date, timedelta
+import hashlib
+from unittest.mock import patch
 
+from django.db.models import F
 from django.http import QueryDict
 from django.test import TestCase
 
 from netshop import cs_manager, hot_keywords, keyword_ranks, store_panorama
 from netshop.errors import NetshopApiError
-from netshop.models import NetshopImportBatch, NetshopRow
+from netshop.models import NetshopDataRevision, NetshopImportBatch, NetshopRow
 
 SHOP = "测试京东店"
 OTHER_SHOP = "另一家京东店"
+_REVISION_SEQ = 0
+
+
+def _bump_netshop_revision(seed: str) -> None:
+    global _REVISION_SEQ
+    _REVISION_SEQ += 1
+    NetshopDataRevision.objects.get_or_create(
+        domain="netshop",
+        defaults={"revision": 0, "source_digest": "0" * 64},
+    )
+    NetshopDataRevision.objects.filter(domain="netshop").update(
+        revision=F("revision") + 1,
+        source_digest=hashlib.sha256(f"{seed}:{_REVISION_SEQ}".encode("utf-8")).hexdigest(),
+    )
 
 
 class Fixture(TestCase):
     counter = 0
 
+    def tearDown(self):
+        _bump_netshop_revision(f"{self.id()}:teardown")
+
     def batch(self, source, dataset, shop=SHOP):
         self.counter += 1
-        return NetshopImportBatch.objects.create(
+        batch = NetshopImportBatch.objects.create(
             id=f"b3-{self.counter}", source=source, dataset=dataset, platform="京东", shop_name=shop,
             file_name="synthetic", file_size_bytes=1, file_hash=f"{self.counter:064x}", raw_file_hash="a" * 64,
             content_hash="b" * 64, scope_key="c" * 64, status="completed", row_count=1,
             created_at="2026-12-20T00:00:00Z", completed_at="2026-12-20T00:00:00Z",
         )
+        _bump_netshop_revision(batch.id)
+        return batch
 
     def row(self, source, dataset, day, *, shop=SHOP, code="", sku="", name="", wtype="", spu="", metrics=None, raw=None, **typed):
         batch = self.batch(source, dataset, shop)
         self.counter += 1
-        return NetshopRow.objects.create(
+        row = NetshopRow.objects.create(
             source_row_key=f"k-{self.counter}", source_row_hash="d" * 64, first_import_batch_id=batch.id,
             last_import_batch_id=batch.id, source_row_number=2, source=source, dataset=dataset, platform="京东",
             shop_name=shop, business_date=day, product_code=code, sku_id=sku, spu_id=spu, product_name=name,
             warehouse_type=wtype, metrics_json=metrics or {}, raw_json=raw or {}, **typed,
         )
+        _bump_netshop_revision(f"{batch.id}:row-{self.counter}")
+        return row
 
     # reception helpers ---------------------------------------------------
     def total_row(self, day, shop=SHOP, **metrics):
@@ -77,7 +101,8 @@ class CsManagerTests(Fixture):
                        preSaleCustomers=100, promotedCustomers=60, promotedOrders=70, promotedAmountCents=500_000)
         # previous period (2026-12-07..13) to prove the comparison block
         self.total_row("2026-12-10", consultCount=100, receptionCount=100, promotedAmountCents=300_000)
-        data = cs_manager.read_cs_manager(self.spec())
+        with patch("netshop.cs_manager._expected_cs_manager_stores", return_value=[SHOP]):
+            data = cs_manager.read_cs_manager(self.spec())
         kpis = data["kpis"]
         self.assertEqual(kpis["consultCount"]["value"], 440)
         self.assertEqual(kpis["receptionCount"]["value"], 400)
@@ -91,7 +116,15 @@ class CsManagerTests(Fixture):
         self.assertEqual(kpis["promotedAmountCents"]["value"], 600_000)
         self.assertEqual(kpis["promotedAmountCents"]["previous"], 300_000)
         self.assertAlmostEqual(kpis["promotedAmountCents"]["changeRatio"], 1.0)
-        self.assertEqual(data["coverage"], {"coveredDays": 2, "requestedDays": 7, "latestDate": "2026-12-20"})
+        self.assertEqual(data["coverage"], {
+            "coveredDays": 2,
+            "requestedDays": 7,
+            "latestDate": "2026-12-20",
+            "storeCoverage": {
+                SHOP: {"coveredDays": 2, "requestedDays": 7, "missingDays": 5, "latestDate": "2026-12-20"},
+            },
+        })
+        self.assertEqual(data["storeCoverage"], data["coverage"]["storeCoverage"])
         self.assertEqual(len(data["daily"]), 7)
         self.assertTrue(next(d for d in data["daily"] if d["date"] == "2026-12-20")["covered"])
         self.assertFalse(next(d for d in data["daily"] if d["date"] == "2026-12-18")["covered"])

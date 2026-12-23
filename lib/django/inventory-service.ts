@@ -14,9 +14,13 @@ export const INVENTORY_GUANGDONG_PATH = "/api/inventory/guangdong-monitor";
 export const INVENTORY_IMPORTS_PATH = "/api/inventory/imports";
 export const INVENTORY_IMPORT_RECOVERY_PATH = "/api/inventory/imports/recovery";
 export const INVENTORY_REPLENISHMENT_PATH = "/api/inventory/replenishment";
+export const INVENTORY_REPLENISHMENT_SUMMARY_PATH = "/api/inventory/replenishment/summary";
+export const INVENTORY_REPLENISHMENT_DISPATCH_CONFIRM_PATH = "/api/inventory/replenishment/dispatch-confirm";
 export const INVENTORY_REPLENISHMENT_IMPORT_PATH = "/api/inventory/replenishment/import";
 export const INVENTORY_REPLENISHMENT_DINGTALK_PATH = "/api/inventory/replenishment/dingtalk";
 export const INVENTORY_REPLENISHMENT_DINGTALK_GROUP_PATH = "/api/inventory/replenishment/dingtalk/group";
+export const INVENTORY_BULK_HOLDS_PATH = "/api/inventory/bulk-holds";
+export const INVENTORY_BULK_HOLD_AGE_LOCK_PATH = "/api/inventory/bulk-holds/age-lock";
 export const INVENTORY_SETTINGS_PATH = "/api/inventory/settings";
 export const INVENTORY_WAREHOUSE_MAPPINGS_PATH = "/api/inventory/warehouse-mappings";
 export const INVENTORY_CONSUMER_QUERY_PATH = "/api/inventory/consumers/query";
@@ -41,6 +45,8 @@ const readerMethods = new Set([
   `GET ${INVENTORY_INBOUND_MONITOR_PATH}`,
   `GET ${INVENTORY_IMPORTS_PATH}`,
   `GET ${INVENTORY_REPLENISHMENT_PATH}`,
+  `GET ${INVENTORY_REPLENISHMENT_SUMMARY_PATH}`,
+  `GET ${INVENTORY_BULK_HOLDS_PATH}`,
   `GET ${INVENTORY_SETTINGS_PATH}`,
   `GET ${INVENTORY_WAREHOUSE_MAPPINGS_PATH}`,
   `POST ${INVENTORY_CONSUMER_QUERY_PATH}`,
@@ -61,9 +67,15 @@ const writerMethods = new Set([
   `PUT ${INVENTORY_UPLOAD_CHUNK_PATH}`,
   `POST ${INVENTORY_REPLENISHMENT_PATH}`,
   `PATCH ${INVENTORY_REPLENISHMENT_PATH}`,
+  `POST ${INVENTORY_REPLENISHMENT_SUMMARY_PATH}`,
+  `POST ${INVENTORY_REPLENISHMENT_DISPATCH_CONFIRM_PATH}`,
   `POST ${INVENTORY_REPLENISHMENT_IMPORT_PATH}`,
   `POST ${INVENTORY_REPLENISHMENT_DINGTALK_PATH}`,
   `POST ${INVENTORY_REPLENISHMENT_DINGTALK_GROUP_PATH}`,
+  `POST ${INVENTORY_BULK_HOLDS_PATH}`,
+  `PATCH ${INVENTORY_BULK_HOLDS_PATH}`,
+  `DELETE ${INVENTORY_BULK_HOLDS_PATH}`,
+  `POST ${INVENTORY_BULK_HOLD_AGE_LOCK_PATH}`,
   `PUT ${INVENTORY_SETTINGS_PATH}`,
   `PUT ${INVENTORY_WAREHOUSE_MAPPINGS_PATH}`,
 ]);
@@ -96,7 +108,7 @@ export type DjangoInventoryServiceOptions = {
 };
 
 export type InventoryServiceRequest = {
-  method: "GET" | "POST" | "PUT" | "PATCH";
+  method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
   path: string;
   service: "reader" | "writer";
   rawQuery?: string;

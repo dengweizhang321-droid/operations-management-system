@@ -5,11 +5,21 @@ import { JD_SELF_OPERATED_MAX_FILE_BYTES, parseJdSelfOperatedWorkbook } from "@/
 
 const MAX_UPLOAD_BYTES = JD_SELF_OPERATED_MAX_FILE_BYTES + 1024 * 1024;
 const MAX_PAYLOAD_BYTES = 30 * 1024 * 1024;
-const operations = new Set(["monitor", "trend", "batches", "purchase_orders", "reconciliation"]);
+const operations = new Set([
+  "monitor",
+  "trend",
+  "batches",
+  "purchase_orders",
+  "reconciliation",
+  "logistics_bills",
+  "logistics_reconciliation",
+  "product_master",
+]);
 const queryKeys = new Set([
   "operation", "departmentId", "shopName", "warehouseName", "category", "networkType",
   "q", "goodsCode", "batchId", "view", "sort", "healthState", "page", "pageSize",
   "orderStatus", "dcName", "diffOnly", "rootType", "settlementState", "confirmStatus", "verifyStatus",
+  "billType", "feeType", "billNo", "poNo",
 ]);
 function fail(message: string): never { throw new PublicApiError(400, "invalid_request", message); }
 const tooLarge = () => new PublicApiError(413, "payload_too_large", "请求超过安全上限");
@@ -59,7 +69,12 @@ async function handle(request: Request) {
         } else if (contentType.includes("application/json")) {
           try { payload = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)); } catch { fail("JSON请求格式无效"); }
           if (!payload || typeof payload !== "object" || Array.isArray(payload)) fail("请求体须为JSON对象");
-          if (payload.operation !== "import_purchase_orders" && payload.operation !== "import_reconciliation") {
+          if (
+            payload.operation !== "import_purchase_orders"
+            && payload.operation !== "import_reconciliation"
+            && payload.operation !== "import_logistics_bills"
+            && payload.operation !== "import_product_master"
+          ) {
             fail("不支持的京东自营 JSON 导入操作");
           }
         } else {

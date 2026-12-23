@@ -17818,6 +17818,825 @@
         "admin"
       ],
       "scopePolicy": "unscoped_only"
+    },
+    {
+      "id": "rows_market_benchmark_groups",
+      "domain": "market",
+      "model": "MarketBenchmarkGroup",
+      "table": "market_benchmark_groups",
+      "title": "market_benchmark_groups",
+      "fields": {
+        "id": {
+          "type": "BigAutoField",
+          "column": "id",
+          "unit": null
+        },
+        "name": {
+          "type": "CharField",
+          "column": "name",
+          "unit": null
+        },
+        "category": {
+          "type": "CharField",
+          "column": "category",
+          "unit": null
+        },
+        "scope": {
+          "type": "CharField",
+          "column": "scope",
+          "unit": null
+        },
+        "ranking_dimension": {
+          "type": "CharField",
+          "column": "ranking_dimension",
+          "unit": null
+        },
+        "price_band_filter": {
+          "type": "CharField",
+          "column": "price_band_filter",
+          "unit": null
+        },
+        "owner_email": {
+          "type": "CharField",
+          "column": "owner_email",
+          "unit": null
+        },
+        "sentinel_enabled": {
+          "type": "BooleanField",
+          "column": "sentinel_enabled",
+          "unit": null
+        },
+        "rank_drop_threshold": {
+          "type": "PositiveIntegerField",
+          "column": "rank_drop_threshold",
+          "unit": null
+        },
+        "price_change_pct_threshold": {
+          "type": "DecimalField",
+          "column": "price_change_pct_threshold",
+          "unit": null
+        },
+        "gmv_change_pct_threshold": {
+          "type": "DecimalField",
+          "column": "gmv_change_pct_threshold",
+          "unit": null
+        },
+        "created_at": {
+          "type": "DateTimeField",
+          "column": "created_at",
+          "unit": null
+        },
+        "updated_at": {
+          "type": "DateTimeField",
+          "column": "updated_at",
+          "unit": null
+        }
+      },
+      "excludedFields": {},
+      "keys": [
+        "id"
+      ],
+      "owner": null,
+      "roles": [
+        "admin"
+      ],
+      "scopePolicy": "unscoped_only"
+    },
+    {
+      "id": "rows_market_benchmark_members",
+      "domain": "market",
+      "model": "MarketBenchmarkMember",
+      "table": "market_benchmark_members",
+      "title": "market_benchmark_members",
+      "fields": {
+        "id": {
+          "type": "BigAutoField",
+          "column": "id",
+          "unit": null
+        },
+        "group_id": {
+          "type": "ForeignKey",
+          "column": "group_id",
+          "unit": null
+        },
+        "sku_code": {
+          "type": "CharField",
+          "column": "sku_code",
+          "unit": null
+        },
+        "role": {
+          "type": "CharField",
+          "column": "role",
+          "unit": null
+        },
+        "note": {
+          "type": "TextField",
+          "column": "note",
+          "unit": null
+        },
+        "created_at": {
+          "type": "DateTimeField",
+          "column": "created_at",
+          "unit": null
+        }
+      },
+      "excludedFields": {},
+      "keys": [
+        "id"
+      ],
+      "owner": null,
+      "roles": [
+        "admin"
+      ],
+      "scopePolicy": "unscoped_only"
+    },
+    {
+      "id": "rows_customer_service_shop_settings",
+      "domain": "customer_service",
+      "model": "CustomerServiceShopSetting",
+      "table": "customer_service_shop_settings",
+      "title": "customer_service_shop_settings",
+      "fields": {
+        "id": {
+          "type": "BigAutoField",
+          "column": "id",
+          "unit": null
+        },
+        "shop_name": {
+          "type": "CharField",
+          "column": "shop_name",
+          "unit": null
+        },
+        "attribution_days": {
+          "type": "PositiveSmallIntegerField",
+          "column": "attribution_days",
+          "unit": null
+        },
+        "conversion_days": {
+          "type": "PositiveSmallIntegerField",
+          "column": "conversion_days",
+          "unit": null
+        },
+        "slow_response_secs": {
+          "type": "PositiveIntegerField",
+          "column": "slow_response_secs",
+          "unit": null
+        },
+        "busy_per_agent_threshold": {
+          "type": "PositiveIntegerField",
+          "column": "busy_per_agent_threshold",
+          "unit": null
+        },
+        "welcome_strip_patterns": {
+          "type": "JSONField",
+          "column": "welcome_strip_patterns",
+          "unit": null,
+          "json": true
+        },
+        "updated_by": {
+          "type": "CharField",
+          "column": "updated_by",
+          "unit": null
+        },
+        "updated_at": {
+          "type": "DateTimeField",
+          "column": "updated_at",
+          "unit": null
+        }
+      },
+      "excludedFields": {},
+      "keys": [
+        "id"
+      ],
+      "owner": null,
+      "roles": [
+        "admin"
+      ],
+      "scopePolicy": "unscoped_only"
+    },
+    {
+      "id": "rows_customer_service_agent_groups",
+      "domain": "customer_service",
+      "model": "CustomerServiceAgentGroup",
+      "table": "customer_service_agent_groups",
+      "title": "customer_service_agent_groups",
+      "fields": {
+        "id": {
+          "type": "BigAutoField",
+          "column": "id",
+          "unit": null
+        },
+        "shop_name": {
+          "type": "CharField",
+          "column": "shop_name",
+          "unit": null
+        },
+        "agent_name": {
+          "type": "CharField",
+          "column": "agent_name",
+          "unit": null
+        },
+        "group_type": {
+          "type": "CharField",
+          "column": "group_type",
+          "unit": null
+        },
+        "active": {
+          "type": "BooleanField",
+          "column": "active",
+          "unit": null
+        },
+        "updated_by": {
+          "type": "CharField",
+          "column": "updated_by",
+          "unit": null
+        },
+        "updated_at": {
+          "type": "DateTimeField",
+          "column": "updated_at",
+          "unit": null
+        }
+      },
+      "excludedFields": {},
+      "keys": [
+        "id"
+      ],
+      "owner": null,
+      "roles": [
+        "admin"
+      ],
+      "scopePolicy": "unscoped_only"
+    },
+    {
+      "id": "rows_customer_service_customer_exclusions",
+      "domain": "customer_service",
+      "model": "CustomerServiceCustomerExclusion",
+      "table": "customer_service_customer_exclusions",
+      "title": "customer_service_customer_exclusions",
+      "fields": {
+        "id": {
+          "type": "BigAutoField",
+          "column": "id",
+          "unit": null
+        },
+        "shop_name": {
+          "type": "CharField",
+          "column": "shop_name",
+          "unit": null
+        },
+        "customer_id": {
+          "type": "CharField",
+          "column": "customer_id",
+          "unit": null
+        },
+        "customer_alias": {
+          "type": "CharField",
+          "column": "customer_alias",
+          "unit": null
+        },
+        "reason": {
+          "type": "CharField",
+          "column": "reason",
+          "unit": null
+        },
+        "note": {
+          "type": "CharField",
+          "column": "note",
+          "unit": null
+        },
+        "created_by": {
+          "type": "CharField",
+          "column": "created_by",
+          "unit": null
+        },
+        "created_at": {
+          "type": "DateTimeField",
+          "column": "created_at",
+          "unit": null
+        }
+      },
+      "excludedFields": {},
+      "keys": [
+        "id"
+      ],
+      "owner": null,
+      "roles": [
+        "admin"
+      ],
+      "scopePolicy": "unscoped_only"
+    },
+    {
+      "id": "rows_erp_product_cost_history",
+      "domain": "erp_reference",
+      "model": "ErpProductCostHistory",
+      "table": "erp_product_cost_history",
+      "title": "erp_product_cost_history",
+      "fields": {
+        "id": {
+          "type": "BigAutoField",
+          "column": "id",
+          "unit": null
+        },
+        "product_code": {
+          "type": "TextField",
+          "column": "product_code",
+          "unit": null
+        },
+        "effective_from": {
+          "type": "DateField",
+          "column": "effective_from",
+          "unit": null
+        },
+        "effective_to": {
+          "type": "DateField",
+          "column": "effective_to",
+          "unit": null
+        },
+        "unit_cost_cents": {
+          "type": "BigIntegerField",
+          "column": "unit_cost_cents",
+          "unit": "CNY_cent"
+        },
+        "cost_currency": {
+          "type": "CharField",
+          "column": "cost_currency",
+          "unit": null
+        },
+        "source_kind": {
+          "type": "CharField",
+          "column": "source_kind",
+          "unit": null
+        },
+        "source_ref": {
+          "type": "CharField",
+          "column": "source_ref",
+          "unit": null
+        },
+        "created_by": {
+          "type": "CharField",
+          "column": "created_by",
+          "unit": null
+        },
+        "created_at": {
+          "type": "DateTimeField",
+          "column": "created_at",
+          "unit": null
+        }
+      },
+      "excludedFields": {},
+      "keys": [
+        "id"
+      ],
+      "owner": null,
+      "roles": [
+        "admin"
+      ],
+      "scopePolicy": "unscoped_only"
+    },
+    {
+      "id": "rows_inventory_bulk_holds",
+      "domain": "inventory",
+      "model": "InventoryBulkHold",
+      "table": "inventory_bulk_holds",
+      "title": "inventory_bulk_holds",
+      "fields": {
+        "id": {
+          "type": "BigAutoField",
+          "column": "id",
+          "unit": null
+        },
+        "warehouse_type": {
+          "type": "CharField",
+          "column": "warehouse_type",
+          "unit": null
+        },
+        "shop_name": {
+          "type": "CharField",
+          "column": "shop_name",
+          "unit": null
+        },
+        "sku_code": {
+          "type": "CharField",
+          "column": "sku_code",
+          "unit": null
+        },
+        "product_code": {
+          "type": "CharField",
+          "column": "product_code",
+          "unit": null
+        },
+        "hold_reason": {
+          "type": "CharField",
+          "column": "hold_reason",
+          "unit": null
+        },
+        "note": {
+          "type": "CharField",
+          "column": "note",
+          "unit": null
+        },
+        "active": {
+          "type": "BooleanField",
+          "column": "active",
+          "unit": null
+        },
+        "created_by": {
+          "type": "CharField",
+          "column": "created_by",
+          "unit": null
+        },
+        "created_at": {
+          "type": "DateTimeField",
+          "column": "created_at",
+          "unit": null
+        },
+        "released_at": {
+          "type": "DateTimeField",
+          "column": "released_at",
+          "unit": null
+        }
+      },
+      "excludedFields": {},
+      "keys": [
+        "id"
+      ],
+      "owner": null,
+      "roles": [
+        "admin"
+      ],
+      "scopePolicy": "unscoped_only"
+    },
+    {
+      "id": "rows_netshop_exclusions",
+      "domain": "netshop",
+      "model": "NetshopExclusion",
+      "table": "netshop_exclusions",
+      "title": "netshop_exclusions",
+      "fields": {
+        "id": {
+          "type": "BigAutoField",
+          "column": "id",
+          "unit": null
+        },
+        "platform": {
+          "type": "CharField",
+          "column": "platform",
+          "unit": null
+        },
+        "shop_name": {
+          "type": "CharField",
+          "column": "shop_name",
+          "unit": null
+        },
+        "business_date": {
+          "type": "CharField",
+          "column": "business_date",
+          "unit": null
+        },
+        "code_type": {
+          "type": "CharField",
+          "column": "code_type",
+          "unit": null
+        },
+        "code": {
+          "type": "TextField",
+          "column": "code",
+          "unit": null
+        },
+        "sales_deduct_cents": {
+          "type": "BigIntegerField",
+          "column": "sales_deduct_cents",
+          "unit": "CNY_cent"
+        },
+        "qty_deduct": {
+          "type": "BigIntegerField",
+          "column": "qty_deduct",
+          "unit": null
+        },
+        "uv_deduct": {
+          "type": "BigIntegerField",
+          "column": "uv_deduct",
+          "unit": null
+        },
+        "buyers_deduct": {
+          "type": "BigIntegerField",
+          "column": "buyers_deduct",
+          "unit": null
+        },
+        "spu_uv_deduct": {
+          "type": "BigIntegerField",
+          "column": "spu_uv_deduct",
+          "unit": null
+        },
+        "spu_buyers_deduct": {
+          "type": "BigIntegerField",
+          "column": "spu_buyers_deduct",
+          "unit": null
+        },
+        "ad_spend_deduct_cents": {
+          "type": "BigIntegerField",
+          "column": "ad_spend_deduct_cents",
+          "unit": "CNY_cent"
+        },
+        "trigger_source": {
+          "type": "CharField",
+          "column": "trigger_source",
+          "unit": null
+        },
+        "source_order_refs": {
+          "type": "JSONField",
+          "column": "source_order_refs",
+          "unit": null,
+          "json": true
+        },
+        "note": {
+          "type": "TextField",
+          "column": "note",
+          "unit": null
+        },
+        "status": {
+          "type": "CharField",
+          "column": "status",
+          "unit": null
+        },
+        "draft_id": {
+          "type": "CharField",
+          "column": "draft_id",
+          "unit": null
+        },
+        "created_by": {
+          "type": "CharField",
+          "column": "created_by",
+          "unit": null
+        },
+        "created_at": {
+          "type": "DateTimeField",
+          "column": "created_at",
+          "unit": null
+        }
+      },
+      "excludedFields": {},
+      "keys": [
+        "id"
+      ],
+      "owner": null,
+      "roles": [
+        "admin"
+      ],
+      "scopePolicy": "unscoped_only"
+    },
+    {
+      "id": "rows_netshop_jzt_autopilot_configs",
+      "domain": "netshop",
+      "model": "JztAutopilotConfig",
+      "table": "netshop_jzt_autopilot_configs",
+      "title": "netshop_jzt_autopilot_configs",
+      "fields": {
+        "id": {
+          "type": "BigAutoField",
+          "column": "id",
+          "unit": null
+        },
+        "shop_name": {
+          "type": "CharField",
+          "column": "shop_name",
+          "unit": null
+        },
+        "account_id": {
+          "type": "CharField",
+          "column": "account_id",
+          "unit": null
+        },
+        "dry_run": {
+          "type": "BooleanField",
+          "column": "dry_run",
+          "unit": null
+        },
+        "shadow_started_at": {
+          "type": "DateTimeField",
+          "column": "shadow_started_at",
+          "unit": null
+        },
+        "enabled": {
+          "type": "BooleanField",
+          "column": "enabled",
+          "unit": null
+        },
+        "fused": {
+          "type": "BooleanField",
+          "column": "fused",
+          "unit": null
+        },
+        "fused_at": {
+          "type": "DateTimeField",
+          "column": "fused_at",
+          "unit": null
+        },
+        "fuse_kind": {
+          "type": "CharField",
+          "column": "fuse_kind",
+          "unit": null
+        },
+        "fuse_reason": {
+          "type": "TextField",
+          "column": "fuse_reason",
+          "unit": null
+        },
+        "fuse_reset_at": {
+          "type": "DateTimeField",
+          "column": "fuse_reset_at",
+          "unit": null
+        },
+        "fuse_reset_by": {
+          "type": "CharField",
+          "column": "fuse_reset_by",
+          "unit": null
+        },
+        "roi_fuse_window_days": {
+          "type": "PositiveIntegerField",
+          "column": "roi_fuse_window_days",
+          "unit": null
+        },
+        "roi_fuse_threshold": {
+          "type": "DecimalField",
+          "column": "roi_fuse_threshold",
+          "unit": null
+        },
+        "max_total_day_budget_cents": {
+          "type": "BigIntegerField",
+          "column": "max_total_day_budget_cents",
+          "unit": "CNY_cent"
+        },
+        "target_margin_bps": {
+          "type": "IntegerField",
+          "column": "target_margin_bps",
+          "unit": "basis_point"
+        },
+        "updated_at": {
+          "type": "DateTimeField",
+          "column": "updated_at",
+          "unit": null
+        }
+      },
+      "excludedFields": {},
+      "keys": [
+        "id"
+      ],
+      "owner": null,
+      "roles": [
+        "admin"
+      ],
+      "scopePolicy": "unscoped_only"
+    },
+    {
+      "id": "rows_netshop_jzt_patrol_runs",
+      "domain": "netshop",
+      "model": "JztPatrolRun",
+      "table": "netshop_jzt_patrol_runs",
+      "title": "netshop_jzt_patrol_runs",
+      "fields": {
+        "id": {
+          "type": "BigAutoField",
+          "column": "id",
+          "unit": null
+        },
+        "config_id": {
+          "type": "ForeignKey",
+          "column": "config_id",
+          "unit": null
+        },
+        "patrol_date": {
+          "type": "CharField",
+          "column": "patrol_date",
+          "unit": null
+        },
+        "dry_run": {
+          "type": "BooleanField",
+          "column": "dry_run",
+          "unit": null
+        },
+        "status": {
+          "type": "CharField",
+          "column": "status",
+          "unit": null
+        },
+        "mature_roi_payload": {
+          "type": "JSONField",
+          "column": "mature_roi_payload",
+          "unit": null,
+          "json": true
+        },
+        "proposals_json": {
+          "type": "JSONField",
+          "column": "proposals_json",
+          "unit": null,
+          "json": true
+        },
+        "verification_json": {
+          "type": "JSONField",
+          "column": "verification_json",
+          "unit": null,
+          "json": true
+        },
+        "draft_id": {
+          "type": "CharField",
+          "column": "draft_id",
+          "unit": null
+        },
+        "created_at": {
+          "type": "DateTimeField",
+          "column": "created_at",
+          "unit": null
+        },
+        "completed_at": {
+          "type": "DateTimeField",
+          "column": "completed_at",
+          "unit": null
+        }
+      },
+      "excludedFields": {},
+      "keys": [
+        "id"
+      ],
+      "owner": null,
+      "roles": [
+        "admin"
+      ],
+      "scopePolicy": "unscoped_only"
+    },
+    {
+      "id": "rows_netshop_jzt_negative_tickets",
+      "domain": "netshop",
+      "model": "JztNegativeTicket",
+      "table": "netshop_jzt_negative_tickets",
+      "title": "netshop_jzt_negative_tickets",
+      "fields": {
+        "id": {
+          "type": "BigAutoField",
+          "column": "id",
+          "unit": null
+        },
+        "config_id": {
+          "type": "ForeignKey",
+          "column": "config_id",
+          "unit": null
+        },
+        "patrol_run_id": {
+          "type": "ForeignKey",
+          "column": "patrol_run_id",
+          "unit": null
+        },
+        "campaign_id": {
+          "type": "CharField",
+          "column": "campaign_id",
+          "unit": null
+        },
+        "adgroup_id": {
+          "type": "CharField",
+          "column": "adgroup_id",
+          "unit": null
+        },
+        "words_json": {
+          "type": "JSONField",
+          "column": "words_json",
+          "unit": null,
+          "json": true
+        },
+        "reason": {
+          "type": "TextField",
+          "column": "reason",
+          "unit": null
+        },
+        "status": {
+          "type": "CharField",
+          "column": "status",
+          "unit": null
+        },
+        "draft_id": {
+          "type": "CharField",
+          "column": "draft_id",
+          "unit": null
+        },
+        "verified_at": {
+          "type": "DateTimeField",
+          "column": "verified_at",
+          "unit": null
+        },
+        "created_at": {
+          "type": "DateTimeField",
+          "column": "created_at",
+          "unit": null
+        }
+      },
+      "excludedFields": {},
+      "keys": [
+        "id"
+      ],
+      "owner": null,
+      "roles": [
+        "admin"
+      ],
+      "scopePolicy": "unscoped_only"
     }
   ],
   "excludedModels": [

@@ -509,3 +509,44 @@ class InventoryMigrationRun(models.Model):
 
     class Meta:
         db_table = "inventory_migration_runs"
+
+
+class InventoryBulkHold(models.Model):
+    WAREHOUSE_TYPES = ("jd_self_operated", "own_warehouse")
+    HOLD_REASONS = ("manual_hold", "age_gt_180_lock", "slow_moving")
+
+    id = models.BigAutoField(primary_key=True)
+    warehouse_type = models.CharField(max_length=32)
+    shop_name = models.CharField(max_length=200, default="")
+    sku_code = models.CharField(max_length=160, db_index=True)
+    product_code = models.CharField(max_length=160, default="", db_index=True)
+    hold_reason = models.CharField(max_length=32, default="manual_hold")
+    note = models.CharField(max_length=1000, default="")
+    active = models.BooleanField(default=True, db_index=True)
+    created_by = models.CharField(max_length=320, default="")
+    created_at = models.DateTimeField(default=timezone.now)
+    released_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        db_table = "inventory_bulk_holds"
+        constraints = [
+            models.UniqueConstraint(
+                fields=["warehouse_type", "shop_name", "sku_code"],
+                condition=models.Q(active=True),
+                name="inv_bulk_hold_active_uq",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(warehouse_type__in=["jd_self_operated", "own_warehouse"]),
+                name="inv_bulk_hold_wh_type_ck",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(hold_reason__in=["manual_hold", "age_gt_180_lock", "slow_moving"]),
+                name="inv_bulk_hold_reason_ck",
+            ),
+        ]
+        indexes = [
+            models.Index(
+                fields=["active", "warehouse_type", "shop_name"],
+                name="inv_bulk_hold_scope_idx",
+            ),
+        ]

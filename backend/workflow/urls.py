@@ -12,6 +12,7 @@ read_patterns = [
     path("bi-status", bi_status.status, name="workflow-bi-status"),
     path("import-chain-status", import_chain_views.today_status, name="workflow-import-chain-status"),
     path("import-chain-success", import_chain_views.success_rates, name="workflow-import-chain-success"),
+    path("autoimport/trial-state", autoimport_views.trial_state, name="workflow-autoimport-trial-state"),
     path("automation-runs", automation_run_views.logical_runs, name="workflow-automation-runs"),
     path(
         "automation-runs/<uuid:logical_run_id>/attempts",
@@ -54,6 +55,10 @@ write_patterns = [
     path("autoimport/heartbeat", autoimport_views.heartbeat, name="workflow-autoimport-heartbeat"),
     path("autoimport/report", autoimport_views.report, name="workflow-autoimport-report"),
     path("autoimport/requeue", autoimport_views.requeue, name="workflow-autoimport-requeue"),
+    path("autoimport/pause-trial-today", autoimport_views.pause_trial_today, name="workflow-autoimport-pause-trial-today"),
+    path("ops-checks/gap", autoimport_views.ops_checks_gap, name="workflow-ops-checks-gap"),
+    path("ops-checks/jackyun-links", autoimport_views.ops_checks_jackyun_links, name="workflow-ops-checks-jackyun-links"),
+    path("reports/daily-sales", autoimport_views.reports_daily_sales, name="workflow-reports-daily-sales"),
     path("pi-business-n8n", pi_business_n8n.endpoint, name="workflow-pi-business-n8n"),
     path("pi-business", pi_business.endpoint, name="workflow-pi-business"),
     path("new-product-lines/learn/operations/<str:operation_id>", views.new_product_learning_operation, name="workflow-new-product-learning-operation"),

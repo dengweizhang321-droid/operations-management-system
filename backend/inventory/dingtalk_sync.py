@@ -554,7 +554,22 @@ def sync_replenishment_plan(
     actor_email: str,
     *,
     gateway: DingTalkReplenishmentGateway | None = None,
+    dry_run: bool = False,
 ) -> dict[str, object]:
+    if dry_run:
+        plan = ReplenishmentPlanItem.objects.filter(id=plan_id).first()
+        if plan is None:
+            raise InventoryApiError("备货计划不存在", code="not_found", status=404)
+        if plan.status != "confirmed":
+            raise InventoryApiError("只有已确认的备货计划才能创建钉钉计划", code="conflict", status=409)
+        return {
+            "ok": True,
+            "outcome": "dry_run",
+            "dryRun": True,
+            "planId": plan.id,
+            "marker": DingTalkReplenishmentGateway.marker(plan.id),
+            "payloadSha256": _plan_digest(plan),
+        }
     owner_token = uuid.uuid4().hex
     now = timezone.now()
     with transaction.atomic():
@@ -632,3 +647,22 @@ def sync_replenishment_plan(
         if isinstance(error, InventoryApiError):
             raise
         raise InventoryApiError("钉钉同步失败，请稍后重试", code="service_unavailable", status=503) from error
+
+
+def sync_replenishment_plans(
+    plan_ids: list[str],
+    actor_email: str,
+    *,
+    gateway: DingTalkReplenishmentGateway | None = None,
+    dry_run: bool = False,
+) -> list[dict[str, object]]:
+    results: list[dict[str, object]] = []
+    for plan_id in plan_ids:
+        receipt = sync_replenishment_plan(
+            plan_id,
+            actor_email,
+            gateway=gateway,
+            dry_run=dry_run,
+        )
+        results.append({"planId": plan_id, **receipt})
+    return results

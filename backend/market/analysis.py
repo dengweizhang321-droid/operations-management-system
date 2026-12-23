@@ -2,6 +2,7 @@
 from django.core import signing
 from django.db.models import Count, F, Max, Min, Sum
 from business_analysis.contracts import AnalysisContractError, MAX_SAFE_INTEGER, SCHEMA_VERSION, comparison_periods, coverage, digest
+from .comparability import board, check_period_comparability
 from .errors import MarketApiError
 from .models import MarketRankingEntry
 from .revisions import revision_value
@@ -64,7 +65,7 @@ def read_page(principal, query):
         if not isinstance(decoded, dict) or decoded.get("binding") != binding or type(decoded.get("lastId")) is not int or decoded["lastId"] < 1:
             raise MarketApiError("来源或筛选已变化，须重新收集", code="analysis_revision_changed", status=409)
         last_id = decoded["lastId"]
-    control, source_coverage, available, excluded = None, None, None, None
+    control, source_coverage, available, excluded, comparability_info = None, None, None, None, None
     if not cursor:
         totals = rows.aggregate(rowCount=Count("id"), **{key: Sum(column) for key, column in METRICS.items()})
         control = {"rowCount": totals.pop("rowCount"), "typedTotals": {key: value or 0 for key, value in totals.items()}}
@@ -72,7 +73,84 @@ def read_page(principal, query):
             raise MarketApiError("样本控制金额超出无损整数范围")
         source_coverage = coverage(window, rows.values_list("period_end", flat=True).distinct())
         available = daily.aggregate(firstDate=Min("period_end"), lastDate=Max("period_end"))
-        excluded = base.exclude(period_start=F("period_end")).filter(period_start__lte=window["endDate"], period_end__gte=window["startDate"]).count()
+        overlapping = base.exclude(period_start=F("period_end")).filter(period_start__lte=window["endDate"], period_end__gte=window["startDate"])
+        excluded = overlapping.count()
+        cur_window = periods["current"]
+        cur_daily_boards = [
+            board(item)
+            for item in daily.filter(period_end__gte=cur_window["startDate"], period_end__lt=cur_window["endExclusive"])
+            .values("category", "period_start", "period_end", "scope", "price_band_filter")
+            .distinct()
+        ]
+        target_daily_boards = [
+            board(item)
+            for item in rows.values("category", "period_start", "period_end", "scope", "price_band_filter").distinct()
+        ]
+        overlapping_boards = [
+            board(item)
+            for item in overlapping.values("category", "period_start", "period_end", "scope", "price_band_filter").distinct()
+        ]
+        if query["window"] == "current":
+            prev_window = periods["previous"]
+            prev_qs = daily.filter(period_end__gte=prev_window["startDate"], period_end__lt=prev_window["endExclusive"])
+            prev_boards = [
+                board(item)
+                for item in prev_qs.values("category", "period_start", "period_end", "scope", "price_band_filter").distinct()
+            ]
+            if not cur_daily_boards and overlapping_boards:
+                cmp_res = check_period_comparability(
+                    cur_daily_boards,
+                    overlapping_boards,
+                    start=cur_window["startDate"],
+                    base_start=cur_window["startDate"],
+                    kind="mom",
+                )
+                comparability_info = {
+                    "comparable": False,
+                    "reason": "来源或粒度不同",
+                    "excluded": cmp_res["excluded"] or {"来源或粒度不同": [query["category"]]},
+                    "note": "日榜累计不与整月或跨日区间榜混比；当前窗口仅存在跨日/整月榜，已排除。",
+                }
+            else:
+                prev_gmv = prev_qs.aggregate(gmv=Sum("gmv_low_cents"))["gmv"] or 0
+                cur_gmv = control["typedTotals"]["sampleGmvLowerCents"]
+                cmp_res = check_period_comparability(
+                    cur_daily_boards,
+                    prev_boards,
+                    start=cur_window["startDate"],
+                    base_start=prev_window["startDate"],
+                    kind="mom",
+                    cur_totals={"gmv_wan": cur_gmv / 1_000_000} if cur_daily_boards else None,
+                    base_totals={"gmv_wan": prev_gmv / 1_000_000} if prev_boards else None,
+                )
+                comparability_info = {
+                    "comparable": cmp_res["comparable"],
+                    "reason": cmp_res["reason"],
+                    "excluded": cmp_res["excluded"],
+                    "note": cmp_res["note"],
+                }
+        else:
+            cmp_kind = "mom" if query["window"] == "previous" else "yoy"
+            cur_gmv = daily.filter(
+                period_end__gte=cur_window["startDate"], period_end__lt=cur_window["endExclusive"]
+            ).aggregate(gmv=Sum("gmv_low_cents"))["gmv"] or 0
+            base_boards = target_daily_boards if target_daily_boards else overlapping_boards
+            base_gmv = control["typedTotals"]["sampleGmvLowerCents"] if target_daily_boards else 0
+            cmp_res = check_period_comparability(
+                cur_daily_boards,
+                base_boards,
+                start=cur_window["startDate"],
+                base_start=window["startDate"],
+                kind=cmp_kind,
+                cur_totals={"gmv_wan": cur_gmv / 1_000_000} if cur_daily_boards else None,
+                base_totals={"gmv_wan": base_gmv / 1_000_000} if base_boards else None,
+            )
+            comparability_info = {
+                "comparable": cmp_res["comparable"],
+                "reason": cmp_res["reason"],
+                "excluded": cmp_res["excluded"],
+                "note": cmp_res["note"],
+            }
     columns = ["id", "natural_key", "last_import_batch_id", "period_end", "sku_code", "product_name", "brand", "category", "scope",
         "ranking_dimension", "rank", "price_low_cents", "price_high_cents", "price_estimated", "operation_mode", *METRICS.values()]
     selected = list(rows.filter(id__gt=last_id).order_by("id").values(*columns)[:query["limit"]+1])
@@ -100,9 +178,40 @@ def read_page(principal, query):
     return {"schemaVersion": SCHEMA_VERSION, "source": "market_daily_top", "sourceDataset": "market_daily_top", "sourceRef": binding,
         "sourceRevision": before, "filters": filters, "monetaryUnit": "CNY_CENT", "items": items, "control": control,
         "coverage": source_coverage, "availableDates": available, "excludedOverlappingPeriodRows": excluded,
+        "comparability": comparability_info,
         "metricSemantics": {"population": "固定类目/榜单范围/榜单维度/价格筛选的逐日TOP样本，不是全行业规模或真实份额。",
             "bounds": "仅保留导入源区间上下界；不把中点或模型估算当精确成交，缺界为null。",
             "period": "只累加单日榜单，排除重叠周/月区间；商品进出榜会改变样本构成。",
             "visitors": "商品日访客上下界累计，不是跨日/跨商品去重UV。", "shopName": "空字符串表示市场样本不属于用户店铺。"},
         "pageEvidence": {"rowCount": len(items), "sha256": digest(items)},
         "pagination": {"hasMore": more, "nextCursor": signing.dumps({"binding": binding, "lastId": int(items[-1]["rowId"])}, salt=SALT) if more else None, "limit": query["limit"]}}
+
+
+def compare_market_periods(
+    current_entries,
+    base_entries,
+    *,
+    start,
+    base_start,
+    owners=None,
+    monthly: bool = False,
+    kind: str = "mom",
+    max_dropped: float = 0.25,
+    cur_totals=None,
+    base_totals=None,
+    keys=("gmv_wan",),
+):
+    """Compare two sets of market ranking entries using the 6-level comparability rules."""
+    return check_period_comparability(
+        current_entries,
+        base_entries,
+        start=start,
+        base_start=base_start,
+        owners=owners,
+        monthly=monthly,
+        kind=kind,
+        max_dropped=max_dropped,
+        cur_totals=cur_totals,
+        base_totals=base_totals,
+        keys=keys,
+    )

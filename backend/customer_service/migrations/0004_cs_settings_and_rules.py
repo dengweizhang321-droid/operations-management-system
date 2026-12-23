@@ -1,0 +1,171 @@
+from __future__ import annotations
+
+from django.db import migrations, models
+
+
+READER_ROLE = "teruisi_customer_service_reader"
+GRANTS = (
+    (
+        "customer_service_shop_settings",
+        (
+            "id",
+            "shop_name",
+            "attribution_days",
+            "conversion_days",
+            "slow_response_secs",
+            "busy_per_agent_threshold",
+            "welcome_strip_patterns",
+            "updated_by",
+            "updated_at",
+        ),
+    ),
+    (
+        "customer_service_agent_groups",
+        (
+            "id",
+            "shop_name",
+            "agent_name",
+            "group_type",
+            "active",
+            "updated_by",
+            "updated_at",
+        ),
+    ),
+    (
+        "customer_service_customer_exclusions",
+        (
+            "id",
+            "shop_name",
+            "customer_id",
+            "customer_alias",
+            "reason",
+            "note",
+            "created_by",
+            "created_at",
+        ),
+    ),
+)
+
+
+def _apply_grants(schema_editor, template: str) -> None:
+    if schema_editor.connection.vendor != "postgresql":
+        return
+    from psycopg import sql
+
+    with schema_editor.connection.cursor() as cursor:
+        cursor.execute("SELECT 1 FROM pg_roles WHERE rolname=%s", [READER_ROLE])
+        if cursor.fetchone() is None:
+            return
+        for table, columns in GRANTS:
+            cursor.execute(
+                sql.SQL(template).format(
+                    columns=sql.SQL(",").join(map(sql.Identifier, columns)),
+                    table=sql.Identifier(table),
+                    role=sql.Identifier(READER_ROLE),
+                )
+            )
+
+
+def grant_reader_select(apps, schema_editor) -> None:
+    _apply_grants(schema_editor, "GRANT SELECT ({columns}) ON {table} TO {role}")
+
+
+def revoke_reader_select(apps, schema_editor) -> None:
+    _apply_grants(schema_editor, "REVOKE SELECT ({columns}) ON {table} FROM {role}")
+
+
+class Migration(migrations.Migration):
+    dependencies = [
+        ("customer_service", "0003_ai_analyzed_at_index"),
+    ]
+
+    operations = [
+        migrations.CreateModel(
+            name="CustomerServiceShopSetting",
+            fields=[
+                ("id", models.BigAutoField(primary_key=True, serialize=False)),
+                ("shop_name", models.CharField(max_length=100, unique=True)),
+                ("attribution_days", models.PositiveSmallIntegerField(default=7)),
+                ("conversion_days", models.PositiveSmallIntegerField(default=7)),
+                ("slow_response_secs", models.PositiveIntegerField(default=30)),
+                ("busy_per_agent_threshold", models.PositiveIntegerField(default=6)),
+                ("welcome_strip_patterns", models.JSONField(default=list)),
+                ("updated_by", models.CharField(default="", max_length=320)),
+                ("updated_at", models.DateTimeField(auto_now=True)),
+            ],
+            options={
+                "db_table": "customer_service_shop_settings",
+                "constraints": [
+                    models.CheckConstraint(condition=models.Q(attribution_days__gte=1), name="cs_setting_attr_days_ck"),
+                    models.CheckConstraint(condition=models.Q(conversion_days__gte=1), name="cs_setting_conv_days_ck"),
+                    models.CheckConstraint(condition=models.Q(slow_response_secs__gte=1), name="cs_setting_slow_secs_ck"),
+                    models.CheckConstraint(condition=models.Q(busy_per_agent_threshold__gte=1), name="cs_setting_busy_ck"),
+                ],
+            },
+        ),
+        migrations.CreateModel(
+            name="CustomerServiceAgentGroup",
+            fields=[
+                ("id", models.BigAutoField(primary_key=True, serialize=False)),
+                ("shop_name", models.CharField(max_length=100)),
+                ("agent_name", models.CharField(max_length=200)),
+                (
+                    "group_type",
+                    models.CharField(
+                        choices=[("presale", "presale"), ("aftersale", "aftersale"), ("robot", "robot")],
+                        max_length=16,
+                    ),
+                ),
+                ("active", models.BooleanField(default=True)),
+                ("updated_by", models.CharField(default="", max_length=320)),
+                ("updated_at", models.DateTimeField(auto_now=True)),
+            ],
+            options={
+                "db_table": "customer_service_agent_groups",
+                "constraints": [
+                    models.UniqueConstraint(fields=("shop_name", "agent_name"), name="cs_agent_group_shop_agent_uq"),
+                    models.CheckConstraint(
+                        condition=models.Q(group_type__in=["presale", "aftersale", "robot"]),
+                        name="cs_agent_group_type_ck",
+                    ),
+                ],
+                "indexes": [
+                    models.Index(fields=["shop_name", "group_type"], name="cs_agent_group_shop_type_idx"),
+                ],
+            },
+        ),
+        migrations.CreateModel(
+            name="CustomerServiceCustomerExclusion",
+            fields=[
+                ("id", models.BigAutoField(primary_key=True, serialize=False)),
+                ("shop_name", models.CharField(max_length=100)),
+                ("customer_id", models.CharField(default="", max_length=200)),
+                ("customer_alias", models.CharField(default="", max_length=200)),
+                (
+                    "reason",
+                    models.CharField(
+                        choices=[("test_account", "test_account"), ("internal_staff", "internal_staff"), ("spam", "spam")],
+                        default="test_account",
+                        max_length=32,
+                    ),
+                ),
+                ("note", models.CharField(default="", max_length=500)),
+                ("created_by", models.CharField(default="", max_length=320)),
+                ("created_at", models.DateTimeField(auto_now_add=True)),
+            ],
+            options={
+                "db_table": "customer_service_customer_exclusions",
+                "constraints": [
+                    models.CheckConstraint(
+                        condition=models.Q(reason__in=["test_account", "internal_staff", "spam"]),
+                        name="cs_exclusion_reason_ck",
+                    ),
+                ],
+                "indexes": [
+                    models.Index(fields=["shop_name", "customer_id"], name="cs_excl_shop_cust_id_idx"),
+                    models.Index(fields=["shop_name", "customer_alias"], name="cs_excl_shop_alias_idx"),
+                ],
+            },
+        ),
+        migrations.RunPython(grant_reader_select, revoke_reader_select),
+    ]

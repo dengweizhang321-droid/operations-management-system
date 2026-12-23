@@ -192,6 +192,24 @@ class PromotionInsightsTests(TestCase):
         with self.assertRaises(NetshopApiError):
             read_promotion_detail(self.principal, self.params(objectKind="product", objectId=rows[0]["rowKey"], shopKey=rows[1]["shopKey"], sectionToken=result["sectionToken"]))
 
+    def test_other_active_supported_jd_store_can_query_plan_dimensions(self):
+        self.admin()
+        second_shop = "志高切肉机旗舰店"
+        self.day(
+            shop=second_shop,
+            rows=[{
+                "id": "SKU-M1",
+                "values": {"spendCents": 150, "netTransactionAmountCents": 600, "impressions": 40, "clicks": 4, "netOrders": 1},
+                "raw": {"计划ID": "P-M1", "推广计划": "切肉机主计划", "单元ID": "U-M1", "关键词": "切肉机", "搜索词": "商用切肉机", "匹配方式": "精确"},
+            }],
+        )
+        plans = self.read(outlet=f"京东\x1f{second_shop}", objectKind="plan")
+        sec = plans["sections"]
+        self.assertEqual(sec["diagnostic"]["status"], "available")
+        self.assertEqual(sec["diagnostic"]["shopName"], second_shop)
+        self.assertEqual(sec["items"][0]["shopName"], second_shop)
+        self.assertEqual(sec["items"][0]["id"], "P-M1")
+
     def test_plan_ids_same_name_and_true_relationships_unknown_id_not_drillable(self):
         self.admin()
         rows = []

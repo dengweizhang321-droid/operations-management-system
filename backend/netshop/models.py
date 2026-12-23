@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+from decimal import Decimal
 import uuid
 
 from django.db import models
+from django.utils import timezone
 
 
 class NetshopImportBatch(models.Model):
@@ -511,4 +513,170 @@ class NetshopMigrationRun(models.Model):
                 ),
                 name="net_migration_time_order_ck",
             )
+        ]
+
+
+class NetshopExclusion(models.Model):
+    id = models.BigAutoField(primary_key=True)
+    platform = models.CharField(max_length=100)
+    shop_name = models.CharField(max_length=100)
+    business_date = models.CharField(max_length=10)
+    code_type = models.CharField(max_length=16)
+    code = models.TextField()
+    sales_deduct_cents = models.BigIntegerField(default=0)
+    qty_deduct = models.BigIntegerField(default=0)
+    uv_deduct = models.BigIntegerField(default=0)
+    buyers_deduct = models.BigIntegerField(default=0)
+    spu_uv_deduct = models.BigIntegerField(null=True, blank=True)
+    spu_buyers_deduct = models.BigIntegerField(null=True, blank=True)
+    ad_spend_deduct_cents = models.BigIntegerField(default=0)
+    trigger_source = models.CharField(max_length=32)
+    source_order_refs = models.JSONField(default=list)
+    note = models.TextField(default="")
+    status = models.CharField(max_length=16, default="draft")
+    draft_id = models.CharField(max_length=128, default="")
+    created_by = models.CharField(max_length=320, default="")
+    created_at = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        db_table = "netshop_exclusions"
+        indexes = [
+            models.Index(
+                fields=["platform", "shop_name", "business_date"],
+                name="net_excl_scope_date_idx",
+            ),
+        ]
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(code_type__in=["sku", "spu", "ad_spend"]),
+                name="net_excl_code_type_ck",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(trigger_source__in=["jackyun_flag", "brush_warehouse", "manual_draft"]),
+                name="net_excl_trigger_source_ck",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(status__in=["draft", "applied", "reverted"]),
+                name="net_excl_status_ck",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    models.Q(sales_deduct_cents__gte=0)
+                    & models.Q(qty_deduct__gte=0)
+                    & models.Q(uv_deduct__gte=0)
+                    & models.Q(buyers_deduct__gte=0)
+                    & models.Q(ad_spend_deduct_cents__gte=0)
+                ),
+                name="net_excl_nonneg_ck",
+            ),
+        ]
+
+
+class JztAutopilotConfig(models.Model):
+    id = models.BigAutoField(primary_key=True)
+    shop_name = models.CharField(max_length=100, unique=True)
+    account_id = models.CharField(max_length=128, default="")
+    dry_run = models.BooleanField(default=True)
+    shadow_started_at = models.DateTimeField(null=True, blank=True)
+    enabled = models.BooleanField(default=False)
+    fused = models.BooleanField(default=False)
+    fused_at = models.DateTimeField(null=True, blank=True)
+    fuse_kind = models.CharField(max_length=16, default="")
+    fuse_reason = models.TextField(default="")
+    fuse_reset_at = models.DateTimeField(null=True, blank=True)
+    fuse_reset_by = models.CharField(max_length=320, default="")
+    roi_fuse_window_days = models.PositiveIntegerField(default=14)
+    roi_fuse_threshold = models.DecimalField(max_digits=8, decimal_places=2, default=Decimal("1.50"))
+    max_total_day_budget_cents = models.BigIntegerField(default=0)
+    target_margin_bps = models.IntegerField(default=2500)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "netshop_jzt_autopilot_configs"
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(fuse_kind__in=["", "roi", "budget", "manual"]),
+                name="net_jzt_cfg_fuse_kind_ck",
+            ),
+        ]
+
+
+class JztPatrolRun(models.Model):
+    id = models.BigAutoField(primary_key=True)
+    config = models.ForeignKey(
+        JztAutopilotConfig,
+        on_delete=models.CASCADE,
+        related_name="patrol_runs",
+    )
+    patrol_date = models.CharField(max_length=10)
+    dry_run = models.BooleanField(default=True)
+    status = models.CharField(max_length=24, default="running")
+    mature_roi_payload = models.JSONField(default=dict)
+    proposals_json = models.JSONField(default=list)
+    verification_json = models.JSONField(default=dict)
+    draft_id = models.CharField(max_length=128, default="")
+    created_at = models.DateTimeField(default=timezone.now)
+    completed_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        db_table = "netshop_jzt_patrol_runs"
+        indexes = [
+            models.Index(
+                fields=["config", "patrol_date"],
+                name="net_jzt_patrol_cfg_date_idx",
+            ),
+        ]
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(
+                    status__in=[
+                        "running",
+                        "shadow_logged",
+                        "pending_confirm",
+                        "applied",
+                        "fused_skipped",
+                        "failed",
+                    ]
+                ),
+                name="net_jzt_patrol_status_ck",
+            ),
+        ]
+
+
+class JztNegativeTicket(models.Model):
+    id = models.BigAutoField(primary_key=True)
+    config = models.ForeignKey(
+        JztAutopilotConfig,
+        on_delete=models.CASCADE,
+        related_name="negative_tickets",
+    )
+    patrol_run = models.ForeignKey(
+        JztPatrolRun,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="negative_tickets",
+    )
+    campaign_id = models.CharField(max_length=128)
+    adgroup_id = models.CharField(max_length=128, default="")
+    words_json = models.JSONField(default=list)
+    reason = models.TextField(default="")
+    status = models.CharField(max_length=24, default="shadow")
+    draft_id = models.CharField(max_length=128, default="")
+    verified_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        db_table = "netshop_jzt_negative_tickets"
+        indexes = [
+            models.Index(fields=["config", "status"], name="net_jzt_neg_cfg_status_idx"),
+            models.Index(fields=["campaign_id", "status"], name="net_jzt_neg_camp_status_idx"),
+        ]
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(
+                    status__in=["shadow", "draft", "open", "done", "verify_failed", "cancelled"]
+                ),
+                name="net_jzt_neg_status_ck",
+            ),
         ]

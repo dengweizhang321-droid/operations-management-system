@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { strToU8, zipSync } from "fflate";
 
 import type { APIRequestContext, APIResponse, BrowserContext, Page } from "playwright-core";
 
@@ -50,6 +51,22 @@ export type TmallMtopListTemplate = {
   table: JsonRecord;
 };
 export type TmallDirectProductItem = { itemId: string; catId: string | number };
+export type TmallDirectPrimaryImageMeta = {
+  itemId: string;
+  title: string;
+  priceText: string;
+  productUrl: string;
+  imageUrl: string;
+};
+export type TmallDirectPrimaryImageIngestResult = {
+  status: "imported" | "duplicate" | "empty" | "skipped";
+  totalItems: number;
+  uniqueImages: number;
+  dedupedCount: number;
+  skippedCount: number;
+  batchId?: string;
+  error?: string;
+};
 export type TmallDirectProductBatch = {
   index: number;
   items: TmallDirectProductItem[];
@@ -205,6 +222,336 @@ function normalizeItem(value: unknown): TmallDirectProductItem {
     throw new Error("天猫 MTOP 商品列表存在无效 itemId/catId");
   }
   return { itemId, catId };
+}
+
+export function normalizeTmallMtopImageUrl(value: unknown): string {
+  if (typeof value !== "string") return "";
+  let text = value.trim();
+  if (!text) return "";
+  if (text.startsWith("//")) text = `https:${text}`;
+  try {
+    const parsed = new URL(text);
+    if ((parsed.protocol !== "https:" && parsed.protocol !== "http:") || parsed.username || parsed.password) {
+      return "";
+    }
+    const host = parsed.hostname.toLowerCase();
+    if (!host || host === "localhost" || host.endsWith(".local")
+      || /^(127\.|10\.|192\.168\.|169\.254\.|172\.(?:1[6-9]|2\d|3[01])\.)/.test(host)) {
+      return "";
+    }
+    return parsed.toString();
+  } catch {
+    return "";
+  }
+}
+
+export function extractTmallMtopPrimaryImages(rows: readonly unknown[]): TmallDirectPrimaryImageMeta[] {
+  const seen = new Set<string>();
+  const output: TmallDirectPrimaryImageMeta[] = [];
+  const imageKeys = ["pic", "picUrl", "pic_url", "image", "imageUrl", "image_url", "img", "imgUrl", "img_url", "mainPic", "mainImgUrl", "auctionImg"] as const;
+  for (const rawRow of rows) {
+    const row = asRecord(rawRow);
+    const itemId = String(row.itemId ?? "").trim();
+    if (!/^\d{1,32}$/.test(itemId) || seen.has(itemId)) continue;
+    const info = asRecord(row.itemInfo);
+    let imageUrl = "";
+    for (const key of imageKeys) {
+      imageUrl = normalizeTmallMtopImageUrl(row[key]) || normalizeTmallMtopImageUrl(info[key]);
+      if (imageUrl) break;
+    }
+    if (!imageUrl) continue;
+    seen.add(itemId);
+    const title = String(row.title ?? row.itemTitle ?? info.title ?? "").trim().slice(0, 200);
+    const priceText = String(row.price ?? row.reservePrice ?? info.price ?? "").trim().slice(0, 40);
+    const productUrl = `https://detail.tmall.com/item.htm?id=${itemId}`;
+    output.push({ itemId, title, priceText, productUrl, imageUrl });
+    if (output.length >= 500) break;
+  }
+  return output;
+}
+
+function detectImageFormat(bytes: Uint8Array): { mimeType: "image/jpeg" | "image/png" | "image/webp"; extension: "jpg" | "png" | "webp" } | null {
+  if (bytes.byteLength >= 32 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[bytes.byteLength - 2] === 0xff && bytes[bytes.byteLength - 1] === 0xd9) {
+    return { mimeType: "image/jpeg", extension: "jpg" };
+  }
+  if (bytes.byteLength >= 45 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) {
+    return { mimeType: "image/png", extension: "png" };
+  }
+  if (bytes.byteLength >= 30 && Buffer.from(bytes.subarray(0, 4)).toString("ascii") === "RIFF"
+    && Buffer.from(bytes.subarray(8, 12)).toString("ascii") === "WEBP") {
+    return { mimeType: "image/webp", extension: "webp" };
+  }
+  return null;
+}
+
+function xmlEscape(value: string) {
+  return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&apos;");
+}
+
+function colLetters(colOneBased: number) {
+  let n = colOneBased;
+  let result = "";
+  while (n > 0) {
+    const rem = (n - 1) % 26;
+    result = String.fromCharCode(65 + rem) + result;
+    n = Math.floor((n - 1) / 26);
+  }
+  return result;
+}
+
+export function buildTmallProductAssetsWorkbook(input: {
+  shopName: string;
+  entries: ReadonlyArray<{
+    meta: TmallDirectPrimaryImageMeta;
+    bytes: Uint8Array;
+    extension: "jpg" | "png" | "webp";
+    sha256: string;
+  }>;
+}): Uint8Array {
+  const headers = ["主图", "ID", "标题", "商品价格", "付款人数", "店铺", "链接"];
+  const rowsXml: string[] = [];
+  const rowCell = (col: number, row: number, val: string) =>
+    `<c r="${colLetters(col)}${row}" t="inlineStr"><is><t>${xmlEscape(val)}</t></is></c>`;
+  rowsXml.push(`<row r="1">${headers.map((h, i) => rowCell(i + 1, 1, h)).join("")}</row>`);
+
+  const mediaByHash = new Map<string, { path: string; bytes: Uint8Array; rId: string; extension: string }>();
+  const anchors: string[] = [];
+  const drawingRels: string[] = [];
+  const extensions = new Set<string>();
+
+  input.entries.forEach((entry, idx) => {
+    const rowNumber = idx + 2;
+    rowsXml.push(
+      `<row r="${rowNumber}">${[
+        rowCell(1, rowNumber, ""),
+        rowCell(2, rowNumber, entry.meta.itemId),
+        rowCell(3, rowNumber, entry.meta.title || entry.meta.itemId),
+        rowCell(4, rowNumber, entry.meta.priceText || "0"),
+        rowCell(5, rowNumber, "0"),
+        rowCell(6, rowNumber, input.shopName),
+        rowCell(7, rowNumber, entry.meta.productUrl),
+      ].join("")}</row>`,
+    );
+    let media = mediaByHash.get(entry.sha256);
+    if (!media) {
+      const rId = `rId${mediaByHash.size + 1}`;
+      const mediaPath = `xl/media/image${mediaByHash.size + 1}.${entry.extension}`;
+      media = { path: mediaPath, bytes: entry.bytes, rId, extension: entry.extension };
+      mediaByHash.set(entry.sha256, media);
+      extensions.add(entry.extension);
+      drawingRels.push(
+        `<Relationship Id="${rId}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/image${mediaByHash.size}.${entry.extension}"/>`,
+      );
+    }
+    const rowZero = rowNumber - 1;
+    anchors.push(
+      `<xdr:twoCellAnchor><xdr:from><xdr:col>0</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>${rowZero}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>`
+      + `<xdr:to><xdr:col>1</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>${rowZero + 1}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to>`
+      + `<xdr:pic><xdr:nvPicPr><xdr:cNvPr id="${idx + 1}" name="Pic${idx + 1}"/><xdr:cNvPicPr/></xdr:nvPicPr>`
+      + `<xdr:blipFill><a:blip xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" r:embed="${media.rId}"/><a:stretch><a:fillRect/></a:stretch></xdr:blipFill>`
+      + `<xdr:spPr><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></xdr:spPr></xdr:pic><xdr:clientData/></xdr:twoCellAnchor>`,
+    );
+  });
+
+  const extDefaults = [...extensions]
+    .map((ext) => `<Default Extension="${ext}" ContentType="${ext === "png" ? "image/png" : ext === "webp" ? "image/webp" : "image/jpeg"}"/>`)
+    .join("");
+  const files: Record<string, Uint8Array> = {
+    "[Content_Types].xml": strToU8(
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>`
+      + `<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">`
+      + `<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>`
+      + `<Default Extension="xml" ContentType="application/xml"/>`
+      + extDefaults
+      + `<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>`
+      + `<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`
+      + `<Override PartName="/xl/drawings/drawing1.xml" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/>`
+      + `</Types>`,
+    ),
+    "_rels/.rels": strToU8(
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>`
+      + `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">`
+      + `<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>`
+      + `</Relationships>`,
+    ),
+    "xl/workbook.xml": strToU8(
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>`
+      + `<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">`
+      + `<sheets><sheet name="商品图" sheetId="1" r:id="rId1"/></sheets></workbook>`,
+    ),
+    "xl/_rels/workbook.xml.rels": strToU8(
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>`
+      + `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">`
+      + `<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>`
+      + `</Relationships>`,
+    ),
+    "xl/worksheets/sheet1.xml": strToU8(
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>`
+      + `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">`
+      + `<sheetData>${rowsXml.join("")}</sheetData><drawing r:id="rId1"/></worksheet>`,
+    ),
+    "xl/worksheets/_rels/sheet1.xml.rels": strToU8(
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>`
+      + `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">`
+      + `<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing1.xml"/>`
+      + `</Relationships>`,
+    ),
+    "xl/drawings/drawing1.xml": strToU8(
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>`
+      + `<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">`
+      + `${anchors.join("")}</xdr:wsDr>`,
+    ),
+    "xl/drawings/_rels/drawing1.xml.rels": strToU8(
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>`
+      + `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">`
+      + `${drawingRels.join("")}</Relationships>`,
+    ),
+  };
+  for (const media of mediaByHash.values()) {
+    files[media.path] = media.bytes;
+  }
+  return zipSync(files, { level: 6 });
+}
+
+export async function ingestTmallDirectPrimaryImages(options: {
+  baseUrl: string;
+  shopName: string;
+  snapshotDate: string;
+  items: readonly TmallDirectPrimaryImageMeta[];
+  request?: typeof fetch;
+  imageRequest?: typeof fetch;
+}): Promise<TmallDirectPrimaryImageIngestResult> {
+  const MAX_SINGLE_BYTES = 6 * 1024 * 1024;
+  const MAX_TOTAL_BYTES = 64 * 1024 * 1024;
+  const CHUNK_BYTES = 2 * 1024 * 1024;
+  const fetcher = options.request ?? fetch;
+  const imgFetcher = options.imageRequest ?? fetch;
+  if (options.items.length === 0) {
+    return { status: "empty", totalItems: 0, uniqueImages: 0, dedupedCount: 0, skippedCount: 0 };
+  }
+  const urlCache = new Map<string, { bytes: Uint8Array; extension: "jpg" | "png" | "webp"; sha256: string }>();
+  const shaCache = new Map<string, { bytes: Uint8Array; extension: "jpg" | "png" | "webp"; sha256: string }>();
+  const resolved: Array<{ meta: TmallDirectPrimaryImageMeta; bytes: Uint8Array; extension: "jpg" | "png" | "webp"; sha256: string }> = [];
+  let totalBytes = 0;
+  let skippedCount = 0;
+
+  for (const meta of options.items.slice(0, 500)) {
+    const url = normalizeTmallMtopImageUrl(meta.imageUrl);
+    if (!url) {
+      skippedCount += 1;
+      continue;
+    }
+    try {
+      let cached = urlCache.get(url);
+      if (!cached) {
+        const resp = await imgFetcher(url, { redirect: "follow", signal: AbortSignal.timeout(15_000) });
+        if (!resp.ok || !resp.body) {
+          skippedCount += 1;
+          continue;
+        }
+        const declared = Number(resp.headers.get("content-length") ?? 0);
+        if (Number.isFinite(declared) && declared > MAX_SINGLE_BYTES) {
+          skippedCount += 1;
+          continue;
+        }
+        const buf = new Uint8Array(await resp.arrayBuffer());
+        const fmt = detectImageFormat(buf);
+        if (!fmt || buf.byteLength === 0 || buf.byteLength > MAX_SINGLE_BYTES) {
+          skippedCount += 1;
+          continue;
+        }
+        const sha256 = createHash("sha256").update(buf).digest("hex");
+        const deduped = shaCache.get(sha256);
+        if (deduped) {
+          cached = deduped;
+        } else {
+          if (totalBytes + buf.byteLength > MAX_TOTAL_BYTES) {
+            skippedCount += 1;
+            continue;
+          }
+          totalBytes += buf.byteLength;
+          cached = { bytes: buf, extension: fmt.extension, sha256 };
+          shaCache.set(sha256, cached);
+        }
+        urlCache.set(url, cached);
+      }
+      resolved.push({ meta, ...cached });
+    } catch {
+      skippedCount += 1;
+    }
+  }
+
+  if (resolved.length === 0) {
+    return { status: "skipped", totalItems: 0, uniqueImages: 0, dedupedCount: 0, skippedCount };
+  }
+
+  const workbookBytes = buildTmallProductAssetsWorkbook({ shopName: options.shopName, entries: resolved });
+  const fileName = `${safeSegment(options.shopName)}-mtop-assets-${options.snapshotDate}.xlsx`;
+  const fingerprint = createHash("sha256").update(workbookBytes).digest("hex");
+  const chunkCount = Math.max(1, Math.ceil(workbookBytes.byteLength / CHUNK_BYTES));
+
+  const initResp = await fetcher(`${options.baseUrl}/api/netshop/import/chunks`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      action: "init",
+      source: "tmall_product_assets",
+      fileName,
+      fileSizeBytes: workbookBytes.byteLength,
+      chunkCount,
+      fingerprint,
+      shopName: options.shopName,
+      snapshotDate: options.snapshotDate,
+    }),
+    signal: AbortSignal.timeout(30_000),
+  });
+  const initPayload = await initResp.json().catch(() => null) as { ok?: boolean; upload?: { id?: string }; message?: string } | null;
+  if (!initResp.ok || !initPayload?.ok || !initPayload.upload?.id) {
+    throw new Error(initPayload?.message ?? `天猫主图分片初始化失败（HTTP ${initResp.status}）`);
+  }
+  const uploadId = initPayload.upload.id;
+
+  for (let chunkIndex = 0; chunkIndex < chunkCount; chunkIndex += 1) {
+    const slice = workbookBytes.subarray(chunkIndex * CHUNK_BYTES, Math.min(workbookBytes.byteLength, (chunkIndex + 1) * CHUNK_BYTES));
+    const putResp = await fetcher(`${options.baseUrl}/api/netshop/import/chunks`, {
+      method: "PUT",
+      headers: {
+        "content-type": "application/octet-stream",
+        "x-upload-id": uploadId,
+        "x-chunk-index": String(chunkIndex),
+      },
+      body: Buffer.from(slice),
+      signal: AbortSignal.timeout(60_000),
+    });
+    if (!putResp.ok) {
+      throw new Error(`天猫主图分片 ${chunkIndex + 1}/${chunkCount} 上传失败（HTTP ${putResp.status}）`);
+    }
+  }
+
+  const completeResp = await fetcher(`${options.baseUrl}/api/netshop/import/chunks`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      action: "complete",
+      source: "tmall_product_assets",
+      uploadId,
+      shopName: options.shopName,
+      snapshotDate: options.snapshotDate,
+    }),
+    signal: AbortSignal.timeout(120_000),
+  });
+  const completePayload = await completeResp.json().catch(() => null) as { status?: string; batch?: { id?: string }; message?: string } | null;
+  if (!completeResp.ok || !completePayload?.batch?.id) {
+    throw new Error(completePayload?.message ?? `天猫主图合并入库失败（HTTP ${completeResp.status}）`);
+  }
+  return {
+    status: completePayload.status === "duplicate" ? "duplicate" : "imported",
+    batchId: completePayload.batch.id,
+    totalItems: resolved.length,
+    uniqueImages: shaCache.size,
+    dedupedCount: resolved.length - shaCache.size,
+    skippedCount,
+  };
 }
 
 export function makeTmallDirectProductBatches(items: readonly TmallDirectProductItem[]) {
@@ -436,6 +783,7 @@ export async function captureTmallMtopListTemplate(page: Page, store: TmallStore
 
 async function listAllItems(client: TmallMtopClient, template: TmallMtopListTemplate) {
   const items: TmallDirectProductItem[] = [];
+  const rawRows: unknown[] = [];
   let expectedTotal: number | null = null;
   for (let current = 1; current <= TMALL_MTOP_MAX_PAGES; current += 1) {
     const result = await client.call({
@@ -459,6 +807,7 @@ async function listAllItems(client: TmallMtopClient, template: TmallMtopListTemp
       throw new Error(`天猫 MTOP 第 ${current} 页返回 ${rows.length} 行，期望 ${expectedRows} 行`);
     }
     items.push(...rows.map(normalizeItem));
+    rawRows.push(...rows);
     if (items.length === total) break;
     await new Promise((resolve) => setTimeout(resolve, 1_200));
   }
@@ -468,7 +817,7 @@ async function listAllItems(client: TmallMtopClient, template: TmallMtopListTemp
   if (new Set(items.map((item) => item.itemId)).size !== items.length) {
     throw new Error("天猫 MTOP 跨页商品存在重复 itemId");
   }
-  return { items, total: expectedTotal };
+  return { items, total: expectedTotal, primaryImages: extractTmallMtopPrimaryImages(rawRows) };
 }
 
 async function fetchExportRecords(api: APIRequestContext) {
@@ -842,6 +1191,16 @@ export async function runTmallDirectProductMasterStage(options: {
       evidence: mergedFile,
       request: options.request,
     });
+    if (listed.primaryImages.length > 0) {
+      await ingestTmallDirectPrimaryImages({
+        baseUrl,
+        shopName: store.shopName,
+        snapshotDate,
+        items: listed.primaryImages,
+        request: options.request,
+        imageRequest: options.downloadRequest,
+      }).catch(() => undefined);
+    }
     audit.importResult = imported;
     audit.stage = "completed";
     delete audit.resumeStage;

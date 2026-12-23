@@ -387,8 +387,33 @@ def build_job_items(candidate_rows, prompt, job_id, *, model_id, executor,
             if waiting_segment and waiting_segment in prompt.segments_json and (
                     valid_segment in {"", waiting_segment} or formal is None or waiting.updated_at >= _revision_time(formal)):
                 continue
+            no_price = _clear_no_price(history, history_job, prompt, model_id, executor,
+                local_model_name, annotation, gold.get(key), event)
             settled = previous.get(key)
-            if valid_segment and _settled_without_price(settled):
+            if (
+                not rejection
+                and annotation is not None
+                and annotation.segment in prompt.segments_json
+                and annotation.image_price_cents is None
+                and (no_price or _settled_without_price(settled))
+            ):
+                if carried is not None:
+                    source_item = settled if _settled_without_price(settled) else history
+                    saved_source = _SavedResult(source_item)
+                    if not saved_source.ai_segment:
+                        saved_source.ai_segment = annotation.segment
+                    if not saved_source.ai_price_type:
+                        saved_source.ai_price_type = source_item.reviewed_price_type or "明确无标价"
+                    if (snapshot.source_job_item_id, snapshot.ai_price_type) != (
+                            source_item.id, saved_source.ai_price_type):
+                        known = MarketAnnotationItem(id=source_item.id, job_id=source_item.job_id,
+                            category=row.category, scope=row.scope, sku_code=row.sku_code,
+                            ranking_dimension=row.ranking_dimension, month=snapshot.month,
+                            image_content_sha256=image_hash)
+                        _copy_model_result(known, saved_source, annotation.segment)
+                        carried.append(known)
+                continue
+            if not rejection and valid_segment and _settled_without_price(settled):
                 if carried is not None and (snapshot.source_job_item_id, snapshot.ai_price_type) != (
                         settled.id, _SavedResult(settled).ai_price_type):
                     known = MarketAnnotationItem(id=settled.id, job_id=settled.job_id, category=row.category, scope=row.scope,
@@ -397,8 +422,6 @@ def build_job_items(candidate_rows, prompt, job_id, *, model_id, executor,
                     _copy_model_result(known, _SavedResult(settled), valid_segment)
                     carried.append(known)
                 continue
-            no_price = _clear_no_price(history, history_job, prompt, model_id, executor,
-                local_model_name, annotation, gold.get(key), event)
             newer_formal = bool(annotation and history
                 and _revision_time(annotation) >= _revision_time(history) and (
                     annotation.source_job_item_id != history.id or annotation.segment != history.reviewed_segment

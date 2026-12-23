@@ -321,3 +321,50 @@ class ErpReferenceRawUploadChunk(models.Model):
             )
         ]
         indexes = [models.Index(fields=["session", "chunk_index"], name="erp_upload_chunk_idx")]
+
+
+class ErpProductCostHistory(models.Model):
+    """Historical effective unit cost ledger per ERP product code."""
+
+    SOURCE_KINDS = ("erp_import", "finance_workbook", "manual_backfill")
+
+    id = models.BigAutoField(primary_key=True)
+    product_code = models.TextField()
+    effective_from = models.DateField()
+    effective_to = models.DateField(null=True, blank=True)
+    unit_cost_cents = models.BigIntegerField()
+    cost_currency = models.CharField(max_length=16, default="CNY")
+    source_kind = models.CharField(max_length=32, default="erp_import")
+    source_ref = models.CharField(max_length=200, default="", blank=True)
+    created_by = models.CharField(max_length=320, default="", blank=True)
+    created_at = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        db_table = "erp_product_cost_history"
+        constraints = [
+            models.UniqueConstraint(
+                fields=["product_code", "effective_from"],
+                name="erp_cost_hist_prod_from_uq",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(unit_cost_cents__gte=0),
+                name="erp_cost_hist_unit_cost_ck",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(
+                    source_kind__in=["erp_import", "finance_workbook", "manual_backfill"]
+                ),
+                name="erp_cost_hist_source_kind_ck",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(effective_to__isnull=True)
+                | models.Q(effective_to__gte=models.F("effective_from")),
+                name="erp_cost_hist_dates_ck",
+            ),
+        ]
+        indexes = [
+            models.Index(
+                fields=["product_code", "-effective_from"],
+                name="erp_cost_hist_prod_from_idx",
+            ),
+        ]

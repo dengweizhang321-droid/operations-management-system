@@ -33,6 +33,15 @@ description: 分析品类、规格、店铺、平台的销售表现：净销量�
 - 与用户表格对不上时，先查日期覆盖、店铺范围、配件口径，再说结论。
 - 零结果先核对店铺字段、编码和日期，不直接说“没卖”。
 - 用户指定的口径（如翻新款合并、某品类剔除双炉）只用于本次，不推广到其他型号。
+- **平台成交口径与 ERP 发货口径不混用**：`get_netshop_performance` / `get_netshop_page_data`（商智成交）与 `get_sales_summary` / `get_sales_category_analysis` / `get_sales_shop_detail`（ERP 发货净额，已剔刷单仓）是两套数，不可相加或相减。
+- **自营店第一判据（入仓发货 ≠ 终端出库）**：自营发货额下跌先查 `get_inventory_page_data`（`view="inbound"`/`"jd_logistics"`）与 `get_inventory_health` 的近 30 天终端出库与库存水位——出库平稳而发货下跌多为京东压/清库存，出库同跌才是需求走弱。
+
+## 店铺波动归因与取数链
+
+1. **先查水位与口径核对**：先调 `get_data_freshness`，用 `get_operating_settings_summary` 核对可见店铺范围，用 `get_product_subdivision_mapping` / `get_sales_subdivision_analysis` 确认一二三级类目与组合装口径；需要长周期或明细时用 `describe_system_datasets` + `start_pi_dataset_export` / `get_pi_dataset_export`（或 `request_codex_erp_dataset`、`run_pandas_analysis`）。
+2. **量价拆解**：用 `get_netshop_performance` / `get_netshop_page_data` 对比同长窗口（同比优先于环比）拆解访客、转化率（服务端 `conversionRate`）与客单价；注意访客/成交客户数为去重人数，跨日跨店不可直接相加。
+3. **流量与推广联动**：付费 vs 自然流量变化结合 `get_netshop_promotion_insights` 与 `get_netshop_product_insights` 判断是投放收缩还是自然衰减，并用 `search_personal_memory` 检查店铺长期背景。
+4. **商品结构与外部大盘**：用 `get_netshop_product_detail` 查头部 SKU 波动及自营断货情况，再以 `get_market_overview` / `get_market_top_ranking_items` 区分行业同跌与自身份额流失（输出「主因 + 证据链」，保留排除假设说明）。
 
 ## 交付前自检
 

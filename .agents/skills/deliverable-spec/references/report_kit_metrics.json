@@ -1,0 +1,895 @@
+{
+  "defs": {
+    "market.gmv_wan.window_sum": {
+      "label": "榜单估算销额·区间合计（万元）",
+      "unit": "万元",
+      "additive": "sum",
+      "numerator": "",
+      "denominator": ""
+    },
+    "market.gmv_wan.month_sum": {
+      "label": "榜单估算销额·单月（万元）",
+      "unit": "万元",
+      "additive": "sum",
+      "numerator": "",
+      "denominator": ""
+    },
+    "market.gmv_wan.segment_window_sum": {
+      "label": "细分品类榜单估算销额·区间合计（万元）",
+      "unit": "万元",
+      "additive": "sum",
+      "numerator": "",
+      "denominator": ""
+    },
+    "market.qty.window_sum": {
+      "label": "榜单估算销量·区间合计（件）",
+      "unit": "件",
+      "additive": "sum",
+      "numerator": "",
+      "denominator": ""
+    },
+    "market.order.window_sum": {
+      "label": "榜单估算成交单量·区间合计（单）",
+      "unit": "单",
+      "additive": "sum",
+      "numerator": "",
+      "denominator": ""
+    },
+    "market.qty.month_sum": {
+      "label": "榜单估算销量·单月（件）",
+      "unit": "件",
+      "additive": "sum",
+      "numerator": "",
+      "denominator": ""
+    },
+    "market.avg_price.month_weighted": {
+      "label": "加权客单价·单月（元）",
+      "unit": "元",
+      "additive": "ratio",
+      "numerator": "market.gmv_wan.month_sum",
+      "denominator": "market.qty.month_sum"
+    },
+    "market.avg_price.window_weighted": {
+      "label": "加权客单价·区间（元）",
+      "unit": "元",
+      "additive": "ratio",
+      "numerator": "market.gmv_wan.window_sum",
+      "denominator": "market.qty.window_sum"
+    },
+    "market.brands.window_distinct": {
+      "label": "上榜品牌数·区间去重（个）",
+      "unit": "个",
+      "additive": "distinct",
+      "numerator": "",
+      "denominator": ""
+    },
+    "market.brands.month_distinct": {
+      "label": "上榜品牌数·单月去重（个）",
+      "unit": "个",
+      "additive": "distinct",
+      "numerator": "",
+      "denominator": ""
+    },
+    "market.brands.landscape_total": {
+      "label": "品牌榜内品牌总数（个）",
+      "unit": "个",
+      "additive": "distinct",
+      "numerator": "",
+      "denominator": ""
+    },
+    "market.own_gmv_est_wan.window_sum": {
+      "label": "自有店铺上榜估算销额·区间（万元）",
+      "unit": "万元",
+      "additive": "sum",
+      "numerator": "",
+      "denominator": ""
+    },
+    "market.own_gmv_est_wan.month_sum": {
+      "label": "自有店铺上榜估算销额·单月（万元）",
+      "unit": "万元",
+      "additive": "sum",
+      "numerator": "",
+      "denominator": ""
+    },
+    "market.share.window_ratio": {
+      "label": "市场份额·区间（%）",
+      "unit": "%",
+      "additive": "ratio",
+      "numerator": "market.own_gmv_est_wan.window_sum",
+      "denominator": "market.gmv_wan.window_sum"
+    },
+    "market.share.month_ratio": {
+      "label": "市场份额·单月（%）",
+      "unit": "%",
+      "additive": "ratio",
+      "numerator": "market.own_gmv_est_wan.month_sum",
+      "denominator": "market.gmv_wan.month_sum"
+    },
+    "market.own_gmv_real_wan.window_sum": {
+      "label": "自有店铺商智真实销额·区间（万元）",
+      "unit": "万元",
+      "additive": "sum",
+      "numerator": "",
+      "denominator": ""
+    },
+    "market.brand_gmv_wan.window_sum": {
+      "label": "单品牌榜单估算销额·区间（万元）",
+      "unit": "万元",
+      "additive": "sum",
+      "numerator": "",
+      "denominator": ""
+    },
+    "market.brand_gmv_wan.top5_window_sum": {
+      "label": "Top5 品牌榜单估算销额合计·区间（万元）",
+      "unit": "万元",
+      "additive": "sum",
+      "numerator": "",
+      "denominator": ""
+    },
+    "market.cr5.window_ratio": {
+      "label": "品牌集中度 CR5·区间（%）",
+      "unit": "%",
+      "additive": "ratio",
+      "numerator": "market.brand_gmv_wan.top5_window_sum",
+      "denominator": "market.brand_gmv_wan.window_sum"
+    },
+    "market.hot_keyword_users.range_mid": {
+      "label": "热词搜索人数·区间中值合计（人）",
+      "unit": "人",
+      "additive": "sum",
+      "numerator": "",
+      "denominator": ""
+    },
+    "market.hot_keyword_clicks.range_mid": {
+      "label": "热词点击人数·区间中值合计（人）",
+      "unit": "人",
+      "additive": "sum",
+      "numerator": "",
+      "denominator": ""
+    },
+    "market.hot_keyword_gmv.range_mid": {
+      "label": "热词成交金额·区间中值合计（元）",
+      "unit": "元",
+      "additive": "sum",
+      "numerator": "",
+      "denominator": ""
+    },
+    "market.hot_keyword_ctr_x_users.range_mid": {
+      "label": "热词点击率×搜索人数（加权分子）",
+      "unit": "人",
+      "additive": "sum",
+      "numerator": "",
+      "denominator": ""
+    },
+    "market.hot_keyword_conv_x_clicks.range_mid": {
+      "label": "热词成交转化率×点击人数（加权分子）",
+      "unit": "人",
+      "additive": "sum",
+      "numerator": "",
+      "denominator": ""
+    },
+    "market.hot_keyword_ctr.users_weighted": {
+      "label": "热词点击率·按搜索人数加权",
+      "unit": "%",
+      "additive": "ratio",
+      "numerator": "market.hot_keyword_ctr_x_users.range_mid",
+      "denominator": "market.hot_keyword_users.range_mid"
+    },
+    "market.hot_keyword_conv.clicks_weighted": {
+      "label": "热词成交转化率·按点击人数加权",
+      "unit": "%",
+      "additive": "ratio",
+      "numerator": "market.hot_keyword_conv_x_clicks.range_mid",
+      "denominator": "market.hot_keyword_clicks.range_mid"
+    },
+    "erp.gross_sale_amount.window_sum": {
+      "label": "总发货金额（毛额，元）",
+      "unit": "元",
+      "additive": "sum",
+      "numerator": "",
+      "denominator": ""
+    },
+    "erp.gross_qty.window_sum": {
+      "label": "总发货数量（毛额，件）",
+      "unit": "件",
+      "additive": "sum",
+      "numerator": "",
+      "denominator": ""
+    },
+    "erp.net_sale_amount.window_sum": {
+      "label": "净销售额（元）",
+      "unit": "元",
+      "additive": "sum",
+      "numerator": "",
+      "denominator": ""
+    },
+    "erp.net_qty.window_sum": {
+      "label": "净销量（件）",
+      "unit": "件",
+      "additive": "sum",
+      "numerator": "",
+      "denominator": ""
+    },
+    "erp.net_profit.window_sum": {
+      "label": "净毛利（元）",
+      "unit": "元",
+      "additive": "sum",
+      "numerator": "",
+      "denominator": ""
+    },
+    "erp.net_margin_rate.window_ratio": {
+      "label": "净毛利率（%）",
+      "unit": "%",
+      "additive": "ratio",
+      "numerator": "erp.net_profit.window_sum",
+      "denominator": "erp.net_sale_amount.window_sum"
+    },
+    "erp.return_amount.window_sum": {
+      "label": "退货金额（元，已转正）",
+      "unit": "元",
+      "additive": "sum",
+      "numerator": "",
+      "denominator": ""
+    },
+    "erp.return_rate_amount.window_ratio": {
+      "label": "退货率·按金额（%）",
+      "unit": "%",
+      "additive": "ratio",
+      "numerator": "erp.return_amount.window_sum",
+      "denominator": "erp.gross_sale_amount.window_sum"
+    },
+    "netshop.visitors.shop_day_sum": {
+      "label": "店铺访客数（日去重人数按日相加）",
+      "unit": "人",
+      "additive": "sum",
+      "numerator": "",
+      "denominator": ""
+    },
+    "netshop.buyers.shop_day_sum": {
+      "label": "店铺成交客户数（日去重人数按日相加）",
+      "unit": "人",
+      "additive": "sum",
+      "numerator": "",
+      "denominator": ""
+    },
+    "netshop.sales.shop_day_sum": {
+      "label": "店铺成交金额（元）",
+      "unit": "元",
+      "additive": "sum",
+      "numerator": "",
+      "denominator": ""
+    },
+    "netshop.aov.shop_ratio": {
+      "label": "店铺客单价（元）",
+      "unit": "元",
+      "additive": "ratio",
+      "numerator": "netshop.sales.shop_day_sum",
+      "denominator": "netshop.buyers.shop_day_sum"
+    },
+    "netshop.ad_spend.shop_day_sum": {
+      "label": "店铺推广花费（元）",
+      "unit": "元",
+      "additive": "sum",
+      "numerator": "",
+      "denominator": ""
+    },
+    "netshop.ad_order_amount.shop_day_sum": {
+      "label": "店铺推广成交额（元）",
+      "unit": "元",
+      "additive": "sum",
+      "numerator": "",
+      "denominator": ""
+    },
+    "netshop.shop_ad_roi.window_ratio": {
+      "label": "店铺推广 ROI（倍）",
+      "unit": "倍",
+      "additive": "ratio",
+      "numerator": "netshop.ad_order_amount.shop_day_sum",
+      "denominator": "netshop.ad_spend.shop_day_sum"
+    },
+    "netshop.conv_rate.shop_ratio": {
+      "label": "店铺转化率（%）",
+      "unit": "%",
+      "additive": "ratio",
+      "numerator": "netshop.buyers.shop_day_sum",
+      "denominator": "netshop.visitors.shop_day_sum"
+    },
+    "netshop.uv_value.shop_ratio": {
+      "label": "店铺 UV 价值（元/人）",
+      "unit": "元",
+      "additive": "ratio",
+      "numerator": "netshop.sales.shop_day_sum",
+      "denominator": "netshop.visitors.shop_day_sum"
+    },
+    "netshop.visitors.sku_day_distinct": {
+      "label": "SKU 访客数（去重人数，跨 SKU 不可加）",
+      "unit": "人",
+      "additive": "distinct",
+      "numerator": "",
+      "denominator": ""
+    },
+    "netshop.buyers.sku_day_distinct": {
+      "label": "SKU 成交客户数（去重人数，跨 SKU 不可加）",
+      "unit": "人",
+      "additive": "distinct",
+      "numerator": "",
+      "denominator": ""
+    },
+    "netshop.order_buyers.sku_day_distinct": {
+      "label": "SKU 下单客户数（去重人数，跨 SKU 不可加）",
+      "unit": "人",
+      "additive": "distinct",
+      "numerator": "",
+      "denominator": ""
+    },
+    "netshop.conv_rate.sku_ratio": {
+      "label": "SKU 转化率（%）",
+      "unit": "%",
+      "additive": "ratio",
+      "numerator": "netshop.buyers.sku_day_distinct",
+      "denominator": "netshop.visitors.sku_day_distinct"
+    },
+    "netshop.sales.sku_day_sum": {
+      "label": "SKU 成交金额（元）",
+      "unit": "元",
+      "additive": "sum",
+      "numerator": "",
+      "denominator": ""
+    },
+    "netshop.qty.sku_day_sum": {
+      "label": "SKU 成交件数（件）",
+      "unit": "件",
+      "additive": "sum",
+      "numerator": "",
+      "denominator": ""
+    },
+    "netshop.aov.sku_ratio": {
+      "label": "SKU 客单价（元）",
+      "unit": "元",
+      "additive": "ratio",
+      "numerator": "netshop.sales.sku_day_sum",
+      "denominator": "netshop.buyers.sku_day_distinct"
+    },
+    "netshop.unit_price.sku_ratio": {
+      "label": "SKU 件单价（元）",
+      "unit": "元",
+      "additive": "ratio",
+      "numerator": "netshop.sales.sku_day_sum",
+      "denominator": "netshop.qty.sku_day_sum"
+    },
+    "netshop.uv_value.sku_ratio": {
+      "label": "SKU UV 价值（元/人）",
+      "unit": "元",
+      "additive": "ratio",
+      "numerator": "netshop.sales.sku_day_sum",
+      "denominator": "netshop.visitors.sku_day_distinct"
+    },
+    "netshop.visitors.spu_day_sum": {
+      "label": "SPU 访客数（京东已在 SPU 层去重）",
+      "unit": "人",
+      "additive": "sum",
+      "numerator": "",
+      "denominator": ""
+    },
+    "netshop.buyers.spu_day_sum": {
+      "label": "SPU 成交客户数（京东已在 SPU 层去重）",
+      "unit": "人",
+      "additive": "sum",
+      "numerator": "",
+      "denominator": ""
+    },
+    "netshop.order_buyers.spu_day_sum": {
+      "label": "SPU 下单客户数（京东已在 SPU 层去重）",
+      "unit": "人",
+      "additive": "sum",
+      "numerator": "",
+      "denominator": ""
+    },
+    "netshop.add_cart_buyers.spu_day_sum": {
+      "label": "SPU 加购客户数（京东已在 SPU 层去重）",
+      "unit": "人",
+      "additive": "sum",
+      "numerator": "",
+      "denominator": ""
+    },
+    "netshop.exposure_people.spu_day_sum": {
+      "label": "SPU 商品曝光人数（京东已在 SPU 层去重）",
+      "unit": "人",
+      "additive": "sum",
+      "numerator": "",
+      "denominator": ""
+    },
+    "netshop.pv.spu_day_sum": {
+      "label": "SPU 商品浏览量（次）",
+      "unit": "次",
+      "additive": "sum",
+      "numerator": "",
+      "denominator": ""
+    },
+    "netshop.order_cvr.spu_ratio": {
+      "label": "SPU 下单转化率（0~1）",
+      "unit": "%",
+      "additive": "ratio",
+      "numerator": "netshop.order_buyers.spu_day_sum",
+      "denominator": "netshop.visitors.spu_day_sum"
+    },
+    "netshop.cart_cvr.spu_ratio": {
+      "label": "SPU 加购转化率（0~1）",
+      "unit": "%",
+      "additive": "ratio",
+      "numerator": "netshop.add_cart_buyers.spu_day_sum",
+      "denominator": "netshop.visitors.spu_day_sum"
+    },
+    "netshop.order_to_deal_cvr.spu_ratio": {
+      "label": "SPU 下单成交转化率（0~1）",
+      "unit": "%",
+      "additive": "ratio",
+      "numerator": "netshop.buyers.spu_day_sum",
+      "denominator": "netshop.order_buyers.spu_day_sum"
+    },
+    "netshop.pv_per_visitor.spu_ratio": {
+      "label": "SPU 人均浏览量（次/人）",
+      "unit": "次",
+      "additive": "ratio",
+      "numerator": "netshop.pv.spu_day_sum",
+      "denominator": "netshop.visitors.spu_day_sum"
+    },
+    "netshop.traffic_visitors.channel_day_sum": {
+      "label": "渠道引入商详访客数（渠道×日）",
+      "unit": "人",
+      "additive": "sum",
+      "numerator": "",
+      "denominator": ""
+    },
+    "netshop.traffic_sales.channel_day_sum": {
+      "label": "渠道引入成交金额（元）",
+      "unit": "元",
+      "additive": "sum",
+      "numerator": "",
+      "denominator": ""
+    },
+    "netshop.traffic_buyers.channel_day_sum": {
+      "label": "渠道引入成交客户数（渠道×日）",
+      "unit": "人",
+      "additive": "sum",
+      "numerator": "",
+      "denominator": ""
+    },
+    "netshop.traffic_conv_rate.channel_ratio": {
+      "label": "渠道访客-成交转化率（%）",
+      "unit": "%",
+      "additive": "ratio",
+      "numerator": "netshop.traffic_buyers.channel_day_sum",
+      "denominator": "netshop.traffic_visitors.channel_day_sum"
+    },
+    "netshop.traffic_uv_value.channel_ratio": {
+      "label": "渠道 UV 价值（元/人）",
+      "unit": "元",
+      "additive": "ratio",
+      "numerator": "netshop.traffic_sales.channel_day_sum",
+      "denominator": "netshop.traffic_visitors.channel_day_sum"
+    },
+    "netshop.search_term_users.term_day_distinct": {
+      "label": "搜索词搜索人数（去重人数，跨词不可加）",
+      "unit": "人",
+      "additive": "distinct",
+      "numerator": "",
+      "denominator": ""
+    },
+    "netshop.search_clicks.term_day_sum": {
+      "label": "搜索词点击次数（次）",
+      "unit": "次",
+      "additive": "sum",
+      "numerator": "",
+      "denominator": ""
+    },
+    "netshop.search_ctr.term_ratio": {
+      "label": "搜索点击率（%）",
+      "unit": "%",
+      "additive": "ratio",
+      "numerator": "netshop.search_clicks.term_day_sum",
+      "denominator": "netshop.search_exposure.term_day_sum"
+    },
+    "netshop.search_exposure.term_day_sum": {
+      "label": "搜索词曝光次数（次）",
+      "unit": "次",
+      "additive": "sum",
+      "numerator": "",
+      "denominator": ""
+    },
+    "netshop.search_conv_rate.term_ratio": {
+      "label": "搜索转化率（%）",
+      "unit": "%",
+      "additive": "ratio",
+      "numerator": "netshop.search_orders.term_day_sum",
+      "denominator": "netshop.search_clicks.term_day_sum"
+    },
+    "netshop.search_orders.term_day_sum": {
+      "label": "搜索词成交单量（单）",
+      "unit": "单",
+      "additive": "sum",
+      "numerator": "",
+      "denominator": ""
+    },
+    "netshop.kw_rank_clicks.sku_term_sum": {
+      "label": "SKU词下点击次数（次）",
+      "unit": "次",
+      "additive": "sum",
+      "numerator": "",
+      "denominator": ""
+    },
+    "netshop.kw_rank_exposure.sku_term_sum": {
+      "label": "SKU词下曝光次数（次）",
+      "unit": "次",
+      "additive": "sum",
+      "numerator": "",
+      "denominator": ""
+    },
+    "netshop.kw_rank_orders.sku_term_sum": {
+      "label": "SKU词下成交单量（单）",
+      "unit": "单",
+      "additive": "sum",
+      "numerator": "",
+      "denominator": ""
+    },
+    "netshop.kw_rank_ctr.sku_term_ratio": {
+      "label": "SKU词下点击率（%）",
+      "unit": "%",
+      "additive": "ratio",
+      "numerator": "netshop.kw_rank_clicks.sku_term_sum",
+      "denominator": "netshop.kw_rank_exposure.sku_term_sum"
+    },
+    "netshop.kw_rank_conv_rate.sku_term_ratio": {
+      "label": "SKU词下搜索转化率（%）",
+      "unit": "%",
+      "additive": "ratio",
+      "numerator": "netshop.kw_rank_orders.sku_term_sum",
+      "denominator": "netshop.kw_rank_clicks.sku_term_sum"
+    },
+    "netshop.ad_keyword_spend.day_sum": {
+      "label": "京准通搜索词花费（元）",
+      "unit": "元",
+      "additive": "sum",
+      "numerator": "",
+      "denominator": ""
+    },
+    "netshop.ad_keyword_amount.day_sum": {
+      "label": "京准通搜索词总订单金额（元）",
+      "unit": "元",
+      "additive": "sum",
+      "numerator": "",
+      "denominator": ""
+    },
+    "netshop.ad_keyword_roi.day_ratio": {
+      "label": "京准通搜索词投产比",
+      "unit": "倍",
+      "additive": "ratio",
+      "numerator": "netshop.ad_keyword_amount.day_sum",
+      "denominator": "netshop.ad_keyword_spend.day_sum"
+    },
+    "netshop.promo_mode.spend": {
+      "label": "推广模式分析·花费（元）",
+      "unit": "元",
+      "additive": "sum",
+      "numerator": "",
+      "denominator": ""
+    },
+    "netshop.promo_mode.amt_est": {
+      "label": "推广模式分析·成交额（成熟预估，元）",
+      "unit": "元",
+      "additive": "sum",
+      "numerator": "",
+      "denominator": ""
+    },
+    "netshop.promo_mode.roi_est": {
+      "label": "推广模式分析·ROI（成熟预估，倍）",
+      "unit": "倍",
+      "additive": "ratio",
+      "numerator": "netshop.promo_mode.amt_est",
+      "denominator": "netshop.promo_mode.spend"
+    },
+    "netshop.promo_mode.contribution": {
+      "label": "推广模式分析·推广后贡献（元）",
+      "unit": "元",
+      "additive": "sum",
+      "numerator": "",
+      "denominator": ""
+    },
+    "netshop.b2b_users.row_distinct": {
+      "label": "企业购出库人次（行级，人次）",
+      "unit": "人次",
+      "additive": "distinct",
+      "numerator": "",
+      "denominator": ""
+    },
+    "netshop.rollup_visitors.row_distinct": {
+      "label": "页面拆分行访客数（商品/类目，人）",
+      "unit": "人",
+      "additive": "distinct",
+      "numerator": "",
+      "denominator": ""
+    },
+    "netshop.rollup_buyers.row_distinct": {
+      "label": "页面拆分行成交客户数（商品/类目，人）",
+      "unit": "人",
+      "additive": "distinct",
+      "numerator": "",
+      "denominator": ""
+    },
+    "netshop.b2b_users.rollup_row_distinct": {
+      "label": "商品行企业购出库人次（页面结果，人次）",
+      "unit": "人次",
+      "additive": "distinct",
+      "numerator": "",
+      "denominator": ""
+    },
+    "inventory.stock_qty.own_snapshot": {
+      "label": "自有仓库存数量（件）",
+      "unit": "件",
+      "additive": "snapshot",
+      "numerator": "",
+      "denominator": ""
+    },
+    "inventory.stock_value.own_snapshot": {
+      "label": "自有仓库存金额（元）",
+      "unit": "元",
+      "additive": "snapshot",
+      "numerator": "",
+      "denominator": ""
+    },
+    "inventory.on_hand_qty.selfop_snapshot": {
+      "label": "京东自营现货库存（件）",
+      "unit": "件",
+      "additive": "snapshot",
+      "numerator": "",
+      "denominator": ""
+    },
+    "inventory.available_qty.selfop_snapshot": {
+      "label": "京东自营可用库存（件）",
+      "unit": "件",
+      "additive": "snapshot",
+      "numerator": "",
+      "denominator": ""
+    },
+    "inventory.age_qty.own_bucket_snapshot": {
+      "label": "自有仓库龄分桶数量（件）",
+      "unit": "件",
+      "additive": "snapshot",
+      "numerator": "",
+      "denominator": ""
+    },
+    "inventory.suggested_replenish.total_snapshot": {
+      "label": "建议补货量（件）",
+      "unit": "件",
+      "additive": "snapshot",
+      "numerator": "",
+      "denominator": ""
+    },
+    "inventory.slow_qty.selfop_snapshot": {
+      "label": "自营滞销件数（件）",
+      "unit": "件",
+      "additive": "snapshot",
+      "numerator": "",
+      "denominator": ""
+    },
+    "inventory.dead_qty.selfop_snapshot": {
+      "label": "自营不动销件数（件）",
+      "unit": "件",
+      "additive": "snapshot",
+      "numerator": "",
+      "denominator": ""
+    },
+    "inventory.long_age_qty.selfop_snapshot": {
+      "label": "自营长库龄件数（件）",
+      "unit": "件",
+      "additive": "snapshot",
+      "numerator": "",
+      "denominator": ""
+    },
+    "inventory.stock_cost_value.selfop_snapshot": {
+      "label": "入仓压资金（元，成本口径）",
+      "unit": "元",
+      "additive": "snapshot",
+      "numerator": "",
+      "denominator": ""
+    },
+    "inventory.long_age_amount.selfop_snapshot": {
+      "label": "长库龄库存金额（元，供货价口径）",
+      "unit": "元",
+      "additive": "snapshot",
+      "numerator": "",
+      "denominator": ""
+    },
+    "inventory.po_open_qty.selfop_snapshot": {
+      "label": "京东已下单未到（件）",
+      "unit": "件",
+      "additive": "snapshot",
+      "numerator": "",
+      "denominator": ""
+    },
+    "inventory.shipped_transit.selfop_snapshot": {
+      "label": "自营发货在途（件）",
+      "unit": "件",
+      "additive": "snapshot",
+      "numerator": "",
+      "denominator": ""
+    },
+    "inventory.pending_ship.selfop_snapshot": {
+      "label": "自营待发货（件）",
+      "unit": "件",
+      "additive": "snapshot",
+      "numerator": "",
+      "denominator": ""
+    },
+    "inventory.pending_selfop.monitor_snapshot": {
+      "label": "货品监控待发自营（件）",
+      "unit": "件",
+      "additive": "snapshot",
+      "numerator": "",
+      "denominator": ""
+    },
+    "inventory.available_qty.monitor_snapshot": {
+      "label": "货品监控可用（件）",
+      "unit": "件",
+      "additive": "snapshot",
+      "numerator": "",
+      "denominator": ""
+    },
+    "inventory.selfop_transit.selfop_snapshot": {
+      "label": "自营在途（件）",
+      "unit": "件",
+      "additive": "snapshot",
+      "numerator": "",
+      "denominator": ""
+    },
+    "cs.total_customers.window_distinct": {
+      "label": "总接待人数（顾客去重）",
+      "unit": "人",
+      "additive": "distinct",
+      "numerator": "",
+      "denominator": ""
+    },
+    "cs.presale_customers.window_distinct": {
+      "label": "售前接待人数（顾客去重）",
+      "unit": "人",
+      "additive": "distinct",
+      "numerator": "",
+      "denominator": ""
+    },
+    "cs.converted_customers.window_distinct": {
+      "label": "询单转化顾客数（顾客去重）",
+      "unit": "人",
+      "additive": "distinct",
+      "numerator": "",
+      "denominator": ""
+    },
+    "cs.inquiry_conv.window_ratio": {
+      "label": "询单转化率（%）",
+      "unit": "%",
+      "additive": "ratio",
+      "numerator": "cs.converted_customers.window_distinct",
+      "denominator": "cs.presale_customers.window_distinct"
+    },
+    "jzt.cost.day_sum": {
+      "label": "京准通花费（元）",
+      "unit": "元",
+      "additive": "sum",
+      "numerator": "",
+      "denominator": ""
+    },
+    "jzt.amount.day_sum": {
+      "label": "京准通推广成交额（元）",
+      "unit": "元",
+      "additive": "sum",
+      "numerator": "",
+      "denominator": ""
+    },
+    "jzt.clicks.day_sum": {
+      "label": "京准通点击数（次）",
+      "unit": "次",
+      "additive": "sum",
+      "numerator": "",
+      "denominator": ""
+    },
+    "jzt.impressions.day_sum": {
+      "label": "京准通展现数（次）",
+      "unit": "次",
+      "additive": "sum",
+      "numerator": "",
+      "denominator": ""
+    },
+    "jzt.orders.day_sum": {
+      "label": "京准通成交单量（单）",
+      "unit": "单",
+      "additive": "sum",
+      "numerator": "",
+      "denominator": ""
+    },
+    "jzt.roi.window_ratio": {
+      "label": "京准通 ROI（倍）",
+      "unit": "倍",
+      "additive": "ratio",
+      "numerator": "jzt.amount.day_sum",
+      "denominator": "jzt.cost.day_sum"
+    },
+    "jzt.ctr.window_ratio": {
+      "label": "京准通点击率（0~1 比值）",
+      "unit": "比值(0~1)",
+      "additive": "ratio",
+      "numerator": "jzt.clicks.day_sum",
+      "denominator": "jzt.impressions.day_sum"
+    },
+    "jzt.cpc.window_ratio": {
+      "label": "京准通平均点击成本（元）",
+      "unit": "元",
+      "additive": "ratio",
+      "numerator": "jzt.cost.day_sum",
+      "denominator": "jzt.clicks.day_sum"
+    },
+    "jzt.cvr.window_ratio": {
+      "label": "京准通转化率（0~1 比值）",
+      "unit": "比值(0~1)",
+      "additive": "ratio",
+      "numerator": "jzt.orders.day_sum",
+      "denominator": "jzt.clicks.day_sum"
+    },
+    "pricing.sale_price.row_sum": {
+      "label": "到手价·按行合计（元，单台等权）",
+      "unit": "元",
+      "additive": "sum",
+      "numerator": "",
+      "denominator": ""
+    },
+    "pricing.c_margin_amount.row_sum": {
+      "label": "C渠道毛利额·按行合计（元，单台等权）",
+      "unit": "元",
+      "additive": "sum",
+      "numerator": "",
+      "denominator": ""
+    },
+    "pricing.c_margin.row_ratio": {
+      "label": "C渠道毛利率（0~1 比值，单台等权）",
+      "unit": "比值(0~1)",
+      "additive": "ratio",
+      "numerator": "pricing.c_margin_amount.row_sum",
+      "denominator": "pricing.sale_price.row_sum"
+    },
+    "pricing.selfop_price.row_sum": {
+      "label": "自营采购价·按行合计（元，单台等权）",
+      "unit": "元",
+      "additive": "sum",
+      "numerator": "",
+      "denominator": ""
+    },
+    "pricing.selfop_margin_amount.row_sum": {
+      "label": "自营毛利额·按行合计（元，单台等权）",
+      "unit": "元",
+      "additive": "sum",
+      "numerator": "",
+      "denominator": ""
+    },
+    "pricing.selfop_margin.row_ratio": {
+      "label": "自营毛利率（0~1 比值，单台等权）",
+      "unit": "比值(0~1)",
+      "additive": "ratio",
+      "numerator": "pricing.selfop_margin_amount.row_sum",
+      "denominator": "pricing.selfop_price.row_sum"
+    },
+    "pricing.c_profit.row_sum": {
+      "label": "C渠道预估利润·按行合计（元，单台等权）",
+      "unit": "元",
+      "additive": "sum",
+      "numerator": "",
+      "denominator": ""
+    },
+    "pricing.selfop_profit.row_sum": {
+      "label": "自营预估利润·按行合计（元，单台等权）",
+      "unit": "元",
+      "additive": "sum",
+      "numerator": "",
+      "denominator": ""
+    }
+  },
+  "columns": {},
+  "truncated": false
+}

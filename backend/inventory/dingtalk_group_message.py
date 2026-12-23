@@ -259,6 +259,7 @@ def build_group_preview(
     robot_name: object,
     *,
     gateway: DingTalkGroupGateway | None = None,
+    chunk_suffix: str = "",
 ) -> dict[str, object]:
     plan_ids = _normalize_plan_ids(plan_ids_value)
     group_name = _target_name(target_group_name, "钉钉群", 200)
@@ -276,14 +277,17 @@ def build_group_preview(
     if len(user_ids) != len(buyers):
         raise InventoryApiError("钉钉采购人员解析结果不完整", code="service_unavailable", status=503)
     provider_message, _ = _message(plans, dict(zip(buyers, user_ids)))
-    canonical = json.dumps({
+    token_payload: dict[str, object] = {
         "planIds": sorted(plan_ids),
         "targetGroupName": group_name,
         "robotName": resolved_robot_name,
         "message": message,
         "buyerNames": buyers,
         "providerMessageSha256": hashlib.sha256(provider_message.encode("utf-8")).hexdigest(),
-    }, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    }
+    if chunk_suffix:
+        token_payload["chunkSuffix"] = chunk_suffix
+    canonical = json.dumps(token_payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     token = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
     return {
         "ok": True,
@@ -318,27 +322,12 @@ def preview_group_message(
     ))
 
 
-def send_group_message(
-    plan_ids: object,
-    target_group_name: object,
-    robot_name: object,
-    preview_token: object,
+def _deliver_preview(
+    preview: dict[str, object],
     actor_email: str,
-    *,
-    gateway: DingTalkGroupGateway | None = None,
+    active_gateway: DingTalkGroupGateway,
 ) -> dict[str, object]:
-    if not isinstance(preview_token, str) or not re.fullmatch(r"[0-9a-f]{64}", preview_token):
-        raise InventoryApiError("请先预览并确认本次钉钉消息")
-    active_gateway = gateway or DingTalkGroupGateway()
-    preview = build_group_preview(
-        plan_ids, target_group_name, robot_name, gateway=active_gateway,
-    )
-    if preview["previewToken"] != preview_token:
-        raise InventoryApiError("备货计划或钉钉目标已变化，请重新预览", code="version_conflict", status=409)
-
-    for plan_id in preview["planIds"]:
-        sync_replenishment_plan(str(plan_id), actor_email)
-
+    preview_token = str(preview["previewToken"])
     message = str(preview["message"])
     message_sha256 = hashlib.sha256(message.encode("utf-8")).hexdigest()
     with transaction.atomic():
@@ -407,3 +396,92 @@ def send_group_message(
         "status": "delivered",
         "deliveryId": str(delivery.id),
     }
+
+
+def send_group_message(
+    plan_ids: object,
+    target_group_name: object,
+    robot_name: object,
+    preview_token: object,
+    actor_email: str,
+    *,
+    gateway: DingTalkGroupGateway | None = None,
+) -> dict[str, object]:
+    if not isinstance(preview_token, str) or not re.fullmatch(r"[0-9a-f]{64}", preview_token):
+        raise InventoryApiError("请先预览并确认本次钉钉消息")
+    active_gateway = gateway or DingTalkGroupGateway()
+    preview = build_group_preview(
+        plan_ids, target_group_name, robot_name, gateway=active_gateway,
+    )
+    if preview["previewToken"] != preview_token:
+        raise InventoryApiError("备货计划或钉钉目标已变化，请重新预览", code="version_conflict", status=409)
+
+    for plan_id in preview["planIds"]:
+        sync_replenishment_plan(str(plan_id), actor_email)
+
+    return _deliver_preview(preview, actor_email, active_gateway)
+
+
+def dispatch_buyer_notification(
+    plan_ids_value: object,
+    actor_email: str,
+    *,
+    target_group_name: str = APPROVED_GROUP_NAME,
+    robot_name: str = APPROVED_ROBOT_NAME,
+    gateway: DingTalkGroupGateway | None = None,
+    dry_run: bool = False,
+    sync_already_done: bool = False,
+    chunk_suffix: str = "",
+) -> dict[str, object]:
+    plan_ids = _normalize_plan_ids(plan_ids_value)
+    group_name = _target_name(target_group_name, "钉钉群", 200)
+    resolved_robot_name = _target_name(robot_name, "钉钉机器人", 160)
+    if group_name != APPROVED_GROUP_NAME or resolved_robot_name != APPROVED_ROBOT_NAME:
+        raise InventoryApiError(
+            f"备货群消息只允许由“{APPROVED_ROBOT_NAME}”发送到“{APPROVED_GROUP_NAME}”",
+            code="conflict",
+            status=409,
+        )
+    plans = _load_plans(plan_ids)
+    message, buyers = _message(plans)
+    if dry_run:
+        token_payload: dict[str, object] = {
+            "planIds": sorted(plan_ids),
+            "targetGroupName": group_name,
+            "robotName": resolved_robot_name,
+            "message": message,
+            "buyerNames": buyers,
+            "dryRun": True,
+        }
+        if chunk_suffix:
+            token_payload["chunkSuffix"] = chunk_suffix
+        preview_token = hashlib.sha256(
+            json.dumps(token_payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        result: dict[str, object] = {
+            "ok": True,
+            "status": "dry_run",
+            "dryRun": True,
+            "planIds": plan_ids,
+            "planCount": len(plans),
+            "targetGroupName": group_name,
+            "robotName": resolved_robot_name,
+            "buyerNames": buyers,
+            "message": message,
+            "messageSha256": hashlib.sha256(message.encode("utf-8")).hexdigest(),
+            "previewToken": preview_token,
+        }
+        if chunk_suffix:
+            result["chunkSuffix"] = chunk_suffix
+        return result
+    active_gateway = gateway or DingTalkGroupGateway()
+    preview = build_group_preview(
+        plan_ids, group_name, resolved_robot_name, gateway=active_gateway, chunk_suffix=chunk_suffix,
+    )
+    if not sync_already_done:
+        for plan_id in preview["planIds"]:
+            sync_replenishment_plan(str(plan_id), actor_email)
+    delivered = _deliver_preview(preview, actor_email, active_gateway)
+    if chunk_suffix:
+        delivered["chunkSuffix"] = chunk_suffix
+    return delivered

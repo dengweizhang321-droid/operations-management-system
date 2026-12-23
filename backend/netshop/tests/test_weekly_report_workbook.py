@@ -1,0 +1,548 @@
+from __future__ import annotations
+
+from datetime import date, timedelta
+import hashlib
+import io
+from pathlib import Path
+import sys
+import tempfile
+from types import ModuleType
+from unittest.mock import patch
+from uuid import uuid4
+import xml.etree.ElementTree as ET
+import zipfile
+
+from django.db.models import F
+from django.test import SimpleTestCase, TestCase, override_settings
+
+from netshop import weekly_report as wr
+from netshop.models import NetshopDataRevision, NetshopImportBatch, NetshopPromotionShopDaily, NetshopRow
+
+
+def _bump_netshop_revision(seed: str) -> None:
+    NetshopDataRevision.objects.get_or_create(
+        domain="netshop",
+        defaults={"revision": 0, "source_digest": "0" * 64},
+    )
+    NetshopDataRevision.objects.filter(domain="netshop").update(
+        revision=F("revision") + 1,
+        source_digest=hashlib.sha256(f"{seed}:{uuid4().hex}".encode("utf-8")).hexdigest(),
+    )
+
+
+def _make_batch(batch_id: str, source: str, dataset: str, platform: str, shop: str) -> None:
+    NetshopImportBatch.objects.create(
+        id=batch_id,
+        source=source,
+        dataset=dataset,
+        platform=platform,
+        shop_name=shop,
+        file_name=f"{batch_id}.xlsx",
+        file_size_bytes=512,
+        file_hash=f"fh-{batch_id}",
+        raw_file_hash=f"rfh-{batch_id}",
+        content_hash=f"ch-{batch_id}",
+        scope_key=f"sk-{batch_id}",
+        status="completed",
+        row_count=1,
+        created_at="2026-12-01 10:00:00",
+        completed_at="2026-12-01 10:05:00",
+    )
+    _bump_netshop_revision(f"batch:{batch_id}")
+
+
+def _add_product_row(
+    *,
+    batch_id: str,
+    source: str,
+    dataset: str,
+    platform: str,
+    shop: str,
+    bdate: date,
+    prod_id: str = "SKU-1",
+    prod_name: str = "商用净水机",
+    visitors: int = 100,
+    buyers: int = 5,
+    qty: int = 5,
+    sales_cents: int = 100_000,
+) -> None:
+    NetshopRow.objects.create(
+        source_row_key=f"{batch_id}:{shop}:{bdate.isoformat()}:{prod_id}",
+        source_row_hash=f"rh-{batch_id}-{bdate.isoformat()}-{prod_id}",
+        first_import_batch_id=batch_id,
+        last_import_batch_id=batch_id,
+        source_row_number=1,
+        source=source,
+        dataset=dataset,
+        platform=platform,
+        shop_name=shop,
+        business_date=bdate.isoformat(),
+        sku_id=prod_id if platform == "京东" else "",
+        spu_id=prod_id,
+        product_code=prod_id,
+        product_name=prod_name,
+        visitors=visitors,
+        transaction_customers=buyers,
+        transaction_orders=buyers,
+        transaction_quantity=qty,
+        transaction_amount_cents=sales_cents,
+        created_at="2026-12-01 10:00:00",
+        updated_at="2026-12-01 10:00:00",
+    )
+    _bump_netshop_revision(f"row:{batch_id}:{bdate.isoformat()}:{prod_id}")
+
+
+class SafeCellTests(SimpleTestCase):
+    def test_formula_injection_escaping(self) -> None:
+        self.assertEqual(wr.safe_cell("=CMD|' /C calc'!A0"), "'=CMD|' /C calc'!A0")
+        self.assertEqual(wr.safe_cell("+SUM(A1:A5)"), "'+SUM(A1:A5)")
+        self.assertEqual(wr.safe_cell("-1+1"), "'-1+1")
+        self.assertEqual(wr.safe_cell("@SUM(1,2)"), "'@SUM(1,2)")
+        self.assertEqual(wr.safe_cell("\t=1"), "'\t=1")
+        self.assertEqual(wr.safe_cell("  =1+1"), "'  =1+1")
+        self.assertEqual(wr.safe_cell(-123.45), -123.45)
+        self.assertEqual(wr.safe_cell(100), 100)
+        self.assertEqual(wr.safe_cell("正常商品名"), "正常商品名")
+
+
+class WeeklyReportWorkbookTests(TestCase):
+    def tearDown(self) -> None:
+        _bump_netshop_revision(f"teardown:{self.id()}")
+        super().tearDown()
+
+    def setUp(self) -> None:
+        _make_batch("b-jd", "jd_sku_daily", "sku_daily", "京东", "志高商用设备旗舰店")
+        _make_batch("b-tm", "tmall_product_daily", "spu_daily", "天猫", "天猫-志高亿玖专卖店")
+
+        # Week 1: 2026-11-30 (Mon) .. 2026-12-06 (Sun) — complete 7 days for JD
+        # Week 2: 2026-12-07 (Mon) .. 2026-12-13 (Sun) — complete 7 days for JD
+        # Week 3: 2026-12-14 (Mon) .. 2026-12-20 (Sun) — only 5 days for JD (missing Sat & Sun!)
+        self.w1_mon = date(2026, 11, 30)
+        self.w2_mon = date(2026, 12, 7)
+        self.w3_mon = date(2026, 12, 14)
+
+        for i in range(7):
+            d1 = self.w1_mon + timedelta(days=i)
+            _add_product_row(
+                batch_id="b-jd",
+                source="jd_sku_daily",
+                dataset="sku_daily",
+                platform="京东",
+                shop="志高商用设备旗舰店",
+                bdate=d1,
+                prod_id="SKU-1",
+                prod_name="=HYPERLINK(\"http://bad.test\",\"危险商品\")",
+                visitors=100,
+                buyers=4,
+                sales_cents=80_000,
+            )
+            NetshopPromotionShopDaily.objects.create(
+                platform="京东",
+                shop_name="志高商用设备旗舰店",
+                business_date=d1.isoformat(),
+                source="jd_promotion",
+                spend_cents=10_000,
+                impressions=1000,
+                clicks=50,
+                net_orders=3,
+                net_transaction_amount_cents=40_000,
+                source_batch_id="p-jd",
+                rebuilt_at="2026-12-21 10:00:00",
+            )
+
+            d2 = self.w2_mon + timedelta(days=i)
+            _add_product_row(
+                batch_id="b-jd",
+                source="jd_sku_daily",
+                dataset="sku_daily",
+                platform="京东",
+                shop="志高商用设备旗舰店",
+                bdate=d2,
+                prod_id="SKU-1",
+                prod_name="=HYPERLINK(\"http://bad.test\",\"危险商品\")",
+                visitors=100,
+                buyers=6,
+                sales_cents=120_000,
+            )
+            NetshopPromotionShopDaily.objects.create(
+                platform="京东",
+                shop_name="志高商用设备旗舰店",
+                business_date=d2.isoformat(),
+                source="jd_promotion",
+                spend_cents=12_000,
+                impressions=1200,
+                clicks=60,
+                net_orders=5,
+                net_transaction_amount_cents=60_000,
+                source_batch_id="p-jd",
+                rebuilt_at="2026-12-21 10:00:00",
+            )
+
+        # Week 3 has only 5 days (missing 2 days)
+        for i in range(5):
+            d3 = self.w3_mon + timedelta(days=i)
+            _add_product_row(
+                batch_id="b-jd",
+                source="jd_sku_daily",
+                dataset="sku_daily",
+                platform="京东",
+                shop="志高商用设备旗舰店",
+                bdate=d3,
+                prod_id="SKU-1",
+                prod_name="=HYPERLINK(\"http://bad.test\",\"危险商品\")",
+                visitors=100,
+                buyers=5,
+                sales_cents=100_000,
+            )
+
+    def test_single_shop_missing_day_non_comparable_and_ooxml_charts(self) -> None:
+        raw_bytes, meta = wr.build_bytes(
+            "志高商用设备旗舰店",
+            end=date(2026, 12, 20),
+        )
+        rows = meta["weeklyRows"]
+        self.assertEqual(len(rows), 3)
+
+        # Week 1: complete, no prior week
+        self.assertTrue(rows[0]["dataComplete"])
+        self.assertAlmostEqual(rows[0]["conv"], 0.04, places=6)
+        self.assertIsNone(rows[0]["sales_wow"])
+
+        # Week 2: complete, prior week complete -> comparable WoW = +50%, conv = 0.06
+        self.assertTrue(rows[1]["dataComplete"])
+        self.assertAlmostEqual(rows[1]["conv"], 0.06, places=6)
+        self.assertAlmostEqual(rows[1]["sales_wow"], 0.5, places=6)
+
+        # Week 3: missing 2 days -> non-comparable, blank conv & blank WoW
+        self.assertFalse(rows[2]["dataComplete"])
+        self.assertFalse(rows[2]["comparable"])
+        self.assertIn("不可比", rows[2]["comparableNote"])
+        self.assertIsNone(rows[2]["sales_wow"])
+        self.assertIsNone(rows[2]["conv"])
+
+        # Verify generated .xlsx ZIP structure, native charts, and formula escaping
+        with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
+            names = set(zf.namelist())
+            self.assertIn("xl/workbook.xml", names)
+            self.assertIn("xl/charts/chart1.xml", names)
+            self.assertIn("xl/charts/chart2.xml", names)
+            self.assertIn("xl/drawings/drawing1.xml", names)
+
+            wb_xml = zf.read("xl/workbook.xml").decode("utf-8")
+            self.assertIn("日周报表对比", wb_xml)
+            self.assertIn("付费推广报表", wb_xml)
+            self.assertIn("口径说明", wb_xml)
+
+            c1_xml = zf.read("xl/charts/chart1.xml").decode("utf-8")
+            c2_xml = zf.read("xl/charts/chart2.xml").decode("utf-8")
+            self.assertIn("<c:lineChart>", c1_xml)
+            self.assertIn("<c:barChart>", c2_xml)
+            # Ensure XML parses cleanly
+            ET.fromstring(c1_xml)
+            ET.fromstring(c2_xml)
+
+            # Verify formula injection escaping in 单品表现 sheet (sheet4)
+            prod_xml = zf.read("xl/worksheets/sheet4.xml").decode("utf-8")
+            self.assertIn("'=HYPERLINK(", prod_xml)
+            self.assertNotIn(">\"=HYPERLINK", prod_xml)
+
+    def test_mixed_jd_tmall_blanks_conversion_rate(self) -> None:
+        # Populate complete 7 days for Tmall on Week 2 as well
+        for i in range(7):
+            d2 = self.w2_mon + timedelta(days=i)
+            _add_product_row(
+                batch_id="b-tm",
+                source="tmall_product_daily",
+                dataset="spu_daily",
+                platform="天猫",
+                shop="天猫-志高亿玖专卖店",
+                bdate=d2,
+                prod_id="SPU-TM-1",
+                prod_name="天猫饮水机",
+                visitors=200,
+                buyers=10,
+                sales_cents=150_000,
+            )
+
+        raw_bytes, meta = wr.build_bytes(
+            shops=["志高商用设备旗舰店", "天猫-志高亿玖专卖店"],
+            end=date(2026, 12, 13),
+        )
+        self.assertTrue(meta["mixedJdTmall"])
+        for row in meta["weeklyRows"]:
+            self.assertIsNone(row["visitors"])
+            self.assertIsNone(row["conv"])
+            self.assertIsNone(row["visitors_wow"])
+        self.assertTrue(raw_bytes.startswith(b"PK"))
+
+    def test_archive_monday_weekly_report_dry_run_and_upload(self) -> None:
+        res_dry = wr.archive_monday_weekly_report(
+            "志高商用设备旗舰店",
+            end=date(2026, 12, 13),
+            dry_run=True,
+        )
+        self.assertEqual(res_dry["status"], "dry_run_ok")
+        self.assertGreater(res_dry["sizeBytes"], 1000)
+
+        uploaded_calls = []
+
+        def fake_uploader(path: Path, *, file_name: str | None = None, folder_id: str | None = None):
+            uploaded_calls.append((path.exists(), file_name, folder_id))
+            return {"fileName": file_name, "receipt": {"dentryUuid": "node-123"}}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = Path(tmp) / "monday.xlsx"
+            res_arch = wr.archive_monday_weekly_report(
+                "志高商用设备旗舰店",
+                end=date(2026, 12, 13),
+                output_path=out_path,
+                folder_id="folder-99",
+                uploader=fake_uploader,
+            )
+            self.assertEqual(res_arch["status"], "archived")
+            self.assertTrue(out_path.is_file())
+            self.assertEqual(len(uploaded_calls), 1)
+            self.assertEqual(uploaded_calls[0][1], res_arch["filename"])
+            self.assertEqual(uploaded_calls[0][2], "folder-99")
+
+    def test_openpyxl_chart_builder_path_with_stub(self) -> None:
+        charts_added = []
+
+        class FakeCell:
+            def __init__(self, row, col, value=None):
+                self.row, self.column, self.value = row, col, value
+                self.font = self.fill = self.alignment = self.border = self.number_format = None
+
+        class FakeDim:
+            width = 12
+
+        class FakeSheet:
+            def __init__(self, title):
+                self.title = title
+                self.cells = {}
+                self.charts = []
+                self.freeze_panes = None
+                self.sheet_state = "visible"
+                self.column_dimensions = {}
+
+            def cell(self, row, column, value=None):
+                c = self.cells.get((row, column))
+                if c is None:
+                    c = FakeCell(row, column, value)
+                    self.cells[(row, column)] = c
+                elif value is not None:
+                    c.value = value
+                return c
+
+            def add_chart(self, chart, anchor):
+                self.charts.append((chart, anchor))
+                charts_added.append((self.title, type(chart).__name__, anchor))
+
+            def __setattr__(self, name, value):
+                super().__setattr__(name, value)
+
+        class FakeColDims(dict):
+            def __missing__(self, key):
+                d = FakeDim()
+                self[key] = d
+                return d
+
+        class FakeWorkbook:
+            def __init__(self):
+                self.active = FakeSheet("Sheet")
+                self.sheets = [self.active]
+
+            def remove(self, ws):
+                if ws in self.sheets:
+                    self.sheets.remove(ws)
+
+            def create_sheet(self, title):
+                ws = FakeSheet(title)
+                ws.column_dimensions = FakeColDims()
+                self.sheets.append(ws)
+                return ws
+
+            def save(self, buf):
+                buf.write(b"PK\x03\x04fake-openpyxl")
+
+        class FakeChart:
+            def __init__(self):
+                self.title = ""
+                self.height = self.width = 0
+                self.data = []
+                self.cats = None
+
+            def add_data(self, ref, titles_from_data=False):
+                self.data.append((ref, titles_from_data))
+
+            def set_categories(self, ref):
+                self.cats = ref
+
+        class LineChart(FakeChart):
+            pass
+
+        class BarChart(FakeChart):
+            pass
+
+        class Reference:
+            def __init__(self, ws, min_col, min_row, max_row):
+                self.args = (ws.title, min_col, min_row, max_row)
+
+        fake_openpyxl = ModuleType("openpyxl")
+        fake_openpyxl.Workbook = FakeWorkbook
+        fake_chart_mod = ModuleType("openpyxl.chart")
+        fake_chart_mod.LineChart = LineChart
+        fake_chart_mod.BarChart = BarChart
+        fake_chart_mod.Reference = Reference
+        fake_styles = ModuleType("openpyxl.styles")
+        for cls_name in ("Alignment", "Border", "Font", "PatternFill", "Side"):
+            setattr(fake_styles, cls_name, lambda *a, **kw: (a, kw))
+        fake_utils = ModuleType("openpyxl.utils")
+        fake_utils.get_column_letter = lambda idx: chr(64 + idx)
+
+        old_modules = {k: sys.modules.get(k) for k in ("openpyxl", "openpyxl.chart", "openpyxl.styles", "openpyxl.utils")}
+        sys.modules.update(
+            {
+                "openpyxl": fake_openpyxl,
+                "openpyxl.chart": fake_chart_mod,
+                "openpyxl.styles": fake_styles,
+                "openpyxl.utils": fake_utils,
+            }
+        )
+        try:
+            raw_bytes, meta = wr.build_bytes("志高商用设备旗舰店", end=date(2026, 12, 13))
+        finally:
+            for k, v in old_modules.items():
+                if v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = v
+
+        self.assertEqual(meta["engine"], "openpyxl")
+        self.assertTrue(raw_bytes.startswith(b"PK"))
+        self.assertIn(("日周报表对比", "LineChart", "B6"), charts_added)
+        self.assertIn(("日周报表对比", "BarChart", "I6"), charts_added)
+        self.assertIn(("付费推广报表", "BarChart", "B5"), charts_added)
+
+        # Verify > CHART_WEEKS (e.g. 10 weeks) slices BOTH data and categories to CHART_WEEKS (8 rows)
+        extra_start = self.w1_mon - timedelta(days=7 * 8)
+        for wk_i in range(8):
+            mon_i = extra_start + timedelta(days=7 * wk_i)
+            for d_off in range(7):
+                _add_product_row(
+                    batch_id="b-jd",
+                    source="jd_sku_daily",
+                    dataset="sku_daily",
+                    platform="京东",
+                    shop="志高商用设备旗舰店",
+                    bdate=mon_i + timedelta(days=d_off),
+                    prod_id="SKU-1",
+                    visitors=100,
+                    buyers=5,
+                    sales_cents=90_000,
+                )
+
+        captured_refs = []
+
+        class CapturingLineChart(LineChart):
+            def add_data(self, ref, titles_from_data=False):
+                captured_refs.append(("LineChart.data", ref.args, titles_from_data))
+                super().add_data(ref, titles_from_data=titles_from_data)
+
+            def set_categories(self, ref):
+                captured_refs.append(("LineChart.cat", ref.args))
+                super().set_categories(ref)
+
+        class CapturingBarChart(BarChart):
+            def add_data(self, ref, titles_from_data=False):
+                captured_refs.append(("BarChart.data", ref.args, titles_from_data))
+                super().add_data(ref, titles_from_data=titles_from_data)
+
+            def set_categories(self, ref):
+                captured_refs.append(("BarChart.cat", ref.args))
+                super().set_categories(ref)
+
+        fake_chart_mod.LineChart = CapturingLineChart
+        fake_chart_mod.BarChart = CapturingBarChart
+        sys.modules.update(
+            {
+                "openpyxl": fake_openpyxl,
+                "openpyxl.chart": fake_chart_mod,
+                "openpyxl.styles": fake_styles,
+                "openpyxl.utils": fake_utils,
+            }
+        )
+        try:
+            _bytes10, meta10 = wr.build_bytes("志高商用设备旗舰店", end=date(2026, 12, 13))
+        finally:
+            for k, v in old_modules.items():
+                if v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = v
+
+        self.assertEqual(meta10["weeks"], 10)
+        # 日周报表对比: rows 3..12 -> last 8 weeks are rows 5..12
+        self.assertIn(("LineChart.data", ("日周报表对比", 5, 5, 12), False), captured_refs)
+        self.assertIn(("LineChart.cat", ("日周报表对比", 1, 5, 12)), captured_refs)
+        self.assertIn(("BarChart.data", ("日周报表对比", 5, 5, 12), False), captured_refs)
+        self.assertIn(("BarChart.data", ("日周报表对比", 10, 5, 12), False), captured_refs)
+        self.assertIn(("BarChart.cat", ("日周报表对比", 1, 5, 12)), captured_refs)
+        # 付费推广报表: rows 2..11 -> last 8 weeks are rows 4..11
+        self.assertIn(("BarChart.data", ("付费推广报表", 2, 4, 11), False), captured_refs)
+        self.assertIn(("BarChart.cat", ("付费推广报表", 1, 4, 11)), captured_refs)
+
+    def test_jd_shop_overview_fallback_and_split_role_cs_http(self) -> None:
+        _make_batch("b-ov", "jd_shop_overview", "trade_overview", "京东", "新自营店")
+        mon = date(2026, 12, 7)
+        for i in range(7):
+            _add_product_row(
+                batch_id="b-ov",
+                source="jd_shop_overview",
+                dataset="trade_overview",
+                platform="京东",
+                shop="新自营店",
+                bdate=mon + timedelta(days=i),
+                prod_id="",
+                visitors=50,
+                buyers=5,
+                sales_cents=50_000,
+            )
+
+        class FakeResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, _n=None):
+                return (
+                    '{"title":"《24h 慢响应与未转化高频问题榜》",'
+                    '"byGroup":{"all":{"sessions":12,"uniqueCustomers":10,'
+                    '"avgFirstResponseSeconds":21.5,"slowCount":1,"slowRate":0.0833,'
+                    '"convertedCount":4,"notConvertedCount":8}}}'
+                ).encode("utf-8")
+
+        seen_requests = []
+
+        def fake_urlopen(req, timeout=8):
+            seen_requests.append((req.full_url, req.get_method(), dict(req.header_items())))
+            return FakeResp()
+
+        with (
+            override_settings(DJANGO_PROCESS_ROLE="netshop_reader"),
+            patch.dict("os.environ", {"TERUISI_DJANGO_INTERNAL_SECRET": "x" * 40}),
+            patch("urllib.request.urlopen", side_effect=fake_urlopen),
+        ):
+            data = wr.collect_weekly_report_data("新自营店", end=date(2026, 12, 13))
+
+        self.assertEqual(len(data["weeklyRows"]), 1)
+        self.assertEqual(data["weeklyRows"][0]["sales"], 3500.0)
+        self.assertEqual(len(seen_requests), 1)
+        url, method, headers = seen_requests[0]
+        self.assertEqual(method, "GET")
+        self.assertIn("127.0.0.1:8071/api/customer-service/insights", url)
+        self.assertIn("weeklyDigest=1", url)
+        self.assertIn("X-teruisi-signature", {k.capitalize(): v for k, v in headers.items()})
+        self.assertEqual(data["csInsights"]["byGroup"]["all"]["sessions"], 12)

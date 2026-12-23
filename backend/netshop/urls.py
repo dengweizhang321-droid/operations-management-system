@@ -35,10 +35,17 @@ read_patterns = [
     path("promotion-performance/items", views.promotion_items, name="netshop-promotion-items"),
     path("product-images/<str:content_hash>/metadata", views.product_image, name="netshop-product-image"),
     path("consumers/query", require_POST(views.consumers), name="netshop-consumers"),
+    path("exclusions", views.exclusions, name="netshop-exclusions"),
+    path("jzt/status", views.jzt_status, name="netshop-jzt-status"),
 ]
 write_patterns = [
     path("imports", require_POST(views.imports), name="netshop-imports"),
     path("asset-uploads", views.asset_uploads, name="netshop-asset-uploads"),
+    path("exclusions/propose", views.exclusions_propose, name="netshop-exclusions-propose"),
+    path("exclusions/confirm", views.exclusions_confirm, name="netshop-exclusions-confirm"),
+    path("jzt/confirm", views.jzt_confirm, name="netshop-jzt-confirm"),
+    path("jzt/patrol", views.jzt_patrol, name="netshop-jzt-patrol"),
+    path("weekly-report/archive", views.weekly_report_archive, name="netshop-weekly-report-archive"),
 ]
 
 urlpatterns = []

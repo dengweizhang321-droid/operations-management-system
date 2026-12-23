@@ -114,7 +114,7 @@
       "chain": "jd_products",
       "accountKey": "jd-yiyong-director",
       "browserGroup": "jd",
-      "sources": ["product_master", "sku_assets", "sku_daily", "spu_daily", "trade_overview", "traffic_source", "search_words", "rank_locate"],
+      "sources": ["product_master", "sku_assets", "sku_daily", "spu_daily", "trade_overview", "traffic_source", "search_words", "cs_manager", "rank_locate"],
       "schedule": { "kind": "daily", "at": "10:00" },
       "retry": { "intervalMinutes": 60, "until": "23:00", "maxAttempts": null },
       "enabled": true

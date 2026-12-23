@@ -15,6 +15,8 @@ export const FINANCE_TARGETS_PATH = "/api/finance/targets";
 export const FINANCE_TARGET_IMPORT_PATH = "/api/finance/targets/import";
 export const FINANCE_CONSUMER_QUERY_PATH = "/api/finance/consumers/query";
 export const FINANCE_BUSINESS_EVIDENCE_PAGE_PATH = "/api/finance/business-evidence/page";
+export const FINANCE_DRIVE_INGEST_POLL_PATH = "/api/finance/drive-ingest/poll";
+export const FINANCE_DRIVE_INGEST_CONFIRM_PATH = "/api/finance/drive-ingest/confirm";
 
 const FINANCE_PATHS = new Set([
   FINANCE_ERP_TARGETS_PATH,
@@ -24,6 +26,8 @@ const FINANCE_PATHS = new Set([
   FINANCE_TARGET_IMPORT_PATH,
   FINANCE_CONSUMER_QUERY_PATH,
   FINANCE_BUSINESS_EVIDENCE_PAGE_PATH,
+  FINANCE_DRIVE_INGEST_POLL_PATH,
+  FINANCE_DRIVE_INGEST_CONFIRM_PATH,
 ]);
 const encoder = new TextEncoder();
 const DEFAULT_TIMEOUT_MS = 30_000;
@@ -220,7 +224,14 @@ export async function requestDjangoFinanceService<T>(
     || (input.method === "POST" && (input.path === FINANCE_CONSUMER_QUERY_PATH || input.path === FINANCE_BUSINESS_EVIDENCE_PAGE_PATH))
   );
   const writerRequest = input.service === "writer" && (
-    (input.method === "POST" && (input.path === FINANCE_IMPORTS_PATH || input.path === FINANCE_TARGETS_PATH || input.path === FINANCE_TARGET_IMPORT_PATH || input.path === FINANCE_ERP_TARGETS_PATH))
+    (input.method === "POST" && (
+      input.path === FINANCE_IMPORTS_PATH
+      || input.path === FINANCE_TARGETS_PATH
+      || input.path === FINANCE_TARGET_IMPORT_PATH
+      || input.path === FINANCE_ERP_TARGETS_PATH
+      || input.path === FINANCE_DRIVE_INGEST_POLL_PATH
+      || input.path === FINANCE_DRIVE_INGEST_CONFIRM_PATH
+    ))
     || (input.method === "DELETE" && input.path === FINANCE_TARGETS_PATH)
   );
   if (!readerRequest && !writerRequest) throw unavailable();

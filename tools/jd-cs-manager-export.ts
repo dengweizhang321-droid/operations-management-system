@@ -223,6 +223,49 @@ export function jdCsManagerImportPlan(
   ];
 }
 
+export const JD_CS_ROLLING_REFRESH_DAYS = 7;
+
+export function shanghaiToday(now = new Date()): string {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Shanghai",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(now);
+  const part = (type: string) => parts.find((item) => item.type === type)?.value ?? "";
+  return `${part("year")}-${part("month")}-${part("day")}`;
+}
+
+/** Rolling window [today - days .. today - 1] in Asia/Shanghai for retroactive settlement/response revisions. */
+export function rollingCsManagerDates(now = new Date(), days = JD_CS_ROLLING_REFRESH_DAYS): string[] {
+  if (!Number.isInteger(days) || days < 1 || days > 31) {
+    throw new Error("JD_CS_MANAGER_INVALID_ROLLING_DAYS");
+  }
+  const todayMs = Date.parse(`${shanghaiToday(now)}T00:00:00Z`);
+  const result: string[] = [];
+  for (let offset = days; offset >= 1; offset -= 1) {
+    result.push(new Date(todayMs - offset * 86_400_000).toISOString().slice(0, 10));
+  }
+  return result;
+}
+
+/** Expands daily pulls (containing yesterday or explicit rollingRefresh) to the 7-day rolling window
+ * while keeping pure historical backfill date batches scoped to the requested older days. */
+export function resolveCsManagerFetchDates(
+  dates: readonly string[],
+  options: { now?: Date; rollingRefresh?: boolean; rollingDays?: number } = {},
+): string[] {
+  const unique = [...new Set(dates)].sort();
+  if (options.rollingRefresh === false) return unique;
+  const rollingDays = options.rollingDays ?? JD_CS_ROLLING_REFRESH_DAYS;
+  const windowDates = rollingCsManagerDates(options.now, rollingDays);
+  const yesterday = windowDates.at(-1);
+  if (options.rollingRefresh === true || (yesterday && unique.includes(yesterday))) {
+    return [...new Set([...windowDates, ...unique])].sort();
+  }
+  return unique;
+}
+
 export async function runJdCsManagerExportAndImport(options: {
   store: JdStore;
   dates: readonly string[];
@@ -230,9 +273,18 @@ export async function runJdCsManagerExportAndImport(options: {
   request?: typeof fetch;
   /** Days before this one are never written as zero rows: an empty one counts as not available. */
   noZeroBefore?: string;
+  /** Optional clock / rolling-window overrides for daily 7-day refresh (today - 7 .. today - 1). */
+  now?: Date;
+  rollingRefresh?: boolean;
+  rollingDays?: number;
 }): Promise<JdCsManagerImportResult> {
-  if (options.dates.length === 0) throw new Error("JD_CS_MANAGER_NO_DATES");
-  const newestFirst = [...new Set(options.dates)].sort().reverse();
+  const resolvedDates = resolveCsManagerFetchDates(options.dates, {
+    now: options.now,
+    rollingRefresh: options.rollingRefresh,
+    rollingDays: options.rollingDays,
+  });
+  if (resolvedDates.length === 0) throw new Error("JD_CS_MANAGER_NO_DATES");
+  const newestFirst = [...resolvedDates].sort().reverse();
   const finishedDates: string[] = [];
   let receptionRows: string[][] = [];
   let promotedRows: string[][] = [];

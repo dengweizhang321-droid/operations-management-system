@@ -276,3 +276,78 @@ class CustomerServiceRawUploadChunk(models.Model):
         db_table = "customer_service_raw_upload_chunks"
         constraints = [models.UniqueConstraint(fields=["session", "chunk_index"], name="cs_upload_chunk_uq")]
         indexes = [models.Index(fields=["session", "chunk_index"], name="cs_upload_chunk_idx")]
+
+
+class CustomerServiceShopSetting(models.Model):
+    id = models.BigAutoField(primary_key=True)
+    shop_name = models.CharField(max_length=100, unique=True)
+    attribution_days = models.PositiveSmallIntegerField(default=7)
+    conversion_days = models.PositiveSmallIntegerField(default=7)
+    slow_response_secs = models.PositiveIntegerField(default=30)
+    busy_per_agent_threshold = models.PositiveIntegerField(default=6)
+    welcome_strip_patterns = models.JSONField(default=list)
+    updated_by = models.CharField(max_length=320, default="")
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "customer_service_shop_settings"
+        constraints = [
+            models.CheckConstraint(condition=models.Q(attribution_days__gte=1), name="cs_setting_attr_days_ck"),
+            models.CheckConstraint(condition=models.Q(conversion_days__gte=1), name="cs_setting_conv_days_ck"),
+            models.CheckConstraint(condition=models.Q(slow_response_secs__gte=1), name="cs_setting_slow_secs_ck"),
+            models.CheckConstraint(condition=models.Q(busy_per_agent_threshold__gte=1), name="cs_setting_busy_ck"),
+        ]
+
+
+class CustomerServiceAgentGroup(models.Model):
+    id = models.BigAutoField(primary_key=True)
+    shop_name = models.CharField(max_length=100)
+    agent_name = models.CharField(max_length=200)
+    group_type = models.CharField(
+        max_length=16,
+        choices=[("presale", "presale"), ("aftersale", "aftersale"), ("robot", "robot")],
+    )
+    active = models.BooleanField(default=True)
+    updated_by = models.CharField(max_length=320, default="")
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "customer_service_agent_groups"
+        constraints = [
+            models.UniqueConstraint(fields=["shop_name", "agent_name"], name="cs_agent_group_shop_agent_uq"),
+            models.CheckConstraint(
+                condition=models.Q(group_type__in=["presale", "aftersale", "robot"]),
+                name="cs_agent_group_type_ck",
+            ),
+        ]
+        indexes = [
+            models.Index(fields=["shop_name", "group_type"], name="cs_agent_group_shop_type_idx"),
+        ]
+
+
+class CustomerServiceCustomerExclusion(models.Model):
+    id = models.BigAutoField(primary_key=True)
+    shop_name = models.CharField(max_length=100)
+    customer_id = models.CharField(max_length=200, default="")
+    customer_alias = models.CharField(max_length=200, default="")
+    reason = models.CharField(
+        max_length=32,
+        default="test_account",
+        choices=[("test_account", "test_account"), ("internal_staff", "internal_staff"), ("spam", "spam")],
+    )
+    note = models.CharField(max_length=500, default="")
+    created_by = models.CharField(max_length=320, default="")
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "customer_service_customer_exclusions"
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(reason__in=["test_account", "internal_staff", "spam"]),
+                name="cs_exclusion_reason_ck",
+            ),
+        ]
+        indexes = [
+            models.Index(fields=["shop_name", "customer_id"], name="cs_excl_shop_cust_id_idx"),
+            models.Index(fields=["shop_name", "customer_alias"], name="cs_excl_shop_alias_idx"),
+        ]

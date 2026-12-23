@@ -537,6 +537,7 @@
         "trade_overview",
         "traffic_source",
         "search_words",
+        "cs_manager",
         "rank_locate"
       ],
       "definitionFile": "backend/workflow/autoimport_rules.json",

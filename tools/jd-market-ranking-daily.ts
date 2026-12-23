@@ -37,6 +37,7 @@ import {
   type JdMarketImportProof,
   type JdMarketSignedFileEvidence,
 } from "../lib/jd/market-ranking-import-contract";
+import { parseMarketRows } from "../lib/market/parser";
 
 const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 export { isJdMarketRankingPageUrl, jdMarketRankingPageUrl };
@@ -64,6 +65,8 @@ export type JdMarketDailyCategoryConfig = {
   thirdIndId: string;
 };
 
+export type JdMarketScope = "pop" | "self";
+
 export type JdMarketDailyConfig = {
   version: 4;
   enabled: boolean;
@@ -72,16 +75,26 @@ export type JdMarketDailyConfig = {
   dimension: "SKU";
   categories: JdMarketDailyCategoryConfig[];
   scope: string;
+  scopes?: JdMarketScope[];
+  monthlyWholeBoardDays?: number[];
   priceBandFilter: string;
   earliestDate: string;
   requestDelayMs: number;
   maxDaysPerFile: number;
 };
 
+export type JdMarketCalendarMonthWindow = {
+  yearMonth: string;
+  periodStart: string;
+  periodEnd: string;
+  isCalendarMonth: true;
+};
+
 export type JdMarketDailyChunk = {
   startDate: string;
   endDate: string;
   dates: string[];
+  isCalendarMonth?: boolean;
   filePath?: string;
   fileHash?: string;
   fileSizeBytes?: number;
@@ -128,11 +141,50 @@ function validDate(value: string) {
   return /^\d{4}-\d{2}-\d{2}$/.test(value) && !Number.isNaN(Date.parse(`${value}T00:00:00Z`));
 }
 
+export function shanghaiToday(now = new Date()) {
+  return new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit" }).format(now);
+}
+
 export function shanghaiYesterday(now = new Date()) {
-  const today = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit" }).format(now);
+  const today = shanghaiToday(now);
   const date = new Date(`${today}T00:00:00Z`);
   date.setUTCDate(date.getUTCDate() - 1);
   return date.toISOString().slice(0, 10);
+}
+
+export function configuredScopes(config: Pick<JdMarketDailyConfig, "scope" | "scopes">): JdMarketScope[] {
+  return config.scopes && config.scopes.length > 0
+    ? [...config.scopes]
+    : [config.scope as JdMarketScope];
+}
+
+export function configuredMonthlyWholeBoardDays(config: Pick<JdMarketDailyConfig, "monthlyWholeBoardDays">): number[] {
+  return config.monthlyWholeBoardDays && config.monthlyWholeBoardDays.length > 0
+    ? [...config.monthlyWholeBoardDays]
+    : [2, 3, 4, 5];
+}
+
+/** On calendar days 2..5 (Asia/Shanghai), returns the previous official calendar month whole-board window. */
+export function previousCalendarMonthWindow(
+  now = new Date(),
+  allowedDays: readonly number[] = [2, 3, 4, 5],
+): JdMarketCalendarMonthWindow | null {
+  const today = shanghaiToday(now);
+  const year = Number(today.slice(0, 4));
+  const month = Number(today.slice(5, 7));
+  const day = Number(today.slice(8, 10));
+  if (!allowedDays.includes(day)) return null;
+  const prevYear = month === 1 ? year - 1 : year;
+  const prevMonth = month === 1 ? 12 : month - 1;
+  const lastDay = new Date(Date.UTC(prevYear, prevMonth, 0)).getUTCDate();
+  const mm = String(prevMonth).padStart(2, "0");
+  const dd = String(lastDay).padStart(2, "0");
+  return {
+    yearMonth: `${prevYear}-${mm}`,
+    periodStart: `${prevYear}-${mm}-01`,
+    periodEnd: `${prevYear}-${mm}-${dd}`,
+    isCalendarMonth: true,
+  };
 }
 
 function inside(parent: string, child: string) {
@@ -155,13 +207,28 @@ export function validateJdMarketDailyConfig(value: unknown): JdMarketDailyConfig
   const systemCategories = categories.map((target) => target?.systemCategory);
   const categoryPaths = categories.map((target) => JSON.stringify(target?.categoryPath));
   const industryIds = categories.map((target) => `${target?.secondIndId}:${target?.thirdIndId}`);
+  const scopesValid = config.scopes === undefined || (
+    Array.isArray(config.scopes)
+    && config.scopes.length >= 1
+    && config.scopes.length <= 2
+    && new Set(config.scopes).size === config.scopes.length
+    && config.scopes.every((s) => s === "pop" || s === "self")
+    && config.scopes.includes("pop")
+  );
+  const monthlyDaysValid = config.monthlyWholeBoardDays === undefined || (
+    Array.isArray(config.monthlyWholeBoardDays)
+    && config.monthlyWholeBoardDays.length >= 1
+    && new Set(config.monthlyWholeBoardDays).size === config.monthlyWholeBoardDays.length
+    && config.monthlyWholeBoardDays.every((d) => Number.isInteger(d) && d >= 1 && d <= 28)
+  );
   if (config.version !== 4 || !config.enabled || config.silentNoWindow !== true || config.dimension !== "SKU" || categories.length !== 7
     || categories.some((target) => !target || !/^[a-z0-9-]{1,80}$/.test(target.key)
       || !Array.isArray(target.categoryPath) || target.categoryPath.length !== 2 || !target.categoryPath.every(Boolean) || !target.systemCategory
       || !/^\d+$/.test(String(target.secondIndId ?? "")) || !/^\d+$/.test(String(target.thirdIndId ?? "")))
     || new Set(categoryKeys).size !== categories.length || new Set(systemCategories).size !== categories.length || new Set(categoryPaths).size !== categories.length
     || new Set(industryIds).size !== categories.length
-    || !config.storeKey || config.scope !== "pop" || config.priceBandFilter !== "全部" || !validDate(String(config.earliestDate ?? ""))
+    || !config.storeKey || config.scope !== "pop" || !scopesValid || !monthlyDaysValid
+    || config.priceBandFilter !== "全部" || !validDate(String(config.earliestDate ?? ""))
     || !Number.isInteger(config.requestDelayMs) || Number(config.requestDelayMs) < 300 || Number(config.requestDelayMs) > 10_000
     || config.maxDaysPerFile !== 1) {
     throw new Error("京东市场商品榜单日补齐配置无效");
@@ -176,10 +243,10 @@ export async function loadJdMarketDailyConfig() {
   return value;
 }
 
-function coverageUrl(baseUrl: string, config: JdMarketDailyConfig, target: JdMarketDailyCategoryConfig, startDate: string, endDate: string) {
+function coverageUrl(baseUrl: string, config: JdMarketDailyConfig, target: JdMarketDailyCategoryConfig, startDate: string, endDate: string, scopeOverride?: string) {
   const url = new URL("/api/market/daily-coverage", baseUrl);
   url.searchParams.set("category", target.systemCategory);
-  url.searchParams.set("scope", config.scope);
+  url.searchParams.set("scope", scopeOverride ?? config.scope);
   url.searchParams.set("rankingDimension", config.dimension);
   url.searchParams.set("priceBandFilter", config.priceBandFilter);
   url.searchParams.set("startDate", startDate);
@@ -187,11 +254,41 @@ function coverageUrl(baseUrl: string, config: JdMarketDailyConfig, target: JdMar
   return url;
 }
 
-export async function readCoverage(baseUrl: string, config: JdMarketDailyConfig, target: JdMarketDailyCategoryConfig, startDate: string, endDate: string, request: typeof fetch = fetch) {
-  const response = await request(coverageUrl(baseUrl, config, target, startDate, endDate), { headers: { accept: "application/json" }, signal: AbortSignal.timeout(coverageRequestTimeoutMs) });
+export async function readCoverage(baseUrl: string, config: JdMarketDailyConfig, target: JdMarketDailyCategoryConfig, startDate: string, endDate: string, request: typeof fetch = fetch, scopeOverride?: string) {
+  const response = await request(coverageUrl(baseUrl, config, target, startDate, endDate, scopeOverride), { headers: { accept: "application/json" }, signal: AbortSignal.timeout(coverageRequestTimeoutMs) });
   const body = await response.json().catch(() => null) as Coverage | { error?: string } | null;
   if (!response.ok || !body || !("missingDates" in body)) throw new Error(`读取市场日覆盖失败：${body && "error" in body ? body.error : `HTTP ${response.status}`}`);
   return body as Coverage;
+}
+
+export async function readMonthlyWholeBoardCoverage(
+  baseUrl: string,
+  config: JdMarketDailyConfig,
+  target: JdMarketDailyCategoryConfig,
+  monthWindow: JdMarketCalendarMonthWindow,
+  scope: JdMarketScope,
+  request: typeof fetch = fetch,
+): Promise<{ present: boolean; rowCount: number }> {
+  const url = new URL("/api/market/monthly-coverage", baseUrl);
+  url.searchParams.set("category", target.systemCategory);
+  url.searchParams.set("scope", scope);
+  url.searchParams.set("rankingDimension", config.dimension);
+  url.searchParams.set("priceBandFilter", config.priceBandFilter);
+  url.searchParams.set("startDate", monthWindow.periodStart);
+  url.searchParams.set("endDate", monthWindow.periodEnd);
+  const response = await request(url, { headers: { accept: "application/json" }, signal: AbortSignal.timeout(coverageRequestTimeoutMs) });
+  const body = await response.json().catch(() => null) as {
+    ok?: boolean;
+    present?: boolean;
+    rowCount?: number;
+    periodStart?: string;
+    periodEnd?: string;
+    error?: string;
+  } | null;
+  if (!response.ok || !body || typeof body.present !== "boolean") {
+    throw new Error(`读取市场月榜覆盖失败：${body && typeof body.error === "string" ? body.error : `HTTP ${response.status}`}`);
+  }
+  return { present: Boolean(body.present), rowCount: Number(body.rowCount ?? 0) };
 }
 
 function chunksOfMissingDates(dates: string[], maxDays: number, cutoffDate: string) {
@@ -246,12 +343,51 @@ async function loadPersistedJdMarketPlans() {
   return plans;
 }
 
+function targetPlanKey(categoryKey: string, scope: JdMarketScope, isCalendarMonth = false): string {
+  if (isCalendarMonth) return `${categoryKey}--${scope}--month`;
+  return scope === "pop" ? categoryKey : `${categoryKey}--${scope}`;
+}
+
+function baseCategoryKey(targetPlanKeyValue: string): string {
+  return targetPlanKeyValue.replace(/--(?:pop|self)(?:--month)?$/, "");
+}
+
 function expectedJdMarketPlanIdentity(
   config: JdMarketDailyConfig,
   store: Awaited<ReturnType<typeof getJdStore>>,
   baseUrl: string,
   endDate: string,
+  monthWindow: JdMarketCalendarMonthWindow | null = null,
 ) {
+  const scopes = configuredScopes(config);
+  const targets = [
+    ...scopes.flatMap((scope) => config.categories.map((target) => ({
+      key: targetPlanKey(target.key, scope, false),
+      categoryPath: target.categoryPath,
+      identity: {
+        category: target.systemCategory,
+        scope,
+        rankingDimension: config.dimension,
+        priceBandFilter: config.priceBandFilter,
+        secondIndId: target.secondIndId,
+        thirdIndId: target.thirdIndId,
+      },
+    }))),
+    ...(monthWindow
+      ? scopes.flatMap((scope) => config.categories.map((target) => ({
+        key: targetPlanKey(target.key, scope, true),
+        categoryPath: target.categoryPath,
+        identity: {
+          category: target.systemCategory,
+          scope,
+          rankingDimension: config.dimension,
+          priceBandFilter: config.priceBandFilter,
+          secondIndId: target.secondIndId,
+          thirdIndId: target.thirdIndId,
+        },
+      })))
+      : []),
+  ];
   return {
     version: 4,
     baseUrl,
@@ -263,18 +399,7 @@ function expectedJdMarketPlanIdentity(
     browserDebugPort: store.browser.debugPort,
     startDate: config.earliestDate,
     endDate,
-    targets: config.categories.map((target) => ({
-      key: target.key,
-      categoryPath: target.categoryPath,
-      identity: {
-        category: target.systemCategory,
-        scope: config.scope,
-        rankingDimension: config.dimension,
-        priceBandFilter: config.priceBandFilter,
-        secondIndId: target.secondIndId,
-        thirdIndId: target.thirdIndId,
-      },
-    })),
+    targets,
   } as const;
 }
 
@@ -292,9 +417,10 @@ export async function planJdMarketDailyRun(options: {
   const store = await getJdStore(config.storeKey);
   const baseUrl = normalizeBaseUrl(options.baseUrl ?? process.env.OPERATIONS_SYSTEM_URL ?? "http://localhost:3000");
   const endDate = shanghaiYesterday(options.now);
+  const monthWindow = previousCalendarMonthWindow(options.now, configuredMonthlyWholeBoardDays(config));
   if (options.silentNoWindow === false) throw new Error("京东市场榜单计划必须使用隐藏 Chromium");
   return withRunLock(`jd-market-plan-${randomUUID()}`, async () => {
-    const identity = expectedJdMarketPlanIdentity(config, store, baseUrl, endDate);
+    const identity = expectedJdMarketPlanIdentity(config, store, baseUrl, endDate, monthWindow);
     const persistedPlans = await loadPersistedJdMarketPlans();
     const recovered = options.resumeRunId
       ? claimExactJdMarketPlan(persistedPlans, identity, options.executionId, options.resumeRunId)
@@ -305,16 +431,38 @@ export async function planJdMarketDailyRun(options: {
     }
     const runId = options.runId ?? `jd-market-${randomUUID()}`;
     const targets: JdMarketDailyTargetPlan[] = [];
-    for (const target of config.categories) {
-      const coverage = await readCoverage(baseUrl, config, target, config.earliestDate, endDate, options.request);
-      targets.push({
-        key: target.key,
-        categoryPath: target.categoryPath,
-        identity: { category: target.systemCategory, scope: config.scope, rankingDimension: "SKU", priceBandFilter: config.priceBandFilter,
-          secondIndId: target.secondIndId, thirdIndId: target.thirdIndId },
-        missingDates: coverage.missingDates,
-        chunks: chunksOfMissingDates(coverage.missingDates, config.maxDaysPerFile, endDate),
-      });
+    for (const scope of configuredScopes(config)) {
+      for (const target of config.categories) {
+        const coverage = await readCoverage(baseUrl, config, target, config.earliestDate, endDate, options.request, scope);
+        targets.push({
+          key: targetPlanKey(target.key, scope, false),
+          categoryPath: target.categoryPath,
+          identity: { category: target.systemCategory, scope, rankingDimension: "SKU", priceBandFilter: config.priceBandFilter,
+            secondIndId: target.secondIndId, thirdIndId: target.thirdIndId },
+          missingDates: coverage.missingDates,
+          chunks: chunksOfMissingDates(coverage.missingDates, config.maxDaysPerFile, endDate),
+        });
+      }
+    }
+    if (monthWindow) {
+      for (const scope of configuredScopes(config)) {
+        for (const target of config.categories) {
+          const monthly = await readMonthlyWholeBoardCoverage(baseUrl, config, target, monthWindow, scope, options.request);
+          targets.push({
+            key: targetPlanKey(target.key, scope, true),
+            categoryPath: target.categoryPath,
+            identity: { category: target.systemCategory, scope, rankingDimension: "SKU", priceBandFilter: config.priceBandFilter,
+              secondIndId: target.secondIndId, thirdIndId: target.thirdIndId },
+            missingDates: monthly.present ? [] : [monthWindow.periodEnd],
+            chunks: monthly.present ? [] : [{
+              startDate: monthWindow.periodStart,
+              endDate: monthWindow.periodEnd,
+              dates: [monthWindow.periodEnd],
+              isCalendarMonth: true,
+            }],
+          });
+        }
+      }
     }
     const plan: JdMarketDailyPlan = {
       version: 4, runId, ownerExecutionId: options.executionId, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
@@ -401,7 +549,12 @@ export function assertJdMarketNativeDownloadRequest(
   request: JdMarketNativeDownloadRequest,
   target: Pick<JdMarketDailyCategoryConfig, "secondIndId" | "thirdIndId">,
   date: string,
+  options: { scope?: JdMarketScope; startDate?: string; endDate?: string; interval?: "DAY" | "MONTH" } = {},
 ) {
+  const expectedScope = options.scope ?? "pop";
+  const expectedInterval = options.interval ?? "DAY";
+  const expectedStartDate = options.startDate ?? date;
+  const expectedEndDate = options.endDate ?? date;
   const url = new URL(request.url, targetUrl);
   if (request.method !== "POST" || url.protocol !== "https:" || url.hostname !== "szgateway.jd.com"
     || url.pathname !== "/api/lowcode/industryTop/indProductRank/downloadProductRank.ajax") {
@@ -410,16 +563,19 @@ export function assertJdMarketNativeDownloadRequest(
   const payload = nativeDownloadPayload(request);
   const scalar = (key: string) => flattenedStrings(payload[key]);
   const exact = (key: string, expected: string) => scalar(key).length === 1 && scalar(key)[0] === expected;
+  const dateTypeOk = expectedInterval === "MONTH"
+    ? (exact("dateType", "month") || exact("dateType", "custom"))
+    : exact("dateType", "custom");
   if (!exact("skuSpuType", "sku") || !exact("rankTab", "hot")
-    || !exact("startDate", date) || !exact("endDate", date)
+    || !exact("startDate", expectedStartDate) || !exact("endDate", expectedEndDate)
     || !exact("saleOrdCate3", target.thirdIndId)
     || (scalar("saleOrdCate2").length > 0 && !exact("saleOrdCate2", target.secondIndId))
-    || payload.realtime !== false || !exact("interval", "DAY")
-    || !exact("dateType", "custom") || !exact("channel", "all")) {
+    || payload.realtime !== false || !exact("interval", expectedInterval)
+    || !dateTypeOk || !exact("channel", "all")) {
     throw new Error("京东行业榜单下载请求的商品榜、热销排名、SKU、类目或日期身份不一致");
   }
-  if (!exact("popBusiness", "pop")) {
-    throw new Error("京东行业榜单下载请求不是 POP 经营模式");
+  if (!exact("popBusiness", expectedScope)) {
+    throw new Error(expectedScope === "pop" ? "京东行业榜单下载请求不是 POP 经营模式" : `京东行业榜单下载请求不是 ${expectedScope} 经营模式`);
   }
   return Object.freeze({ payload });
 }
@@ -572,7 +728,7 @@ export async function dismissRankingNotice(page: Page, waitMs = 5_000) {
   await notice.waitFor({ state: "hidden", timeout: 5_000 });
 }
 
-export async function selectRankingIdentity(page: Page, target: JdMarketDailyCategoryConfig) {
+export async function selectRankingIdentity(page: Page, target: JdMarketDailyCategoryConfig, scope: JdMarketScope = "pop") {
   const frame = page.mainFrame();
   if (!isJdMarketRankingPageUrl(frame.url())) throw new Error("京东新版行业榜单主框架地址无效");
   const surface = await waitForRankingSurface(frame);
@@ -596,6 +752,16 @@ export async function selectRankingIdentity(page: Page, target: JdMarketDailyCat
   await dimensionControl.click();
   await frame.waitForTimeout(1_000);
   if (await dimensionControl.getAttribute("aria-selected") !== "true" || !(await categoryControl.innerText()).includes(categoryLabel)) throw new Error("京东商品榜单 SKU 或类目选择未精确生效");
+  const scopeLabel = scope === "self" ? "自营" : "POP";
+  const scopeControl = surface.getByText(scopeLabel, { exact: true }).filter({ visible: true });
+  if (scope === "self") {
+    if (await scopeControl.count() !== 1) throw new Error("京东新版行业榜单无法唯一识别自营经营模式控件");
+    await scopeControl.click();
+    await frame.waitForTimeout(300);
+  } else if (await scopeControl.count() === 1) {
+    await scopeControl.click();
+    await frame.waitForTimeout(200);
+  }
   const hotRanking = surface.getByText("热销排名", { exact: true }).filter({ visible: true });
   await hotRanking.waitFor({ state: "visible", timeout: 30_000 });
   if (await hotRanking.count() !== 1) throw new Error("京东新版行业榜单无法唯一识别热销排名");
@@ -729,7 +895,11 @@ export async function downloadRankingWorkbook(
   target: JdMarketDailyCategoryConfig,
   chunk: JdMarketDailyChunk,
   runDirectory: string,
+  scope: JdMarketScope = "pop",
 ) {
+  if (chunk.isCalendarMonth) {
+    return downloadMonthlyWholeBoardWorkbook(page, identity, target, chunk, runDirectory, scope);
+  }
   if (chunk.startDate !== chunk.endDate || chunk.dates.length !== 1 || chunk.dates[0] !== chunk.startDate) {
     throw new Error("京东新版行业榜单原生下载只允许单个自然日分块");
   }
@@ -757,10 +927,10 @@ export async function downloadRankingWorkbook(
   const download = await downloadPromise;
   const nativeRequest = capturedNativeDownloadRequests.get(page);
   if (!nativeRequest || nativeRequest.capturedAt < startedAt) throw new Error("未捕获到京东新版行业榜单原生下载请求");
-  assertJdMarketNativeDownloadRequest(nativeRequest, target, date);
+  assertJdMarketNativeDownloadRequest(nativeRequest, target, date, { scope });
   const suggestedName = download.suggestedFilename();
   if (!/\.xlsx$/i.test(suggestedName)) throw new Error(`京东新版行业榜单下载文件不是 XLSX：${suggestedName.slice(0, 120)}`);
-  const filePath = path.join(runDirectory, canonicalChunkFileName(target, chunk));
+  const filePath = path.join(runDirectory, canonicalChunkFileName(target, chunk, scope));
   if (!inside(runDirectory, filePath)) throw new Error("市场榜单下载文件路径越界");
   await download.saveAs(filePath);
   const failure = await download.failure();
@@ -772,7 +942,72 @@ export async function downloadRankingWorkbook(
   return { filePath, bytes };
 }
 
-export function canonicalChunkFileName(target: JdMarketDailyCategoryConfig, chunk: JdMarketDailyChunk) {
+export async function downloadMonthlyWholeBoardWorkbook(
+  page: Page,
+  identity: Awaited<ReturnType<typeof selectRankingIdentity>>,
+  target: JdMarketDailyCategoryConfig,
+  chunk: JdMarketDailyChunk,
+  runDirectory: string,
+  scope: JdMarketScope = "pop",
+) {
+  if (!chunk.isCalendarMonth || !chunk.startDate.endsWith("-01") || chunk.startDate > chunk.endDate) {
+    throw new Error("京东新版行业榜单月榜下载只允许完整自然月分块");
+  }
+  const monthPrefix = chunk.startDate.slice(0, 7);
+  const echo = identity.frame.locator(".jmt-combo-date-picker-echo-wrap").filter({ visible: true });
+  if (await echo.count() !== 1) throw new Error("无法唯一识别京东新版行业榜单当前时间入口");
+  const monthSelector = '[data-event-content="当前时间_按月"]';
+  if (await identity.frame.locator(monthSelector).filter({ visible: true }).count() === 0) {
+    await echo.click();
+    await identity.frame.waitForTimeout(200);
+  }
+  const monthTab = identity.frame.locator(monthSelector).filter({ visible: true });
+  if (await monthTab.count() !== 1) throw new Error("无法唯一识别京东新版行业榜单按月时间入口");
+  await monthTab.click();
+  await identity.frame.waitForTimeout(300);
+  const monthCell = identity.frame.locator(`td[data-event-content="当前时间按月_${monthPrefix}"]`).filter({ visible: true });
+  if (await monthCell.count() === 1) {
+    await monthCell.dispatchEvent("click");
+    await identity.frame.waitForTimeout(300);
+  }
+  await identity.query.click();
+  await identity.frame.waitForTimeout(500);
+  const empty = identity.surface.getByText("暂无数据", { exact: true }).filter({ visible: true });
+  if (await empty.count() > 0) throw new Error(`京东新版行业榜单 ${monthPrefix} 月榜查询结果暂无数据`);
+  capturedNativeDownloadRequests.delete(page);
+  const startedAt = Date.now();
+  const downloadPromise = page.waitForEvent("download", { timeout: 180_000 });
+  await identity.downloadButton.click();
+  const download = await downloadPromise;
+  const nativeRequest = capturedNativeDownloadRequests.get(page);
+  if (!nativeRequest || nativeRequest.capturedAt < startedAt) throw new Error("未捕获到京东新版行业榜单月榜原生下载请求");
+  assertJdMarketNativeDownloadRequest(nativeRequest, target, chunk.startDate, {
+    scope,
+    startDate: chunk.startDate,
+    endDate: chunk.endDate,
+    interval: "MONTH",
+  });
+  const suggestedName = download.suggestedFilename();
+  if (!/\.xlsx$/i.test(suggestedName)) throw new Error(`京东新版行业榜单月榜下载文件不是 XLSX：${suggestedName.slice(0, 120)}`);
+  const filePath = path.join(runDirectory, canonicalChunkFileName(target, chunk, scope));
+  if (!inside(runDirectory, filePath)) throw new Error("市场榜单月榜下载文件路径越界");
+  await download.saveAs(filePath);
+  const failure = await download.failure();
+  if (failure) throw new Error(`京东新版行业榜单月榜 XLSX 下载失败：${failure.slice(0, 240)}`);
+  const bytes = new Uint8Array(await readFile(filePath));
+  if (bytes.byteLength < 150 || bytes[0] !== 0x50 || bytes[1] !== 0x4b) {
+    throw new Error("京东新版行业榜单月榜下载文件不是有效的 XLSX 容器");
+  }
+  return { filePath, bytes };
+}
+
+export function canonicalChunkFileName(target: JdMarketDailyCategoryConfig, chunk: JdMarketDailyChunk, scope: JdMarketScope = "pop") {
+  if (chunk.isCalendarMonth) {
+    return `京东商智_行业榜单_商品榜_SKU_${target.systemCategory}_${scope}_月榜_${chunk.startDate}至${chunk.endDate}.xlsx`;
+  }
+  if (scope !== "pop") {
+    return `京东商智_行业榜单_商品榜_SKU_${target.systemCategory}_${scope}_${chunk.startDate}至${chunk.endDate}.xlsx`;
+  }
   return `京东商智_行业榜单_商品榜_SKU_${target.systemCategory}_${chunk.startDate}至${chunk.endDate}.xlsx`;
 }
 
@@ -781,8 +1016,10 @@ export async function inspectSignedChunk(
   config: JdMarketDailyConfig,
   target: JdMarketDailyCategoryConfig,
   chunk: JdMarketDailyChunk,
+  scopeOverride?: JdMarketScope,
 ) {
-  const expectedPath = path.join(runDirectory, canonicalChunkFileName(target, chunk));
+  const scope = scopeOverride ?? (config.scope as JdMarketScope);
+  const expectedPath = path.join(runDirectory, canonicalChunkFileName(target, chunk, scope));
   const evidenceFields = [chunk.filePath, chunk.fileHash, chunk.fileSizeBytes];
   if (evidenceFields.some((value) => value !== undefined) && evidenceFields.some((value) => value === undefined)) {
     throw new Error("市场榜单计划包含不完整的签收文件证据");
@@ -794,6 +1031,49 @@ export async function inspectSignedChunk(
   const info = await stat(chunk.filePath);
   if (!info.isFile()) throw new Error("市场榜单签收文件不是普通文件");
   const bytes = new Uint8Array(await readFile(chunk.filePath));
+  if (chunk.isCalendarMonth) {
+    if (!/^[a-f0-9]{64}$/.test(chunk.fileHash) || chunk.fileSizeBytes <= 0
+      || bytes.byteLength !== chunk.fileSizeBytes
+      || createHash("sha256").update(bytes).digest("hex") !== chunk.fileHash) {
+      throw new Error("市场榜单月榜签收文件大小或 SHA-256 与计划不一致");
+    }
+    const parsed = parseMarketRows({
+      bytes,
+      fileName: path.basename(chunk.filePath),
+      defaultStartDate: chunk.startDate,
+      defaultEndDate: chunk.endDate,
+      defaultCategory: target.systemCategory,
+      defaultScope: scope,
+      defaultPriceBandFilter: config.priceBandFilter,
+    });
+    if (parsed.warnings.length !== 0 || parsed.rows.length < 1 || parsed.rows.length > 200) {
+      throw new Error("市场榜单月榜签收文件解析警告或行数超出允许范围");
+    }
+    for (const row of parsed.rows) {
+      if (row.periodStart !== chunk.startDate || row.periodEnd !== chunk.endDate
+        || row.category !== target.systemCategory || row.scope !== scope
+        || row.rankingDimension !== config.dimension || row.priceBandFilter !== config.priceBandFilter) {
+        throw new Error("市场榜单月榜签收文件身份或整月范围与计划不一致");
+      }
+    }
+    const evidence: JdMarketSignedFileEvidence = {
+      rawFileSha256: chunk.fileHash,
+      fileName: path.basename(chunk.filePath),
+      fileSizeBytes: chunk.fileSizeBytes,
+      sourceType: "market_ranking",
+      rowCount: parsed.rows.length,
+      warningCount: 0,
+      ranges: [{
+        category: target.systemCategory,
+        scope,
+        rankingDimension: config.dimension,
+        priceBandFilter: config.priceBandFilter,
+        periodStart: chunk.startDate,
+        periodEnd: chunk.endDate,
+      }],
+    };
+    return { bytes, evidence };
+  }
   const evidence = inspectJdMarketSignedCsv({
     bytes,
     fileName: path.basename(chunk.filePath),
@@ -802,7 +1082,7 @@ export async function inspectSignedChunk(
     dates: chunk.dates,
     identity: {
       category: target.systemCategory,
-      scope: config.scope,
+      scope,
       rankingDimension: config.dimension,
       priceBandFilter: config.priceBandFilter,
     },
@@ -818,7 +1098,9 @@ export async function importRankingFile(
   bytes: Uint8Array,
   evidence: JdMarketSignedFileEvidence,
   request: typeof fetch = fetch,
+  scopeOverride?: JdMarketScope,
 ) {
+  const scope = scopeOverride ?? config.scope;
   const form = new FormData();
   const uploadBytes = new Uint8Array(bytes.byteLength);
   uploadBytes.set(bytes);
@@ -827,7 +1109,7 @@ export async function importRankingFile(
   form.set("periodStart", chunk.startDate);
   form.set("periodEnd", chunk.endDate);
   form.set("category", target.systemCategory);
-  form.set("scope", config.scope);
+  form.set("scope", scope);
   form.set("priceBandFilter", config.priceBandFilter);
   const response = await request(`${baseUrl}/api/market/import`, { method: "POST", body: form, signal: AbortSignal.timeout(importRequestTimeoutMs) });
   const body = await response.json().catch(() => null);
@@ -892,11 +1174,22 @@ export async function runJdMarketDailyPlan(plan: JdMarketDailyPlan, options: { r
       || store.browser.profileName !== plan.browserProfileName || store.browser.debugPort !== plan.browserDebugPort) {
       throw new Error("市场榜单计划状态、店铺身份或 Chromium profile 无效");
     }
-    const configuredTargets = config.categories.map((target) => ({
-      key: target.key, categoryPath: target.categoryPath, systemCategory: target.systemCategory,
-      secondIndId: target.secondIndId, thirdIndId: target.thirdIndId,
-      scope: config.scope, rankingDimension: config.dimension, priceBandFilter: config.priceBandFilter,
-    }));
+    const hasMonthlyTargets = plan.targets.some((target) => target.key.endsWith("--month"));
+    const scopes = configuredScopes(config);
+    const configuredTargets = [
+      ...scopes.flatMap((scope) => config.categories.map((target) => ({
+        key: targetPlanKey(target.key, scope, false), categoryPath: target.categoryPath, systemCategory: target.systemCategory,
+        secondIndId: target.secondIndId, thirdIndId: target.thirdIndId,
+        scope, rankingDimension: config.dimension, priceBandFilter: config.priceBandFilter,
+      }))),
+      ...(hasMonthlyTargets
+        ? scopes.flatMap((scope) => config.categories.map((target) => ({
+          key: targetPlanKey(target.key, scope, true), categoryPath: target.categoryPath, systemCategory: target.systemCategory,
+          secondIndId: target.secondIndId, thirdIndId: target.thirdIndId,
+          scope, rankingDimension: config.dimension, priceBandFilter: config.priceBandFilter,
+        })))
+        : []),
+    ];
     const plannedTargets = plan.targets.map((target) => ({
       key: target.key, categoryPath: target.categoryPath, systemCategory: target.identity.category,
       secondIndId: target.identity.secondIndId, thirdIndId: target.identity.thirdIndId,
@@ -916,12 +1209,13 @@ export async function runJdMarketDailyPlan(plan: JdMarketDailyPlan, options: { r
       const runDirectory = path.join(outputRoot, plan.runId);
       await mkdir(runDirectory, { recursive: true });
       for (const targetPlan of plan.targets) {
-        const target = config.categories.find((candidate) => candidate.key === targetPlan.key);
+        const target = config.categories.find((candidate) => candidate.key === baseCategoryKey(targetPlan.key));
         if (!target) throw new Error(`市场榜单受控类目不存在：${targetPlan.key}`);
+        const targetScope = targetPlan.identity.scope as JdMarketScope;
         for (const chunk of targetPlan.chunks) {
           const hasSignedEvidence = chunk.filePath !== undefined || chunk.fileHash !== undefined || chunk.fileSizeBytes !== undefined;
           if (!chunk.importProof && !chunk.batchId && !hasSignedEvidence) continue;
-          const { bytes, evidence } = await inspectSignedChunk(runDirectory, config, target, chunk);
+          const { bytes, evidence } = await inspectSignedChunk(runDirectory, config, target, chunk, targetScope);
           if (chunk.importProof) {
             assertJdMarketImportProof(chunk.importProof, evidence);
             if (chunk.batchId !== chunk.importProof.batchId || chunk.rowCount !== chunk.importProof.rowCount) {
@@ -929,7 +1223,7 @@ export async function runJdMarketDailyPlan(plan: JdMarketDailyPlan, options: { r
             }
             continue;
           }
-          const proof = await importRankingFile(plan.baseUrl, config, target, chunk, bytes, evidence, options.request);
+          const proof = await importRankingFile(plan.baseUrl, config, target, chunk, bytes, evidence, options.request, targetScope);
           chunk.importProof = proof;
           chunk.batchId = proof.batchId;
           chunk.rowCount = proof.rowCount;
@@ -990,16 +1284,17 @@ export async function runJdMarketDailyPlan(plan: JdMarketDailyPlan, options: { r
       for (const targetPlan of plan.targets) {
         if (!targetPlan.chunks.length) continue;
         activeTargetPlan = targetPlan;
-        const target = config.categories.find((candidate) => candidate.key === targetPlan.key);
+        const target = config.categories.find((candidate) => candidate.key === baseCategoryKey(targetPlan.key));
         if (!target) throw new Error(`市场榜单受控类目不存在：${targetPlan.key}`);
+        const targetScope = targetPlan.identity.scope as JdMarketScope;
         await assertStoreIdentity(page, plan);
-        const identity = await selectRankingIdentity(page, target);
+        const identity = await selectRankingIdentity(page, target, targetScope);
         await saveEvidenceScreenshot(page, plan, targetPlan, "filters");
         let evidencePrepared = false;
         for (const chunk of targetPlan.chunks) {
           if (chunk.importProof) continue;
           await assertStoreIdentity(page, plan);
-          const { filePath, bytes } = await downloadRankingWorkbook(page, identity, target, chunk, runDirectory);
+          const { filePath, bytes } = await downloadRankingWorkbook(page, identity, target, chunk, runDirectory, targetScope);
           chunk.filePath = filePath;
           chunk.fileHash = createHash("sha256").update(bytes).digest("hex");
           chunk.fileSizeBytes = bytes.byteLength;
@@ -1008,8 +1303,8 @@ export async function runJdMarketDailyPlan(plan: JdMarketDailyPlan, options: { r
             await saveEvidenceScreenshot(page, plan, targetPlan, "downloadReady");
             evidencePrepared = true;
           }
-          const signed = await inspectSignedChunk(runDirectory, config, target, chunk);
-          const proof = await importRankingFile(plan.baseUrl, config, target, chunk, signed.bytes, signed.evidence, options.request);
+          const signed = await inspectSignedChunk(runDirectory, config, target, chunk, targetScope);
+          const proof = await importRankingFile(plan.baseUrl, config, target, chunk, signed.bytes, signed.evidence, options.request, targetScope);
           chunk.importProof = proof;
           chunk.batchId = proof.batchId;
           chunk.rowCount = proof.rowCount;
@@ -1048,25 +1343,29 @@ export async function verifyJdMarketDailyPlan(plan: JdMarketDailyPlan, request: 
   if (plan.stage !== "executed") throw new Error("市场榜单计划尚未进入可核验阶段");
   const runDirectory = path.join(outputRoot, plan.runId);
   const configuredTargets = new Map(config.categories.map((target) => [target.key, target]));
+  const allowedScopes = new Set(configuredScopes(config));
   const missingAfterImport: Array<{ key: string; category: string; date: string }> = [];
   for (const targetPlan of plan.targets) {
-    const target = configuredTargets.get(targetPlan.key);
+    const target = configuredTargets.get(baseCategoryKey(targetPlan.key));
+    const targetScope = targetPlan.identity.scope as JdMarketScope;
     if (!target || target.systemCategory !== targetPlan.identity.category || JSON.stringify(target.categoryPath) !== JSON.stringify(targetPlan.categoryPath)
       || target.secondIndId !== targetPlan.identity.secondIndId || target.thirdIndId !== targetPlan.identity.thirdIndId
-      || targetPlan.identity.scope !== config.scope || targetPlan.identity.rankingDimension !== config.dimension || targetPlan.identity.priceBandFilter !== config.priceBandFilter) {
+      || !allowedScopes.has(targetScope) || targetPlan.identity.rankingDimension !== config.dimension || targetPlan.identity.priceBandFilter !== config.priceBandFilter) {
       throw new Error(`市场榜单核验类目与当前受控配置不一致：${targetPlan.key}`);
     }
     for (const chunk of targetPlan.chunks) {
       if (!chunk.batchId || !chunk.rowCount || !chunk.importProof) throw new Error("市场榜单计划缺少严格导入批次证明");
-      const { evidence } = await inspectSignedChunk(runDirectory, config, target, chunk);
+      const { evidence } = await inspectSignedChunk(runDirectory, config, target, chunk, targetScope);
       assertJdMarketImportProof(chunk.importProof, evidence);
       if (chunk.batchId !== chunk.importProof.batchId || chunk.rowCount !== chunk.importProof.rowCount) {
         throw new Error("市场榜单计划批次摘要与严格导入证明不一致");
       }
     }
-    const coverage = await readCoverage(plan.baseUrl, config, target, plan.startDate, plan.endDate, request);
-    for (const date of targetPlan.missingDates.filter((candidate) => coverage.missingDates.includes(candidate))) {
-      missingAfterImport.push({ key: target.key, category: target.systemCategory, date });
+    if (!targetPlan.key.endsWith("--month")) {
+      const coverage = await readCoverage(plan.baseUrl, config, target, plan.startDate, plan.endDate, request, targetScope);
+      for (const date of targetPlan.missingDates.filter((candidate) => coverage.missingDates.includes(candidate))) {
+        missingAfterImport.push({ key: target.key, category: target.systemCategory, date });
+      }
     }
   }
   if (missingAfterImport.length) throw new Error(`市场榜单导入后仍缺少 ${missingAfterImport.length} 个目标日`);

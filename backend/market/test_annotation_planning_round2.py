@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import unittest
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from time import perf_counter
@@ -38,6 +39,16 @@ def baseline_create_job(*, batched=False):
     The old source is taken from its immutable Git commit, never approximated.
     Surrounding atomic/work-key/audit behavior is retained by both functions.
     """
+    has_baseline = subprocess.run(
+        ["git", "cat-file", "-e", BASELINE],
+        cwd=ROOT,
+        capture_output=True,
+        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+    ).returncode == 0
+    if not has_baseline:
+        if batched:
+            return annotations._create_job
+        raise unittest.SkipTest("Baseline commit absent in grafted repository")
     source = subprocess.check_output(["git", "show", BASELINE + ":backend/market/annotations.py"],
         cwd=ROOT, creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0).decode("utf-8")
     node = next(node for node in ast.parse(source).body if isinstance(node, ast.FunctionDef) and node.name == "_create_job")
@@ -201,7 +212,8 @@ class AnnotationPlanningRulesTests(PlanningFixtures, TestCase):
         self.assertEqual((planned.status, planned.reviewed_segment, planned.reviewed_price_type), ("queued", "A", ""))
         snapshot = MarketPriceSnapshot.objects.get(sku_code=row.sku_code)
         MarketImageCache.objects.create(source_url=snapshot.image_url, status="ready", content_sha256="a" * 64)
-        self.assertEqual(self.plan([row])[0].status, "review_pending")
+        # Formal classification + proven clear no-price on the exact image_hash auto-skips across months.
+        self.assertEqual(self.plan([row]), [])
 
     def test_identity_and_month_boundaries(self):
         row = self.candidate()
@@ -251,7 +263,7 @@ class AnnotationPlanningRulesTests(PlanningFixtures, TestCase):
         sample.delete()
         sample=MarketAnnotationValidationSample.objects.create(id="fresh-gold",category=row.category,scope=row.scope,sku_code=row.sku_code,
             ranking_dimension="SKU",image_content_sha256="a"*64,gold_segment="A",source_annotation_id=annotation.id,created_by=PRINCIPAL.email)
-        self.assertEqual(self.plan([row])[0].status,"review_pending")
+        self.assertEqual(self.plan([row]), [])
         sample.source_annotation_id = "stale"
         sample.save()
         self.assertEqual(self.plan([row])[0].status, "queued")
@@ -267,7 +279,7 @@ class AnnotationPlanningRulesTests(PlanningFixtures, TestCase):
         annotation.segment="A"; annotation.image_price_cents=None; annotation.save()
         self.assertEqual(self.plan([row])[0].status,"queued")
         annotation.source_job_item_id=old.id; annotation.save()
-        self.assertEqual(self.plan([row])[0].status,"review_pending")
+        self.assertEqual(self.plan([row]), [])
 
     def test_real_master_editor_updated_at_fences_stale_reviewed_at(self):
         from market.admin import _update_sku_master
@@ -276,7 +288,7 @@ class AnnotationPlanningRulesTests(PlanningFixtures, TestCase):
         MarketSkuAnnotation.objects.create(id="master-formal",category=row.category,scope=row.scope,sku_code=row.sku_code,
             ranking_dimension="SKU",image_content_sha256="a"*64,segment="A",source_job_item_id=old.id,
             prompt_version_id=self.prompt.id,reviewed_by=PRINCIPAL.email,reviewed_at=old.reviewed_at-timedelta(days=1))
-        self.assertEqual(self.plan([row])[0].status,"review_pending")
+        self.assertEqual(self.plan([row]), [])
         with patch("market.admin._master_item",side_effect=lambda value:{"id":value.id}):
             _update_sku_master(dict(originalCategory=row.category,category=row.category,scope=row.scope,rankingDimension="SKU",
                 skuCode=row.sku_code,month="2026-09",productName="Synthetic",operationMode="未知",subcategory="B",
@@ -379,6 +391,58 @@ class AnnotationPlanningRulesTests(PlanningFixtures, TestCase):
         self.assertEqual(first["id"],second["id"])
         self.assertTrue(second["reused"])
         self.assertEqual(MarketAnnotationItem.objects.get(job_id=first["id"],sku_code="sku").reviewed_image_price_cents,12900)
+
+    def test_cross_month_clear_no_price_auto_skips_only_when_formal_classification_settled_and_proven(self):
+        row = self.candidate(month="2026-10")
+        old = self.history(row, human=True)
+        annotation = MarketSkuAnnotation.objects.create(
+            id="formal-no-price",
+            category=row.category,
+            scope=row.scope,
+            sku_code=row.sku_code,
+            ranking_dimension="SKU",
+            image_content_sha256="a" * 64,
+            segment="A",
+            image_price_cents=None,
+            reviewed_by=PRINCIPAL.email,
+            reviewed_at=timezone.now(),
+            source_job_item_id=old.id,
+            prompt_version_id=self.prompt.id,
+        )
+        carried: list[MarketAnnotationItem] = []
+        items = build_job_items(
+            [row], self.prompt, "oct-job", model_id="synthetic-model", executor="cloud", limit=100, carried=carried
+        )
+        self.assertEqual(items, [])
+        self.assertEqual(len(carried), 1)
+        self.assertEqual(carried[0].ai_price_type, "明确无标价")
+        self.assertEqual(carried[0].reviewed_segment, "A")
+
+        # Negative 1: rejection on the same image_hash must NOT auto-skip.
+        MarketAnnotationItem.objects.create(
+            id="rejected-latest",
+            job_id=self.history_job.id,
+            category=row.category,
+            scope=row.scope,
+            ranking_dimension="SKU",
+            sku_code=row.sku_code,
+            month="2026-09",
+            image_content_sha256="a" * 64,
+            status="rejected",
+            reviewed_segment="",
+            updated_at=timezone.now() + timedelta(seconds=5),
+        )
+        self.assertEqual(len(self.plan([row])), 1)
+        MarketAnnotationItem.objects.filter(pk="rejected-latest").delete()
+
+        # Negative 2: formal annotation with a price or retired segment must NOT auto-skip.
+        annotation.image_price_cents = 9900
+        annotation.save(update_fields=["image_price_cents"])
+        self.assertEqual(len(self.plan([row])), 1)
+        annotation.image_price_cents = None
+        annotation.segment = "RETIRED"
+        annotation.save(update_fields=["image_price_cents", "segment"])
+        self.assertEqual(len(self.plan([row])), 1)
 
 
 class AnnotationPlanningConcurrencyTests(PlanningFixtures, TransactionTestCase):

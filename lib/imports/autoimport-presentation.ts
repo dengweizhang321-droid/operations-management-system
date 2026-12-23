@@ -227,3 +227,35 @@ export function shanghaiIsoDate(offsetDays = 0, now = new Date()): string {
     day: "2-digit",
   }).format(shifted);
 }
+
+export type AutoimportTrialState = {
+  date: string;
+  trialRuleKeys: string[];
+  trialPausedRules: string[];
+};
+
+export function isTrialRule(
+  rule: { trial?: boolean | null; ruleKey?: string | null },
+  trialRuleKeys?: ReadonlySet<string>,
+): boolean {
+  return Boolean(rule.trial || (rule.ruleKey && trialRuleKeys?.has(rule.ruleKey)));
+}
+
+export function isTrialPausedToday(
+  ruleKey: string | null | undefined,
+  pausedRuleKeys?: ReadonlySet<string>,
+): boolean {
+  return Boolean(ruleKey && pausedRuleKeys?.has(ruleKey));
+}
+
+export function trialBadgeLabel(pausedToday: boolean): string {
+  return pausedToday ? "今日已停试" : "试用中";
+}
+
+export function canPauseTrialToday(
+  isTrial: boolean,
+  pausedToday: boolean,
+  canOperate: boolean,
+): boolean {
+  return canOperate && isTrial && !pausedToday;
+}

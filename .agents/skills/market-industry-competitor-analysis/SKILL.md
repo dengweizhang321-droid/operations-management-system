@@ -30,6 +30,15 @@ description: 做行业与竞品分析：基于市场榜单或用户导出的榜�
 - 不同价格口径（到手价、挂牌价、补贴价）不横向比价。
 - 月数据由日榜汇总时写明汇总方式；不同来源月份不直接相比。
 - 浏览竞品页面只读，不点赞、不下单、不留言。
+- **时间必须显式传**：`get_market_overview` 不传时间可能回落到最新日榜，口径说明必须写实际覆盖区间（不拿单日榜算月度规模/份额）。
+- **榜单指标为脱敏估算口径**：只判方向与量级，绝不用 ERP 发货额除以榜单估算 GMV 当市场份额（分子分母必须同源，用 `get_market_brand_analysis` / `get_market_overview`）。
+- **价格分档前先核非空率**：价格列整列空时直接分档会得出假分布，需改用成交均价（GMV ÷ 件数）估算并在结论说明。
+
+## 系统取数编排与报告参考
+
+- **先核筛选维度与类目口径**：先用 `get_market_filter_options` 与 `get_product_subdivision_mapping` / `search_system_knowledge` 区分榜单类目、ERP 货品分类和细分品类（`segment`）。
+- **格局与明细**：`get_market_overview`、`get_market_brand_analysis`、`get_market_price_band_analysis`、`get_market_top_ranking_items`、`get_market_sku_trend`、`get_market_workspace_data`（预配置对标组与多 SKU 对比）及 `get_jd_hot_keywords`；需批量分析时使用 `describe_system_datasets` + `start_pi_dataset_export` / `get_pi_dataset_export`（或 `request_codex_domain_dataset`、`run_pandas_analysis`）。
+- 专项报告与竞品动态跟踪口径详参同目录：`references/market-report-caliber.md`、`references/category-report.md`、`references/competitor-report.md`。
 
 ## 交付前自检
 

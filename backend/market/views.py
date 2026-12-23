@@ -8,11 +8,12 @@ from time import monotonic
 from collections.abc import Callable
 from datetime import timedelta
 
+from django.conf import settings
 from django.db import connection, transaction
 from django.core.exceptions import ValidationError
 from django.http import HttpRequest, JsonResponse
 from django.utils import timezone
-from django.views.decorators.http import require_GET, require_POST
+from django.views.decorators.http import require_GET, require_POST, require_http_methods
 
 from sales.auth import Principal, PrincipalEnvelopeError, verify_principal
 
@@ -499,3 +500,108 @@ def imports(request: HttpRequest) -> JsonResponse:
         return _replay_fenced_write(request, principal, execute)
     except Exception as error:
         return _error(error, "市场数据导入失败", import_shape=True)
+
+
+def _parse_group_id(raw: object) -> int:
+    if isinstance(raw, bool):
+        raise MarketApiError("对标组 ID 无效")
+    if isinstance(raw, int):
+        val = raw
+    elif isinstance(raw, str) and raw.strip().isdigit():
+        val = int(raw.strip())
+    else:
+        raise MarketApiError("对标组 ID 必须是正整数")
+    if val <= 0:
+        raise MarketApiError("对标组 ID 必须是正整数")
+    return val
+
+
+@require_http_methods(["GET", "POST", "PATCH", "DELETE"])
+def benchmark_groups(request: HttpRequest) -> JsonResponse:
+    from .benchmarks import (
+        create_benchmark_group,
+        delete_benchmark_group,
+        export_benchmark_group_xlsx,
+        get_benchmark_group,
+        list_benchmark_groups,
+        run_benchmark_anomaly_sentinel,
+        update_benchmark_group,
+    )
+
+    try:
+        if request.method == "GET":
+            if getattr(settings, "DJANGO_PROCESS_ROLE", "development") == "market_writer":
+                raise MarketApiError("写入服务不处理对标组读取", code="method_not_allowed", status=405)
+            _principal(request, {"viewer", "analyst", "operator", "admin"})
+            action = (request.GET.get("action") or "").strip()
+            raw_group_id = (request.GET.get("groupId") or "").strip()
+            export_kind = (request.GET.get("export") or "").strip().lower()
+            if action == "sentinel":
+                payload, revision = _consistent_read(lambda: run_benchmark_anomaly_sentinel())
+                return _json(payload, revision=revision)
+            if raw_group_id:
+                group_id = _parse_group_id(raw_group_id)
+                if export_kind == "xlsx":
+                    payload, revision = _consistent_read(lambda: export_benchmark_group_xlsx(group_id))
+                    return _json(payload, revision=revision)
+                payload, revision = _consistent_read(lambda: get_benchmark_group(group_id))
+                return _json(payload, revision=revision)
+            category = (request.GET.get("category") or "").strip()
+            scope = (request.GET.get("scope") or "").strip()
+            payload, revision = _consistent_read(lambda: list_benchmark_groups(category=category, scope=scope))
+            return _json(payload, revision=revision)
+
+        if getattr(settings, "DJANGO_PROCESS_ROLE", "development") == "market_reader":
+            raise MarketApiError("只读服务不处理对标组写入", code="method_not_allowed", status=405)
+        principal = _principal(request, {"operator", "admin"})
+        if request.method == "DELETE":
+            raw_id = request.GET.get("groupId")
+            if raw_id is None and request.body:
+                body = _body(request)
+                raw_id = body.get("id") or body.get("groupId")
+            group_id = _parse_group_id(raw_id)
+
+            def execute_delete() -> tuple[dict[str, object], int]:
+                assert_write_authority()
+                return delete_benchmark_group(group_id, principal.email.lower(), principal.role), 200
+
+            return _replay_fenced_write(request, principal, execute_delete, atomic_completion=True)
+
+        payload = _body(request)
+        if request.method == "POST":
+            def execute_create() -> tuple[dict[str, object], int]:
+                assert_write_authority()
+                return create_benchmark_group(payload, principal.email.lower(), principal.role), 201
+
+            return _replay_fenced_write(request, principal, execute_create, atomic_completion=True)
+
+        def execute_update() -> tuple[dict[str, object], int]:
+            assert_write_authority()
+            return update_benchmark_group(payload, principal.email.lower(), principal.role), 200
+
+        return _replay_fenced_write(request, principal, execute_update, atomic_completion=True)
+    except Exception as error:
+        return _error(error, "市场对标组请求失败")
+
+
+@require_GET
+def monthly_coverage(request: HttpRequest) -> JsonResponse:
+    from .benchmarks import monthly_coverage as read_monthly_coverage
+
+    try:
+        if getattr(settings, "DJANGO_PROCESS_ROLE", "development") == "market_writer":
+            raise MarketApiError("写入服务不处理市场月覆盖读取", code="method_not_allowed", status=405)
+        _principal(request, {"viewer", "analyst", "operator", "admin"})
+        payload, revision = _consistent_read(
+            lambda: read_monthly_coverage(
+                category=request.GET.get("category") or "",
+                scope=request.GET.get("scope") or "",
+                ranking_dimension=request.GET.get("rankingDimension") or "",
+                price_band_filter=request.GET.get("priceBandFilter") or "全部",
+                start_date=request.GET.get("startDate") or "",
+                end_date=request.GET.get("endDate") or "",
+            )
+        )
+        return _json(payload, revision=revision)
+    except Exception as error:
+        return _error(error, "读取市场月覆盖失败")

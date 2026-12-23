@@ -257,6 +257,30 @@ REQUIRED_NETSHOP_COLUMNS = {
     "netshop_product_daily_scope_revisions": {"platform", "shop_name", "data_version"},
     "netshop_promotion_scope_revisions": {"platform", "shop_name", "data_version"},
     "netshop_data_revisions": {"domain", "revision", "source_digest"},
+    "netshop_exclusions": {
+        "id", "platform", "shop_name", "business_date", "code_type", "code",
+        "sales_deduct_cents", "qty_deduct", "uv_deduct", "buyers_deduct",
+        "spu_uv_deduct", "spu_buyers_deduct", "ad_spend_deduct_cents",
+        "trigger_source", "source_order_refs", "note", "status",
+        "draft_id", "created_by", "created_at",
+    },
+    "netshop_jzt_autopilot_configs": {
+        "id", "shop_name", "account_id", "dry_run", "shadow_started_at",
+        "enabled", "fused", "fused_at", "fuse_kind", "fuse_reason",
+        "fuse_reset_at", "fuse_reset_by", "roi_fuse_window_days",
+        "roi_fuse_threshold", "max_total_day_budget_cents",
+        "target_margin_bps", "updated_at",
+    },
+    "netshop_jzt_patrol_runs": {
+        "id", "config_id", "patrol_date", "dry_run", "status",
+        "mature_roi_payload", "proposals_json", "verification_json",
+        "draft_id", "created_at", "completed_at",
+    },
+    "netshop_jzt_negative_tickets": {
+        "id", "config_id", "patrol_run_id", "campaign_id", "adgroup_id",
+        "words_json", "reason", "status", "draft_id", "verified_at",
+        "created_at",
+    },
 }
 REQUIRED_NETSHOP_WRITER_COLUMNS = {
     **REQUIRED_NETSHOP_COLUMNS,
@@ -293,12 +317,18 @@ NETSHOP_WRITER_TABLE_PRIVILEGES = {
     "netshop_asset_upload_results": ("SELECT", "INSERT", "UPDATE", "DELETE"),
     "netshop_write_authority": ("SELECT",),
     "netshop_write_request_receipts": ("SELECT", "INSERT", "UPDATE", "DELETE"),
+    "netshop_exclusions": ("SELECT", "INSERT", "UPDATE", "DELETE"),
+    "netshop_jzt_autopilot_configs": ("SELECT", "INSERT", "UPDATE", "DELETE"),
+    "netshop_jzt_patrol_runs": ("SELECT", "INSERT", "UPDATE", "DELETE"),
+    "netshop_jzt_negative_tickets": ("SELECT", "INSERT", "UPDATE", "DELETE"),
 }
 NETSHOP_WRITER_AUTO_ID_TABLES = (
     "netshop_rows", "netshop_promotion_product_daily", "netshop_promotion_shop_daily",
     "netshop_promotion_aggregate_state", "netshop_product_daily_scope_revisions",
     "netshop_promotion_scope_revisions", "netshop_import_fingerprints",
     "netshop_asset_upload_chunks",
+    "netshop_exclusions", "netshop_jzt_autopilot_configs",
+    "netshop_jzt_patrol_runs", "netshop_jzt_negative_tickets",
 )
 REQUIRED_MARKET_COLUMNS = {
     "market_analysis_options": {"id", "category", "scope", "ranking_dimension", "price_band_filter", "first_date", "last_date", "entry_json", "entry_digest", "search_casefold"},
@@ -339,6 +369,15 @@ REQUIRED_MARKET_COLUMNS = {
         "owner_token_hash", "lease_expires_at",
     },
     "market_data_revisions": {"domain", "revision", "source_digest"},
+    "market_benchmark_groups": {
+        "id", "name", "category", "scope", "ranking_dimension",
+        "price_band_filter", "owner_email", "sentinel_enabled",
+        "rank_drop_threshold", "price_change_pct_threshold",
+        "gmv_change_pct_threshold", "created_at", "updated_at",
+    },
+    "market_benchmark_members": {
+        "id", "group_id", "sku_code", "role", "note", "created_at",
+    },
 }
 REQUIRED_MARKET_WRITER_COLUMNS = {
     **REQUIRED_MARKET_COLUMNS,
@@ -411,12 +450,15 @@ MARKET_WRITER_TABLE_PRIVILEGES = {
     "market_annotation_cloud_runs": ("SELECT", "INSERT", "UPDATE", "DELETE"),
     "market_netshop_projection": ("SELECT", "INSERT", "UPDATE", "DELETE"),
     "market_netshop_projection_control": ("SELECT", "INSERT", "UPDATE"),
+    "market_benchmark_groups": ("SELECT", "INSERT", "UPDATE", "DELETE"),
+    "market_benchmark_members": ("SELECT", "INSERT", "UPDATE", "DELETE"),
 }
 MARKET_WRITER_AUTO_ID_TABLES = (
     "market_analysis_options",
     "market_ranking_entries", "market_master_identities", "market_import_fingerprints",
     "market_image_cache_job_items", "market_annotation_concurrency_settings",
     "market_netshop_projection",
+    "market_benchmark_groups", "market_benchmark_members",
 )
 REQUIRED_PRODUCTS_COLUMNS = {
     "sales_order_lines": {"business_date", "product_code", "platform", "shop_name"},
@@ -545,6 +587,11 @@ REQUIRED_INVENTORY_COLUMNS = {
     **REQUIRED_BI_INVENTORY_COLUMNS,
     **REQUIRED_JD_INVENTORY_READER_COLUMNS,
     **REQUIRED_TMALL_INVENTORY_READER_COLUMNS,
+    "inventory_bulk_holds": {
+        "id", "warehouse_type", "shop_name", "sku_code", "product_code",
+        "hold_reason", "note", "active", "created_by", "created_at",
+        "released_at",
+    },
 }
 REQUIRED_INVENTORY_WRITER_COLUMNS = {
     "inventory_tmall_warehouse_audits": {"id", "owner", "batch_id", "actor", "status", "result", "created_at"},
@@ -634,11 +681,13 @@ INVENTORY_WRITER_TABLE_PRIVILEGES = {
     "replenishment_plan_items": ("SELECT", "INSERT", "UPDATE"),
     "inventory_replenishment_group_deliveries": ("SELECT", "INSERT", "UPDATE"),
     "inventory_operating_settings": ("SELECT", "UPDATE"),
+    "inventory_bulk_holds": ("SELECT", "INSERT", "UPDATE"),
 }
 INVENTORY_WRITER_AUTO_ID_TABLES = (
     "inventory_tmall_warehouse_facts",
     "inventory_stock_lines", "inventory_age_lines", "inventory_import_fingerprints",
     "inventory_raw_upload_chunks",
+    "inventory_bulk_holds",
 )
 REQUIRED_WORKFLOW_COLUMNS = {
     "workflow_data_revisions": {"domain", "revision", "source_digest"},
@@ -799,6 +848,19 @@ REQUIRED_CUSTOMER_SERVICE_COLUMNS = {
         "updated_at",
     },
     "customer_service_data_revisions": {"domain", "revision", "source_digest"},
+    "customer_service_shop_settings": {
+        "id", "shop_name", "attribution_days", "conversion_days",
+        "slow_response_secs", "busy_per_agent_threshold",
+        "welcome_strip_patterns", "updated_by", "updated_at",
+    },
+    "customer_service_agent_groups": {
+        "id", "shop_name", "agent_name", "group_type", "active",
+        "updated_by", "updated_at",
+    },
+    "customer_service_customer_exclusions": {
+        "id", "shop_name", "customer_id", "customer_alias",
+        "reason", "note", "created_by", "created_at",
+    },
 }
 REQUIRED_CUSTOMER_SERVICE_WRITER_COLUMNS = {
     **REQUIRED_CUSTOMER_SERVICE_COLUMNS,
@@ -855,12 +917,24 @@ CUSTOMER_SERVICE_WRITER_TABLE_PRIVILEGES = {
     "customer_service_write_request_receipts": ("SELECT", "INSERT", "UPDATE", "DELETE"),
     "customer_service_raw_upload_sessions": ("SELECT", "INSERT", "UPDATE", "DELETE"),
     "customer_service_raw_upload_chunks": ("SELECT", "INSERT", "UPDATE", "DELETE"),
+    "customer_service_shop_settings": ("SELECT", "INSERT", "UPDATE", "DELETE"),
+    "customer_service_agent_groups": ("SELECT", "INSERT", "UPDATE", "DELETE"),
+    "customer_service_customer_exclusions": ("SELECT", "INSERT", "UPDATE", "DELETE"),
 }
 CUSTOMER_SERVICE_WRITER_AUTO_ID_TABLES = (
     "customer_service_conversations", "customer_service_import_fingerprints",
     "customer_service_raw_upload_chunks",
+    "customer_service_shop_settings", "customer_service_agent_groups",
+    "customer_service_customer_exclusions",
 )
-REQUIRED_ERP_REFERENCE_COLUMNS = REQUIRED_ERP_RUNTIME_COLUMNS
+REQUIRED_ERP_REFERENCE_COLUMNS = {
+    **REQUIRED_ERP_RUNTIME_COLUMNS,
+    "erp_product_cost_history": {
+        "id", "product_code", "effective_from", "effective_to",
+        "unit_cost_cents", "cost_currency", "source_kind",
+        "source_ref", "created_by", "created_at",
+    },
+}
 REQUIRED_ERP_REFERENCE_WRITER_COLUMNS = {
     **REQUIRED_ERP_REFERENCE_COLUMNS,
     "erp_reference_import_fingerprints": {
@@ -909,10 +983,12 @@ ERP_REFERENCE_WRITER_TABLE_PRIVILEGES = {
     "erp_reference_write_request_receipts": ("SELECT", "INSERT", "UPDATE", "DELETE"),
     "erp_reference_raw_upload_sessions": ("SELECT", "INSERT", "UPDATE", "DELETE"),
     "erp_reference_raw_upload_chunks": ("SELECT", "INSERT", "UPDATE", "DELETE"),
+    "erp_product_cost_history": ("SELECT", "INSERT", "UPDATE"),
 }
 ERP_REFERENCE_WRITER_AUTO_ID_TABLES = (
     "erp_combo_items", "erp_reference_import_fingerprints",
     "erp_reference_raw_upload_chunks",
+    "erp_product_cost_history",
 )
 REQUIRED_WRITER_COLUMNS = {
     **REQUIRED_SALES_OPTIONS_COLUMNS,

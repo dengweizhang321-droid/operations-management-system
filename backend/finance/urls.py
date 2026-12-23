@@ -20,6 +20,8 @@ write_patterns = [
          name="finance-raw-workbook-attest"),
     path("targets/import", require_POST(views.target_import), name="finance-target-import"),
     path("targets", require_http_methods(["POST", "DELETE"])(views.targets), name="finance-targets"),
+    path("drive-ingest/poll", require_POST(views.drive_ingest_poll), name="finance-drive-ingest-poll"),
+    path("drive-ingest/confirm", require_POST(views.drive_ingest_confirm), name="finance-drive-ingest-confirm"),
 ]
 development_patterns = [
     path("erp-targets", erp_target_views.targets, name="finance-erp-targets-development"),
@@ -31,6 +33,8 @@ development_patterns = [
     path("targets", views.targets, name="finance-targets"),
     path("consumers/query", views.consumer_query, name="finance-consumer-query"),
     path("business-evidence/page", views.business_evidence_page, name="finance-business-evidence-page"),
+    path("drive-ingest/poll", views.drive_ingest_poll, name="finance-drive-ingest-poll"),
+    path("drive-ingest/confirm", views.drive_ingest_confirm, name="finance-drive-ingest-confirm"),
 ]
 
 urlpatterns = []

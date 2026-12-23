@@ -290,8 +290,10 @@ class LoadRulesTests(TestCase):
         # one group per Tmall store, six stores).
         rules = autoimport.load_rules()
         self.assertTrue(rules)
-        jd_groups = {rule["browserGroup"] for rule in rules if rule["chain"] not in ("tmall_daily", "jackyun_daily")}
+        jd_groups = {rule["browserGroup"] for rule in rules if rule["chain"] not in ("tmall_daily", "jackyun_daily", "tmall_warehouse")}
         self.assertEqual(jd_groups, {"jd"})
+        warehouse_groups = {rule["browserGroup"] for rule in rules if rule["chain"] == "tmall_warehouse"}
+        self.assertEqual(warehouse_groups, {"warehouse"})
         jackyun_groups = {rule["browserGroup"] for rule in rules if rule["chain"] == "jackyun_daily"}
         self.assertEqual(jackyun_groups, {"jackyun"})
         tmall_groups = {rule["browserGroup"] for rule in rules if rule["chain"] == "tmall_daily"}
@@ -311,6 +313,24 @@ class LoadRulesTests(TestCase):
                 with self.assertRaises(WorkflowApiError) as context:
                     autoimport.load_rules()
             self.assertEqual(context.exception.code, "autoimport_rules_invalid")
+
+    def test_trial_defaults_to_false_and_rejects_non_bool(self):
+        with _rules_file({"rules": [RULES["rules"][0], {**RULES["rules"][1], "trial": True}]}):
+            rules = autoimport.load_rules()
+        self.assertFalse(rules[0]["trial"])
+        self.assertTrue(rules[1]["trial"])
+        for bad_trial in ("true", 1, None, []):
+            bad = {"rules": [{**RULES["rules"][0], "trial": bad_trial}]}
+            with _rules_file(bad):
+                with self.assertRaises(WorkflowApiError) as context:
+                    autoimport.load_rules()
+            self.assertEqual(context.exception.code, "autoimport_rules_invalid")
+
+    def test_real_rules_file_0b_equipment_cs_manager_and_no_inactive_jd_promotion(self):
+        rules_by_key = {rule["ruleKey"]: rule for rule in autoimport.load_rules()}
+        self.assertIn("cs_manager", rules_by_key["jd-products-equipment-daily"]["sources"])
+        self.assertNotIn("jd-promotion-chudian-daily", rules_by_key)
+        self.assertNotIn("jd-promotion-dishwasher-daily", rules_by_key)
 
 
 class BrowserGroupParallelSchedulingTests(TestCase):
@@ -1421,14 +1441,25 @@ class HistoryBackfillTests(TestCase):
         self.assertEqual(self.history().overall_status, "needs_human")
 
     def test_unfinished_day_gets_no_backfill(self):
-        for outcome, error in (("finished", None), ("needs_human", "JD_PRODUCTS_LOGIN_MANUAL_ACTION")):
-            with self.subTest(outcome=outcome):
-                AutomationLogicalRun.objects.all().delete()
-                task = self.claim(10, 0)
-                self.report(task, 10, 5, {"product_master": ("failed", None), "sku_daily": ("imported", self.OLD_DAYS),
-                                          "spu_daily": ("imported", [])}, outcome=outcome, error=error)
-                self.claim(10, 30)
-                self.assertIsNone(self.history())
+        # Decoupled per-source backfill: 1 failed source inside a multi-source rule
+        # does NOT block backfill for the other succeeded sources when the run
+        # ends as finished+partial; needs_human MUST still block backfill (fail-safe).
+        AutomationLogicalRun.objects.all().delete()
+        task = self.claim(10, 0)
+        self.report(task, 10, 5, {"product_master": ("failed", None), "sku_daily": ("imported", self.OLD_DAYS),
+                                  "spu_daily": ("imported", [])}, outcome="finished")
+        self.claim(10, 30)
+        history = self.history()
+        self.assertIsNotNone(history)
+        self.assertEqual(history.plan_summary["sources"], ["sku_daily"])
+        self.assertEqual(history.plan_summary["historyGap"], {"sku_daily": self.OLD_DAYS})
+
+        AutomationLogicalRun.objects.all().delete()
+        task = self.claim(10, 0)
+        self.report(task, 10, 5, {"product_master": ("failed", None), "sku_daily": ("imported", self.OLD_DAYS),
+                                  "spu_daily": ("imported", [])}, outcome="needs_human", error="JD_PRODUCTS_LOGIN_MANUAL_ACTION")
+        self.claim(10, 30)
+        self.assertIsNone(self.history())
 
     def test_due_daily_tasks_go_before_backfill(self):
         rules = {"rules": [PRODUCTS_EQUIPMENT_RULE, {**PRODUCTS_CHUDIAN_RULE, "schedule": {"kind": "daily", "at": "11:30"}}]}

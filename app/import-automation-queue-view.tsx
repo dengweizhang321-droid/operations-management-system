@@ -7,13 +7,18 @@ import {
   BUSINESS_STATE_LABELS,
   TRIGGER_SOURCE_LABELS,
   browserGroupClass,
+  canPauseTrialToday,
   HISTORY_BACKFILL_STATUS,
   isHistoryBackfillOngoing,
+  isTrialPausedToday,
+  isTrialRule,
   classifyLogicalRunStatus,
   phaseTone,
   shanghaiIsoDate,
   shortRunId,
   sourceLabel,
+  trialBadgeLabel,
+  type AutoimportTrialState,
 } from "@/lib/imports/autoimport-presentation";
 import { formatDateTime, type CurrentUser } from "./module-view-shared";
 import type { QueueJumpTarget } from "./import-chain-rules-view";
@@ -111,6 +116,7 @@ const entityByKey = new Map(catalog.entities.map((e) => [e.key, e]));
 
 export default function ImportAutomationQueueView({ currentUser, initialFocus, onShowChains, onShowBatches }: Props) {
   const isAdmin = currentUser?.role === "admin";
+  const canOperateTrial = currentUser?.role === "operator" || currentUser?.role === "admin";
   const [planDate, setPlanDate] = useState(() => shanghaiIsoDate(0));
   const [chainKey, setChainKey] = useState(() => initialFocus?.chainKey ?? "");
   const [ruleKey, setRuleKey] = useState(() => initialFocus?.ruleKey ?? "");
@@ -127,6 +133,8 @@ export default function ImportAutomationQueueView({ currentUser, initialFocus, o
   const [detailByRunId, setDetailByRunId] = useState<Record<string, RunDetailState>>({});
   const [requeueTarget, setRequeueTarget] = useState<LogicalRunRow | null>(null);
   const [requeueBusy, setRequeueBusy] = useState(false);
+  const [pausingRuleKey, setPausingRuleKey] = useState<string | null>(null);
+  const [trialState, setTrialState] = useState<AutoimportTrialState | null>(null);
   const [actionFeedback, setActionFeedback] = useState<{ tone: "success" | "error"; text: string } | null>(null);
   const confirmDialog = useRef<HTMLDialogElement>(null);
   const generation = useRef(0);
@@ -150,6 +158,19 @@ export default function ImportAutomationQueueView({ currentUser, initialFocus, o
   const total = pagination?.total ?? 0;
   const pages = Math.max(1, Math.ceil(total / pageSize));
   const currentPage = pagination?.page ?? page;
+
+  useEffect(() => {
+    const controller = new AbortController();
+    requestJson<AutoimportTrialState>("/api/workflow/autoimport/trial-state", { signal: controller.signal }).then((payload) => {
+      if (controller.signal.aborted) return;
+      if (payload && Array.isArray(payload.trialRuleKeys) && Array.isArray(payload.trialPausedRules)) {
+        setTrialState(payload);
+      }
+    }).catch(() => {
+      if (!controller.signal.aborted) setTrialState(null);
+    });
+    return () => controller.abort();
+  }, [refresh, currentUser?.email, currentUser?.role]);
 
   useEffect(() => {
     const reqGen = ++generation.current;
@@ -224,6 +245,37 @@ export default function ImportAutomationQueueView({ currentUser, initialFocus, o
     if (requeueTarget) confirmDialog.current?.showModal();
     else confirmDialog.current?.close();
   }, [requeueTarget]);
+
+  const trialRuleKeys = new Set(trialState?.trialRuleKeys ?? []);
+  const pausedTrialRules = new Set(trialState?.trialPausedRules ?? []);
+
+  async function pauseTrialToday(targetRuleKey: string, label: string) {
+    setPausingRuleKey(targetRuleKey);
+    setActionFeedback(null);
+    try {
+      const response = await requestJson<{ ruleKey: string; planDate: string; trialPausedRules: string[] }>(
+        "/api/workflow/autoimport/pause-trial-today",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ ruleKey: targetRuleKey }),
+        },
+      );
+      setTrialState((prev) => ({
+        date: response?.planDate || prev?.date || "",
+        trialRuleKeys: prev?.trialRuleKeys.includes(targetRuleKey)
+          ? prev.trialRuleKeys
+          : [...(prev?.trialRuleKeys ?? []), targetRuleKey],
+        trialPausedRules: response?.trialPausedRules ?? [...new Set([...(prev?.trialPausedRules ?? []), targetRuleKey])],
+      }));
+      setActionFeedback({ tone: "success", text: `已将试用规则「${label}」今日停试（次日自动恢复）。` });
+      setRefresh((v) => v + 1);
+    } catch (err) {
+      setActionFeedback({ tone: "error", text: err instanceof Error ? err.message : "今日停试操作失败，请稍后重试。" });
+    } finally {
+      setPausingRuleKey(null);
+    }
+  }
 
   async function confirmRequeue() {
     if (!requeueTarget) return;
@@ -356,6 +408,9 @@ export default function ImportAutomationQueueView({ currentUser, initialFocus, o
               const open = expandedRunId === row.logicalRunId;
               const detail = detailByRunId[row.logicalRunId];
               const canRequeue = row.overallStatus === "needs_human" || row.overallStatus === "failed" || visual.bucket === "partial" || backfilling;
+              const ruleIsTrial = isTrialRule({ trial: (row as LogicalRunRow & { trial?: boolean }).trial, ruleKey: row.ruleKey }, trialRuleKeys);
+              const rulePausedToday = isTrialPausedToday(row.ruleKey, pausedTrialRules);
+              const showPauseTrial = canPauseTrialToday(ruleIsTrial, rulePausedToday, canOperateTrial) && Boolean(row.ruleKey);
               return <Fragment key={row.logicalRunId}>
                 <tr className={open ? "import-run-expanded" : ""}>
                   <td>
@@ -380,6 +435,7 @@ export default function ImportAutomationQueueView({ currentUser, initialFocus, o
                   </td>
                   <td>
                     <span className={`import-run-badge is-${visual.tone}`}>{visual.label}</span>
+                    {ruleIsTrial && <span className={`import-run-badge ${rulePausedToday ? "is-neutral" : "is-warning"}`}>{trialBadgeLabel(rulePausedToday)}</span>}
                   </td>
                   <td className="import-mono"><strong>{row.verifiedModuleCount} / {row.moduleResultCount}</strong> 项验真
                     {row.historyMissingDays ? <small className="import-monitor-muted">旧缺口 {row.historyMissingDays} 天{row.triggerSource === "backfill" ? "待补" : ""}</small> : null}
@@ -395,17 +451,27 @@ export default function ImportAutomationQueueView({ currentUser, initialFocus, o
                     {row.noAutoRetry && <div>凭据风险（noAutoRetry）</div>}
                   </td>
                   <td>
-                    {canRequeue ? (
-                      <button
-                        type="button"
-                        className="import-danger-button"
-                        disabled={!isAdmin}
-                        title={isAdmin ? "清除心跳与阻塞标记，回到待认领队列" : "仅管理员可执行重新排队"}
-                        onClick={() => setRequeueTarget(row)}
-                      >重新排队</button>
-                    ) : (
-                      <button type="button" className="text-button" onClick={onShowBatches}>看业务批次</button>
-                    )}
+                    <div className="import-cell-actions">
+                      {showPauseTrial && row.ruleKey && (
+                        <button
+                          type="button"
+                          className="secondary-button"
+                          disabled={pausingRuleKey === row.ruleKey}
+                          onClick={() => void pauseTrialToday(row.ruleKey!, entityLabelForRow(row))}
+                        >{pausingRuleKey === row.ruleKey ? "停试中…" : "今日停试"}</button>
+                      )}
+                      {canRequeue ? (
+                        <button
+                          type="button"
+                          className="import-danger-button"
+                          disabled={!isAdmin}
+                          title={isAdmin ? "清除心跳与阻塞标记，回到待认领队列" : "仅管理员可执行重新排队"}
+                          onClick={() => setRequeueTarget(row)}
+                        >重新排队</button>
+                      ) : (
+                        <button type="button" className="text-button" onClick={onShowBatches}>看业务批次</button>
+                      )}
+                    </div>
                   </td>
                 </tr>
                 {open && <tr>

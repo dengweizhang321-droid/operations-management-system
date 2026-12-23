@@ -2,9 +2,13 @@ from __future__ import annotations
 
 import hashlib
 import html
+import json
 import os
 import re
+import shutil
 import subprocess
+import tempfile
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +18,8 @@ from django.core.management.base import CommandError
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
 MAX_IMAGE_DIMENSION = 16_384
 MAX_IMAGE_ROWS = 200
+MAX_DWS_OUTPUT_BYTES = 2 * 1024 * 1024
+FONT_STACK = '"PingFang SC","Hiragino Sans GB","Microsoft YaHei","Noto Sans CJK SC",Arial,sans-serif'
 
 # The page screenshot sent every day takes its colours from this stylesheet, so
 # the weekly image reads the same tokens. The values here are only used when a
@@ -40,23 +46,53 @@ def _theme_colors() -> dict[str, str]:
     return {name: declared.get(name, fallback) for name, fallback in THEME_FALLBACK.items()}
 
 
-def _sparkline(values: list[int], color: str) -> str:
-    width, height, padding = 150, 42, 4
-    if not values:
-        values = [0]
-    low, high = min(values), max(values)
-    span = max(1, high - low)
-    step = (width - padding * 2) / max(1, len(values) - 1)
-    points = []
-    for index, value in enumerate(values):
-        x = padding + index * step
-        y = height - padding - ((value - low) / span) * (height - padding * 2)
-        points.append(f"{x:.1f},{y:.1f}")
+def build_sparkline_svg(
+    values: Sequence[float | int],
+    color: str,
+    *,
+    width: int = 150,
+    height: int = 42,
+    fill_area: bool = False,
+    aria_label: str = "周销量趋势",
+) -> str:
+    padding = 4
+    series = [float(v) for v in values] if values else [0.0]
+    low, high = min(series), max(series)
+    span = max(1e-9, high - low) if high != low else 1.0
+    step = (width - padding * 2) / max(1, len(series) - 1)
+    points: list[tuple[float, float]] = []
+    for index, value in enumerate(series):
+        x = (width / 2.0) if len(series) == 1 else (padding + index * step)
+        y = (
+            (height / 2.0)
+            if high == low
+            else (height - padding - ((value - low) / span) * (height - padding * 2))
+        )
+        points.append((x, y))
+    polyline_pts = " ".join(f"{x:.1f},{y:.1f}" for x, y in points)
+    elements: list[str] = []
+    if len(points) == 1:
+        x0, y0 = points[0]
+        elements.append(f'<circle cx="{x0:.1f}" cy="{y0:.1f}" r="3.2" fill="{html.escape(color, quote=True)}"/>')
+    else:
+        if fill_area:
+            bottom = height - padding
+            area_pts = f"{points[0][0]:.1f},{bottom:.1f} {polyline_pts} {points[-1][0]:.1f},{bottom:.1f}"
+            elements.append(
+                f'<polygon points="{area_pts}" fill="{html.escape(color, quote=True)}" fill-opacity="0.14"/>'
+            )
+        elements.append(
+            f'<polyline points="{polyline_pts}" fill="none" stroke="{html.escape(color, quote=True)}" '
+            'stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>'
+        )
     return (
-        f'<svg viewBox="0 0 {width} {height}" role="img" aria-label="周销量趋势">'
-        f'<polyline points="{" ".join(points)}" fill="none" stroke="{color}" '
-        'stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>'
+        f'<svg viewBox="0 0 {width} {height}" role="img" aria-label="{html.escape(aria_label, quote=True)}">'
+        f'{"".join(elements)}</svg>'
     )
+
+
+def _sparkline(values: list[int], color: str) -> str:
+    return build_sparkline_svg(values, color, width=150, height=42, fill_area=False, aria_label="周销量趋势")
 
 
 def render_weekly_report_html(report: dict[str, object]) -> tuple[str, int, int]:
@@ -123,7 +159,7 @@ tbody tr.alternate td{{background:{colors['border-default']}}}tbody td{{backgrou
     return document, width, height
 
 
-def _chrome_executable() -> Path:
+def chrome_executable() -> Path:
     configured = os.environ.get("TERUISI_WEEKLY_REPORT_CHROME", "").strip()
     local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
     candidates = [
@@ -137,34 +173,173 @@ def _chrome_executable() -> Path:
     for candidate in candidates:
         if candidate is not None and candidate.is_file() and not candidate.is_symlink():
             return candidate.resolve()
-    raise CommandError("未找到用于生成新品周报 PNG 的受控 Chrome")
+    raise CommandError("未找到用于生成报表 PNG 的受控 Chrome")
 
 
-def render_weekly_report_png(report: dict[str, object], output_path: Path) -> dict[str, object]:
+def _chrome_executable() -> Path:
+    return chrome_executable()
+
+
+def _png_dimensions(image: bytes) -> tuple[int, int]:
+    if not image.startswith(b"\x89PNG\r\n\x1a\n") or len(image) < 24:
+        return 0, 0
+    return int.from_bytes(image[16:20], "big"), int.from_bytes(image[20:24], "big")
+
+
+def render_html_to_png(
+    document: str,
+    output_path: Path,
+    *,
+    width: int,
+    height: int,
+    scale_factor: int = 1,
+    timeout: int = 45,
+    error_label: str = "新品周报 PNG",
+) -> dict[str, object]:
     output_path = output_path.resolve()
     if output_path.exists() or not output_path.parent.is_dir():
-        raise CommandError("新品周报 PNG 输出路径无效")
-    document, width, height = render_weekly_report_html(report)
+        raise CommandError(f"{error_label} 输出路径无效")
+    if width <= 0 or height <= 0 or width > MAX_IMAGE_DIMENSION or height > MAX_IMAGE_DIMENSION:
+        raise CommandError(f"{error_label} 尺寸超出安全上限")
+    if scale_factor not in {1, 2, 3}:
+        raise CommandError(f"{error_label} 缩放倍率无效")
     html_path = output_path.with_suffix(".html")
     html_path.write_text(document, encoding="utf-8", newline="\n")
     command = [
-        str(_chrome_executable()), "--headless=new", "--disable-gpu", "--disable-extensions",
-        "--disable-background-networking", "--disable-sync", "--no-first-run", "--hide-scrollbars",
-        f"--window-size={width},{height}", f"--screenshot={output_path}", html_path.resolve().as_uri(),
+        str(chrome_executable()),
+        "--headless=new",
+        "--disable-gpu",
+        "--disable-extensions",
+        "--disable-background-networking",
+        "--disable-sync",
+        "--no-first-run",
+        "--hide-scrollbars",
+        f"--force-device-scale-factor={scale_factor}",
+        f"--window-size={width},{height}",
+        f"--screenshot={output_path}",
+        html_path.resolve().as_uri(),
     ]
     try:
-        completed = subprocess.run(command, capture_output=True, check=False, timeout=45)
+        completed = subprocess.run(command, capture_output=True, check=False, timeout=timeout)
     except (OSError, subprocess.TimeoutExpired) as error:
-        raise CommandError("新品周报 PNG 生成失败或超时") from error
+        raise CommandError(f"{error_label} 生成失败或超时") from error
     if completed.returncode != 0 or not output_path.is_file():
-        raise CommandError("新品周报 PNG 生成失败")
+        raise CommandError(f"{error_label} 生成失败")
     image = output_path.read_bytes()
     if not image.startswith(b"\x89PNG\r\n\x1a\n") or len(image) < 1_024 or len(image) > MAX_IMAGE_BYTES:
-        raise CommandError("新品周报 PNG 内容校验失败")
+        raise CommandError(f"{error_label} 内容校验失败")
+    px_w, px_h = _png_dimensions(image)
     return {
         "path": str(output_path),
         "width": width,
         "height": height,
+        "pixelWidth": px_w,
+        "pixelHeight": px_h,
+        "scaleFactor": scale_factor,
         "sizeBytes": len(image),
         "sha256": hashlib.sha256(image).hexdigest(),
+    }
+
+
+def render_html_to_png_bytes(
+    document: str,
+    *,
+    width: int,
+    height: int,
+    scale_factor: int = 2,
+    timeout: int = 45,
+    error_label: str = "日报 PNG",
+) -> tuple[bytes, dict[str, object]]:
+    with tempfile.TemporaryDirectory(prefix="teruisi-report-png-") as tmp_dir:
+        out_path = Path(tmp_dir) / "report.png"
+        meta = render_html_to_png(
+            document,
+            out_path,
+            width=width,
+            height=height,
+            scale_factor=scale_factor,
+            timeout=timeout,
+            error_label=error_label,
+        )
+        return out_path.read_bytes(), meta
+
+
+def render_weekly_report_png(report: dict[str, object], output_path: Path) -> dict[str, object]:
+    document, width, height = render_weekly_report_html(report)
+    return render_html_to_png(
+        document,
+        output_path,
+        width=width,
+        height=height,
+        scale_factor=1,
+        timeout=45,
+        error_label="新品周报 PNG",
+    )
+
+
+def _default_dws_command() -> list[str]:
+    if os.name != "nt":
+        executable = shutil.which("dws")
+        if not executable:
+            fallback = Path.home() / ".local/bin/dws"
+            executable = str(fallback) if fallback.is_file() else None
+        if not executable:
+            raise CommandError("钉钉 dws 命令不可用")
+        return [executable]
+    launcher = shutil.which("dws.cmd") or shutil.which("dws.ps1")
+    if not launcher:
+        raise CommandError("钉钉 dws 命令不可用")
+    npm_root = Path(launcher).parent
+    cli = npm_root / "node_modules" / "dingtalk-workspace-cli" / "bin" / "dws.js"
+    bundled_node = npm_root / "node.exe"
+    node = str(bundled_node) if bundled_node.is_file() else shutil.which("node.exe")
+    if not node or not cli.is_file():
+        raise CommandError("钉钉 dws 命令不可用")
+    return [node, str(cli)]
+
+
+def _run_dws_json(args: list[str], *, timeout: int = 60) -> object:
+    profile = os.environ.get("TERUISI_WEEKLY_DWS_PROFILE", "").strip()
+    selector = ["--profile", profile] if profile else []
+    try:
+        completed = subprocess.run(
+            [*_default_dws_command(), *args, *selector, "--format", "json"],
+            capture_output=True,
+            check=False,
+            timeout=timeout,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise CommandError("钉钉 dws 命令不可用或执行超时") from error
+    if len(completed.stdout) > MAX_DWS_OUTPUT_BYTES or len(completed.stderr) > MAX_DWS_OUTPUT_BYTES:
+        raise CommandError("钉钉 dws 返回内容超出安全上限")
+    if completed.returncode != 0:
+        raise CommandError("钉钉 dws 命令执行失败")
+    try:
+        return json.loads(completed.stdout.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise CommandError("钉钉 dws 未返回有效 JSON") from error
+
+
+def upload_file_to_drive(
+    file_path: Path,
+    *,
+    file_name: str | None = None,
+    folder_id: str | None = None,
+    timeout: int = 60,
+    dws_runner: Callable[[list[str], int], object] | None = None,
+) -> dict[str, object]:
+    resolved = file_path.resolve()
+    if not resolved.is_file():
+        raise CommandError("待上传到钉盘的文件不存在")
+    target_name = (file_name or resolved.name).strip()
+    args = ["drive", "upload", "--file", str(resolved), "--file-name", target_name]
+    if folder_id:
+        args.extend(["--parent", folder_id.strip()])
+    runner = dws_runner or (lambda cmd_args, t: _run_dws_json(cmd_args, timeout=t))
+    receipt = runner(args, timeout)
+    if not isinstance(receipt, dict):
+        raise CommandError("钉盘上传未返回有效回执")
+    return {
+        "fileName": target_name,
+        "receipt": receipt,
     }

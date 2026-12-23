@@ -13,6 +13,7 @@ TEXT_FILTERS = {
     "sort": 16, "healthState": 32,
     "orderStatus": 80, "dcName": 160, "diffOnly": 10,
     "rootType": 120, "settlementState": 80, "confirmStatus": 80, "verifyStatus": 80,
+    "billType": 80, "feeType": 160, "billNo": 120, "poNo": 120,
 }
 MAX_BODY_BYTES = 32 * 1024 * 1024
 
@@ -41,7 +42,13 @@ def endpoint(request):
             raise InventoryApiError("导入请求过大", code="payload_too_large", status=413)
         payload = _body(request)
         if request.method == "POST":
-            if payload.get("operation") not in {"import", "import_purchase_orders", "import_reconciliation"}:
+            if payload.get("operation") not in {
+                "import",
+                "import_purchase_orders",
+                "import_reconciliation",
+                "import_logistics_bills",
+                "import_product_master",
+            }:
                 raise InventoryApiError("写入操作无效")
             action = service.import_payload
         else:

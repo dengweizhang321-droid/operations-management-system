@@ -6,6 +6,7 @@ Product, plan and term tables are alternative views of the same promotion rows.
 from __future__ import annotations
 
 import json
+from pathlib import Path
 import re
 import time
 from calendar import monthrange
@@ -23,7 +24,7 @@ from .insights_common import (MAX_SAFE, actor_fence, compare_metrics, context_ve
 from .models import (NetshopImportBatch, NetshopPromotionAggregateManifest,
                      NetshopPromotionAggregateState, NetshopPromotionProductDaily,
                      NetshopPromotionShopDaily, NetshopRow)
-from .promotion_diagnostic import SHOP_NAME, MAX_SOURCE_ROWS
+from .promotion_diagnostic import MAX_SOURCE_ROWS, SUPPORTED_SHOPS
 from .promotion_subjects import STORE_SUBJECT_Q
 from .query import _canonical_token, positive, revision_value
 from .read_cache import cached_netshop_read, can_use_cache
@@ -248,9 +249,35 @@ def _read_facts(platform, names, p, deadline):
                 {"shopKey": platform+"\x1f"+n, "date": d, "reasonCode": reason} for (n, d), reason in sorted(failures.items())]}}
 
 
+def _load_jd_store_promotion_applicability() -> dict[str, dict[str, str]]:
+    registry_path = Path(__file__).resolve().parents[2] / "config" / "jd-store-accounts.json"
+    result: dict[str, dict[str, str]] = {}
+    try:
+        raw = json.loads(registry_path.read_text(encoding="utf-8"))
+        for item in raw.get("stores", []) if isinstance(raw, dict) else []:
+            if (
+                isinstance(item, dict)
+                and item.get("platform") == "京东"
+                and item.get("enabled", True) is not False
+                and isinstance(item.get("shopName"), str)
+                and item["shopName"].strip()
+            ):
+                shop = item["shopName"].strip()
+                status = str(item.get("promotionStatus") or "active").strip() or "active"
+                note = str(item.get("promotionNote") or "").strip()
+                result[shop] = {"status": status, "note": note}
+    except (OSError, ValueError):
+        pass
+    return result
+
+
 class _Reader:
     def __init__(self, context, facts, platform):
         self.context, self.facts, self.platform = context, facts, platform
+        self.store_applicability = _load_jd_store_promotion_applicability() if platform == "京东" else {}
+        self.not_applicable_shops = {
+            name for name, info in self.store_applicability.items() if info["status"] == "not_applicable"
+        }
 
     def totals(self, names, dates, ref, object_id=None, product_applicable=True, raw_override=None, absence_universe=None, allow_absence=True):
         facts = self.facts
@@ -263,6 +290,11 @@ class _Reader:
         observed = {key for key in set(raw) | verified_absence if key[0] in names and key[1] in dates and key not in facts["failures"]}
         c = coverage_for(self.platform, names, dates, observed)
         self.context["coverageBySource"][ref] = c
+        all_not_applicable = (
+            self.platform == "京东"
+            and bool(names)
+            and all(n in self.not_applicable_shops for n in names)
+        )
         result = {}
         for key in METRICS:
             provided, reason = [], "no_records"
@@ -281,8 +313,14 @@ class _Reader:
             complete = c["expectedShopDatePairs"] > 0 and len(provided) == c["expectedShopDatePairs"]
             value = sum(provided) if provided else None
             status = "available" if complete else "partial" if provided else "unavailable"
-            result[key] = _metric(key, ref, [facts["source"]], value, status,
-                None if complete else reason if reason != "no_records" else "incomplete_coverage" if provided else "no_records")
+            resolved_reason = (
+                None if complete
+                else reason if reason != "no_records"
+                else "incomplete_coverage" if provided
+                else "not_applicable" if all_not_applicable
+                else "no_records"
+            )
+            result[key] = _metric(key, ref, [facts["source"]], value, status, resolved_reason)
         for key, a, b in [("roas", "attributedPayment", "spend"), ("ctr", "clicks", "impressions"), ("cpc", "spend", "clicks")]:
             result[key] = _ratio(key, result[a], result[b], ref)
         matching_raw, matching_product = {}, {}
@@ -309,8 +347,9 @@ class _Reader:
         b = _metric("payment", matched_ref, [facts["productSource"]], sums[1] if matched else None, "available" if matched else "unavailable", None if matched else "no_records")
         matched_rate = _ratio("spendRate", a, b, matched_ref)
         applicable = object_id is None or product_applicable
+        spend_rate_reason = "not_applicable" if (not applicable or (all_not_applicable and not matched)) else "incomplete_coverage"
         result["spendRate"] = _ratio("spendRate", a, b, whole_ref) if whole_matching["complete"] and applicable else _metric("spendRate", whole_ref,
-            [facts["source"], facts["productSource"]], reason="incomplete_coverage" if applicable else "not_applicable")
+            [facts["source"], facts["productSource"]], reason=spend_rate_reason)
         matched_range = {"scopeLabel": "仅已匹配平台×店铺×日期"+("×商品" if object_id else ""),
             "coverageRef": matched_ref, "metrics": {"spend": a, "payment": b, "spendRate": matched_rate},
             "shopDates": [{"shopKey": self.platform+"\x1f"+n, "dates": [d for d in dates if (n, d) in matched]} for n in names]}
@@ -676,6 +715,7 @@ def _tmall_keyword_dimensions(reader, names, options, deadline):
 
 def _dimensions(reader, names, options, deadline, principal):
     platform, p = reader.platform, reader.context["periods"]
+    active_shops = sorted(set(SUPPORTED_SHOPS) - reader.not_applicable_shops)
     if platform == "天猫":
         if principal.role == "admin":
             tmall_sections, tmall_kw_available = _tmall_keyword_dimensions(reader, names, options, deadline)
@@ -684,15 +724,22 @@ def _dimensions(reader, names, options, deadline, principal):
         capability = {
             "status": "unavailable",
             "reasonCode": "not_applicable",
-            "scope": {"platform": "京东", "shopName": SHOP_NAME, "maximumDays": 7},
-            "limitation": "原管理员权限、志高商用设备旗舰店京东单店1—7天真实明细；无源不生成计划或词",
+            "scope": {"platform": "京东", "shopName": None, "supportedShops": active_shops, "maximumDays": 7},
+            "limitation": "原管理员权限、已启用推广的京东单店1—7天真实明细；无源不生成计划或词",
             "tmallKeywordAvailable": tmall_kw_available,
         }
         return tmall_sections, capability
-    supported = principal.role == "admin" and platform == "京东" and names == [SHOP_NAME] and 1 <= p["current"]["days"] <= 7
+    target_shop = names[0] if len(names) == 1 and names[0] in active_shops else None
+    is_not_applicable_store = len(names) == 1 and names[0] in reader.not_applicable_shops
+    supported = principal.role == "admin" and platform == "京东" and target_shop is not None and 1 <= p["current"]["days"] <= 7
+    limitation = (
+        reader.store_applicability[names[0]]["note"] or "该京东店铺当前未开通或未委托京准通推广（not_applicable），不显示为 0 花费"
+        if is_not_applicable_store
+        else "原管理员权限、已启用推广的京东单店1—7天真实明细；无源不生成计划或词"
+    )
     capability = {"status": "available" if supported else "unavailable", "reasonCode": None if supported else "not_applicable",
-        "scope": {"platform": "京东", "shopName": SHOP_NAME, "maximumDays": 7},
-        "limitation": "原管理员权限、志高商用设备旗舰店京东单店1—7天真实明细；无源不生成计划或词",
+        "scope": {"platform": "京东", "shopName": target_shop, "supportedShops": active_shops, "maximumDays": 7},
+        "limitation": limitation,
         "tmallKeywordAvailable": False}
     if not supported: return {k: [] for k in ("plan", "unit", "keyword", "search_term")}, capability
     if options["objectKind"] == "product": return {k: [] for k in ("plan", "unit", "keyword", "search_term")}, capability
@@ -720,13 +767,13 @@ def _dimensions(reader, names, options, deadline, principal):
                 # plan/unit/match relation rather than a cartesian join.
                 parts = (dims["planId"],) if kind == "plan" else (dims["planId"], dims["unitId"]) if kind == "unit" else (
                     dims["keyword" if kind == "keyword" else "searchTerm"], dims["planId"], dims["unitId"], dims["matchType"])
-                day_key = (SHOP_NAME, row["business_date"])
+                day_key = (target_shop, row["business_date"])
                 universe[day_key] = universe.get(day_key, True) and all(value is not None for value in parts)
                 object_id = json.dumps(parts, ensure_ascii=False, separators=(",", ":"))
                 group = groups[kind].setdefault(object_id, {"id": object_id, "dims": dims, "periods": {}, "relations": set()})
                 if len(groups[kind]) > 30_000: raise NetshopApiError("计划词完整分组超过原上限", code="quality_incomplete", status=422)
                 bucket = group["periods"].setdefault(window_kind, {})
-                cell = bucket.setdefault((SHOP_NAME, row["business_date"]), _empty())
+                cell = bucket.setdefault((target_shop, row["business_date"]), _empty())
                 source_row = {"row_count": 1, **{c: row[c] for c in CONTROL_COLUMNS}, **{k+"_present": int(any(type(source_metrics.get(alias)) in {int, float} for alias in v[1])) for k, v in METRICS.items()}}
                 _add(cell, source_row)
                 group["relations"].add((row["sku_id"] or None, dims["promotedSkuId"], dims["triggerSkuId"], dims["keyword"], dims["searchTerm"], dims["planId"], dims["unitId"], dims["matchType"]))
@@ -747,13 +794,13 @@ def _dimensions(reader, names, options, deadline, principal):
             prior = {k: r for k, r in group["periods"].get("previous", {}).items() if k[1] in selected_dates["previous"]}
             actual_id = dims["planId"] if kind == "plan" else dims["unitId"] if kind == "unit" else dims["keyword" if kind == "keyword" else "searchTerm"]
             if actual_id is None or not real_identity:
-                for values in comparisons.values():
-                    for v in values.values(): v.update(value=None, status="unavailable", reasonCode="not_applicable")
+                for vals in comparisons.values():
+                    for v in vals.values(): v.update(value=None, status="unavailable", reasonCode="not_applicable")
                 changes = {k: {v: _metric(k, metrics[k]["coverageRef"], metrics[k]["sourceIds"], reason="not_applicable") for v in ("previous", "yearAgo")} for k in ("spend", "attributedPayment")}
             unit_ids = {v[6] for v in group["relations"]}
             match_types = {v[7] for v in group["relations"]}
-            items.append({"platform": platform, "shopKey": platform+"\x1f"+SHOP_NAME, "shopName": SHOP_NAME,
-                "objectKind": kind, "rowKey": _row_key(platform, SHOP_NAME, kind, json.loads(object_id)), "id": actual_id,
+            items.append({"platform": platform, "shopKey": platform+"\x1f"+target_shop, "shopName": target_shop,
+                "objectKind": kind, "rowKey": _row_key(platform, target_shop, kind, json.loads(object_id)), "id": actual_id,
                 "title": title or "未提供身份/无词投放", "identityKind": kind,
                 "planId": dims["planId"], "unitId": next(iter(unit_ids)) if len(unit_ids) == 1 else None,
                 "matchType": next(iter(match_types)) if len(match_types) == 1 else None, "drillable": actual_id is not None,
@@ -766,11 +813,11 @@ def _dimensions(reader, names, options, deadline, principal):
                 "missingIdentity": dims["planId"] is None if kind == "plan" else dims["unitId"] is None if kind == "unit" else dims["keyword" if kind == "keyword" else "searchTerm"] is None,
                 "relations": [{"kind": "explicit_source_fields", "description": "来源同一行关联：跟单SKU="+(v[0] or "未提供")+"；推广SKU="+(v[1] or "未提供")+"；触发SKU="+(v[2] or "未提供")+"；匹配方式="+(v[7] or "未提供"),
                     "sourceFields": ["跟单SKU ID", "智能投放推广SKU ID", "触发SKU ID", "关键词", "搜索词", "计划ID", "单元ID", "匹配方式"],
-                    "targets": [{"objectKind": "product", "id": v[0], "rowKey": _row_key(platform, SHOP_NAME, "product", v[0]) if v[0] else None},
-                        {"objectKind": "plan", "id": v[5], "rowKey": _row_key(platform, SHOP_NAME, "plan", [v[5]]) if v[5] else None},
-                        {"objectKind": "unit", "id": v[6], "rowKey": _row_key(platform, SHOP_NAME, "unit", [v[5], v[6]]) if v[6] else None},
-                        {"objectKind": "keyword", "id": v[3], "rowKey": _row_key(platform, SHOP_NAME, "keyword", [v[3], v[5], v[6], v[7]]) if v[3] else None},
-                        {"objectKind": "search_term", "id": v[4], "rowKey": _row_key(platform, SHOP_NAME, "search_term", [v[4], v[5], v[6], v[7]]) if v[4] else None}]}
+                    "targets": [{"objectKind": "product", "id": v[0], "rowKey": _row_key(platform, target_shop, "product", v[0]) if v[0] else None},
+                        {"objectKind": "plan", "id": v[5], "rowKey": _row_key(platform, target_shop, "plan", [v[5]]) if v[5] else None},
+                        {"objectKind": "unit", "id": v[6], "rowKey": _row_key(platform, target_shop, "unit", [v[5], v[6]]) if v[6] else None},
+                        {"objectKind": "keyword", "id": v[3], "rowKey": _row_key(platform, target_shop, "keyword", [v[3], v[5], v[6], v[7]]) if v[3] else None},
+                        {"objectKind": "search_term", "id": v[4], "rowKey": _row_key(platform, target_shop, "search_term", [v[4], v[5], v[6], v[7]]) if v[4] else None}]}
                     for v in sorted(group["relations"], key=lambda v: tuple(x or "" for x in v))], "_sourceRows": all_period_rows,
                 "_universe": universe, "_allowAbsence": real_identity})
         sections[kind] = items
@@ -839,7 +886,14 @@ def _read_once(principal, params, detail, deadline):
     shops = []
     for n in names:
         metrics, comp, matching, shop_changes = reader.windows([n], "promotion:shop:"+_canonical_token(n)[:16])
+        info = reader.store_applicability.get(n)
+        app_status = info["status"] if info else "active"
         shops.append({"platform": platform, "shopKey": platform+"\x1f"+n, "shopName": n,
+            "applicability": {
+                "status": app_status,
+                "reasonCode": "not_applicable" if app_status == "not_applicable" else None,
+                "note": info["note"] if info else "",
+            },
             "metrics": metrics, "comparisons": comp, "changes": shop_changes, "matchedRange": matching,
             "coverageRef": metrics["spend"]["coverageRef"],
             "spendShare": _ratio("ctr", metrics["spend"], summary["spend"], metrics["spend"]["coverageRef"])})
@@ -911,7 +965,7 @@ def _read_once(principal, params, detail, deadline):
         "trend": {"grain": options["grain"], "items": trend}, "shops": {"visible": len(names) > 1, "items": shops},
         "objectCapabilities": object_capabilities, "sourceMatrix": matrix, "limitations": attribution["limitations"], "contributions": contributions,
         "diagnostic": {"status": diagnostic["status"], "reasonCode": diagnostic["reasonCode"], "message": diagnostic["limitation"],
-            "shopName": SHOP_NAME if diagnostic["status"] == "available" else None, "maximumDays": 7, "paidModelAllowed": False,
+            "shopName": diagnostic["scope"]["shopName"] if diagnostic["status"] == "available" else None, "maximumDays": 7, "paidModelAllowed": False,
             "reportFormats": ["html", "xlsx"] if diagnostic["status"] == "available" else []},
         "dataQuality": facts["metadata"],
         "listScope": {"objectKind": options["objectKind"], "q": options["q"], "objectStartDate": list_dates["current"][0], "objectEndDate": list_dates["current"][-1],
@@ -996,3 +1050,118 @@ def read_promotion_insights(principal, params: QueryDict, *, deadline=None) -> d
 
 def read_promotion_detail(principal, params: QueryDict, *, deadline=None) -> dict:
     return _read(principal, params, detail=True, deadline=deadline)
+
+
+def verify_jd_promotion_70col_parity(principal, *, shop_name: str, start_date: str, end_date: str) -> dict[str, object]:
+    """Verify the 5 parity checks of the 70-column jd_promotion merged report."""
+    from urllib.parse import urlencode
+
+    raw_rows = list(
+        NetshopRow.objects.filter(
+            source="jd_promotion", dataset="ad", platform="京东", shop_name=shop_name,
+            business_date__gte=start_date, business_date__lte=end_date,
+        ).values("spend_cents", "impressions", "clicks", "net_orders", "net_transaction_amount_cents", "sku_id", "raw_json")
+    )
+    raw_totals = {
+        "spend_cents": sum(int(r["spend_cents"] or 0) for r in raw_rows),
+        "impressions": sum(int(r["impressions"] or 0) for r in raw_rows),
+        "clicks": sum(int(r["clicks"] or 0) for r in raw_rows),
+        "net_orders": sum(int(r["net_orders"] or 0) for r in raw_rows),
+        "net_transaction_amount_cents": sum(int(r["net_transaction_amount_cents"] or 0) for r in raw_rows),
+    }
+    shop_aggs = NetshopPromotionShopDaily.objects.filter(
+        platform="京东", shop_name=shop_name, source="jd_promotion",
+        business_date__gte=start_date, business_date__lte=end_date,
+    ).aggregate(
+        spend_cents=Sum("spend_cents"), impressions=Sum("impressions"), clicks=Sum("clicks"),
+        net_orders=Sum("net_orders"), net_transaction_amount_cents=Sum("net_transaction_amount_cents"),
+    )
+    product_aggs = NetshopPromotionProductDaily.objects.filter(
+        platform="京东", shop_name=shop_name, source="jd_promotion",
+        business_date__gte=start_date, business_date__lte=end_date,
+    ).aggregate(
+        spend_cents=Sum("spend_cents"), impressions=Sum("impressions"), clicks=Sum("clicks"),
+        net_orders=Sum("net_orders"), net_transaction_amount_cents=Sum("net_transaction_amount_cents"),
+    )
+
+    def _collect_kind(kind: str):
+        items = []
+        page = 1
+        summary_spend = None
+        while True:
+            q = QueryDict(urlencode({
+                "platform": "京东", "outlet": f"京东\x1f{shop_name}",
+                "startDate": start_date, "endDate": end_date,
+                "objectKind": kind, "page": page, "pageSize": 100,
+            }))
+            res = read_promotion_insights(principal, q)
+            sec = res["sections"]
+            if summary_spend is None:
+                summary_spend = sec["summary"]["spend"]["value"]
+            items.extend(sec["items"])
+            if not sec["pagination"]["hasMore"]:
+                break
+            page += 1
+        return summary_spend, items
+
+    dim_items: dict[str, list[dict]] = {}
+    dim_spends: dict[str, int] = {}
+    summary_spend = None
+    for kind in ("product", "plan", "unit", "keyword", "search_term"):
+        s_spend, items = _collect_kind(kind)
+        if summary_spend is None:
+            summary_spend = s_spend
+        dim_items[kind] = items
+        dim_spends[kind] = sum(int(item["metrics"]["spend"]["value"] or 0) for item in items)
+
+    total_spend_parity = bool(
+        raw_rows
+        and all((shop_aggs[k] or 0) == raw_totals[k] for k in raw_totals)
+        and all((product_aggs[k] or 0) == raw_totals[k] for k in raw_totals)
+        and summary_spend == raw_totals["spend_cents"]
+    )
+    non_search_rows = [
+        r for r in raw_rows
+        if not ((r["raw_json"] or {}).get("关键词")) and not ((r["raw_json"] or {}).get("搜索词"))
+    ]
+    non_search_spend = sum(int(r["spend_cents"] or 0) for r in non_search_rows)
+    unknown_kw_spend = sum(int(i["metrics"]["spend"]["value"] or 0) for i in dim_items["keyword"] if i["id"] is None)
+    unknown_st_spend = sum(int(i["metrics"]["spend"]["value"] or 0) for i in dim_items["search_term"] if i["id"] is None)
+    non_search_retention = (
+        not non_search_rows
+        or (unknown_kw_spend >= non_search_spend and unknown_st_spend >= non_search_spend)
+    )
+    kw_ids = {i["id"] for i in dim_items["keyword"] if i["id"] is not None}
+    st_ids = {i["id"] for i in dim_items["search_term"] if i["id"] is not None}
+    raw_kw_ids = {str((r["raw_json"] or {}).get("关键词") or "").strip() for r in raw_rows} - {""}
+    raw_st_ids = {str((r["raw_json"] or {}).get("搜索词") or "").strip() for r in raw_rows} - {""}
+    keyword_search_term_independence = (kw_ids == raw_kw_ids and st_ids == raw_st_ids)
+    entity_linkage_complete = any(
+        any(
+            t["objectKind"] == "product" and t["id"]
+            for rel in item.get("relations", [])
+            for t in rel.get("targets", [])
+        )
+        for item in dim_items["plan"]
+    ) if raw_rows else False
+    dimension_sum_parity = bool(
+        summary_spend is not None
+        and all(spend == raw_totals["spend_cents"] for spend in dim_spends.values())
+    )
+    checks = {
+        "totalSpendParity": total_spend_parity,
+        "nonSearchRetention": non_search_retention,
+        "keywordSearchTermIndependence": keyword_search_term_independence,
+        "entityLinkageComplete": entity_linkage_complete,
+        "dimensionSumParity": dimension_sum_parity,
+    }
+    return {
+        "ok": all(checks.values()),
+        "shopName": shop_name,
+        "startDate": start_date,
+        "endDate": end_date,
+        "checks": checks,
+        "summarySpendCents": summary_spend,
+        "dimensionSpendCents": dim_spends,
+        "nonSearchRowCount": len(non_search_rows),
+    }

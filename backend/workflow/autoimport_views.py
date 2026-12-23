@@ -13,13 +13,17 @@ requeue (方案.md §7 "接口").
 
 from __future__ import annotations
 
+import base64
+from datetime import date
 import hashlib
+import json
 
+from django.core.serializers.json import DjangoJSONEncoder
 from django.db import transaction
 from django.db.utils import Error as DjangoDatabaseError
-from django.views.decorators.http import require_POST
+from django.views.decorators.http import require_GET, require_POST
 
-from . import autoimport
+from . import autoimport, autoimport_daily_gap
 from .errors import WorkflowApiError
 from .revisions import revision_value
 from .views import _body, _error, _json, _principal
@@ -177,3 +181,139 @@ def requeue(request):
         return _replay_autoimport_write(request, principal, run)
     except Exception as error:
         return _error(error, "自动导入重新排队失败")
+
+
+@require_GET
+def trial_state(request):
+    try:
+        _principal(request, {"viewer", "analyst", "operator", "admin"})
+        if request.GET:
+            raise WorkflowApiError("此接口不接受查询参数", code="invalid_request", status=400)
+        return _json(autoimport.get_trial_state(), revision=revision_value())
+    except Exception as error:
+        return _error(error, "读取试用规则状态失败")
+
+
+@require_POST
+def pause_trial_today(request):
+    try:
+        principal = _principal(request, WRITE_ROLES)
+        payload = _body(request)
+        if set(payload) != {"ruleKey"}:
+            raise WorkflowApiError("pause-trial-today 请求字段无效", code="invalid_request", status=400)
+        rule_key = payload.get("ruleKey")
+        if not isinstance(rule_key, str) or not rule_key.strip():
+            raise WorkflowApiError("ruleKey 必须是字符串", code="invalid_request", status=400)
+
+        def run():
+            return autoimport.pause_trial_today(rule_key.strip()), 200
+
+        return _replay_autoimport_write(request, principal, run)
+    except Exception as error:
+        return _error(error, "暂停试用规则失败")
+
+
+def _optional_iso_date(payload: dict[str, object], key: str = "date") -> date | None:
+    if key not in payload or payload[key] is None:
+        return None
+    raw = payload[key]
+    if not isinstance(raw, str) or len(raw.strip()) != 10:
+        raise WorkflowApiError(f"{key} 必须是 YYYY-MM-DD 格式日期字符串", code="invalid_request", status=400)
+    try:
+        return date.fromisoformat(raw.strip())
+    except ValueError as error:
+        raise WorkflowApiError(f"{key} 日期无效", code="invalid_request", status=400) from error
+
+
+def _optional_bool(payload: dict[str, object], key: str, default: bool = False) -> bool:
+    if key not in payload or payload[key] is None:
+        return default
+    raw = payload[key]
+    if not isinstance(raw, bool):
+        raise WorkflowApiError(f"{key} 必须是布尔值", code="invalid_request", status=400)
+    return raw
+
+
+@require_POST
+def ops_checks_gap(request):
+    try:
+        principal = _principal(request, REQUEUE_ROLES)
+        payload = _body(request)
+        if set(payload) - {"date", "dryRun", "force"}:
+            raise WorkflowApiError("ops-checks/gap 请求字段无效", code="invalid_request", status=400)
+        check_date = _optional_iso_date(payload, "date")
+        dry_run = _optional_bool(payload, "dryRun", False)
+        force = _optional_bool(payload, "force", False)
+
+        def run():
+            res = autoimport_daily_gap.run_daily_gap_reconcile(
+                check_date=check_date,
+                dry_run=dry_run,
+                force=force,
+            )
+            return json.loads(json.dumps(res, cls=DjangoJSONEncoder)), 200
+
+        return _replay_autoimport_write(request, principal, run)
+    except Exception as error:
+        return _error(error, "每日自动导入对账失败")
+
+
+@require_POST
+def ops_checks_jackyun_links(request):
+    try:
+        principal = _principal(request, REQUEUE_ROLES)
+        payload = _body(request)
+        if set(payload) - {"date", "lookbackDays", "dryRun", "force"}:
+            raise WorkflowApiError("ops-checks/jackyun-links 请求字段无效", code="invalid_request", status=400)
+        check_date = _optional_iso_date(payload, "date")
+        dry_run = _optional_bool(payload, "dryRun", False)
+        force = _optional_bool(payload, "force", False)
+        lookback_days = 7
+        if "lookbackDays" in payload and payload["lookbackDays"] is not None:
+            raw_days = payload["lookbackDays"]
+            if type(raw_days) is not int or not (1 <= raw_days <= 90):
+                raise WorkflowApiError("lookbackDays 必须是 1 到 90 的整数", code="invalid_request", status=400)
+            lookback_days = raw_days
+
+        def run():
+            res = autoimport_daily_gap.run_jackyun_post_import_link_check(
+                check_date=check_date,
+                lookback_days=lookback_days,
+                dry_run=dry_run,
+                force=force,
+            )
+            return json.loads(json.dumps(res, cls=DjangoJSONEncoder)), 200
+
+        return _replay_autoimport_write(request, principal, run)
+    except Exception as error:
+        return _error(error, "吉客云跨表断链核查失败")
+
+
+@require_POST
+def reports_daily_sales(request):
+    try:
+        principal = _principal(request, REQUEUE_ROLES)
+        payload = _body(request)
+        if set(payload) - {"date", "dryRun", "force"}:
+            raise WorkflowApiError("reports/daily-sales 请求字段无效", code="invalid_request", status=400)
+        report_date = _optional_iso_date(payload, "date")
+        dry_run = _optional_bool(payload, "dryRun", False)
+        force = _optional_bool(payload, "force", False)
+
+        def run():
+            from . import daily_sales_report
+
+            res = daily_sales_report.run_daily_sales_report(
+                report_date=report_date,
+                dry_run=dry_run,
+                force=force,
+            )
+            out = dict(res)
+            raw_png = out.pop("png", None)
+            if isinstance(raw_png, (bytes, bytearray)) and raw_png:
+                out["pngBase64"] = base64.b64encode(bytes(raw_png)).decode("ascii")
+            return json.loads(json.dumps(out, cls=DjangoJSONEncoder)), 200
+
+        return _replay_autoimport_write(request, principal, run)
+    except Exception as error:
+        return _error(error, "生成销售额日报失败")

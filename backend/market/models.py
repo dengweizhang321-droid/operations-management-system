@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from decimal import Decimal
 import uuid
 
 from django.db import models
@@ -1086,3 +1087,50 @@ class MarketAnalysisOptionsState(models.Model):
 
     class Meta:
         db_table = "market_analysis_options_state"
+
+
+class MarketBenchmarkGroup(models.Model):
+    id = models.BigAutoField(primary_key=True)
+    name = models.CharField(max_length=120)
+    category = models.CharField(max_length=200)
+    scope = models.CharField(max_length=100, default="pop")
+    ranking_dimension = models.CharField(max_length=8, default="SKU")
+    price_band_filter = models.CharField(max_length=120, default="全部")
+    owner_email = models.CharField(max_length=320, default="")
+    sentinel_enabled = models.BooleanField(default=True)
+    rank_drop_threshold = models.PositiveIntegerField(default=10)
+    price_change_pct_threshold = models.DecimalField(max_digits=6, decimal_places=2, default=Decimal("10.00"))
+    gmv_change_pct_threshold = models.DecimalField(max_digits=6, decimal_places=2, default=Decimal("25.00"))
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "market_benchmark_groups"
+        constraints = [
+            models.UniqueConstraint(fields=["category", "name"], name="mkt_benchmark_group_uq"),
+        ]
+        indexes = [
+            models.Index(fields=["category", "sentinel_enabled"], name="mkt_bench_cat_sent_idx"),
+        ]
+
+
+class MarketBenchmarkMember(models.Model):
+    id = models.BigAutoField(primary_key=True)
+    group = models.ForeignKey(MarketBenchmarkGroup, on_delete=models.CASCADE, related_name="members")
+    sku_code = models.CharField(max_length=128)
+    role = models.CharField(max_length=16, default="competitor")
+    note = models.TextField(default="")
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "market_benchmark_members"
+        constraints = [
+            models.UniqueConstraint(fields=["group", "sku_code"], name="mkt_benchmark_member_uq"),
+            models.CheckConstraint(
+                condition=models.Q(role__in=["own", "competitor"]),
+                name="mkt_benchmark_member_role_ck",
+            ),
+        ]
+        indexes = [
+            models.Index(fields=["sku_code"], name="mkt_bench_member_sku_idx"),
+        ]

@@ -1,0 +1,24 @@
+本技能改编自 Anthropic 的 xlsx 技能（Agent Skill），原作以 Apache License 2.0 发布，许可全文见同目录 LICENSE.txt。
+改编日期：2026-12-08。以下是对原作的全部改动（Apache-2.0 第 4(b) 条）。
+
+SKILL.md —— 整篇用中文重写
+  · 触发描述改写；frontmatter 加 metadata.requires.bins（python3、soffice），只在 Agent 执行环境可用。
+  · 去掉桌面环境与本机假设：不再写「markitdown 已预装」（本环境没有）；交付物放本次的 out/（绝对路径），
+    data/ 与附件只读。
+  · 增加本系统的交付规矩：中文表头带单位、数字格式、涨红跌绿、首行冻结、合计口径、0 行先查参数。
+  · 增加与 deliverable-spec（交付物底线）技能的分工说明。
+  · 增加公式注入防护要求（数据值过 common.xlsx_safe.safe_cell）。
+  · 原「Financial models」的配色与美元格式惯例删去（红绿在这里表示涨跌，不能同时表示链接来源）；
+    只保留「可填格蓝字黄底、公式黑字」。
+  · 增加 soffice 缺失（会话环境版本旧）时的处理、xls / ods 转换命令。
+
+scripts/symbol_rows.py、scripts/office/soffice.py、scripts/office/symbol_fonts.py —— 与原作逐字节相同。
+
+scripts/recalc.py —— 只改了调起 LibreOffice 的方式
+  · 原作把文档作为命令行参数打开，再由宏操作 ThisComponent。Debian bookworm 的无图形版
+    LibreOffice（libreoffice-calc-nogui 7.4.7）以带视图方式打开任何文档都会崩溃（signal 6）。
+    改为由宏隐藏加载文档（路径经环境变量 RECALC_FILE 传入）、重算存盘后主动退出。
+    取值、写回、错误扫描等逻辑未动。
+
+未收录：scripts/office/validate.py、validators/、helpers/、schemas/（用于 docx / pptx 的结构校验；
+原作对 xlsx 不做 XSD 校验）。

@@ -5,8 +5,10 @@ import {
   getWorkflowBackendMode,
   WORKFLOW_AUTOIMPORT_CLAIM_PATH,
   WORKFLOW_AUTOIMPORT_HEARTBEAT_PATH,
+  WORKFLOW_AUTOIMPORT_PAUSE_TRIAL_TODAY_PATH,
   WORKFLOW_AUTOIMPORT_REPORT_PATH,
   WORKFLOW_AUTOIMPORT_REQUEUE_PATH,
+  WORKFLOW_AUTOIMPORT_TRIAL_STATE_PATH,
 } from "@/lib/django/workflow-service";
 import { PublicApiError, safeApiErrorResponse } from "@/lib/http/api-error";
 import { requireWorkflowJsonObject, workflowServiceResponse } from "@/lib/workflow/django-api";
@@ -38,10 +40,12 @@ const ACTIONS = {
   heartbeat: WORKFLOW_AUTOIMPORT_HEARTBEAT_PATH,
   report: WORKFLOW_AUTOIMPORT_REPORT_PATH,
   requeue: WORKFLOW_AUTOIMPORT_REQUEUE_PATH,
+  "pause-trial-today": WORKFLOW_AUTOIMPORT_PAUSE_TRIAL_TODAY_PATH,
 } as const;
 type Action = keyof typeof ACTIONS;
 
 const REQUEUE_ONLY_ROLES = ["admin"] as const;
+const READ_ROLES = ["viewer", "analyst", "operator", "admin"] as const;
 const WRITE_ROLES = ["operator", "admin"] as const;
 
 type RouteContext = { params: Promise<{ action: string }> };
@@ -51,6 +55,31 @@ function resolvePath(action: string): string {
     throw new PublicApiError(404, "not_found", "未知的自动导入任务动作。");
   }
   return ACTIONS[action as Action];
+}
+
+export async function GET(request: Request, context: RouteContext) {
+  try {
+    const { action } = await context.params;
+    if (action !== "trial-state") {
+      throw new PublicApiError(404, "not_found", "未知的自动导入只读接口。");
+    }
+    if (new URL(request.url).search) {
+      return Response.json({ error: "此接口不接受查询参数。" }, { status: 400, headers: { "cache-control": "no-store" } });
+    }
+    const principal = await requireAppPrincipal(READ_ROLES);
+    await getWorkflowBackendMode();
+    return workflowServiceResponse(
+      await createDjangoWorkflowService().requestJson<Record<string, unknown>>(
+        principal,
+        { method: "GET", path: WORKFLOW_AUTOIMPORT_TRIAL_STATE_PATH, service: "reader" },
+        { signal: request.signal },
+      ),
+    );
+  } catch (error) {
+    const authorizationResponse = authorizationErrorResponse(error);
+    if (authorizationResponse) return authorizationResponse;
+    return safeApiErrorResponse(error, "读取自动导入试用规则状态失败。");
+  }
 }
 
 export async function POST(request: Request, context: RouteContext) {

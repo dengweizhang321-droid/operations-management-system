@@ -1,0 +1,1166 @@
+"""Post-import financial reconciliation & XLSX workbook generation.
+
+Produces two auditable workbooks without relying on third-party XLSX libraries:
+1. 《月度财报 vs 吉客云逐店发货/换货/返点/单次退货差异表》
+2. 《自营对账 + 7 类物流单 + 扣款月返点核销表》
+"""
+from __future__ import annotations
+
+from collections import defaultdict
+from collections.abc import Sequence
+from datetime import date, timedelta
+from decimal import Decimal
+import base64
+import hashlib
+import hmac
+import io
+import json
+import math
+import os
+import re
+import time
+import unicodedata
+from typing import Any
+import urllib.request
+from urllib.parse import urlparse
+import zipfile
+from xml.sax.saxutils import escape
+
+from django.conf import settings
+from django.db import DatabaseError
+
+from .errors import FinanceApiError
+from .models import FinanceLine
+
+
+XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+SEVEN_LOGISTICS_BILL_TYPES: tuple[str, ...] = (
+    "运输转运费-中小件",
+    "运输转运费-大件",
+    "TC增值-中小件",
+    "运输费-大件配送",
+    "运输费-备件",
+    "仓储服务费-备件",
+    "收派服务费",
+)
+
+_INVALID_SHEET_CHARS_RE = re.compile(r"[\[\]:*?/\\]")
+
+
+def _safe_xml_text(value: object) -> str:
+    return re.sub(
+        r"[^\x09\x0a\x0d\x20-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]",
+        "",
+        "" if value is None else str(value),
+    )
+
+
+def _col_letter(col_idx_1based: int) -> str:
+    result = ""
+    num = col_idx_1based
+    while num > 0:
+        num, rem = divmod(num - 1, 26)
+        result = chr(65 + rem) + result
+    return result
+
+
+def _sanitize_sheet_name(name: str, seen: set[str]) -> str:
+    cleaned = _INVALID_SHEET_CHARS_RE.sub("_", _safe_xml_text(name)).strip() or "Sheet"
+    candidate = cleaned[:31]
+    idx = 2
+    while candidate in seen:
+        suffix = f"_{idx}"
+        candidate = f"{cleaned[: 31 - len(suffix)]}{suffix}"
+        idx += 1
+    seen.add(candidate)
+    return candidate
+
+
+def build_xlsx_workbook(sheets: Sequence[tuple[str, list[list[Any]]]]) -> bytes:
+    """Build a valid multi-sheet OpenXML XLSX workbook using Python stdlib only."""
+    if not sheets:
+        raise FinanceApiError("生成 XLSX 工作簿至少需要一个工作表")
+
+    seen_names: set[str] = set()
+    normalized_sheets = [(_sanitize_sheet_name(name, seen_names), rows) for name, rows in sheets]
+
+    def cell_xml(value: Any, *, header: bool, ref: str) -> str:
+        style = ' s="2"' if header else ' s="1"'
+        if isinstance(value, bool):
+            return f'<c r="{ref}" t="inlineStr"{style}><is><t xml:space="preserve">{"TRUE" if value else "FALSE"}</t></is></c>'
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and abs(value) < 10**15:
+            return f'<c r="{ref}" t="n"{style}><v>{value}</v></c>'
+        if isinstance(value, Decimal) and value.is_finite():
+            return f'<c r="{ref}" t="n"{style}><v>{format(value, "f")}</v></c>'
+        raw = _safe_xml_text(value)
+        if len(raw) > 32767:
+            raw = raw[:32767]
+        return f'<c r="{ref}" t="inlineStr"{style}><is><t xml:space="preserve">{escape(raw)}</t></is></c>'
+
+    def row_xml(row: Sequence[Any], row_idx_0: int) -> str:
+        is_header = row_idx_0 == 0
+        lines = 1
+        for col_idx, val in enumerate(row):
+            text_val = _safe_xml_text(val)
+            width = 24 if col_idx == 0 else 28
+            cell_lines = sum(
+                max(1, math.ceil(sum(2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in ln) / width))
+                for ln in text_val.split("\n")
+            )
+            lines = max(lines, cell_lines)
+        height = min(409, max(22, lines * 16 + 6))
+        cells = "".join(
+            cell_xml(val, header=is_header, ref=f"{_col_letter(col_idx + 1)}{row_idx_0 + 1}")
+            for col_idx, val in enumerate(row)
+        )
+        return f'<row r="{row_idx_0 + 1}" ht="{height}" customHeight="1">{cells}</row>'
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(
+            "[Content_Types].xml",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+            '<Default Extension="xml" ContentType="application/xml"/>'
+            '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+            + "".join(
+                f'<Override PartName="/xl/worksheets/sheet{i}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+                for i in range(1, len(normalized_sheets) + 1)
+            )
+            + '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>'
+            "</Types>",
+        )
+        zf.writestr(
+            "_rels/.rels",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>'
+            "</Relationships>",
+        )
+        zf.writestr(
+            "xl/workbook.xml",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+            'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+            "<bookViews><workbookView/></bookViews>"
+            "<sheets>"
+            + "".join(
+                f'<sheet name="{escape(sheet_name)}" sheetId="{idx}" r:id="rId{idx}"/>'
+                for idx, (sheet_name, _) in enumerate(normalized_sheets, 1)
+            )
+            + "</sheets></workbook>",
+        )
+        zf.writestr(
+            "xl/_rels/workbook.xml.rels",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            + "".join(
+                f'<Relationship Id="rId{idx}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet{idx}.xml"/>'
+                for idx in range(1, len(normalized_sheets) + 1)
+            )
+            + '<Relationship Id="rStyles" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>'
+            "</Relationships>",
+        )
+        zf.writestr(
+            "xl/styles.xml",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+            '<fonts count="2">'
+            '<font><sz val="11"/><name val="Microsoft YaHei"/></font>'
+            '<font><b/><sz val="11"/><color rgb="FF1F4D36"/><name val="Microsoft YaHei"/></font>'
+            "</fonts>"
+            '<fills count="3">'
+            '<fill><patternFill patternType="none"/></fill>'
+            '<fill><patternFill patternType="gray125"/></fill>'
+            '<fill><patternFill patternType="solid"><fgColor rgb="FFEDF5EF"/><bgColor indexed="64"/></patternFill></fill>'
+            "</fills>"
+            '<borders count="1"><border/></borders>'
+            '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>'
+            '<cellXfs count="3">'
+            '<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>'
+            '<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0" applyAlignment="1"><alignment vertical="top" wrapText="1"/></xf>'
+            '<xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" applyAlignment="1"><alignment vertical="top" wrapText="1"/></xf>'
+            "</cellXfs>"
+            '<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>'
+            "</styleSheet>",
+        )
+        for idx, (_, rows) in enumerate(normalized_sheets, 1):
+            max_cols = max((len(r) for r in rows), default=1)
+            cols_xml = "<cols>" + "".join(
+                f'<col min="{c}" max="{c}" width="{22 if c <= 3 else 18}" customWidth="1"/>'
+                for c in range(1, max_cols + 1)
+            ) + "</cols>"
+            sheet_data = "".join(row_xml(row, r_idx) for r_idx, row in enumerate(rows))
+            zf.writestr(
+                f"xl/worksheets/sheet{idx}.xml",
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+                '<sheetViews><sheetView workbookViewId="0">'
+                '<pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/>'
+                "</sheetView></sheetViews>"
+                f"{cols_xml}<sheetData>{sheet_data}</sheetData></worksheet>",
+            )
+    return buf.getvalue()
+
+
+def _cents_to_yuan_float(cents: int) -> float:
+    return float((Decimal(cents) / Decimal(100)).quantize(Decimal("0.01")))
+
+
+def _to_cents(value: Any, *, field_name: str = "amount") -> int:
+    if value is None:
+        return 0
+    if isinstance(value, bool):
+        raise FinanceApiError(f"{field_name} 不能为布尔值")
+    if isinstance(value, int):
+        return value
+    if isinstance(value, Decimal):
+        return int((value * 100).quantize(Decimal("1")))
+    if isinstance(value, str):
+        cleaned = value.strip().replace(",", "")
+        if not cleaned:
+            return 0
+        return int((Decimal(cleaned) * 100).quantize(Decimal("1")))
+    raise FinanceApiError(f"{field_name} 金额格式无效: {type(value).__name__}")
+
+
+def compute_erp_vs_finance_reconcile(
+    *,
+    shipped_cents: int,
+    kingdee_rebate_cents: int,
+    single_return_cents: int,
+    reported_net_cents: int,
+) -> tuple[int, int]:
+    """H04 formula: erp_net = shipped(incl. exchange) - kingdee_rebate(signed) - single_return(>=0); diff = erp_net - reported_net."""
+    if single_return_cents < 0:
+        raise FinanceApiError("单次退货扣减额必须为非负扣减额（正向扣减）")
+    erp_net = shipped_cents - kingdee_rebate_cents - single_return_cents
+    return erp_net, erp_net - reported_net_cents
+
+
+def _load_finance_shop_metrics(months: Sequence[str]) -> dict[tuple[str, str, str], dict[str, int]]:
+    rows = FinanceLine.objects.filter(
+        month__in=list(months),
+        scope_type="shop",
+    ).values("month", "group_name", "scope_name", "section", "metric_key", "subject_name", "amount_cents")
+
+    agg: dict[tuple[str, str, str], dict[str, int]] = defaultdict(
+        lambda: {
+            "gross_sales_cents": 0,
+            "return_amount_cents": 0,
+            "net_sales_cents": 0,
+            "kingdee_rebate_cents": 0,
+        }
+    )
+    for row in rows:
+        month = str(row["month"])
+        platform = str(row["group_name"] or "未分组").strip() or "未分组"
+        shop_name = str(row["scope_name"] or "").strip()
+        if not shop_name:
+            continue
+        bucket = agg[(month, platform, shop_name)]
+        amt = int(row["amount_cents"] or 0)
+        if row["section"] == "summary":
+            mkey = str(row["metric_key"] or "")
+            if mkey == "gross_sales":
+                bucket["gross_sales_cents"] += amt
+            elif mkey == "return_amount":
+                bucket["return_amount_cents"] += amt
+            elif mkey == "net_sales":
+                bucket["net_sales_cents"] += amt
+        elif row["section"] == "kingdee":
+            subj = str(row["subject_name"] or "")
+            if "返点" in subj or "返利" in subj:
+                bucket["kingdee_rebate_cents"] += amt
+    return agg
+
+
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _reader_base_url(env_var: str, default_url: str) -> str | None:
+    raw = (os.environ.get(env_var) or default_url).strip()
+    if not raw:
+        return None
+    parsed = urlparse(raw)
+    if parsed.scheme != "http" or (parsed.hostname or "").lower() not in _LOOPBACK_HOSTS:
+        return None
+    return raw.rstrip("/")
+
+
+def _internal_hmac_get_or_post(
+    base_url: str,
+    path: str,
+    *,
+    method: str = "POST",
+    query: str = "",
+    payload: dict[str, Any] | None = None,
+    timeout: float = 10.0,
+) -> dict[str, Any] | None:
+    secret = os.environ.get("TERUISI_DJANGO_INTERNAL_SECRET", "")
+    if len(secret.encode("utf-8")) < 32:
+        return None
+    body_bytes = (
+        json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8")
+        if payload is not None
+        else b""
+    )
+    req_id = f"fin-rec-{hashlib.sha256(f'{path}?{query}'.encode() + body_bytes).hexdigest()[:16]}"
+    stamp = str(int(time.time()))
+    encoded_principal = (
+        base64.urlsafe_b64encode(
+            json.dumps(
+                {
+                    "email": "finance-reconcile@teruisi.local",
+                    "displayName": "财务核销服务",
+                    "role": "admin",
+                    "scope": None,
+                },
+                ensure_ascii=False,
+                separators=(",", ":"),
+                sort_keys=True,
+            ).encode("utf-8")
+        )
+        .decode("ascii")
+        .rstrip("=")
+    )
+    sha = hashlib.sha256(body_bytes).hexdigest()
+    msg = "\n".join(["v1", stamp, req_id, method.upper(), path, query, sha, encoded_principal])
+    sig = hmac.new(secret.encode("utf-8"), msg.encode("utf-8"), hashlib.sha256).hexdigest()
+    headers = {
+        "Accept": "application/json",
+        "X-Teruisi-Timestamp": stamp,
+        "X-Teruisi-Request-Id": req_id,
+        "X-Teruisi-Content-SHA256": sha,
+        "X-Teruisi-Principal": encoded_principal,
+        "X-Teruisi-Signature": f"v1={sig}",
+    }
+    if payload is not None:
+        headers["Content-Type"] = "application/json"
+    url = f"{base_url}{path}{f'?{query}' if query else ''}"
+    req = urllib.request.Request(
+        url,
+        data=body_bytes if method.upper() == "POST" else None,
+        headers=headers,
+        method=method.upper(),
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read(4 * 1024 * 1024).decode("utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def _aggregate_sales_lines(raw_lines: Sequence[dict[str, Any]], month_set: set[str]) -> list[dict[str, Any]]:
+    grouped: dict[tuple[str, str, str], dict[str, int]] = defaultdict(
+        lambda: {"shipped_cents": 0, "exchange_cents": 0, "single_return_cents": 0}
+    )
+    for row in raw_lines:
+        bdate = row.get("business_date")
+        month_str = bdate.strftime("%Y-%m") if isinstance(bdate, date) else str(bdate or "")[:7]
+        if month_str not in month_set:
+            continue
+        platform = str(row.get("platform_key") or "未分组")
+        shop = str(row.get("shop_key") or "")
+        btype = str(row.get("business_type") or "")
+        amt = int(row.get("allocated_amount_cents") or 0)
+        entry = grouped[(month_str, platform, shop)]
+        if "退货" in btype or "退款" in btype or amt < 0:
+            entry["single_return_cents"] += abs(amt)
+        else:
+            entry["shipped_cents"] += amt
+            if "换货" in btype:
+                entry["exchange_cents"] += amt
+    return [
+        {
+            "month": m,
+            "platform": p,
+            "shopName": s,
+            "shippedAmountCents": v["shipped_cents"],
+            "exchangeAmountCents": v["exchange_cents"],
+            "singleReturnCents": v["single_return_cents"],
+        }
+        for (m, p, s), v in sorted(grouped.items())
+    ]
+
+
+def _fetch_sales_shop_rows_http(months: Sequence[str]) -> list[dict[str, Any]] | None:
+    base_url = _reader_base_url("TERUISI_DJANGO_SALES_READER_BASE_URL", "http://127.0.0.1:8001")
+    if not base_url:
+        return None
+    month_set = set(months)
+    if not month_set:
+        return []
+    min_month = min(month_set)
+    max_month = max(month_set)
+    year, mon = (int(x) for x in max_month.split("-"))
+    next_y, next_m = (year + 1, 1) if mon == 12 else (year, mon + 1)
+    start_date = f"{min_month}-01"
+    end_exclusive = f"{next_y:04d}-{next_m:02d}-01"
+    all_lines: list[dict[str, Any]] = []
+    cursor: str | None = None
+    for _ in range(50):
+        query_body: dict[str, Any] = {
+            "columns": ["business_date", "platform_key", "shop_key", "business_type", "allocated_amount_cents"],
+            "filters": [
+                {"field": "business_date", "op": "gte", "value": start_date},
+                {"field": "business_date", "op": "lt", "value": end_exclusive},
+                {"field": "is_business_row", "op": "eq", "value": True},
+                {"field": "is_net_sales_row", "op": "eq", "value": True},
+            ],
+            "pageSize": 100,
+        }
+        if cursor:
+            query_body["cursor"] = cursor
+        resp = _internal_hmac_get_or_post(
+            base_url,
+            "/api/ai/dataset-records",
+            method="POST",
+            payload={"dataset": "rows_sales_order_lines", "query": query_body},
+        )
+        if resp is None or not isinstance(resp.get("rows"), list):
+            return None if not all_lines else _aggregate_sales_lines(all_lines, month_set)
+        all_lines.extend(r for r in resp["rows"] if isinstance(r, dict))
+        cursor = resp.get("nextCursor")
+        if not resp.get("hasMore") or not cursor:
+            break
+    return _aggregate_sales_lines(all_lines, month_set)
+
+
+def _try_load_sales_shop_rows(months: Sequence[str]) -> list[dict[str, Any]] | None:
+    """Load SalesOrderLine shop aggregates via ORM in single-DB mode, or HMAC reader HTTP in split-role mode."""
+    month_set = set(months)
+    if not month_set:
+        return []
+    if getattr(settings, "DJANGO_PROCESS_ROLE", "development") == "finance_writer":
+        return _fetch_sales_shop_rows_http(months)
+    try:
+        from sales.models import SalesOrderLine
+    except Exception:
+        return _fetch_sales_shop_rows_http(months)
+
+    try:
+        min_month = min(month_set)
+        max_month = max(month_set)
+        year, mon = (int(x) for x in max_month.split("-"))
+        next_y, next_m = (year + 1, 1) if mon == 12 else (year, mon + 1)
+        start_date = f"{min_month}-01"
+        end_exclusive = f"{next_y:04d}-{next_m:02d}-01"
+        qs = list(
+            SalesOrderLine.objects.filter(
+                business_date__gte=start_date,
+                business_date__lt=end_exclusive,
+                is_business_row=True,
+                is_net_sales_row=True,
+            ).values("business_date", "platform_key", "shop_key", "business_type", "allocated_amount_cents")
+        )
+        return _aggregate_sales_lines(qs, month_set)
+    except DatabaseError:
+        return _fetch_sales_shop_rows_http(months)
+    except Exception:
+        return None
+
+
+def generate_finance_vs_erp_diff_workbook(
+    months: Sequence[str],
+    *,
+    erp_shop_rows: Sequence[dict[str, Any]] | None = None,
+    kingdee_rebates: Sequence[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Generate 《月度财报 vs 吉客云逐店发货/换货/返点/单次退货差异表》 (XLSX)."""
+    month_list = sorted({str(m).strip() for m in months if str(m).strip()})
+    if not month_list:
+        raise FinanceApiError("生成财报与吉客云差异表至少需要一个月份")
+
+    fin_metrics = _load_finance_shop_metrics(month_list)
+    erp_rows = list(erp_shop_rows) if erp_shop_rows is not None else (_try_load_sales_shop_rows(month_list) or [])
+
+    erp_by_key: dict[tuple[str, str, str], dict[str, int]] = {}
+    erp_by_month_shop: dict[tuple[str, str], dict[str, int]] = {}
+    for row in erp_rows:
+        m = str(row.get("month") or month_list[0]).strip()
+        platform = str(row.get("platform") or "").strip()
+        shop_name = str(row.get("shopName") or row.get("shop_name") or "").strip()
+        if not shop_name:
+            continue
+        shipped_cents = (
+            int(row["shippedAmountCents"])
+            if "shippedAmountCents" in row and row["shippedAmountCents"] is not None
+            else _to_cents(row.get("shippedYuan") or 0, field_name="shippedYuan")
+        )
+        exchange_cents = (
+            int(row["exchangeAmountCents"])
+            if "exchangeAmountCents" in row and row["exchangeAmountCents"] is not None
+            else _to_cents(row.get("exchangeYuan") or 0, field_name="exchangeYuan")
+        )
+        if "singleReturnCents" in row and row["singleReturnCents"] is not None:
+            single_return_cents = int(row["singleReturnCents"])
+        elif "returnAmountCents" in row and row["returnAmountCents"] is not None:
+            single_return_cents = abs(int(row["returnAmountCents"]))
+        else:
+            single_return_cents = _to_cents(row.get("singleReturnYuan") or 0, field_name="singleReturnYuan")
+        rebate_override = row.get("kingdeeRebateCents")
+        entry = {
+            "shipped_cents": shipped_cents,
+            "exchange_cents": exchange_cents,
+            "single_return_cents": single_return_cents,
+            "rebate_override_cents": int(rebate_override) if rebate_override is not None else None,
+        }
+        if platform:
+            erp_by_key[(m, platform, shop_name)] = entry
+        else:
+            erp_by_month_shop[(m, shop_name)] = entry
+
+    rebate_overrides: dict[tuple[str, str, str], int] = {}
+    for rrow in kingdee_rebates or []:
+        m = str(rrow.get("month") or month_list[0]).strip()
+        p = str(rrow.get("platform") or "未分组").strip()
+        s = str(rrow.get("shopName") or rrow.get("shop_name") or "").strip()
+        amt = (
+            int(rrow["rebateCents"])
+            if "rebateCents" in rrow and rrow["rebateCents"] is not None
+            else _to_cents(rrow.get("rebateYuan") or 0, field_name="rebateYuan")
+        )
+        rebate_overrides[(m, p, s)] = amt
+
+    all_keys = sorted(set(fin_metrics.keys()) | set(erp_by_key.keys()))
+    # Include unplatformed ERP rows not matched to finance
+    matched_ms = {(m, s) for (m, _, s) in all_keys}
+    for (m, s) in sorted(erp_by_month_shop.keys()):
+        if (m, s) not in matched_ms:
+            all_keys.append((m, "未分组", s))
+
+    detail_rows: list[list[Any]] = [
+        [
+            "月份",
+            "平台",
+            "店铺名称",
+            "财报_销售额(元)",
+            "财报_退货金额(元)",
+            "财报_实际销售金额(元)",
+            "吉客云_发货含换货(元)",
+            "吉客云_其中换货(元)",
+            "金蝶_返点带符号(元)",
+            "吉客云_单次退货扣减(元)",
+            "ERP口径折算净额(元)",
+            "差异_ERP减财报(元)",
+            "核对状态",
+        ]
+    ]
+
+    month_totals: dict[str, dict[str, int]] = defaultdict(
+        lambda: {
+            "reported_net_cents": 0,
+            "shipped_cents": 0,
+            "exchange_cents": 0,
+            "kingdee_rebate_cents": 0,
+            "single_return_cents": 0,
+            "erp_net_cents": 0,
+            "diff_cents": 0,
+            "shop_count": 0,
+            "mismatch_count": 0,
+            "missing_erp_count": 0,
+        }
+    )
+
+    records: list[dict[str, Any]] = []
+    for month, platform, shop_name in all_keys:
+        fin = fin_metrics.get((month, platform, shop_name), {})
+        erp = erp_by_key.get((month, platform, shop_name)) or erp_by_month_shop.get((month, shop_name))
+        gross_cents = int(fin.get("gross_sales_cents", 0))
+        fin_ret_cents = int(fin.get("return_amount_cents", 0))
+        reported_net_cents = int(fin.get("net_sales_cents", 0))
+
+        kingdee_rebate_cents = int(fin.get("kingdee_rebate_cents", 0))
+        if (month, platform, shop_name) in rebate_overrides:
+            kingdee_rebate_cents = rebate_overrides[(month, platform, shop_name)]
+        elif erp is not None and erp.get("rebate_override_cents") is not None:
+            kingdee_rebate_cents = int(erp["rebate_override_cents"])  # type: ignore[arg-type]
+
+        if erp is None:
+            shipped_cents = 0
+            exchange_cents = 0
+            single_return_cents = 0
+            erp_net_cents, diff_cents = compute_erp_vs_finance_reconcile(
+                shipped_cents=0,
+                kingdee_rebate_cents=kingdee_rebate_cents,
+                single_return_cents=0,
+                reported_net_cents=reported_net_cents,
+            )
+            status_label = "缺少吉客云数据"
+        else:
+            shipped_cents = int(erp["shipped_cents"])
+            exchange_cents = int(erp["exchange_cents"])
+            single_return_cents = int(erp["single_return_cents"])
+            erp_net_cents, diff_cents = compute_erp_vs_finance_reconcile(
+                shipped_cents=shipped_cents,
+                kingdee_rebate_cents=kingdee_rebate_cents,
+                single_return_cents=single_return_cents,
+                reported_net_cents=reported_net_cents,
+            )
+            status_label = "匹配" if diff_cents == 0 else "存在差异"
+
+        mt = month_totals[month]
+        mt["reported_net_cents"] += reported_net_cents
+        mt["shipped_cents"] += shipped_cents
+        mt["exchange_cents"] += exchange_cents
+        mt["kingdee_rebate_cents"] += kingdee_rebate_cents
+        mt["single_return_cents"] += single_return_cents
+        mt["erp_net_cents"] += erp_net_cents
+        mt["diff_cents"] += diff_cents
+        mt["shop_count"] += 1
+        if status_label == "存在差异":
+            mt["mismatch_count"] += 1
+        elif status_label == "缺少吉客云数据":
+            mt["missing_erp_count"] += 1
+
+        records.append({
+            "month": month,
+            "platform": platform,
+            "shopName": shop_name,
+            "grossSalesCents": gross_cents,
+            "returnAmountCents": fin_ret_cents,
+            "reportedNetSalesCents": reported_net_cents,
+            "shippedAmountCents": shipped_cents,
+            "exchangeAmountCents": exchange_cents,
+            "kingdeeRebateCents": kingdee_rebate_cents,
+            "singleReturnCents": single_return_cents,
+            "erpComputedNetCents": erp_net_cents,
+            "diffCents": diff_cents,
+            "status": status_label,
+        })
+        detail_rows.append([
+            month,
+            platform,
+            shop_name,
+            _cents_to_yuan_float(gross_cents),
+            _cents_to_yuan_float(fin_ret_cents),
+            _cents_to_yuan_float(reported_net_cents),
+            _cents_to_yuan_float(shipped_cents),
+            _cents_to_yuan_float(exchange_cents),
+            _cents_to_yuan_float(kingdee_rebate_cents),
+            _cents_to_yuan_float(single_return_cents),
+            _cents_to_yuan_float(erp_net_cents),
+            _cents_to_yuan_float(diff_cents),
+            status_label,
+        ])
+
+    summary_rows: list[list[Any]] = [
+        [
+            "月份",
+            "店铺数",
+            "差异店铺数",
+            "缺吉客云店铺数",
+            "财报实际销售合计(元)",
+            "吉客云发货含换货(元)",
+            "金蝶返点带符号(元)",
+            "单次退货扣减(元)",
+            "ERP折算净额合计(元)",
+            "净差异_ERP减财报(元)",
+            "口径说明",
+        ]
+    ]
+    for m in month_list:
+        mt = month_totals[m]
+        summary_rows.append([
+            m,
+            mt["shop_count"],
+            mt["mismatch_count"],
+            mt["missing_erp_count"],
+            _cents_to_yuan_float(mt["reported_net_cents"]),
+            _cents_to_yuan_float(mt["shipped_cents"]),
+            _cents_to_yuan_float(mt["kingdee_rebate_cents"]),
+            _cents_to_yuan_float(mt["single_return_cents"]),
+            _cents_to_yuan_float(mt["erp_net_cents"]),
+            _cents_to_yuan_float(mt["diff_cents"]),
+            "ERP折算净额 = 发货含换货 - 金蝶返点(保留正负号) - 单次退货扣减(正值); 差异 = ERP折算净额 - 财报实际销售金额",
+        ])
+
+    xlsx_bytes = build_xlsx_workbook([
+        ("逐店差异明细", detail_rows),
+        ("月度汇总与口径", summary_rows),
+    ])
+    label = month_list[0] if len(month_list) == 1 else f"{month_list[0]}_{month_list[-1]}"
+    return {
+        "fileName": f"月度财报vs吉客云逐店发货换货返点退货差异表_{label}.xlsx",
+        "mimeType": XLSX_MIME,
+        "sha256": hashlib.sha256(xlsx_bytes).hexdigest(),
+        "fileSizeBytes": len(xlsx_bytes),
+        "xlsxBytes": xlsx_bytes,
+        "months": month_list,
+        "summary": {m: dict(month_totals[m]) for m in month_list},
+        "rows": records,
+    }
+
+
+def is_tc_freight_doc(row: dict[str, Any]) -> bool:
+    """Strictly identify TC freight / logistics transfer bills (including VC AP code 44) so they are excluded from rebate calculation."""
+    for code_key in ("code", "feeCode", "subTypeCode", "docTypeCode", "subType", "docType", "rootType"):
+        if str(row.get(code_key) or "").strip() == "44":
+            return True
+    combined = " ".join(
+        str(row.get(k) or "")
+        for k in ("rootType", "subType", "docType", "feeType", "billType")
+    ).upper()
+    if "TC" in combined:
+        return True
+    for kw in ("运费", "转运费", "物流费", "物流服务"):
+        if kw in combined:
+            return True
+    return False
+
+
+def _extract_source_doc_date(row: dict[str, Any]) -> str:
+    for key in ("sourceDocDate", "source_doc_date", "bizDate", "docDate"):
+        raw = str(row.get(key) or "").strip()
+        if len(raw) >= 10 and re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw[:10]):
+            return raw[:10]
+    return ""
+
+
+def _extract_deduction_month(row: dict[str, Any]) -> str:
+    """Strictly resolve deduction / settlement attribution month WITHOUT falling back to source_doc_date."""
+    for key in ("deductionMonth", "deduction_month", "settleMonth", "settle_month"):
+        raw = str(row.get(key) or "").strip()
+        if re.fullmatch(r"\d{4}-\d{2}", raw):
+            return raw
+    for key in ("settleDoneAt", "settle_done_at", "payableAt", "payable_at", "applyDate", "apply_date"):
+        raw = str(row.get(key) or "").strip()
+        if len(raw) >= 7 and re.fullmatch(r"\d{4}-\d{2}", raw[:7]):
+            return raw[:7]
+    return "未归属扣款月"
+
+
+def _is_rebate_eligible_doc(row: dict[str, Any]) -> bool:
+    if is_tc_freight_doc(row):
+        return False
+    combined = " ".join(str(row.get(k) or "") for k in ("rootType", "subType", "docType"))
+    return any(kw in combined for kw in ("返点", "返利", "折扣", "补偿", "退货", "扣款"))
+
+
+def _dedupe_logistics_bills(rows: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    seen: set[str] = set()
+    out: list[dict[str, Any]] = []
+    for idx, row in enumerate(rows):
+        fee_id = str(row.get("feeId") or row.get("fee_id") or "").strip()
+        bill_no = str(row.get("billNo") or row.get("bill_no") or "").strip()
+        bill_type = str(row.get("billType") or row.get("bill_type") or "").strip()
+        biz_no = str(row.get("bizNo") or row.get("biz_no") or "").strip()
+        waybill_no = str(row.get("waybillNo") or row.get("waybill_no") or "").strip()
+        doc_no = str(row.get("docNo") or row.get("doc_no") or "").strip()
+        if fee_id:
+            dedupe_key = f"fee:{fee_id}"
+        elif bill_no or biz_no or waybill_no or doc_no:
+            dedupe_key = f"comp:{bill_type}|{bill_no}|{biz_no}|{waybill_no}|{doc_no}"
+        else:
+            dedupe_key = f"row:{idx}"
+        if dedupe_key in seen:
+            continue
+        seen.add(dedupe_key)
+        out.append(dict(row))
+    return out
+
+
+def _fetch_selfop_facts_http() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    base_url = _reader_base_url("TERUISI_DJANGO_INVENTORY_READER_BASE_URL", "http://127.0.0.1:8051")
+    if not base_url:
+        return [], []
+    recon_rows: list[dict[str, Any]] = []
+    bill_rows: list[dict[str, Any]] = []
+
+    for op, target in (("reconciliation", recon_rows), ("logistics_bills", bill_rows)):
+        for page in range(1, 21):
+            resp = _internal_hmac_get_or_post(
+                base_url,
+                "/api/inventory/jd-self-operated",
+                method="GET",
+                query=f"operation={op}&page={page}&pageSize=100",
+            )
+            data = resp.get("data") if isinstance(resp, dict) and isinstance(resp.get("data"), dict) else resp
+            if not isinstance(data, dict) or not isinstance(data.get("items"), list):
+                break
+            items = [item for item in data["items"] if isinstance(item, dict)]
+            target.extend(items)
+            total = int(data.get("total") or 0)
+            if not items or len(target) >= total or len(items) < 100:
+                break
+    return recon_rows, bill_rows
+
+
+def _try_load_selfop_facts() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    if getattr(settings, "DJANGO_PROCESS_ROLE", "development") == "finance_writer":
+        return _fetch_selfop_facts_http()
+    try:
+        from inventory.jd_logistics_models import JdLogisticsBatch, JdLogisticsFact
+    except Exception:
+        return _fetch_selfop_facts_http()
+    try:
+        recon_rows: list[dict[str, Any]] = []
+        recon_batch = (
+            JdLogisticsBatch.objects.filter(source_kind="self_operated_recon", status="imported")
+            .order_by("-scope_revision")
+            .first()
+        )
+        if recon_batch is not None:
+            recon_rows = list(
+                JdLogisticsFact.objects.filter(batch=recon_batch, source_kind="self_operated_recon")
+                .values_list("data", flat=True)[:30_000]
+            )
+        bill_rows: list[dict[str, Any]] = []
+        bill_batches = list(
+            JdLogisticsBatch.objects.filter(
+                source_kind="self_operated_logistics_bill", status="imported"
+            ).order_by("-scope_revision")[:20]
+        )
+        if bill_batches:
+            bill_rows = list(
+                JdLogisticsFact.objects.filter(
+                    batch__in=bill_batches, source_kind="self_operated_logistics_bill"
+                ).values_list("data", flat=True)[:50_000]
+            )
+        return recon_rows, bill_rows
+    except DatabaseError:
+        return _fetch_selfop_facts_http()
+    except Exception:
+        return [], []
+
+
+def generate_selfop_rebate_reconciliation_workbook(
+    *,
+    selfop_recon_rows: Sequence[dict[str, Any]] | None = None,
+    logistics_bill_rows: Sequence[dict[str, Any]] | None = None,
+    target_months: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """Generate 《自营对账 + 7 类物流单 + 扣款月返点核销表》 (XLSX).
+
+    Enforces:
+    - Strict separation between `source_doc_date` (single document occurrence date) and `deduction_month`.
+    - Cross-month attribution tracking (`is_cross_month = source_doc_month != deduction_month`).
+    - Strict exclusion of TC freight (`is_tc_freight_doc`) from rebate calculation.
+    - Full coverage of the 7 JD self-operated logistics bill categories with dedupe.
+    """
+    if selfop_recon_rows is None or logistics_bill_rows is None:
+        auto_recon, auto_bills = _try_load_selfop_facts()
+        recon_rows = list(selfop_recon_rows) if selfop_recon_rows is not None else auto_recon
+        bill_rows = list(logistics_bill_rows) if logistics_bill_rows is not None else auto_bills
+    else:
+        recon_rows = list(selfop_recon_rows)
+        bill_rows = list(logistics_bill_rows)
+
+    deduped_bills = _dedupe_logistics_bills(bill_rows)
+    allowed_months = {str(m).strip() for m in (target_months or []) if str(m).strip()} or None
+
+    summary_buckets: dict[tuple[str, str], dict[str, int]] = defaultdict(
+        lambda: {
+            "doc_count": 0,
+            "total_doc_cents": 0,
+            "rebate_eligible_cents": 0,
+            "cross_month_rebate_cents": 0,
+            "same_month_rebate_cents": 0,
+            "tc_freight_cents": 0,
+            "tc_freight_count": 0,
+            "unverified_count": 0,
+        }
+    )
+
+    detail_rows: list[list[Any]] = [
+        [
+            "单据编号",
+            "店铺",
+            "单据类型",
+            "子类型",
+            "采购单号",
+            "结算单号",
+            "单据日期(source_doc_date)",
+            "单据所属月",
+            "扣款月(deduction_month)",
+            "是否跨月",
+            "是否TC运费(剔除返点)",
+            "是否计入返点",
+            "带符号金额(元)",
+            "结算状态",
+            "核销状态",
+        ]
+    ]
+
+    normalized_docs: list[dict[str, Any]] = []
+    for row in recon_rows:
+        source_doc_date = _extract_source_doc_date(row)
+        source_doc_month = source_doc_date[:7] if source_doc_date else ""
+        deduction_month = _extract_deduction_month(row)
+        if allowed_months is not None and deduction_month not in allowed_months:
+            continue
+        shop_name = str(row.get("shopName") or row.get("shop") or row.get("departmentName") or "京东自营").strip() or "京东自营"
+        amt_cents = (
+            int(row["amountCents"])
+            if "amountCents" in row and row["amountCents"] is not None
+            else _to_cents(row.get("amount") or 0, field_name="amount")
+        )
+        tc_excluded = is_tc_freight_doc(row)
+        rebate_eligible = _is_rebate_eligible_doc(row)
+        is_cross_month = bool(source_doc_month and deduction_month != "未归属扣款月" and source_doc_month != deduction_month)
+
+        b = summary_buckets[(deduction_month, shop_name)]
+        b["doc_count"] += 1
+        b["total_doc_cents"] += amt_cents
+        if tc_excluded:
+            b["tc_freight_cents"] += amt_cents
+            b["tc_freight_count"] += 1
+        elif rebate_eligible:
+            b["rebate_eligible_cents"] += amt_cents
+            if is_cross_month:
+                b["cross_month_rebate_cents"] += amt_cents
+            else:
+                b["same_month_rebate_cents"] += amt_cents
+
+        settle_state = str(row.get("settlementState") or row.get("settleStatus") or "")
+        verify_state = str(row.get("verifyStatus") or row.get("writeoffStatus") or "")
+        if "未" in settle_state or "未" in verify_state:
+            b["unverified_count"] += 1
+
+        doc_record = {
+            "docNo": str(row.get("docCode") or row.get("docId") or row.get("docNo") or ""),
+            "shopName": shop_name,
+            "rootType": str(row.get("rootType") or row.get("docType") or ""),
+            "subType": str(row.get("subType") or row.get("docSubtype") or ""),
+            "purchaseNumber": str(row.get("purchaseNumber") or row.get("poNo") or ""),
+            "settlementId": str(row.get("settlementId") or row.get("settleNo") or ""),
+            "sourceDocDate": source_doc_date,
+            "sourceDocMonth": source_doc_month,
+            "deductionMonth": deduction_month,
+            "isCrossMonth": is_cross_month,
+            "tcFreightExcluded": tc_excluded,
+            "rebateEligible": rebate_eligible,
+            "amountCents": amt_cents,
+            "settlementState": settle_state,
+            "verifyStatus": verify_state,
+        }
+        normalized_docs.append(doc_record)
+        detail_rows.append([
+            doc_record["docNo"],
+            shop_name,
+            doc_record["rootType"],
+            doc_record["subType"],
+            doc_record["purchaseNumber"],
+            doc_record["settlementId"],
+            source_doc_date or "—",
+            source_doc_month or "—",
+            deduction_month,
+            "是(跨月)" if is_cross_month else "否(同月)",
+            "是(已剔除)" if tc_excluded else "否",
+            "是" if rebate_eligible else "否",
+            _cents_to_yuan_float(amt_cents),
+            settle_state,
+            verify_state,
+        ])
+
+    # Aggregate 7 logistics bill types by (deduction_month, shop) and overall
+    logistics_by_type: dict[str, dict[str, int]] = {
+        btype: {"count": 0, "original_cents": 0, "discount_cents": 0, "adjust_cents": 0, "settle_cents": 0}
+        for btype in SEVEN_LOGISTICS_BILL_TYPES
+    }
+    logistics_by_month_shop: dict[tuple[str, str], int] = defaultdict(int)
+    logistics_detail_rows: list[list[Any]] = [
+        [
+            "账单类型",
+            "店铺",
+            "业务日期",
+            "扣款归属月",
+            "计费编号",
+            "业务单号",
+            "运单号",
+            "原始金额(元)",
+            "折扣金额(元)",
+            "调账金额(元)",
+            "结算金额(元)",
+        ]
+    ]
+
+    for bill in deduped_bills:
+        btype = str(bill.get("billType") or bill.get("bill_type") or "其他物流单").strip() or "其他物流单"
+        shop_name = str(bill.get("shopName") or bill.get("shop") or "京东自营").strip() or "京东自营"
+        biz_date = str(bill.get("bizDate") or bill.get("biz_date") or "").strip()[:10]
+        deduct_month = str(bill.get("deductionMonth") or bill.get("deduction_month") or "").strip()
+        if not re.fullmatch(r"\d{4}-\d{2}", deduct_month):
+            period_end = str(bill.get("periodEnd") or bill.get("period_end") or "").strip()
+            deduct_month = period_end[:7] if len(period_end) >= 7 and re.fullmatch(r"\d{4}-\d{2}", period_end[:7]) else (biz_date[:7] if len(biz_date) >= 7 else "未归属扣款月")
+        if allowed_months is not None and deduct_month not in allowed_months:
+            continue
+
+        orig_c = int(bill["originalAmountCents"]) if bill.get("originalAmountCents") is not None else _to_cents(bill.get("originalAmount") or 0)
+        disc_c = int(bill["discountAmountCents"]) if bill.get("discountAmountCents") is not None else _to_cents(bill.get("discountAmount") or 0)
+        adj_c = int(bill["adjustAmountCents"]) if bill.get("adjustAmountCents") is not None else _to_cents(bill.get("adjustAmount") or 0)
+        settle_c = int(bill["settleAmountCents"]) if bill.get("settleAmountCents") is not None else _to_cents(bill.get("settleAmount") or 0)
+
+        t_bucket = logistics_by_type.setdefault(
+            btype,
+            {"count": 0, "original_cents": 0, "discount_cents": 0, "adjust_cents": 0, "settle_cents": 0},
+        )
+        t_bucket["count"] += 1
+        t_bucket["original_cents"] += orig_c
+        t_bucket["discount_cents"] += disc_c
+        t_bucket["adjust_cents"] += adj_c
+        t_bucket["settle_cents"] += settle_c
+        logistics_by_month_shop[(deduct_month, shop_name)] += settle_c
+
+        # Ensure (deduct_month, shop_name) appears in summary even if only logistics bills exist
+        _ = summary_buckets[(deduct_month, shop_name)]
+
+        logistics_detail_rows.append([
+            btype,
+            shop_name,
+            biz_date or "—",
+            deduct_month,
+            str(bill.get("feeId") or bill.get("fee_id") or ""),
+            str(bill.get("bizNo") or bill.get("biz_no") or ""),
+            str(bill.get("waybillNo") or bill.get("waybill_no") or ""),
+            _cents_to_yuan_float(orig_c),
+            _cents_to_yuan_float(disc_c),
+            _cents_to_yuan_float(adj_c),
+            _cents_to_yuan_float(settle_c),
+        ])
+
+    summary_rows: list[list[Any]] = [
+        [
+            "扣款月(deduction_month)",
+            "店铺",
+            "对账单据数",
+            "对账单据总净额(元)",
+            "返点核销合格净额_不含TC运费(元)",
+            "其中跨月单据返点净额(元)",
+            "其中同月单据返点净额(元)",
+            "TC运费金额_已剔除不计返点(元)",
+            "7类物流单结算净额(元)",
+            "未核销/未结算单据数",
+            "核销状态",
+        ]
+    ]
+    summary_records: list[dict[str, Any]] = []
+    for (deduct_month, shop_name) in sorted(summary_buckets.keys()):
+        b = summary_buckets[(deduct_month, shop_name)]
+        log_cents = logistics_by_month_shop.get((deduct_month, shop_name), 0)
+        status_label = "已全部核销" if b["unverified_count"] == 0 and b["doc_count"] > 0 else ("待核销" if b["unverified_count"] > 0 else "仅物流单")
+        summary_records.append({
+            "deductionMonth": deduct_month,
+            "shopName": shop_name,
+            "docCount": b["doc_count"],
+            "totalDocCents": b["total_doc_cents"],
+            "rebateEligibleCents": b["rebate_eligible_cents"],
+            "crossMonthRebateCents": b["cross_month_rebate_cents"],
+            "sameMonthRebateCents": b["same_month_rebate_cents"],
+            "tcFreightCents": b["tc_freight_cents"],
+            "tcFreightCount": b["tc_freight_count"],
+            "logisticsSettleCents": log_cents,
+            "unverifiedCount": b["unverified_count"],
+            "status": status_label,
+        })
+        summary_rows.append([
+            deduct_month,
+            shop_name,
+            b["doc_count"],
+            _cents_to_yuan_float(b["total_doc_cents"]),
+            _cents_to_yuan_float(b["rebate_eligible_cents"]),
+            _cents_to_yuan_float(b["cross_month_rebate_cents"]),
+            _cents_to_yuan_float(b["same_month_rebate_cents"]),
+            _cents_to_yuan_float(b["tc_freight_cents"]),
+            _cents_to_yuan_float(log_cents),
+            b["unverified_count"],
+            status_label,
+        ])
+
+    logistics_summary_rows: list[list[Any]] = [
+        ["物流账单类型", "笔数", "原始金额(元)", "折扣金额(元)", "调账金额(元)", "结算金额(元)"]
+    ]
+    logistics_summary_records: list[dict[str, Any]] = []
+    for btype in [*SEVEN_LOGISTICS_BILL_TYPES, *sorted(set(logistics_by_type) - set(SEVEN_LOGISTICS_BILL_TYPES))]:
+        tb = logistics_by_type[btype]
+        logistics_summary_records.append({
+            "billType": btype,
+            "count": tb["count"],
+            "originalCents": tb["original_cents"],
+            "discountCents": tb["discount_cents"],
+            "adjustCents": tb["adjust_cents"],
+            "settleCents": tb["settle_cents"],
+        })
+        logistics_summary_rows.append([
+            btype,
+            tb["count"],
+            _cents_to_yuan_float(tb["original_cents"]),
+            _cents_to_yuan_float(tb["discount_cents"]),
+            _cents_to_yuan_float(tb["adjust_cents"]),
+            _cents_to_yuan_float(tb["settle_cents"]),
+        ])
+
+    xlsx_bytes = build_xlsx_workbook([
+        ("扣款月返点核销汇总", summary_rows),
+        ("自营对账明细_单据日vs扣款月", detail_rows),
+        ("7类物流单汇总", logistics_summary_rows),
+        ("7类物流单明细", logistics_detail_rows),
+    ])
+    months_seen = sorted({r["deductionMonth"] for r in summary_records if r["deductionMonth"] != "未归属扣款月"})
+    label = months_seen[0] if len(months_seen) == 1 else (f"{months_seen[0]}_{months_seen[-1]}" if months_seen else "all")
+    return {
+        "fileName": f"自营对账_7类物流单_扣款月返点核销表_{label}.xlsx",
+        "mimeType": XLSX_MIME,
+        "sha256": hashlib.sha256(xlsx_bytes).hexdigest(),
+        "fileSizeBytes": len(xlsx_bytes),
+        "xlsxBytes": xlsx_bytes,
+        "deductionMonths": months_seen,
+        "summary": summary_records,
+        "docs": normalized_docs,
+        "logisticsByType": logistics_summary_records,
+    }
+
+
+def generate_post_import_reconciliations(
+    months: Sequence[str],
+    *,
+    erp_shop_rows: Sequence[dict[str, Any]] | None = None,
+    kingdee_rebates: Sequence[dict[str, Any]] | None = None,
+    selfop_recon_rows: Sequence[dict[str, Any]] | None = None,
+    logistics_bill_rows: Sequence[dict[str, Any]] | None = None,
+    include_base64: bool = True,
+) -> dict[str, Any]:
+    """Generate both post-import reconciliation XLSX workbooks and return bounded metadata (+ optional base64)."""
+    import base64
+
+    fin_vs_erp = generate_finance_vs_erp_diff_workbook(
+        months,
+        erp_shop_rows=erp_shop_rows,
+        kingdee_rebates=kingdee_rebates,
+    )
+    selfop_rebate = generate_selfop_rebate_reconciliation_workbook(
+        selfop_recon_rows=selfop_recon_rows,
+        logistics_bill_rows=logistics_bill_rows,
+    )
+
+    def _pack(doc: dict[str, Any]) -> dict[str, Any]:
+        raw: bytes = doc["xlsxBytes"]
+        out = {
+            "fileName": doc["fileName"],
+            "mimeType": doc["mimeType"],
+            "sha256": doc["sha256"],
+            "fileSizeBytes": doc["fileSizeBytes"],
+        }
+        if include_base64:
+            out["contentBase64"] = base64.b64encode(raw).decode("ascii")
+        return out
+
+    return {
+        "financeVsErpDiff": {
+            **_pack(fin_vs_erp),
+            "months": fin_vs_erp["months"],
+            "summary": fin_vs_erp["summary"],
+            "rowCount": len(fin_vs_erp["rows"]),
+        },
+        "selfopRebateReconciliation": {
+            **_pack(selfop_rebate),
+            "deductionMonths": selfop_rebate["deductionMonths"],
+            "summary": selfop_rebate["summary"],
+            "docCount": len(selfop_rebate["docs"]),
+            "logisticsTypeCount": len(selfop_rebate["logisticsByType"]),
+        },
+    }
