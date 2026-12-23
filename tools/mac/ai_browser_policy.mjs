@@ -40,6 +40,7 @@ export function isInternalHost(hostname, options) {
     const embedded = (hi, lo) => v4Internal([hi >> 8, hi & 255, lo >> 8, lo & 255]);
     const zeros = (from, to) => g.slice(from, to).every((x) => x === 0);
     if (zeros(0, 5) && g[5] === 0xffff) return embedded(g[6], g[7]); // IPv4-mapped
+    if (zeros(0, 4) && g[4] === 0xffff && g[5] === 0) return embedded(g[6], g[7]); // IPv4-translated (::ffff:0:a.b.c.d)
     if (g[0] === 0x64 && g[1] === 0xff9b && zeros(2, 6)) return embedded(g[6], g[7]); // NAT64
     if ((g[0] & 0xe000) !== 0x2000) return true; // only global unicast is public
     if (g[0] === 0x2001 && g[1] === 0x0db8) return true;

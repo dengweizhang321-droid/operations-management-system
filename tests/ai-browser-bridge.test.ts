@@ -57,6 +57,18 @@ describe("AI browser rules", () => {
     assert.equal(hasInternalAddress([{ address: "::1" }]), true);
   });
 
+  it("judges IPv4-translated addresses by the embedded IPv4 address", async () => {
+    const { hasInternalAddress, isInternalHost } = await loadPolicy();
+    assert.equal(hasInternalAddress([{ address: "198.18.4.231" }, { address: "::ffff:0:c612:4e7" }]), false);
+    for (const address of ["::ffff:0:7f00:1", "::ffff:0:c0a8:101", "::ffff:0:a00:1"]) {
+      assert.equal(hasInternalAddress([{ address }]), true, address);
+      assert.equal(hasInternalAddress([{ address: "198.18.4.231" }, { address }]), true, address);
+    }
+    for (const url of ["http://[::ffff:0:c612:4e7]/", "http://[::ffff:0:127.0.0.1]/"]) {
+      assert.equal(isInternalHost(new URL(url).hostname), true, url);
+    }
+  });
+
   it("blocks back-ends by suffix and leaves public pages and lookalikes open", async () => {
     const { isBlockedDocumentHost } = await loadPolicy();
     for (const host of ["shop.jd.com", "passport.shop.jd.com", "PASSPORT.JDL.COM.", "myseller.taobao.com", "one.alimama.com",
