@@ -5,7 +5,7 @@ import { useAiPageDetails } from "./ai-page-context-provider";
 import { useCallback, useEffect, useRef, useState } from "react";
 import InventoryFilterBar, { type InventorySharedFilters } from "./inventory-filter-bar";
 import { formatCount, formatRate, useDebouncedValue } from "./module-view-shared";
-import type { GuangdongCategoryRules, GuangdongIdentity, GuangdongItem, GuangdongMonitor, GuangdongPreview, GuangdongWatchInputRow, GuangdongWatchRow } from "@/lib/inventory/guangdong-contract";
+import type { GuangdongCategoryRules, GuangdongIdentity, GuangdongItem, GuangdongMonitor, GuangdongPreview, GuangdongSelfOperated, GuangdongWatchInputRow, GuangdongWatchRow } from "@/lib/inventory/guangdong-contract";
 import styles from "./inventory-guangdong.module.css";
 
 import { StableReadContent } from "./ui/stable-read-content";
@@ -19,6 +19,14 @@ type Cycles = { version: string; items: Array<{ supplier: string; leadDays: numb
 const numberText = (value: number | null) => value === null ? "—" : formatCount(value);
 const daysText = (value: number | null) => value === null ? "—" : `${value.toFixed(1)} 天`;
 const riskOptions = [["no_stock", "无库存可用"], ["urgent", "紧急补货"], ["warning", "补货预警"], ["unknown", "积压风险"], ["stale", "低周转"], ["healthy", "库存健康"]] as const;
+
+function selfOperatedHint(value: GuangdongSelfOperated | undefined) {
+  const caliber = "京东自营库存为自营仓可用库存，在途为采购未到货，出库为自营仓近 7 / 14 / 30 日出库。广东仓发往自营的补货已计入广东仓出库，所以自营不计入汇总，也不参与风险判定。";
+  if (!value?.businessDate) return `${caliber}目前没有可用的自营报表。`;
+  if (!value.mappingDate) return `${caliber}吉客云网店商品对应表暂不可用，自营数据未能对应到型号。`;
+  const unmatched = value.unmatchedSkus.slice(0, 5).map((row) => `${row.goodsCode}（库存 ${numberText(row.selfOperatedStockQuantity)}，30 日出库 ${numberText(row.selfOperatedOutbound30dQuantity)}）`).join("、");
+  return `${caliber}自营共 ${value.skuCount} 个商品，${value.linkedSkuCount} 个对应到本清单型号${value.unmatchedSkuCount ? `；${value.unmatchedSkuCount} 个在吉客云网店商品中未匹配货品编码：${unmatched}${value.unmatchedSkuCount > 5 ? " 等" : ""}，在吉客云完成匹配后自动显示。` : "。"}`;
+}
 
 async function jsonRequest<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(BASE + path, { cache: "no-store", ...init });
@@ -203,7 +211,7 @@ export default function GuangdongInventoryView({ identity, canManage, filters, o
   });
 
   return <div className={styles.root}>
-    <section className="inventory-sync-bar"><div><h2>广东入仓库存监控</h2><p>库存快照 {data?.sync.inventoryAsOf ?? "—"} · 库龄快照 {data?.sync.inventoryAgeAsOf ?? "—"} · 销售截至 {data?.sync.salesThrough ?? "—"} · 固定仓库：广东仓</p></div><div className={styles.actions}>
+    <section className="inventory-sync-bar"><div><h2>广东入仓库存监控</h2><p>库存快照 {data?.sync.inventoryAsOf ?? "—"} · 库龄快照 {data?.sync.inventoryAgeAsOf ?? "—"} · 销售截至 {data?.sync.salesThrough ?? "—"} · 京东自营截至 {data?.selfOperated?.businessDate ?? "—"} · 固定仓库：广东仓</p></div><div className={styles.actions}>
       <button className="row-action" disabled={busy || loading} onClick={() => { setRetrySection(undefined); setRefresh((value) => value + 1); }}>刷新</button>
       <HoverTip content="维护纳入广东仓监控的货品清单，支持搜索添加、Excel 导入及批量粘贴（支持吉客云编码或吉客云名称）">
         <button className="secondary-button" disabled={busy} onClick={() => openPanel("watchlist")}>监控清单</button>
@@ -323,7 +331,7 @@ export default function GuangdongInventoryView({ identity, canManage, filters, o
             <div className={styles.editorActions}><button className="primary-button" disabled={busy}>保存</button><small>周期留空继承供应商设置；负责人留空继承最新未取消备货计划；风险与原因都留空时恢复系统判定。</small></div>
           </form>
         </section>}
-        <section hidden={!dataState?.detail} style={dataState?.detail ? undefined : { display: "none" }} className="panel table-panel"><div className="table-toolbar"><h3>广东入仓型号明细</h3><span>{data.pagination.total} 条 · 第 {page} / {Math.max(1, data.pagination.totalPages)} 页</span></div><div className="data-table-wrap" aria-busy={loading}><table className={`data-table ${styles.detailTable}`}><thead><tr>{["商品", "规格编码", "供应商", "运营负责人", "采购负责人", "库存 / 在途", "7 / 15 / 30日出库", "销售周转 / 库龄", "天猫仓总库存 / 7·15·30日销量", "京东仓总库存 / 7·15·30日销量", "库存 / 在途汇总", "销量汇总 7 / 15 / 30日", "生产周期 / 安全天数", "建议下单", "备货数量 / 下单剩余库存", "风险及原因", "创建备货计划", "操作"].map((title) => <th key={title}>{title}</th>)}</tr></thead><tbody>{data.items.map((item) => <tr key={item.productCode}>
+        <section hidden={!dataState?.detail} style={dataState?.detail ? undefined : { display: "none" }} className="panel table-panel"><div className="table-toolbar"><div className="title-with-hint"><h3>广东入仓型号明细</h3><HintBadge content={selfOperatedHint(data.selfOperated)} label="京东自营数据说明" /></div><span>{data.pagination.total} 条 · 第 {page} / {Math.max(1, data.pagination.totalPages)} 页</span></div><div className="data-table-wrap" aria-busy={loading}><table className={`data-table ${styles.detailTable}`}><thead><tr>{["商品", "规格编码", "供应商", "运营负责人", "采购负责人", "库存 / 在途", "7 / 15 / 30日出库", "销售周转 / 库龄", "天猫仓总库存 / 7·15·30日销量", "京东仓总库存 / 7·15·30日销量", "京东自营库存 / 在途 / 7·14·30日出库", "库存 / 在途汇总", "销量汇总 7 / 15 / 30日", "生产周期 / 安全天数", "建议下单", "备货数量 / 下单剩余库存", "风险及原因", "创建备货计划", "操作"].map((title) => <th key={title}>{title}</th>)}</tr></thead><tbody>{data.items.map((item) => <tr key={item.productCode}>
           <td><strong>{item.productName}</strong></td>
           <td><strong>{item.productCode}</strong><small className="cell-note">{item.specification || "无规格"}</small></td>
           <td>{item.supplier}<small className="cell-note">{item.supplierSource}</small></td>
@@ -334,7 +342,8 @@ export default function GuangdongInventoryView({ identity, canManage, filters, o
           <td>{daysText(item.turnoverDays)}<small className="cell-note">库龄 {numberText(item.inventoryAgeDays)} 天</small></td>
           <td>{numberText(item.tmallStockQuantity)}<small className="cell-note">销量 {numberText(item.tmallOutbound7dQuantity)} / {numberText(item.tmallOutbound15dQuantity)} / {numberText(item.tmallOutbound30dQuantity)}</small></td>
           <td>{numberText(item.jdStockQuantity)}<small className="cell-note">销量 {numberText(item.jdOutbound7dQuantity)} / {numberText(item.jdOutbound15dQuantity)} / {numberText(item.jdOutbound30dQuantity)}</small></td>
-          <td title="计入库存的全部仓库可用库存与在途合计">{numberText(item.allStockQuantity ?? null)}<small className="cell-note">在途 {numberText(item.allInTransitQuantity ?? null)}</small></td>
+          <td title={(item.selfOperatedSkus ?? []).length ? `京东自营商品 ${(item.selfOperatedSkus ?? []).join("、")}` : "最新自营报表中没有对应该型号的商品"}>{numberText(item.selfOperatedStockQuantity ?? null)}<small className="cell-note">在途 {numberText(item.selfOperatedInTransitQuantity ?? null)}</small><small className="cell-note">出库 {numberText(item.selfOperatedOutbound7dQuantity ?? null)} / {numberText(item.selfOperatedOutbound14dQuantity ?? null)} / {numberText(item.selfOperatedOutbound30dQuantity ?? null)}</small></td>
+          <td title="计入库存的全部仓库可用库存与在途合计，不含京东自营">{numberText(item.allStockQuantity ?? null)}<small className="cell-note">在途 {numberText(item.allInTransitQuantity ?? null)}</small></td>
           <td title="全部仓库正向出库合计，不含刷刷仓">{numberText(item.allOutbound7dQuantity)} / {numberText(item.allOutbound15dQuantity)} / {numberText(item.allOutbound30dQuantity)}</td>
           <td>{item.leadDays === null ? "待设置" : `${item.leadDays} 天`}<small className="cell-note">安全 {item.bufferDays} 天 · {item.cycleSource}</small></td>
           <td>{item.latestOrderDate ?? "—"}</td>
@@ -342,7 +351,7 @@ export default function GuangdongInventoryView({ identity, canManage, filters, o
           <td className={styles.reason}><strong>{item.riskLabel}</strong><small className="cell-note">{item.riskSource} · {item.riskReasons.join("；") || "可售天数充足"}</small></td>
           <td>{canManage && onCreatePlan ? <button type="button" className="row-action" disabled={busy || planSaving || Boolean(planActionId)} onClick={() => onCreatePlan(item.productCode)}>{planActionId === item.productCode ? "正在读取…" : "创建备货计划"}</button> : "—"}</td>
           <td>{canManage ? <button className="row-action" aria-label={`${item.productCode}编辑型号设置`} disabled={busy} onClick={() => { setEditing(item); setEditingVersion(data.version); }}>编辑</button> : "—"}</td>
-        </tr>)}{data.items.length === 0 && <tr><td colSpan={18}>当前筛选没有监控结果。</td></tr>}</tbody></table></div><footer className="jd-sku-pagination"><button className="row-action" disabled={page <= 1 || loading} onClick={() => setPageState({ scope, page: page - 1 })}>上一页</button><button className="row-action" disabled={page >= data.pagination.totalPages || loading} onClick={() => setPageState({ scope, page: page + 1 })}>下一页</button></footer></section>
+        </tr>)}{data.items.length === 0 && <tr><td colSpan={19}>当前筛选没有监控结果。</td></tr>}</tbody></table></div><footer className="jd-sku-pagination"><button className="row-action" disabled={page <= 1 || loading} onClick={() => setPageState({ scope, page: page - 1 })}>上一页</button><button className="row-action" disabled={page >= data.pagination.totalPages || loading} onClick={() => setPageState({ scope, page: page + 1 })}>下一页</button></footer></section>
       </>}
     </>}
     </StableReadContent>

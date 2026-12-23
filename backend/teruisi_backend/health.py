@@ -1890,6 +1890,12 @@ def _validate_products_writer_permissions(cursor) -> None:
 
 
 def _validate_inventory_schema(cursor, *, writer: bool, bi_consumer: bool = False) -> None:
+    if connection.vendor == "postgresql" and not writer and not bi_consumer:
+        from inventory.jd_sku_mapping_permissions import validate_jd_sku_mapping_read
+        try:
+            validate_jd_sku_mapping_read(cursor)
+        except ValueError as error:
+            raise ReadinessError("inventory_reader_jd_sku_mapping_columns_missing") from error
     tables = set(connection.introspection.table_names(cursor))
     expected = (REQUIRED_BI_INVENTORY_COLUMNS if bi_consumer else
                 REQUIRED_INVENTORY_WRITER_COLUMNS if writer else REQUIRED_INVENTORY_COLUMNS)

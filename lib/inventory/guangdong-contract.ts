@@ -28,6 +28,9 @@ export type GuangdongItem = GuangdongIdentity & {
   outbound7dQuantity: number | null; outbound15dQuantity: number | null; outbound30dQuantity: number | null;
   tmallStockQuantity: number | null; tmallOutbound7dQuantity: number | null; tmallOutbound15dQuantity: number | null; tmallOutbound30dQuantity: number | null;
   jdStockQuantity: number | null; jdOutbound7dQuantity: number | null; jdOutbound15dQuantity: number | null; jdOutbound30dQuantity: number | null;
+  selfOperatedStockQuantity: number | null; selfOperatedInTransitQuantity: number | null;
+  selfOperatedOutbound7dQuantity: number | null; selfOperatedOutbound14dQuantity: number | null; selfOperatedOutbound30dQuantity: number | null;
+  selfOperatedSkus: string[];
   allStockQuantity: number | null; allInTransitQuantity: number | null;
   allOutbound7dQuantity: number | null; allOutbound15dQuantity: number | null; allOutbound30dQuantity: number | null;
   leadDays: number | null; bufferDays: number; supplierLeadDays: number | null; supplierBufferDays: number;
@@ -42,9 +45,18 @@ export type GuangdongItem = GuangdongIdentity & {
   autoRisk: GuangdongRisk; autoRiskLabel: string; autoRiskReasons: string[];
   riskOverride: GuangdongRisk | null; riskReasonOverride: string | null; riskSource: "型号设置" | "系统判定" | "备货跟进";
 };
+export type GuangdongSelfOperated = {
+  businessDate: string | null; mappingDate: string | null;
+  skuCount: number; linkedSkuCount: number; unmatchedSkuCount: number;
+  unmatchedSkus: Array<{
+    goodsCode: string; goodsName: string; selfOperatedStockQuantity: number | null; selfOperatedInTransitQuantity: number | null;
+    selfOperatedOutbound7dQuantity: number | null; selfOperatedOutbound14dQuantity: number | null; selfOperatedOutbound30dQuantity: number | null;
+  }>;
+};
 export type GuangdongMonitor = {
   version: string; hasInventory: boolean; watchCount: number;
   sync: { inventoryAsOf: string | null; inventoryAgeAsOf: string | null; salesThrough: string | null; latestInventoryBatchId: string | null; inventoryStale: boolean };
+  selfOperated?: GuangdongSelfOperated;
   filters: { brands: string[]; categories: string[]; suppliers: string[] };
   categoryRules?: GuangdongCategoryRulesSummary;
   metrics: { itemCount: number; availableQuantity: number; inTransitQuantity: number; knownStockValueCents: number; missingCostCount: number; missingStockCount: number };
