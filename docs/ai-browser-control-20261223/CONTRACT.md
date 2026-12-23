@@ -44,7 +44,7 @@
 | --- | --- | --- |
 | `status` | 无 | `{enabled, running, busy, tabs}` |
 | `set_enabled` | `{enabled}` | 同 `status`；关闭时关掉 AI 标签页、清除占用、关闭浏览器 |
-| `show` | 无 | 启动浏览器并置于前台，新开一个空白标签页供用户登录；该标签页不属于 AI |
+| `show` | `{host?}` | 启动浏览器并置于前台，新开一个标签页供用户登录：有 `host` 时打开 `https://<host>/`，没有时为空白页；该标签页不属于 AI。`host` 只接受普通公网域名，不带端口、路径、用户名，内部地址拒绝；网页打不开不算失败 |
 | `open` | `{url}` | 见 PAGE |
 | `read` | `{tabId, action?, offset?}`，`action` 为 `none/scroll_down/scroll_up/top/bottom/back/reload` | PAGE |
 | `screenshot` | `{tabId}` | `{tabId, url, title, mimeType:"image/png", dataBase64, width, height}`，只截可见区域，原始图片不超过 5 MB |
@@ -132,7 +132,22 @@
 `/api/ai/browser-settings`，仅无范围限制的管理员：
 - `GET` → `{configured, reachable, enabled, running, busy}`；服务连不上时返回 200 且 `reachable:false`。
 - `PATCH {enabled}` → 同上，记审计。
-- `POST {action:"show"}` → 同上，记审计。
+- `POST {action:"show", host?}` → 同上，记审计（可含 `host`）。
+
+### 3.5 给页面的提示事件
+
+工具事件只有工具名，页面看不到结果，所以由 `pi_browser` 写入已有类型的会话事件 `notice`，关联当前操作，`data = {code, host, message}`：
+
+| code | 何时写 | message |
+| --- | --- | --- |
+| `browser_needs_login` | 结果 `needsLogin` | `<host> 需要登录` |
+| `browser_needs_verification` | 结果 `needsVerification` | `<host> 要求验证` |
+| `browser_busy` | 被另一个对话占用 | `浏览器正在被另一个对话使用` |
+| `browser_url_blocked` | 网址被拒绝 | `这个网址不允许 AI 打开` |
+
+- `host`：打开网页时取请求的网址，其他动作取结果网址；只写主机名，取不到为空字符串。不写网址、标题、正文。
+- 同时需要登录和验证时只写登录。前两种在同一操作内按 `code + host` 去重，后两种每次都写。
+- 在 `mutation()` 内加会话锁写入，与审计同一事务；写提示失败按浏览器失败处理，不冻结会话。Pi 与 Codex 相同。
 
 ## 4. 启停
 
@@ -140,4 +155,15 @@
 
 ## 5. 页面
 
-对话页开关、使用状态、总开关与登录入口先交 HTML 效果页，用户确认后再写正式页面代码。
+以用户确认的 [对话页效果.html](对话页效果.html) 为准，文字照抄；演示控制条不进正式页面。
+
+- 新代码集中在 `app/ai-browser-control.tsx`（状态读取、提示条、工具中文名、管理卡片可另放 `app/ai-browser-settings-view.tsx`），`app/ai-pi-agent-view.tsx` 只接线。
+- **开关“本轮浏览器”**：在“本轮联网”之后，仅 `isNetworkAdmin` 显示，默认关闭；所有重置 `networkEnabled` 的地方一并重置。可用条件：`networkToolsAvailable` 且服务 `reachable && enabled`。不可用时禁用并在 `title` 写原因，且不发送授权。发送时只在开启且可用时加 `browser: true`；仅开浏览器时 `search/fetch/image` 均为 `false`；未开时请求体与现在完全相同。
+- **状态读取**：`GET /api/ai/browser-settings`，仅 `isNetworkAdmin` 且页面在用时读取；进入时、窗口重新获得焦点时、浏览器提示条出现时刷新，不做定时轮询。读取失败视为服务没有运行。迟到的响应不得覆盖新状态。
+- **提示条**（放在现有 `ai-workbench-feedback` 区域，Pi 与 Codex 共用）：
+  - 最新操作仍在执行，且最后一个浏览器工具只有开始没有完成：显示正在使用。Pi 的工具名在 `data.name`，Codex 在 `data.name === "system_tool"` 时的 `data.tool`。
+  - 否则取最新操作的浏览器提示：登录、验证在该操作内一直显示；占用、网址被拒绝只在其后没有新的浏览器工具开始时显示。
+  - 用户发出新消息产生新操作后，旧提示消失。
+  - 登录、验证提示写明网站名，按钮“打开 AI 浏览器”调用 `POST {action:"show", host}`；进行中禁用，失败在提示条内显示原因。
+- **执行步骤**：四个浏览器工具显示中文名，其他工具不变；Codex 的 `titles` 一并加入。
+- **管理卡片**：放在“AI 联网搜索”卡片下方，状态、启用/停用、打开 AI 浏览器登录网站、刷新状态。停用时若 AI 正在使用，先确认。操作失败后重新读取状态。

@@ -1,31 +1,38 @@
 # AI 浏览器控制第一批：施工报告
 
-状态：本机服务、后端接入、启停脚本已完成并反审；对话页只有 HTML 效果，正式页面代码待用户确认。**未合并、未上线。** 分工：Opus 5.6 方案与反审，Sonnet 5.6 编码。接口以 [CONTRACT.md](CONTRACT.md) 为准。
+状态：本机服务、后端接入、启停脚本已完成并反审；用户已确认 HTML 效果，正式页面代码已完成并反审。**未合并、未上线。** 分工：Opus 5.6 方案与反审，Sonnet 5.6 编码。接口以 [CONTRACT.md](CONTRACT.md) 为准。
 
 ## 反审后修正
 
 - 停用开关会排在正在执行的命令后面（实测 19 秒，且可能超时失败）：改为立即生效，实测 0.25 秒。
 - 状态查询同样排队（实测 18.8 秒）：改为不排队，实测 3 毫秒。
 - 普通买家登录页误列入禁止名单，AI 会报“网址不允许”：改为返回 `needsLogin`。
+- 工具事件只有工具名，页面看不到“需要登录”等结果：由后端写 `notice` 提示事件（CONTRACT 3.5），不含网址和正文。
+- 开关打开后又变为不可用时，仍显示为按下：改为只在真正会发送时显示按下。
 - 服务异常退出后遗留的浏览器在下次启动时先关闭；所有可拦截的请求都做域名解析检查；`keyword`、`authorId` 等普通参数不再遮盖。
 
 ## 检查结果（2026-12-23）
 
 | 检查 | 结果 |
 | --- | --- |
-| 浏览器服务测试 `tests/ai-browser-bridge.test.ts` | 34/34 |
+| 浏览器服务测试 `tests/ai-browser-bridge.test.ts` | 37/37 |
 | 工具登记 `tests/pi-browser-tools.test.ts`、`tests/pi-network-tools.test.ts` | 12/12 |
 | 启停脚本 `tools/mac/stack/test_stack.py` | 76/76 |
-| Django `test_pi_browser`、`test_pi_network` | 124/124 |
+| Django `test_pi_browser`、`test_pi_network` | 133/133 |
+| 页面逻辑 `tests/ai-browser-control.test.ts` | 8/8 |
+| 真实页面组件在无窗口浏览器里点击（模拟接口数据） | 12/12：默认关闭与发送后重置、未开时请求内容不变、计划模式与停用时禁用且不发送、非管理员不显示也不请求、登录提示与按钮、失败提示、中文步骤、停用前确认、窄屏不溢出 |
+| 与页面相关的既有测试 | 15 个文件共 92 项：79 通过、8 跳过、5 失败；未改动的原代码失败项相同 |
 | Django `test_pi_codex`、`test_pi_codex_follow_up`、`test_pi_runtime` | 736/736 |
-| 真实 Django 代码 + 真实 Node 服务 + 无窗口 Chrome 对接 | 通过：停用时拒绝、打开、截图入库、密码不外泄、内部地址与跳转拦截、15 万字符分段读取不丢不重、占用与接管、审计不含网址路径和正文 |
-| 改动文件 `eslint`、`vinext build`、迁移检查（无新迁移）、`check_catalog_baselines` | 通过 |
-| `tsc --noEmit` | 171 个错误，编码时与原代码逐文件对比相同 |
+| 真实 Django 代码 + 真实 Node 服务 + 无窗口 Chrome 对接 | 通过：停用时拒绝、打开、截图入库、密码不外泄、内部地址与跳转拦截、15 万字符分段读取不丢不重、占用与接管、审计不含网址路径和正文、登录与拦截提示事件、打开指定网站不等待加载 |
+| `vinext build`、迁移检查（无新迁移）、`check_catalog_baselines` | 通过 |
+| 改动文件 `eslint` | 无新增；`app/ai-pi-agent-view.tsx` 原有 12 个错误、4 个警告 |
+| `tsc --noEmit` | 171 个错误，与原代码数量相同，均不在本次改动的文件里 |
 | `check:backend-boundary` | 失败，报错与未改动的原代码相同（仅检查文件数多 1） |
 
 ## 未验证
 
 - 有窗口方式：`open -g -n` 启动、是否抢焦点、置前、后台标签页截图、从其他应用点链接时系统会选哪个 Chrome。
+- 页面接上真实后端后的整体操作（页面与后端分别验证过）。
 - 真实网站，包括登录保留、是否要求验证、开着 Shadowrocket 时的表现。
 - 与取数任务同时运行；PostgreSQL 正式角色下的写入。
 

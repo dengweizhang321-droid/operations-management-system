@@ -131,6 +131,17 @@ describe("AI browser rules", () => {
     assert.ok(out.includes("q=keep") && out.includes("n%3D1"), out);
   });
 
+  it("takes only a plain public DNS name as a host to show", async () => {
+    const { parsePublicHost } = await loadPolicy();
+    assert.equal(parsePublicHost("Item.JD.com"), "item.jd.com");
+    assert.equal(parsePublicHost("xn--fiqs8s.example.cn"), "xn--fiqs8s.example.cn");
+    for (const raw of ["", "jd", "jd.com.", "jd.com:443", "jd.com/path", "a@jd.com", "https://jd.com", "jd.com?x=1", "jd.com#x",
+      "a b.com", "%6ad.com", "中国.cn", "127.0.0.1", "127.1", "0x7f.0.0.1", "8.8.8.8", "[::1]", "localhost", "a.localhost",
+      "nas.local", "x.internal", "x.home.arpa", "x.test", "x.lan", "-a.com", `${"a".repeat(64)}.com`, 7, null, ["jd.com"]]) {
+      assert.equal(parsePublicHost(raw), null, String(raw));
+    }
+  });
+
   it("releases an idle occupant, refuses a second one and limits steps", async () => {
     const { Occupancy } = await loadPolicy();
     let now = 0;
@@ -390,6 +401,33 @@ describe("AI browser service (headless Chrome)", { skip: !existsSync(CHROME) && 
     for (const command of ["open", "read", "screenshot", "tabs", "show"]) await refused("browser_disabled", command, { url: `${origin}/` });
     assert.equal(ownChrome().length, 0);
     assert.equal((await ok("set_enabled", { enabled: true })).enabled, true);
+  });
+
+  it("refuses a bad host to show before any browser starts", async () => {
+    for (const host of ["", "jd", "item.jd.com:443", "item.jd.com/x", "u@item.jd.com", null, 7, "127.0.0.1", "localhost", "nas.local", "[::1]"]) {
+      await refused("invalid_request", "show", { host });
+    }
+    assert.equal(ownChrome().length, 0);
+  });
+
+  it("shows a host in a tab of the user's own, without waiting and out of the AI's reach", async () => {
+    const started = Date.now();
+    await ok("show", { host: "Show-Target.invalid" });
+    assert.ok(Date.now() - started < 10_000);
+    const targets = async () => (await (await fetch(`http://127.0.0.1:${cdpPort}/json/list`)).json()) as { id: string; type: string; url: string }[];
+    let shown: { id: string; url: string } | undefined;
+    for (let i = 0; i < 40 && !shown; i += 1) {
+      await sleep(250);
+      shown = (await targets()).find((target) => target.type === "page" && /show-target\.invalid|chromewebdata/.test(target.url));
+    }
+    assert.ok(shown, JSON.stringify((await targets()).map((target) => [target.type, target.url])));
+    assert.deepEqual((await ok("tabs", { action: "list" })).tabs, []);
+    await refused("browser_tab_not_found", "read", { tabId: shown.id });
+    assert.equal((await ok("status")).tabs, 0);
+    await ok("release");
+    // Releasing closes only AI tabs; close this one so later tests start clean.
+    assert.ok((await targets()).some((target) => target.id === shown.id));
+    await fetch(`http://127.0.0.1:${cdpPort}/json/close/${shown.id}`);
   });
 
   it("opens a page, gives one conversation the browser and redacts queries", async () => {

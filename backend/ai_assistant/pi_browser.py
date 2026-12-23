@@ -9,11 +9,17 @@ known result: the raised AiError carries pre_dispatch=True and the operation
 never freezes on it (pi_gateway._tool / pi_codex.mcp). PiWorkCanceled still
 propagates. Every write happens inside policy.mutation(); the service is
 always called outside it.
+
+Tool events only carry the tool name, so what the page has to know about a
+result is written as an existing `notice` session event {code, host, message}
+on the current operation (contract 3.5) -- host name only, never a URL, title
+or page text.
 """
 from __future__ import annotations
 
 import base64
 import logging
+import re
 import time
 from urllib.parse import urlsplit
 
@@ -39,6 +45,18 @@ BUSY_MESSAGE = "浏览器正在被另一个对话使用"
 # An "unknown" operation is frozen and can no longer drive the browser.
 IN_PROGRESS = ("queued", "running", "canceling")
 _PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+# A plain public DNS name: ASCII labels and a top label that starts with a
+# letter, so no port, path, credentials or IP literal in any spelling.
+_HOST_NAME = re.compile(r"(?=.{1,253}\Z)(?:[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?")
+_INTERNAL_HOST = re.compile(r"(?:\A|\.)(?:localhost|local|lan|internal|home\.arpa|test)\Z")
+NOTICES = {
+    "browser_needs_login": "{host} 需要登录",
+    "browser_needs_verification": "{host} 要求验证",
+    "browser_busy": BUSY_MESSAGE,
+    "browser_url_blocked": "这个网址不允许 AI 打开",
+}
+# Said once per operation and host; the other two are written every time.
+_ONCE = {"browser_needs_login", "browser_needs_verification"}
 
 
 def _invalid_response():
@@ -118,6 +136,44 @@ def _audit_arguments(action, url=None, characters=0):
             host = ""
         value.update(host=_clean(host[:240]), urlDigest=digest(_clean(url)))
     return value
+
+
+def _public_host(value):
+    """The `host` of POST show: strict, lower-cased, ASCII (punycode) only."""
+    host = value.lower() if isinstance(value, str) and value.isascii() else ""
+    if not _HOST_NAME.fullmatch(host) or _INTERNAL_HOST.search(host):
+        raise AiError("网站名无效")
+    return host
+
+
+def _notice_host(url):
+    """Host name of a URL for a notice, or "" when there is no plain one."""
+    try:
+        # The browser reads a backslash in an http URL as a slash.
+        parts = urlsplit((url or "").replace("\\", "/"))
+        if "@" in parts.netloc:
+            return ""
+        host = (parts.hostname or "").rstrip(".").encode("idna").decode("ascii").lower()
+    except (ValueError, UnicodeError):
+        return ""
+    return host if re.fullmatch(r"[a-z0-9._:-]{1,253}", host) else ""
+
+
+def _notice(operation, principal, code, url):
+    """Inside the caller's mutation(). Nothing is written for an operation that
+    is stopped or no longer the session's current one.
+    """
+    from . import pi_service as service
+    from .pi_models import PiEvent, PiOperation
+    if not PiOperation.objects.filter(pk=operation.pk, status="running", cancel_requested=False,
+            session__active_operation_id=operation.id, session__generation=operation.generation).exists():
+        return
+    host = _notice_host(url)
+    data = {"code": code, "host": host, "message": NOTICES[code].format(host=host).strip()}
+    session = service.get_session(operation.session_id, principal, lock=True)
+    if code in _ONCE and PiEvent.objects.filter(operation=operation, event_type="notice", data_json=canonical(data)).exists():
+        return
+    service.event(session, "notice", data, operation)
 
 
 def _envelope(kind, extra):
@@ -262,14 +318,22 @@ def _execute(name, args, operation, principal, request_id):
             return _envelope("browser_screenshot", {**meta, "fileId": saved.id, "fileName": file_name})
         result = _tabs(raw) if command == "tabs" else _page(raw)
         characters = utf16_length(result.get("text", ""))
+        needed = ("browser_needs_login" if result.get("needsLogin") else
+            "browser_needs_verification" if result.get("needsVerification") else None)
         with mutation():
             _record(principal, request_id, operation, name, "succeeded",
                 _audit_arguments(action, result.get("url"), characters))
+            if needed:
+                # A stop that arrived meanwhile ends here, before any notice.
+                service.principal_for_work(operation)
+                _notice(operation, principal, needed, url or result["url"])
         return result
     except Exception as error:
         code = getattr(error, "code", "browser_unavailable")
         with mutation():
             _record(principal, request_id, operation, name, "failed", started, error_code=code)
+            if code in ("browser_busy", "browser_url_blocked"):
+                _notice(operation, principal, code, url)
         raise
 
 
@@ -314,7 +378,7 @@ def read_settings(principal):
 
 
 def update_settings(payload, principal, request_id, method):
-    """PATCH {enabled} / POST {action:"show"}. Always returns (body, status):
+    """PATCH {enabled} / POST {action:"show", host?}. Always returns (body, status):
     a failure completes the write receipt instead of leaving it "processing".
     """
     try:
@@ -325,10 +389,12 @@ def update_settings(payload, principal, request_id, method):
             command, params = "set_enabled", {"enabled": payload["enabled"]}
             action = "enable" if payload["enabled"] else "disable"
         else:
-            fields(payload, {"action"}, {"action"})
+            fields(payload, {"action", "host"}, {"action"})
             choice(payload["action"], ("show",), "action")
             command, params, action = "show", {}, "show"
-        arguments = {"action": action}
+            if "host" in payload:
+                params["host"] = _public_host(payload["host"])
+        arguments = {"action": action, **({"host": params["host"]} if "host" in params else {})}
         with mutation(principal):
             audit(principal, request_id, "browser_settings", "started", arguments=arguments, surface="ai_admin")
         try:

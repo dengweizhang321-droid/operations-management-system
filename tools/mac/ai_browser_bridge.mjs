@@ -14,7 +14,7 @@ import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
 import {
   Occupancy, ServiceError, createResolver, createUrlGate, hostResolverRules, isInternalHost, isLoginAddress,
-  isOwnBrowserCommand, isSensitiveElement, maskSnapshot, parseWebUrl, redactQuery, refsToInspect, scrubSecrets, sliceText,
+  isOwnBrowserCommand, isSensitiveElement, maskSnapshot, parsePublicHost, parseWebUrl, redactQuery, refsToInspect, scrubSecrets, sliceText,
 } from "./ai_browser_policy.mjs";
 
 const SELF = fileURLToPath(import.meta.url);
@@ -58,11 +58,8 @@ const badRequest = (message = "请求参数不正确。") => fail("invalid_reque
 
 // ---------------------------------------------------------------- address rules
 
-const allowedUrl = createUrlGate({
-  blockedHosts: BLOCKED_HOSTS,
-  testOrigin: TEST_ORIGIN,
-  resolvesInternal: createResolver({ lookup: (host) => dns.lookup(host, { all: true }) }),
-});
+const resolvesInternal = createResolver({ lookup: (host) => dns.lookup(host, { all: true }) });
+const allowedUrl = createUrlGate({ blockedHosts: BLOCKED_HOSTS, testOrigin: TEST_ORIGIN, resolvesInternal });
 
 /** Guard for WebSocket/WebTransport in documents, which request interception cannot see. */
 const socketGuard = `(() => {
@@ -570,10 +567,20 @@ const HANDLERS = {
     return status();
   },
 
-  async show({ ctx }) {
+  async show({ params, ctx }) {
+    // Judged before any browser is started.
+    let address = "about:blank";
+    if (params.host !== undefined) {
+      const host = parsePublicHost(params.host);
+      if (host === null) throw badRequest("网站名无效。");
+      if (await resolvesInternal(host)) throw blockedUrl();
+      address = `https://${host}/`;
+    }
     const current = await ensureBrowser(ctx);
     guard(ctx);
-    const { targetId } = await current.link.send("Target.createTarget", { url: "about:blank" });
+    // Returns once the tab exists, without waiting for the site. The tab is the person's:
+    // the AI gets no id for it, and only the internal-address rules apply to it.
+    const { targetId } = await current.link.send("Target.createTarget", { url: address });
     current.shown.add(targetId);
     await current.link.send("Target.activateTarget", { targetId });
     if (!HEADLESS && current.pid) {

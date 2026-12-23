@@ -59,6 +59,17 @@ export function parseWebUrl(raw) {
   return url;
 }
 
+/** A plain public DNS name (no port, path, credentials, IP literal or internal name), lower-cased; otherwise null. */
+export function parsePublicHost(raw) {
+  if (typeof raw !== "string" || !raw || raw.length > 253 || !/^[a-z0-9_.-]+$/i.test(raw)) return null;
+  const host = raw.toLowerCase();
+  const labels = host.split(".");
+  if (labels.length < 2 || !labels.every((label) => /^[a-z0-9_]([a-z0-9_-]{0,61}[a-z0-9_])?$/.test(label))) return null;
+  if (!/^[a-z]/.test(labels[labels.length - 1]) || isInternalHost(host)) return null;
+  const url = parseWebUrl(`https://${host}/`);
+  return url?.hostname === host ? host : null;
+}
+
 export function isBlockedDocumentHost(hostname, suffixes) {
   const host = String(hostname || "").toLowerCase().replace(/\.+$/, "");
   return suffixes.some((suffix) => host === suffix || host.endsWith("." + suffix));

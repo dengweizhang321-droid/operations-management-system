@@ -87,7 +87,7 @@ export type AiIconName =
   | "prompt" | "think" | "shield" | "gear" | "star" | "star-filled" | "panel" | "refresh"
   | "info" | "chevron" | "plus" | "image" | "paperclip" | "send" | "stop" | "sliders"
   | "spark" | "bolt" | "search" | "edit" | "trash" | "copy" | "check" | "panel-right"
-  | "bookmark" | "chart" | "box" | "doc" | "close";
+  | "bookmark" | "chart" | "box" | "doc" | "close" | "globe";
 
 export function Icon({ name }: { name: AiIconName }) {
   const paths: Record<AiIconName, string> = {
@@ -120,6 +120,7 @@ export function Icon({ name }: { name: AiIconName }) {
     box: "M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z",
     doc: "M7 3h8l4 4v14H7zM15 3v4h4M10 12h6M10 16h4",
     close: "m6 6 12 12M6 18 18 6",
+    globe: "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18ZM3 12h18M12 3c2.5 2.5 3.5 5.5 3.5 9s-1 6.5-3.5 9c-2.5-2.5-3.5-5.5-3.5-9s1-6.5 3.5-9Z",
   };
   return <svg width="14" height="14" viewBox="0 0 24 24" fill={name === "star-filled" || name === "stop" ? "currentColor" : "none"} stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={paths[name]} /></svg>;
 }

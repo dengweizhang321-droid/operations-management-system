@@ -17,7 +17,7 @@ from django.test import TestCase, override_settings
 
 from . import browser_bridge, database_contract, models as m, pi_browser as browser, pi_codex, pi_gateway as gateway, pi_native
 from . import pi_network as network, pi_service as service, pi_worker as worker, policy, tests as domain
-from .pi_models import PiDispatch, PiFile, PiOperation, PiSession
+from .pi_models import PiDispatch, PiEvent, PiFile, PiOperation, PiSession
 from .policy import AiError, canonical, mutation
 
 domain_headers = domain.signed_headers
@@ -536,6 +536,144 @@ class PiBrowserTests(TestCase):
         self.assertEqual(checked, {"audit": 6, "file": 1, "call": 3})
         for table in (m.AiToolAuditLogs._meta.db_table, PiFile._meta.db_table):
             self.assertIn("INSERT", database_contract.WRITER_PRIVILEGES[table])
+
+    # ---- notices for the page --------------------------------------------
+    def notices(self, op):
+        return [json.loads(row.data_json) for row in
+            PiEvent.objects.filter(operation=op, event_type="notice").order_by("event_seq")]
+
+    def reply_page(self, **extra):
+        self.fake.reply = lambda c, b: (200, {"ok": True, "result": page(text="机密正文", **extra)})
+
+    def test_login_and_verification_notices_name_only_the_host(self):
+        op = self.running()
+        self.reply_page(needsLogin=True, needsVerification=True)
+        url = "https://Item.Example.com/secret/path?q=abc"
+        self.run_tool(op, args={"url": url})
+        self.run_tool(op, args={"url": url})
+        self.assertEqual(self.notices(op), [{"code": "browser_needs_login", "host": "item.example.com",
+            "message": "item.example.com 需要登录"}])
+        # A read names the result's host; another host is a new notice.
+        self.run_tool(op, "browser_read", {"tabId": "tab-1"})
+        self.assertEqual(self.notices(op)[-1]["host"], "shop.example.com")
+        self.reply_page(needsVerification=True)
+        self.run_tool(op, "browser_read", {"tabId": "tab-1"})
+        self.run_tool(op, "browser_read", {"tabId": "tab-1"})
+        self.assertEqual(self.notices(op)[2:], [{"code": "browser_needs_verification", "host": "shop.example.com",
+            "message": "shop.example.com 要求验证"}])
+        rows = PiEvent.objects.filter(operation=op, event_type="notice")
+        stored = "".join(row.data_json for row in rows)
+        for forbidden in ("secret/path", "q=abc", "item?id", "机密正文", "合成标题", "https:"):
+            self.assertNotIn(forbidden, stored)
+        events = service.events(op.session_id, {}, self.admin)["items"]
+        self.assertEqual(len([item for item in events if item["type"] == "notice" and item["operationId"] == op.id]), 3)
+        self.assertEqual(len({item["eventSeq"] for item in events}), len(events))
+
+    def test_busy_and_blocked_are_noticed_every_time(self):
+        other = self.running()
+        op = self.running()
+        self.busy_once(other.session_id, other.id, times=2)
+        self.failure(op, args={"url": "https://item.example.com/a"})
+        self.failure(op, "browser_read", {"tabId": "tab-1"})
+        self.fake.reply = lambda c, b: (403, error("browser_url_blocked"))
+        self.failure(op, args={"url": "http://192.168.1.1:8080/admin"})
+        self.failure(op, args={"url": "http://192.168.1.1:8080/admin"})
+        self.assertEqual([(n["code"], n["host"], n["message"]) for n in self.notices(op)], [
+            ("browser_busy", "item.example.com", browser.BUSY_MESSAGE),
+            ("browser_busy", "", browser.BUSY_MESSAGE),
+            ("browser_url_blocked", "192.168.1.1", "这个网址不允许 AI 打开"),
+            ("browser_url_blocked", "192.168.1.1", "这个网址不允许 AI 打开")])
+
+    def test_other_failures_and_plain_results_write_no_notice(self):
+        op = self.running()
+        self.run_tool(op)
+        self.fake.reply = lambda c, b: (504, error("browser_timeout"))
+        self.failure(op)
+        self.assertEqual(self.notices(op), [])
+
+    def test_notice_host(self):
+        for url, host in (("https://A.Example.com:8443/x", "a.example.com"), ("https://中国.cn/", "xn--fiqs8s.cn"),
+                ("https://evil.example.com\\@good.example.com/", "evil.example.com"), ("https://evil.example.com\\good", "evil.example.com"),
+                ("https://u:p@example.com/", ""), ("example.com/path", ""), ("https://a b.com/", ""), ("https://[", ""), (None, "")):
+            self.assertEqual(browser._notice_host(url), host, url)
+
+    def test_stopped_operation_gets_no_notice(self):
+        op = self.running()
+
+        def reply(command, body):
+            return 403, error("browser_url_blocked")
+        self.fake.reply = reply
+        real = browser_bridge.call
+        for failing in (True, False):
+            if not failing:
+                self.reply_page(needsLogin=True)
+            PiOperation.objects.filter(pk=op.pk).update(cancel_requested=False)
+
+            def call(*args, **kwargs):
+                try:
+                    return real(*args, **kwargs)
+                finally:
+                    PiOperation.objects.filter(pk=op.pk).update(cancel_requested=True)
+            with patch.object(browser_bridge, "call", side_effect=call), \
+                    self.assertRaises(AiError if failing else service.PiWorkCanceled):
+                self.run_tool(op)
+        self.assertEqual(self.notices(op), [])
+
+    def test_failing_to_write_the_notice_does_not_freeze(self):
+        op = self.running()
+        self.reply_page(needsLogin=True)
+        with patch.object(service, "event", side_effect=RuntimeError("事件写入失败")):
+            envelope, _, _ = gateway._tool({"name": "browser_open", "args": {"url": "https://a.example.com"},
+                "requestId": "req-notice"}, op, self.admin)
+            self.fake.reply = lambda c, b: (403, error("browser_url_blocked"))
+            self.failure(op)
+        self.assertEqual(envelope["details"]["error"]["code"], "browser_unavailable")
+        self.assertEqual(PiOperation.objects.get(pk=op.pk).status, "running")
+        self.assertEqual(self.notices(op), [])
+
+    def test_codex_mcp_writes_the_same_notice(self):
+        op = self.running()
+        self.reply_page(needsLogin=True)
+        payload = {"mcp": {"method": "tools/call", "params": {"name": "browser_open",
+            "arguments": {"url": "https://item.example.com/"}}}, "requestId": "req-mcp-notice", "admission": None}
+        with patch.object(pi_native, "authorize", return_value=None):
+            result, _, _ = pi_codex.mcp(payload, op, self.admin)
+        self.assertFalse(result["json"]["isError"])
+        self.assertEqual([n["code"] for n in self.notices(op)], ["browser_needs_login"])
+
+    def test_notice_is_written_under_the_mutation_and_the_session_lock(self):
+        op = self.running()
+        self.reply_page(needsLogin=True)
+        locks, real_event, real_session = [], service.event, service.get_session
+
+        def event(session, kind, data, operation=None):
+            self.assertGreater(policy._mutation_depth.get(), 0)
+            return real_event(session, kind, data, operation)
+
+        def get_session(session_id, principal, *, lock=False):
+            locks.append((lock, policy._mutation_depth.get() > 0))
+            return real_session(session_id, principal, lock=lock)
+        with patch.object(service, "event", side_effect=event), patch.object(service, "get_session", side_effect=get_session):
+            self.run_tool(op)
+        self.assertIn((True, True), locks)
+
+    def test_show_with_host_is_validated_passed_on_and_audited(self):
+        self.status_reply()
+        shown = self.call(self.PATH, {"action": "show", "host": "Item.Example.com"}, principal=self.admin)
+        self.assertEqual(shown.status_code, 200, shown.content)
+        self.assertEqual(self.fake.requests[0]["command"], "show")
+        self.assertEqual(self.fake.requests[0]["params"], {"host": "item.example.com"})
+        self.assertEqual({json.loads(row.arguments_json)["host"] for row in self.audits("browser_settings")},
+            {"item.example.com"})
+        self.fake.requests.clear()
+        for host in ("", None, 7, "jd", "jd.com.", "jd.com:443", "jd.com/x", "u@jd.com", "https://jd.com", "127.0.0.1",
+                "0x7f.0.0.1", "[::1]", "localhost", "nas.local", "a.internal", "a.test", "中国.cn", "a b.com", "jd.com\n",
+                "a" * 64 + ".com"):
+            self.assertEqual(self.call(self.PATH, {"action": "show", "host": host}, principal=self.admin).status_code, 400,
+                repr(host))
+        self.assertEqual(self.call(self.PATH, {"enabled": True, "host": "jd.com"}, method="PATCH",
+            principal=self.admin).status_code, 400)
+        self.assertEqual(self.fake.requests, [])
 
     # ---- settings endpoint ---------------------------------------------------
     PATH = "/api/ai/browser-settings"

@@ -299,3 +299,10 @@
 .ai-workbench .cx-progress .cx-summary p { margin:2px 0; }
 .cx-turn .cx-progress+.cx-reply { border-top:1px solid var(--color-border-default); padding-top:12px; }
 .cx-outcome strong { color:var(--color-brand,#126e60); }
+.ai-workbench-feedback.ai-browser-banner { display:flex; flex-wrap:wrap; align-items:center; gap:8px 12px; max-height:none; overflow:visible; overflow-wrap:anywhere; }
+.ai-browser-banner .secondary-button { flex-shrink:0; }
+.ai-browser-actions { display:flex; flex-wrap:wrap; gap:8px; margin:12px 0; }
+.ai-browser-actions button:disabled { opacity:.48; cursor:not-allowed; }
+.ai-browser-scope { font-size:13px; line-height:1.8; }
+.ai-browser-scope h4 { margin-top:8px; font-weight:600; }
+.ai-browser-scope ul { padding-left:20px; list-style:disc; }
