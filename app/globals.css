@@ -2703,6 +2703,14 @@ body { font-size: var(--font-size-body); line-height: var(--line-height-body); }
 .product-kind-note summary { cursor: pointer; }
 
 .plan-selection-cell { user-select: none; cursor: pointer; }
+.replenishment-plan-panel .table-toolbar, .replenishment-plan-panel .inventory-toolbar-actions { flex-wrap: wrap; }
+.plan-selection-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 16px; border-top: 1px solid var(--line); font-size: var(--font-size-label); color: var(--color-text-secondary); }
+.plan-selection-bar > span { margin-right: auto; }
+.plan-selection-bar strong { color: var(--color-brand); }
+.plan-selection-bar .row-action.plan-cancel-button { color: var(--color-danger); border: 1px solid var(--color-danger-border); background: var(--color-danger-soft); }
+.plan-selection-bar .plan-cancel-button:enabled:hover { background: var(--color-danger); color: var(--color-bg-surface); }
+.app-shell .replenishment-plan-panel .replenishment-plan-table tbody tr[aria-selected="true"] > td:not([colspan]) { background: var(--color-brand-tint); }
+.app-shell .replenishment-plan-table tr[aria-selected="true"] > .plan-selection-cell { box-shadow: inset 3px 0 var(--color-brand); }
 .plan-selection-hint { font-size: var(--font-size-caption); color: var(--color-text-muted); }
 .plan-operator-field { display: grid; gap: 6px; align-content: start; }
 .plan-operator-field > span small { margin-left: 4px; color: var(--color-text-muted); }

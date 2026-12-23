@@ -82,6 +82,7 @@ import {
   Dot,
   SectionHeader,
 } from "./module-view-shared";
+import { startPlanRowSelection } from "../lib/inventory/plan-row-selection";
 import { confirmAndSyncDraftPlans, retainFailedPlanSelections } from "../lib/inventory/replenishment-batch";
 import { readReplenishmentNameMemory, recallReplenishmentNames, rememberReplenishmentNames, type RecalledReplenishmentNames } from "@/lib/inventory/replenishment-name-memory";
 
@@ -550,13 +551,16 @@ export default function InventoryView({ customStartDate, customEndDate, currentU
   const guangdongPlanController = useRef<AbortController | null>(null);
   const [selectedPlanIds, setSelectedPlanIds] = useState<Set<string>>(() => new Set());
   const [groupPreview, setGroupPreview] = useState<DingTalkGroupPreview | null>(null);
-  const planDragRef = useRef<{ value: boolean } | null>(null);
+  const cancelBatchRef = useRef<AbortController | null>(null);
+  const planDragRef = useRef<(() => void) | null>(null);
   const planLastClickedRef = useRef<string | null>(null);
   const [fieldOptionsState, setFieldOptionsState] = useState<{ principalKey: string; value: ReplenishmentFieldOptions | null } | null>(null);
   const [groupMessageLoading, setGroupMessageLoading] = useState(false);
   const [planImporting, setPlanImporting] = useState(false);
   const [batchDingTalkLoading, setBatchDingTalkLoading] = useState(false);
   const [batchDraftConfirmLoading, setBatchDraftConfirmLoading] = useState(false);
+  const [cancelProgress, setCancelProgress] = useState<{ done: number; total: number } | null>(null);
+  const planBusy = loading || !!planActionId || !!cancelProgress || batchDraftConfirmLoading || batchDingTalkLoading || groupMessageLoading || planImporting;
   const [overviewPage, setOverviewPage] = useState(1);
   const [agePage, setAgePage] = useState(1);
   const [planPage, setPlanPage] = useState(1);
@@ -694,12 +698,11 @@ export default function InventoryView({ customStartDate, customEndDate, currentU
     [canManageInventory, overview?.plans],
   );
   const selectablePlanIds = useMemo(() => new Set(selectablePlans.map((plan) => plan.id)), [selectablePlans]);
-  const selectedPlanIdsRef = useRef(selectedPlanIds);
-  useEffect(() => { selectedPlanIdsRef.current = selectedPlanIds; }, [selectedPlanIds]);
   const selectedPlans = useMemo(
     () => selectablePlans.filter((plan) => selectedPlanIds.has(plan.id)),
     [selectablePlans, selectedPlanIds],
   );
+  const selectedPlanQuantity = selectedPlans.reduce((sum, plan) => sum + plan.plannedQuantity, 0);
   const selectedDraftPlans = useMemo(
     () => selectedPlans.filter((plan) => plan.status === "draft"),
     [selectedPlans],
@@ -1211,7 +1214,7 @@ export default function InventoryView({ customStartDate, customEndDate, currentU
       : status === "completed"
         ? `确认 ${plan.productName} 的备货已完成？完成数量会持续扣减建议，直到下一次库存同步。`
         : status === "cancelled"
-          ? `确认取消 ${plan.productName} 的备货计划？`
+          ? `确认取消 ${plan.productName} 的备货计划？此操作不会删除钉钉记录。`
           : "";
     if (confirmationText && !window.confirm(confirmationText)) return;
     setPlanActionId(plan.id);
@@ -1219,7 +1222,7 @@ export default function InventoryView({ customStartDate, customEndDate, currentU
       const updatedPlan = await requestPlanStatusUpdate(
         plan.id,
         status,
-        plan.status === "draft" ? planQuantities[plan.id] ?? plan.plannedQuantity : undefined,
+        plan.status === "draft" && status !== "cancelled" ? planQuantities[plan.id] ?? plan.plannedQuantity : undefined,
       );
       if (status === "confirmed") {
         try {
@@ -1239,8 +1242,8 @@ export default function InventoryView({ customStartDate, customEndDate, currentU
       } else {
         setSyncFeedback({
           tone: "success",
-          title: status === "completed" ? "备货计划已完成" : "备货草稿已取消",
-          message: `${plan.productName} · ${formatCount(planQuantities[plan.id] ?? plan.plannedQuantity)} 件`,
+          title: status === "completed" ? "备货计划已完成" : "备货计划已取消",
+          message: `${plan.productName} · ${formatCount(plan.plannedQuantity)} 件`,
         });
       }
       await refreshActiveInventoryTab();
@@ -1289,7 +1292,7 @@ export default function InventoryView({ customStartDate, customEndDate, currentU
   }, [canManageInventory, refreshActiveInventoryTab]);
 
   const importReplenishmentPlans = useCallback(async (file?: File) => {
-    if (!file || !canManageInventory || planImporting || batchDraftConfirmLoading || batchDingTalkLoading || groupMessageLoading) return;
+    if (!file || !canManageInventory || planBusy) return;
     if (!file.name.toLowerCase().endsWith(".xlsx")) {
       setSyncFeedback({ tone: "error", title: "文件格式不支持", message: "请使用下载的 .xlsx 备货计划导入模板。" });
       if (planImportInputRef.current) planImportInputRef.current.value = "";
@@ -1315,6 +1318,14 @@ export default function InventoryView({ customStartDate, customEndDate, currentU
       });
       const payload = await response.json().catch(() => null) as ReplenishmentImportResponse | null;
       if (!response.ok || !payload?.ok) throw new Error(payload?.message || "备货计划导入失败");
+      if (response.headers.get("x-teruisi-write-replay") === "1") {
+        setSyncFeedback({
+          tone: "warning",
+          title: "这份文件已导入过，本次未新增计划",
+          message: "原计划即使已取消也不会恢复。请先核对现有计划，如需更正，请修改表内日期等内容并保存后再导入。仅改文件名无效。",
+        });
+        return;
+      }
       setFieldOptionsState(null);
       await refreshActiveInventoryTab();
       const confirmedIds = Array.isArray(payload.confirmedPlanIds) ? payload.confirmedPlanIds : [];
@@ -1331,7 +1342,55 @@ export default function InventoryView({ customStartDate, customEndDate, currentU
       setPlanImporting(false);
       if (planImportInputRef.current) planImportInputRef.current.value = "";
     }
-  }, [batchDingTalkLoading, batchDraftConfirmLoading, canManageInventory, groupMessageLoading, overview?.sync.inventoryAsOf, overview?.sync.inventoryStale, planImporting, refreshActiveInventoryTab]);
+  }, [canManageInventory, overview?.sync.inventoryAsOf, overview?.sync.inventoryStale, planBusy, refreshActiveInventoryTab]);
+
+  useEffect(() => () => cancelBatchRef.current?.abort(), [principalKey]);
+
+  const batchCancelPlans = async () => {
+    if (!canManageInventory || planBusy || cancelBatchRef.current || !selectedPlans.length) return;
+    const total = selectedPlans.length;
+    if (!window.confirm([
+      `确认取消本页勾选的 ${total} 条备货计划？`,
+      `草稿 ${selectedDraftPlans.length} 条，已确认 ${selectedConfirmedPlans.length} 条，已保存数量共 ${formatCount(selectedPlanQuantity)} 件。`,
+      "取消后无法恢复，已确认数量将移出计划在途。钉钉记录不会删除。",
+    ].join("\n"))) return;
+
+    const batch = new AbortController();
+    cancelBatchRef.current = batch;
+    setCancelProgress({ done: 0, total });
+    setGroupPreview(null);
+    setSyncFeedback(null);
+    const succeeded = new Set<string>();
+    let firstError = "";
+    try {
+      for (const [index, plan] of selectedPlans.entries()) {
+        if (batch.signal.aborted) return;
+        try {
+          const item = await requestPlanStatusUpdate(plan.id, "cancelled");
+          if (item.id !== plan.id || item.status !== "cancelled") throw new Error("未收到取消回执，请刷新核对");
+          succeeded.add(plan.id);
+        } catch (error) {
+          const message = error instanceof Error ? error.message : "未能确认取消结果";
+          firstError ||= `${plan.productCode} · ${message}`;
+          if (/授权已失效|访问权限不足|运行组件不可用/.test(message) || error instanceof TypeError) break;
+        }
+        setCancelProgress({ done: index + 1, total });
+      }
+      if (batch.signal.aborted) return;
+      setSelectedPlanIds(current => new Set([...current].filter(id => !succeeded.has(id))));
+      setSyncFeedback({
+        tone: firstError ? "warning" : "success",
+        title: `已取消 ${succeeded.size} 条备货计划` + (firstError ? `，待核对 ${total - succeeded.size} 条` : ""),
+        message: firstError
+          ? `${firstError}。本页仍可操作的未完成项保留勾选，请核对后再试。钉钉记录未变更。`
+          : "已取消的计划可在“已取消”中查看。钉钉记录未变更。",
+      });
+      setRetryKey(key => key + 1);
+    } finally {
+      cancelBatchRef.current = null;
+      setCancelProgress(null);
+    }
+  };
 
   const batchConfirmDraftPlans = useCallback(async () => {
     if (!canManageInventory || batchDraftConfirmLoading || batchDingTalkLoading || groupMessageLoading || planImporting || selectedDraftPlans.length === 0) return;
@@ -1420,7 +1479,6 @@ export default function InventoryView({ customStartDate, customEndDate, currentU
     setGroupPreview(null);
   }, [selectablePlanIds]);
 
-  const planOrderRef = useRef<{ id: string; ok: boolean }[]>([]);
   const setPlanSelectionValue = useCallback((ids: string[], value: boolean) => {
     if (ids.length === 0) return;
     setSelectedPlanIds((current) => {
@@ -1433,40 +1491,20 @@ export default function InventoryView({ customStartDate, customEndDate, currentU
     });
     setGroupPreview(null);
   }, []);
-  const planSelectionMouseDown = useCallback((event: React.MouseEvent, planId: string) => {
-    if (event.button !== 0) return;
-    const order = planOrderRef.current;
-    const row = order.find((item) => item.id === planId);
-    if (!row?.ok) return;
-    event.preventDefault();
-    const value = !selectedPlanIdsRef.current.has(planId);
-    const last = planLastClickedRef.current;
-    if (event.shiftKey && last && last !== planId) {
-      const from = order.findIndex((item) => item.id === last);
-      const to = order.findIndex((item) => item.id === planId);
-      if (from >= 0 && to >= 0) {
-        const [start, end] = from < to ? [from, to] : [to, from];
-        setPlanSelectionValue(order.slice(start, end + 1).filter((item) => item.ok).map((item) => item.id), value);
-        planLastClickedRef.current = planId;
-        return;
-      }
-    }
-    planLastClickedRef.current = planId;
-    planDragRef.current = { value };
-    setPlanSelectionValue([planId], value);
+  const planSelectionMouseDown = useCallback((event: React.MouseEvent<HTMLTableRowElement>, planId: string, selected: boolean) => {
+    planDragRef.current?.();
+    const stop = startPlanRowSelection(event.nativeEvent, event.currentTarget, planLastClickedRef.current, !selected, setPlanSelectionValue);
+    if (stop !== undefined) planLastClickedRef.current = planId;
+    planDragRef.current = stop ?? null;
   }, [setPlanSelectionValue]);
-  const planSelectionMouseEnter = useCallback((event: React.MouseEvent, planId: string) => {
-    const drag = planDragRef.current;
-    if (!drag) return;
-    if ((event.buttons & 1) === 0) { planDragRef.current = null; return; }
-    if (!planOrderRef.current.some((item) => item.id === planId && item.ok)) return;
-    setPlanSelectionValue([planId], drag.value);
-  }, [setPlanSelectionValue]);
+
   useEffect(() => {
-    const stop = () => { planDragRef.current = null; };
-    window.addEventListener("mouseup", stop, true);
-    return () => window.removeEventListener("mouseup", stop, true);
-  }, []);
+    planLastClickedRef.current = null;
+    return () => {
+      planDragRef.current?.();
+      planDragRef.current = null;
+    };
+  }, [overviewRequestKey, selectablePlanIds, planBusy]);
 
   const toggleAllPlanSelections = useCallback(() => {
     setSelectedPlanIds(allSelectablePlansSelected ? new Set() : new Set(selectablePlans.map((plan) => plan.id)));
@@ -1615,24 +1653,21 @@ export default function InventoryView({ customStartDate, customEndDate, currentU
     };
   }, [ageAnalysis, inboundMonitor, overviewResponse]);
   const planRowsSource = overview?.plans;
-  useEffect(() => {
-    planOrderRef.current = (planRowsSource ?? []).map((plan) => ({
-      id: plan.id,
-      ok: selectablePlanIds.has(plan.id) && !(planActionId === plan.id || batchDraftConfirmLoading || batchDingTalkLoading),
-    }));
-  }, [planRowsSource, selectablePlanIds, planActionId, batchDraftConfirmLoading, batchDingTalkLoading]);
   const planRows = useMemo(() => {
     if (!planRowsSource) return null;
     return planRowsSource.map((plan) => {
               const selectable = selectablePlanIds.has(plan.id);
-              const rowBusy = planActionId === plan.id || batchDraftConfirmLoading || batchDingTalkLoading;
-              return <tr key={plan.id}>
-                <td className="plan-selection-cell" onMouseDown={(event) => planSelectionMouseDown(event, plan.id)} onMouseEnter={(event) => planSelectionMouseEnter(event, plan.id)}><input
+              const rowBusy = planBusy;
+              const selected = selectable && selectedPlanIds.has(plan.id);
+              return <tr key={plan.id} aria-selected={selected}
+                data-plan-id={selectable && !rowBusy ? plan.id : undefined}
+                onMouseDown={selectable && !rowBusy ? event => planSelectionMouseDown(event, plan.id, selected) : undefined}>
+                <td className="plan-selection-cell"><input
                   type="checkbox"
                   aria-label={`选择 ${plan.productName}`}
-                  checked={selectedPlanIds.has(plan.id)}
+                  checked={selected}
                   disabled={!selectable || rowBusy}
-                  title={selectable ? (plan.status === "draft" ? "加入批量确认并提交钉钉" : "加入批量钉钉操作") : "只有草稿或已确认计划可批量操作"}
+                  title={selectable ? "勾选或拖动，加入批量操作" : "只有草稿或已确认计划可批量操作"}
                   onChange={(event) => { if ((event.nativeEvent as MouseEvent).detail > 0) return; planLastClickedRef.current = plan.id; togglePlanSelection(plan.id); }}
                 /></td>
                 <td><div className="product-cell"><span className="product-thumb">{plan.productName.slice(0, 1) || "货"}</span><span><strong>{plan.productName}</strong><small>{plan.productCode} · {plan.category || "未分类"}</small></span></div></td>
@@ -1662,15 +1697,20 @@ export default function InventoryView({ customStartDate, customEndDate, currentU
                 </> : <span className="soft-text">只读</span>}</div></td>
               </tr>;
             });
-  }, [planRowsSource, selectablePlanIds, selectedPlanIds, planActionId, batchDraftConfirmLoading,
-      batchDingTalkLoading, canManageInventory, planQuantities, togglePlanSelection,
-      planSelectionMouseDown, planSelectionMouseEnter,
+  }, [planRowsSource, selectablePlanIds, selectedPlanIds, planActionId, planBusy,
+      canManageInventory, planQuantities, togglePlanSelection, planSelectionMouseDown,
       updatePlanStatus, syncPlanToDingTalk, openProcurementWorkItem]);
   const activeRegionKey = usesInventoryAgeAnalysis ? ageRequestKey : usesInboundMonitor ? inboundRequestKey : overviewRequestKey;
   const activeRegions = usesInventoryAgeAnalysis ? ageState : usesInboundMonitor ? inboundState : overviewState;
   const activeRegionErrors = regionErrors[activeRegionKey] ?? {};
   const summaryReady = activeRegions?.key === activeRegionKey && activeRegions.summary;
   const detailReady = activeRegions?.key === activeRegionKey && activeRegions.detail;
+  // Cancelling the final items on a page may shrink the current result set.
+  useEffect(() => {
+    if (activeTab !== "plan" || !detailReady || !overview || loading) return;
+    const lastPage = Math.max(1, overview.plansPagination.totalPages);
+    if (effectivePlanPage > lastPage) setPlanPage(lastPage);
+  }, [activeTab, detailReady, overview, loading, effectivePlanPage]);
   const regionNotice = <InventoryRegionNotice summary={Boolean(summaryReady)} detail={Boolean(detailReady)} errors={activeRegionErrors} onRetry={section => {
     if (usesInventoryAgeAnalysis) void loadAgeAnalysis(activeTab === "stale" ? "stale" : "age", section);
     else if (usesInboundMonitor) void loadInboundMonitor(section);
@@ -1780,7 +1820,7 @@ export default function InventoryView({ customStartDate, customEndDate, currentU
   const viewError = Boolean((usesInventoryAgeAnalysis ? ageError : usesInboundMonitor ? inboundError : error) || Object.values(activeRegionErrors).some(Boolean));
   const withInventoryContent = (content: ReactNode, overlays?: ReactNode) => <>{subnav}<StableReadContent owner={viewOwner} identity={currentUser}
     pending={viewPending} complete={viewComplete} error={viewError} notice={false} preserveViewport={false} preserveBlockHeight>{syncBar}</StableReadContent>
-    {feedback}{sharedFilterBar}<StableReadContent owner={viewOwner} identity={currentUser} pending={viewPending}
+    {!(activeTab === "plan" && overview && detailReady) && feedback}{sharedFilterBar}<StableReadContent owner={viewOwner} identity={currentUser} pending={viewPending}
       complete={viewComplete} error={viewError}>{regionNotice}{refreshError}{ageRefreshError}{inboundRefreshError}{content}</StableReadContent>{overlays}</>;
 
   if (usesInventoryAgeAnalysis && !ageAnalysis) {
@@ -1907,9 +1947,9 @@ export default function InventoryView({ customStartDate, customEndDate, currentU
         {!detailReady && !activeRegionErrors.detail && <SectionTableSkeleton rows={5} title="正在读取备货计划列表" note="上方计划汇总指标已可用，列表明细独立加载中…" />}
         <section hidden={!detailReady} style={detailReady ? undefined : { display: "none" }} className="panel table-panel replenishment-plan-panel ui-reveal-section">
           <div className="table-toolbar">
-            <div className="title-with-hint"><h2>备货计划</h2><HintBadge content="草稿可多选后一键确认并提交钉钉；已确认计划可批量重试钉钉表或发送群消息。" label="备货计划说明" /></div>
+            <div className="title-with-hint"><h2>备货计划</h2><HintBadge content="草稿可一键确认并提交钉钉，已确认计划可重试钉钉表或发送群消息。一键取消仅影响本页勾选的草稿和已确认计划，钉钉记录保留。" label="备货计划说明" /></div>
             <span className="soft-tag">本页 {overview.plansPagination.returned} / 共 {overview.plansPagination.total} 项</span>
-            {canManageInventory && <span className="soft-text plan-selection-hint">可按住鼠标拖动或 Shift 连选</span>}
+            {canManageInventory && <span className="soft-text plan-selection-hint">按住左键上下拖选，靠近边缘自动滚动，也可用 Shift 连选</span>}
             <div className="inventory-toolbar-actions">
               {canManageInventory && <>
                 <HoverTip content="下载标准 Excel 备货计划导入模板">
@@ -1917,27 +1957,35 @@ export default function InventoryView({ customStartDate, customEndDate, currentU
                 </HoverTip>
                 <input ref={planImportInputRef} type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" hidden onChange={(event) => void importReplenishmentPlans(event.target.files?.[0])} />
                 <HoverTip content="上传填写好的备货计划 Excel 批量导入草稿">
-                  <button type="button" className="row-action" disabled={planImporting || batchDraftConfirmLoading || batchDingTalkLoading || groupMessageLoading} onClick={() => planImportInputRef.current?.click()}>{planImporting ? "正在导入…" : "导入备货计划"}</button>
+                  <button type="button" className="row-action" disabled={planBusy} onClick={() => planImportInputRef.current?.click()}>{planImporting ? "正在导入…" : "导入备货计划"}</button>
                 </HoverTip>
                 <HoverTip content="勾选待确认草稿后，一键确认数量并同步提交至钉钉多维表">
-                  <button type="button" className="primary-button" disabled={selectedDraftPlans.length === 0 || batchDraftConfirmLoading || batchDingTalkLoading || groupMessageLoading || planImporting} onClick={() => void batchConfirmDraftPlans()}>{batchDraftConfirmLoading ? "正在确认并提交…" : `一键确认并提交钉钉（${selectedDraftPlans.length}）`}</button>
+                  <button type="button" className="primary-button" disabled={selectedDraftPlans.length === 0 || planBusy} onClick={() => void batchConfirmDraftPlans()}>{batchDraftConfirmLoading ? "正在确认并提交…" : `一键确认并提交钉钉（${selectedDraftPlans.length}）`}</button>
                 </HoverTip>
                 <HoverTip content="对勾选的已确认计划批量重试同步至钉钉多维表">
-                  <button type="button" className="primary-button" disabled={selectedConfirmedPlans.length === 0 || batchDraftConfirmLoading || batchDingTalkLoading || groupMessageLoading || planImporting} onClick={() => void batchSyncPlansToDingTalk()}>{batchDingTalkLoading ? "正在批量提交…" : `批量提交钉钉表（${selectedConfirmedPlans.length}）`}</button>
+                  <button type="button" className="primary-button" disabled={selectedConfirmedPlans.length === 0 || planBusy} onClick={() => void batchSyncPlansToDingTalk()}>{batchDingTalkLoading ? "正在批量提交…" : `批量提交钉钉表（${selectedConfirmedPlans.length}）`}</button>
                 </HoverTip>
                 <HoverTip content={groupSelectionReady ? "按采购与工厂汇总后发送钉钉群消息并 @ 对应采购" : "发送群消息要求全部所选计划均为已确认，且已填写对应采购和供应商"}>
-                  <button type="button" className="primary-button plan-group-send-button" disabled={!groupSelectionReady || groupMessageLoading || batchDraftConfirmLoading || batchDingTalkLoading || planImporting} onClick={() => void previewDingTalkGroupMessage()}>{groupMessageLoading && !groupPreview ? "正在核验钉钉…" : `发送钉钉群（${selectedConfirmedPlans.length}）`}</button>
+                  <button type="button" className="primary-button plan-group-send-button" disabled={!groupSelectionReady || planBusy} onClick={() => void previewDingTalkGroupMessage()}>{groupMessageLoading && !groupPreview ? "正在核验钉钉…" : `发送钉钉群（${selectedConfirmedPlans.length}）`}</button>
                 </HoverTip>
               </>}
               <button type="button" className="row-action" disabled={overview.plans.length === 0} onClick={() => downloadInventoryCsv(`备货计划_${overview.sync.inventoryAsOf ?? "snapshot"}_第${overview.plansPagination.page}页.csv`, [["计划ID", "货品编号", "货品名称", "品牌", "分类", "供应商", "入库库房", "对应采购", "对应运营", "部门", "备货类型", "现有库存", "近30天销量", "预计消耗周期(天)", "系统建议", "备货数量", "下单日期", "预计到货日", "状态", "是否验货", "备注", "创建时间", "更新时间"], ...overview.plans.map((plan) => [plan.id, plan.productCode, plan.productName, plan.brand, plan.category, plan.supplier, plan.warehouse, plan.buyer, plan.operatorName, plan.department, plan.planType, plan.currentStockQuantity, plan.sales30dQuantity, plan.coverageDays, plan.suggestedQuantity, plan.plannedQuantity, plan.orderDate, plan.expectedArrivalDate, planStatusLabel[plan.status], plan.requiresInspection ? "是" : "否", plan.notes, plan.createdAt, plan.updatedAt])])}>导出当前页 CSV</button>
               <button className="secondary-button" onClick={() => onModuleViewChange("overview")}>返回库存明细</button>
             </div>
           </div>
-          <div className="data-table-wrap data-refresh-region" aria-busy={loading}><table className="data-table replenishment-plan-table"><thead><tr><th className="plan-selection-cell"><input type="checkbox" aria-label="全选本页草稿和已确认备货计划" checked={allSelectablePlansSelected} disabled={selectablePlans.length === 0 || batchDraftConfirmLoading || batchDingTalkLoading} onChange={toggleAllPlanSelections} /></th><th>货品</th><th>品牌 / 供应商</th><th>入库库房</th><th>采购 / 运营</th><th>类型 / 部门</th><th>库存 / 近30天销量</th><th>预计消耗周期</th><th>备货数量</th><th>下单 / 到货</th><th>状态 / 验货</th><th>操作</th></tr></thead><tbody>
+          {canManageInventory && <div className="plan-selection-bar">
+            <span aria-live="polite">已选 <strong>{selectedPlans.length}</strong> 条 · 草稿 {selectedDraftPlans.length} 条 · 已确认 {selectedConfirmedPlans.length} 条 · 已保存 {formatCount(selectedPlanQuantity)} 件</span>
+            <button type="button" className="row-action" disabled={planBusy || !selectedPlans.length} onClick={() => { setSelectedPlanIds(new Set()); setGroupPreview(null); planLastClickedRef.current = null; }}>清空勾选</button>
+            <button type="button" className="row-action plan-cancel-button" disabled={planBusy || !selectedPlans.length} onClick={() => void batchCancelPlans()}>
+              {cancelProgress ? `正在取消 ${cancelProgress.done}/${cancelProgress.total}` : `一键取消（${selectedPlans.length}）`}
+            </button>
+          </div>}
+          {detailReady && feedback}
+          <div className="data-table-wrap data-refresh-region" aria-busy={loading}><table className="data-table replenishment-plan-table"><thead><tr><th className="plan-selection-cell"><input type="checkbox" aria-label="全选本页草稿和已确认备货计划" checked={allSelectablePlansSelected} disabled={selectablePlans.length === 0 || planBusy} onChange={toggleAllPlanSelections} /></th><th>货品</th><th>品牌 / 供应商</th><th>入库库房</th><th>采购 / 运营</th><th>类型 / 部门</th><th>库存 / 近30天销量</th><th>预计消耗周期</th><th>备货数量</th><th>下单 / 到货</th><th>状态 / 验货</th><th>操作</th></tr></thead><tbody>
             {planRows}
             {overview.plans.length === 0 && <tr><td colSpan={12}><div className="table-state">暂无备货计划。请在“库存总览”中创建备货计划。</div></td></tr>}
           </tbody></table></div>
-          <footer className="jd-sku-pagination"><span>第 {overview.plansPagination.page} / {Math.max(1, overview.plansPagination.totalPages)} 页</span><div><button type="button" className="row-action" disabled={loading || overview.plansPagination.page <= 1} onClick={() => setPlanPage((value) => Math.max(1, value - 1))}>上一页</button><button type="button" className="row-action" disabled={loading || overview.plansPagination.page >= Math.max(1, overview.plansPagination.totalPages)} onClick={() => setPlanPage((value) => value + 1)}>下一页</button></div></footer>
+          <footer className="jd-sku-pagination"><span>第 {overview.plansPagination.page} / {Math.max(1, overview.plansPagination.totalPages)} 页</span><div><button type="button" className="row-action" disabled={planBusy || overview.plansPagination.page <= 1} onClick={() => setPlanPage((value) => Math.max(1, value - 1))}>上一页</button><button type="button" className="row-action" disabled={planBusy || overview.plansPagination.page >= Math.max(1, overview.plansPagination.totalPages)} onClick={() => setPlanPage((value) => value + 1)}>下一页</button></div></footer>
         </section>
 
       </> : usesInboundMonitor && inboundMonitor ? <>
