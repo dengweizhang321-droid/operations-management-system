@@ -31,6 +31,7 @@ from .revisions import revision_value, bump_revision
 from .write_requests import lock_active_authority
 from .replenishment_health import waiting_for_stock
 from .guangdong_replenishment import add_remaining_quantities
+from .guangdong_self_operated import DISCLOSURES as SELF_OPERATED_DISCLOSURES, attach_self_operated
 
 MAX_ITEMS = 5000
 MAX_SUPPLEMENT_CATEGORIES = 100
@@ -722,6 +723,7 @@ def monitor(principal, options, *, export=False):
     category_rules = get_category_rules()
     supplement_categories = set(category_rules["supplementCategories"])
     items, latest, age_latest, sales, stale = _project_items(principal, watched)
+    self_operated = attach_self_operated(items)
     facets = {key: sorted({row[field] for row in items if row[field]}) for key, field in (("brands", "brand"), ("categories", "category"), ("suppliers", "supplier"))}
     keywords = list(dict.fromkeys(re.split(r"[\s,，;；]+", str(options.get("query") or "").strip().lower())))[:8]
     selected_brands = set(options.get("brands") or [])
@@ -771,6 +773,7 @@ def monitor(principal, options, *, export=False):
         "天猫仓（映射分类菜鸟仓）与京东仓总库存取最新吉客云库存快照中按仓库映射归类的全部仓库可用库存合计（不含刷刷仓）；7/15/30日销量为吉客云销售明细同类仓库正向出库合计，仅展示、不参与广东仓风险判定。",
         "库存 / 在途汇总=最新吉客云库存快照中按仓库映射计入库存的全部仓库（含广东仓；代发仓、刷刷仓等不计入库存的仓库除外）可用库存与在途合计，仅供展示。",
         "销量汇总=全部仓库近7/15/30日正向出库合计，不含刷刷仓，仅供展示。",
+        *SELF_OPERATED_DISCLOSURES,
     ]
     if category_rules["supplementCategories"]:
         disclosures.append(
@@ -778,6 +781,7 @@ def monitor(principal, options, *, export=False):
         )
     result = {"version": before, "sourceSnapshot": _digest(source_snapshot), "hasInventory": latest is not None,
         "sync": {"inventoryAsOf": latest.snapshot_date.isoformat() if latest else None, "inventoryAgeAsOf": age_latest.snapshot_date.isoformat() if age_latest else None, "salesThrough": sales.get("asOfDate"), "latestInventoryBatchId": latest.id if latest else None, "inventoryStale": stale},
+        "selfOperated": self_operated,
         "filters": facets, "categoryRules": {**category_rules, "appliedCount": supplement_applied_count}, "distribution": distribution, "watchCount": len(watched),
         "metrics": {"itemCount": len(filtered), "availableQuantity": sum(row["availableQuantity"] or 0 for row in filtered), "inTransitQuantity": sum(row["inTransitQuantity"] or 0 for row in filtered), "knownStockValueCents": sum(row["knownStockValueCents"] for row in filtered), "missingCostCount": sum(row["costMissing"] for row in filtered), "missingStockCount": sum(row["availableQuantity"] is None for row in filtered)},
         "pagination": {"page": page, "pageSize": size, "total": len(filtered), "totalPages": math.ceil(len(filtered) / size)},
