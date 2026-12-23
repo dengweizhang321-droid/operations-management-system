@@ -777,10 +777,10 @@ def prompt(session_id, payload, principal, *, resume_after=None):
     # can switch into plan mode after this exact prompt() call already
     # queued).
     raw_network = payload.get("network")
-    if (isinstance(raw_network, dict) and any(raw_network.get(key) is True for key in ("search", "fetch", "image"))):
+    if (isinstance(raw_network, dict) and any(raw_network.get(key) is True for key in ("search", "fetch", "image", "browser"))):
         from .pi_native import state_for as _network_state_for
         if _network_state_for(existing_session).mode != "execute":
-            raise AiError("计划模式不支持联网或生图授权，请先切换到执行模式", "pi_plan_read_only", 403)
+            raise AiError("计划模式不支持联网、生图或浏览器授权，请先切换到执行模式", "pi_plan_read_only", 403)
     network_grant = pi_network.validate_network_grant(payload.get("network"), principal, shop_selection=selection)
     skill_ids, skill_refs = skill_selection(payload)
     from . import report_library

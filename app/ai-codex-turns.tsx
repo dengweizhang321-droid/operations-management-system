@@ -11,6 +11,7 @@ import { canReadPiFile } from "./ai-codex-download";
 import type { AnalysisOptions } from "./ai-codex-analysis";
 import { renderAnalysisFencesToReadableMarkdown } from "@/lib/ai/codex-analysis";
 import type { PiSession, PiEvent, PiOperation, PiFile } from "./ai-pi-agent-view";
+import { BROWSER_TOOL_LABELS } from "./ai-browser-control";
 
 const CODEX_LIVE_ANALYSIS: AnalysisOptions = { waiting: true };
 
@@ -49,6 +50,7 @@ const titles: Record<string, string> = {
   get_product_performance: "查询商品经营表现", get_netshop_performance: "查询网店表现", get_netshop_promotion_insights: "查询推广表现",
   get_netshop_erp_comparison: "核对网店与 ERP", get_inventory_page_data: "查询库存明细", get_bi_cockpit: "查询经营驾驶舱",
   search_system_knowledge: "检索系统知识", search_personal_memory: "查询个人记忆", request_codex_domain_dataset: "申请跨业务数据集",
+  ...BROWSER_TOOL_LABELS,
 };
 const protectedTools = new Set(["request_codex_erp_dataset", "request_codex_dataset", "check_codex_dataset", "get_pi_netshop_performance_page"]);
 function label(event: PiEvent) {

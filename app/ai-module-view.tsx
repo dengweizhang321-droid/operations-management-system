@@ -13,6 +13,7 @@ const AiMemoryView = lazy(() => import("./ai-memory-view"));
 const AiSpaceView = lazy(() => import("./ai-space-view"));
 const AiSpaceManagementView = lazy(() => import("./ai-space-management-view"));
 const AiNetworkToolsSettingsView = lazy(() => import("./ai-network-tools-settings-view"));
+const AiBrowserSettingsView = lazy(() => import("./ai-browser-settings-view"));
 const AiReportWorkbenchView = lazy(() => import("./ai-report-workbench-view"));
 const AiPromptSettingsView = lazy(() => import("./ai-prompt-settings-view"));
 const AiProjectsPanel = lazy(() => import("./ai-projects-panel"));
@@ -319,6 +320,7 @@ export default function AiModuleView({
         <AiAssistantView currentUser={currentUser} workspace="management" />
         <AiSpaceManagementView currentUser={currentUser} />
         <AiNetworkToolsSettingsView />
+        <AiBrowserSettingsView />
       </Suspense>
     </div>}
 

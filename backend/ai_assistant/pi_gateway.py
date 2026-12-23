@@ -117,7 +117,7 @@ def network_admission(principal, operation):
     `if operation:` block below): Codex calls this directly without ever
     gaining the agent-tree/business-write surfaces those two still exclude.
     """
-    from . import pi_network
+    from . import pi_browser, pi_network
     network_grant = pi_network.authorized(operation)
     if not any(network_grant.values()):
         return [], []
@@ -133,7 +133,8 @@ def network_admission(principal, operation):
         return [], []
     network_catalog = transport.catalog(principal, "pi_business")
     permitted_network = {name for name, flag in {
-        "web_search": "search", "web_fetch": "fetch", "image_generate": "image"}.items()
+        "web_search": "search", "web_fetch": "fetch", "image_generate": "image",
+        **dict.fromkeys(pi_browser.TOOLS, "browser")}.items()
         if network_grant[flag]}
     admitted_network = [item for item in network_catalog if item.get("name") in permitted_network
         and "pi_business" in item.get("execution", {}).get("allowedSurfaces", [])
@@ -396,7 +397,7 @@ def _tool(payload, op, principal):
         if not PiExport.objects.filter(id=identifier(args.get("exportId")), operation=op).exists():
             raise AiError("导出不属于当前 Pi 操作", "access_denied", 403)
     all_entries, entries = catalog(principal, op)
-    from . import pi_native, pi_network
+    from . import pi_browser, pi_native, pi_network
     if name not in {entry["name"] for entry in entries}:
         # F2 follow-up (coordinator review): network_admission() now hides
         # these three tool names from the catalog entirely in plan mode (so
@@ -413,7 +414,8 @@ def _tool(payload, op, principal):
         grant = pi_network.authorized(op)
         granted_for_name = ((name == "web_search" and grant["search"])
             or (name == "web_fetch" and grant["fetch"])
-            or (name == "image_generate" and grant["image"]))
+            or (name == "image_generate" and grant["image"])
+            or (name in pi_browser.TOOLS and grant["browser"]))
         if granted_for_name and pi_native.state_for(op.session).mode == "plan":
             result = {"ok": False, "error": {"code": "pi_plan_read_only", "message": "计划模式禁止此执行能力"}}
             from .pi_workspace import result_summary
@@ -453,7 +455,8 @@ def _tool(payload, op, principal):
             # an unknown write or authorize a second action identity.
             result = {"ok": False, "error": {"code": error.code, "message": "业务动作准备未完成，请查看原意图与动作卡。"}}
         return {"content": [{"type": "text", "text": canonical(result)}], "details": result}, {}, ""
-    if name in pi_network.TOOLS:
+    if name in pi_network.TOOLS or name in pi_browser.TOOLS:
+        network_tools = pi_browser if name in pi_browser.TOOLS else pi_network
         try:
             with mutation():
                 # Internal re-authorization, no client-supplied admission to
@@ -473,9 +476,9 @@ def _tool(payload, op, principal):
                 # pre_dispatch errors, instead of freezing the operation.
                 pi_native.authorize(op, kind="business", name=name, lock=True, require_supplied=False)
             service.principal_for_work(op)
-            result = pi_network.run_command(name, args, op, principal, payload["requestId"])
+            result = network_tools.run_command(name, args, op, principal, payload["requestId"])
         except AiError as error:
-            # pre_dispatch is set only by pi_network itself, never inferred
+            # pre_dispatch is set only by pi_network/pi_browser, never inferred
             # from code/status, since the same shapes are reused for
             # genuinely unknown-effect failures that happen after a paid
             # call started. pi_plan_read_only from this branch's own
