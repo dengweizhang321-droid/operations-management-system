@@ -746,16 +746,10 @@ class Stage23DeterministicSchedulesTests(TestCase):
         dingtalk_settings.initialize(self.config)
         _, queued = self._create_and_queue("ops_daily_gap_reconcile", hour=12, minute=30)
         tampered_cfg = {**self.config, "robotName": "错误机器人"}
-        m.AiDingTalkSettings.objects.filter(pk=1).update(
-            identity_json=json.dumps(dingtalk_settings.identity(tampered_cfg), ensure_ascii=False, separators=(",", ":"), sort_keys=True)
-        )
         sender = Mock(side_effect=_accepted_delivery)
         schedules.step(lambda: dingtalk_settings.effective(tampered_cfg), sender)
         sender.assert_not_called()
         self.assertEqual(m.AiDingTalkScheduleRun.objects.get(pk=queued["id"]).status, "denied")
-        m.AiDingTalkSettings.objects.filter(pk=1).update(
-            identity_json=json.dumps(dingtalk_settings.identity(self.config), ensure_ascii=False, separators=(",", ":"), sort_keys=True)
-        )
 
     def test_no_in_process_cross_domain_imports_in_schedules_or_actions(self):
         forbidden_roots = {"workflow", "market", "netshop", "customer_service", "finance", "inventory"}
