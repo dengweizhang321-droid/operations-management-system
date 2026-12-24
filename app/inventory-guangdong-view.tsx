@@ -53,7 +53,7 @@ const STATUS_TAG_META: ReadonlyArray<{
   { code: "urgent", tag: "紧急", label: "紧急补货", shortLabel: "紧急补货", hint: "销售周转 ≤ 生产周期且未在备货跟进中" },
   { code: "followup", tag: "跟进", label: "已备货跟进（缺货）", shortLabel: "已备货缺货", hint: "已下备货计划但广东仓仍处于缺货/紧缺状态（每日定时监控自动剔除）" },
   { code: "warning", tag: "预警", label: "补货预警", shortLabel: "补货预警", hint: "销售周转低于生产周期与安全天数之和" },
-  { code: "stale", tag: "低周转", label: "低周转", shortLabel: "低周转", hint: "库存周转严格大于 180 天" },
+  { code: "stale", tag: "低周转", label: "低周转", shortLabel: ">180天", hint: "库存周转严格大于 180 天" },
   { code: "unknown", tag: "积压", label: "积压风险", shortLabel: "积压风险", hint: "近 30 日无正向出库、销量未匹配或周期缺失" },
   { code: "healthy", tag: "", label: "库存健康", shortLabel: "库存健康", hint: "可售天数充足，库存状态健康" },
 ];
@@ -250,9 +250,18 @@ export default function GuangdongInventoryView({ identity, canManage, filters, o
   };
   const saveCategoryRules = () => void run(async () => {
     if (!categoryRules) return;
+    const pending = customCategory.trim();
+    if (pending.length > 120) throw new Error("品类名称不能超过120字");
+    const nextCategories = pending && !ruleDraft.includes(pending)
+      ? [...ruleDraft, pending].sort()
+      : ruleDraft;
+    if (pending) {
+      setRuleDraft(nextCategories);
+      setCustomCategory("");
+    }
     const result = await jsonRequest<{ status: string }>("/category-rules", jsonBody({
       action: "category_rules",
-      supplementCategories: ruleDraft,
+      supplementCategories: nextCategories,
       version: categoryRules.version,
     }, "PATCH"));
     setNotice(result.status === "unchanged" ? "补充品类规则未变化，已核验一致。" : "补充品类规则已保存并回查。");
@@ -430,12 +439,13 @@ export default function GuangdongInventoryView({ identity, canManage, filters, o
                   <b>{totalScopedCount}</b>
                   <small>100%</small>
                 </span>
+                <span className={styles.statusBarTrack}><i style={{ width: "100%" }} /></span>
               </button>
               {tagDistribution.map((item) => {
                 const meta = STATUS_TAG_MAP.get(item.code);
                 const pressed = risk === item.code;
                 return (
-                  <HoverTip key={item.code} content={meta?.hint ?? item.label}>
+                  <HoverTip key={item.code} content={meta?.hint ?? item.label} className={styles.statusPillTip}>
                     <button
                       type="button"
                       aria-pressed={pressed}
@@ -642,6 +652,8 @@ export default function GuangdongInventoryView({ identity, canManage, filters, o
         </button>
       </div>
       <div className={styles.drawerBody}>
+        {error && <div className="inventory-feedback inventory-feedback-error" role="alert">{error}</div>}
+        {notice && <div className={styles.noticeBar} role="status"><span>{notice}</span><button type="button" className={styles.noticeClose} aria-label="关闭提示" onClick={() => setNotice("")}>×</button></div>}
         {panel === "watchlist" ? <>
           <div className={styles.drawerCard}>
             <div className={styles.drawerCardHead}>
@@ -835,6 +847,7 @@ export default function GuangdongInventoryView({ identity, canManage, filters, o
             <button type="button" className="row-action" disabled={busy} onClick={() => setEditing(null)}>取消</button>
           </div>
           <form key={`${editing.productCode}:${data.version}`} className={styles.modalForm} onSubmit={(event) => { event.preventDefault(); saveItem(event.currentTarget); }}>
+            {error && <div className="inventory-feedback inventory-feedback-error" role="alert">{error}</div>}
             <div className={styles.editorGrid}>
               <label>生产周期（天）<input name="lead" aria-label="型号生产周期" type="number" min={1} max={365} step={1} defaultValue={editing.leadDaysOverride ?? ""} placeholder={editing.supplierLeadDays === null ? "供应商未设置" : `供应商默认 ${editing.supplierLeadDays}`} disabled={busy} /></label>
               <label>安全天数<input name="buffer" aria-label="型号安全天数" type="number" min={0} max={365} step={1} defaultValue={editing.bufferDaysOverride ?? ""} placeholder={`供应商默认 ${editing.supplierBufferDays}`} disabled={busy} /></label>

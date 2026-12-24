@@ -68,8 +68,11 @@ test("广东网关允许有界reader读取，拒绝向reader提交清单写入",
   let requests = 0;
   const fetchImpl = async () => { requests++; return Response.json({ items: [] }, { headers: { "x-inventory-data-revision": "1:abcdef123456" } }); };
   await service.requestJson(principal, { method: "GET", path: INVENTORY_GUANGDONG_PATH, service: "reader" }, { fetchImpl });
+  await service.requestJson(principal, { method: "GET", path: INVENTORY_GUANGDONG_PATH + "/category-rules", service: "reader" }, { fetchImpl });
+  await service.requestJson(principal, { method: "PATCH", path: INVENTORY_GUANGDONG_PATH + "/category-rules", service: "writer", payload: {} }, { fetchImpl });
   await assert.rejects(() => service.requestJson(principal, { method: "POST", path: INVENTORY_GUANGDONG_PATH + "/import", service: "reader", payload: {} }, { fetchImpl }));
-  assert.equal(requests, 1);
+  await assert.rejects(() => service.requestJson(principal, { method: "PATCH", path: INVENTORY_GUANGDONG_PATH + "/category-rules", service: "reader", payload: {} }, { fetchImpl }));
+  assert.equal(requests, 3);
 });
 
 test("广东清单新模板与粘贴支持吉客云名称、混合编码名称及四列导入", () => {
