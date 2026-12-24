@@ -288,7 +288,8 @@ def mcp_catalog(principal, op):
     """
     _, readonly = pi_gateway.catalog(principal)
     _, admitted_network = pi_gateway.network_admission(principal, op)
-    selected = pi_selection.filter_catalog([*readonly, *admitted_network], pi_selection.for_operation(op))
+    _, admitted_gov = pi_gateway.governed_action_admission(principal, op)
+    selected = pi_selection.filter_catalog([*readonly, *admitted_network, *admitted_gov], pi_selection.for_operation(op))
     if not pi_selection.codex_datasets_enabled():
         selected = [item for item in selected if item["name"] not in pi_selection.CODEX_DATASET_TOOLS]
     return [entry for entry in selected if entry["name"] not in CODEX_MCP_EXCLUDED]
@@ -355,8 +356,8 @@ def _strip_network_tools(tools):
     """G3 (coordinator review, 2026-12-09): a collaborator subagent thread
     gets exactly the same cooperative-client restriction _strip_spawn_agent
     already gives multi_agent_v1 -- the mcp__teruisi namespace's own declared
-    inner tool list loses web_search/web_fetch/image_generate before it ever
-    reaches the real provider, so a subagent's own model never sees them
+    inner tool list loses web_search/web_fetch/image_generate and the browser_*
+    tools before it ever reaches the real provider, so a subagent's own model never sees them
     declared and (trusting the client not to call an undeclared tool, the
     same trust _strip_spawn_agent already relies on) never asks the
     forwarder for one. This is necessarily cooperative, not cryptographic:
@@ -376,9 +377,10 @@ def _strip_network_tools(tools):
         if isinstance(item, dict) and item.get("type") == "namespace" and item.get("name") == CODEX_MCP_NAMESPACE:
             inner = item.get("tools")
             if isinstance(inner, list):
-                from . import pi_network
+                from . import pi_browser, pi_full_auto, pi_network
+                hidden = set(pi_network.TOOLS) | set(pi_browser.TOOLS) | set(pi_full_auto.TOOLS)
                 item = {**item, "tools": [entry for entry in inner
-                    if not (isinstance(entry, dict) and entry.get("name") in pi_network.TOOLS)]}
+                    if not (isinstance(entry, dict) and entry.get("name") in hidden)]}
         result.append(item)
     return result
 
@@ -553,7 +555,7 @@ def model_relay(payload, op, principal):
     # `metadata` and `user` are dropped entirely (never forwarded), per the
     # same review: nothing here ever inspected what Codex might put in
     # either, so neither is let through at all.
-    from . import pi_network
+    from . import pi_full_auto, pi_network
     # S4/G3 (coordinator review): Pi's own _model() appends the same
     # authorization_hint() text to its system prompt whenever network is
     # granted; Codex's main thread must get the identical rule, never a
@@ -564,6 +566,7 @@ def model_relay(payload, op, principal):
     native_plan = any(t.get("type") == "function" and t.get("name") == "update_plan" for t in body.get("tools", []))
     analysis_hint = instructions_for_analysis(pi_selection.codex_datasets_enabled(), native_plan=native_plan, main=not is_subagent)
     network_hint = "" if is_subagent else pi_network.authorization_hint(op)
+    full_auto_hint = "" if is_subagent else pi_full_auto.authorization_hint(op, principal)
     library_skill_hint = ""
     if not is_subagent:
         op_payload = json.loads(op.payload_json or "{}")
@@ -581,7 +584,7 @@ def model_relay(payload, op, principal):
             )
     relayed = {key: value for key, value in body.items() if key not in ("metadata", "user")}
     relayed.update(model=model.model_name, stream=True, store=False,
-                   instructions=(instructions + "\n" if instructions else "") + pi_gateway.PI_REPORTING_RULES + analysis_hint + network_hint + library_skill_hint)
+                   instructions=(instructions + "\n" if instructions else "") + pi_gateway.PI_REPORTING_RULES + analysis_hint + network_hint + full_auto_hint + library_skill_hint)
     if "tools" in relayed:
         relayed["tools"] = _strip_unused_mcp_resource_tools(relayed["tools"])
     if is_subagent:
@@ -815,10 +818,11 @@ def mcp(payload, op, principal):
                 raise
             return _mcp_call_error(str(error)), {}, ""
         service.principal_for_work(op)
-        from . import pi_network
-        if name in pi_network.TOOLS:
+        from . import pi_browser, pi_full_auto, pi_network
+        if name in pi_network.TOOLS or name in pi_browser.TOOLS:
+            network_tools = pi_browser if name in pi_browser.TOOLS else pi_network
             try:
-                result = pi_network.run_command(name, arguments, op, principal, payload["requestId"])
+                result = network_tools.run_command(name, arguments, op, principal, payload["requestId"])
             except AiError as error:
                 # Same pre_dispatch-only soft catch as pi_gateway._tool()'s
                 # own pi_network branch: a rejection pi_network raised before
@@ -832,6 +836,18 @@ def mcp(payload, op, principal):
             result = result_summary(result, 40000)
             return {"status": 200, "contentType": "application/json", "json": {
                 "content": [{"type": "text", "text": canonical(result)}], "isError": False}}, {}, ""
+        if name in pi_full_auto.TOOLS:
+            try:
+                result = pi_full_auto.run_command(name, arguments, op, principal, payload["requestId"])
+            except AiError as error:
+                if not getattr(error, "pre_dispatch", False) or isinstance(error, service.PiWorkCanceled):
+                    raise
+                return _mcp_call_error(str(error)), {}, ""
+            from .pi_workspace import result_summary
+            result = result_summary(result, 40000)
+            is_err = result.get("ok") is False
+            return {"status": 200, "contentType": "application/json", "json": {
+                "content": [{"type": "text", "text": canonical(result)}], "isError": is_err}}, {}, ""
         try:
             effective = _catalog_page(name, arguments)
             result, _, _ = pi_gateway._central_readonly(name, effective, op, principal, payload["requestId"])

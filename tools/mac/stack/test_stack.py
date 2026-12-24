@@ -3,8 +3,10 @@
 Every script is imported against a throwaway host tree through
 TERUISI_MAC_STACK_CONFIG, so nothing touches the running copy or its services.
 """
+import contextlib
 import fcntl
 import importlib
+import io
 import json
 import os
 from pathlib import Path
@@ -176,6 +178,8 @@ CTX = {
     "internal_secret": "i" * 40,
     "ai_encryption_key": "k" * 40,
     "django_secret": "d" * 96,
+    "ai_browser_secret": "b" * 64,
+    "dws_bridge_secret": "w" * 64,
     "role_passwords": {},
     "authorities": {key: (f"{key.lower()}-epoch", f"{key.lower()}-cutover")
                     for key in ("SALES", "ERP", "FINANCE", "NETSHOP", "MARKET", "PRODUCTS", "INVENTORY",
@@ -354,6 +358,122 @@ class VerifyStackTests(TreeCase):
                 patch.object(self.vs, "status_stack") as status, self.assertRaises(SystemExit):
             self.vs.main()
         status.assert_not_called()
+
+
+# ---------------------------------------------------------------- AI browser service
+
+class FakeProc:
+    def __init__(self, pid=4242, returncode=None):
+        self.pid, self.returncode = pid, returncode
+
+    def poll(self):
+        return self.returncode
+
+
+class AiBrowserTests(TreeCase):
+    def setUp(self):
+        super().setUp()
+        self.vs = self.tree.load("mac_verify_stack")
+        for index, path in enumerate(self.vs.AI_BROWSER_CODE):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(f"file {index}\n", encoding="utf-8")
+        self.vs.LOGS_DIR.mkdir(parents=True, exist_ok=True)
+        self.ctx = {"ai_browser_secret": "b" * 64}
+        self.signals = []
+
+    def run_ensure(self, records, *, alive=(), listening=(), digest=None, health_pid=None, proc=None, command=None):
+        """ensure_ai_browser with every process and network access faked."""
+        running = set(alive)
+        proc = proc or FakeProc()
+
+        def probe():
+            return True, {"pid": health_pid or proc.pid, "codeDigest": digest or self.vs.ai_browser_code_digest()}
+
+        def kill(pid, sig):
+            self.signals.append((pid, sig))
+            running.discard(pid)
+
+        out = io.StringIO()
+        line = command if command is not None else f"node {self.vs.AI_BROWSER_SCRIPT}"
+        with patch.object(self.vs, "pid_alive", side_effect=lambda pid: pid in running), \
+                patch.object(self.vs, "is_port_listening", side_effect=list(listening) or [False]), \
+                patch.object(self.vs, "probe_ai_browser", side_effect=probe), \
+                patch.object(self.vs, "command_line", return_value=line), \
+                patch.object(self.vs.os, "kill", side_effect=kill), \
+                patch.object(self.vs.subprocess, "Popen", return_value=proc) as popen, \
+                contextlib.redirect_stdout(out):
+            self.vs.ensure_ai_browser(records, self.ctx)
+        self.output = out.getvalue()
+        self.assertNotIn("b" * 64, self.output)
+        return popen
+
+    def test_secret_is_private_and_reused(self):
+        first = self.vs.ensure_ai_browser_secret()
+        self.assertGreaterEqual(len(first), 32)
+        self.assertEqual(self.vs.ensure_ai_browser_secret(), first)
+        self.assertEqual(self.vs.AI_BROWSER_SECRET_PATH, self.tree.pg_root / "ai_browser.secret")
+        self.assertEqual(self.vs.AI_BROWSER_SECRET_PATH.stat().st_mode & 0o777, 0o600)
+
+    def test_only_ai_services_get_the_url_and_secret(self):
+        ctx = dict(CTX, role_passwords={item[2]: "p" for item in self.vs.SERVICES})
+        for service in self.vs.SERVICES:
+            with patch.object(self.vs, "ai_env", return_value={}):
+                env = self.vs.build_service_env(service, ctx)
+            if service[3] in {"ai_reader", "ai_writer"}:
+                self.assertEqual(env["TERUISI_AI_BROWSER_URL"], "http://127.0.0.1:5793")
+                self.assertEqual(env["TERUISI_AI_BROWSER_SECRET"], "b" * 64)
+            else:
+                self.assertNotIn("TERUISI_AI_BROWSER_SECRET", env)
+
+    def test_starts_with_the_contract_environment(self):
+        records = {}
+        popen = self.run_ensure(records, alive={4242})
+        args, env = popen.call_args.args[0], popen.call_args.kwargs["env"]
+        self.assertEqual(args, [str(self.vs.NODE_BIN), str(self.vs.AI_BROWSER_SCRIPT)])
+        self.assertEqual(env["TERUISI_AI_BROWSER_DATA_DIR"], str(self.tree.support / "ai-browser"))
+        self.assertEqual(env["TERUISI_AI_BROWSER_STATE"], str(self.vs.RUNTIME_DIR / "ai-browser/state.json"))
+        self.assertNotIn("TERUISI_AI_BROWSER_HEADLESS", env)
+        self.assertNotIn("TERUISI_AI_BROWSER_TEST_ALLOW_ORIGIN", env)
+        self.assertEqual(records["aiBrowser"], {"pid": 4242, "port": 5793})
+
+    def test_a_current_service_is_left_alone_and_a_stale_one_is_restarted(self):
+        records = {"aiBrowser": {"pid": 100}}
+        popen = self.run_ensure(records, alive={100}, listening=[True], health_pid=100)
+        popen.assert_not_called()
+        self.assertEqual(self.signals, [])
+        popen = self.run_ensure(records, alive={100, 4242}, listening=[True, False], health_pid=100, digest="old")
+        self.assertEqual(self.signals, [(100, signal.SIGTERM)])
+        popen.assert_called_once()
+
+    def test_a_reused_pid_is_not_signalled(self):
+        records = {"aiBrowser": {"pid": 100}}
+        self.run_ensure(records, alive={100}, listening=[False, False], command="/usr/bin/other program")
+        self.assertEqual(self.signals, [])
+
+    def test_a_stranger_on_the_port_and_failures_only_warn(self):
+        popen = self.run_ensure({}, listening=[True])
+        popen.assert_not_called()
+        self.assertIn("Warning", self.output)
+        records = {}
+        self.run_ensure(records, proc=FakeProc(returncode=1))
+        self.assertIn("exited early", self.output)
+        self.assertNotIn("aiBrowser", records)
+        self.ctx = {}  # any unexpected error stays inside
+        self.run_ensure({})
+        self.assertIn("Warning", self.output)
+
+    def test_stop_paths_stop_it(self):
+        for stop in (self.vs.stop_ai_worker_only, self.vs.stop_stack):
+            with self.subTest(stop=stop.__name__):
+                self.vs.save_pids({"aiBrowser": {"pid": 100}})
+                with patch.object(self.vs, "load_ai_runtime", side_effect=RuntimeError("none")), \
+                        patch.object(type(self.vs.WORKER), "stop", return_value=[]), \
+                        patch.object(self.vs, "stop_ai_browser",
+                                     side_effect=lambda records: records.pop("aiBrowser", None)) as stopped, \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    stop()
+                stopped.assert_called_once()
+                self.assertNotIn("aiBrowser", self.vs.load_pids())
 
 
 # ---------------------------------------------------------------- frontend worker process

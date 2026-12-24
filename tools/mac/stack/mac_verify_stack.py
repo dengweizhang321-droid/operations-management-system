@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -24,7 +25,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import stack_layout  # noqa: E402
-from stack_process import FrontendWorker, django_owned, is_port_listening  # noqa: E402
+from stack_process import FrontendWorker, command_line, django_owned, is_port_listening  # noqa: E402
 
 os.umask(0o077)
 
@@ -58,6 +59,11 @@ DJANGO_SECRET_KEY_PATH = PG_ROOT / "django_secret_key.secret"
 DWS_BRIDGE_SECRET_PATH = PG_ROOT / "dws_bridge.secret"
 DWS_BRIDGE_PORT = 5792
 DWS_BRIDGE_SCRIPT = REPO / "tools/mac/dws_local_bridge.py"
+AI_BROWSER_SECRET_PATH = PG_ROOT / "ai_browser.secret"
+AI_BROWSER_PORT = 5793
+AI_BROWSER_SCRIPT = REPO / "tools/mac/ai_browser_bridge.mjs"
+# Same files, same order as codeDigest in the service: a change to any of them restarts it.
+AI_BROWSER_CODE = (AI_BROWSER_SCRIPT, REPO / "tools/mac/ai_browser_policy.mjs", REPO / "config/ai-browser-policy.json")
 
 OPENER = build_opener(ProxyHandler({}))
 
@@ -132,6 +138,18 @@ def ensure_dws_bridge_secret() -> str:
             return val
     val = secrets.token_hex(32)
     fd = os.open(DWS_BRIDGE_SECRET_PATH, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(val + "\n")
+    return val
+
+
+def ensure_ai_browser_secret() -> str:
+    if AI_BROWSER_SECRET_PATH.is_file():
+        val = AI_BROWSER_SECRET_PATH.read_text(encoding="utf-8").strip()
+        if len(val) >= 32:
+            return val
+    val = secrets.token_hex(32)
+    fd = os.open(AI_BROWSER_SECRET_PATH, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write(val + "\n")
     return val
@@ -267,6 +285,7 @@ def stack_context() -> dict:
             "django_secret": ensure_django_secret_key(),
             "dws_bridge_secret": ensure_dws_bridge_secret(),
             "dev_vars": dev_vars,
+            "ai_browser_secret": ensure_ai_browser_secret(),
             "role_passwords": json.loads(ROLES_SECRET_PATH.read_text(encoding="utf-8")),
             "authorities": load_authorities()}
 
@@ -497,7 +516,9 @@ def build_service_env(service: tuple, ctx: dict, application_name: str | None = 
         env["TERUISI_DJANGO_ERP_REFERENCE_READER_BASE_URL"] = "http://127.0.0.1:8091"
         env["AI_SECRET_ENCRYPTION_KEY"] = ai_encryption_key if process_role == "ai_writer" else ""
         env["TERUISI_DWS_BRIDGE_URL"] = f"http://127.0.0.1:{DWS_BRIDGE_PORT}"
-        env["TERUISI_DWS_BRIDGE_SECRET"] = dws_bridge_secret
+        env["TERUISI_DWS_BRIDGE_SECRET"] = ctx["dws_bridge_secret"]
+        env["TERUISI_AI_BROWSER_URL"] = f"http://127.0.0.1:{AI_BROWSER_PORT}"
+        env["TERUISI_AI_BROWSER_SECRET"] = ctx["ai_browser_secret"]
         if process_role == "ai_writer":
             env["TERUISI_DJANGO_WORKFLOW_WRITER_BASE_URL"] = "http://127.0.0.1:8062"
             env["TERUISI_DJANGO_FINANCE_WRITER_BASE_URL"] = "http://127.0.0.1:8012"
@@ -595,6 +616,8 @@ def start_stack() -> None:
     print("All 23/23 Django services are READY!", flush=True)
     # Start host loopback DingTalk DWS bridge (127.0.0.1:5792) before Worker / AI sessions.
     ensure_dws_bridge(records, ctx)
+    # AI-only browser service (127.0.0.1:5793); it never blocks the rest of the stack.
+    ensure_ai_browser(records, ctx)
     # Start the :3000 Worker before Pi worker so internal edge calls succeed immediately.
     start_worker(records)
     # A restarted AI writer means new backend code: the Pi worker must restart with it.
@@ -679,6 +702,92 @@ def ensure_dws_bridge(records: dict, ctx: dict) -> None:
         time.sleep(0.2)
 
 
+def probe_ai_browser() -> tuple[bool, dict]:
+    req = Request(f"http://127.0.0.1:{AI_BROWSER_PORT}/health", headers={"Accept": "application/json"})
+    with OPENER.open(req, timeout=3) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+        return resp.status == 200 and data.get("ok") is True, data
+
+
+def ai_browser_code_digest() -> str:
+    digest = hashlib.sha256()
+    for path in AI_BROWSER_CODE:
+        digest.update(path.read_bytes())
+    return digest.hexdigest()
+
+
+def stop_ai_browser(records: dict) -> None:
+    rec = records.pop("aiBrowser", None)
+    pid = int((rec or {}).get("pid") or 0)
+    # A stale record may name a reused pid: only signal our own service script.
+    if pid > 1 and pid_alive(pid) and str(AI_BROWSER_SCRIPT.name) in command_line(pid):
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+        # The service closes its Chrome first and exits within 8 seconds.
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and pid_alive(pid):
+            time.sleep(0.1)
+
+
+def ensure_ai_browser(records: dict, ctx: dict) -> None:
+    """Start or refresh the AI browser service. Every failure is a warning only."""
+    try:
+        if not AI_BROWSER_SCRIPT.is_file():
+            return
+        rec_pid = int((records.get("aiBrowser") or {}).get("pid") or 0)
+        if rec_pid > 1 and pid_alive(rec_pid) and is_port_listening(AI_BROWSER_PORT):
+            try:
+                ok, data = probe_ai_browser()
+                if ok and int(data.get("pid") or 0) == rec_pid and data.get("codeDigest") == ai_browser_code_digest():
+                    return
+            except Exception:
+                pass
+        stop_ai_browser(records)
+        save_pids(records)
+        if is_port_listening(AI_BROWSER_PORT):
+            print(f"Warning: port {AI_BROWSER_PORT} already in use, AI browser service not started", flush=True)
+            return
+        service_env = {
+            "PATH": f"{NODE_BIN_DIR}:/usr/bin:/bin:/usr/sbin:/sbin",
+            "HOME": str(LAYOUT.home),
+            "LANG": "en_US.UTF-8",
+            "UV_THREADPOOL_SIZE": "16",  # one DNS lookup per page host
+            "TERUISI_AI_BROWSER_PORT": str(AI_BROWSER_PORT),
+            "TERUISI_AI_BROWSER_SECRET": ctx["ai_browser_secret"],
+            "TERUISI_AI_BROWSER_DATA_DIR": str(LAYOUT.support_dir / "ai-browser"),
+            "TERUISI_AI_BROWSER_STATE": str(RUNTIME_DIR / "ai-browser/state.json"),
+        }
+        with (LOGS_DIR / "ai.browser.stdout.log").open("ab") as out_f, \
+                (LOGS_DIR / "ai.browser.stderr.log").open("ab") as err_f:
+            proc = subprocess.Popen(
+                [str(NODE_BIN), str(AI_BROWSER_SCRIPT)], cwd=str(REPO), env=service_env,
+                stdin=subprocess.DEVNULL, stdout=out_f, stderr=err_f, start_new_session=True,
+            )
+        # Recorded before it answers, so a slow start is still stopped with the stack.
+        records["aiBrowser"] = {"pid": proc.pid, "port": AI_BROWSER_PORT}
+        save_pids(records)
+        deadline = time.monotonic() + 6
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                records.pop("aiBrowser", None)
+                save_pids(records)
+                print(f"Warning: AI browser service exited early ({proc.returncode})", flush=True)
+                return
+            try:
+                ok, data = probe_ai_browser()
+                if ok and int(data.get("pid") or 0) == proc.pid:
+                    print(f"AI browser service READY on 127.0.0.1:{AI_BROWSER_PORT}", flush=True)
+                    return
+            except Exception:
+                pass
+            time.sleep(0.2)
+        print("Warning: AI browser service did not answer yet", flush=True)
+    except Exception as exc:
+        print(f"Warning: AI browser service not started: {type(exc).__name__}", flush=True)
+
+
 def start_worker(records: dict) -> None:
     """启动 Vite/Worker 前端 (127.0.0.1:3000)；只把实际监听端口的本仓库进程记入 services.pids.json。"""
     recorded = recorded_worker_pid(records)
@@ -739,6 +848,7 @@ def stop_stack(with_postgres: bool = False) -> None:
         print(f"Pi worker 停止结果未知（保留 AI writer 与 Runner 状态）：{type(exc).__name__}: {exc}", flush=True)
     records = load_pids()
     stop_dws_bridge(records)
+    stop_ai_browser(records)
     worker_error = None
     try:
         print(f"Stopped Worker {WORKER.stop(recorded_worker_pid(records)) or '(not running)'}", flush=True)
@@ -801,6 +911,11 @@ def status_stack() -> None:
     except Exception:
         print(f"DWS bridge (127.0.0.1:{DWS_BRIDGE_PORT}): not listening")
     try:
+        ok, _ = probe_ai_browser()
+        print(f"AI browser (127.0.0.1:{AI_BROWSER_PORT}):", "ready" if ok else "degraded")
+    except Exception:
+        print(f"AI browser (127.0.0.1:{AI_BROWSER_PORT}): not listening")
+    try:
         rt = load_ai_runtime()
         print("AI runtime:", json.dumps(rt.status(rt.Lima()), ensure_ascii=False))
     except Exception as exc:
@@ -808,11 +923,14 @@ def status_stack() -> None:
 
 
 def stop_ai_worker_only() -> None:
-    """Gracefully stop Pi worker, Codex preview validator and host DWS bridge before Django backend restarts."""
+    """Gracefully stop Pi worker, Codex preview validator and host bridges before Django backend restarts."""
     try:
         records = load_pids()
         if "dwsBridge" in records:
             stop_dws_bridge(records)
+            save_pids(records)
+        if "aiBrowser" in records:
+            stop_ai_browser(records)
             save_pids(records)
     except Exception:
         pass

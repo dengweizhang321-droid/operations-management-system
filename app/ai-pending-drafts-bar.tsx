@@ -38,6 +38,9 @@ const KIND_LABELS: Record<string, string> = {
   system_space_image_draft: "AI 空间生成图片",
   system_knowledge_ingest_draft: "产品知识库入库",
   system_config_update_draft: "系统配置更新",
+  inventory_plan_action: "库存备货与监控操作",
+  workflow_operation_action: "运营事务与工作计划",
+  auxiliary_config_action: "系统辅助配置",
   jd_promotion_adjustment_draft: "京准通推广调整建议草稿",
   replenishment_draft: "备货建议草稿",
 };
@@ -105,7 +108,7 @@ export function AiPendingDraftsBar({ enabled }: { enabled: boolean }) {
             : "确认执行失败";
         throw new Error(msg);
       }
-      setNotice(`已确认并写入钉钉：「${draft.title}」`);
+      setNotice(`已确认并执行：「${draft.title}」`);
       await refresh();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));

@@ -34,7 +34,7 @@ def operation_record(row, *, skills_loaded=None):
         "businessIntents": pi_business.intents(row)}
 
 
-def session_record(row, *, engine=None, retired_view=False):
+def session_record(row, *, engine=None, retired_view=False, execution_authorization=None):
     # retired_view: pi_retirement.viewable() already proved this frozen
     # session is a retired-host session the caller may read (owner, role and
     # scope unchanged). Every other frozen session stays hidden as before.
@@ -56,6 +56,10 @@ def session_record(row, *, engine=None, retired_view=False):
         from . import pi_codex
         engine = pi_codex.engine_for(row)
     result["engine"] = engine
+    if execution_authorization is None:
+        from . import pi_full_auto
+        execution_authorization = pi_full_auto.session_authorization(row)
+    result["executionAuthorization"] = execution_authorization
     return result
 
 
@@ -247,14 +251,17 @@ def _create_prewarm_operation(session, engine, selection):
 
 
 def create_session(payload, principal):
-    from . import pi_selection
-    fields(payload, {"clientRequestId", "title", "scope", "shopSelection", "engine", "prewarm"}, {"clientRequestId"})
+    from . import pi_full_auto, pi_selection
+    fields(payload, {"clientRequestId", "title", "scope", "shopSelection", "engine", "prewarm", "executionAuthorization"}, {"clientRequestId"})
     key = identifier(payload["clientRequestId"], "clientRequestId")
     title = text(payload.get("title", "新对话"), "标题", 160)
     scope = payload.get("scope", principal.scope)
     if not valid_scope(scope) or not scope_covers(principal.scope, scope):
         raise AiError("会话范围超出当前授权", "access_denied", 403)
     selection = pi_selection.normalize(payload.get("shopSelection"), principal)
+    exec_auth = pi_full_auto.validate_authorization_mode(
+        payload.get("executionAuthorization"), principal, shop_selection=selection
+    )
     # Contract 4.5: engine defaults to "pi" and participates in the binding
     # digest the same way every other create_session field does -- the same
     # clientRequestId replayed with a different engine is a conflicting
@@ -296,9 +303,11 @@ def create_session(payload, principal):
         # into that operation's own payload_json (engine_for()'s first,
         # preferred source).
         event(row, "session_created", {"engine": engine})
+        if exec_auth == "full_auto":
+            pi_full_auto.set_session_authorization(row, "full_auto", principal)
         if prewarm and _prewarm_eligible(principal):
             _create_prewarm_operation(row, engine, selection)
-        return {"session": session_record(row, engine=engine), "replayed": False}
+        return {"session": session_record(row, engine=engine, execution_authorization=exec_auth), "replayed": False}
 
 
 def _delivery_states(op_ids, principal):
@@ -355,8 +364,10 @@ def listing(params, principal):
         if engine is None and session_id in created_events:
             engine = json.loads(created_events[session_id]).get("engine")
         engines[session_id] = engine or "pi"
-    from . import pi_retirement
+    from . import pi_full_auto, pi_retirement
+    from .pi_models import PiWorkspace
     retired_ids = pi_retirement.retired_session_ids(ids)
+    workspace_states = dict(PiWorkspace.objects.filter(session_id__in=ids).values_list("session_id", "state_json"))
     deliveries = _delivery_states([r.latest_id for r in page if r.latest_operation_status == "succeeded"
                                     and engines[r.id] == "codex"], principal)
     items = []
@@ -364,7 +375,8 @@ def listing(params, principal):
         last_status = deliveries.get(row.latest_id, row.latest_operation_status)
         row = get_session(row.id, principal)
         retired_view = pi_retirement.viewable(row, principal, retired=row.id in retired_ids)
-        value = session_record(row, engine=engines[row.id], retired_view=retired_view)
+        auth_mode = pi_full_auto.session_authorization(row, workspace_state=workspace_states.get(row.id, ""))
+        value = session_record(row, engine=engines[row.id], retired_view=retired_view, execution_authorization=auth_mode)
         if row.status != "frozen" or retired_view:
             value["latestOperationStatus"] = last_status
         if row.status == "frozen" and not retired_view:
@@ -374,17 +386,25 @@ def listing(params, principal):
 
 
 def rename_session(session_id, payload, principal):
-    fields(payload, {"title"}, {"title"})
-    new_title = text(payload["title"], "标题", 160)
+    from . import pi_full_auto
+    fields(payload, {"title", "executionAuthorization"})
+    if "title" not in payload and "executionAuthorization" not in payload:
+        raise AiError("请提供标题或执行授权设置")
+    new_title = text(payload["title"], "标题", 160) if "title" in payload else None
+    new_auth = payload.get("executionAuthorization") if "executionAuthorization" in payload else None
     get_session(session_id, principal)
     with mutation(principal):
         row = get_session(session_id, principal, lock=True)
         if row.status == "frozen":
-            raise AiError("已隔离会话不能修改标题", "conflict", 409)
-        row.title = new_title
-        row.updated_at = timezone.now()
-        row.save(update_fields=["title", "updated_at"])
-        return {"session": session_record(row)}
+            raise AiError("已隔离会话不能修改设置", "conflict", 409)
+        if new_title is not None:
+            row.title = new_title
+            row.updated_at = timezone.now()
+            row.save(update_fields=["title", "updated_at"])
+        auth_mode = None
+        if new_auth is not None:
+            auth_mode = pi_full_auto.set_session_authorization(row, new_auth, principal)
+        return {"session": session_record(row, execution_authorization=auth_mode)}
 
 
 def detail(session_id, principal):
@@ -757,10 +777,10 @@ def prompt(session_id, payload, principal, *, resume_after=None):
     # can switch into plan mode after this exact prompt() call already
     # queued).
     raw_network = payload.get("network")
-    if (isinstance(raw_network, dict) and any(raw_network.get(key) is True for key in ("search", "fetch", "image"))):
+    if (isinstance(raw_network, dict) and any(raw_network.get(key) is True for key in ("search", "fetch", "image", "browser"))):
         from .pi_native import state_for as _network_state_for
         if _network_state_for(existing_session).mode != "execute":
-            raise AiError("计划模式不支持联网或生图授权，请先切换到执行模式", "pi_plan_read_only", 403)
+            raise AiError("计划模式不支持联网、生图或浏览器授权，请先切换到执行模式", "pi_plan_read_only", 403)
     network_grant = pi_network.validate_network_grant(payload.get("network"), principal, shop_selection=selection)
     skill_ids, skill_refs = skill_selection(payload)
     from . import report_library
@@ -871,8 +891,18 @@ def prompt(session_id, payload, principal, *, resume_after=None):
         if session.title == "新对话":
             session.title = " ".join(message.split())[:60]
         from .pi_context import branch_binding
-        from . import codex_guidance
+        from . import codex_guidance, pi_full_auto
         guidance = codex_guidance.pin(model.id, message, principal) if engine == "codex" else {}
+        session_full_auto = (
+            pi_full_auto.session_authorization(
+                session, workspace_state=current_workspace.state_json if current_workspace else None
+            ) == "full_auto"
+            and principal.role == "admin"
+            and principal.scope is None
+            and scope is None
+            and selection is None
+            and native_state.mode == "execute"
+        )
         op = PiOperation.objects.create(id=uid("pi-op"), session=session, client_request_id=key, request_digest=binding,
             epoch=session.epoch, generation=session.generation, seq=session.operation_seq, actor_role=principal.role,
             scope_json=canonical(scope), model_id=model.id, model_version=model.version,
@@ -881,6 +911,7 @@ def prompt(session_id, payload, principal, *, resume_after=None):
                 "nativeBranchBinding": branch_binding(session, workspace) if workspace and workspace.generation == session.generation else None,
                 "businessExecution": {"allowedActions": business_grants},
                 "engine": engine,
+                **({"fullAuto": True} if session_full_auto else {}),
                 **({"artifactProtocol": 2} if protocol_v2 else {}),
                 **({"thinkingLevel": effective_thinking} if effective_thinking else {}),
                 **({"network": network_grant} if network_grant else {}),

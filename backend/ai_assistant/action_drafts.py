@@ -61,6 +61,9 @@ L1_ADMIN_ONLY_KINDS = frozenset(DWS_KIND_TO_COMMAND.keys()) | frozenset({
     "system_knowledge_ingest_draft",
     "system_config_update_draft",
     "finance_workbook_import_draft",
+    "inventory_plan_action",
+    "workflow_operation_action",
+    "auxiliary_config_action",
 })
 
 DOMAIN_DISPATCH_KINDS = frozenset({
@@ -95,6 +98,9 @@ RISK_BY_KIND = {
     "system_space_image_draft": "low",
     "system_knowledge_ingest_draft": "low",
     "system_config_update_draft": "high",
+    "inventory_plan_action": "medium",
+    "workflow_operation_action": "low",
+    "auxiliary_config_action": "low",
     "jd_promotion_adjustment_draft": "high",
     "replenishment_draft": "high",
     "finance_workbook_import_draft": "high",
@@ -384,6 +390,62 @@ def _validate_kind_payload(action_kind: str, payload: dict[str, Any]) -> dict[st
             if not has_items and not has_tickets:
                 raise AiError("京准通否词草稿必须提供 items 或 ticketIds", "invalid_request", 400)
         return dict(payload)
+    if action_kind == "inventory_plan_action":
+        sub_action = choice(
+            str(payload.get("subAction") or ""),
+            [
+                "batch_create_plans",
+                "create_single_plan",
+                "update_plan_status",
+                "sync_plan_to_dingtalk",
+                "notify_replenishment_group",
+                "update_guangdong_item",
+                "update_guangdong_supplier",
+                "update_guangdong_category_rules",
+                "update_guangdong_watchlist",
+                "update_inventory_settings",
+            ],
+            "subAction",
+        )
+        out = dict(payload)
+        out["subAction"] = sub_action
+        return out
+    if action_kind == "workflow_operation_action":
+        sub_action = choice(
+            str(payload.get("subAction") or ""),
+            [
+                "create_work_plan",
+                "update_work_plan",
+                "add_task_comment",
+                "add_task_reminder",
+                "create_inventory_work_item",
+                "create_operation_record",
+                "update_operation_record",
+                "create_launch_project",
+                "update_launch_project",
+                "update_launch_stage",
+            ],
+            "subAction",
+        )
+        out = dict(payload)
+        out["subAction"] = sub_action
+        return out
+    if action_kind == "auxiliary_config_action":
+        sub_action = choice(
+            str(payload.get("subAction") or ""),
+            [
+                "update_cs_auto_analysis_settings",
+                "update_new_product_weekly_report_config",
+                "create_product_line",
+                "update_product_line",
+                "create_work_template",
+                "update_work_template",
+            ],
+            "subAction",
+        )
+        out = dict(payload)
+        out["subAction"] = sub_action
+        return out
     if action_kind in DWS_KIND_TO_COMMAND:
         title = text(str(payload.get("title") or ""), "title", 200)
         out = dict(payload)
@@ -539,6 +601,94 @@ def _extract_reconciliation_deliveries(
     return (sanitized if isinstance(sanitized, dict) else result_payload), deliveries
 
 
+def dispatch_action_payload(
+    action_kind: str,
+    payload: dict[str, Any],
+    payload_digest: str,
+    principal,
+    *,
+    draft_id: str = "",
+    config_reader=None,
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """Execute a validated action payload against its owning service/bridge.
+
+    Safe to call outside a DB transaction/mutation lock (network/loopback HTTP I/O).
+    Returns (receipt_dict, optional_delivery_attachment).
+    """
+    delivery_attachment = None
+    confirmed_by = principal.email.lower()
+    req_id = f"ai-act-{draft_id[:96]}" if draft_id else None
+    if action_kind in DWS_KIND_TO_COMMAND:
+        cmd = DWS_KIND_TO_COMMAND[action_kind]
+        bridge_res = dws_bridge.execute_confirmed_write(cmd, payload, payload_digest, principal)
+        receipt = {
+            "channel": "dws_loopback_bridge",
+            "command": cmd,
+            "confirmedBy": confirmed_by,
+            "bridgeResult": bridge_res,
+        }
+    elif action_kind in DOMAIN_DISPATCH_KINDS:
+        res = system_actions.dispatch_confirmed_domain_action(
+            action_kind,
+            payload,
+            payload_digest,
+            principal,
+            draft_id=draft_id,
+        )
+        receipt = {
+            "channel": "domain_writer_hmac",
+            "actionKind": action_kind,
+            "confirmedBy": confirmed_by,
+            "result": res,
+        }
+    elif action_kind == "inventory_plan_action":
+        res = system_actions.execute_inventory_plan_action(payload, principal, request_id=req_id)
+        receipt = {"channel": "inventory_writer_hmac", "actionKind": action_kind, "confirmedBy": confirmed_by, "result": res}
+    elif action_kind == "workflow_operation_action":
+        res = system_actions.execute_workflow_operation_action(payload, principal, request_id=req_id)
+        receipt = {"channel": "workflow_writer_hmac", "actionKind": action_kind, "confirmedBy": confirmed_by, "result": res}
+    elif action_kind == "auxiliary_config_action":
+        res = system_actions.execute_auxiliary_config_action(payload, principal, request_id=req_id)
+        receipt = {"channel": "auxiliary_config_writer", "actionKind": action_kind, "confirmedBy": confirmed_by, "result": res}
+    elif action_kind == "dingtalk_bot_notify_draft":
+        reader = config_reader or _default_dingtalk_config_reader()
+        notify_res = dingtalk_transport.send_proactive_bot_message(
+            reader,
+            target_kind=payload["targetKind"],
+            target_id=payload["targetId"],
+            content=payload["content"],
+        )
+        receipt = {"channel": "dingtalk_enterprise_bot", "confirmedBy": confirmed_by, "botResult": notify_res}
+    elif action_kind == "system_autoimport_trigger_draft":
+        res = system_actions.trigger_autoimport(payload, principal)
+        receipt = {"channel": "system_autoimport_requeue", "confirmedBy": confirmed_by, "result": res}
+    elif action_kind == "system_space_image_draft":
+        res = system_actions.run_space_image_generation(payload, principal)
+        delivery_attachment = res.pop("delivery", None)
+        receipt = {"channel": "system_ai_space", "confirmedBy": confirmed_by, "result": res}
+    elif action_kind == "system_knowledge_ingest_draft":
+        res = system_actions.ingest_knowledge_document(payload, principal)
+        receipt = {"channel": "system_knowledge_rag", "confirmedBy": confirmed_by, "result": res}
+    elif action_kind == "system_config_update_draft":
+        res = system_actions.apply_system_config_update(payload, principal)
+        receipt = {"channel": "system_config_update", "confirmedBy": confirmed_by, "result": res}
+    elif action_kind == "jd_promotion_adjustment_draft":
+        receipt = {
+            "channel": "jd_promotion_confirmed_export",
+            "shop": payload.get("shop", ""),
+            "adjustmentCount": len(payload.get("adjustments") or []),
+            "note": "已人工确认并锁定京准通调整清单，可按回执直接操作或导出执行（系统不自动篡改京准通投放账户）。",
+            "confirmedBy": confirmed_by,
+        }
+    else:
+        receipt = {
+            "channel": "business_confirmed_receipt",
+            "actionKind": action_kind,
+            "confirmedBy": confirmed_by,
+        }
+    return receipt, delivery_attachment
+
+
 def confirm_and_execute(
     body: dict[str, Any],
     principal,
@@ -583,74 +733,20 @@ def confirm_and_execute(
     delivery_attachments: list[dict[str, Any]] = []
     confirmed_by = principal.email.lower()
     try:
-        if row.action_kind in DWS_KIND_TO_COMMAND:
-            cmd = DWS_KIND_TO_COMMAND[row.action_kind]
-            bridge_res = dws_bridge.execute_confirmed_write(cmd, payload, row.payload_digest, principal)
-            receipt = {
-                "channel": "dws_loopback_bridge",
-                "command": cmd,
-                "confirmedBy": confirmed_by,
-                "bridgeResult": bridge_res,
-            }
-        elif row.action_kind in DOMAIN_DISPATCH_KINDS:
-            res = system_actions.dispatch_confirmed_domain_action(
-                row.action_kind,
-                payload,
-                row.payload_digest,
-                principal,
-                draft_id=row.id,
+        receipt, delivery_attachment = dispatch_action_payload(
+            row.action_kind,
+            payload,
+            row.payload_digest,
+            principal,
+            draft_id=row.id,
+            config_reader=config_reader,
+        )
+        if row.action_kind in DOMAIN_DISPATCH_KINDS and isinstance(receipt.get("result"), dict):
+            clean_res, delivery_attachments = _extract_reconciliation_deliveries(
+                receipt["result"],
+                confirmed_by,
             )
-            clean_res, delivery_attachments = _extract_reconciliation_deliveries(res, confirmed_by)
-            receipt = {
-                "channel": "domain_writer_hmac",
-                "actionKind": row.action_kind,
-                "confirmedBy": confirmed_by,
-                "result": clean_res,
-            }
-        elif row.action_kind == "dingtalk_bot_notify_draft":
-            reader = config_reader or _default_dingtalk_config_reader()
-            notify_res = dingtalk_transport.send_proactive_bot_message(
-                reader,
-                target_kind=payload["targetKind"],
-                target_id=payload["targetId"],
-                content=payload["content"],
-            )
-            receipt = {
-                "channel": "dingtalk_enterprise_bot",
-                "confirmedBy": confirmed_by,
-                "botResult": notify_res,
-            }
-        elif row.action_kind == "system_autoimport_trigger_draft":
-            res = system_actions.trigger_autoimport(payload, principal)
-            receipt = {
-                "channel": "system_autoimport_requeue",
-                "confirmedBy": confirmed_by,
-                "result": res,
-            }
-        elif row.action_kind == "system_space_image_draft":
-            res = system_actions.run_space_image_generation(payload, principal)
-            delivery_attachment = res.pop("delivery", None)
-            receipt = {"channel": "system_ai_space", "confirmedBy": confirmed_by, "result": res}
-        elif row.action_kind == "system_knowledge_ingest_draft":
-            res = system_actions.ingest_knowledge_document(payload, principal)
-            receipt = {"channel": "system_knowledge_rag", "confirmedBy": confirmed_by, "result": res}
-        elif row.action_kind == "system_config_update_draft":
-            res = system_actions.apply_system_config_update(payload, principal)
-            receipt = {"channel": "system_config_update", "confirmedBy": confirmed_by, "result": res}
-        elif row.action_kind == "jd_promotion_adjustment_draft":
-            receipt = {
-                "channel": "jd_promotion_confirmed_export",
-                "shop": payload.get("shop", ""),
-                "adjustmentCount": len(payload.get("adjustments") or []),
-                "note": "已人工确认并锁定京准通调整清单，可按回执直接操作或导出执行（系统不自动篡改京准通投放账户）。",
-                "confirmedBy": confirmed_by,
-            }
-        else:
-            receipt = {
-                "channel": "business_confirmed_receipt",
-                "actionKind": row.action_kind,
-                "confirmedBy": confirmed_by,
-            }
+            receipt["result"] = clean_res
         done_at = timezone.now()
         row.status = "executed"
         row.receipt_json = canonical(receipt)

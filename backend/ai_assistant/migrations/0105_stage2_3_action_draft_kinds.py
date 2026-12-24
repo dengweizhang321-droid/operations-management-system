@@ -38,7 +38,7 @@ def _revert_execution_modes(apps, schema_editor) -> None:
 class Migration(migrations.Migration):
 
     dependencies = [
-        ("ai_assistant", "0103_dingtalk_full_integration"),
+        ("ai_assistant", "0104_full_auto_action_draft_kinds"),
     ]
 
     operations = [
@@ -69,6 +69,9 @@ class Migration(migrations.Migration):
                         "system_space_image_draft",
                         "system_knowledge_ingest_draft",
                         "system_config_update_draft",
+                        "inventory_plan_action",
+                        "workflow_operation_action",
+                        "auxiliary_config_action",
                         "jd_promotion_adjustment_draft",
                         "replenishment_draft",
                         "finance_workbook_import_draft",
