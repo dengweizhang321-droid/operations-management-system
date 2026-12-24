@@ -3,6 +3,7 @@
 import { Component, lazy, Suspense, useCallback, useEffect, useRef, useState, type ComponentProps, type ReactNode } from "react";
 import { AiConversationShell } from "./ai-conversation-shell";
 import { AiPendingDraftsBar } from "./ai-pending-drafts-bar";
+import type { BrowserContinueHandler } from "./ai-browser-action-card";
 import type { ModuleViewKey } from "./shell/navigation-catalog";
 
 const Chat = lazy(() => import("./ai-assistant-view"));
@@ -56,18 +57,20 @@ export default function AiConversationWorkspace({ onModuleViewChange, requestedM
   // would otherwise reset an in-component ref back to null and let the same
   // nonce be applied a second time.
   const handoffApplied = useCallback(() => setHandoffTask(null), []);
+  // Lets the pending bar ask the open agent conversation to carry on after a confirmed browser action.
+  const browserContinueRef = useRef<BrowserContinueHandler | null>(null);
   const control = <div className="ai-conversation-mode" role="group" aria-label="对话模式">
     <button type="button" aria-pressed={mode === "chat"} onClick={() => changeMode("chat")}>对话</button>
     <button type="button" aria-pressed={mode === "agent"} onClick={() => changeMode("agent")}>智能体</button>
   </div>;
   const canUseDwsDrafts = props.currentUser?.role === "admin" && !props.currentUser?.scopeRestricted;
   return <div className="ai-conversation-workspace"><AiConversationShell key={storageKey} mode={mode} onMode={changeMode} currentUser={props.currentUser} onModuleViewChange={onModuleViewChange}>
-    <AiPendingDraftsBar enabled={Boolean(canUseDwsDrafts)} />
+    <AiPendingDraftsBar enabled={Boolean(canUseDwsDrafts)} continueRef={browserContinueRef} />
     <div className="ai-conversation-surface" hidden={mode !== "chat"}>
       <ModeBoundary control={control}><Suspense fallback={<p role="status">正在恢复对话…</p>}><Chat {...props} composerModeControl={control} onHandoffToAgent={handoffToAgent} /></Suspense></ModeBoundary>
     </div>
     {agentVisited && <div className="ai-conversation-surface" hidden={mode !== "agent"}>
-      <ModeBoundary control={control}><Suspense fallback={<p role="status">正在恢复智能体…</p>}><Agent key={agentKey} foreground={mode === "agent"} currentUser={props.currentUser} initialContextPrompt={props.initialContextPrompt} initialPageContext={props.initialPageContext} contextRequestId={props.contextRequestId} handoffTask={handoffTask?.owner === agentKey ? handoffTask : null} onHandoffApplied={handoffApplied} embedded composerModeControl={control} /></Suspense></ModeBoundary>
+      <ModeBoundary control={control}><Suspense fallback={<p role="status">正在恢复智能体…</p>}><Agent key={agentKey} foreground={mode === "agent"} currentUser={props.currentUser} initialContextPrompt={props.initialContextPrompt} initialPageContext={props.initialPageContext} contextRequestId={props.contextRequestId} handoffTask={handoffTask?.owner === agentKey ? handoffTask : null} onHandoffApplied={handoffApplied} browserContinueRef={browserContinueRef} embedded composerModeControl={control} /></Suspense></ModeBoundary>
     </div>}
   </AiConversationShell></div>;
 }

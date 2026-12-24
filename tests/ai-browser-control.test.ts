@@ -154,3 +154,27 @@ test("the AI browser card leads the management page and has its own quick entry"
   assert.equal(view.split("<AiBrowserSettingsView />").length - 1, 1);
   assert.match(view, /\{ id: "ai-browser", [^\n]*zone: "AI 管理", view: "management", adminOnly: true,[^\n]*\n\s*\{ id: "management",/);
 });
+
+test("a forbidden step shows in the banner; card results are steps only and hide nothing", () => {
+  const forbidden = notice(2, "browser_action_forbidden");
+  const shown = { kind: "browser_action_forbidden", host: "example.com", seq: 2 } as const;
+  assert.deepEqual(selectBrowserBanner([start(1), forbidden, end(3), start(4), end(5)], done), shown);
+  assert.equal(browserBannerText(shown, { choice: null, fullAuto: false }), "这一步需要你自己操作。请打开 AI 浏览器在 example.com 上完成，然后回到这里发“继续”。");
+  for (const code of ["browser_action_done", "browser_action_failed", "browser_action_rejected"]) {
+    assert.equal(isBrowserNotice({ code }), true);
+    assert.equal(selectBrowserBanner([notice(1, code)], done), null);
+    assert.deepEqual(selectBrowserBanner([notice(1, "browser_needs_login"), notice(2, code)], done), { kind: "browser_needs_login", host: "example.com", seq: 1 });
+  }
+  assert.equal(browserToolName({ name: "browser_act" }), "browser_act");
+});
+
+test("switch titles and the settings card say what can and cannot be done", async () => {
+  for (const [choice, fullAuto] of [[null, false], [true, true]] as const) {
+    const title = browserSwitch({ choice, fullAuto, reason: "" }).title;
+    assert.match(title, /先请你确认/);
+    assert.doesNotMatch(title, /只能看|不能点击/);
+  }
+  const card = await readFile(new URL("../app/ai-browser-settings-view.tsx", import.meta.url), "utf8");
+  assert.doesNotMatch(card, /只看不操作|不能点击/);
+  assert.match(card, /不付款、不填密码/);
+});

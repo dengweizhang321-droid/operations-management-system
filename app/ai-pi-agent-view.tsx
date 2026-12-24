@@ -10,7 +10,7 @@ import { transferInput, waitForValidation } from "./ai-codex-transfer";
 import { readCodexStream, StreamAccessError, StreamGenerationError, type EventPage } from "./ai-codex-stream";
 import { piLiveText } from "@/lib/ai/pi-live-text";
 
-import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type ClipboardEvent, type DragEvent, type FormEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type ClipboardEvent, type DragEvent, type FormEvent, type ReactNode, type RefObject } from "react";
 import type { AppCurrentUser } from "./shell/view-contract";
 import { SearchableSelect } from "./ui/searchable-select";
 import { AiMarkdown } from "./ai-chat-workbench";
@@ -25,6 +25,7 @@ import { bytesToBase64, extractClipboardImages, formatAttachmentSize, hasFileTra
 import { ComposerSuggestionMenu, detectComposerTrigger, type ComposerSuggestion } from "./ai-composer-mentions";
 import AiPiSkillDistillation from "./ai-pi-skill-distillation";
 import { AiBrowserBanner, BROWSER_TOOL_LABELS, browserChoiceAfterSend, browserNetworkPayload, browserSwitch, browserSwitchReason, browserToolName, isBrowserNotice, selectBrowserBanner, toggleBrowserChoice, useAiBrowserStatus, type BrowserChoice } from "./ai-browser-control";
+import { BROWSER_CONTINUE_MESSAGE, browserShouldContinue, browserTurnVerdict, useBrowserContinue, type BrowserContinueHandler } from "./ai-browser-action-card";
 
 type PiShopSelection = { platform: "京东" | "天猫"; shop: string };
 type PiEngine = "pi" | "codex";
@@ -287,7 +288,7 @@ const AGENT_PERM_LABELS: Record<AgentPermissionChoice, string> = {
   full_auto: "全程自动授权",
 };
 
-export default function AiPiAgentView({ currentUser, initialContextPrompt = "", initialPageContext = null, contextRequestId = 0, handoffTask = null, onHandoffApplied, embedded = false, foreground = true, composerModeControl }: { currentUser: AppCurrentUser | null; initialContextPrompt?: string; initialPageContext?: AiPageContext | null; contextRequestId?: number; /** B3: set by AiConversationWorkspace when a Chat "交给 Agent" card is pressed. Appended (never overwriting) to any draft already in progress, then onHandoffApplied clears it on the caller's side so the same handoff (same nonce) cannot be applied twice even if this component remounts. Never auto-sent. */ handoffTask?: { text: string; nonce: number; preferredEngine?: "codex"; files?: File[] } | null; onHandoffApplied?: () => void; embedded?: boolean; foreground?: boolean; composerModeControl?: ReactNode }) {
+export default function AiPiAgentView({ currentUser, initialContextPrompt = "", initialPageContext = null, contextRequestId = 0, handoffTask = null, onHandoffApplied, embedded = false, foreground = true, composerModeControl, browserContinueRef }: { currentUser: AppCurrentUser | null; initialContextPrompt?: string; initialPageContext?: AiPageContext | null; contextRequestId?: number; /** B3: set by AiConversationWorkspace when a Chat "交给 Agent" card is pressed. Appended (never overwriting) to any draft already in progress, then onHandoffApplied clears it on the caller's side so the same handoff (same nonce) cannot be applied twice even if this component remounts. Never auto-sent. */ handoffTask?: { text: string; nonce: number; preferredEngine?: "codex"; files?: File[] } | null; onHandoffApplied?: () => void; embedded?: boolean; foreground?: boolean; composerModeControl?: ReactNode; browserContinueRef?: RefObject<BrowserContinueHandler | null> }) {
   const canWrite = !!currentUser && currentUser.role !== "viewer";
   const storageKey = `ai-pi-v1:${currentUser?.email ?? "anonymous"}`;
   const [sessions, setSessions] = useState<PiSession[]>([]);
@@ -1477,6 +1478,37 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
   const browserButton = browserSwitch({ choice: browserChoice, fullAuto: isSessionFullAuto, reason: browserReason });
   const networkPayload = browserNetworkPayload({ available: networkToolsAvailable, search: networkEnabled, image: imageGenReady,
     imageProfileId, imageSize, browser: isNetworkAdmin && browserButton.on });
+  // Follow-up after a confirmed browser action (the pending bar asks through browserContinueRef).
+  // mutate is read through a ref: handing it straight to the hook makes the React lint distrust every state setter.
+  const mutateRef = useRef<typeof mutate | null>(null);
+  useEffect(() => { mutateRef.current = mutate; });
+  useBrowserContinue<PiDetail>(browserContinueRef, {
+    check: (target, operationId) => !!target && !!detail && detail.session.id === target && sessionId === target && browserShouldContinue({
+      foreground, sameSession: selectedRef.current === target, writable,
+      busy: busyRef.current || stopAndEditInFlight.current || abortInFlight.current,
+      hasText: !!draft.trim(), hasAttachments: stagedFiles.length > 0 || fileIds.length > 0,
+      hasPending: !!followUp || !!queueEdit || pendingRef.current.some(item => item.kind === "create" || item.sessionId === target)
+        || networkEnabled || imageGenEnabled || businessActions.length > 0 || scopeChanged || shopChanged || !!status?.targetAgentLabel,
+      browserAvailable: isNetworkAdmin && !browserReason && browserChoice !== false,
+      hasModel: !!modelId && !staleSkillSelection,
+    }) ? browserTurnVerdict(detail.operations, detail.session.activeOperationId, operationId) : "no",
+    read: target => piJson<PiDetail>(`sessions/${encodeURIComponent(target)}`),
+    confirm: (fresh, target, operationId) => fresh.session.id !== target || fresh.queuedFollowUp || ["frozen", "revoked", "unknown"].includes(fresh.session.status)
+      ? "no" : browserTurnVerdict(fresh.operations, fresh.session.activeOperationId, operationId),
+    post: async target => {
+      const thinking = thinkingOverride !== null
+        ? (thinkingOverride && thinkingLevels.includes(thinkingOverride) ? thinkingOverride : "")
+        : undefined;
+      // browser: true also in a full-auto conversation, for this one message.
+      const result = await mutateRef.current!("message", `sessions/${encodeURIComponent(target)}/messages`, {
+        ...(isCodexSession && detail?.queuedFollowUp !== undefined ? { queueVersion: null } : {}),
+        message: BROWSER_CONTINUE_MESSAGE, modelId, skillRefs, fileIds: [], ...(thinking !== undefined ? { thinkingLevel: thinking } : {}),
+        ...browserNetworkPayload({ available: false, search: false, image: false, imageProfileId: "", imageSize, browser: true }),
+      });
+      if (result && selectedRef.current === target) { setBrowserChoice(browserChoiceAfterSend); setThinkingOverride(null); }
+      return !!result;
+    },
+  });
   const interrupted = detail?.operations.find(operation => operation.status === "unknown");
   const frozenErrorCode = interrupted?.errorCode;
   const failureEvent = interrupted && events.find(e => e.operationId === interrupted.id && e.type === "error" && e.data.code === frozenErrorCode);

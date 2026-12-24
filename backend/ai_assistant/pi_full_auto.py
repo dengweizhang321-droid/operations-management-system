@@ -45,6 +45,7 @@ TOOLS = BUSINESS_WRITE_TOOLS | frozenset({DINGTALK_DRAFT_TOOL_NAME})
 _FULL_AUTO_EXCLUDED_DRAFT_KINDS = frozenset(action_drafts.DOMAIN_DISPATCH_KINDS) | frozenset({
     "jd_promotion_adjustment_draft",
     "replenishment_draft",
+    action_drafts.BROWSER_DRAFT_KIND,
 })
 
 FULL_AUTO_ALLOWED_DRAFT_KINDS = frozenset(

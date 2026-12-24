@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
- * Loopback HMAC service that lets the AI look at (never operate) web pages in its own Chrome.
- * Contract: docs/ai-browser-control-20261223/CONTRACT.md §2.
+ * Loopback HMAC service that lets the AI look at and, within graded limits, operate web pages
+ * in its own Chrome. Contracts: docs/ai-browser-control-20261223 §2, docs/ai-browser-act-20261224 §2.
  */
 import { execFile, spawn } from "node:child_process";
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
@@ -13,8 +13,9 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
 import {
-  Occupancy, ServiceError, createResolver, createUrlGate, hostResolverRules, isInternalHost, isLoginAddress,
-  isOwnBrowserCommand, isSensitiveElement, maskSnapshot, parsePublicHost, parseWebUrl, redactQuery, refsToInspect, scrubSecrets, sliceText,
+  Occupancy, ServiceError, classifyStep, createResolver, createUrlGate, hostResolverRules, isInternalHost, isLoginAddress,
+  isOwnBrowserCommand, isSensitiveElement, maskSnapshot, parsePublicHost, parseSteps, parseWebUrl, probeElement, redactQuery,
+  refsToInspect, scrubSecrets, sliceText,
 } from "./ai_browser_policy.mjs";
 
 const SELF = fileURLToPath(import.meta.url);
@@ -41,6 +42,7 @@ function testAllowOrigin() {
 }
 const TEST_ORIGIN = testAllowOrigin();
 const COMMAND_MS = (HEADLESS && Number(env.TERUISI_AI_BROWSER_TEST_TIMEOUT_MS)) || 20_000;
+const PROPOSAL_MS = (HEADLESS && Number(env.TERUISI_AI_BROWSER_TEST_PROPOSAL_MS)) || 5 * 60_000;
 
 const codeDigest = CODE_FILES.reduce((hash, file) => hash.update(readFileSync(file)), createHash("sha256")).digest("hex");
 const BLOCKED_HOSTS = JSON.parse(readFileSync(CODE_FILES[2], "utf8")).blockedDocumentHosts
@@ -55,6 +57,10 @@ const unavailable = (message = "AI 浏览器暂时无法使用。") => fail("bro
 const timedOut = () => fail("browser_timeout", 504, "浏览器操作超时。");
 const switchedOff = () => fail("browser_disabled", 409, "AI 浏览器控制已关闭。");
 const badRequest = (message = "请求参数不正确。") => fail("invalid_request", 400, message);
+const changed = (message = "页面上的元素已变化或不存在，请重新读取页面。") => fail("browser_element_changed", 409, message);
+const expired = () => fail("browser_proposal_expired", 410, "这次操作已过期或已经用过，没有执行。");
+const forbidden = (message, pageUrl) => new ServiceError("browser_action_forbidden", 403, message, { host: new URL(pageUrl).hostname });
+const resultUnknown = () => fail("browser_result_unknown", 504, "操作已经发出，但结果不明，请在 AI 浏览器里核对。");
 
 // ---------------------------------------------------------------- address rules
 
@@ -242,6 +248,7 @@ function onTarget(current, info) {
   // Anything an AI tab opens is closed at once and judged by the AI rules until it is gone.
   if (info.type === "page" && info.openerId && current.ai.has(info.openerId) && !current.ai.has(info.targetId)) {
     current.ai.add(info.targetId);
+    current.popups += 1;
     current.link.send("Target.closeTarget", { targetId: info.targetId }).catch(() => {});
   }
 }
@@ -255,7 +262,7 @@ function forget(current) {
 }
 
 async function connect(url) {
-  const current = { targets: new Map(), ai: new Set(), shown: new Set(), blocked: new Set(), browser: null, context: null };
+  const current = { targets: new Map(), ai: new Set(), shown: new Set(), blocked: new Set(), popups: 0, browser: null, context: null };
   current.link = await openSocket(url, (method, params) => {
     if (method === "Fetch.requestPaused") void judgeRequest(current, params);
     else if (method === "Target.targetCreated" || method === "Target.targetInfoChanged") onTarget(current, params.targetInfo);
@@ -540,6 +547,7 @@ async function switchOff() {
   forcedOff = true;
   for (const ctx of live) ctx.abort(switchedOff());
   occupancy.clear();
+  proposal = null;
   const written = writeEnabled(false);
   const closed = closeBrowser().catch(() => {});
   await written;
@@ -548,8 +556,10 @@ async function switchOff() {
 }
 
 async function expireOccupancy() {
-  const expired = occupancy.expire();
-  if (expired !== null) await closeHolderTabs(expired);
+  const holder = occupancy.expire();
+  if (holder === null) return;
+  if (proposal?.holder === holder) proposal = null;
+  await closeHolderTabs(holder);
 }
 
 function ownTab(holder, tabId) {
@@ -558,8 +568,353 @@ function ownTab(holder, tabId) {
   return tab;
 }
 
+// ---------------------------------------------------------------- operations
+
+/** The one pending confirmation card; in memory only. */
+let proposal = null;
+
+const PROBE = new Function("el", "mode", `return (${probeElement})(el, (${isSensitiveElement}), mode)`);
+
+async function resolveStep(tab, step) {
+  if (!tab.snapshot?.text.includes(`[ref=${step.ref}]`)) throw changed("请先读取页面，再用其中的 ref 操作。");
+  try {
+    const [found] = await tab.page.locator(`aria-ref=${step.ref}`).elementHandles();
+    const handle = found && (await found.evaluateHandle(PROBE, "target")).asElement();
+    if (handle) return { step, handle };
+  } catch { /* gone */ }
+  throw changed();
+}
+
+/** Live facts of one element, the grade they give and what identifies it. */
+async function inspect(tab, item) {
+  const { page } = tab;
+  const { step, handle } = item;
+  let facts, frame;
+  try {
+    frame = await handle.ownerFrame();
+    facts = await handle.evaluate(PROBE, "facts");
+  } catch {
+    throw changed();
+  }
+  if (!frame || !facts?.connected || !facts.nearest) throw changed();
+  // An embedded document obeys the blocked-site list as well as the page around it.
+  let pageUrl = null;
+  for (let at = frame; at; at = at.parentFrame()) {
+    if (!parseWebUrl(at.url())) continue;
+    pageUrl ??= at.url();
+    if (at !== page.mainFrame() && !await allowedUrl(at.url(), { aiDocument: true })) throw blockedUrl();
+  }
+  if (!pageUrl) throw changed();
+  Object.assign(facts, { pageUrl, topUrl: page.url() });
+  const host = new URL(pageUrl).host;
+  const core = [step.action, step.value ?? "", facts.role, facts.label, facts.tag, facts.type,
+    facts.href, facts.formAction, facts.formPost];
+  // `key` adds what our own filling may legitimately change: every name and the row or dialog around it.
+  return { facts, frame, verdict: classifyStep(facts, step), core: JSON.stringify(core), key: JSON.stringify([core, facts.names, facts.identity]),
+    embedded: frame !== page.mainFrame() && host !== new URL(page.url()).host ? host : null };
+}
+
+/** Refuses what no confirmation can allow and values the element cannot take. */
+function requireUsable({ step }, { facts, verdict }) {
+  if (verdict.tier === "forbid") throw forbidden(verdict.reason, facts.topUrl);
+  if (["iframe", "frame", "object", "embed"].includes(facts.tag)) throw badRequest("请使用嵌入页面里面元素的 ref。");
+  if (step.action === "fill") {
+    if (!facts.editable) throw badRequest("这个元素不能输入文字。");
+    if (!facts.multiline && /[\r\n]/.test(step.value)) throw badRequest("只有多行输入框可以换行。");
+  } else if (step.action === "select") {
+    optionIndex(facts, step.value);
+  } else if (step.action === "check") {
+    if (facts.tag !== "input" || !["checkbox", "radio"].includes(facts.type)) throw badRequest("check 只用于复选框和单选框。");
+    if (facts.type === "radio" && step.value === "off") throw badRequest("单选框不能取消勾选。");
+  }
+}
+
+function optionIndex(facts, value) {
+  const wanted = value.replace(/\s+/g, " ").trim();
+  const found = facts.options.flatMap((option, index) => (option.label === wanted && !option.disabled ? [index] : []));
+  if (facts.tag !== "select" || found.length !== 1) throw badRequest("下拉框里没有这个选项，或有多个同名选项。");
+  return found[0];
+}
+
+const fingerprintOf = (url, keys) => createHash("sha256").update(JSON.stringify([url.split("#")[0], keys])).digest("hex");
+
+/** Records dialogs, navigations and popups while something is being done to the page. */
+function watch(page) {
+  const current = session;
+  const popups = current.popups;
+  const dialogs = [];
+  const pending = new Set();
+  const listeners = {
+    dialog: (dialog) => {
+      if (dialogs.length < 5) dialogs.push({ type: dialog.type(), message: dialog.message() });
+      dialog.dismiss().catch(() => {});
+    },
+    // Listening is what keeps a native file chooser from opening.
+    filechooser: () => {},
+    request: (request) => { if (request.isNavigationRequest()) pending.add(request); },
+    requestfinished: (request) => pending.delete(request),
+    requestfailed: (request) => pending.delete(request),
+  };
+  for (const [name, listener] of Object.entries(listeners)) page.on(name, listener);
+  return {
+    pending,
+    popupBlocked: () => current.popups > popups,
+    dialogs: (secrets) => dialogs.map(({ type, message }) => ({ type, message: redactQuery(scrubSecrets(message, secrets)).slice(0, 200) })),
+    stop: () => { for (const [name, listener] of Object.entries(listeners)) page.off(name, listener); },
+  };
+}
+
+/** Waits for what the action started, then judges the address and reads the page as `read` does. */
+async function settle(tabId, tab, watcher, ctx) {
+  await sleep(400);
+  while (watcher.pending.size && ctx.deadline - Date.now() > 4000) await sleep(100);
+  guard(ctx);
+  if (session?.blocked.has(tab.targetId)) await sleep(300);
+  const load = () => tab.page.waitForLoadState("load", { timeout: Math.min(3000, left(ctx) / 2) }).catch(() => {});
+  await load();
+  await requireAllowed(tabId, tab, ctx);
+  try {
+    tab.snapshot = await takeSnapshot(tab, ctx);
+  } catch (error) {
+    guard(ctx);
+    if (error instanceof ServiceError) throw error;
+    await sleep(500); // the page was replaced while it was being read
+    await load();
+    await requireAllowed(tabId, tab, ctx);
+    tab.snapshot = await takeSnapshot(tab, ctx);
+  }
+  await requireAllowed(tabId, tab, ctx);
+  return pageResult(tabId, tab.snapshot, 0);
+}
+
+/**
+ * One step on the judged element. `recheck` runs after the element is known to be ready
+ * and returns fresh facts; `send` marks the point after which it may have happened.
+ */
+async function applyStep(tab, item, ctx, recheck, send = () => {}) {
+  const { step, handle } = item;
+  const { page } = tab;
+  const timeout = () => Math.min(3000, left(ctx));
+  let now = await recheck();
+  if (now === null) return false;
+  if (!(step.action === "click" && now.verdict.goto)) {
+    if (step.action === "click") await handle.click({ trial: true, timeout: timeout() });
+    else if (step.action === "check") await handle.setChecked(step.value === "on", { trial: true, timeout: timeout() });
+    else if (step.action !== "press") {
+      await handle.waitForElementState("visible", { timeout: timeout() });
+      await handle.waitForElementState(step.action === "fill" ? "editable" : "enabled", { timeout: timeout() });
+    } else {
+      await handle.focus();
+      // Enter goes to whatever has the focus, so it has to be the judged element.
+      if (step.value === "Enter" && !await handle.evaluate((el) => el.getRootNode().activeElement === el)) {
+        throw changed("无法在这个元素上按回车。");
+      }
+    }
+    now = await recheck(); // waiting may have taken a while
+    if (now === null) return false;
+  }
+  const { facts, verdict, frame } = now;
+  guard(ctx);
+  if (step.action === "click" && verdict.goto) {
+    const to = parseWebUrl(facts.href);
+    if (!to || !await allowedUrl(to.href, { aiDocument: true })) throw blockedUrl();
+    const from = new URL(facts.pageUrl);
+    const referer = from.href.split("#")[0] === to.href.split("#")[0] ? undefined // same document
+      : from.origin === to.origin ? facts.pageUrl.split("#")[0]
+      : from.protocol === "https:" && to.protocol === "http:" ? undefined : `${from.origin}/`;
+    const inFrame = frame !== page.mainFrame() && ["", "_self"].includes(facts.target.toLowerCase());
+    guard(ctx);
+    send();
+    await (inFrame ? frame : page).goto(to.href, { waitUntil: "domcontentloaded", timeout: left(ctx), referer });
+    return true;
+  }
+  send();
+  const options = { timeout: Math.min(5000, left(ctx)) };
+  if (step.action === "click") await handle.click(options);
+  else if (step.action === "press") await page.keyboard.press(step.value);
+  else if (step.action === "fill") await handle.fill(step.value, options);
+  else if (step.action === "select") await handle.selectOption({ index: optionIndex(facts, step.value) }, options);
+  else await handle.setChecked(step.value === "on", options);
+  return true;
+}
+
+const notDone = (filled, error) => {
+  const message = error instanceof ServiceError ? error.message : "页面上的元素现在无法操作，请重新读取页面。";
+  const full = filled ? `${message}（已填写 ${filled} 项，未执行最后一步）` : message;
+  return error instanceof ServiceError ? new ServiceError(error.code, error.status, full, error.extra) : changed(full);
+};
+
+/** Builds the confirmation card from the page as it is now. */
+async function propose(tabId, tab, items, holder, ctx) {
+  const url = tab.page.url();
+  const judged = [];
+  for (const item of items) {
+    const now = await inspect(tab, item);
+    requireUsable(item, now);
+    judged.push(now);
+  }
+  await items.at(-1).handle.scrollIntoViewIfNeeded({ timeout: 2000 }).catch(() => {});
+  const shot = await screenshot(tabId, tab, ctx);
+  const { values } = await sensitiveFacts(tab.page);
+  const clean = (text) => redactQuery(scrubSecrets(text, values));
+  const steps = [];
+  for (const [index, { step, handle }] of items.entries()) {
+    const { facts, embedded } = judged[index];
+    const rect = await handle.boundingBox().catch(() => null);
+    const inView = rect && rect.width > 0 && rect.height > 0 && rect.x < shot.width && rect.y < shot.height
+      && rect.x + rect.width > 0 && rect.y + rect.height > 0;
+    const context = [embedded ? `位于嵌入页面 ${embedded}` : "", clean(facts.context)].filter(Boolean).join("：");
+    steps.push({ action: step.action, role: facts.role.slice(0, 40), name: clean(facts.label).slice(0, 120).toWellFormed(),
+      value: step.value ?? "", context: context.slice(0, 160).toWellFormed(),
+      box: inView ? { x: rect.x, y: rect.y, width: rect.width, height: rect.height } : null });
+  }
+  if (tab.page.url() !== url) throw changed();
+  guard(ctx);
+
+  const { step } = items.at(-1);
+  const { facts } = judged.at(-1);
+  const submitting = facts.hasForm && ((step.action === "click" && facts.submit)
+    || (step.action === "press" && step.value === "Enter" && (facts.submit || facts.tag === "input")));
+  const host = new URL(url).host;
+  const action = submitting ? URL.parse(facts.formAction) : null;
+  const formHost = !action || ["javascript:", "about:"].includes(action.protocol) || action.host === host
+    ? null : action.host || action.protocol;
+  proposal = {
+    id: `prop_${randomBytes(16).toString("hex")}`, holder, tabId, url, expiresAt: Date.now() + PROPOSAL_MS,
+    fingerprint: fingerprintOf(url, judged.map((now) => now.key)),
+    items: items.map((item, index) => ({ ...item, key: judged[index].key, core: judged[index].core })),
+  };
+  return {
+    performed: false,
+    proposal: {
+      proposalId: proposal.id, fingerprint: proposal.fingerprint, expiresAt: new Date(proposal.expiresAt).toISOString(),
+      host, url: shot.url, title: shot.title, steps, formHost, screenshot: shot,
+    },
+  };
+}
+
+async function act({ holder, params, ctx }) {
+  if (Object.keys(params).some((key) => !["tabId", "steps", "requireConfirmation"].includes(key))
+    || !["undefined", "boolean"].includes(typeof params.requireConfirmation)) throw badRequest();
+  const steps = parseSteps(params.steps);
+  const tab = ownTab(holder, params.tabId);
+  ctx.targets.add(tab.targetId);
+  await requireAllowed(params.tabId, tab, ctx);
+  const items = [];
+  for (const step of steps) items.push(await resolveStep(tab, step));
+  const judged = [];
+  for (const item of items) judged.push(await inspect(tab, item));
+  // Forbidden wins over every other complaint.
+  for (const { verdict, facts } of judged) if (verdict.tier === "forbid") throw forbidden(verdict.reason, facts.topUrl);
+  items.forEach((item, index) => requireUsable(item, judged[index]));
+  const ask = () => propose(params.tabId, tab, items, holder, ctx);
+  if (params.requireConfirmation || judged.some((now) => now.verdict.tier !== "direct")) return ask();
+
+  session.blocked.delete(tab.targetId);
+  const watcher = watch(tab.page);
+  try {
+    const { values } = await sensitiveFacts(tab.page);
+    let sent = false;
+    let filled = 0;
+    for (const item of items) {
+      let raised = false;
+      const recheck = async () => {
+        const now = await inspect(tab, item);
+        requireUsable(item, now);
+        raised = now.verdict.tier !== "direct";
+        return raised ? null : now;
+      };
+      try {
+        const done = await applyStep(tab, item, ctx, recheck, () => { sent = true; tab.snapshot = null; });
+        if (!done) return await ask();
+      } catch (error) {
+        guard(ctx);
+        if (!sent) throw notDone(filled, error);
+        if (error instanceof ServiceError) throw error;
+        if (session?.blocked.has(tab.targetId)) { await closeTab(params.tabId); throw blockedUrl(); }
+        if (/Download is starting/.test(error.message)) throw pageFailed("AI 浏览器不下载文件。");
+        throw error.name === "TimeoutError" ? timedOut() : pageFailed("操作没有完成，请重新读取页面。");
+      }
+      sent = false;
+      filled += 1;
+    }
+    const page = await settle(params.tabId, tab, watcher, ctx);
+    return { performed: true, page, dialogs: watcher.dialogs(values.concat((await sensitiveFacts(tab.page)).values)), popupBlocked: watcher.popupBlocked() };
+  } finally {
+    watcher.stop();
+  }
+}
+
+async function perform({ holder, params, ctx }) {
+  const card = proposal;
+  if (!card || card.id !== params.proposalId) throw expired();
+  proposal = null; // before anything else: a card runs at most once
+  if (Date.now() >= card.expiresAt || card.holder !== holder || occupancy.holder !== holder
+    || card.fingerprint !== params.fingerprint) throw expired();
+  const tab = tabs.get(card.tabId);
+  if (!tab || tab.holder !== holder) throw expired();
+  ctx.targets.add(tab.targetId);
+  await requireAllowed(card.tabId, tab, ctx);
+
+  const verify = async (item, same = "key") => {
+    if (tab.page.url() !== card.url) throw changed("页面地址已变化。");
+    const now = await inspect(tab, item);
+    requireUsable(item, now);
+    if (now[same] !== item[same]) throw changed();
+    return now;
+  };
+  for (const item of card.items) await verify(item);
+
+  session.blocked.delete(tab.targetId);
+  const watcher = watch(tab.page);
+  const { values } = await sensitiveFacts(tab.page);
+  let sent = false;
+  let filled = 0;
+  // The answer once the last step was sent: never "not done".
+  const afterwards = (error) => {
+    if (error?.code === "browser_url_blocked" || session?.blocked.has(tab.targetId)) {
+      return "操作已执行，但页面转到了不允许 AI 打开的网站，看不到结果，请自行核对。";
+    }
+    return "操作已执行，但没能读取结果页面，请在 AI 浏览器里核对。";
+  };
+  const report = (page, note) => ({ performed: true, page, dialogs: watcher.dialogs(values), popupBlocked: watcher.popupBlocked(), note });
+  try {
+    for (const [index, item] of card.items.entries()) {
+      const last = index === card.items.length - 1;
+      try {
+        // Once we have filled something, counters and hints around the elements may move.
+        await applyStep(tab, item, ctx, () => verify(item, filled ? "core" : "key"), () => {
+          tab.snapshot = null;
+          if (!last) return;
+          sent = true;
+          ctx.outcome = () => { throw resultUnknown(); };
+        });
+      } catch (error) {
+        if (!sent) { guard(ctx); throw notDone(filled, error); }
+        if (session?.blocked.has(tab.targetId)) return report(null, afterwards(error));
+        throw resultUnknown();
+      }
+      filled += 1;
+    }
+    ctx.outcome = () => report(null, afterwards());
+    try {
+      const page = await settle(card.tabId, tab, watcher, ctx);
+      if (watcher.pending.size) return report(null, "操作已执行，页面还在加载，请稍后在 AI 浏览器里核对结果。");
+      return report(page, watcher.popupBlocked() ? "网页打开的新窗口已被关闭，请核对操作是否生效。" : "");
+    } catch (error) {
+      // An error page instead of the answer: the request may or may not have arrived.
+      if (error.code === "browser_page_failed" && !session?.blocked.has(tab.targetId)) throw resultUnknown();
+      return report(null, afterwards(error));
+    }
+  } finally {
+    watcher.stop();
+  }
+}
+
 const HANDLERS = {
   status,
+  act,
+  perform,
 
   /** Switching on only; switching off never reaches the queue. */
   async set_enabled({ ctx }) {
@@ -592,6 +947,7 @@ const HANDLERS = {
   },
 
   async release({ holder }) {
+    if (proposal?.holder === holder) proposal = null;
     await closeHolderTabs(holder);
     occupancy.release(holder);
     return status();
@@ -702,13 +1058,15 @@ const HANDLERS = {
   },
 };
 
-const OCCUPYING = new Set(["open", "read", "screenshot", "tabs"]);
+const OCCUPYING = new Set(["open", "read", "screenshot", "tabs", "act"]);
 
 async function dispatch(request, ctx) {
   const { command, params, holder, operationId } = request;
   await expireOccupancy();
   if (session && !session.link.alive) forget(session);
-  if ((OCCUPYING.has(command) || command === "show") && !await readEnabled()) throw switchedOff();
+  // `perform` needs the browser already held: it neither takes it over nor counts a step.
+  const uses = OCCUPYING.has(command) || command === "perform";
+  if ((uses || command === "show") && !await readEnabled()) throw switchedOff();
   guard(ctx); // a switch-off may have cleared the occupancy while we were reading
   if (OCCUPYING.has(command)) {
     occupancy.acquire(holder, operationId);
@@ -718,7 +1076,7 @@ async function dispatch(request, ctx) {
   try {
     return await HANDLERS[command]({ holder, params, ctx });
   } finally {
-    if (OCCUPYING.has(command) && occupancy.holder === holder) occupancy.touch();
+    if (uses && occupancy.holder === holder) occupancy.touch();
     lastActivity = Date.now();
   }
 }
@@ -765,6 +1123,7 @@ async function execute(request, ctx) {
   const off = ctx.epoch !== epoch;
   const stopped = await Promise.race([settled, sleep(off ? 1000 : 3000).then(() => false)]);
   if (!stopped && !off) void closeBrowser().catch(() => {});
+  if (ctx.outcome) return ctx.outcome(); // the last step was already sent
   throw ctx.reason;
 }
 
@@ -811,7 +1170,8 @@ function parseRequest(body) {
   if (typeof params !== "object" || Array.isArray(params)) throw badRequest();
   if (command === "set_enabled" && typeof params.enabled !== "boolean") throw badRequest();
   const id = (value) => typeof value === "string" && value.length > 0 && value.length <= 200;
-  if ((OCCUPYING.has(command) || command === "release") && !(id(data.holder) && id(data.operationId))) throw badRequest();
+  if ((OCCUPYING.has(command) || command === "perform" || command === "release") && !(id(data.holder) && id(data.operationId))) throw badRequest();
+  if (command === "perform" && !(Object.keys(params).length === 2 && id(params.proposalId) && id(params.fingerprint))) throw badRequest();
   return { command, params, holder: data.holder, operationId: data.operationId };
 }
 

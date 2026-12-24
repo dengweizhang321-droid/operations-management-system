@@ -5,14 +5,14 @@ import { requestJson, type JsonValue } from "@/lib/http/api-client";
 
 export type AiBrowserStatus = { configured: boolean; reachable: boolean; enabled: boolean; running: boolean; busy: boolean };
 export const AI_BROWSER_ENDPOINT = "/api/ai/browser-settings";
-export const AI_BROWSER_TIP = "本轮允许 AI 在专用浏览器里打开、阅读网页，不能点击和输入";
-const AUTO_TIP = "AI 需要时会自己打开网页，只能看，不能点击和输入。点一下可在本对话关闭";
+export const AI_BROWSER_TIP = "本轮允许 AI 在专用浏览器里打开网页、搜索、翻页；提交、发送、删除等会先请你确认；不付款、不填密码";
+const AUTO_TIP = "AI 需要时会自己打开网页，可以搜索、翻页；提交、发送、删除等会先请你确认；不付款、不填密码。点一下可在本对话关闭";
 const OFF_TIP = "本对话不使用浏览器。点一下恢复自动";
 const FULL_AUTO_OFF_TIP = "全程自动授权的对话默认不用浏览器，避免网页内容影响自动操作。点一下只对下一条消息生效";
 const UNREACHABLE: AiBrowserStatus = { configured: false, reachable: false, enabled: false, running: false, busy: false };
 
 export const BROWSER_TOOL_LABELS: Record<string, string> = {
-  browser_open: "打开网页", browser_read: "阅读网页", browser_screenshot: "网页截图", browser_tabs: "查看标签页",
+  browser_open: "打开网页", browser_read: "阅读网页", browser_screenshot: "网页截图", browser_tabs: "查看标签页", browser_act: "操作网页",
 };
 /** Pi reports the tool in data.name; Codex in data.tool under name "system_tool". */
 export function browserToolName(data: Record<string, unknown>): string | null {
@@ -20,10 +20,14 @@ export function browserToolName(data: Record<string, unknown>): string | null {
   return typeof name === "string" && Object.hasOwn(BROWSER_TOOL_LABELS, name) ? name : null;
 }
 
-const NOTICE_CODES = ["browser_needs_login", "browser_needs_verification", "browser_busy", "browser_url_blocked"] as const;
-export type BrowserNoticeCode = (typeof NOTICE_CODES)[number];
+const BANNER_CODES = ["browser_needs_login", "browser_needs_verification", "browser_busy", "browser_url_blocked", "browser_action_forbidden"] as const;
+/** Results of a confirmed or declined card: shown as process steps, never in the banner. */
+const RESULT_CODES = ["browser_action_done", "browser_action_failed", "browser_action_rejected"];
+export type BrowserNoticeCode = (typeof BANNER_CODES)[number];
+const isBannerNotice = (data: Record<string, unknown>) => BANNER_CODES.includes(data.code as BrowserNoticeCode);
+/** Any browser notice: its `message` is a sentence to show in place of the code. */
 export function isBrowserNotice(data: Record<string, unknown>) {
-  return NOTICE_CODES.includes(data.code as BrowserNoticeCode);
+  return isBannerNotice(data) || RESULT_CODES.includes(data.code as string);
 }
 
 /** The user's choice for this conversation; null = not chosen. */
@@ -90,7 +94,7 @@ export function selectBrowserBanner(events: readonly BannerEvent[], operations: 
     for (const event of tools) open = event.type === "tool_start" ? open + 1 : Math.max(0, open - 1);
     if (open > 0) return { kind: "using" };
   }
-  for (const event of own.filter(item => item.type === "notice" && isBrowserNotice(item.data)).reverse()) {
+  for (const event of own.filter(item => item.type === "notice" && isBannerNotice(item.data)).reverse()) {
     const kind = event.data.code as BrowserNoticeCode;
     if (kind === "browser_busy" || kind === "browser_url_blocked") {
       // Tool events are collected separately from the notice, so the failing
@@ -109,6 +113,9 @@ export function browserBannerText(banner: BrowserBannerState, { choice, fullAuto
   if (banner.kind === "browser_busy") return "浏览器正在被另一个对话使用";
   if (banner.kind === "browser_url_blocked") return "这个网址不允许 AI 打开";
   const site = banner.host ? `${banner.host} ` : "这个网站";
+  if (banner.kind === "browser_action_forbidden") {
+    return `这一步需要你自己操作。请打开 AI 浏览器在${banner.host ? ` ${banner.host} ` : "这个网站"}上完成，然后回到这里发“继续”。${fullAuto ? "发送前请重新打开“本轮浏览器”开关。" : choice === false ? "发送前请打开浏览器开关。" : ""}`;
+  }
   const reopen = fullAuto ? "发送前请重新打开“本轮浏览器”开关。" : choice === false ? "发送前请打开浏览器开关。" : "";
   return banner.kind === "browser_needs_login"
     ? `${site}需要登录。请打开 AI 浏览器登录，完成后回到这里发“继续”。${reopen}`
@@ -164,7 +171,7 @@ export function AiBrowserBanner({ banner, choice, fullAuto }: { banner: BrowserB
   const failed = banner.kind === "browser_busy" || banner.kind === "browser_url_blocked";
   return <div className={`ai-workbench-feedback ai-browser-banner${failed || error ? " is-error" : ""}`} role={error ? "alert" : "status"}>
     <span>{browserBannerText(banner, { choice, fullAuto })}</span>
-    {(banner.kind === "browser_needs_login" || banner.kind === "browser_needs_verification") &&
+    {(banner.kind === "browser_needs_login" || banner.kind === "browser_needs_verification" || banner.kind === "browser_action_forbidden") &&
       <button type="button" className="secondary-button" disabled={busy} onClick={() => void open()}>打开 AI 浏览器</button>}
     {error && <span>{error}</span>}
   </div>;

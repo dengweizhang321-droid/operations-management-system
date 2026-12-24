@@ -1,4 +1,4 @@
-"""Look-only browser tools: grant, catalog, dispatch, service client, offsets,
+"""Browser tools: grant, catalog, dispatch, service client, offsets,
 non-freezing failures, screenshot files and the settings endpoint. The browser
 service is a fake HTTP server on a random loopback port; nothing leaves the
 machine.
@@ -93,7 +93,8 @@ GRANT = {"search": False, "fetch": False, "image": False, "browser": True}
 
 
 @override_settings(DJANGO_PROCESS_ROLE="development", DJANGO_ENVIRONMENT="test")
-class PiBrowserTests(TestCase):
+class BrowserCase(TestCase):
+    """Users, a fake service and helpers; no tests (test_pi_browser_act reuses it)."""
     user = domain.AiDomainTests.user
 
     def call(self, path, payload=None, principal=None, method="POST", request_id=None):
@@ -150,6 +151,12 @@ class PiBrowserTests(TestCase):
     def audits(self, name="browser_open"):
         return list(m.AiToolAuditLogs.objects.filter(tool_name=name).order_by("created_at", "id"))
 
+    def notices(self, op):
+        return [json.loads(row.data_json) for row in
+            PiEvent.objects.filter(operation=op, event_type="notice").order_by("event_seq")]
+
+
+class PiBrowserTests(BrowserCase):
     # ---- grant ----------------------------------------------------------
     def stored(self, result):
         return json.loads(PiOperation.objects.get(pk=result["operation"]["id"]).payload_json).get("network")
@@ -538,10 +545,6 @@ class PiBrowserTests(TestCase):
             self.assertIn("INSERT", database_contract.WRITER_PRIVILEGES[table])
 
     # ---- notices for the page --------------------------------------------
-    def notices(self, op):
-        return [json.loads(row.data_json) for row in
-            PiEvent.objects.filter(operation=op, event_type="notice").order_by("event_seq")]
-
     def reply_page(self, **extra):
         self.fake.reply = lambda c, b: (200, {"ok": True, "result": page(text="机密正文", **extra)})
 

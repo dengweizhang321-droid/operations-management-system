@@ -430,7 +430,7 @@ def _pending_drafts_footer(owner_email: str, since_dt) -> str:
             owner_email=owner_email.lower(),
             status="draft",
             created_at__gte=since_dt,
-        ).order_by("created_at")[:5]
+        ).exclude(action_kind="browser_action_draft").order_by("created_at")[:5]
     )
     if not drafts:
         return ""

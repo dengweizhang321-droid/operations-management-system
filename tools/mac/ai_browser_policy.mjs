@@ -1,7 +1,7 @@
 /**
  * Pure rules of the AI browser service (contract docs/ai-browser-control-20261223 §2).
  * No I/O. Functions that are also serialised into the page (isInternalHost,
- * isSensitiveElement) must stay self-contained: no references to anything outside themselves.
+ * isSensitiveElement, probeElement) must stay self-contained: no references to anything outside themselves.
  */
 
 /** hostname as `new URL()` returns it (IPv6 may be bracketed). Self-contained. */
@@ -336,4 +336,264 @@ export class Occupancy {
   }
 
   clear() { this.holder = this.operationId = null; }
+}
+
+// ---------------------------------------------------------------- operations (contract docs/ai-browser-act-20261224 §2)
+
+const ACTIONS = new Set(["click", "press", "fill", "select", "check"]);
+
+/** 1–20 well-formed steps; click and press only at the end. */
+export function parseSteps(steps) {
+  const bad = (message = "操作步骤不正确。") => { throw new ServiceError("invalid_request", 400, message); };
+  if (!Array.isArray(steps) || !steps.length || steps.length > 20) bad("每次须为 1–20 个操作步骤。");
+  return steps.map((step, index) => {
+    if (!step || typeof step !== "object" || Array.isArray(step)) bad();
+    const { action, ref, value } = step;
+    if (Object.keys(step).some((key) => !["action", "ref", "value"].includes(key)) || !ACTIONS.has(action)) bad();
+    if (typeof ref !== "string" || !/^(f\d+)?e\d+$/.test(ref)) bad("ref 不正确。");
+    if ((action === "click" || action === "press") && index !== steps.length - 1) bad("点击和按键只能是最后一步。");
+    if (action === "click") {
+      if (value !== undefined) bad();
+      return { action, ref };
+    }
+    if (typeof value !== "string" || [...value].length > 2000) bad("value 须为不超过 2000 字符的文字。");
+    if (action === "press" && value !== "Enter" && value !== "Escape") bad("只能按 Enter 或 Escape。");
+    if (action === "check" && value !== "on" && value !== "off") bad("check 的值只能是 on 或 off。");
+    if (action === "fill" && /[\u0000-\u0009\u000B-\u001F\u007F-\u009F]/.test(value)) bad("value 不能包含控制字符。");
+    return { action, ref, value };
+  });
+}
+
+/**
+ * Runs in the page on one element. Self-contained. mode "target" returns the nearest
+ * interactive ancestor (or the element itself); otherwise the facts classifyStep reads.
+ * Methods are taken from the prototypes so that form field names cannot shadow them;
+ * a page that rewrites the prototypes themselves is not defended against.
+ */
+export function probeElement(el, isSensitive, mode) {
+  const roles = ["button", "link", "tab", "checkbox", "radio", "menuitem", "menuitemcheckbox", "menuitemradio", "option",
+    "switch", "combobox", "textbox", "searchbox", "slider", "spinbutton", "treeitem"];
+  const INTERACTIVE = "a[href],area[href],button,input,select,textarea,summary,label,audio[controls],video[controls],[onclick],"
+    + "[tabindex]:not([tabindex='-1']),[contenteditable]:not([contenteditable='false'])," + roles.map((r) => `[role~='${r}']`).join(",");
+  const matches = (node, selector) => Element.prototype.matches.call(node, selector);
+  const attr = (node, name) => Element.prototype.getAttribute.call(node, name) || "";
+  const has = (node, name) => Element.prototype.hasAttribute.call(node, name);
+  const chain = (node) => {
+    const list = [];
+    for (let at = node; at && list.length < 200; at = at.assignedSlot || at.parentElement || at.getRootNode().host) list.push(at);
+    return list.filter((item) => item.localName !== "body" && item.localName !== "html");
+  };
+  const target = chain(el).find((node) => matches(node, INTERACTIVE)) || el;
+  if (mode === "target") return target;
+  if (!el.isConnected) return { connected: false };
+
+  const all = (root) => [...(root instanceof Element ? Element.prototype.querySelectorAll : DocumentFragment.prototype.querySelectorAll).call(root, "*")];
+  const within = (root) => all(root).flatMap((node) => (node.shadowRoot ? [node, ...within(node.shadowRoot)] : [node]));
+  const squash = (text) => String(text || "").replace(/\s+/g, " ").trim();
+  const shown = (node) => squash([node.innerText ?? node.textContent, node.shadowRoot?.textContent].filter(Boolean).join(" "));
+  const tag = el.localName;
+  const type = tag === "input" || tag === "button" ? el.type : "";
+  const buttonInput = tag === "input" && ["button", "submit", "reset", "image"].includes(type);
+  const isField = (node) => (node.localName === "input" && !["button", "submit", "reset", "image"].includes(node.type))
+    || node.localName === "textarea" || node.localName === "select" || node.isContentEditable === true;
+  const field = isField(el);
+  const control = tag === "label" ? el.control : null;
+  const subjects = control ? [el, control] : [el];
+  const inside = [...within(el), ...(el.shadowRoot ? within(el.shadowRoot) : [])];
+  const byIds = (node) => squash(attr(node, "aria-labelledby").split(/\s+/)
+    .map((id) => (id && node.getRootNode().getElementById?.(id)?.textContent) || "").join(" "));
+  const labelText = (node) => squash([...(node.labels || [])]
+    .map((label) => (node.localName === "select" ? (label.innerText || "").replace(node.innerText || "", "") : label.innerText)).join(" "));
+  const described = (node) => [attr(node, "aria-label"), byIds(node), attr(node, "title"), attr(node, "alt"),
+    node.localName === "input" && ["button", "submit", "reset", "image"].includes(node.type) ? node.value : "",
+    node.localName === "button" ? attr(node, "value") : ""];
+  const names = [];
+  for (const node of subjects) {
+    names.push(...described(node), attr(node, "placeholder"), labelText(node));
+    if (!isField(node)) names.push(shown(node));
+  }
+  if (el.localName !== "select" && !el.isContentEditable) {
+    for (const node of inside) {
+      names.push(...described(node));
+      if (node.localName === "title" || node.shadowRoot) names.push(squash(node.shadowRoot?.textContent ?? node.textContent));
+    }
+  }
+  const primary = field ? [attr(el, "aria-label"), byIds(el), labelText(el), attr(el, "placeholder"), attr(el, "title")]
+    : buttonInput ? [el.value, attr(el, "aria-label"), attr(el, "title"), attr(el, "alt")]
+      : [shown(el), attr(el, "aria-label"), byIds(el), attr(el, "title"), ...inside.flatMap(described), attr(el, "value")];
+
+  const cardish = (node) => /^(input|textarea|select)$/.test(node.localName) && /银行卡|卡号|cvv|cvc|card[-_ ]?(num|no)/i
+    .test([attr(node, "name"), attr(node, "id"), attr(node, "aria-label"), attr(node, "placeholder"), labelText(node)].join(" "));
+  const secret = (node) => isSensitive(node) || cardish(node);
+  const subject = control || el;
+  const form = subject.form instanceof HTMLFormElement ? subject.form : Element.prototype.closest.call(el, "form");
+  const fields = form ? [...new Set([...Object.getOwnPropertyDescriptor(HTMLFormElement.prototype, "elements").get.call(form), ...within(form)])] : [];
+  const submits = (node) => (node.localName === "button" && node.type === "submit")
+    || (node.localName === "input" && (node.type === "submit" || node.type === "image"));
+  const submit = Boolean(form) && submits(subject);
+  const submitter = submit ? subject : fields.find(submits);
+  let formAction = "";
+  if (form) {
+    const written = (submitter && attr(submitter, "formaction")) || attr(form, "action");
+    try { formAction = written ? new URL(written, el.baseURI).href : el.ownerDocument.URL; } catch { formAction = ""; }
+  }
+  const methods = form ? [attr(form, "method"), submitter ? attr(submitter, "formmethod") : ""].map((m) => m.toLowerCase()) : [];
+
+  const textType = (node) => node.localName === "textarea" || node.isContentEditable === true || /\b(textbox|searchbox)\b/.test(attr(node, "role"))
+    || (node.localName === "input" && ["text", "search", "email", "tel", "number", "url", "date", "datetime-local", "month", "week", "time"].includes(node.type));
+  // Enter in a chat or comment box sends it, whatever else the box calls itself.
+  const searchish = (node) => {
+    if (!textType(node) || ["email", "tel", "number", "url"].includes(node.type)) return false;
+    const said = ["name", "id", "placeholder", "aria-label"].map((n) => attr(node, n)).join(" ").replace(/([a-z])([A-Z])/g, "$1 $2");
+    if (/消息|留言|评论|回复|发送|提问|问我|message|comment|reply|chat|prompt|(?<![a-z])ask(?![a-z])/i.test(said)) return false;
+    if (node.type === "search" || attr(node, "role") === "searchbox" || /^(q|wd|kw)$/i.test(attr(node, "name"))) return true;
+    return node.localName !== "textarea" && node.isContentEditable !== true && /搜索|查找|关键词|搜一搜|search|query|keyword/i.test(said);
+  };
+  const visible = (node) => node.getClientRects().length > 0 && getComputedStyle(node).visibility !== "hidden";
+  const marks = (node) => ["class", "id", "aria-label"].map((n) => attr(node, n)).join(" ");
+  const up = chain(el);
+
+  const href = (tag === "a" || tag === "area") && (has(el, "href") || has(el, "xlink:href"))
+    ? (() => { try { return new URL(attr(el, "href") || attr(el, "xlink:href"), el.baseURI).href; } catch { return ""; } })() : null;
+  const role = attr(el, "role").toLowerCase().split(/\s+/)[0];
+  const implicit = href !== null ? "link" : tag === "button" || buttonInput || tag === "summary" ? "button"
+    : tag === "select" ? "combobox" : type === "checkbox" || type === "radio" ? type : textType(el) ? "textbox" : "generic";
+
+  const rows = "tr,[role='row'],li,[role='listitem']";
+  const around = up.slice(1).find((node) => matches(node, `${rows},[role='dialog'],[role='alertdialog'],dialog,fieldset,form`));
+  const row = up.find((node) => matches(node, rows));
+  const dialog = up.find((node) => matches(node, "[role='dialog'],[role='alertdialog'],dialog"));
+  const heading = dialog && (attr(dialog, "aria-label") || byIds(dialog) || all(dialog).find((n) => /^h[1-6]$/.test(n.localName))?.textContent);
+
+  return {
+    connected: true, nearest: target === el, tag, type: tag === "input" || tag === "button" ? type : "", role: role || implicit,
+    explicitRole: role, label: squash(primary.find((item) => squash(item))), names: [...new Set(names.map(squash).filter(Boolean))],
+    text: buttonInput ? squash(el.value) : field ? "" : shown(el),
+    field, labelProxy: tag === "label",
+    sensitive: [...subjects, ...inside].some(secret),
+    file: [...subjects, ...inside].some((node) => node.localName === "input" && node.type === "file"),
+    formSensitive: fields.some((node) => node.nodeType === 1 && secret(node)),
+    widget: up.some((node) => /captcha|geetest|yidun|slide[-_]?(verify|code|captcha)|(verify|drag)[-_]?(slider|captcha)|slider[-_](verify|captcha)|nc[-_](container|wrapper|\d)|滑块|安全验证|拖动.{0,8}验证/i.test(marks(node)))
+      || /滑块|拖动.{0,8}验证/.test(names.join(" ")),
+    // A click on a frame lands in a document that was not judged.
+    nested: inside.some((node) => matches(node, `${INTERACTIVE},iframe,frame,object,embed`)),
+    href, download: has(el, "download"),
+    target: attr(el, "target") || el.ownerDocument.querySelector("base[target]")?.getAttribute("target") || "",
+    expanded: has(el, "aria-expanded"),
+    pager: up.some((node) => matches(node, "nav,[role='navigation']") || /pagination|pager|分页/i.test(`${attr(node, "class")} ${attr(node, "aria-label")}`)),
+    search: searchish(el),
+    hasForm: Boolean(form), submit, formAction,
+    // What Enter in this element would press.
+    enterNames: submitter && submitter !== subject ? [...described(submitter), shown(submitter)].map(squash).filter(Boolean) : [],
+    formPost: methods.includes("post"),
+    formOtherText: fields.some((node) => node !== el && node.nodeType === 1 && textType(node) && visible(node) && !searchish(node)),
+    editable: !el.disabled && !el.readOnly && (textType(el) || el.type === "password"),
+    multiline: tag === "textarea" || el.isContentEditable === true,
+    options: tag === "select" ? [...el.options].map((o) => ({ label: squash(o.label || o.text), disabled: o.disabled || o.parentElement.disabled === true })) : [],
+    context: around ? squash(around.innerText).slice(0, 400) : "",
+    identity: [row ? squash(row.innerText) : "", squash(heading)].join("|"),
+  };
+}
+
+const FORBIDDEN_CJK = {
+  money: /付款|支付|充值|提现|转账|汇款|打款|还款/,
+  ads: /投放|出价|预算|开启推广/,
+  account: /(修改|重置|设置|找回).{0,4}密码|注销(账号|账户|帐号|帐户)|解绑|绑定(手机|银行卡)|实名认证/,
+  login: /登录|登陆|(获取|发送).{0,4}验证码/,
+};
+const FORBIDDEN_LATIN = {
+  money: /\b(pay|pays|paying|paid|payment|payments|paynow|checkout|check out|top up|topup|recharge|withdraw|withdrawal|transfer|remit|remittance|repay|repayment)\b/,
+  ads: /\b(bid|bids|bidding|budget|budgets|(start|launch|enable) (a |the )?(ad|ads|campaign|promotion))\b/,
+  account: /\b((change|reset|set|recover) (your |my |the )?password|(delete|close|deactivate) (your |my |the )?account|unbind|unlink|(bind|link) (your |my )?(phone|card|bank)|verify (your )?identity)\b/,
+  login: /\b(sign in|signin|log in|login|(get|send) (a |the )?(verification |sms )?code)\b/,
+};
+const CONFIRM_CJK = /提交|保存|确认|确定|发送|发布|删除|移除|清空|取消订单|下单|购买|加入|退款|退货|收货|评价|关注|订阅|退出|注销|同意|授权|申请|上传|下载|导入|导出|上架|下架|修改|编辑|添加|新建|点赞|收藏|投票|签到|领取|拉黑|举报|加好友|接受|拒绝|开通|启用|停用|禁用|生成|创建|回复|评论|预约|报名|绑定|兑换|抢购|结算/;
+const CONFIRM_LATIN = /\b(submit|save|confirm|ok|okay|send|publish|post|delete|remove|clear|cancel (the )?order|place (the )?order|order now|buy|purchase|add to (cart|bag|basket)|refund|return|receive|review|rate|follow|subscribe|unsubscribe|log ?out|sign ?out|exit|quit|deregister|agree|accept|authori[sz]e|allow|apply|upload|download|import|export|list item|delist|unpublish|edit|modify|update|add|create|new|like|favorite|favourite|vote|claim|block|report|reject|decline|enable|disable|generate|reply|comment|book|join|register|redeem)\b/;
+const PAGER_WORDS = new Set(["上一页", "下一页", "上页", "下页", "首页", "末页", "尾页", "更多", "查看更多", "加载更多", "展开", "展开全部", "收起",
+  "next", "previous", "prev", "showmore", "loadmore", "showless"]);
+const SEARCH_WORDS = new Set(["搜索", "查询", "搜一搜", "百度一下", "search"]);
+
+const tight = (text) => String(text ?? "").normalize("NFKC").replace(/[\s\p{Cf}]/gu, "").toLowerCase();
+/** Words for whole-word matching; "S i g n  in", "PayNow" and full-width letters included. */
+const latin = (text) => String(text ?? "").normalize("NFKC").replace(/\p{Cf}/gu, "")
+  .replace(/([a-z])([A-Z])/g, "$1 $2").toLowerCase()
+  .replace(/(?<![a-z])[a-z](?:[ ._·-][a-z](?![a-z]))+/g, (spaced) => spaced.replace(/[^a-z]/g, ""))
+  .split(/[^a-z0-9]+/).filter(Boolean).join(" ");
+
+function wordHits(names) {
+  const cjk = names.map(tight);
+  const words = names.flatMap((name) => [latin(name), latin(String(name).toLowerCase())]);
+  const forbidden = Object.keys(FORBIDDEN_CJK).filter((kind) => cjk.some((t) => FORBIDDEN_CJK[kind].test(t))
+    || words.some((t) => FORBIDDEN_LATIN[kind].test(t)));
+  return { forbidden, confirm: cjk.some((t) => CONFIRM_CJK.test(t)) || words.some((t) => CONFIRM_LATIN.test(t)) };
+}
+
+const stripHash = (raw) => String(raw).split("#")[0];
+
+/** A news or policy title rather than the name of an action. */
+function isHeadline(label) {
+  const text = String(label ?? "").normalize("NFKC");
+  const han = (text.match(/\p{Script=Han}/gu) || []).length;
+  return han >= 10 || (han === 0 && text.split(/\s+/).filter(Boolean).length >= 6);
+}
+
+/** An address that says it ends or removes something: a whole path segment, query name or value. */
+function destructiveAddress(url) {
+  const segments = url.pathname.split("/").map((part) => part.replace(/\.[a-z0-9]+$/i, ""));
+  return [...segments, ...[...url.searchParams].flat()]
+    .some((part) => /^(logout|signout|delete|del|remove|cancel|unsubscribe|exit|quit)$/i.test(part.replace(/[-_]/g, "")));
+}
+const FORBIDDEN_REASONS = {
+  field: "这里涉及密码、验证码、银行卡或文件上传，请你自己在 AI 浏览器里操作。",
+  login: "这是登录页面，请你自己在 AI 浏览器里登录。",
+  widget: "这是滑块或验证码，请你自己在 AI 浏览器里完成。",
+  words: "这一步涉及付款、投放、账号安全或登录，请你自己在 AI 浏览器里操作。",
+};
+
+/**
+ * { tier: "direct" | "confirm" | "forbid", goto, reason }. `direct` is an allowlist: anything
+ * missing or unknown in `facts` ends at confirm. `goto` = a plain or same-page hash link,
+ * which is navigated and never clicked, so no page script runs.
+ */
+export function classifyStep(facts, step) {
+  const unsure = { tier: "confirm", goto: false };
+  const forbid = (kind) => ({ tier: "forbid", goto: false, reason: FORBIDDEN_REASONS[kind] });
+  if (!facts || !Array.isArray(facts.names) || typeof facts.pageUrl !== "string") return unsure;
+  if (facts.sensitive || facts.file || facts.formSensitive) return forbid("field");
+  if (isLoginAddress(facts.pageUrl) || (facts.topUrl && isLoginAddress(facts.topUrl))) return forbid("login");
+  if (facts.widget) return forbid("widget");
+  const click = step.action === "click";
+  const url = facts.href ? parseWebUrl(facts.href) : null;
+  const anchor = click && Boolean(url) && (facts.tag === "a" || facts.tag === "area") && ["", "link"].includes(facts.explicitRole ?? "")
+    && facts.download === false;
+  const samePage = anchor && stripHash(url.href) === stripHash(facts.pageUrl);
+  const link = anchor && !samePage;
+  const goto = link || (samePage && facts.tag === "a" && url.hash.length > 1);
+  const enter = step.action === "press" && step.value === "Enter";
+  const hits = wordHits([...facts.names, facts.label ?? "", facts.text ?? "", ...((enter && facts.enterNames) || [])]);
+  const headline = link && isHeadline(facts.label);
+  // A sign-in link is an ordinary link; a headline may mention anything.
+  if (!headline && hits.forbidden.some((kind) => !link || kind !== "login")) return forbid("words");
+  const confirm = { tier: "confirm", goto };
+  if (facts.nested !== false || facts.sensitive !== false || facts.file !== false || facts.formSensitive !== false
+    || facts.widget !== false) return confirm;
+  const direct = { tier: "direct", goto };
+  if (link) return destructiveAddress(url) || (!headline && hits.confirm) ? confirm : direct;
+  // A tab such as 商品评价 only switches the view.
+  const tab = click && facts.explicitRole === "tab" && facts.submit === false;
+  if (hits.confirm && !tab) return confirm;
+  if (goto) return direct;
+  const plainForm = facts.formPost === false && facts.formOtherText === false;
+  const named = Boolean(facts.label) || facts.names.length > 0;
+  if (step.action === "press" && step.value === "Escape") return direct;
+  if (facts.search === true && plainForm && ((step.action === "fill" && [...step.value].length <= 200 && !/[\r\n]/.test(step.value))
+    || enter)) return direct;
+  if (!click || facts.labelProxy !== false) return confirm;
+  const button = facts.tag === "button" || (facts.tag === "input" && ["button", "submit", "image"].includes(facts.type)) || facts.role === "button";
+  const word = tight(facts.text);
+  if ((button || facts.tag === "a") && SEARCH_WORDS.has(word) && plainForm) return direct;
+  if (facts.submit !== false || facts.field !== false) return confirm;
+  if (named && (facts.role === "tab" || facts.tag === "summary" || (facts.expanded === true && button))) return direct;
+  if (PAGER_WORDS.has(word) || (facts.pager === true && /^\d{1,4}$/.test(word))) return direct;
+  return confirm;
 }

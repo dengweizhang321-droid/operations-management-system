@@ -33,6 +33,10 @@ ERRORS = {
     "browser_page_failed": (502, "网页打开或读取失败"),
     "browser_unavailable": (502, "AI 浏览器暂时不可用"),
     "browser_timeout": (504, "浏览器操作超时"),
+    "browser_action_forbidden": (403, "这一步需要你自己操作"),
+    "browser_element_changed": (409, "页面已变化，最后一步没有执行"),
+    "browser_proposal_expired": (410, "这次操作已过期，没有执行"),
+    "browser_result_unknown": (504, "操作结果不确定，请先在 AI 浏览器里核对"),
 }
 
 
@@ -98,6 +102,12 @@ def _service_error(raw):
     message = message[:300] if isinstance(message, str) and message.strip() else None
     if message:
         message = message.encode("utf-8", "replace").decode("utf-8")
+    if code == "browser_action_forbidden":
+        error = _error(code, message)
+        # Untrusted; pi_browser validates it before it reaches a notice.
+        host = detail.get("host")
+        error.host = host if isinstance(host, str) and len(host) <= 253 else ""
+        return error
     if code != "browser_busy":
         return _error(code, message)
     holder = detail.get("holder", body.get("holder"))

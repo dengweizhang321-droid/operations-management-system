@@ -119,6 +119,7 @@ ACTION_DRAFT_KINDS = (
     "replenishment_dispatch_draft",
     "netshop_exclusion_draft",
     "jzt_negative_keyword_draft",
+    "browser_action_draft",
 )
 
 

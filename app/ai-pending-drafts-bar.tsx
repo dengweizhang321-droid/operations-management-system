@@ -1,7 +1,8 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
 import { fetchBoundedJson } from "@/lib/ai/bounded-fetch";
+import { AiBrowserActionCard, AiBrowserActionResult, BROWSER_ACTION_KIND, BROWSER_CONTINUE_HINT, BROWSER_CONTINUE_WAITING, browserCardPhase, browserConfirmOutcome, cleanLine, readBrowserAction, type BrowserContinueHandler, type BrowserOutcome } from "./ai-browser-action-card";
 
 type PendingDraft = {
   id: string;
@@ -43,13 +44,25 @@ const KIND_LABELS: Record<string, string> = {
   auxiliary_config_action: "系统辅助配置",
   jd_promotion_adjustment_draft: "京准通推广调整建议草稿",
   replenishment_draft: "备货建议草稿",
+  browser_action_draft: "网页操作确认",
 };
 
-export function AiPendingDraftsBar({ enabled }: { enabled: boolean }) {
+/** Read outside render: this clock is only consulted in effects and event handlers. */
+const serverTime = (offset: number) => Date.now() + offset;
+
+export function AiPendingDraftsBar({ enabled, continueRef }: { enabled: boolean; continueRef?: RefObject<BrowserContinueHandler | null> }) {
   const [drafts, setDrafts] = useState<PendingDraft[]>([]);
   const [busyId, setBusyId] = useState("");
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
+  // Browser action cards: their results stay after the card leaves the list.
+  const [outcomes, setOutcomes] = useState<BrowserOutcome[]>([]);
+  const [now, setNow] = useState(() => Date.now());
+  const browserLock = useRef(false);
+  const attempted = useRef(new Set<string>());
+  const [attemptedIds, setAttemptedIds] = useState<string[]>([]);
+  // Server clock minus this one, so that the countdown does not depend on the viewer's clock.
+  const clockOffset = useRef(0);
 
   const refresh = useCallback(async () => {
     if (!enabled) return;
@@ -61,8 +74,10 @@ export function AiPendingDraftsBar({ enabled }: { enabled: boolean }) {
         maxBytes: 1024 * 1024,
       });
       if (!response.ok || !data || typeof data !== "object") return;
+      const serverNow = Date.parse(response.headers.get("date") ?? "");
+      if (Number.isFinite(serverNow)) clockOffset.current = Math.abs(serverNow - Date.now()) > 5_000 ? serverNow - Date.now() : 0;
       const items = (data as { items?: PendingDraft[] }).items;
-      if (Array.isArray(items)) setDrafts(items);
+      if (Array.isArray(items)) { setNow(serverTime(clockOffset.current)); setDrafts(items); }
     } catch {
       /* Silent background poll; explicit actions surface errors. */
     }
@@ -81,6 +96,64 @@ export function AiPendingDraftsBar({ enabled }: { enabled: boolean }) {
       window.removeEventListener("focus", onFocus);
     };
   }, [enabled, refresh]);
+
+  const hasBrowserDraft = drafts.some(d => d.actionKind === BROWSER_ACTION_KIND);
+  useEffect(() => {
+    if (!enabled || !hasBrowserDraft) return;
+    const tick = () => setNow(serverTime(clockOffset.current));
+    tick();
+    const timer = window.setInterval(tick, 1_000);
+    return () => window.clearInterval(timer);
+  }, [enabled, hasBrowserDraft]);
+
+  const report = (outcome: BrowserOutcome) => setOutcomes(items => [...items.filter(item => item.id !== outcome.id), outcome].slice(-5));
+  /** One request per card, ever: no retry, whatever came back. */
+  const confirmBrowser = async (draft: PendingDraft) => {
+    if (browserLock.current || attempted.current.has(draft.id)) return;
+    if (browserCardPhase(draft.expiresAt, serverTime(clockOffset.current)) !== "open") return;
+    browserLock.current = true;
+    attempted.current.add(draft.id);
+    setAttemptedIds(ids => [...ids, draft.id]);
+    setBusyId(draft.id);
+    const title = cleanLine(draft.title) || "网页操作";
+    let status: number | null = null;
+    let data: unknown = null;
+    try {
+      const result = await fetchBoundedJson({
+        url: "/api/ai/action-drafts",
+        init: {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ action: "confirm", id: draft.id, expectedDigest: draft.payloadDigest }),
+        },
+        timeoutMs: 30_000,
+        maxBytes: 2 * 1024 * 1024,
+      });
+      status = result.response.status;
+      data = result.data;
+    } catch {
+      /* Timed out or disconnected after sending: the outcome is unknown. */
+    }
+    const outcome = browserConfirmOutcome(status, data, title);
+    const card = readBrowserAction(draft.payload);
+    report({ id: draft.id, tone: outcome.tone, text: outcome.text });
+    browserLock.current = false;
+    setBusyId("");
+    void refresh();
+    if (!outcome.executed) return;
+    const waiting = () => report({ id: draft.id, tone: "ok", text: `${outcome.text}${BROWSER_CONTINUE_WAITING}` });
+    const continued = await (continueRef?.current?.(card?.sessionId ?? "", card?.operationId ?? "", waiting) ?? Promise.resolve(false)).catch(() => false);
+    report({ id: draft.id, tone: "ok", text: `${outcome.text}${continued ? "AI 正在接着核对页面。" : BROWSER_CONTINUE_HINT}` });
+  };
+  const rejectBrowser = async (draft: PendingDraft) => {
+    if (browserLock.current) return;
+    browserLock.current = true;
+    try {
+      await rejectDraft(draft);
+    } finally {
+      browserLock.current = false;
+    }
+  };
 
   const confirmDraft = async (draft: PendingDraft) => {
     setBusyId(draft.id);
@@ -151,11 +224,16 @@ export function AiPendingDraftsBar({ enabled }: { enabled: boolean }) {
     }
   };
 
-  if (!enabled || (drafts.length === 0 && !notice && !error)) return null;
+  const shown = drafts.filter(d => d.actionKind !== BROWSER_ACTION_KIND
+    || busyId === d.id || browserCardPhase(d.expiresAt, now) !== "gone");
+  const hasBrowserCard = shown.some(d => d.actionKind === BROWSER_ACTION_KIND);
+
+  if (!enabled || (shown.length === 0 && !notice && !error && outcomes.length === 0)) return null;
 
   return (
     <section
       aria-label="待确认钉钉与业务动作"
+      className={hasBrowserCard || outcomes.length ? "ai-drafts-bar has-browser" : undefined}
       style={{
         margin: "8px 16px 0",
         padding: "10px 14px",
@@ -178,7 +256,13 @@ export function AiPendingDraftsBar({ enabled }: { enabled: boolean }) {
           <button type="button" className="text-button" onClick={() => setError("")}>关闭</button>
         </div>
       )}
-      {drafts.map((d) => (
+      {outcomes.map(outcome => <AiBrowserActionResult key={outcome.id} outcome={outcome}
+        onClose={() => setOutcomes(items => items.filter(item => item.id !== outcome.id))} />)}
+      {shown.map((d) => d.actionKind === BROWSER_ACTION_KIND ? (
+        <AiBrowserActionCard key={d.id} title={d.title} payload={d.payload} expiresAt={d.expiresAt} now={now}
+          busy={Boolean(busyId)} busyHere={busyId === d.id} attempted={attemptedIds.includes(d.id)}
+          onConfirm={() => void confirmBrowser(d)} onReject={() => void rejectBrowser(d)} />
+      ) : (
         <div
           key={d.id}
           style={{

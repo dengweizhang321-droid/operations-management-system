@@ -1,6 +1,8 @@
 """Phase 4-B & Full DingTalk Integration: Confirmed Business, DWS & System Action Drafts.
 
 Supports:
+- `browser_action_draft` (AI browser): made only by pi_browser, confirmed only by
+  its owner on the web, never by code, DingTalk, schedules or full_auto
 - SHA-256 payload digest binding + 4-char unambiguous `confirm_code` (for direct in-DingTalk `确认 XXXX` / `取消 XXXX`)
 - 15-minute expiry (`expires_at`) on pending drafts
 - Strict L1 unscoped admin enforcement on all DWS writes, proactive bot notifications, and system operations
@@ -13,6 +15,7 @@ import base64
 from datetime import timedelta
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import secrets
@@ -32,11 +35,14 @@ from .policy import (
     digest,
     fields,
     identifier,
+    mutation,
     owned,
     text,
     uid,
 )
 from .project_models import ACTION_DRAFT_KINDS, AiConfirmedActionDraft
+
+logger = logging.getLogger(__name__)
 
 DWS_KIND_TO_COMMAND = {
     "dingtalk_calendar_draft": "calendar.create",
@@ -79,6 +85,8 @@ UNSCOPED_OPERATOR_OR_ADMIN_KINDS = frozenset({
     "jzt_negative_keyword_draft",
 })
 
+BROWSER_DRAFT_KIND = "browser_action_draft"
+
 RISK_BY_KIND = {
     "dingtalk_calendar_draft": "medium",
     "dingtalk_calendar_reschedule_draft": "medium",
@@ -107,10 +115,21 @@ RISK_BY_KIND = {
     "replenishment_dispatch_draft": "high",
     "netshop_exclusion_draft": "high",
     "jzt_negative_keyword_draft": "high",
+    BROWSER_DRAFT_KIND: "high",
 }
 
 _CONFIRM_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
 DRAFT_TTL_MINUTES = 15
+BROWSER_DRAFT_TTL_MINUTES = 5
+BROWSER_RESULT_UNKNOWN = "结果不确定，请先在 AI 浏览器里核对，不要直接重做"
+# The service states that nothing was executed for these. Anything else from
+# `perform` (timeout, lost connection, unreadable reply ...) is unknown.
+_BROWSER_NOT_EXECUTED = frozenset({
+    "browser_element_changed", "browser_proposal_expired", "browser_action_forbidden", "browser_busy",
+    "browser_url_blocked", "browser_tab_not_found", "browser_step_limit", "invalid_request", "invalid_signature",
+    # Switched off before the last step; after it the service answers with an outcome instead.
+    "browser_disabled",
+})
 
 
 def _generate_confirm_code(owner_email: str) -> str:
@@ -180,6 +199,9 @@ def draft_record(row: AiConfirmedActionDraft) -> dict[str, Any]:
 def _validate_kind_payload(action_kind: str, payload: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(payload, dict):
         raise AiError("草稿载荷必须为对象", "invalid_request", 400)
+    if action_kind == BROWSER_DRAFT_KIND:
+        # The one gate create_draft, pi_full_auto and dingtalk_schedules share.
+        raise AiError("网页操作确认只能由 AI 浏览器工具生成", "access_denied", 403)
     if action_kind == "jd_promotion_adjustment_draft":
         items = payload.get("adjustments")
         if not isinstance(items, list) or not items or len(items) > 50:
@@ -495,6 +517,34 @@ def create_draft(body: dict[str, Any], principal) -> dict[str, Any]:
     return {"item": draft_record(row)}
 
 
+def create_browser_draft(principal, payload: dict[str, Any], title: str) -> AiConfirmedActionDraft:
+    """Only pi_browser calls this, inside its own mutation(). The new card
+    replaces the conversation's older pending ones (the service already dropped
+    their proposals).
+    """
+    now = timezone.now()
+    AiConfirmedActionDraft.objects.filter(
+        action_kind=BROWSER_DRAFT_KIND, status="draft", owner_email=principal.email.lower(),
+        payload_json__contains=canonical({"sessionId": payload["sessionId"]})[1:-1],
+    ).update(status="rejected", error_message="已被新的操作替代", updated_at=now)
+    return AiConfirmedActionDraft.objects.create(
+        id=uid("ai-act-draft"),
+        owner_email=principal.email.lower(),
+        action_kind=BROWSER_DRAFT_KIND,
+        title=title,
+        summary=f"AI 浏览器：{payload['host']}，{len(payload['steps'])} 步操作",
+        payload_json=canonical(payload),
+        payload_digest=digest({"actionKind": BROWSER_DRAFT_KIND, "title": title, "payload": payload}),
+        confirm_code="",
+        source_channel="web",
+        expires_at=now + timedelta(minutes=BROWSER_DRAFT_TTL_MINUTES),
+        risk_level=RISK_BY_KIND[BROWSER_DRAFT_KIND],
+        status="draft",
+        created_at=now,
+        updated_at=now,
+    )
+
+
 def _authorize_draft_actor(
     row: AiConfirmedActionDraft,
     principal,
@@ -504,6 +554,11 @@ def _authorize_draft_actor(
     conversation_id: str = "",
     config_reader=None,
 ) -> None:
+    if row.action_kind == BROWSER_DRAFT_KIND:
+        # Owner only, whatever conversation the request claims to come from.
+        dws_bridge.require_l1_admin(principal)
+        authorize_owner(row, principal)
+        return
     if row.action_kind in L1_ADMIN_ONLY_KINDS:
         dws_bridge.require_l1_admin(principal)
     elif row.action_kind in UNSCOPED_OPERATOR_OR_ADMIN_KINDS:
@@ -732,6 +787,10 @@ def confirm_and_execute(
         conversation_id=conversation_id,
         config_reader=config_reader,
     )
+    if row.action_kind == BROWSER_DRAFT_KIND:
+        # confirm_browser() is the only way: it stores a failure instead of
+        # raising, and must not run inside a transaction.
+        raise AiError("网页操作只能在网页的确认卡上确认", "access_denied", 403)
     if row.status == "executed":
         return {"item": draft_record(row), "replayed": True}
     if row.status != "draft":
@@ -797,13 +856,111 @@ def confirm_and_execute(
     return out
 
 
+def is_browser_confirm(payload: dict[str, Any]) -> bool:
+    return (payload.get("action") == "confirm" and isinstance(payload.get("id"), str)
+        and AiConfirmedActionDraft.objects.filter(id=payload["id"], action_kind=BROWSER_DRAFT_KIND).exists())
+
+
+def _claim_browser_draft(body: dict[str, Any], principal):
+    """Inside mutation(). Returns (row, payload, replayed)."""
+    from . import pi_retirement, pi_service
+    from .pi_models import PiOperation
+    fields(body, {"action", "id", "expectedDigest"}, {"action", "id", "expectedDigest"})
+    row = AiConfirmedActionDraft.objects.select_for_update().filter(
+        id=identifier(body["id"], "id"), action_kind=BROWSER_DRAFT_KIND).first()
+    if not row:
+        raise AiError("确认草稿不存在", "not_found", 404)
+    _authorize_draft_actor(row, principal)
+    if row.status == "executed":
+        return row, {}, True
+    # 503 = "it may have run"; the page reads any 4xx as "nothing was executed".
+    if row.status == "confirmed":
+        raise AiError("这张卡正在执行，结果还不确定，请稍后在 AI 浏览器里核对", "conflict", 503)
+    if row.status == "failed" and row.error_message == BROWSER_RESULT_UNKNOWN:
+        raise AiError(BROWSER_RESULT_UNKNOWN, "browser_result_unknown", 503)
+    if row.status != "draft":
+        raise AiError(f"当前状态 {row.status} 不允许再次确认执行", "conflict", 409)
+    now = timezone.now()
+    if now >= row.expires_at:
+        raise AiError(f"该确认草稿已超过 {BROWSER_DRAFT_TTL_MINUTES} 分钟有效期，请让 AI 重新操作", "draft_expired", 410)
+    payload = json.loads(row.payload_json)
+    if (str(body["expectedDigest"]) != row.payload_digest
+            or digest({"actionKind": row.action_kind, "title": row.title, "payload": payload}) != row.payload_digest):
+        raise AiError("草稿内容摘要不匹配，请刷新核对后再确认", "digest_mismatch", 409)
+    session = pi_service.get_session(payload["sessionId"], principal, lock=True)
+    if session.status == "frozen" or pi_retirement.is_retired(session):
+        raise AiError("原对话环境已隔离或退役，不能执行", "access_denied", 403)
+    if not PiOperation.objects.filter(id=payload["operationId"], session=session).exists():
+        raise AiError("确认草稿与原对话不一致", "access_denied", 403)
+    if AiConfirmedActionDraft.objects.filter(id=row.id, status="draft").update(
+            status="confirmed", confirmed_at=now, updated_at=now) != 1:
+        raise AiError("草稿正在执行或状态已变更，禁止重复确认", "conflict", 409)
+    row.status, row.confirmed_at, row.updated_at = "confirmed", now, now
+    return row, payload, False
+
+
+def confirm_browser(body: dict[str, Any], principal, request_id: str) -> tuple[dict[str, Any], int]:
+    """Web confirmation of one browser card: claim it, run it outside any
+    transaction, store what happened. Always returns (body, status) and never
+    raises for a failed run, so the stored failure is not rolled back. A 4xx
+    status promises that nothing was executed; an unknown result is 503.
+    """
+    from . import browser_bridge, pi_browser
+    from .chat import audit
+    # The Worker relays only a fixed set of statuses; 410 (expired) is not one.
+    relayed = lambda error: 409 if error.status == 410 else error.status if error.status in {400, 403, 404, 409, 413, 429} else 503
+    try:
+        current_principal(principal, write=True, admin=True)
+        dws_bridge.require_l1_admin(principal)
+        if not browser_bridge.configured():
+            raise AiError("AI 浏览器尚未配置", "browser_unavailable", 502)
+        with mutation(principal):
+            row, payload, replayed = _claim_browser_draft(body, principal)
+    except AiError as error:
+        return {"error": str(error), "code": error.code}, relayed(error)
+    if replayed:
+        return {"item": draft_record(row), "replayed": True}, 200
+
+    code, message, reply, receipt = "", "", "", {}
+    try:
+        receipt = {"channel": "ai_browser", **pi_browser.perform(payload)}
+    except Exception as error:
+        code = getattr(error, "code", "browser_result_unknown")
+        if code in _BROWSER_NOT_EXECUTED:
+            reply, message = str(error), f"未执行：{error}"[:500]
+        else:
+            code, message, reply = "browser_result_unknown", BROWSER_RESULT_UNKNOWN, BROWSER_RESULT_UNKNOWN
+    now = timezone.now()
+    row.status = "failed" if code else "executed"
+    row.error_message, row.receipt_json = message, canonical(receipt)
+    row.executed_at, row.updated_at = None if code else now, now
+    host = receipt.get("host", payload["host"])
+    arguments = {"action": "perform", "host": host, "steps": [step["action"] for step in payload["steps"]],
+        "count": len(payload["steps"]), "level": "confirm"}
+    with mutation():
+        row.save(update_fields=["status", "error_message", "receipt_json", "executed_at", "updated_at"])
+    try:
+        # Separate, so that nothing here can undo the stored result.
+        with mutation():
+            audit(principal, request_id, "browser_confirm", "failed" if code else "succeeded", arguments=arguments,
+                error_code=code or None, invocation_id=payload["operationId"], surface="pi_business")
+            pi_browser.card_notice(payload, row.owner_email, "browser_action_failed" if code else "browser_action_done")
+    except Exception as error:
+        logger.error("AI browser confirmation record failed: %s", type(error).__name__)
+    if code:
+        return ({"error": reply, "code": code, "item": draft_record(row)},
+            503 if code == "browser_result_unknown" else 409)
+    return {"item": draft_record(row), "replayed": False}, 200
+
+
 def _lookup_by_confirm_code(
     principal,
     norm_code: str,
     *,
     conversation_type: str = "",
 ) -> AiConfirmedActionDraft | None:
-    own_qs = AiConfirmedActionDraft.objects.filter(
+    by_code = AiConfirmedActionDraft.objects.exclude(action_kind=BROWSER_DRAFT_KIND)
+    own_qs = by_code.filter(
         owner_email=principal.email.lower(),
         confirm_code=norm_code,
     )
@@ -818,7 +975,7 @@ def _lookup_by_confirm_code(
     )
     if can_lookup_group:
         group_active = (
-            AiConfirmedActionDraft.objects.filter(
+            by_code.filter(
                 source_channel="dingtalk",
                 confirm_code=norm_code,
                 status="draft",
@@ -835,7 +992,7 @@ def _lookup_by_confirm_code(
 
     if can_lookup_group:
         return (
-            AiConfirmedActionDraft.objects.filter(
+            by_code.filter(
                 source_channel="dingtalk",
                 confirm_code=norm_code,
             )
@@ -905,6 +1062,10 @@ def reject_draft(
     row.status = "rejected"
     row.error_message = reason
     row.updated_at = now
+    if row.action_kind == BROWSER_DRAFT_KIND:
+        from . import pi_browser
+        with mutation():
+            pi_browser.card_notice(json.loads(row.payload_json), row.owner_email, "browser_action_rejected")
     return {"item": draft_record(row)}
 
 
