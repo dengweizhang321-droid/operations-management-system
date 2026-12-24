@@ -120,6 +120,59 @@ class CsManagerMultiStoreCoverageTests(TestCase):
         self.assertEqual(single_data["coverage"]["coveredDays"], 2)
         self.assertEqual(list(single_data["storeCoverage"]), [expected_stores[0]])
 
+    def test_all_store_wow_uses_complete_comparable_store_intersection_never_4_over_3(self) -> None:
+        from datetime import date, timedelta
+
+        expected_stores = cs_manager._expected_cs_manager_stores()
+        self.assertGreaterEqual(len(expected_stores), 4)
+        comparable_3 = expected_stores[:3]
+        newly_recovered_store = expected_stores[3]
+
+        # Previous period (2026-12-07..2026-12-13): only 3 stores have complete 7-day data;
+        # the 4th store (e.g. 志高商用设备旗舰店) was missing in previous week.
+        prev_start = date(2026, 12, 7)
+        cur_start = date(2026, 12, 14)
+        for offset in range(7):
+            p_day = (prev_start + timedelta(days=offset)).isoformat()
+            c_day = (cur_start + timedelta(days=offset)).isoformat()
+            for shop in comparable_3:
+                self._add_total_row(shop, p_day, consult=100)
+                self._add_total_row(shop, c_day, consult=100)
+            # Current period has ALL 4 stores (each 100/day -> 4-store sum = 2800 vs 3-store sum = 2100)
+            self._add_total_row(newly_recovered_store, c_day, consult=100)
+
+        spec = cs_manager.validate_cs_manager_query(
+            QueryDict("startDate=2026-12-14&endDate=2026-12-20")
+        )
+        data = cs_manager.read_cs_manager(spec)
+        # Current total reflects true 4-store sum (2800), while WoW delta uses ONLY the 3-store
+        # full-coverage comparable intersection (2100 vs 2100 -> 0.0%, NEVER 2800/2100 = +33.33%!)
+        self.assertEqual(data["kpis"]["consultCount"]["value"], 2800)
+        self.assertEqual(data["kpis"]["consultCount"]["previous"], 2100)
+        self.assertAlmostEqual(data["kpis"]["consultCount"]["changeRatio"], 0.0, places=6)
+        self.assertEqual(data["comparability"]["comparableStores"], sorted(comparable_3))
+        self.assertIn(newly_recovered_store, data["comparability"]["excludedStores"])
+        self.assertFalse(data["comparability"]["comparable"])
+        self.assertTrue(data["comparability"]["intersectionComparable"])
+        self.assertTrue(bool(data["comparabilityNote"]))
+
+    def test_all_store_wow_returns_none_when_no_store_has_full_coverage_in_both_periods(self) -> None:
+        expected_stores = cs_manager._expected_cs_manager_stores()
+        # Multi-store partial coverage with zero full-7-day store intersection
+        self._add_total_row(expected_stores[0], "2026-12-10", consult=100)
+        self._add_total_row(expected_stores[0], "2026-12-19", consult=120)
+        self._add_total_row(expected_stores[1], "2026-12-20", consult=200)
+
+        spec = cs_manager.validate_cs_manager_query(
+            QueryDict("startDate=2026-12-14&endDate=2026-12-20")
+        )
+        data = cs_manager.read_cs_manager(spec)
+        self.assertEqual(data["kpis"]["consultCount"]["value"], 320)
+        self.assertIsNone(data["kpis"]["consultCount"]["previous"])
+        self.assertIsNone(data["kpis"]["consultCount"]["changeRatio"])
+        self.assertEqual(data["comparability"]["comparableStores"], [])
+        self.assertTrue(bool(data["comparabilityNote"]))
+
 
 class Promotion70ColMergeParityAndApplicabilityTests(TestCase):
     def setUp(self) -> None:

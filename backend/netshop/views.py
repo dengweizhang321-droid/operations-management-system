@@ -9,6 +9,7 @@ import time
 from collections.abc import Callable, Sequence
 from datetime import date, timedelta
 
+from django.core.management.base import CommandError
 from django.db import connection, transaction, OperationalError
 from django.http import HttpRequest, HttpResponse, JsonResponse
 from django.utils import timezone
@@ -208,7 +209,15 @@ def product_insights_detail(request: HttpRequest) -> JsonResponse:
 @require_GET
 def jd_sku_erp_lookup(request: HttpRequest) -> JsonResponse:
     from .insights_common import require_supported_scope
-    from .jd_sku_erp_lookup import read_jd_sku_erp_lookup, validate_lookup_query
+    from .jd_sku_erp_lookup import (
+        NOTES,
+        PLATFORM,
+        _combo_result,
+        _goods_result,
+        read_jd_sku_erp_lookup,
+        validate_lookup_query,
+    )
+    from .shop_goods_mapping import load_shop_goods_index
     try:
         principal = _principal(request)
         require_supported_scope(principal)
@@ -216,6 +225,56 @@ def jd_sku_erp_lookup(request: HttpRequest) -> JsonResponse:
         shop_name = request.GET.get("shopName")
         spec = validate_lookup_query(request.GET.getlist("skuId"), shop_name)
         payload = read_jd_sku_erp_lookup(spec)
+        if request.GET.get("includeShopGoods") == "1":
+            shop_goods_index = load_shop_goods_index()
+            if shop_goods_index is not None:
+                if payload.get("status") == "no_master_snapshot":
+                    enriched_results = []
+                    for sid in spec["skuIds"]:  # type: ignore[union-attr]
+                        mapped = shop_goods_index.resolve(
+                            platform=PLATFORM,
+                            shop_name=spec["shopName"] or "",  # type: ignore[arg-type]
+                            sku_id=sid,
+                            spu_id=sid,
+                        )
+                        erp_code = str(mapped["erpProductCode"]) if mapped["status"] == "verified" and mapped["erpProductCode"] else ""
+                        base_item = {"skuId": sid, "shopName": spec["shopName"], "platform": PLATFORM, "masterSnapshot": None}
+                        if erp_code:
+                            goods = _goods_result(erp_code)
+                            if goods is not None:
+                                enriched_results.append({**base_item, **goods[0], "note": NOTES["goods"]})
+                                continue
+                            combo = _combo_result(erp_code)
+                            if combo is not None:
+                                enriched_results.append({**base_item, **combo, "note": NOTES["combo"]})
+                                continue
+                            enriched_results.append({**base_item, "status": "not_found_in_erp", "merchantCode": erp_code, "note": NOTES["not_found_in_erp"]})
+                        else:
+                            enriched_results.append({**base_item, "status": "sku_not_in_master", "note": NOTES["sku_not_in_master"]})
+                    payload = {**payload, "status": "complete", "results": enriched_results}
+                elif isinstance(payload.get("results"), list):
+                    patched_results = []
+                    for item in payload["results"]:  # type: ignore[union-attr]
+                        if isinstance(item, dict) and item.get("status") == "sku_not_in_master":
+                            sid = str(item.get("skuId") or "")
+                            mapped = shop_goods_index.resolve(
+                                platform=PLATFORM,
+                                shop_name=str(item.get("shopName") or ""),
+                                sku_id=sid,
+                                spu_id=sid,
+                            )
+                            erp_code = str(mapped["erpProductCode"]) if mapped["status"] == "verified" and mapped["erpProductCode"] else ""
+                            if erp_code:
+                                goods = _goods_result(erp_code)
+                                if goods is not None:
+                                    patched_results.append({**item, **goods[0], "note": NOTES["goods"]})
+                                    continue
+                                combo = _combo_result(erp_code)
+                                if combo is not None:
+                                    patched_results.append({**item, **combo, "note": NOTES["combo"]})
+                                    continue
+                        patched_results.append(item)
+                    payload = {**payload, "results": patched_results}
         return _json(payload, revision=payload["sourceRevision"])
     except Exception as error:
         return _error(error, "京东SKU对应ERP货品查询失败")
@@ -871,6 +930,23 @@ def exclusions_propose(request: HttpRequest) -> JsonResponse:
 
 
 @require_POST
+def exclusions_scan(request: HttpRequest) -> JsonResponse:
+    from .exclusions import scan_exclusion_candidates
+
+    try:
+        principal = _principal(request, {"operator", "admin"})
+        _require_unscoped(principal)
+        payload = _body(request) if request.body else {}
+        return _replay_fenced_write(
+            request,
+            principal,
+            lambda: (scan_exclusion_candidates(payload, principal), 200),
+        )
+    except Exception as error:
+        return _error(error, "扫描吉客云特殊标记与刷刷仓异常单失败")
+
+
+@require_POST
 def exclusions_confirm(request: HttpRequest) -> JsonResponse:
     from .exclusions import apply_exclusion_confirmed, revert_exclusion
 
@@ -904,6 +980,31 @@ def jzt_status(request: HttpRequest) -> JsonResponse:
         return _json(payload, revision=revision)
     except Exception as error:
         return _error(error, "读取京准通托管状态失败")
+
+
+@require_POST
+def jzt_config(request: HttpRequest) -> JsonResponse:
+    from .jzt_autopilot import upsert_jzt_config
+
+    try:
+        principal = _principal(request, {"operator", "admin"})
+        _require_unscoped(principal)
+        payload = _body(request) if request.body else {}
+
+        def execute() -> tuple[dict[str, object], int]:
+            return (
+                upsert_jzt_config(
+                    payload,
+                    principal.email,
+                    role=principal.role,
+                    scope=principal.scope,
+                ),
+                200,
+            )
+
+        return _replay_fenced_write(request, principal, execute)
+    except Exception as error:
+        return _error(error, "配置京准通托管开关失败")
 
 
 @require_POST
@@ -1001,6 +1102,16 @@ def weekly_report_archive(request: HttpRequest) -> JsonResponse:
                     dry_run=dry_run,
                     folder_id=folder_id,
                 )
+            except CommandError as err:
+                msg = str(err)
+                is_validation = any(
+                    kw in msg for kw in ("不存在", "参数", "权限", "无权", "无效", "folder", "parent")
+                )
+                raise NetshopApiError(
+                    msg,
+                    code="drive_upload_invalid" if is_validation else "drive_upload_failed",
+                    status=422 if is_validation else 502,
+                ) from err
             except ValueError as err:
                 raise NetshopApiError(str(err), code="invalid_request", status=400) from err
             clean_result = json.loads(

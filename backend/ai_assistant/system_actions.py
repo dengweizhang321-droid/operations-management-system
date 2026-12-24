@@ -447,29 +447,84 @@ _REPLENISHMENT_DISPATCH_ALLOWED_KEYS = frozenset({
 
 def run_ops_daily_gap_reconcile(payload: dict[str, Any], principal) -> dict[str, Any]:
     _require_l1_admin(principal)
-    body = {k: v for k, v in (payload or {}).items() if k in {"date", "dryRun", "force"}}
-    return _signed_post_json(
-        _workflow_writer_base(),
-        "/api/workflow/ops-checks/gap",
-        body,
-        principal,
-        timeout=60,
-        error_code="ops_daily_gap_failed",
-        service_label="工作流写入服务",
-    )
+    body = {
+        k: v
+        for k, v in (payload or {}).items()
+        if k in {"date", "dryRun", "force", "commitDigest", "ackDigest", "counts"}
+    }
+    try:
+        return _signed_post_json(
+            _workflow_writer_base(),
+            "/api/workflow/ops-checks/gap",
+            body,
+            principal,
+            timeout=60,
+            error_code="ops_daily_gap_failed",
+            service_label="工作流写入服务",
+        )
+    except AiError as err:
+        if "commitDigest" in body and err.status == 400 and "请求字段无效" in str(err):
+            compat_body = {k: v for k, v in body.items() if k != "commitDigest"}
+            if "dryRun" not in compat_body:
+                compat_body["dryRun"] = not bool(body["commitDigest"])
+            return _signed_post_json(
+                _workflow_writer_base(),
+                "/api/workflow/ops-checks/gap",
+                compat_body,
+                principal,
+                timeout=60,
+                error_code="ops_daily_gap_failed",
+                service_label="工作流写入服务",
+            )
+        raise
 
 
 def run_ops_jackyun_link_check(payload: dict[str, Any], principal) -> dict[str, Any]:
     _require_l1_admin(principal)
-    body = {k: v for k, v in (payload or {}).items() if k in {"date", "lookbackDays", "dryRun", "force"}}
+    body = {
+        k: v
+        for k, v in (payload or {}).items()
+        if k in {"date", "lookbackDays", "dryRun", "force", "commitDigest", "ackDigest", "issueCount"}
+    }
+    try:
+        return _signed_post_json(
+            _workflow_writer_base(),
+            "/api/workflow/ops-checks/jackyun-links",
+            body,
+            principal,
+            timeout=60,
+            error_code="ops_jackyun_links_failed",
+            service_label="工作流写入服务",
+        )
+    except AiError as err:
+        if "commitDigest" in body and err.status == 400 and "请求字段无效" in str(err):
+            compat_body = {k: v for k, v in body.items() if k != "commitDigest"}
+            if "dryRun" not in compat_body:
+                compat_body["dryRun"] = not bool(body["commitDigest"])
+            return _signed_post_json(
+                _workflow_writer_base(),
+                "/api/workflow/ops-checks/jackyun-links",
+                compat_body,
+                principal,
+                timeout=60,
+                error_code="ops_jackyun_links_failed",
+                service_label="工作流写入服务",
+            )
+        raise
+
+
+def scan_netshop_exclusions(payload: dict[str, Any], principal) -> dict[str, Any]:
+    require_unscoped_operator_or_admin(principal, "扫描网店异常订单剔除草稿")
+    allowed = {"date", "businessDate", "lookbackDays", "shopName", "platform", "dryRun"}
+    body = {k: v for k, v in (payload or {}).items() if k in allowed}
     return _signed_post_json(
-        _workflow_writer_base(),
-        "/api/workflow/ops-checks/jackyun-links",
+        _netshop_writer_base(),
+        "/api/netshop/exclusions/scan",
         body,
         principal,
-        timeout=60,
-        error_code="ops_jackyun_links_failed",
-        service_label="工作流写入服务",
+        timeout=45,
+        error_code="netshop_exclusion_scan_failed",
+        service_label="网店写入服务",
     )
 
 

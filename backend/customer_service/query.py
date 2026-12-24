@@ -15,7 +15,12 @@ from django.utils import timezone
 from sales.auth import Principal
 
 from .errors import CustomerServiceApiError
-from .models import CustomerServiceConversation, CustomerServiceDeletionAudit, CustomerServiceImportBatch
+from .models import (
+    CustomerServiceConversation,
+    CustomerServiceCustomerExclusion,
+    CustomerServiceDeletionAudit,
+    CustomerServiceImportBatch,
+)
 from .revisions import bump_revision
 from .write_requests import lock_active_authority
 
@@ -111,8 +116,46 @@ def _selections(value: object, label: str, maximum: int, length: int, allowed: s
     return result
 
 
+def _apply_customer_exclusions(
+    query: QuerySet[CustomerServiceConversation],
+    *,
+    include_excluded: bool = False,
+) -> QuerySet[CustomerServiceConversation]:
+    if include_excluded:
+        return query
+    rules = list(
+        CustomerServiceCustomerExclusion.objects.values_list(
+            "shop_name", "customer_id", "customer_alias"
+        )[:500]
+    )
+    if not rules:
+        return query
+    exclude_q = Q()
+    has_rule = False
+    for raw_shop, raw_cid, raw_alias in rules:
+        s_name = (raw_shop or "").strip()
+        cid = (raw_cid or "").strip()
+        alias = (raw_alias or "").strip()
+        match_q = Q()
+        if cid:
+            match_q |= Q(customer_id__iexact=cid)
+        if alias:
+            if len(alias) >= 2:
+                match_q |= Q(customer_alias__icontains=alias) | Q(chat_customer_alias__icontains=alias)
+            else:
+                match_q |= Q(customer_alias__iexact=alias) | Q(chat_customer_alias__iexact=alias)
+        if not match_q:
+            continue
+        has_rule = True
+        exclude_q |= (Q(shop_name=s_name) & match_q) if s_name else match_q
+    return query.exclude(exclude_q) if has_rule else query
+
+
 def _base_query(options: dict[str, object]) -> QuerySet[CustomerServiceConversation]:
-    query = CustomerServiceConversation.objects.all()
+    query = _apply_customer_exclusions(
+        CustomerServiceConversation.objects.all(),
+        include_excluded=bool(options.get("includeExcluded", False)),
+    )
     shops = _selections(options.get("shopNames"), "店铺筛选", 50, 100)
     agents = _selections(options.get("agents"), "客服筛选", 50, 200)
     statuses = _selections(options.get("statuses"), "匹配状态筛选", 20, 32, MATCH_STATUSES)
@@ -228,7 +271,9 @@ def auto_analysis_candidates(limit: int, lane: str = "new") -> dict[str, object]
         raise ValueError("lane must be 'new' or 'backlog'")
     now = timezone.now()
     since = now - timedelta(hours=AUTO_ANALYSIS_WINDOW_HOURS)
-    never_analyzed = CustomerServiceConversation.objects.filter(analysis_source="").exclude(messages=[])
+    never_analyzed = _apply_customer_exclusions(
+        CustomerServiceConversation.objects.filter(analysis_source="").exclude(messages=[])
+    )
     pending_new = never_analyzed.filter(created_at__gte=since)
     pending_backlog = never_analyzed.filter(created_at__lt=since)
     pending = pending_new if lane == "new" else pending_backlog
@@ -341,7 +386,9 @@ def customer_search(principal: Principal, payload: dict[str, object]) -> dict[st
     include_messages = payload.get("includeMessages", False)
     if not 2 <= len(query) <= 80 or isinstance(offset, bool) or not isinstance(offset, int) or not 0 <= offset <= 80_000 or isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 100 or not isinstance(include_messages, bool):
         raise CustomerServiceApiError("客服搜索参数无效")
-    rows = CustomerServiceConversation.objects.annotate(messages_text=Cast("messages", TextField()))
+    rows = _apply_customer_exclusions(
+        CustomerServiceConversation.objects.annotate(messages_text=Cast("messages", TextField()))
+    )
     conditions = (
         Q(customer_id__icontains=query) | Q(customer_alias__icontains=query)
         | Q(chat_customer_alias__icontains=query) | Q(agent__icontains=query)

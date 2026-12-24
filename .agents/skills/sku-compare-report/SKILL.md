@@ -38,14 +38,14 @@ Agent 按需调用 `describe_system_datasets` 核对数据集，并通过 `start
 
 - 先确认对比哪几个 SKU、各自的业务名称；用户没给名称就用商品主数据里的型号，并在报告里注明。京东 SKU 对应哪个内部货品编号，唯一依据是 `lookup_erp_goods_by_jd_sku`（结合 `get_netshop_sku_attributes`）返回的精确 ERP 映射，未绑定就说未绑定，不推断。
 - 用户没给区间：默认最近 6 个完整自然月（不含当月）；某个 SKU 上市不足 6 个月就从它首次成交那天算起，并写明。
-- 访客、成交、转化用 `get_netshop_performance` / `get_netshop_page_data` / `get_netshop_product_detail`（或导出 `pi_netshop_product_daily` / `sku_daily`）：`uv`、`buyers` 是按人去重的，跨 SKU 相加会高估（同一人看了同一 SPU 下的几个 SKU 会被重复计），只能逐 SKU 用；`sales`、`qty`、`orders` 与加购、曝光、点击可加。`article_no` 为「异常剔除」的负值冲销行不要过滤。
-- 流量词用 `get_jd_sku_keyword_ranks`，要明细经 `describe_system_datasets` 核对后导出对应排名数据集。它回答「同价位两个 SKU 访客差几倍，差在哪」最直接：
+- 访客、成交、转化用 `get_netshop_performance` / `get_netshop_page_data` / `get_netshop_product_detail`（或导出 `rows_netshop_rows` 的 `dataset="sku_daily"`）：`uv`、`buyers` 是按人去重的，跨 SKU 相加会高估（同一人看了同一 SPU 下的几个 SKU 会被重复计），只能逐 SKU 用；`sales`、`qty`、`orders` 与加购、曝光、点击可加。负值冲销行不要过滤。
+- 流量词用 `get_jd_sku_keyword_ranks`，要明细经 `describe_system_datasets` 核对后导出 `rows_netshop_rows`（`dataset="sku_keyword_rank"`）。它回答「同价位两个 SKU 访客差几倍，差在哪」最直接：
   - 排名 `rank_value` 不能求平均：没上榜的词根本不在表里，跨日跨词平均会系统性虚高且不报错。只有三种用法成立：单个 SKU × 词按日期看走势；取最小值并写明是「最好名次」；数排进前 N 的词有几个（先用 `rank_max` 筛）。`rank_value` 为空的行排序前先剔掉，当成 0 会排到最前。
   - `search_users_mid` 是区间中值估算、又是去重人数，跨词相加没有意义，只能比大小、排序。
   - `exposure_people`、`click_people`、`buyers` 是每日去重人数，跨日跨词相加是人次；`ctr`、`conv_rate` 跨行聚合先求和再相除。
   - 它只含有排名的自有 SKU，与整店搜索词不是同一个盘子，同一个词两边的数不相等，更不能相减。它没有环比列，环比自己按日期算。
-- 推广花费用 `get_netshop_promotion_insights` / `get_jd_promotion_diagnostic`（或导出 `pi_netshop_promotion`），按跟单 SKU 关联；比率先求和再相除，口径细节见技能 `promotion-diagnosis` 及其 `references/promo-roi-report.md`。
-- 退货与实际成交价用 `get_sales_analysis_records` / `request_codex_erp_dataset`（`erp_sales`）：`biz_type` 为 return 的行数量、金额、成本都是负数，直接求和就是净额；总发货 = `biz_type` 为 sale 与 exchange 的合计，退货率的分母恒为总发货。它按内部货品编号 `product_code` 记账、没有下单日期，所以同成熟期对比按发货月归属。保持页面默认口径。
+- 推广花费用 `get_netshop_promotion_insights` / `get_jd_promotion_diagnostic`（或导出 `rows_netshop_promotion_product_daily` / `rows_netshop_rows` 的 `promotion_daily`），按跟单 SKU 关联；比率先求和再相除，口径细节见技能 `promotion-diagnosis` 及其 `references/promo-roi-report.md`。
+- 退货与实际成交价用 `get_sales_analysis_records` / `request_codex_erp_dataset`（或 `rows_sales_order_lines`）：退货行的数量、金额、成本按负向扣减，直接求和就是净额；总发货 = 正常销售与换货发出的合计，退货率的分母恒为总发货。它按内部货品编号 `product_code` 记账、以发货日期归属，所以同成熟期对比按发货月归属。保持页面默认口径。
 - 询单接待与促成用 `get_jd_cs_manager` / `get_customer_service_conversations`（促成金额与归因修正后的业绩以权威汇总为准）；要按 SKU 拆接待量、画爬坡可导出会话明细数据集，但不拿它再算一遍同名指标。口径见技能 `cs-inquiry-conversion`。
 - 调价判定：只有连续多日以新价成交才算正式调价；单日或零星的低价是平台优惠券或大促，不算调价，呈现时与正式调价区分开。价格阶梯起点 = 首次成交日，终点 = 在售的取数据末日、已下柜的取末次成交日。`get_netshop_product_detail` / `get_netshop_sku_attributes` 能看到系统记录的调价或当前观察价，但主数据导入时刻不是生效日，不能拿来做「调价当天销量变化」的日级判断。
 - 对比的是同一店铺/范围的 SKU：网店、流量词、推广、ERP 与客服均须锁定同一筛选范围。

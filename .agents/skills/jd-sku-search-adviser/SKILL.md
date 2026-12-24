@@ -14,7 +14,7 @@ argument-hint: '[京东SKU]'
 
 配套文件：
 - [业务口径与交付验收](references/业务口径与交付验收.md)：证据标准、输入列契约、完整交付验收（历史实测案例已脱敏）。
-- `scripts/validate_inputs.py`：只读 parquet 的范围、维度、白名单基础量与每计划×模式核验，UTF-8 JSON 输出。
+- `scripts/validate_inputs.py`：只读 JSON / CSV 导出文件的范围、维度、白名单基础量与每计划×模式核验（纯 `pandas` 标准读取，不依赖容器未预装的二进制列式引擎），UTF-8 JSON 输出。
 - `scripts/test_validate_inputs.py`：真实导出为只读基线的隔离回归测试，变造样本仅写包内临时目录。
 - `本轮输入校验示例.json`、`测试结果.json`：含历史业务信息，脱敏版不附，不是未来的数据源。
 
@@ -34,21 +34,21 @@ argument-hint: '[京东SKU]'
 1. 商品信息：`get_netshop_sku_attributes`（结合 `lookup_erp_goods_by_jd_sku`），必要时 `search_system_knowledge`。核对店、SKU 和映射是否唯一。
 2. 商品词排名：`get_jd_sku_keyword_ranks`，显式传本次日期、店、SKU，观察排名、曝光、点击与词下成交信号。
 3. 付费搜索词：`get_jd_promotion_diagnostic` / `get_netshop_promotion_insights`，显式传日期、店、跟单 SKU；先看计划和词形态。它不是后台完整的手工买词列表。
-4. 为拿到全量明细，先 `describe_system_datasets` 核对对应数据集各自可用筛选参数、列名与口径，再通过 `start_pi_dataset_export` + `get_pi_dataset_export`（或 `request_codex_dataset`、`run_pandas_analysis`）读取。参数不通用，禁止猜参数；以每次返回的文件绝对路径、行数、筛选回执为准，不假定文件名不带序号。
-5. 若预制聚合被截断，总数读取工具指定的 `total` 等权威总字段，不加总展示的 Top N 行。完整导出必须核导出回执总行数与 parquet 实际行数；只有完整明细才按白名单相加。脚本读到全部文件行不等于系统证明已经全量导出。
+4. 为拿到全量明细，先 `describe_system_datasets` 核对 `rows_netshop_rows`（`dataset="sku_keyword_rank"` / `"promotion_keyword_daily"`）及 `rows_netshop_promotion_product_daily` 各自可用筛选参数、列名与口径，再通过 `start_pi_dataset_export` + `get_pi_dataset_export`（或 `request_codex_dataset`、`query_system_dataset`、`run_pandas_analysis`）读取。参数不通用，禁止猜参数；以每次返回的文件绝对路径、行数、筛选回执为准，不假定文件名不带序号。
+5. 若预制聚合被截断，总数读取工具指定的 `total` 等权威总字段，不加总展示的 Top N 行。完整导出必须核导出回执总行数与 JSON / CSV 实际行数；只有完整明细才按白名单相加。脚本读到全部文件行不等于系统证明已经全量导出。
 6. 模式/物料核验：按 `plan_id` 定位，读取可用的推广计划树、模式分析或合规后台只读材料，核对实际模式、单元、物料、跟单 SKU 与智能 SKU。只有计划名的系统映射标“按名称推断，弱证据”，不能声称后台已经核实；`keyword='-'` 更不能反推出手工买词、真实 bid 或预算。
 7. 保本口径通过 `get_jd_promotion_diagnostic` / `get_netshop_promotion_insights` / `get_netshop_promotion_object_detail` 按 SKU/计划取，分别记录边际与全成本保本 ROI、价格和费用口径、取数时间。未配置或读不到则不算安全 CPC，禁止以“售价−成本”的净价差代替保本 ROI。
 
-没有权限就写明哪块不可读，不换店绕过。空表先核参数、权限、导入情况；不得手抄其他来源或本包案例填回 parquet。
+没有权限就写明哪块不可读，不换店绕过。空表先核参数、权限、导入情况；不得手抄其他来源或本包案例填回导出文件。
 
 ## 三、先跑输入校验再作判断
 
-运行环境需要既有 `pandas` 与 parquet 引擎（通常 `pyarrow`）；脚本不安装依赖、不联网、不修改输入。使用隔离解释器，不从下载目录执行不可信脚本。
+运行环境仅需 `pandas`（支持 `.json` / `.jsonl` / `.csv` / `.tsv`，不依赖外部列式存储二进制库）；脚本不安装依赖、不联网、不修改输入。使用隔离解释器，不从下载目录执行不可信脚本。
 
 ```bash
 python -I <技能包绝对路径>/scripts/validate_inputs.py \
-  --natural <本次完整商品词排名.parquet> \
-  --paid <本次完整付费明细.parquet> \
+  --natural <本次完整商品词排名.json或.csv> \
+  --paid <本次完整付费明细.json或.csv> \
   --sku <单一SKU> --shop '<单一店铺全名>' \
   --date-from YYYY-MM-DD --date-to YYYY-MM-DD
 ```
@@ -123,7 +123,7 @@ CVR 假设、安全系数必须显式写出来源/敏感性与适用范围，不
 1. HTML 自包含：CSS、脚本、完整可搜索词表与图片全部内联，无 CDN、远程字体、远程 JSON 或远程图片；商品图只能内嵌本次从授权主数据元数据（`get_netshop_sku_attributes` / `get_netshop_product_detail`）取到的图数据。检索与展开离线可用。报告不依赖点击商品外链，若展示链接，只取 `item_url` 原值并校验协议及 SKU。
 2. Excel 包含范围口径、计划×模式、完整选词、完整付费原始词明细、商品词信号、待核项、否词理由与验收页；开启筛选、冻结表头，保留全量行与 `-`、负数。编号/搜索词按文本写入，防止长编号变科学计数与公式注入；图片写进工作簿 ZIP，不用外链图。
 3. 中文标签和单位：元、次、单、件等；金额千分位，运营展示比率通常 1 位小数、ROI 可 2 位，底层保留精度。涨红、跌绿，但只在存在明确可比基期时使用，同时写 `+/-` 和文字，不单靠颜色。没有基期就不造涨跌箭头。
-4. 读参考文件的完整验收表。用 Playwright **DOM-first** 检查范围、行数、搜索、计划拆分、图片加载及缺图占位，再看截图。拦截外网后仍应可读；检查浏览器无外部资源请求和脚本错误。
+4. 读参考文件的完整验收表。AI 容器环境未预装浏览器或外部自动化二进制：容器内用纯 Python（`html.parser` / 正则 / JSON 解析）完成离线 HTML 结构、内联数据行数与零外链校验；仅在已装浏览器的宿主机环境才做浏览器 DOM 与截图巡检，未做视觉渲染时如实标注。
 5. 用 `zipfile` + XML 检查 xlsx 的真实数据行、`xl/media` 图片、图片关系非外链、超链接只与已核准商品元数据 `item_url` 一致，无外部工作簿依赖、意外公式或泄漏本地路径。数值单元格可重算对账，不能只看格式。
 6. 检查 Σ基础量分组守恒、比率由分子分母重算、排名 `min`、人数未相加、负冲销未删、全量行数一致。文件存在不代表业务合格，失败不能交付成“已验收”。
 

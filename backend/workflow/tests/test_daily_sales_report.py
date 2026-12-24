@@ -17,9 +17,9 @@ from django.test import TestCase, override_settings
 from finance.models import FinanceDataRevision, FinanceErpTarget, FinanceTarget
 from netshop.models import NetshopDataRevision, NetshopImportBatch, NetshopPromotionShopDaily, NetshopRow
 from sales.models import SalesImportBatch, SalesOrderLine
-from workflow import daily_sales_report as dsr
+from workflow import autoimport, daily_sales_report as dsr
 from workflow.automation_models import AutomationLogicalRun, AutomationModuleResult
-from workflow.weekly_report_image import render_weekly_report_png, upload_file_to_drive
+from workflow.weekly_report_image import render_html_to_png, render_weekly_report_png, upload_file_to_drive
 
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
@@ -259,35 +259,79 @@ class DailySalesReportTests(TestCase):
             source_batch_id="promo-jd-1",
             rebuilt_at="2026-12-03 10:00:00",
         )
-        # Missing alimama_report only -> after deadline publishes with missing warning
-        late = datetime(2026, 12, 3, 12, 35, tzinfo=SHANGHAI)
-        gate_late = dsr.evaluate_readiness(self.day2, now=late)
-        self.assertEqual(gate_late["action"], "publish_with_missing_warning")
-        self.assertEqual(gate_late["missingSources"], ["alimama_report"])
+        # Isolate autoimport rules to the single JD + Tmall stores under test
+        single_rules = {
+            "rules": [
+                {
+                    "ruleKey": "jd-products-equipment-daily",
+                    "chain": "jd_products",
+                    "accountKey": "jd-yiyong-director",
+                    "sources": ["sku_daily", "spu_daily"],
+                    "enabled": True,
+                },
+                {
+                    "ruleKey": "jd-promo-equipment-daily",
+                    "chain": "jd_promotion",
+                    "accountKey": "jd-yiyong-director",
+                    "sources": ["ad"],
+                    "enabled": True,
+                },
+                {
+                    "ruleKey": "tmall-yijiu-daily",
+                    "chain": "tmall_daily",
+                    "accountKey": "tmall-yijiu",
+                    "sources": ["promotion_daily"],
+                    "enabled": True,
+                },
+            ]
+        }
+        with tempfile.TemporaryDirectory() as tmpdir:
+            rules_file = Path(tmpdir) / "rules.json"
+            rules_file.write_text(json.dumps(single_rules, ensure_ascii=False), encoding="utf-8")
+            with patch.object(autoimport, "_rules_path", return_value=rules_file):
+                # Missing alimama_report only -> after deadline publishes with missing warning
+                late = datetime(2026, 12, 3, 12, 35, tzinfo=SHANGHAI)
+                gate_late = dsr.evaluate_readiness(self.day2, now=late)
+                self.assertEqual(gate_late["action"], "publish_with_missing_warning")
+                self.assertEqual(gate_late["missingSources"], ["alimama_report"])
 
-        # Mark alimama_report verified via automation run
-        run = AutomationLogicalRun.objects.create(
-            chain_key="tmall_daily",
-            subject_key="tmall-yijiu",
-            plan_date=date(2026, 12, 3),
-            trigger_source="schedule",
-            overall_status="finished",
-        )
-        AutomationModuleResult.objects.create(
-            logical_run=run,
-            module_key="tmall_daily.promotion_daily",
-            subject_key="tmall-yijiu",
-            dataset="promotion_daily",
-            date_range=self.day2.isoformat(),
-            business_state="verified",
-        )
-        comp_ok = dsr.completeness(self.day2)
-        self.assertEqual(
-            comp_ok,
-            {"jackyun": "ok", "trade_summary": "ok", "jzt": "ok", "alimama_report": "ok"},
-        )
-        gate_ok = dsr.evaluate_readiness(self.day2, now=early)
-        self.assertEqual(gate_ok["action"], "publish")
+                # Mark alimama_report verified via automation run
+                run = AutomationLogicalRun.objects.create(
+                    chain_key="tmall_daily",
+                    subject_key="tmall-yijiu",
+                    plan_date=date(2026, 12, 3),
+                    trigger_source="schedule",
+                    overall_status="finished",
+                )
+                AutomationModuleResult.objects.create(
+                    logical_run=run,
+                    module_key="tmall_daily.promotion_daily",
+                    subject_key="tmall-yijiu",
+                    dataset="promotion_daily",
+                    date_range=self.day2.isoformat(),
+                    business_state="verified",
+                )
+                comp_ok = dsr.completeness(self.day2)
+                self.assertEqual(
+                    comp_ok,
+                    {"jackyun": "ok", "trade_summary": "ok", "jzt": "ok", "alimama_report": "ok"},
+                )
+                gate_ok = dsr.evaluate_readiness(self.day2, now=early)
+                self.assertEqual(gate_ok["action"], "publish")
+
+                # Adding a second enabled Tmall store must NOT be pierced by the first store
+                two_rules = json.loads(json.dumps(single_rules))
+                two_rules["rules"].append(
+                    {
+                        "ruleKey": "tmall-lili-daily",
+                        "chain": "tmall_daily",
+                        "accountKey": "tmall-lili",
+                        "sources": ["promotion_daily"],
+                        "enabled": True,
+                    }
+                )
+                rules_file.write_text(json.dumps(two_rules, ensure_ascii=False), encoding="utf-8")
+                self.assertEqual(dsr.completeness(self.day2)["alimama_report"], "missing")
 
     def test_single_platform_complete_vs_missing_days_and_mixed_jd_tmall_conversion(self) -> None:
         # 1. Single JD store with BOTH Dec 1 & Dec 2 covered -> non-null conversion rate
@@ -429,6 +473,28 @@ class DailySalesReportTests(TestCase):
             )
             self.assertEqual(drive_res["fileName"], "weekly.png")
             self.assertEqual(drive_res["receipt"]["dentryUuid"], "u-1")
+            self.assertIn("--folder", drive_res["receipt"]["args"])
+            self.assertNotIn("--parent", drive_res["receipt"]["args"])
+
+            # Verify render_html_to_png passes isolated --user-data-dir to Chrome
+            captured_cmds: list[list[str]] = []
+
+            valid_png_bytes = weekly_png.read_bytes()
+
+            def fake_chrome_run(cmd, **_kwargs):
+                captured_cmds.append(list(cmd))
+                out_arg = next(a for a in cmd if a.startswith("--screenshot="))
+                Path(out_arg.split("=", 1)[1]).write_bytes(valid_png_bytes)
+                return type("Done", (), {"returncode": 0})()
+
+            chrome_png = Path(tmp) / "chrome_check.png"
+            with (
+                patch("workflow.weekly_report_image.chrome_executable", return_value=Path("/fake/chrome")),
+                patch("workflow.weekly_report_image.subprocess.run", side_effect=fake_chrome_run),
+            ):
+                render_html_to_png("<html></html>", width=100, height=50, output_path=chrome_png, scale_factor=1)
+            self.assertEqual(len(captured_cmds), 1)
+            self.assertTrue(any(arg.startswith("--user-data-dir=") for arg in captured_cmds[0]))
 
     def test_tmall_prefix_normalization_and_jd_shop_overview_source(self) -> None:
         # Jackyun sales row uses unprefixed "志高亿玖专卖店", while Netshop uses "天猫-志高亿玖专卖店"
@@ -465,7 +531,22 @@ class DailySalesReportTests(TestCase):
             visitors=80,
             buyers=4,
         )
-        comp = dsr.completeness(self.day1)
+        single_jd_rules = {
+            "rules": [
+                {
+                    "ruleKey": "jd-products-equipment-daily",
+                    "chain": "jd_products",
+                    "accountKey": "jd-yiyong-director",
+                    "sources": ["trade_overview", "sku_daily", "spu_daily"],
+                    "enabled": True,
+                }
+            ]
+        }
+        with tempfile.TemporaryDirectory() as tmpdir:
+            rules_file = Path(tmpdir) / "rules.json"
+            rules_file.write_text(json.dumps(single_jd_rules, ensure_ascii=False), encoding="utf-8")
+            with patch.object(autoimport, "_rules_path", return_value=rules_file):
+                comp = dsr.completeness(self.day1)
         self.assertEqual(comp["trade_summary"], "ok")
 
         report = dsr.build(self.day1)
@@ -495,6 +576,30 @@ class DailySalesReportTests(TestCase):
             method = req.get_method()
             body = json.loads(req.data.decode("utf-8")) if req.data else None
             calls.append((method, url, body))
+            if url.endswith("/api/sales/consumers/query"):
+                self.assertEqual(body.get("operation"), "daily_sales_report")
+                return FakeResp({
+                    "data": {
+                        "hasReportDateSales": True,
+                        "shops": [{"shopKey": "志高商用设备旗舰店", "platformKey": "京东"}],
+                        "shopCategoryRows": [{
+                            "shopKey": "志高商用设备旗舰店",
+                            "category": "净水设备",
+                            "mtdAmtCents": 200_000,
+                            "mtdCostCents": 100_000,
+                            "mtdQty": 2,
+                            "dayAmtCents": 200_000,
+                            "dayCostCents": 100_000,
+                            "dayQty": 2,
+                        }],
+                        "dailyTrendRows": [{
+                            "shopKey": "志高商用设备旗舰店",
+                            "businessDate": "2026-12-01",
+                            "amtCents": 200_000,
+                        }],
+                        "truncated": False,
+                    }
+                })
             if url.startswith("http://127.0.0.1:8011/api/finance/erp-targets"):
                 return FakeResp({"items": [{"shopName": "志高商用设备旗舰店", "platform": "京东", "salesTargetCents": 50_000_000}]})
             ds = (body or {}).get("dataset")
@@ -544,7 +649,19 @@ class DailySalesReportTests(TestCase):
         self.assertEqual(shop["ad_day"], 150.0)
         self.assertAlmostEqual(shop["visitor_conversion_rate"], 0.05, places=6)
         urls_hit = {u for _m, u, _b in calls}
-        self.assertTrue(any("127.0.0.1:8001/api/ai/dataset-records" in u for u in urls_hit))
+        self.assertTrue(any("127.0.0.1:8001/api/sales/consumers/query" in u for u in urls_hit))
         self.assertTrue(any("127.0.0.1:8021/api/ai/dataset-records" in u for u in urls_hit))
         self.assertTrue(any("127.0.0.1:8011/api/ai/dataset-records" in u for u in urls_hit))
         self.assertTrue(any("127.0.0.1:8011/api/finance/erp-targets" in u for u in urls_hit))
+
+        # Truncated sales consumer payload must fail closed
+        with (
+            override_settings(DJANGO_PROCESS_ROLE="workflow_reader"),
+            patch.dict("os.environ", {"TERUISI_DJANGO_INTERNAL_SECRET": "y" * 40}),
+            patch(
+                "urllib.request.urlopen",
+                side_effect=lambda req, timeout=15: FakeResp({"data": {"truncated": True}}),
+            ),
+        ):
+            with self.assertRaises(RuntimeError):
+                dsr._fetch_sales_report_consumer_http(self.day1, self.day1)

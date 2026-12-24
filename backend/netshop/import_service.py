@@ -768,7 +768,7 @@ def _scope_queryset(
         dataset=payload["dataset"],
         platform=payload["platform"],
         shop_name=payload["shopName"],
-    )
+    ).exclude(source_row_key__startswith="EXCL|")
     kind, start, end = _scope_shape(payload, rows)
     if kind == "snapshot":
         queryset = queryset.filter(snapshot_date=start)
@@ -862,6 +862,7 @@ def _master_reconciliation(
             shop_name=payload["shopName"],
             status="completed",
         )
+        .exclude(id__startswith="excl-batch:")
         .order_by("-snapshot_date", "-completed_at", "-created_at", "-id")
         .first()
     )
@@ -1464,6 +1465,7 @@ def _reserve_prepared_import(
                         id__in=owner_ids,
                         status="completed",
                     )
+                    .exclude(id__startswith="excl-batch:")
                     .order_by("-completed_at", "-created_at", "-id")
                     .first()
                 )
@@ -1602,6 +1604,12 @@ def _publish_prepared_import(
             )
 
         scope_rows, kind, start, end = _scope_queryset(payload, rows)
+        dates = sorted(str(row["businessDate"]) for row in rows if row["businessDate"])
+        distinct_dates = sorted(set(dates))
+        for bdate in distinct_dates:
+            _lock_scope(
+                _sha256_text(f"excl-lock:{payload['platform']}:{payload['shopName']}:{bdate}")
+            )
         prior_first_batch = dict(
             scope_rows.filter(
                 source_row_key__in=[row["sourceRowKey"] for row in rows]
@@ -1611,7 +1619,6 @@ def _publish_prepared_import(
         row_models = _build_row_models(rows, batch_id, prior_first_batch)
         NetshopRow.objects.bulk_create(row_models, batch_size=1_000)
         published_state = _next_state_token(current_state, batch_id, content_hash, len(rows))
-        dates = sorted(str(row["businessDate"]) for row in rows if row["businessDate"])
         parser_totals = dict(payload["parserTotals"])  # type: ignore[arg-type]
         server_totals = {
             **parser_totals,
@@ -1709,6 +1716,35 @@ def _publish_prepared_import(
             publication_sequence=head.generation,
         )
         revision = _bump_global_revision(batch_id, content_hash, published_state)
+        if distinct_dates and payload["source"] in {
+            "jd_sku_daily",
+            "tmall_product_daily",
+            "jd_promotion",
+            "tmall_promotion",
+        }:
+            from .models import NetshopExclusion
+
+            excl_dates = sorted(
+                set(
+                    NetshopExclusion.objects.filter(
+                        platform=payload["platform"],
+                        shop_name=payload["shopName"],
+                        status="applied",
+                        business_date__in=distinct_dates,
+                    ).values_list("business_date", flat=True)
+                )
+            )
+            if excl_dates:
+                from .exclusions import _resync_excl_scope
+
+                for bdate in excl_dates:
+                    resync_out = _resync_excl_scope(
+                        str(payload["platform"]),
+                        str(payload["shopName"]),
+                        str(bdate),
+                        actor_email=actor_email,
+                    )
+                    revision = str(resync_out["revision"])
         return {
             "ok": True,
             "status": "imported",
@@ -1818,6 +1854,8 @@ def list_import_batches(
     queryset = NetshopImportBatch.objects.all()
     if ids:
         queryset = queryset.filter(id__in=list(dict.fromkeys(ids))[:100])
+    else:
+        queryset = queryset.exclude(id__startswith="excl-batch:")
     if sources:
         queryset = queryset.filter(source__in=list(dict.fromkeys(sources))[:50])
     if platforms:

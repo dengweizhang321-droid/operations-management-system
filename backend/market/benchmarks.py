@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo
 import zipfile
 
 from django.db import IntegrityError, transaction
+from django.db.models import F
 from django.utils import timezone
 
 from .errors import MarketApiError
@@ -117,6 +118,7 @@ def _latest_two_periods(group: MarketBenchmarkGroup) -> tuple[tuple[str, str] | 
         category=group.category,
         scope=group.scope,
         ranking_dimension=group.ranking_dimension,
+        period_start=F("period_end"),
     )
     qs = _price_band_queryset(qs, group.price_band_filter)
     periods = list(
@@ -219,6 +221,7 @@ def _serialize_member_with_metrics(
         "conversionBps": curr_entry.conversion_bps if curr_entry else None,
         "imageUrl": image_url,
         "imageObjectKey": cache.object_key if cache and cache.status == "ready" else "",
+        "imageMimeType": cache.mime_type if cache and cache.status == "ready" else "",
         "imageSha256": cache.content_sha256 if cache and cache.status == "ready" else "",
         "productUrl": curr_entry.product_url if curr_entry else "",
     }
@@ -347,6 +350,19 @@ def create_benchmark_group(payload: Mapping[str, object], actor_email: str, acto
         return {"item": _serialize_group(group, include_metrics=True)}
 
 
+def _assert_group_write_permission(group: MarketBenchmarkGroup, actor_email: str, actor_role: str) -> None:
+    if actor_role == "admin":
+        return
+    owner = (group.owner_email or "").strip().lower()
+    actor = (actor_email or "").strip().lower()
+    if not owner or owner != actor:
+        raise MarketApiError(
+            "仅对标组创建人或管理员可修改或删除该对标组",
+            code="access_denied",
+            status=403,
+        )
+
+
 def update_benchmark_group(payload: Mapping[str, object], actor_email: str, actor_role: str = "operator") -> dict[str, object]:
     group_id = payload.get("id") or payload.get("groupId")
     if isinstance(group_id, bool) or not isinstance(group_id, int) or group_id <= 0:
@@ -355,6 +371,7 @@ def update_benchmark_group(payload: Mapping[str, object], actor_email: str, acto
         group = MarketBenchmarkGroup.objects.select_for_update().filter(pk=group_id).first()
         if group is None:
             raise MarketApiError("对标组不存在", code="not_found", status=404)
+        _assert_group_write_permission(group, actor_email, actor_role)
         before = {
             "name": group.name,
             "category": group.category,
@@ -416,6 +433,7 @@ def delete_benchmark_group(group_id: int, actor_email: str, actor_role: str = "o
         group = MarketBenchmarkGroup.objects.select_for_update().filter(pk=group_id).first()
         if group is None:
             raise MarketApiError("对标组不存在", code="not_found", status=404)
+        _assert_group_write_permission(group, actor_email, actor_role)
         snapshot = {"id": group.id, "name": group.name, "category": group.category}
         group.delete()
         _audit(actor_email, actor_role, "delete_benchmark_group", str(group_id), snapshot, {})
@@ -433,6 +451,29 @@ def _sniff_image_ext(data: bytes) -> str | None:
     return None
 
 
+def _normalize_excel_embeddable_image(data: bytes) -> tuple[bytes | None, str | None, str | None]:
+    """Return (embed_bytes, excel_ext, skip_reason) ensuring ONLY Excel-native PNG/JPEG enters xl/media/."""
+    ext = _sniff_image_ext(data)
+    if ext == "jpeg":
+        return data, "jpg", None
+    if ext == "png":
+        return data, "png", None
+    if ext == "webp":
+        try:
+            from PIL import Image  # type: ignore[import-not-found]
+
+            with Image.open(io.BytesIO(data)) as im:
+                out_buf = io.BytesIO()
+                im.convert("RGBA").save(out_buf, format="PNG")
+                converted = out_buf.getvalue()
+            if _sniff_image_ext(converted) == "png":
+                return converted, "png", None
+        except Exception:
+            pass
+        return None, None, "webp_transcode_unavailable"
+    return None, None, "unsupported_image_format"
+
+
 def _col_letters(col_one_based: int) -> str:
     n = col_one_based
     out = ""
@@ -445,8 +486,8 @@ def _col_letters(col_one_based: int) -> str:
 def _build_benchmark_xlsx_bytes(
     group_data: Mapping[str, object],
     image_bytes_by_sku: Mapping[str, bytes],
-) -> tuple[bytes, int]:
-    """Build benchmark comparison workbook with optional embedded thumbnails in col A (pure stdlib OOXML)."""
+) -> tuple[bytes, int, list[dict[str, str]]]:
+    """Build benchmark comparison workbook with optional embedded PNG/JPEG thumbnails in col A (pure stdlib OOXML)."""
     headers = [
         "主图", "类型", "SKU编码", "商品名称", "品牌", "类目", "榜单范围", "维度",
         "最新排名", "上期排名", "排名变化", "源表标价(元)", "主图定位价(元)",
@@ -472,6 +513,7 @@ def _build_benchmark_xlsx_bytes(
     anchors: list[str] = []
     extensions: set[str] = set()
     embedded_count = 0
+    skipped_images: list[dict[str, str]] = []
 
     members = group_data.get("members") or []
     assert isinstance(members, list)
@@ -505,17 +547,20 @@ def _build_benchmark_xlsx_bytes(
             cvr_pct,
             m.get("note") or "",
         ]
-        img_bytes = image_bytes_by_sku.get(sku)
-        ext = _sniff_image_ext(img_bytes) if img_bytes else None
-        ht_attr = ' ht="36" customHeight="1"' if ext else ""
+        raw_img = image_bytes_by_sku.get(sku)
+        embed_bytes, file_ext, skip_reason = (
+            _normalize_excel_embeddable_image(raw_img) if raw_img else (None, None, None)
+        )
+        if skip_reason:
+            skipped_images.append({"skuCode": sku, "reason": skip_reason})
+        ht_attr = ' ht="36" customHeight="1"' if (embed_bytes and file_ext) else ""
         rows_xml.append(f'<row r="{row_num}"{ht_attr}>{"".join(_cell_xml(i + 1, row_num, v) for i, v in enumerate(row_vals))}</row>')
-        if ext and img_bytes:
+        if embed_bytes and file_ext:
             embedded_count += 1
             r_id = f"rId{embedded_count}"
-            file_ext = "jpg" if ext == "jpeg" else ext
             extensions.add(file_ext)
             media_name = f"image{embedded_count}.{file_ext}"
-            media_files[f"xl/media/{media_name}"] = img_bytes
+            media_files[f"xl/media/{media_name}"] = embed_bytes
             drawing_rels.append(
                 f'<Relationship Id="{r_id}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/{media_name}"/>'
             )
@@ -600,7 +645,7 @@ def _build_benchmark_xlsx_bytes(
             )
             for media_path, img_bytes in media_files.items():
                 zf.writestr(media_path, img_bytes)
-    return buf.getvalue(), embedded_count
+    return buf.getvalue(), embedded_count, skipped_images
 
 
 def export_benchmark_group_xlsx(
@@ -622,7 +667,7 @@ def export_benchmark_group_xlsx(
             if isinstance(raw, (bytes, bytearray)) and raw:
                 image_bytes_by_sku[str(member.get("skuCode") or "")] = bytes(raw)
 
-    xlsx_bytes, embedded_count = _build_benchmark_xlsx_bytes(detail, image_bytes_by_sku)
+    xlsx_bytes, embedded_count, skipped_images = _build_benchmark_xlsx_bytes(detail, image_bytes_by_sku)
     safe_name = re.sub(r'[\\/:*?"<>|\s]+', "_", str(detail["name"]))
     stamp = datetime.now(SHANGHAI).strftime("%Y%m%d")
     file_name = f"对标组_{safe_name}_{stamp}.xlsx"
@@ -632,6 +677,8 @@ def export_benchmark_group_xlsx(
         "base64": base64.b64encode(xlsx_bytes).decode("ascii"),
         "rowCount": len(detail.get("members", [])),
         "embeddedImageCount": embedded_count,
+        "skippedWebpCount": sum(1 for s in skipped_images if s.get("reason") == "webp_transcode_unavailable"),
+        "skippedImages": skipped_images,
     }
 
 

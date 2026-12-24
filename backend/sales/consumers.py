@@ -17,9 +17,11 @@ from django.db.models import (
     BigIntegerField,
     Case,
     Count,
+    Exists,
     F,
     Max,
     Min,
+    OuterRef,
     Q,
     Subquery,
     Sum,
@@ -31,6 +33,8 @@ from django.db.models.functions import (
     Abs,
     Coalesce,
     Concat,
+    ExtractMonth,
+    ExtractYear,
     Lower,
     NullIf,
     Replace,
@@ -67,10 +71,14 @@ CONSUMER_OPERATIONS = frozenset(
         "order_search",
         "import_batch_search",
         "category_options",
+        "finance_shop_monthly",
+        "daily_sales_report",
+        "link_check_summary",
     }
 )
 CONSUMER_BODY_MAX_BYTES = 512 * 1024
 ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+YEAR_MONTH_RE = re.compile(r"^\d{4}-(?:0[1-9]|1[0-2])$")
 JSON_CONTENT_TYPE_RE = re.compile(
     r"^(?:application/json|application/[a-z0-9.+-]+\+json)(?:\s*;|$)", re.I
 )
@@ -344,6 +352,9 @@ def validate_consumer_request(payload: dict[str, object]) -> dict[str, object]:
         "order_search": {"operation", "query", "page", "pageSize"},
         "import_batch_search": {"operation", "query", "page", "pageSize"},
         "category_options": {"operation", "limit"},
+        "finance_shop_monthly": {"operation", "months"},
+        "daily_sales_report": {"operation", "startDate", "reportDate"},
+        "link_check_summary": {"operation", "startDate", "endDate"},
     }
     if not set(payload).issubset(allowed[operation]):
         raise SalesRequestError("消费者查询包含未知字段")
@@ -471,6 +482,36 @@ def validate_consumer_request(payload: dict[str, object]) -> dict[str, object]:
                 "pageSize": _integer(payload, "pageSize", default=None, maximum=100),
             }
         )
+        return normalized
+    if operation == "finance_shop_monthly":
+        months = _strings(
+            payload, "months", maximum_items=24, maximum_length=7, required=True
+        )
+        if not months or any(not YEAR_MONTH_RE.fullmatch(m) for m in months):
+            raise SalesRequestError("months 必须是 1 到 24 个 YYYY-MM 月份数组")
+        normalized["months"] = sorted(months)
+        return normalized
+    if operation == "daily_sales_report":
+        start_str = _date_value(payload, "startDate", required=True)
+        report_str = _date_value(payload, "reportDate", required=True)
+        assert start_str is not None and report_str is not None
+        start_val = date.fromisoformat(start_str)
+        report_val = date.fromisoformat(report_str)
+        if start_val > report_val or (report_val - start_val).days > 62:
+            raise SalesRequestError("daily_sales_report 日期要求 startDate <= reportDate 且跨度不超过 62 天")
+        normalized["startDate"] = start_str
+        normalized["reportDate"] = report_str
+        return normalized
+    if operation == "link_check_summary":
+        start_str = _date_value(payload, "startDate", required=True)
+        end_str = _date_value(payload, "endDate", required=True)
+        assert start_str is not None and end_str is not None
+        start_val = date.fromisoformat(start_str)
+        end_val = date.fromisoformat(end_str)
+        if start_val > end_val or (end_val - start_val).days > 95:
+            raise SalesRequestError("link_check_summary 日期要求 startDate <= endDate 且跨度不超过 95 天")
+        normalized["startDate"] = start_str
+        normalized["endDate"] = end_str
         return normalized
     normalized["limit"] = _integer(payload, "limit", default=300, maximum=500)
     return normalized
@@ -1272,6 +1313,380 @@ def _category_options(principal: Principal, request: dict[str, object]) -> dict[
     return {"categories": rows[:limit], "truncated": len(rows) > limit}
 
 
+def _finance_shop_monthly(principal: Principal, request: dict[str, object]) -> dict[str, object]:
+    if principal.scope is not None:
+        raise SalesAccessError("财务核销销售聚合仅允许无数据范围限制的账号读取")
+    months = list(request["months"])  # type: ignore[arg-type]
+    month_set = set(months)
+    min_month = min(months)
+    max_month = max(months)
+    year, mon = (int(x) for x in max_month.split("-", 1))
+    next_y, next_m = (year + 1, 1) if mon == 12 else (year, mon + 1)
+    start_date = f"{min_month}-01"
+    end_exclusive = f"{next_y:04d}-{next_m:02d}-01"
+
+    facts = SalesOrderLine.objects.filter(
+        business_date__gte=start_date,
+        business_date__lt=end_exclusive,
+        is_business_row=True,
+        is_net_sales_row=True,
+    )
+    is_return = (
+        Q(business_type__contains="退货")
+        | Q(business_type__contains="退款")
+        | Q(allocated_amount_cents__lt=0)
+    )
+    grouped = list(
+        facts.annotate(
+            _yr=ExtractYear("business_date"),
+            _mo=ExtractMonth("business_date"),
+        )
+        .values("_yr", "_mo", "platform_key", "shop_key", "channel_key")
+        .annotate(
+            shipped_cents=Coalesce(
+                Sum(
+                    Case(
+                        When(~is_return, then=F("allocated_amount_cents")),
+                        default=Value(0),
+                        output_field=BigIntegerField(),
+                    )
+                ),
+                Value(0),
+                output_field=BigIntegerField(),
+            ),
+            exchange_cents=Coalesce(
+                Sum(
+                    Case(
+                        When(~is_return & Q(business_type__contains="换货"), then=F("allocated_amount_cents")),
+                        default=Value(0),
+                        output_field=BigIntegerField(),
+                    )
+                ),
+                Value(0),
+                output_field=BigIntegerField(),
+            ),
+            single_return_cents=Coalesce(
+                Sum(
+                    Case(
+                        When(is_return, then=Abs(F("allocated_amount_cents"))),
+                        default=Value(0),
+                        output_field=BigIntegerField(),
+                    )
+                ),
+                Value(0),
+                output_field=BigIntegerField(),
+            ),
+            net_sales_cents=Coalesce(
+                Sum("allocated_amount_cents"),
+                Value(0),
+                output_field=BigIntegerField(),
+            ),
+            line_count=Count("id"),
+        )
+        .order_by("_yr", "_mo", "platform_key", "shop_key", "channel_key")[:5001]
+    )
+    truncated = len(grouped) > 5000
+    rows_out: list[dict[str, object]] = []
+    for row in grouped[:5000]:
+        yr = row.get("_yr")
+        mo = row.get("_mo")
+        if yr is None or mo is None:
+            continue
+        month_key = f"{int(yr):04d}-{int(mo):02d}"
+        if month_key not in month_set:
+            continue
+        rows_out.append(
+            {
+                "month": month_key,
+                "platform": _bounded(row.get("platform_key") or "未分组", 100),
+                "shopName": _bounded(row.get("shop_key") or "", 100),
+                "channel": _bounded(row.get("channel_key") or "", 100),
+                "shippedAmountCents": int(row.get("shipped_cents") or 0),
+                "exchangeAmountCents": int(row.get("exchange_cents") or 0),
+                "singleReturnCents": int(row.get("single_return_cents") or 0),
+                "netSalesCents": int(row.get("net_sales_cents") or 0),
+                "lineCount": int(row.get("line_count") or 0),
+            }
+        )
+    return {"rows": rows_out, "truncated": truncated}
+
+
+def _daily_sales_report(principal: Principal, request: dict[str, object]) -> dict[str, object]:
+    if principal.scope is not None:
+        raise SalesAccessError("销售额日报聚合仅允许无数据范围限制的账号读取")
+    start_day = date.fromisoformat(str(request["startDate"]))
+    report_day = date.fromisoformat(str(request["reportDate"]))
+
+    day_qs = SalesOrderLine.objects.filter(business_date=report_day, is_business_row=True)
+    if SalesImportBatch.objects.exists():
+        completed_batches = SalesImportBatch.objects.filter(
+            id=OuterRef("last_import_batch_id"), status="completed"
+        )
+        has_report_date_sales = day_qs.filter(Exists(completed_batches)).exists()
+    else:
+        has_report_date_sales = day_qs.exists()
+
+    base = SalesOrderLine.objects.filter(
+        business_date__gte=start_day,
+        business_date__lte=report_day,
+        is_business_row=True,
+    )
+    shop_rows = list(
+        base.values("shop_key", "platform_key")
+        .distinct()
+        .order_by("platform_key", "shop_key")[:501]
+    )
+    cat_rows = list(
+        base.values("shop_key", "resolved_category")
+        .annotate(
+            mtd_amt=Coalesce(
+                Sum(
+                    Case(
+                        When(is_net_sales_row=True, then=F("allocated_amount_cents")),
+                        default=Value(0),
+                        output_field=BigIntegerField(),
+                    )
+                ),
+                Value(0),
+                output_field=BigIntegerField(),
+            ),
+            mtd_cost=Coalesce(
+                Sum(
+                    Case(
+                        When(is_net_sales_row=True, then=F("cost_amount_cents")),
+                        default=Value(0),
+                        output_field=BigIntegerField(),
+                    )
+                ),
+                Value(0),
+                output_field=BigIntegerField(),
+            ),
+            mtd_qty=Coalesce(
+                Sum(
+                    Case(
+                        When(is_net_quantity_row=True, then=F("quantity")),
+                        default=Value(0),
+                        output_field=BigIntegerField(),
+                    )
+                ),
+                Value(0),
+                output_field=BigIntegerField(),
+            ),
+            day_amt=Coalesce(
+                Sum(
+                    Case(
+                        When(is_net_sales_row=True, business_date=report_day, then=F("allocated_amount_cents")),
+                        default=Value(0),
+                        output_field=BigIntegerField(),
+                    )
+                ),
+                Value(0),
+                output_field=BigIntegerField(),
+            ),
+            day_cost=Coalesce(
+                Sum(
+                    Case(
+                        When(is_net_sales_row=True, business_date=report_day, then=F("cost_amount_cents")),
+                        default=Value(0),
+                        output_field=BigIntegerField(),
+                    )
+                ),
+                Value(0),
+                output_field=BigIntegerField(),
+            ),
+            day_qty=Coalesce(
+                Sum(
+                    Case(
+                        When(is_net_quantity_row=True, business_date=report_day, then=F("quantity")),
+                        default=Value(0),
+                        output_field=BigIntegerField(),
+                    )
+                ),
+                Value(0),
+                output_field=BigIntegerField(),
+            ),
+        )
+        .order_by("shop_key", "resolved_category")[:5001]
+    )
+    trend_rows = list(
+        base.filter(is_net_sales_row=True)
+        .values("shop_key", "business_date")
+        .annotate(
+            amt=Coalesce(
+                Sum("allocated_amount_cents"),
+                Value(0),
+                output_field=BigIntegerField(),
+            )
+        )
+        .order_by("shop_key", "business_date")[:10_001]
+    )
+    truncated = len(shop_rows) > 500 or len(cat_rows) > 5000 or len(trend_rows) > 10_000
+    return {
+        "hasReportDateSales": bool(has_report_date_sales),
+        "shops": [
+            {
+                "shopKey": _bounded(r.get("shop_key") or "", 100),
+                "platformKey": _bounded(r.get("platform_key") or "", 100),
+            }
+            for r in shop_rows[:500]
+        ],
+        "shopCategoryRows": [
+            {
+                "shopKey": _bounded(r.get("shop_key") or "", 100),
+                "category": _bounded(r.get("resolved_category") or "未分类", 200),
+                "mtdAmtCents": int(r.get("mtd_amt") or 0),
+                "mtdCostCents": int(r.get("mtd_cost") or 0),
+                "mtdQty": int(r.get("mtd_qty") or 0),
+                "dayAmtCents": int(r.get("day_amt") or 0),
+                "dayCostCents": int(r.get("day_cost") or 0),
+                "dayQty": int(r.get("day_qty") or 0),
+            }
+            for r in cat_rows[:5000]
+        ],
+        "dailyTrendRows": [
+            {
+                "shopKey": _bounded(r.get("shop_key") or "", 100),
+                "businessDate": (
+                    r["business_date"].isoformat()
+                    if hasattr(r["business_date"], "isoformat")
+                    else str(r["business_date"])[:10]
+                ),
+                "amtCents": int(r.get("amt") or 0),
+            }
+            for r in trend_rows[:10_000]
+        ],
+        "truncated": truncated,
+    }
+
+
+def _link_check_summary(principal: Principal, request: dict[str, object]) -> dict[str, object]:
+    if principal.scope is not None:
+        raise SalesAccessError("跨表断链销售摘要仅允许无数据范围限制的账号读取")
+    start_day = date.fromisoformat(str(request["startDate"]))
+    end_day = date.fromisoformat(str(request["endDate"]))
+
+    base = SalesOrderLine.objects.filter(
+        is_business_row=True,
+        business_date__gte=start_day,
+        business_date__lte=end_day,
+    ).exclude(product_code=PRICE_ADJUSTMENT_PRODUCT_CODE)
+    if SalesImportBatch.objects.exists():
+        completed_batches = SalesImportBatch.objects.filter(
+            id=OuterRef("last_import_batch_id"), status="completed"
+        )
+        base = base.filter(Exists(completed_batches))
+
+    shops = list(
+        base.values("platform", "shop_name", "shop_key")
+        .distinct()
+        .order_by("platform", "shop_name", "shop_key")[:501]
+    )
+    pos_cost_codes = list(
+        base.exclude(product_code="")
+        .filter(cost_amount_cents__gt=0)
+        .values_list("product_code", flat=True)
+        .distinct()
+        .order_by("product_code")[:20_001]
+    )
+    products = list(
+        base.exclude(product_code="")
+        .values("product_code")
+        .annotate(product_name=Max("product_name"))
+        .order_by("product_code")[:20_001]
+    )
+    zero_cost_products = list(
+        base.exclude(product_code="")
+        .filter(is_net_sales_row=True, quantity__gt=0, cost_amount_cents__lte=0)
+        .values("product_code")
+        .annotate(product_name=Max("product_name"))
+        .order_by("product_code")[:5001]
+    )
+    empty_code_orders = list(
+        base.filter(product_code="")
+        .values("order_no")
+        .annotate(product_name=Max("product_name"))
+        .order_by("order_no")[:501]
+    )
+    warehouses = list(
+        base.exclude(warehouse__in=["", "未分类"])
+        .values_list("warehouse", flat=True)
+        .distinct()
+        .order_by("warehouse")[:501]
+    )
+    empty_wh_orders = list(
+        base.filter(warehouse__in=["", "未分类"])
+        .values("order_no", "shop_name", "shop_key")
+        .distinct()
+        .order_by("order_no", "shop_name", "shop_key")[:501]
+    )
+    empty_shop_orders = list(
+        base.filter(Q(shop_name__in=["", "未分类"]) | Q(shop_key__in=["", "未分类"]))
+        .values("order_no", "warehouse")
+        .distinct()
+        .order_by("order_no", "warehouse")[:501]
+    )
+    truncated = (
+        len(shops) > 500
+        or len(pos_cost_codes) > 20_000
+        or len(products) > 20_000
+        or len(zero_cost_products) > 5000
+        or len(empty_code_orders) > 500
+        or len(warehouses) > 500
+        or len(empty_wh_orders) > 500
+        or len(empty_shop_orders) > 500
+    )
+    return {
+        "hasEndDaySales": bool(base.filter(business_date=end_day).exists()),
+        "shops": [
+            {
+                "platform": _bounded(r.get("platform") or "", 100),
+                "shopName": _bounded(r.get("shop_name") or "", 100),
+                "shopKey": _bounded(r.get("shop_key") or "", 100),
+            }
+            for r in shops[:500]
+        ],
+        "positiveCostCodes": [_bounded(c, 200) for c in pos_cost_codes[:20_000]],
+        "products": [
+            {
+                "productCode": _bounded(r.get("product_code") or "", 200),
+                "productName": _bounded(r.get("product_name") or "", 300),
+            }
+            for r in products[:20_000]
+        ],
+        "zeroCostProducts": [
+            {
+                "productCode": _bounded(r.get("product_code") or "", 200),
+                "productName": _bounded(r.get("product_name") or "", 300),
+            }
+            for r in zero_cost_products[:5000]
+        ],
+        "emptyCodeOrders": [
+            {
+                "orderNo": _bounded(r.get("order_no") or "", 120),
+                "productName": _bounded(r.get("product_name") or "", 300),
+            }
+            for r in empty_code_orders[:500]
+        ],
+        "warehouses": [_bounded(w, 120) for w in warehouses[:500]],
+        "emptyWarehouseOrders": [
+            {
+                "orderNo": _bounded(r.get("order_no") or "", 120),
+                "shopName": _bounded(r.get("shop_name") or "", 100),
+                "shopKey": _bounded(r.get("shop_key") or "", 100),
+            }
+            for r in empty_wh_orders[:500]
+        ],
+        "emptyShopOrders": [
+            {
+                "orderNo": _bounded(r.get("order_no") or "", 120),
+                "warehouse": _bounded(r.get("warehouse") or "", 120),
+            }
+            for r in empty_shop_orders[:500]
+        ],
+        "truncated": truncated,
+    }
+
+
 OperationHandler = Callable[[Principal, dict[str, object]], dict[str, object]]
 HANDLERS: dict[str, OperationHandler] = {
     "freshness": _freshness,
@@ -1285,6 +1700,9 @@ HANDLERS: dict[str, OperationHandler] = {
     "order_search": _order_search,
     "import_batch_search": _import_batch_search,
     "category_options": _category_options,
+    "finance_shop_monthly": _finance_shop_monthly,
+    "daily_sales_report": _daily_sales_report,
+    "link_check_summary": _link_check_summary,
 }
 
 

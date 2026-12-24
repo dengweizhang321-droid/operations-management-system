@@ -1,3 +1,5 @@
+> **Host-Only Dependency Notice**: The form inspection/filling scripts below (`check_fillable_fields.py`, `extract_form_field_info.py`, `fill_fillable_fields.py`, `fill_pdf_form_with_annotations.py`, `extract_form_structure.py`, `convert_pdf_to_images.py`) require host-installed packages (`pypdf`, `pdfplumber`, `pdf2image` + Poppler / ImageMagick) that are **NOT preinstalled in AI sandbox containers**. Only `check_bounding_boxes.py` (pure Python stdlib) and `create_validation_image.py` (`Pillow`) run without third-party PDF libraries. In container environments without those packages, report the runtime boundary honestly instead of attempting package installation.
+
 **CRITICAL: You MUST complete these steps in order. Do not skip ahead to writing code.**
 
 If you need to fill out a PDF form, first check to see if the PDF has fillable form fields. Run this script from this file's directory:

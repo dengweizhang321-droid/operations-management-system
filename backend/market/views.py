@@ -551,6 +551,39 @@ def benchmark_groups(request: HttpRequest) -> JsonResponse:
             payload, revision = _consistent_read(lambda: list_benchmark_groups(category=category, scope=scope))
             return _json(payload, revision=revision)
 
+        if request.method == "POST" and (request.GET.get("export") or "").strip().lower() == "xlsx":
+            if getattr(settings, "DJANGO_PROCESS_ROLE", "development") == "market_writer":
+                raise MarketApiError("写入服务不处理对标组只读导出", code="method_not_allowed", status=405)
+            _principal(request, {"viewer", "analyst", "operator", "admin"})
+            group_id = _parse_group_id((request.GET.get("groupId") or "").strip())
+            body = _body(request) if request.body else {}
+            if set(body) - {"imagesBySku"}:
+                raise MarketApiError("对标组嵌图导出包含未知字段")
+            raw_map = body.get("imagesBySku") or {}
+            if not isinstance(raw_map, dict) or len(raw_map) > 50:
+                raise MarketApiError("imagesBySku 必须是最多 50 项的对象")
+            import base64
+
+            decoded_map: dict[str, bytes] = {}
+            for raw_sku, raw_b64 in raw_map.items():
+                if not isinstance(raw_sku, str) or not raw_sku.strip() or len(raw_sku) > 128:
+                    continue
+                if not isinstance(raw_b64, str) or not raw_b64 or len(raw_b64) > 8 * 1024 * 1024:
+                    continue
+                try:
+                    img_bytes = base64.b64decode(raw_b64, validate=True)
+                except Exception as err:
+                    raise MarketApiError("imagesBySku 包含无效 Base64 图片数据") from err
+                if len(img_bytes) <= 6 * 1024 * 1024:
+                    decoded_map[raw_sku.strip()] = img_bytes
+            payload, revision = _consistent_read(
+                lambda: export_benchmark_group_xlsx(
+                    group_id,
+                    image_loader=lambda m: decoded_map.get(str(m.get("skuCode") or "")),
+                )
+            )
+            return _json(payload, revision=revision)
+
         if getattr(settings, "DJANGO_PROCESS_ROLE", "development") == "market_reader":
             raise MarketApiError("只读服务不处理对标组写入", code="method_not_allowed", status=405)
         principal = _principal(request, {"operator", "admin"})

@@ -82,7 +82,10 @@ def _list_records(domain, params):
     elif domain == "erp":
         key = F("source_key")
     elif domain == "netshop":
-        rows = rows.filter(Q(source__in=["jd_promotion", "jd_product_master", "jd_yimei_sku"]) | Q(source__startswith="tmall_") | Q(dataset__in=["spu_daily", "sku_daily"]))
+        rows = (
+            rows.exclude(id__startswith="excl-batch:")
+            .filter(Q(source__in=["jd_promotion", "jd_product_master", "jd_yimei_sku"]) | Q(source__startswith="tmall_") | Q(dataset__in=["spu_daily", "sku_daily"]))
+        )
         key = Case(
             *[When(source=value, then=Value(value)) for value in ["jd_promotion", "tmall_product_master", "tmall_product_assets", "tmall_product_daily", "tmall_promotion"]],
             When(dataset="spu_daily", then=Value("jd_spu_daily")), When(dataset="sku_daily", then=Value("jd_sku_daily")),

@@ -561,13 +561,21 @@ def _import_reconciliation(payload, actor):
 
 def _parse_row_date(text, fallback):
     if isinstance(text, str):
-        match = re.search(r"(\d{4}-\d{2}-\d{2})", text)
+        match = re.search(r"(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})", text)
         if match:
             try:
-                return datetime.strptime(match.group(1), "%Y-%m-%d").date()
+                return datetime(
+                    int(match.group(1)),
+                    int(match.group(2)),
+                    int(match.group(3)),
+                ).date()
             except ValueError:
                 pass
     return fallback
+
+
+def _extract_optional_date(text):
+    return _parse_row_date(text, None)
 
 
 def normalize_logistics_bill_type(raw_value):
@@ -616,36 +624,72 @@ def normalize_logistics_bill_rows(raw_rows, *, default_bill_type=None):
     for idx, item in enumerate(raw_rows, 1):
         if not isinstance(item, dict):
             _error(f"第{idx}条物流账单明细无效")
-        raw_type = _pick_text(item, ("billType", "billTypeLabel", "账单类型", "费用账单类型"), f"第{idx}条账单类型", 80, required=default_bill_type is None)
+        raw_type = _pick_text(
+            item,
+            ("billType", "billTypeLabel", "账单类型", "费用账单类型", "单据类型", "物流账单类型"),
+            f"第{idx}条账单类型",
+            80,
+            required=default_bill_type is None,
+        )
         bill_type = normalize_logistics_bill_type(raw_type or default_bill_type)
-        bill_no = _pick_text(item, ("billNo", "账单编号", "账单号", "结算账单号"), f"第{idx}条账单编号", 120)
-        fee_id = _pick_text(item, ("feeId", "费用明细编号", "计费流水号", "费用ID"), f"第{idx}条费用编号", 120)
-        biz_no = _pick_text(item, ("bizNo", "业务单号"), f"第{idx}条业务单号", 120)
-        waybill_no = _pick_text(item, ("waybillNo", "运单号"), f"第{idx}条运单号", 120)
+        bill_no = _pick_text(item, ("billNo", "账单编号", "账单号", "结算账单号", "结算单号"), f"第{idx}条账单编号", 120)
+        fee_id = _pick_text(
+            item,
+            ("feeId", "billingNo", "计费编号", "计费单号", "费用明细编号", "计费流水号", "费用ID", "费用单号", "明细编号"),
+            f"第{idx}条费用编号",
+            120,
+        )
+        biz_no = _pick_text(item, ("bizNo", "业务单号", "关联单号"), f"第{idx}条业务单号", 120)
+        waybill_no = _pick_text(item, ("waybillNo", "运单号", "物流单号"), f"第{idx}条运单号", 120)
         consign_no = _pick_text(item, ("consignNo", "托寄单号"), f"第{idx}条托寄单号", 120)
         po_no = _pick_text(item, ("poNo", "purchaseNumber", "采购单号"), f"第{idx}条采购单号", 120)
-        doc_no = _pick_text(item, ("docNo", "docCode", "单据编号"), f"第{idx}条单据编号", 120)
-        biz_date = _pick_text(item, ("bizDate", "业务日期", "计费日期"), f"第{idx}条业务日期", 40)
-        period_start = _pick_text(item, ("periodStart", "账期开始"), f"第{idx}条账期开始", 40)
-        period_end = _pick_text(item, ("periodEnd", "账期结束"), f"第{idx}条账期结束", 40)
-        fee_type = _pick_text(item, ("feeType", "费用类型", "费用项"), f"第{idx}条费用类型", 160)
-        warehouse = _pick_text(item, ("warehouse", "warehouseName", "仓库"), f"第{idx}条仓库", 160)
-        product_code = _pick_text(item, ("productCode", "skuId", "商品编码", "SKU"), f"第{idx}条商品编码", 160)
-        product_name = _pick_text(item, ("productName", "skuName", "商品名称"), f"第{idx}条商品名称", 500)
-        qty_raw = item.get("qty", item.get("计费件数", 0)) or 0
+        doc_no = _pick_text(item, ("docNo", "docCode", "单据编号", "单据号"), f"第{idx}条单据编号", 120)
+        biz_date = _pick_text(
+            item,
+            ("bizDate", "业务日期", "计费日期", "发生日期", "费用产生日期", "结算日期", "日期"),
+            f"第{idx}条业务日期",
+            40,
+        )
+        period_start = _pick_text(item, ("periodStart", "账期开始", "计费开始日期"), f"第{idx}条账期开始", 40)
+        period_end = _pick_text(item, ("periodEnd", "账期结束", "计费结束日期"), f"第{idx}条账期结束", 40)
+        fee_type = _pick_text(item, ("feeType", "费用类型", "费用项", "费用名称", "计费项目"), f"第{idx}条费用类型", 160)
+        warehouse = _pick_text(item, ("warehouse", "warehouseName", "仓库", "库房", "配送中心"), f"第{idx}条仓库", 160)
+        product_code = _pick_text(item, ("productCode", "skuId", "商品编码", "商品编号", "货品编码", "SKU"), f"第{idx}条商品编码", 160)
+        product_name = _pick_text(item, ("productName", "skuName", "商品名称", "货品名称"), f"第{idx}条商品名称", 500)
+        qty_raw = item.get("qty", item.get("计费件数", item.get("数量", 0)))
+        if qty_raw in (None, ""):
+            qty_raw = 0
         try:
-            qty = base._integer(int(qty_raw), f"第{idx}条数量", maximum=100_000_000, minimum=-100_000_000)
-        except (TypeError, ValueError):
+            if isinstance(qty_raw, bool):
+                raise ValueError
+            qty_dec = Decimal(str(qty_raw).replace(",", "").strip())
+            qty = base._integer(int(qty_dec), f"第{idx}条数量", maximum=100_000_000, minimum=-100_000_000)
+        except (TypeError, ValueError, InvalidOperation):
             _error(f"第{idx}条数量无效")
 
         # Strictly preserve positive/negative sign for all bill amounts.
-        original_cents = _signed_cents(item, "originalAmountCents", ("originalAmount", "原价金额"), f"第{idx}条原价金额")
-        discount_cents = _signed_cents(item, "discountAmountCents", ("discountAmount", "折扣金额"), f"第{idx}条折扣金额")
-        adjust_cents = _signed_cents(item, "adjustAmountCents", ("adjustAmount", "调整金额"), f"第{idx}条调整金额")
+        original_cents = _signed_cents(
+            item,
+            "originalAmountCents",
+            ("originalAmount", "原价金额", "标准金额", "费用金额"),
+            f"第{idx}条原价金额",
+        )
+        discount_cents = _signed_cents(
+            item,
+            "discountAmountCents",
+            ("discountAmount", "折扣金额", "优惠金额", "减免金额"),
+            f"第{idx}条折扣金额",
+        )
+        adjust_cents = _signed_cents(
+            item,
+            "adjustAmountCents",
+            ("adjustAmount", "调整金额"),
+            f"第{idx}条调整金额",
+        )
         settle_cents = _signed_cents(
             item,
             "settleAmountCents",
-            ("settleAmount", "amount", "结算金额", "应付金额"),
+            ("settleAmount", "amount", "结算金额", "应付金额", "实付金额", "含税金额"),
             f"第{idx}条结算金额",
             default=original_cents - discount_cents + adjust_cents,
         )
@@ -698,29 +742,78 @@ def normalize_logistics_bill_rows(raw_rows, *, default_bill_type=None):
 
 
 def _import_logistics_bills(payload, actor):
+    if isinstance(payload, list):
+        payload = {
+            "supplierCode": "default",
+            "supplierName": "京东自营默认供应商",
+            "fileName": "parsed-logistics-bills.json",
+            "rows": payload,
+        }
+    if not isinstance(payload, dict):
+        _error("请求内容必须是对象或扁平账单行列表")
+    normalized_payload = dict(payload)
+    if "parsedRows" in normalized_payload and "rows" not in normalized_payload:
+        normalized_payload["rows"] = normalized_payload.pop("parsedRows")
+    elif "parsedRows" in normalized_payload:
+        normalized_payload.pop("parsedRows")
+    if "supplierName" not in normalized_payload:
+        normalized_payload["supplierName"] = str(normalized_payload.get("supplierCode") or "")
+    if "fileName" not in normalized_payload:
+        normalized_payload["fileName"] = "parsed-logistics-bills.json"
+    if "rawFileHash" not in normalized_payload:
+        normalized_payload["rawFileHash"] = base._hash(normalized_payload.get("rows"))
+
     required = {"supplierCode", "supplierName", "fileName", "rawFileHash", "rows"}
     allowed = required | {"operation", "collectedAt", "rangeStart", "rangeEnd", "billType", "replaceScope"}
-    base._keys(payload, allowed, required)
-    supplier = base._text(payload["supplierCode"], "供应商简码", 60)
+    base._keys(normalized_payload, allowed, required)
+    supplier = base._text(normalized_payload["supplierCode"], "供应商简码", 60)
     if not re.fullmatch(r"[A-Za-z0-9_-]+", supplier):
         _error("供应商简码无效")
-    name = base._text(payload["supplierName"], "供应商名称", 200, required=False) or supplier
-    raw_hash = base._text(payload["rawFileHash"], "原文件SHA-256", 64).lower()
+    name = base._text(normalized_payload["supplierName"], "供应商名称", 200, required=False) or supplier
+    raw_hash = base._text(normalized_payload["rawFileHash"], "原文件SHA-256", 64).lower()
     if not re.fullmatch(r"[a-f0-9]{64}", raw_hash):
         _error("原文件SHA-256无效")
-    file_name = base._text(payload["fileName"], "文件名", 255)
+    file_name = base._text(normalized_payload["fileName"], "文件名", 255)
     now = timezone.now()
     shanghai_today = now.astimezone(base.SHANGHAI).date()
-    range_start = base._date(payload["rangeStart"], "开始日期") if payload.get("rangeStart") else shanghai_today
-    range_end = base._date(payload["rangeEnd"], "结束日期") if payload.get("rangeEnd") else range_start
+    collected_at = (
+        datetime.fromisoformat(base._time(normalized_payload["collectedAt"]))
+        if normalized_payload.get("collectedAt")
+        else now
+    )
+    default_bill_type = (
+        normalize_logistics_bill_type(normalized_payload["billType"])
+        if normalized_payload.get("billType")
+        else None
+    )
+    replace_scope = bool(normalized_payload.get("replaceScope", False))
+
+    incoming_rows, inline_deduped = normalize_logistics_bill_rows(
+        normalized_payload["rows"], default_bill_type=default_bill_type
+    )
+    incoming_rows.sort(key=lambda r: r["billingKey"])
+
+    # Derive actual [min_date, max_date] from incoming bill rows so historical bills
+    # never default their batch range_start..range_end to today!
+    observed_dates = []
+    for r in incoming_rows:
+        for d_field in ("bizDate", "periodStart", "periodEnd"):
+            parsed_d = _extract_optional_date(r.get(d_field))
+            if parsed_d is not None:
+                observed_dates.append(parsed_d)
+
+    range_start = (
+        base._date(normalized_payload["rangeStart"], "开始日期")
+        if normalized_payload.get("rangeStart")
+        else (min(observed_dates) if observed_dates else shanghai_today)
+    )
+    range_end = (
+        base._date(normalized_payload["rangeEnd"], "结束日期")
+        if normalized_payload.get("rangeEnd")
+        else (max(observed_dates) if observed_dates else range_start)
+    )
     if range_end < range_start:
         _error("结束日期不能早于开始日期")
-    collected_at = datetime.fromisoformat(base._time(payload["collectedAt"])) if payload.get("collectedAt") else now
-    default_bill_type = normalize_logistics_bill_type(payload["billType"]) if payload.get("billType") else None
-    replace_scope = bool(payload.get("replaceScope", False))
-
-    incoming_rows, inline_deduped = normalize_logistics_bill_rows(payload["rows"], default_bill_type=default_bill_type)
-    incoming_rows.sort(key=lambda r: r["billingKey"])
 
     identifier = department_id(supplier)
     with transaction.atomic():
@@ -740,23 +833,39 @@ def _import_logistics_bills(payload, actor):
             department=department, source_kind=LOGISTICS_BILL_KIND, status="imported"
         ).order_by("-scope_revision").first()
 
-        # Merge against existing active facts by billingKey unless replaceScope=True,
-        # so re-uploading overlapping billing numbers never double-counts.
+        existing_fact_rows = list(
+            JdLogisticsFact.objects.filter(
+                department=department, source_kind=LOGISTICS_BILL_KIND
+            ).values_list("id", "business_date", "data")[: MAX_LOGISTICS_BILL_ROWS + 1]
+        )
+        existing_by_key = {}
+        for fact_id, fact_bdate, existing_data in existing_fact_rows:
+            if isinstance(existing_data, dict) and existing_data.get("billingKey"):
+                existing_by_key[existing_data["billingKey"]] = (fact_id, fact_bdate, existing_data)
+
+        # Preserve historical batch ownership & historical range_start..range_end:
+        # untouched historical facts remain attached to their original batches!
         cross_batch_deduped = 0
+        rows_to_insert = []
+        superseded_fact_ids = []
         if replace_scope:
-            final_rows = incoming_rows
+            final_rows = list(incoming_rows)
+            rows_to_insert = list(incoming_rows)
+            superseded_fact_ids = [fid for fid, _bdate, _d in existing_fact_rows]
         else:
-            merged_by_key = {row["billingKey"]: row for row in incoming_rows}
-            if current is not None:
-                existing_rows = JdLogisticsFact.objects.filter(
-                    department=department, source_kind=LOGISTICS_BILL_KIND, batch=current
-                ).values_list("data", flat=True)[: MAX_LOGISTICS_BILL_ROWS + 1]
-                for existing in existing_rows:
-                    bkey = existing.get("billingKey")
-                    if bkey in merged_by_key:
-                        cross_batch_deduped += 1
-                    elif bkey:
-                        merged_by_key[bkey] = existing
+            merged_by_key = {k: v[2] for k, v in existing_by_key.items()}
+            for row in incoming_rows:
+                bkey = row["billingKey"]
+                prev_entry = existing_by_key.get(bkey)
+                if prev_entry is not None:
+                    cross_batch_deduped += 1
+                    if prev_entry[2] != row:
+                        superseded_fact_ids.append(prev_entry[0])
+                        rows_to_insert.append(row)
+                        merged_by_key[bkey] = row
+                else:
+                    rows_to_insert.append(row)
+                    merged_by_key[bkey] = row
             final_rows = sorted(merged_by_key.values(), key=lambda r: r["billingKey"])
 
         if len(final_rows) > MAX_LOGISTICS_BILL_ROWS:
@@ -772,12 +881,15 @@ def _import_logistics_bills(payload, actor):
         evidence = {
             "supplierName": name,
             "billCount": len(final_rows),
+            "batchInsertedCount": len(rows_to_insert),
             "incomingCount": len(incoming_rows),
             "dedupedCount": inline_deduped + cross_batch_deduped,
             "netSettleAmountCents": net_settle_cents,
             "byBillType": dict(by_type_counts),
         }
-        duplicate = current is not None and current.content_hash == content_hash
+        duplicate = (current is not None and current.content_hash == content_hash) or (
+            not replace_scope and current is not None and not rows_to_insert
+        )
         batch = JdLogisticsBatch.objects.create(
             id=uuid.uuid4().hex,
             department=department,
@@ -787,7 +899,7 @@ def _import_logistics_bills(payload, actor):
             raw_file_hash=raw_hash,
             content_hash=content_hash,
             file_name=file_name,
-            row_count=len(final_rows),
+            row_count=len(rows_to_insert) if not duplicate else len(incoming_rows),
             status="duplicate" if duplicate else "imported",
             reference_batch_id=current.id if duplicate else "",
             scope_revision=scope.revision + (0 if duplicate else 1),
@@ -798,29 +910,37 @@ def _import_logistics_bills(payload, actor):
             actor=actor,
         )
         if not duplicate:
-            JdLogisticsFact.objects.filter(department=department, source_kind=LOGISTICS_BILL_KIND).delete()
-            JdLogisticsFact.objects.bulk_create(
-                [
-                    JdLogisticsFact(
-                        id=uuid.uuid4().hex,
-                        department=department,
-                        batch=batch,
-                        source_kind=LOGISTICS_BILL_KIND,
-                        business_date=_parse_row_date(row["bizDate"] or row["periodEnd"], range_end),
-                        warehouse_key=("bill:" + row["billType"] + ":" + (row["warehouse"] or ""))[:250],
-                        goods_code=(row["feeId"] or row["waybillNo"] or row["bizNo"] or row["docNo"] or row["billNo"])[:160],
-                        goods_code_kind="jdl_bill",
-                        document_no=(row["billNo"] or row["poNo"] or row["docNo"])[:160],
-                        row_hash=base._hash(row),
-                        occurrence=1,
-                        data=row,
-                    )
-                    for row in final_rows
-                ],
-                batch_size=500,
-            )
+            if replace_scope:
+                JdLogisticsFact.objects.filter(department=department, source_kind=LOGISTICS_BILL_KIND).delete()
+            elif superseded_fact_ids:
+                JdLogisticsFact.objects.filter(id__in=superseded_fact_ids).delete()
+            if rows_to_insert:
+                JdLogisticsFact.objects.bulk_create(
+                    [
+                        JdLogisticsFact(
+                            id=uuid.uuid4().hex,
+                            department=department,
+                            batch=batch,
+                            source_kind=LOGISTICS_BILL_KIND,
+                            business_date=_parse_row_date(
+                                row["bizDate"] or row["periodEnd"] or row["periodStart"], range_end
+                            ),
+                            warehouse_key=("bill:" + row["billType"] + ":" + (row["warehouse"] or ""))[:250],
+                            goods_code=(row["feeId"] or row["waybillNo"] or row["bizNo"] or row["docNo"] or row["billNo"])[:160],
+                            goods_code_kind="jdl_bill",
+                            document_no=(row["billNo"] or row["poNo"] or row["docNo"])[:160],
+                            row_hash=base._hash(row),
+                            occurrence=1,
+                            data=row,
+                        )
+                        for row in rows_to_insert
+                    ],
+                    batch_size=500,
+                )
             persisted_rows = sorted(
-                JdLogisticsFact.objects.filter(batch=batch).values_list("data", flat=True),
+                JdLogisticsFact.objects.filter(
+                    department=department, source_kind=LOGISTICS_BILL_KIND
+                ).values_list("data", flat=True),
                 key=lambda r: r["billingKey"],
             )
             if base._content_hash(persisted_rows) != content_hash:
@@ -837,7 +957,8 @@ def _import_logistics_bills(payload, actor):
             {
                 "sourceKind": LOGISTICS_BILL_KIND,
                 "status": batch.status,
-                "rowCount": batch.row_count,
+                "rowCount": len(final_rows),
+                "batchInsertedCount": len(rows_to_insert),
                 "dedupedCount": inline_deduped + cross_batch_deduped,
                 "contentHash": content_hash,
             },
@@ -848,7 +969,8 @@ def _import_logistics_bills(payload, actor):
             "batchId": batch.id,
             "departmentId": identifier,
             "status": batch.status,
-            "rowCount": batch.row_count,
+            "rowCount": len(final_rows),
+            "batchInsertedCount": len(rows_to_insert),
             "incomingCount": len(incoming_rows),
             "dedupedCount": inline_deduped + cross_batch_deduped,
             "netSettleAmountCents": net_settle_cents,
@@ -1631,7 +1753,7 @@ def logistics_bills(filters):
         }
     all_rows = list(
         JdLogisticsFact.objects.filter(
-            department=department, source_kind=LOGISTICS_BILL_KIND, batch=batch
+            department=department, source_kind=LOGISTICS_BILL_KIND
         ).values_list("data", flat=True)[: MAX_LOGISTICS_BILL_ROWS + 1]
     )
     recon_batch = JdLogisticsBatch.objects.filter(
@@ -1705,7 +1827,8 @@ def logistics_bills(filters):
             "rangeStart": batch.range_start.isoformat(),
             "rangeEnd": batch.range_end.isoformat(),
             "collectedAt": batch.collected_at.isoformat(),
-            "rowCount": batch.row_count,
+            "rowCount": len(all_rows),
+            "batchInsertedCount": int(batch.identity_evidence.get("batchInsertedCount", batch.row_count)),
             "dedupedCount": int(batch.identity_evidence.get("dedupedCount") or 0),
             "fileName": batch.file_name,
         },

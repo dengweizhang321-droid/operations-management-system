@@ -1652,3 +1652,152 @@ class JdSelfOperatedRuleTests(TestCase):
         self.assertEqual(run.overall_status, "needs_human")
         self.assertTrue(run.plan_summary.get("noAutoRetry"))
 
+
+class LateSiblingBackfillAndTrialPauseRequeueTests(TestCase):
+    """Regression coverage for 1-C:
+    1. Late-recovered sibling source merges into an already-finished backfill run (without interrupting a running one).
+    2. pause_trial_today preserves partial succeeded child sources instead of overwriting to failed.
+    3. requeue (and resume_trial_today) clears trialPausedToday and trial_paused_rules file state so claim succeeds.
+    """
+
+    TRIAL_PRODUCTS_RULES = {
+        "rules": [
+            {
+                **PRODUCTS_EQUIPMENT_RULE,
+                "trial": True,
+            }
+        ]
+    }
+
+    def test_late_recovered_sibling_merges_into_finished_backfill_and_respects_running_backfill(self):
+        # 10:00: schedule run succeeds on sku_daily (with old gap), fails on spu_daily
+        with _rules_file(self.TRIAL_PRODUCTS_RULES), _frozen_beijing_time(_beijing(2026, 12, 5, 10, 0)):
+            first = autoimport.tick_and_claim("helper-5791")
+            autoimport.report_source(first["logicalRunId"], first["attemptId"], {
+                "kind": "source", "source": "product_master", "status": "imported", "stage": "ok",
+            })
+            autoimport.report_source(first["logicalRunId"], first["attemptId"], {
+                "kind": "source", "source": "sku_daily", "status": "imported", "stage": "ok",
+                "historyMissingDates": ["2026-11-28"],
+            })
+            autoimport.report_source(first["logicalRunId"], first["attemptId"], {
+                "kind": "source", "source": "spu_daily", "status": "failed", "stage": "err",
+                "errorClass": "JD_PRODUCTS_SPU_DAILY_TIMEOUT",
+            })
+            autoimport.report_final(first["logicalRunId"], first["attemptId"], {"kind": "final", "outcome": "finished"})
+
+        # 10:06: creates backfill run for sku_daily (due at 11:06)
+        with _rules_file(self.TRIAL_PRODUCTS_RULES), _frozen_beijing_time(_beijing(2026, 12, 5, 10, 6)):
+            self.assertIsNone(autoimport.tick_and_claim("helper-5791"))
+        backfill = AutomationLogicalRun.objects.get(trigger_source="backfill")
+        self.assertEqual(backfill.plan_summary["sources"], ["sku_daily"])
+
+        # 11:06: schedule retry is claimed first (daily priority > backfill), spu_daily still fails once more
+        with _rules_file(self.TRIAL_PRODUCTS_RULES), _frozen_beijing_time(_beijing(2026, 12, 5, 11, 6)):
+            retry1 = autoimport.tick_and_claim("helper-5791")
+            self.assertEqual(retry1["scope"], "daily")
+            autoimport.report_source(retry1["logicalRunId"], retry1["attemptId"], {
+                "kind": "source", "source": "spu_daily", "status": "failed", "stage": "err",
+                "errorClass": "JD_PRODUCTS_SPU_DAILY_TIMEOUT",
+            })
+            autoimport.report_final(retry1["logicalRunId"], retry1["attemptId"], {"kind": "final", "outcome": "failed"})
+
+        # 11:08: backfill for sku_daily is claimed and finishes completely (`overall_status == "finished"`)
+        with _rules_file(self.TRIAL_PRODUCTS_RULES), _frozen_beijing_time(_beijing(2026, 12, 5, 11, 8)):
+            bf1 = autoimport.tick_and_claim("helper-5791")
+            self.assertEqual((bf1["scope"], bf1["sources"]), ("history", ["sku_daily"]))
+            autoimport.report_source(bf1["logicalRunId"], bf1["attemptId"], {
+                "kind": "source", "source": "sku_daily", "status": "imported", "stage": "ok",
+                "historyMissingDates": [],
+            })
+            autoimport.report_final(bf1["logicalRunId"], bf1["attemptId"], {"kind": "final", "outcome": "finished"})
+        backfill.refresh_from_db()
+        self.assertEqual((backfill.overall_status, backfill.plan_summary["finalOutcome"]), ("finished", "finished"))
+
+        # 12:10: schedule retry succeeds on spu_daily AND reports historyMissingDates=["2026-11-29"]!
+        with _rules_file(self.TRIAL_PRODUCTS_RULES), _frozen_beijing_time(_beijing(2026, 12, 5, 12, 10)):
+            retry2 = autoimport.tick_and_claim("helper-5791")
+            self.assertEqual((retry2["scope"], retry2["sources"]), ("daily", ["spu_daily"]))
+            # Simulate backfill temporarily `running` during a concurrent tick -> must NOT interrupt running backfill
+            AutomationLogicalRun.objects.filter(pk=backfill.pk).update(overall_status="running")
+            autoimport.report_source(retry2["logicalRunId"], retry2["attemptId"], {
+                "kind": "source", "source": "spu_daily", "status": "imported", "stage": "ok",
+                "historyMissingDates": ["2026-11-29"],
+            })
+            autoimport.report_final(retry2["logicalRunId"], retry2["attemptId"], {"kind": "final", "outcome": "finished"})
+            autoimport._create_history_tasks(
+                _beijing(2026, 12, 5, 12, 11),
+                date(2026, 12, 5),
+                autoimport.load_rules(),
+            )
+            backfill.refresh_from_db()
+            self.assertEqual(backfill.overall_status, "running")
+            self.assertEqual(backfill.plan_summary["sources"], ["sku_daily"])
+            # Restore backfill to its real `finished` state; next tick merges `spu_daily` and claims ONLY `spu_daily`!
+            AutomationLogicalRun.objects.filter(pk=backfill.pk).update(overall_status="finished")
+
+        with _rules_file(self.TRIAL_PRODUCTS_RULES), _frozen_beijing_time(_beijing(2026, 12, 5, 12, 12)):
+            bf2 = autoimport.tick_and_claim("helper-5791")
+        self.assertIsNotNone(bf2)
+        self.assertEqual(bf2["logicalRunId"], str(backfill.logical_run_id))
+        self.assertEqual(bf2["scope"], "history")
+        self.assertEqual(bf2["sources"], ["spu_daily"])
+        self.assertEqual(bf2["completedSources"], ["sku_daily"])
+
+    def test_pause_trial_today_preserves_partial_and_requeue_clears_pause_deadlock(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            trial_file = Path(tmp) / "autoimport_trial_state.json"
+            with patch("workflow.autoimport._trial_state_path", return_value=trial_file):
+                with _rules_file(self.TRIAL_PRODUCTS_RULES), _frozen_beijing_time(_beijing(2026, 12, 5, 10, 0)):
+                    claimed = autoimport.tick_and_claim("helper-5791")
+                    autoimport.report_source(claimed["logicalRunId"], claimed["attemptId"], {
+                        "kind": "source", "source": "product_master", "status": "imported", "stage": "ok",
+                    })
+                    autoimport.report_source(claimed["logicalRunId"], claimed["attemptId"], {
+                        "kind": "source", "source": "sku_daily", "status": "failed", "stage": "err",
+                        "errorClass": "JD_PRODUCTS_SKU_DAILY_TIMEOUT",
+                    })
+                    autoimport.report_source(claimed["logicalRunId"], claimed["attemptId"], {
+                        "kind": "source", "source": "spu_daily", "status": "failed", "stage": "err",
+                        "errorClass": "JD_PRODUCTS_SPU_DAILY_TIMEOUT",
+                    })
+                    autoimport.report_final(claimed["logicalRunId"], claimed["attemptId"], {"kind": "final", "outcome": "finished"})
+
+                    # Pause trial today: partial run MUST stay finished + partial (never overwritten to failed!)
+                    paused = autoimport.pause_trial_today("jd-products-equipment-daily")
+                    self.assertTrue(paused["paused"])
+                    run = AutomationLogicalRun.objects.get(logical_run_id=claimed["logicalRunId"])
+                    self.assertEqual(run.overall_status, "finished")
+                    self.assertEqual(run.plan_summary["finalOutcome"], "partial")
+                    self.assertTrue(run.plan_summary.get("trialPausedToday"))
+                    pm_row = AutomationModuleResult.objects.get(logical_run_id=run.logical_run_id, dataset="product_master")
+                    self.assertEqual((pm_row.import_status, pm_row.business_state), ("succeeded", "verified"))
+
+                # Hourly retry tick while paused must NOT auto-requeue or claim
+                with _rules_file(self.TRIAL_PRODUCTS_RULES), _frozen_beijing_time(_beijing(2026, 12, 5, 11, 30)):
+                    self.assertIsNone(autoimport.tick_and_claim("helper-5791"))
+
+                # Admin calls requeue -> clears trialPausedToday AND file-level trial_paused_rules, unlocking claim!
+                with _rules_file(self.TRIAL_PRODUCTS_RULES), _frozen_beijing_time(_beijing(2026, 12, 5, 11, 35)):
+                    req_res = autoimport.requeue(claimed["logicalRunId"])
+                    self.assertEqual(req_res, {"status": "pending_claim"})
+                    self.assertEqual(autoimport.load_paused_trial_rules(date(2026, 12, 5)), set())
+                    reclaimed = autoimport.tick_and_claim("helper-5791")
+                    self.assertIsNotNone(reclaimed)
+                    self.assertEqual(sorted(reclaimed["sources"]), ["sku_daily", "spu_daily"])
+                    self.assertEqual(reclaimed["completedSources"], ["product_master"])
+                    autoimport.report_abandon(reclaimed["logicalRunId"], reclaimed["attemptId"], {"kind": "abandon", "reason": "lock_busy"})
+
+                # Pause again while pending_claim (with partial progress) and resume via resume_trial_today
+                with _rules_file(self.TRIAL_PRODUCTS_RULES), _frozen_beijing_time(_beijing(2026, 12, 5, 11, 45)):
+                    autoimport.pause_trial_today("jd-products-equipment-daily")
+                    run.refresh_from_db()
+                    self.assertEqual((run.overall_status, run.plan_summary["finalOutcome"]), ("finished", "partial"))
+                    resumed = autoimport.resume_trial_today("jd-products-equipment-daily")
+                    self.assertFalse(resumed["paused"])
+                    self.assertEqual(resumed["trialPausedRules"], [])
+                    claimed_after_resume = autoimport.tick_and_claim("helper-5791")
+                    self.assertIsNotNone(claimed_after_resume)
+                    self.assertEqual(sorted(claimed_after_resume["sources"]), ["sku_daily", "spu_daily"])
+

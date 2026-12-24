@@ -12,10 +12,12 @@ export const ERP_REFERENCE_IMPORT_RECOVERY_PATH = "/api/erp-reference/imports/re
 export const ERP_REFERENCE_CONSUMER_QUERY_PATH = "/api/erp-reference/consumers/query";
 export const ERP_REFERENCE_UPLOADS_PATH = "/api/erp-reference/uploads";
 export const ERP_REFERENCE_UPLOAD_CHUNK_PATH = "/api/erp-reference/uploads/chunk";
+export const ERP_REFERENCE_COST_HISTORY_PATH = "/api/erp-reference/cost-history";
 
 const readerMethods = new Set([
   `GET ${ERP_REFERENCE_IMPORTS_PATH}`,
   `POST ${ERP_REFERENCE_CONSUMER_QUERY_PATH}`,
+  `GET ${ERP_REFERENCE_COST_HISTORY_PATH}`,
 ]);
 const writerMethods = new Set([
   `GET ${ERP_REFERENCE_IMPORT_RECOVERY_PATH}`,
@@ -23,6 +25,8 @@ const writerMethods = new Set([
   `POST ${ERP_REFERENCE_UPLOADS_PATH}`,
   `GET ${ERP_REFERENCE_UPLOAD_CHUNK_PATH}`,
   `PUT ${ERP_REFERENCE_UPLOAD_CHUNK_PATH}`,
+  `POST ${ERP_REFERENCE_COST_HISTORY_PATH}`,
+  `PUT ${ERP_REFERENCE_COST_HISTORY_PATH}`,
 ]);
 const encoder = new TextEncoder();
 const DEFAULT_TIMEOUT_MS = 30_000;

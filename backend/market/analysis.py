@@ -1,8 +1,9 @@
 """Daily TOP sample facts with explicit ranges, never whole-market totals."""
+from datetime import date
 from django.core import signing
 from django.db.models import Count, F, Max, Min, Sum
 from business_analysis.contracts import AnalysisContractError, MAX_SAFE_INTEGER, SCHEMA_VERSION, comparison_periods, coverage, digest
-from .comparability import board, check_period_comparability
+from .comparability import align, board, check_period_comparability, comparison
 from .errors import MarketApiError
 from .models import MarketRankingEntry
 from .revisions import revision_value
@@ -112,44 +113,80 @@ def read_page(principal, query):
                     "note": "日榜累计不与整月或跨日区间榜混比；当前窗口仅存在跨日/整月榜，已排除。",
                 }
             else:
-                prev_gmv = prev_qs.aggregate(gmv=Sum("gmv_low_cents"))["gmv"] or 0
-                cur_gmv = control["typedTotals"]["sampleGmvLowerCents"]
-                cmp_res = check_period_comparability(
+                owners = {query["category"]: query["category"]}
+                match = align(
                     cur_daily_boards,
                     prev_boards,
-                    start=cur_window["startDate"],
-                    base_start=prev_window["startDate"],
-                    kind="mom",
-                    cur_totals={"gmv_wan": cur_gmv / 1_000_000} if cur_daily_boards else None,
-                    base_totals={"gmv_wan": prev_gmv / 1_000_000} if prev_boards else None,
+                    owners,
+                    date.fromisoformat(cur_window["startDate"]),
+                    date.fromisoformat(prev_window["startDate"]),
+                    False,
+                    "mom",
+                    0.25,
+                    expected_days=cur_window["days"],
+                )
+                aligned_cur_dates = sorted({b.period_end.isoformat() for b in match["current"]})
+                aligned_prev_dates = sorted({b.period_end.isoformat() for b in match["base"]})
+                cur_gmv = (
+                    daily.filter(period_end__in=aligned_cur_dates).aggregate(gmv=Sum("gmv_low_cents"))["gmv"] or 0
+                ) if aligned_cur_dates else 0
+                prev_gmv = (
+                    prev_qs.filter(period_end__in=aligned_prev_dates).aggregate(gmv=Sum("gmv_low_cents"))["gmv"] or 0
+                ) if aligned_prev_dates else 0
+                cmp_res = comparison(
+                    match,
+                    owners,
+                    "mom",
+                    {"gmv_wan": cur_gmv / 1_000_000} if aligned_cur_dates else None,
+                    {"gmv_wan": prev_gmv / 1_000_000} if aligned_prev_dates else None,
+                    ("gmv_wan",),
                 )
                 comparability_info = {
                     "comparable": cmp_res["comparable"],
                     "reason": cmp_res["reason"],
                     "excluded": cmp_res["excluded"],
                     "note": cmp_res["note"],
+                    "current": cmp_res["current"],
+                    "base": cmp_res["base"],
                 }
         else:
             cmp_kind = "mom" if query["window"] == "previous" else "yoy"
-            cur_gmv = daily.filter(
-                period_end__gte=cur_window["startDate"], period_end__lt=cur_window["endExclusive"]
-            ).aggregate(gmv=Sum("gmv_low_cents"))["gmv"] or 0
+            owners = {query["category"]: query["category"]}
             base_boards = target_daily_boards if target_daily_boards else overlapping_boards
-            base_gmv = control["typedTotals"]["sampleGmvLowerCents"] if target_daily_boards else 0
-            cmp_res = check_period_comparability(
+            match = align(
                 cur_daily_boards,
                 base_boards,
-                start=cur_window["startDate"],
-                base_start=window["startDate"],
-                kind=cmp_kind,
-                cur_totals={"gmv_wan": cur_gmv / 1_000_000} if cur_daily_boards else None,
-                base_totals={"gmv_wan": base_gmv / 1_000_000} if base_boards else None,
+                owners,
+                date.fromisoformat(cur_window["startDate"]),
+                date.fromisoformat(window["startDate"]),
+                False,
+                cmp_kind,
+                0.25,
+                expected_days=cur_window["days"],
+            )
+            aligned_cur_dates = sorted({b.period_end.isoformat() for b in match["current"]})
+            aligned_base_dates = sorted({b.period_end.isoformat() for b in match["base"]})
+            cur_gmv = (
+                daily.filter(period_end__in=aligned_cur_dates).aggregate(gmv=Sum("gmv_low_cents"))["gmv"] or 0
+            ) if aligned_cur_dates else 0
+            base_gmv = (
+                rows.filter(period_end__in=aligned_base_dates).aggregate(gmv=Sum("gmv_low_cents"))["gmv"] or 0
+            ) if (target_daily_boards and aligned_base_dates) else 0
+            cmp_res = comparison(
+                match,
+                owners,
+                cmp_kind,
+                {"gmv_wan": cur_gmv / 1_000_000} if aligned_cur_dates else None,
+                {"gmv_wan": base_gmv / 1_000_000} if (target_daily_boards and aligned_base_dates) else ({"gmv_wan": 0.0} if base_boards else None),
+                ("gmv_wan",),
             )
             comparability_info = {
                 "comparable": cmp_res["comparable"],
                 "reason": cmp_res["reason"],
                 "excluded": cmp_res["excluded"],
                 "note": cmp_res["note"],
+                "current": cmp_res["current"],
+                "base": cmp_res["base"],
             }
     columns = ["id", "natural_key", "last_import_batch_id", "period_end", "sku_code", "product_name", "brand", "category", "scope",
         "ranking_dimension", "rank", "price_low_cents", "price_high_cents", "price_estimated", "operation_mode", *METRICS.values()]
@@ -197,6 +234,7 @@ def compare_market_periods(
     monthly: bool = False,
     kind: str = "mom",
     max_dropped: float = 0.25,
+    expected_days: int | None = None,
     cur_totals=None,
     base_totals=None,
     keys=("gmv_wan",),
@@ -211,6 +249,7 @@ def compare_market_periods(
         monthly=monthly,
         kind=kind,
         max_dropped=max_dropped,
+        expected_days=expected_days,
         cur_totals=cur_totals,
         base_totals=base_totals,
         keys=keys,

@@ -31,25 +31,25 @@ Agent 按需调用 `describe_system_datasets` 核对数据集，并通过 `start
 ## 取数与口径要点
 
 - 用户没给区间：默认最近 1 个完整自然月（不含当月），环比取等长的上一个自然月。全报告只用这一对区间。
-- 同一笔推广费有两个来源：这份报告的总花费与 ROI 只取一个来源。要计划 / 单元 / 跟单 SKU 明细与按店拆，用推广分析页同口径的 `get_netshop_promotion_insights` / `get_netshop_promotion_object_detail`（或对应 `pi_netshop_promotion` 数据集）；只看京东单店 1–31 天深入诊断与关键词明细时可用 `get_jd_promotion_diagnostic`。两个来源不相加，成交额也不互相校验。
+- 同一笔推广费有两个来源：这份报告的总花费与 ROI 只取一个来源。要计划 / 单元 / 跟单 SKU 明细与按店拆，用推广分析页同口径的 `get_netshop_promotion_insights` / `get_netshop_promotion_object_detail`（或系统数据集 `rows_netshop_promotion_product_daily` / `rows_netshop_promotion_shop_daily` / `rows_netshop_rows` 的 `promotion_daily`）；只看京东单店 1–31 天深入诊断与关键词明细时可用 `get_jd_promotion_diagnostic`。两个来源不相加，成交额也不互相校验。
 - `shop` 传完整店名（拿不准先 `get_operating_settings_summary` / `get_netshop_insights_context` 核对）；不传就是全部可见店铺，并自动排除不在网店分析里显示的店。
 - 比率一律先求和再相除，绝不对比率列取平均：花费 = Σ`spend`；推广成交额 = Σ`total_amount`；ROI = Σ`total_amount` ÷ Σ`spend`；CPC = Σ`spend` ÷ Σ`clicks`；点击率 = Σ`clicks` ÷ Σ`impressions`；点击转化率 = Σ`total_orders` ÷ Σ`clicks`；CPA = Σ`spend` ÷ Σ`total_orders`。
-- `ad_spend` 里计划名为「异常剔除」的冲销行是有效数据，不要过滤：它只把成交额冲成负数，花费、点击、展现都是 0。按计划分组时会出现一行花费为 0、成交额为负的「异常剔除」，保留并在口径说明里点一句。
+- 推广日表（`rows_netshop_promotion_product_daily` / `rows_netshop_rows`）里负向异常冲销行是有效数据，不要过滤：它只把成交额冲成负数，花费、点击、展现都是 0。按计划分组时若出现花费为 0、成交额为负的冲销行，保留并在口径说明里点一句。
 - 间接成交额 = `total_amount` − `direct_amount`，不直接用 `indirect_amount` 列；`total_orders` / `total_amount` 已经是直接加间接的合计，别再加一遍。
-- 搜索词维度用 `get_jd_promotion_diagnostic`（`mode="table"`, `tableKey="searchTerms"` / `"keywords"`）或经 `describe_system_datasets` 导出对应数据集，店铺参数与主口径传同一个值。它与计划维度明细是同一笔京准通花费的不同视角，任何情况下都不相加；全店花费与 ROI 以主口径为准，也不拿一张表的花费去除另一张表的成交额。
-- `ad_keywords` 里 `keyword` 为 `-` 的行是智能投放（没有具体买词），通常是花费的大头：按买词分组时绝不能当脏数据丢掉，单独成一行讲。要按用户真实搜的词看用 `search_term`，它也有 `-` 桶（无搜索词归因的花费，推荐位等非搜索流量），同样单独成桶；要拆「搜索 vs 非搜索」就在搜索词表里按这个 `-` 桶拆，别用两张表的花费相减。
+- 搜索词维度用 `get_jd_promotion_diagnostic`（`mode="table"`, `tableKey="searchTerms"` / `"keywords"`）或经 `describe_system_datasets` 导出 `rows_netshop_rows`（`dataset="promotion_keyword_daily"`），店铺参数与主口径传同一个值。它与计划维度明细是同一笔京准通花费的不同视角，任何情况下都不相加；全店花费与 ROI 以主口径为准，也不拿一张表的花费去除另一张表的成交额。
+- 京准通关键词明细（`promotion_keyword_daily`）里 `keyword` 为 `-` 的行是智能投放（没有具体买词），通常是花费的大头：按买词分组时绝不能当脏数据丢掉，单独成一行讲。要按用户真实搜的词看用 `search_term`，它也有 `-` 桶（无搜索词归因的花费，推荐位等非搜索流量），同样单独成桶；要拆「搜索 vs 非搜索」就在搜索词表里按这个 `-` 桶拆，别用两张表的花费相减。
 - 数据集导出没有率值列时按上面的公式自己算；`get_jd_promotion_diagnostic` 返回的率值是 0~1 的比值。数据量大（一个月十几万行），先按周取，或按 `plan`、`follow_sku`、`keyword_type` 收窄。系统里的搜索词数据只收京准通「自定义报表」那一版，不要拿别的版式来对齐。
 - 关键词粒度的推广数据有起始日期（京准通直连从 2026-08-05 起才有），同比窗口覆盖不到时明说覆盖到哪一天、为什么，不拿低粒度数据硬凑同比。
-- 推广成交额占比 = Σ推广成交额 ÷ 这批跟单 SKU 在 `sku_daily` 里的 Σ`sales`：先取 `ad_spend` 的 `follow_sku_id` 去重集合，再给 `sku_daily` 用 `q` 传这批 SKU。`sku_daily` 的 `uv`、`buyers` 是去重人数，跨 SKU 相加会高估；`article_no` 为「异常剔除」的负值冲销行不要过滤。
-- 与实际成交对照用数据集 `erp_sales`（页面默认口径，不传 `include_hidden_shops`）。注意它的店铺参数叫 `channel`（可多值），不是 `shop`。推广成交额是平台归因口径（含间接成交、有归因窗口、按下单归属），ERP 是发货口径：两者只能并列看量级与趋势，绝不能相减去算「自然流量成交额」，这句要写进报告。
-- 要结合企业购（B 端）看时，用 `shop_daily` 的企业购列；`b2b_users` 是去重人数，跨日、跨店不能相加。
-- 做某个事业部的复盘：`ad_spend`、`ad_keywords`、`sku_daily`、`erp_sales` 都传同一个 `business_unit`，否则 ROI 的分子分母来自两批店。
+- 推广成交额占比 = Σ推广成交额 ÷ 这批跟单 SKU 在 `rows_netshop_rows`（`dataset="sku_daily"`）里的 Σ销售额：先取推广表的跟单 SKU 去重集合，再查询同批 SKU 的商智日销。`sku_daily` 的访客数、成交客户数是去重人数，跨 SKU 相加会高估；负值冲销行不要过滤。
+- 与实际成交对照用数据集 `rows_sales_order_lines`（配合 `get_sales_summary` / `get_sales_shop_detail`，保持页面默认口径）。推广成交额是平台归因口径（含间接成交、有归因窗口、按下单归属），ERP 是发货口径：两者只能并列看量级与趋势，绝不能相减去算「自然流量成交额」，这句要写进报告。
+- 要结合企业购（B 端）看时，用 `rows_netshop_rows`（`dataset="trade_overview"`）或 `get_netshop_performance` 的企业购指标；`b2b_users` 是去重人数，跨日、跨店不能相加。
+- 做某个事业部的复盘：推广表、商智日表与 `rows_sales_order_lines` 都锁定同一套事业部店铺范围，否则 ROI 的分子分母来自两批店。
 - 天猫万相台的行只有「日期 × 主体」，没有计划、单元、跟单 SKU：多店一起看时按店分开讲，不要把空计划名混成一个大行当作一个计划。
 - 跟单 SKU 效率表是一行一个 SKU，可附商品元数据与商详链接：通过 `get_netshop_sku_attributes` / `get_netshop_product_detail` 按 SKU 编码取图与链接元数据，左连进来，缺图留着；万相台的行没有 SKU，取不到图，表注说明一句，别拿别的列硬凑编码。
 
 ## 做不到时怎么说
 
 - 基期没有数据：写「无同期数据」，不填 0（0% 读起来像「持平」）；卡片与表头上的「环比 / 同比」字样要与真实算法一致。
-- 取不到数或数对不上：先回头核参数名（`erp_sales` 用 `channel`，别的用 `shop`）与真实店名；没查清的原因写「未查明」，不要编一个听起来合理的解释。
+- 取不到数或数对不上：先回头核各数据集在 `describe_system_datasets` 中的店铺参数名与真实店名；没查清的原因写「未查明」，不要编一个听起来合理的解释。
 - 关键词粒度覆盖不到同比窗口：只出能覆盖的部分，写明覆盖窗口，并给替代对比（如环比）。
 - 某个店只有万相台汇总行：那部分只讲总量，不出计划与 SKU 明细，并说明原因。

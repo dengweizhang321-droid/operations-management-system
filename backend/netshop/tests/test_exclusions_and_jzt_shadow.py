@@ -615,6 +615,8 @@ class JztShadowMaturityEconomicsNegativesTests(TestCase):
         self.assertEqual(patrol1["runs"][0]["status"], "shadow_logged")
         self.assertTrue(patrol1["runs"][0]["dryRun"])
         self.assertFalse(patrol1["runs"][0]["liveGate"]["allowed"])
+        self.assertFalse(patrol1["runs"][0]["liveGate"]["liveDispatchSupported"])
+        self.assertEqual(patrol1["runs"][0]["liveGate"]["reason"], "oauth_credentials_missing")
         ticket_id = patrol1["runs"][0]["ticketIds"][0]
 
         with self.assertRaises(NetshopApiError) as ctx:
@@ -624,23 +626,48 @@ class JztShadowMaturityEconomicsNegativesTests(TestCase):
             )
         self.assertEqual(ctx.exception.code, "jzt_live_write_blocked")
 
-        # 2) dry_run=False but < 7 days elapsed and no OAuth -> STILL blocked
-        self.config.dry_run = False
-        self.config.shadow_started_at = timezone.now() - timedelta(days=3)
-        self.config.save(update_fields=["dry_run", "shadow_started_at"])
-        gate_3d = jzt_autopilot.check_live_write_gate(self.config)
-        self.assertFalse(gate_3d["allowed"])
-        self.assertIn("shadow_period_lt_7_days", gate_3d["reasons"])
-        self.assertIn("oauth_credentials_missing", gate_3d["reasons"])
+        # Manual export confirmation works cleanly without faking external API execution!
+        manual_res = jzt_autopilot.confirm_jzt_action(
+            {"action": "manual_export_confirm", "shopName": self.shop, "ticketIds": [ticket_id]},
+            self.admin.email,
+        )
+        self.assertTrue(manual_res["ok"])
+        self.assertFalse(manual_res["externalDispatched"])
+        self.assertEqual(manual_res["executionMode"], "manual_export_receipt")
 
-        # 3) >= 7 days elapsed, shadow run recorded, BUT zero OAuth keys -> STILL blocked
+        # 2) dry_run=False with >=8 elapsed days BUT only 1 shadow run -> STILL blocked by shadow_ready_days_lt_7!
+        self.config.dry_run = False
         self.config.shadow_started_at = timezone.now() - timedelta(days=8)
-        self.config.save(update_fields=["shadow_started_at"])
+        self.config.save(update_fields=["dry_run", "shadow_started_at"])
+        gate_1run = jzt_autopilot.check_live_write_gate(self.config)
+        self.assertFalse(gate_1run["allowed"])
+        self.assertIn("shadow_ready_days_lt_7", gate_1run["reasons"])
+        self.assertIn("oauth_credentials_missing", gate_1run["reasons"])
+
+        # 3) Seed 7 distinct patrol_date days with readiness.ok == True, still zero OAuth keys -> STILL blocked
+        for offset in range(7):
+            p_day = (date(2026, 9, 18) + timedelta(days=offset)).isoformat()
+            JztPatrolRun.objects.create(
+                config=self.config,
+                patrol_date=p_day,
+                dry_run=True,
+                status="shadow_logged",
+                mature_roi_payload={"readiness": {"ok": True}, "roiKnown": True, "maturedRoi": 2.4},
+            )
         gate_no_oauth = jzt_autopilot.check_live_write_gate(self.config)
         self.assertFalse(gate_no_oauth["allowed"])
+        self.assertEqual(gate_no_oauth["qualifiedShadowDaysCount"], 7)
+        self.assertFalse(gate_no_oauth["liveDispatchSupported"])
+        self.assertEqual(gate_no_oauth["reason"], "oauth_credentials_missing")
         self.assertEqual(gate_no_oauth["reasons"], ["oauth_credentials_missing"])
 
-        # 4) All 3 satisfied (dry_run=False, >=7d shadow with run, OAuth configured) -> allowed!
+        # 4) All satisfied (dry_run=False, >=7 distinct ready shadow days, OAuth configured + real dispatcher) -> allowed!
+        dispatched_calls = []
+
+        def fake_oauth_dispatcher(*, config, items, actor_email):
+            dispatched_calls.append((config.shop_name, len(items), actor_email))
+            return {"ok": True, "provider": "jzt_open_api", "requestId": "jzt-ext-1"}
+
         with patch.dict(
             "os.environ",
             {
@@ -649,13 +676,17 @@ class JztShadowMaturityEconomicsNegativesTests(TestCase):
                 "TERUISI_JZT_ACCESS_TOKEN": "access-token-test",
             },
         ):
-            gate_ok = jzt_autopilot.check_live_write_gate(self.config)
+            gate_ok = jzt_autopilot.check_live_write_gate(self.config, oauth_dispatcher=fake_oauth_dispatcher)
             self.assertTrue(gate_ok["allowed"])
+            self.assertTrue(gate_ok["liveDispatchSupported"])
             applied = jzt_autopilot.confirm_jzt_action(
                 {"action": "apply_negatives", "shopName": self.shop, "ticketIds": [ticket_id]},
                 self.admin.email,
+                oauth_dispatcher=fake_oauth_dispatcher,
             )
             self.assertEqual(applied["status"], "open")
+            self.assertTrue(applied["externalDispatched"])
+            self.assertEqual(len(dispatched_calls), 1)
             self.assertEqual(JztNegativeTicket.objects.get(id=ticket_id).status, "open")
 
     def test_one_way_fuse_intraday_spike_zero_order_guard_and_admin_reset(self) -> None:
@@ -858,16 +889,18 @@ class JztShadowMaturityEconomicsNegativesTests(TestCase):
         self.assertEqual(len(live_res["tickets"]), 1)
         self.assertEqual(live_res["tickets"][0].status, "draft")
 
-        # 3) confirm_jzt_action with empty ticketIds + items creates & opens ticket for next-day verification
+        # 3) confirm_jzt_action with empty ticketIds + items creates & opens ticket ONLY after 7 distinct ready shadow days + real OAuth dispatcher
         self.config.dry_run = False
         self.config.shadow_started_at = timezone.now() - timedelta(days=8)
         self.config.save(update_fields=["dry_run", "shadow_started_at"])
-        JztPatrolRun.objects.create(
-            config=self.config,
-            patrol_date="2026-09-24",
-            dry_run=True,
-            status="shadow_logged",
-        )
+        for offset in range(7):
+            JztPatrolRun.objects.create(
+                config=self.config,
+                patrol_date=(date(2026, 9, 18) + timedelta(days=offset)).isoformat(),
+                dry_run=True,
+                status="shadow_logged",
+                mature_roi_payload={"readiness": {"ok": True}},
+            )
         with patch.dict(
             "os.environ",
             {
@@ -885,8 +918,10 @@ class JztShadowMaturityEconomicsNegativesTests(TestCase):
                     "draftId": "draft-live-handoff-1",
                 },
                 self.admin.email,
+                oauth_dispatcher=lambda **_kw: {"ok": True, "requestId": "ext-2"},
             )
         self.assertEqual(len(confirmed["ticketIds"]), 1)
+        self.assertTrue(confirmed["externalDispatched"])
         opened = JztNegativeTicket.objects.get(id=confirmed["ticketIds"][0])
         self.assertEqual(opened.status, "open")
         self.assertEqual(opened.draft_id, "draft-live-handoff-1")
@@ -898,6 +933,8 @@ class JztShadowMaturityEconomicsNegativesTests(TestCase):
             [
                 ("/api/netshop/exclusions/propose", {"platform": "京东", "shopName": self.shop, "businessDate": "2026-09-01", "codeType": "sku", "code": "S1", "salesDeductCents": 100, "jackyunFlag": "刷单"}),
                 ("/api/netshop/exclusions/confirm", {"platform": "京东", "shopName": self.shop, "businessDate": "2026-09-01", "codeType": "sku", "code": "S1", "salesDeductCents": 100, "triggerSource": "jackyun_flag"}),
+                ("/api/netshop/exclusions/scan", {"days": 3}),
+                ("/api/netshop/jzt/config", {"shopName": f"京东-{self.shop}", "enabled": True, "dryRun": True}),
                 ("/api/netshop/jzt/confirm", {"action": "verify_negatives", "shopName": self.shop}),
                 ("/api/netshop/jzt/patrol", {"shopName": self.shop}),
                 ("/api/netshop/weekly-report/archive", {"dryRun": True}),
@@ -968,3 +1005,644 @@ class JztShadowMaturityEconomicsNegativesTests(TestCase):
         self.assertEqual(archive_resp.status_code, 200, archive_resp.content)
         self.assertEqual(archive_resp.json()["status"], "dry_run_ok")
         self.assertGreater(archive_resp.json()["sizeBytes"], 0)
+
+    def test_matured_roi_window_t28_to_t15_trips_fuse_and_blocks_scale_up_confirm(self) -> None:
+        # as_of = 2026-09-25 -> matured_cutoff = 2026-09-10 (T-15), 14d window = [2026-08-28, 2026-09-10]!
+        as_of = date(2026, 9, 25)
+        for offset in range(14):
+            m_day = (date(2026, 8, 28) + timedelta(days=offset)).isoformat()
+            # Spend 2000, return 1000 -> matured ROI = 0.50 < threshold 1.50!
+            self._add_promo_row(m_day, spend_cents=2_000, amount_cents=1_000, clicks=15, orders=1)
+        # Also seed yesterday (2026-09-24) promo & search_words so data_readiness.ok == True
+        self._add_promo_row("2026-09-24", spend_cents=1_000, amount_cents=5_000, clicks=10, orders=2)
+        self._add_search_word("2026-09-24", "商用开水器", orders=2, amount_cents=50_000)
+
+        patrol = jzt_autopilot.run_daily_patrol(shop_name=self.shop, as_of=as_of)
+        run_info = patrol["runs"][0]
+        self.assertEqual(run_info["matureRoi"]["window"], ["2026-08-28", "2026-09-10"])
+        self.assertTrue(run_info["matureRoi"]["roiKnown"])
+        self.assertAlmostEqual(run_info["matureRoi"]["maturedRoi"], 0.5, places=3)
+        self.assertTrue(run_info["fuse"]["fused"])
+        self.assertEqual(run_info["fuse"]["fuseKind"], "roi")
+        self.config.refresh_from_db()
+        self.assertTrue(self.config.fused)
+
+        # Write-side confirm_jzt_action MUST reject scale-up / bid-up / budget-up actions while fused!
+        with self.assertRaises(NetshopApiError) as ctx1:
+            jzt_autopilot.confirm_jzt_action(
+                {"action": "bid_up", "shopName": self.shop},
+                self.admin.email,
+            )
+        self.assertEqual(ctx1.exception.status, 409)
+        self.assertEqual(ctx1.exception.code, "jzt_fused_scale_up_blocked")
+
+        with self.assertRaises(NetshopApiError) as ctx2:
+            jzt_autopilot.confirm_jzt_action(
+                {
+                    "action": "manual_export_confirm",
+                    "shopName": self.shop,
+                    "proposals": [{"actionType": "budget_up", "campaignId": "PLAN-1"}],
+                },
+                self.admin.email,
+            )
+        self.assertEqual(ctx2.exception.status, 409)
+        self.assertEqual(ctx2.exception.code, "jzt_fused_scale_up_blocked")
+
+    @override_settings(DJANGO_PROCESS_ROLE="netshop_writer")
+    @patch.dict("os.environ", {"TERUISI_DJANGO_INTERNAL_SECRET": TEST_SECRET})
+    def test_split_role_netshop_writer_uses_http_for_cs_and_erp_cost_without_cross_table_sql(self) -> None:
+        as_of = date(2026, 9, 25)
+        self._add_search_word("2026-09-24", "商用开水器", orders=3, amount_cents=120_000)
+        self._add_promo_row("2026-09-24", search_term="家用塑料杯", spend_cents=1500, amount_cents=0, clicks=20, orders=0)
+        NetshopRow.objects.create(
+            source_row_key="split-master-sku-1",
+            source_row_hash="9" * 64,
+            first_import_batch_id="b-master-split",
+            last_import_batch_id="b-master-split",
+            source_row_number=1,
+            source="jd_product_master",
+            dataset="product_master",
+            platform="京东",
+            shop_name=self.shop,
+            snapshot_date="2026-09-20",
+            sku_id="SKU-SPLIT-ECON",
+            product_code="ERP-SPLIT-100",
+            price_cents=30_000,
+            raw_json={"SKU商家编码": "ERP-SPLIT-100"},
+            created_at="2026-09-20",
+            updated_at="2026-09-20",
+        )
+        _bump_netshop_revision("split-master-sku-1")
+
+        http_urls: list[str] = []
+
+        class FakeHttpResp:
+            def __init__(self, body_obj: dict):
+                self._raw = json.dumps(body_obj, ensure_ascii=False).encode("utf-8")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, _n=None):
+                return self._raw
+
+        def fake_urlopen(req, timeout=8):
+            http_urls.append(req.full_url)
+            if ":8091/api/erp-reference/cost-history/lookup" in req.full_url:
+                return FakeHttpResp({"costs": {"ERP-SPLIT-100": 15_000}})
+            if ":8071/api/customer-service/insights" in req.full_url:
+                return FakeHttpResp({"topUnconvertedTopics": [{"topic": "三相电安装", "count": 4}]})
+            if ":8071/api/customer-service/conversations" in req.full_url:
+                return FakeHttpResp(
+                    {
+                        "items": [
+                            {
+                                "productName": "380V商用电炸炉",
+                                "consultationType": "售前参数咨询",
+                                "messages": [{"sender": "customer", "text": "电炸炉功率多少"}],
+                            }
+                        ]
+                    }
+                )
+            return FakeHttpResp({})
+
+        forbidden_sql_hits: list[str] = []
+
+        def guard_cross_domain_sql(execute, sql, params, many, context):
+            lowered = sql.lower()
+            if "customer_service_conversations" in lowered or "erp_product_cost_history" in lowered:
+                forbidden_sql_hits.append(sql)
+            return execute(sql, params, many, context)
+
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen), connection.execute_wrapper(guard_cross_domain_sql):
+            econ_map = jzt_economics.sku_economics(self.shop, ["SKU-SPLIT-ECON"], as_of=as_of)
+            patrol = jzt_autopilot.run_daily_patrol(
+                shop_name=self.shop,
+                as_of=as_of,
+                candidate_negatives=[
+                    {
+                        "campaign_id": "PLAN-1",
+                        "words": [
+                            {"word": "电炸炉", "match": "exact"},
+                            {"word": "家用塑料杯", "match": "exact"},
+                        ],
+                    }
+                ],
+            )
+            ticket_id = patrol["runs"][0]["ticketIds"][0]
+            confirm_res = jzt_autopilot.confirm_jzt_action(
+                {"action": "manual_export_confirm", "shopName": self.shop, "ticketIds": [ticket_id]},
+                self.admin.email,
+            )
+
+        self.assertEqual(forbidden_sql_hits, [])
+        self.assertEqual(econ_map["SKU-SPLIT-ECON"].economics_source, "erp_cost_history")
+        self.assertEqual(econ_map["SKU-SPLIT-ECON"].cost_cents, 15_000)
+        self.assertTrue(any(":8091/" in u for u in http_urls), http_urls)
+        self.assertTrue(any(":8071/" in u for u in http_urls), http_urls)
+        # CS topic "电炸炉" was protected via 8071 HTTP, leaving only "家用塑料杯"
+        self.assertEqual([w["word"] for w in JztNegativeTicket.objects.get(id=ticket_id).words_json], ["家用塑料杯"])
+        self.assertTrue(confirm_res["ok"])
+
+    @patch.dict("os.environ", {"TERUISI_DJANGO_INTERNAL_SECRET": TEST_SECRET})
+    def test_jzt_config_endpoint_shop_prefix_normalization_and_patrol_auto_bootstrap(self) -> None:
+        NetshopWriteAuthority.objects.filter(id=1).update(
+            status="postgres",
+            authority_epoch=uuid.UUID("11111111-1111-4111-8111-111111111111"),
+            cutover_id="jzt-cfg-test",
+            migration_verify_run_id="jzt-cfg-test",
+            activated_at=timezone.now(),
+        )
+        JztAutopilotConfig.objects.all().delete()
+
+        # 1) POST /api/netshop/jzt/config normalizes "京东-志高商用设备旗舰店" -> "志高商用设备旗舰店"
+        cfg_body = body_bytes(
+            {
+                "shopName": "京东-志高商用设备旗舰店",
+                "enabled": True,
+                "dryRun": True,
+                "roiFuseThreshold": 1.6,
+            }
+        )
+        cfg_resp = self.client.post(
+            "/api/netshop/jzt/config",
+            data=cfg_body,
+            content_type="application/json; charset=utf-8",
+            headers=signed_headers("/api/netshop/jzt/config", method="POST", body=cfg_body, request_id="jzt-cfg-1"),
+        )
+        self.assertEqual(cfg_resp.status_code, 200, cfg_resp.content)
+        cfg_item = cfg_resp.json()["items"][0]
+        self.assertEqual(cfg_item["shopName"], "志高商用设备旗舰店")
+        self.assertEqual(cfg_item["accountId"], "701455")
+        self.assertTrue(cfg_item["enabled"])
+        self.assertTrue(cfg_item["dryRun"])
+
+        # 2) Not-applicable store (志高商用厨电旗舰店) is rejected with 422
+        na_body = body_bytes({"shopName": "京东-志高商用厨电旗舰店", "enabled": True})
+        na_resp = self.client.post(
+            "/api/netshop/jzt/config",
+            data=na_body,
+            content_type="application/json; charset=utf-8",
+            headers=signed_headers("/api/netshop/jzt/config", method="POST", body=na_body, request_id="jzt-cfg-na"),
+        )
+        self.assertEqual(na_resp.status_code, 422, na_resp.content)
+        self.assertEqual(na_resp.json()["code"], "not_applicable")
+
+        # 3) Empty config table auto-bootstraps active JD promotion stores on first run_daily_patrol()
+        JztAutopilotConfig.objects.all().delete()
+        boot_patrol = jzt_autopilot.run_daily_patrol(as_of=date(2026, 9, 25))
+        self.assertGreaterEqual(boot_patrol["runCount"], 2)
+        boot_shops = {r["shopName"] for r in boot_patrol["runs"]}
+        self.assertIn("志高商用设备旗舰店", boot_shops)
+        self.assertIn("志高切肉机旗舰店", boot_shops)
+        for r in boot_patrol["runs"]:
+            self.assertEqual(r["status"], "shadow_logged")
+            self.assertTrue(r["dryRun"])
+
+
+class NetshopExclusionIsolationAndScanTests(TestCase):
+    def setUp(self) -> None:
+        NetshopWriteAuthority.objects.filter(id=1).update(
+            status="postgres",
+            authority_epoch=uuid.UUID("11111111-1111-4111-8111-111111111111"),
+            cutover_id="netshop-excl-iso-test",
+            migration_verify_run_id="netshop-excl-iso-test",
+            activated_at=timezone.now(),
+        )
+        _bump_netshop_revision(f"setup:{self.id()}")
+        self.shop = "志高商用设备旗舰店"
+        self.principal = Principal("admin@example.test", "Admin", "admin", None)
+        AppUser.objects.create(
+            email=self.principal.email,
+            display_name="Admin",
+            role_id="admin",
+            status="active",
+            scope=None,
+            version=1,
+            created_at=timezone.now(),
+            updated_at=timezone.now(),
+        )
+
+    def tearDown(self) -> None:
+        _bump_netshop_revision(f"teardown:{self.id()}")
+
+    def test_excl_before_import_never_pollutes_coverage_and_subsequent_reimport_preserves_excl(self) -> None:
+        from netshop import query as nq
+        from netshop import store_overview as so
+
+        day = "2026-09-05"
+        # 1) Apply EXCL| BEFORE any real daily batch is imported for 2026-09-05!
+        res_excl = exclusions.apply_exclusion_confirmed(
+            {
+                "platform": "京东",
+                "shopName": self.shop,
+                "businessDate": day,
+                "codeType": "sku",
+                "code": "SKU-UNMAPPED-905",
+                "salesDeductCents": 10_000,
+                "qtyDeduct": 1,
+                "uvDeduct": 20,
+                "buyersDeduct": 2,
+                "adSpendDeductCents": 3_000,
+                "triggerSource": "brush_warehouse",
+                "warehouse": "刷刷仓",
+                "draftId": "draft-pre-import-1",
+            },
+            actor_email=self.principal.email,
+        )
+        self.assertEqual(res_excl["status"], "applied")
+
+        # Unmapped EXCL| row must keep product_code == "" (NEVER "异常剔除"!)
+        excl_sku_row = NetshopRow.objects.get(source_row_key__startswith="EXCL|", dataset="sku_daily", business_date=day)
+        self.assertEqual(excl_sku_row.product_code, "")
+
+        # Coverage checks MUST NOT treat an EXCL|-only day as imported!
+        ov_pre = nq.overview(shop=self.shop, platforms=["京东"])
+        self.assertEqual(ov_pre["datasets"], {})
+
+        perf_pre = nq.product_performance(
+            platforms=["京东"],
+            outlets=[{"platform": "京东", "shopName": self.shop}],
+            dimension="sku",
+            requested_period=nq.period(day, day),
+            query="",
+            page=1,
+            page_size=20,
+            view="summary",
+            expected_snapshot_token=None,
+        )
+        self.assertEqual(perf_pre["summaryFieldAvailability"]["transactionAmountCents"]["complete"], False)
+        self.assertEqual(perf_pre["summaryFieldAvailability"]["transactionAmountCents"]["reasonCode"], "incomplete_coverage")
+
+        so_spec = so.validate(
+            QueryDict(urlencode({"platform": "京东", "outlet": f"京东\x1f{self.shop}", "startDate": day, "endDate": day}))
+        )
+        so_pre = so.read(self.principal, so_spec)
+        self.assertIsNone(so_pre["summary"]["payment"]["value"])
+        self.assertIsNone(so_pre["summary"]["conversion"]["value"])
+
+        # 2) Now import the REAL daily report for 2026-09-05 (50,000 sales, 10,000 spend)
+        sku_payload = prepared_payload(
+            netshop_row(
+                source="jd_sku_daily",
+                dataset="sku_daily",
+                platform="京东",
+                shop_name=self.shop,
+                business_date=day,
+                sku_id="SKU-UNMAPPED-905",
+                spu_id="SPU-905",
+                product_code="ERP-905",
+                product_name="商用双缸炸炉",
+                metrics={
+                    "pageViews": 200,
+                    "visitors": 100,
+                    "transactionAmountCents": 50_000,
+                    "transactionQuantity": 5,
+                    "transactionCustomers": 5,
+                    "addCartCustomers": 10,
+                    "refundAmountCents": 0,
+                },
+            ),
+            raw_seed="real-sku-905-v1",
+        )
+        promo_payload = prepared_payload(
+            netshop_row(
+                source="jd_promotion",
+                dataset="ad",
+                platform="京东",
+                shop_name=self.shop,
+                business_date=day,
+                sku_id="SKU-UNMAPPED-905",
+                spu_id="SPU-905",
+                product_code="ERP-905",
+                product_name="商用双缸炸炉",
+                metrics={
+                    "spendCents": 10_000,
+                    "netTransactionAmountCents": 40_000,
+                    "grossTransactionAmountCents": 40_000,
+                    "impressions": 1000,
+                    "clicks": 50,
+                    "netOrders": 4,
+                },
+                raw={"计划ID": "PLAN-905", "搜索词": "商用炸炉"},
+            ),
+            raw_seed="real-promo-905-v1",
+        )
+        imp_sku_1 = import_netshop_payload(sku_payload, self.principal.email)
+        imp_promo_1 = import_netshop_payload(promo_payload, self.principal.email)
+        self.assertEqual(imp_sku_1["status"], "imported")
+        self.assertEqual(imp_promo_1["status"], "imported")
+
+        # Duplicate re-import must recognize exact duplicate without being confused by EXCL| row count!
+        dup_sku = import_netshop_payload(sku_payload, self.principal.email)
+        self.assertEqual(dup_sku["status"], "duplicate")
+
+        # 3) Rolling 7-day refresh with updated amount (60,000 sales, 12,000 spend) MUST NOT delete EXCL| rows!
+        sku_refresh = prepared_payload(
+            netshop_row(
+                source="jd_sku_daily",
+                dataset="sku_daily",
+                platform="京东",
+                shop_name=self.shop,
+                business_date=day,
+                sku_id="SKU-UNMAPPED-905",
+                spu_id="SPU-905",
+                product_code="ERP-905",
+                product_name="商用双缸炸炉",
+                metrics={
+                    "pageViews": 220,
+                    "visitors": 100,
+                    "transactionAmountCents": 60_000,
+                    "transactionQuantity": 6,
+                    "transactionCustomers": 5,
+                    "addCartCustomers": 10,
+                    "refundAmountCents": 0,
+                },
+            ),
+            raw_seed="real-sku-905-v2-refresh",
+        )
+        promo_refresh = prepared_payload(
+            netshop_row(
+                source="jd_promotion",
+                dataset="ad",
+                platform="京东",
+                shop_name=self.shop,
+                business_date=day,
+                sku_id="SKU-UNMAPPED-905",
+                spu_id="SPU-905",
+                product_code="ERP-905",
+                product_name="商用双缸炸炉",
+                metrics={
+                    "spendCents": 12_000,
+                    "netTransactionAmountCents": 45_000,
+                    "grossTransactionAmountCents": 45_000,
+                    "impressions": 1200,
+                    "clicks": 60,
+                    "netOrders": 5,
+                },
+                raw={"计划ID": "PLAN-905", "搜索词": "商用炸炉"},
+            ),
+            raw_seed="real-promo-905-v2-refresh",
+        )
+        self.assertEqual(import_netshop_payload(sku_refresh, self.principal.email)["status"], "imported")
+        self.assertEqual(import_netshop_payload(promo_refresh, self.principal.email)["status"], "imported")
+
+        # EXCL| rows survived both normal import and 7-day refresh, and net totals are 60,000-10,000=50,000 & 12,000-3,000=9,000!
+        self.assertEqual(
+            NetshopRow.objects.filter(source_row_key__startswith="EXCL|", business_date=day).count(),
+            2,
+        )
+        perf_post = nq.product_performance(
+            platforms=["京东"],
+            outlets=[{"platform": "京东", "shopName": self.shop}],
+            dimension="sku",
+            requested_period=nq.period(day, day),
+            query="",
+            page=1,
+            page_size=20,
+            view="summary",
+            expected_snapshot_token=None,
+        )
+        self.assertTrue(perf_post["summaryFieldAvailability"]["transactionAmountCents"]["complete"])
+        self.assertEqual(perf_post["summary"]["transactionAmountCents"], 50_000)
+
+        so_post = so.read(self.principal, so_spec)
+        self.assertEqual(so_post["summary"]["payment"]["value"], 50_000)
+        self.assertEqual(so_post["summary"]["spend"]["value"], 9_000)
+        # Conversion rate = (5-2)/(100-20) = 3/80 = 0.0375
+        self.assertAlmostEqual(so_post["summary"]["conversion"]["value"], 3 / 80, places=6)
+
+        # Also verify store_overview guards against negative/negative > 100% fake conversion when EXCL| exceeds real UV & buyers!
+        exclusions.apply_exclusion_confirmed(
+            {
+                "platform": "京东",
+                "shopName": self.shop,
+                "businessDate": day,
+                "codeType": "sku",
+                "code": "SKU-UNMAPPED-905",
+                "salesDeductCents": 60_000,
+                "uvDeduct": 150,
+                "buyersDeduct": 10,
+                "triggerSource": "brush_warehouse",
+                "warehouse": "刷刷仓",
+                "draftId": "draft-over-deduct",
+            },
+            actor_email=self.principal.email,
+        )
+        so_neg = so.read(self.principal, so_spec)
+        self.assertIsNone(so_neg["summary"]["conversion"]["value"])
+        self.assertIn(
+            so_neg["summary"]["conversion"]["reasonCode"],
+            {"negative_denominator", "negative_baseline"},
+        )
+
+    def test_excl_never_hijacks_consumers_global_search_import_records_or_market_100pct_offset(self) -> None:
+        from types import SimpleNamespace
+        from market import query as mq
+        from netshop import consumers
+        from sales import import_record_query as irq
+
+        day = "2026-09-06"
+        multi_sku_payload = prepared_payload(
+            netshop_row(
+                source="jd_sku_daily",
+                dataset="sku_daily",
+                platform="京东",
+                shop_name=self.shop,
+                business_date=day,
+                sku_id="SKU-BRUSH-100",
+                spu_id="SPU-100",
+                product_code="ERP-100",
+                product_name="被100%冲销刷单品",
+                metrics={"transactionAmountCents": 50_000, "transactionQuantity": 2, "visitors": 50, "transactionCustomers": 2},
+            ),
+            netshop_row(
+                source="jd_sku_daily",
+                dataset="sku_daily",
+                platform="京东",
+                shop_name=self.shop,
+                business_date=day,
+                sku_id="SKU-NORMAL-200",
+                spu_id="SPU-200",
+                product_code="ERP-200",
+                product_name="正常在售商用制冰机",
+                metrics={"transactionAmountCents": 80_000, "transactionQuantity": 4, "visitors": 120, "transactionCustomers": 4},
+            ),
+            raw_seed="multi-sku-906",
+        )
+        import_netshop_payload(multi_sku_payload, self.principal.email)
+
+        # Apply 100% EXCL| offset on SKU-BRUSH-100 (50,000 - 50,000 = 0!)
+        exclusions.apply_exclusion_confirmed(
+            {
+                "platform": "京东",
+                "shopName": self.shop,
+                "businessDate": day,
+                "codeType": "sku",
+                "code": "SKU-BRUSH-100",
+                "salesDeductCents": 50_000,
+                "qtyDeduct": 2,
+                "triggerSource": "jackyun_flag",
+                "draftId": "draft-100pct",
+            },
+            actor_email=self.principal.email,
+        )
+
+        # 1) Global search (consumers.row_search) MUST still find SKU-NORMAL-200 (excl-batch: did NOT replace head batch!)
+        search_res = consumers.execute_consumer_query(
+            self.principal,
+            {"operation": "row_search", "query": "商用制冰机", "offset": 0, "limit": 20},
+        )
+        self.assertEqual(search_res["total"], 1)
+        self.assertIn("SKU-NORMAL-200", search_res["items"][0]["id"])
+
+        # 2) consumers.import_batch_search and sales.import_record_query MUST NOT expose synthetic excl-batch:
+        batch_res = consumers.execute_consumer_query(
+            self.principal,
+            {"operation": "import_batch_search", "query": "", "offset": 0, "limit": 50},
+        )
+        self.assertTrue(all(not item["id"].startswith("excl-batch:") for item in batch_res["items"]))
+
+        records_res = irq.list_records("netshop", QueryDict("records=1&page=1&pageSize=50"), ValueError)
+        self.assertTrue(all(not str(r.get("id", "")).startswith("excl-batch:") for r in records_res["items"]))
+
+        # 3) market.query._own_sales_metrics_detail: 100% offset SKU keeps 0 real GMV instead of falling back to 99,999 ranking estimate!
+        fake_market_rows = [
+            SimpleNamespace(
+                id=1,
+                ranking_dimension="SKU",
+                sku_code="SKU-BRUSH-100",
+                period_start=day,
+                period_end=day,
+                gmv_cents=99_999,
+            ),
+            SimpleNamespace(
+                id=2,
+                ranking_dimension="SKU",
+                sku_code="SKU-NORMAL-200",
+                period_start=day,
+                period_end=day,
+                gmv_cents=99_999,
+            ),
+        ]
+        effective, _owned, real_ids = mq._own_sales_metrics_detail(fake_market_rows)
+        self.assertIn(1, real_ids)
+        self.assertEqual(effective[1], 0)
+        self.assertEqual(effective[2], 80_000)
+
+    @override_settings(DJANGO_PROCESS_ROLE="netshop_writer")
+    @patch.dict("os.environ", {"TERUISI_DJANGO_INTERNAL_SECRET": TEST_SECRET})
+    def test_scan_exclusion_candidates_endpoint_hmac_http_and_4char_draft(self) -> None:
+        seen_urls: list[str] = []
+
+        class FakeScanResp:
+            def __init__(self, obj: dict):
+                self._raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, _n=None):
+                return self._raw
+
+        def fake_urlopen(req, timeout=15):
+            seen_urls.append(req.full_url)
+            if ":8001/api/ai/dataset-records" in req.full_url:
+                return FakeScanResp(
+                    {
+                        "rows": [
+                            {
+                                "id": 1,
+                                "order_no": "JY-BRUSH-1",
+                                "online_order_no": "JY-BRUSH-1",
+                                "platform": "京东",
+                                "shop_name": "志高商用设备旗舰店",
+                                "channel": "京东-志高商用设备旗舰店",
+                                "warehouse": "刷刷仓",
+                                "business_type": "销售出库",
+                                "is_business_row": False,
+                                "business_date": "2026-09-20",
+                                "allocated_amount_cents": 29900,
+                                "quantity": 1,
+                                "online_spec_code": "10006601",
+                                "product_code": "ERP-6601",
+                            },
+                            {
+                                "id": 2,
+                                "order_no": "JY-FLAG-2",
+                                "online_order_no": "JY-FLAG-2",
+                                "platform": "京东",
+                                "shop_name": "志高商用设备旗舰店",
+                                "channel": "京东-志高商用设备旗舰店",
+                                "warehouse": "广东仓",
+                                "business_type": "刷单",
+                                "is_business_row": True,
+                                "business_date": "2026-09-20",
+                                "allocated_amount_cents": 19900,
+                                "quantity": 1,
+                                "online_spec_code": "10006602",
+                                "product_code": "ERP-6602",
+                            },
+                            {
+                                "id": 3,
+                                "order_no": "JY-NORMAL-BIG",
+                                "online_order_no": "JY-NORMAL-BIG",
+                                "platform": "京东",
+                                "shop_name": "志高商用设备旗舰店",
+                                "channel": "京东-志高商用设备旗舰店",
+                                "warehouse": "广东仓",
+                                "business_type": "销售出库",
+                                "is_business_row": True,
+                                "business_date": "2026-09-20",
+                                "allocated_amount_cents": 5800000,
+                                "quantity": 10,
+                                "online_spec_code": "10006603",
+                                "product_code": "ERP-6603",
+                            },
+                        ],
+                        "hasMore": False,
+                        "nextCursor": None,
+                    }
+                )
+            if ":8112/api/ai/action-drafts" in req.full_url:
+                payload = json.loads(req.data.decode("utf-8"))
+                code = "A7K2" if "10006601" in json.dumps(payload) else "B9M4"
+                return FakeScanResp(
+                    {
+                        "item": {
+                            "id": f"dr-{code}",
+                            "confirmCode": code,
+                            "status": "draft",
+                        }
+                    }
+                )
+            return FakeScanResp({})
+
+        scan_body = body_bytes({"startDate": "2026-09-18", "endDate": "2026-09-20", "createActionDrafts": True})
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            resp = self.client.post(
+                "/api/netshop/exclusions/scan",
+                data=scan_body,
+                content_type="application/json; charset=utf-8",
+                headers=signed_headers("/api/netshop/exclusions/scan", method="POST", body=scan_body, request_id="excl-scan-1"),
+            )
+        self.assertEqual(resp.status_code, 200, resp.content)
+        data = resp.json()
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["scannedLineCount"], 3)
+        # Only JY-BRUSH-1 (刷刷仓) & JY-FLAG-2 (特殊标记=刷单) become drafts; big normal order JY-NORMAL-BIG is untouched!
+        # Both candidates share (platform, shop_name, business_date), so they are grouped into 1 scope draft containing 2 exclusions.
+        self.assertEqual(data["candidateCount"], 2)
+        self.assertEqual(data["draftCount"], 1)
+        self.assertEqual(len(data["actionDrafts"]), 1)
+        self.assertEqual(len(data["drafts"][0]["payload"]["exclusions"]), 2)
+        codes = {c["code"] for c in data["candidates"]}
+        self.assertEqual(codes, {"10006601", "10006602"})
+        self.assertTrue(any(":8001/api/ai/dataset-records" in u for u in seen_urls))
+        self.assertTrue(any(":8112/api/ai/action-drafts" in u for u in seen_urls))

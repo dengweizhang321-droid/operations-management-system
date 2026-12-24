@@ -2,7 +2,8 @@ from __future__ import annotations
 
 from datetime import date
 import importlib
-from unittest.mock import MagicMock
+import json
+from unittest.mock import MagicMock, patch
 
 from django.test import TestCase
 
@@ -13,7 +14,10 @@ from erp_reference.cost_history import (
     upsert_cost_version,
 )
 from erp_reference.errors import ErpReferenceApiError
-from erp_reference.models import ErpProductCostHistory
+from erp_reference.import_service import IMPORT_VERSION, import_payload
+from erp_reference.models import ErpProductCostHistory, ErpReferenceWriteAuthority
+from sales.models import SalesDataRevision
+from sales.tests.factories import TEST_SECRET, signed_headers
 
 
 class ErpProductCostHistoryTests(TestCase):
@@ -162,3 +166,114 @@ class ErpProductCostHistoryTests(TestCase):
         self.assertIn("GRANT SELECT", sql_str)
         self.assertIn("erp_product_cost_history", sql_str)
         self.assertIn("teruisi_erp_reference_reader", sql_str)
+
+    @patch.dict("os.environ", {"TERUISI_DJANGO_INTERNAL_SECRET": TEST_SECRET})
+    def test_products_import_records_cost_history_and_http_lookup_upsert_endpoints(self) -> None:
+        import uuid
+        from django.utils import timezone
+
+        SalesDataRevision.objects.get_or_create(
+            domain="erp",
+            defaults={"revision": 1, "source_digest": "a" * 64},
+        )
+        ErpReferenceWriteAuthority.objects.update_or_create(
+            id=1,
+            defaults={
+                "status": "postgres",
+                "authority_epoch": uuid.UUID("33333333-3333-4333-8333-333333333333"),
+                "cutover_id": "erp-cost-test-cutover",
+                "migration_verify_run_id": "erp-cost-test-verify",
+                "activated_at": timezone.now(),
+            },
+        )
+
+        payload = {
+            "version": IMPORT_VERSION,
+            "source": "products",
+            "fileName": "erp-products.xlsx",
+            "fileSizeBytes": 1024,
+            "rawFileHash": "b" * 64,
+            "sheetName": "货品档案",
+            "sourceRowCount": 1,
+            "warnings": [],
+            "totals": {},
+            "rows": [
+                {
+                    "productCode": "ZG-AUTO-1",
+                    "productName": "自动成本测试机",
+                    "brand": "志高",
+                    "specification": "标准款",
+                    "barcode": "",
+                    "category": "净水设备",
+                    "supplier": "主供应商",
+                    "productStatus": "在售",
+                    "sourceRowNumber": 2,
+                    "unitCostCents": 15_600,
+                    "effectiveFrom": "2026-12-01",
+                }
+            ],
+        }
+        imp_res = import_payload(payload, "admin@example.test")
+        self.assertEqual(imp_res["status"], "imported")
+        self.assertEqual(imp_res["costHistoryRecordedCount"], 1)
+        row = get_effective_cost("ZG-AUTO-1", "2026-12-15")
+        self.assertIsNotNone(row)
+        self.assertEqual(row.unit_cost_cents, 15_600)  # type: ignore[union-attr]
+        self.assertEqual(row.source_kind, "erp_import")  # type: ignore[union-attr]
+
+        # Re-importing identical cost records 0 new history rows
+        dup_res = import_payload(payload, "admin@example.test")
+        self.assertEqual(dup_res["status"], "duplicate")
+        self.assertEqual(dup_res["costHistoryRecordedCount"], 0)
+
+        # GET lookup endpoint
+        lookup_url = "/api/erp-reference/cost-history/lookup?productCode=ZG-AUTO-1&targetDate=2026-12-15&includeHistory=1"
+        get_resp = self.client.get(
+            lookup_url,
+            headers=signed_headers(lookup_url, method="GET", role="viewer", request_id="ch-get-1"),
+        )
+        self.assertEqual(get_resp.status_code, 200, get_resp.content)
+        data = get_resp.json()
+        self.assertEqual(data["matchedCount"], 1)
+        self.assertEqual(data["item"]["unitCostCents"], 15_600)
+        self.assertEqual(len(data["history"]["ZG-AUTO-1"]), 1)
+
+        # POST upsert endpoint: non-admin forbidden, admin succeeds (default sourceKind -> manual_backfill)
+        upsert_body = json.dumps(
+            {
+                "productCode": "ZG-AUTO-1",
+                "effectiveFrom": "2026-12-20",
+                "unitCostCents": 16_200,
+                "sourceRef": "adj-20261220",
+            },
+            separators=(",", ":"),
+        ).encode("utf-8")
+        op_resp = self.client.post(
+            "/api/erp-reference/cost-history",
+            data=upsert_body,
+            content_type="application/json",
+            headers=signed_headers(
+                "/api/erp-reference/cost-history",
+                method="POST",
+                body=upsert_body,
+                role="operator",
+                request_id="ch-up-deny",
+            ),
+        )
+        self.assertEqual(op_resp.status_code, 403)
+
+        admin_resp = self.client.post(
+            "/api/erp-reference/cost-history",
+            data=upsert_body,
+            content_type="application/json",
+            headers=signed_headers(
+                "/api/erp-reference/cost-history",
+                method="POST",
+                body=upsert_body,
+                role="admin",
+                request_id="ch-up-ok",
+            ),
+        )
+        self.assertEqual(admin_resp.status_code, 201, admin_resp.content)
+        self.assertEqual(admin_resp.json()["createdCount"], 1)
+        self.assertEqual(get_effective_cost("ZG-AUTO-1", "2026-12-20").unit_cost_cents, 16_200)  # type: ignore[union-attr]

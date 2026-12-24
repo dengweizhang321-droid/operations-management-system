@@ -15,6 +15,7 @@ export const AUTOIMPORT_SOURCE_LABELS: Record<string, string> = {
   purchase_orders: "VC 采购订单明细",
   reconciliation: "VC 自营对账列表",
   enterprise_sales: "商智企业购",
+  vc_product_master: "VC 自营商品主档",
   inventory_snapshot: "T-1库存快照",
   rolling_window: "滚动30天会话+LOG",
   product_master: "商品主数据",

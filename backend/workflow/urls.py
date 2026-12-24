@@ -56,6 +56,7 @@ write_patterns = [
     path("autoimport/report", autoimport_views.report, name="workflow-autoimport-report"),
     path("autoimport/requeue", autoimport_views.requeue, name="workflow-autoimport-requeue"),
     path("autoimport/pause-trial-today", autoimport_views.pause_trial_today, name="workflow-autoimport-pause-trial-today"),
+    path("autoimport/resume-trial-today", autoimport_views.resume_trial_today, name="workflow-autoimport-resume-trial-today"),
     path("ops-checks/gap", autoimport_views.ops_checks_gap, name="workflow-ops-checks-gap"),
     path("ops-checks/jackyun-links", autoimport_views.ops_checks_jackyun_links, name="workflow-ops-checks-jackyun-links"),
     path("reports/daily-sales", autoimport_views.reports_daily_sales, name="workflow-reports-daily-sales"),

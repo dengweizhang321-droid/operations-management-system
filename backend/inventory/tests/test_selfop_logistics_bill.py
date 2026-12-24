@@ -308,3 +308,93 @@ class SelfOperatedLogisticsBillTests(TestCase):
             "import_product_master",
         ):
             self.assertIn(token, route_src)
+
+    def test_historical_batch_date_range_preserved_and_flat_rows_derive_biz_dates(self):
+        from datetime import date
+
+        nov_rows = [
+            _bill_row(
+                "tc_value_added_small",
+                bill_no="NOV-B1",
+                fee_id="FEE-NOV-1",
+                settle_cents=3500,
+                biz_date="2026-11-05",
+            ),
+            _bill_row(
+                "transport_transfer_small",
+                bill_no="NOV-B2",
+                fee_id="FEE-NOV-2",
+                settle_cents=4500,
+                biz_date="2026-11-20",
+            ),
+        ]
+        nov_res = selfop_service.import_payload(
+            _import_bills_payload(
+                nov_rows,
+                rangeStart="2026-11-01",
+                rangeEnd="2026-11-30",
+                fileName="nov-bills.xlsx",
+                rawFileHash="1" * 64,
+            ),
+            ACTOR,
+        )
+        self.assertEqual(nov_res["status"], "imported")
+        nov_batch_id = nov_res["batchId"]
+        nov_batch = JdLogisticsBatch.objects.get(id=nov_batch_id)
+        self.assertEqual(nov_batch.range_start, date(2026, 11, 1))
+        self.assertEqual(nov_batch.range_end, date(2026, 11, 30))
+
+        # Incremental flat-row payload WITHOUT rangeStart/rangeEnd (including Chinese header flat dict
+        # and overlapping FEE-NOV-2): must derive actual [min_date, max_date] from rows and preserve
+        # the historical November batch's range_start..range_end and non-touched fact ownership!
+        dec_flat_payload = {
+            "operation": "import_logistics_bills",
+            "supplierCode": "fssmst",
+            "supplierName": "佛山市马思图电器科技有限公司",
+            "fileName": "dec-flat-bills.xlsx",
+            "rawFileHash": "2" * 64,
+            "rows": [
+                dict(nov_rows[1]),  # exact duplicate FEE-NOV-2
+                _bill_row(
+                    "pickup_delivery",
+                    bill_no="DEC-B1",
+                    fee_id="FEE-DEC-1",
+                    settle_cents=2100,
+                    biz_date="2026-12-08",
+                ),
+                {
+                    "账单类型": "收派服务费",
+                    "账单号": "DEC-B2",
+                    "费用编号": "FEE-DEC-2",
+                    "业务日期": "2026-12-18",
+                    "费用类型": "收派费",
+                    "仓库": "广州仓",
+                    "商品编码": "SKU-200",
+                    "商品名称": "商用制冰机",
+                    "数量": 1,
+                    "原始金额": "32.50",
+                    "优惠金额": "0",
+                    "调整金额": "0",
+                    "结算金额": "32.50",
+                },
+            ],
+        }
+        dec_res = selfop_service.import_payload(dec_flat_payload, ACTOR)
+        self.assertEqual(dec_res["status"], "imported")
+        self.assertEqual(dec_res["rangeStart"], "2026-11-20")
+        self.assertEqual(dec_res["rangeEnd"], "2026-12-18")
+
+        # Historical batch range_start..range_end and FEE-NOV-1 ownership remain 100% intact!
+        nov_batch.refresh_from_db()
+        self.assertEqual(nov_batch.range_start, date(2026, 11, 1))
+        self.assertEqual(nov_batch.range_end, date(2026, 11, 30))
+        fee_nov_1 = JdLogisticsFact.objects.get(
+            source_kind=selfop_service.LOGISTICS_BILL_KIND,
+            document_no="NOV-B1",
+        )
+        self.assertEqual(fee_nov_1.batch_id, nov_batch_id)
+
+        # Total authoritative bills across scope = 4 unique bills (3500 + 4500 + 2100 + 3250 = 13350)
+        view = selfop_service.read("logistics_bills", {"departmentId": "jd-selfop-fssmst", "page": 1, "pageSize": 50})
+        self.assertEqual(view["summary"]["billCount"], 4)
+        self.assertEqual(view["summary"]["netSettleAmountCents"], 13350)

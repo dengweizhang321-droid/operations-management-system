@@ -4,13 +4,20 @@ import test from "node:test";
 
 import {
   assertJdMarketNativeDownloadRequest,
+  configuredScopes,
+  effectiveStartDateForScope,
   isJdMarketRankingPageUrl,
+  isJdMarketScopeControlActive,
+  isVerifiedJdMonthEcho,
+  jdCalendarYearStep,
   jdMarketDropdownClickMode,
   jdMarketHelperRequestError,
+  previousCalendarMonthWindow,
   validateJdMarketDailyConfig,
   withSingleJdMarketFilterSelectionRetry,
   jdMarketRankingPageUrl,
 } from "../tools/jd-market-ranking-daily";
+import { runJdMarketAutoimportTask, type JdMarketAutoimportTask, type ReportFinalEvent, type ReportSourceEvent } from "../tools/autoimport/jd-market-runner";
 import { parseJdSilentNoWindowHeader } from "../tools/tmall-sycm-cookie-pipeline";
 
 test("JD silent-window header is strict and shared by multi-store and market plans", () => {
@@ -153,7 +160,7 @@ test("JD market config fixes seven unique categories and one native XLSX day per
   }), /配置无效/);
 });
 
-test("JD market store key resolves only to the controlled Profile 3 identity", async () => {
+test("JD market store key resolves only to the controlled Mac market store identity", async () => {
   const [config, registry] = await Promise.all([
     readFile(new URL("../config/jd-market-ranking-daily.json", import.meta.url), "utf8").then((raw) => JSON.parse(raw)),
     readFile(new URL("../config/jd-store-accounts.json", import.meta.url), "utf8").then((raw) => JSON.parse(raw)),
@@ -165,7 +172,189 @@ test("JD market store key resolves only to the controlled Profile 3 identity", a
     shopId: selected[0].shopId,
     profileName: selected[0].browser.profileName,
     debugPort: selected[0].browser.debugPort,
-  }, { shopName: "志高商用洗碗机旗舰店", shopId: "711743", profileName: "Profile 3", debugPort: 9227 });
+  }, { shopName: "志高商用洗碗机旗舰店", shopId: "711743", profileName: "Default", debugPort: 9423 });
+});
+
+test("JD market self scope lookback is capped to selfMaxLookbackDays (30d) while pop keeps earliestDate", async () => {
+  const config = validateJdMarketDailyConfig(
+    JSON.parse(await readFile(new URL("../config/jd-market-ranking-daily.json", import.meta.url), "utf8")),
+  );
+  assert.deepEqual(configuredScopes(config), ["pop", "self"]);
+  assert.equal(config.selfMaxLookbackDays, 30);
+  // On 2027-01-02 (endDate = 2027-01-01), self lookback starts 29 days earlier (2026-12-03), not 2026-01-01.
+  assert.equal(effectiveStartDateForScope(config, "pop", "2027-01-01"), "2026-01-01");
+  assert.equal(effectiveStartDateForScope(config, "self", "2027-01-01"), "2026-12-03");
+  // Never goes earlier than earliestDate even when endDate is close to earliestDate.
+  assert.equal(effectiveStartDateForScope(config, "self", "2026-01-10"), "2026-01-01");
+  assert.throws(() => validateJdMarketDailyConfig({ ...config, selfMaxLookbackDays: 0 }), /配置无效/);
+  assert.throws(() => validateJdMarketDailyConfig({ ...config, selfMaxLookbackDays: 400 }), /配置无效/);
+});
+
+test("JD market cross-year monthly picker step, month echo verification, and scope control active check", () => {
+  // Cross-year: on 2027-01-02, previousCalendarMonthWindow returns 2026-12-01..2026-12-31.
+  const win = previousCalendarMonthWindow(new Date("2027-01-02T10:30:00+08:00"), [2, 3, 4, 5]);
+  assert.deepEqual(win, {
+    yearMonth: "2026-12",
+    periodStart: "2026-12-01",
+    periodEnd: "2026-12-31",
+    isCalendarMonth: true,
+  });
+  assert.equal(previousCalendarMonthWindow(new Date("2027-01-06T10:30:00+08:00"), [2, 3, 4, 5]), null);
+
+  assert.equal(jdCalendarYearStep(["2027年"], "2026-12"), "prev");
+  assert.equal(jdCalendarYearStep(["2026年"], "2026-12"), "visible");
+  assert.equal(jdCalendarYearStep(["2025年"], "2026-12"), "next");
+  assert.equal(jdCalendarYearStep([], "2026-12"), "unknown");
+
+  assert.equal(isVerifiedJdMonthEcho("按月：2026-12", "2026-12-01", "2026-12-31"), true);
+  assert.equal(isVerifiedJdMonthEcho("2026年12月", "2026-12-01", "2026-12-31"), true);
+  assert.equal(isVerifiedJdMonthEcho("2026-12-01 ~ 2026-12-31", "2026-12-01", "2026-12-31"), true);
+  assert.equal(isVerifiedJdMonthEcho("2027-01", "2026-12-01", "2026-12-31"), false);
+  assert.equal(isVerifiedJdMonthEcho("当前：2026-12-01 10:30:00", "2026-12-01", "2026-12-31"), false);
+
+  assert.equal(
+    isJdMarketScopeControlActive({ classes: ["jmt-radio-button-wrapper jmt-radio-button-wrapper-checked"], ariaSelected: [null], ariaChecked: [null] }),
+    true,
+  );
+  assert.equal(
+    isJdMarketScopeControlActive({ classes: ["jmt-radio-button-wrapper"], ariaSelected: ["true"], ariaChecked: [null] }),
+    true,
+  );
+  assert.equal(
+    isJdMarketScopeControlActive({ classes: ["jmt-radio-button-wrapper"], ariaSelected: ["false"], ariaChecked: [null], checkedInputs: 0 }),
+    false,
+  );
+
+  // Native download request validation for self scope + MONTH interval
+  const target = { secondIndId: "44744", thirdIndId: "44811" };
+  const monthlySelfPayload = {
+    skuSpuType: "sku",
+    rankTab: "hot",
+    startDate: "2026-12-01",
+    endDate: "2026-12-31",
+    saleOrdCate3: ["44811"],
+    popBusiness: "self",
+    channel: "all",
+    realtime: false,
+    interval: "MONTH",
+    dateType: "month",
+  };
+  assert.doesNotThrow(() =>
+    assertJdMarketNativeDownloadRequest(
+      {
+        contentType: "application/json;charset=UTF-8",
+        method: "POST",
+        postData: JSON.stringify(monthlySelfPayload),
+        url: "https://szgateway.jd.com/api/lowcode/industryTop/indProductRank/downloadProductRank.ajax",
+        capturedAt: 1,
+      },
+      target,
+      "2026-12-01",
+      { scope: "self", startDate: "2026-12-01", endDate: "2026-12-31", interval: "MONTH" },
+    ),
+  );
+});
+
+test("Mac autoimport jd-market-runner plans pop + 30d-bounded self daily gaps and day 2..5 monthly whole-board coverage", async () => {
+  const config = validateJdMarketDailyConfig(
+    JSON.parse(await readFile(new URL("../config/jd-market-ranking-daily.json", import.meta.url), "utf8")),
+  );
+  const dailyCoverageQueries: Array<{ scope: string; startDate: string; endDate: string; category: string }> = [];
+  const monthlyCoverageQueries: Array<{ scope: string; startDate: string; endDate: string; category: string }> = [];
+  const events: Array<ReportSourceEvent | ReportFinalEvent | { kind: "abandon"; reason: string }> = [];
+
+  const task: JdMarketAutoimportTask = {
+    logicalRunId: "11111111-1111-4111-8111-111111111111",
+    attemptId: "22222222-2222-4222-8222-222222222222",
+    ruleKey: "jd-market-ranking-daily",
+    chain: "jd_market",
+    accountKey: "jd-cuizhiwang-dengweizhang",
+    planDate: "2027-01-02",
+    sources: ["commercial_water_purifier"],
+    completedSources: [],
+  };
+
+  let capturedWork: unknown;
+  const result = await runJdMarketAutoimportTask(task, {
+    root: process.cwd(),
+    now: new Date("2027-01-02T10:30:00+08:00"),
+    config,
+    store: {
+      storeKey: "jd-cuizhiwang-dengweizhang",
+      accountLabel: "志高炊之王-邓伟章",
+      platform: "京东",
+      shopName: "志高商用洗碗机旗舰店",
+      shopId: "711743",
+      enabled: true,
+      browser: {
+        executablePath: "/unused/chrome",
+        userDataDir: "/unused/profile",
+        profileName: "Default",
+        profileDir: "/unused/profile/Default",
+        debugPort: 9423,
+        downloadDir: "/unused/downloads",
+      },
+    } as never,
+    request: (async (input) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/api/market/daily-coverage") {
+        const scope = url.searchParams.get("scope")!;
+        const startDate = url.searchParams.get("startDate")!;
+        const endDate = url.searchParams.get("endDate")!;
+        const category = url.searchParams.get("category")!;
+        dailyCoverageQueries.push({ scope, startDate, endDate, category });
+        return Response.json({
+          ok: true,
+          presentDates: [],
+          missingDates: scope === "self" ? ["2027-01-01"] : [],
+          cutoffDate: null,
+          rowCounts: {},
+        });
+      }
+      if (url.pathname === "/api/market/monthly-coverage") {
+        const scope = url.searchParams.get("scope")!;
+        const startDate = url.searchParams.get("startDate")!;
+        const endDate = url.searchParams.get("endDate")!;
+        const category = url.searchParams.get("category")!;
+        monthlyCoverageQueries.push({ scope, startDate, endDate, category });
+        return Response.json({
+          ok: true,
+          present: scope === "pop",
+          rowCount: scope === "pop" ? 100 : 0,
+        });
+      }
+      throw new Error(`unexpected url ${url}`);
+    }) as typeof fetch,
+    report: async (ev) => { events.push(ev); },
+    heartbeat: async () => undefined,
+    session: async (sessionInput) => {
+      capturedWork = sessionInput.work;
+      return {
+        outcomesBySource: new Map([
+          ["commercial_water_purifier", { status: "imported", stage: "self:2026-12:month", rowCount: 150, batchId: "batch-self-dec" }],
+        ]),
+      };
+    },
+  });
+
+  assert.equal(result.outcome, "finished");
+  assert.deepEqual(dailyCoverageQueries, [
+    { scope: "pop", startDate: "2026-01-01", endDate: "2027-01-01", category: "商用净水设备" },
+    { scope: "self", startDate: "2026-12-03", endDate: "2027-01-01", category: "商用净水设备" },
+  ]);
+  assert.deepEqual(monthlyCoverageQueries, [
+    { scope: "pop", startDate: "2026-12-01", endDate: "2026-12-31", category: "商用净水设备" },
+    { scope: "self", startDate: "2026-12-01", endDate: "2026-12-31", category: "商用净水设备" },
+  ]);
+  const workArr = capturedWork as Array<{ scopeWorks?: Array<{ scope: string; startDate: string; missingDates: string[]; monthlyChunk?: { startDate: string; endDate: string; isCalendarMonth?: boolean } }> }>;
+  assert.equal(workArr[0]?.scopeWorks?.length, 2);
+  assert.equal(workArr[0]?.scopeWorks?.[0]?.monthlyChunk, undefined);
+  assert.deepEqual(workArr[0]?.scopeWorks?.[1]?.monthlyChunk, {
+    startDate: "2026-12-01",
+    endDate: "2026-12-31",
+    dates: ["2026-12-31"],
+    isCalendarMonth: true,
+  });
 });
 
 test("JD market runner follows the new seven UI steps and verifies native XLSX before import", async () => {

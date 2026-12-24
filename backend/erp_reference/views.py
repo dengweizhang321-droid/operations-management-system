@@ -8,11 +8,24 @@ import logging
 import re
 from collections.abc import Callable
 
+from datetime import date
+from zoneinfo import ZoneInfo
+
+from django.conf import settings
+from django.db import transaction
 from django.http import HttpRequest, HttpResponse, JsonResponse
+from django.utils import timezone
 from django.views.decorators.http import require_GET, require_POST, require_http_methods
 
 from sales.auth import Principal, PrincipalEnvelopeError, verify_principal
 
+from .cost_history import (
+    get_effective_cost,
+    get_effective_costs_bulk,
+    list_cost_history,
+    serialize_cost_version,
+    upsert_cost_version,
+)
 from .errors import ErpReferenceApiError
 from .import_service import get_import_batch, import_payload, list_import_batches
 from .query import execute_consumer_query, validate_consumer_request
@@ -20,7 +33,12 @@ from .revisions import revision_value
 from .uploads import (
     CHUNK_SIZE_BYTES, MAX_FILE_SIZE_BYTES, execute_upload_action, read_chunk, receive_chunk,
 )
-from .write_requests import claim_write_request, complete_write_request, fail_write_request
+from .write_requests import (
+    claim_write_request,
+    complete_write_request,
+    fail_write_request,
+    lock_active_authority,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -256,3 +274,250 @@ def upload_chunk(request: HttpRequest) -> HttpResponse:
         return _replay_write(request, principal, execute)
     except Exception as error:
         return _error(error, "ERP 分片上传失败", import_shape=request.method == "PUT")
+
+
+@require_http_methods(["GET", "POST"])
+def cost_history_lookup(request: HttpRequest) -> JsonResponse:
+    try:
+        if getattr(settings, "DJANGO_PROCESS_ROLE", "development") == "erp_reference_writer":
+            raise ErpReferenceApiError("写入服务不处理历史成本只读查询", code="method_not_allowed", status=405)
+        _principal(request, {"viewer", "analyst", "operator", "admin"})
+        today_str = timezone.now().astimezone(ZoneInfo("Asia/Shanghai")).date().isoformat()
+
+        if request.method == "GET":
+            if any(
+                key not in {"productCode", "productCodes", "targetDate", "includeHistory"}
+                for key in request.GET
+            ):
+                raise ErpReferenceApiError("历史成本查询包含未知参数")
+            single_code = _one(request, "productCode")
+            multi_codes_raw = _one(request, "productCodes")
+            target_date_str = _one(request, "targetDate") or today_str
+            inc_hist_raw = _one(request, "includeHistory")
+            if inc_hist_raw not in {None, "true", "false", "0", "1"}:
+                raise ErpReferenceApiError("includeHistory 参数无效")
+            include_history = inc_hist_raw in {"true", "1"}
+            codes: list[str] = []
+            if single_code and single_code.strip():
+                codes.append(single_code.strip())
+            if multi_codes_raw:
+                codes.extend(c.strip() for c in multi_codes_raw.split(",") if c.strip())
+            codes = list(dict.fromkeys(codes))
+            if not codes or len(codes) > 1000:
+                raise ErpReferenceApiError("productCode/productCodes 必须提供 1 到 1000 个货品编码")
+
+            def _load_get() -> dict[str, object]:
+                resolved = get_effective_costs_bulk(codes, target_date_str)
+                costs = {
+                    code: serialize_cost_version(resolved[code]) if code in resolved else None
+                    for code in codes
+                }
+                out: dict[str, object] = {
+                    "ok": True,
+                    "targetDate": target_date_str,
+                    "costs": costs,
+                    "matchedCount": sum(1 for v in costs.values() if v is not None),
+                }
+                if len(codes) == 1:
+                    out["item"] = costs[codes[0]]
+                if include_history:
+                    if len(codes) > 50:
+                        raise ErpReferenceApiError("includeHistory 单次最多查询 50 个货品编码")
+                    out["history"] = {code: list_cost_history(code) for code in codes}
+                return out
+
+            payload, revision = _consistent_read(_load_get)
+            return _json(payload, revision=revision)
+
+        body = _body(request)
+        if not set(body).issubset({"productCode", "productCodes", "targetDate", "includeHistory", "queries"}):
+            raise ErpReferenceApiError("历史成本批量查询包含未知字段")
+        include_history = body.get("includeHistory", False)
+        if not isinstance(include_history, bool):
+            raise ErpReferenceApiError("includeHistory 必须是布尔值")
+
+        if "queries" in body and body["queries"] is not None:
+            raw_queries = body["queries"]
+            if not isinstance(raw_queries, list) or not 1 <= len(raw_queries) <= 1000:
+                raise ErpReferenceApiError("queries 必须是 1 到 1000 项的数组")
+            parsed_queries: list[tuple[str, str]] = []
+            for idx, q in enumerate(raw_queries, 1):
+                if not isinstance(q, dict) or not set(q).issubset({"productCode", "targetDate"}):
+                    raise ErpReferenceApiError(f"queries[{idx}] 字段无效")
+                pcode = q.get("productCode")
+                tdate = q.get("targetDate") or body.get("targetDate") or today_str
+                if not isinstance(pcode, str) or not pcode.strip() or not isinstance(tdate, str):
+                    raise ErpReferenceApiError(f"queries[{idx}] productCode 或 targetDate 无效")
+                parsed_queries.append((pcode.strip(), tdate.strip()))
+
+            def _load_queries() -> dict[str, object]:
+                by_date: dict[str, list[str]] = {}
+                for pcode, tdate in parsed_queries:
+                    by_date.setdefault(tdate, []).append(pcode)
+                resolved_by_date = {
+                    tdate: get_effective_costs_bulk(pcodes, tdate)
+                    for tdate, pcodes in by_date.items()
+                }
+                results = []
+                for pcode, tdate in parsed_queries:
+                    row = resolved_by_date[tdate].get(pcode)
+                    results.append(
+                        {
+                            "productCode": pcode,
+                            "targetDate": tdate,
+                            "effectiveCost": serialize_cost_version(row) if row is not None else None,
+                            "unitCostCents": int(row.unit_cost_cents) if row is not None else None,
+                        }
+                    )
+                return {
+                    "ok": True,
+                    "results": results,
+                    "matchedCount": sum(1 for r in results if r["effectiveCost"] is not None),
+                }
+
+            payload, revision = _consistent_read(_load_queries)
+            return _json(payload, revision=revision)
+
+        target_date_raw = body.get("targetDate", today_str)
+        if not isinstance(target_date_raw, str) or not target_date_raw.strip():
+            raise ErpReferenceApiError("targetDate 必须是 YYYY-MM-DD 字符串")
+        target_date_str = target_date_raw.strip()
+        codes_list: list[str] = []
+        if "productCode" in body and body["productCode"] is not None:
+            if not isinstance(body["productCode"], str) or not body["productCode"].strip():
+                raise ErpReferenceApiError("productCode 无效")
+            codes_list.append(body["productCode"].strip())
+        if "productCodes" in body and body["productCodes"] is not None:
+            if not isinstance(body["productCodes"], list) or any(
+                not isinstance(c, str) or not c.strip() for c in body["productCodes"]
+            ):
+                raise ErpReferenceApiError("productCodes 必须是非空字符串数组")
+            codes_list.extend(c.strip() for c in body["productCodes"])
+        codes_list = list(dict.fromkeys(codes_list))
+        if not 1 <= len(codes_list) <= 1000:
+            raise ErpReferenceApiError("单次查询须提供 1 到 1000 个货品编码")
+
+        def _load_post_bulk() -> dict[str, object]:
+            resolved = get_effective_costs_bulk(codes_list, target_date_str)
+            costs = {
+                code: serialize_cost_version(resolved[code]) if code in resolved else None
+                for code in codes_list
+            }
+            out: dict[str, object] = {
+                "ok": True,
+                "targetDate": target_date_str,
+                "costs": costs,
+                "matchedCount": sum(1 for v in costs.values() if v is not None),
+            }
+            if len(codes_list) == 1:
+                out["item"] = costs[codes_list[0]]
+            if include_history:
+                if len(codes_list) > 50:
+                    raise ErpReferenceApiError("includeHistory 单次最多查询 50 个货品编码")
+                out["history"] = {code: list_cost_history(code) for code in codes_list}
+            return out
+
+        payload, revision = _consistent_read(_load_post_bulk)
+        return _json(payload, revision=revision)
+    except Exception as error:
+        return _error(error, "查询货品历史生效成本失败")
+
+
+@require_POST
+def cost_history_upsert(request: HttpRequest) -> JsonResponse:
+    try:
+        if getattr(settings, "DJANGO_PROCESS_ROLE", "development") == "erp_reference_reader":
+            raise ErpReferenceApiError("只读服务不处理历史成本写入", code="method_not_allowed", status=405)
+        principal = _principal(request, {"admin"})
+        body = _body(request)
+        single_allowed = {
+            "productCode",
+            "effectiveFrom",
+            "effectiveTo",
+            "unitCostCents",
+            "costCurrency",
+            "sourceKind",
+            "sourceRef",
+        }
+        is_batch = "items" in body
+        if is_batch:
+            if set(body) != {"items"} or not isinstance(body["items"], list) or not 1 <= len(body["items"]) <= 500:
+                raise ErpReferenceApiError("items 必须是 1 到 500 条历史成本记录的数组")
+            raw_items = body["items"]
+        else:
+            if not {"productCode", "effectiveFrom", "unitCostCents"}.issubset(body) or not set(body).issubset(single_allowed):
+                raise ErpReferenceApiError("历史成本写入字段无效")
+            raw_items = [body]
+
+        normalized_items: list[dict[str, object]] = []
+        for idx, item in enumerate(raw_items, 1):
+            if (
+                not isinstance(item, dict)
+                or not {"productCode", "effectiveFrom", "unitCostCents"}.issubset(item)
+                or not set(item).issubset(single_allowed)
+            ):
+                raise ErpReferenceApiError(f"第 {idx} 条历史成本记录字段无效")
+            if not isinstance(item["effectiveFrom"], str):
+                raise ErpReferenceApiError(f"第 {idx} 条 effectiveFrom 必须是 YYYY-MM-DD 字符串")
+            eff_to = item.get("effectiveTo")
+            if eff_to is not None and not isinstance(eff_to, str):
+                raise ErpReferenceApiError(f"第 {idx} 条 effectiveTo 必须是 YYYY-MM-DD 字符串或 null")
+            currency = item.get("costCurrency", "CNY")
+            source_kind = item.get("sourceKind", "manual_backfill")
+            source_ref = item.get("sourceRef", "")
+            if (
+                not isinstance(currency, str)
+                or not isinstance(source_kind, str)
+                or not isinstance(source_ref, str)
+            ):
+                raise ErpReferenceApiError(f"第 {idx} 条币种或来源字段类型无效")
+            normalized_items.append(
+                {
+                    "product_code": item["productCode"],
+                    "effective_from": item["effectiveFrom"],
+                    "effective_to": eff_to,
+                    "unit_cost_cents": item["unitCostCents"],
+                    "cost_currency": currency,
+                    "source_kind": source_kind,
+                    "source_ref": source_ref,
+                }
+            )
+
+        actor_email = principal.email.strip().lower()
+
+        def execute() -> tuple[dict[str, object], int]:
+            with transaction.atomic():
+                lock_active_authority()
+                serialized: list[dict[str, object]] = []
+                created_count = 0
+                updated_count = 0
+                for entry in normalized_items:
+                    row, created = upsert_cost_version(
+                        str(entry["product_code"]),
+                        str(entry["effective_from"]),
+                        entry["unit_cost_cents"],  # type: ignore[arg-type]
+                        cost_currency=str(entry["cost_currency"]),
+                        source_kind=str(entry["source_kind"]),
+                        source_ref=str(entry["source_ref"]),
+                        created_by=actor_email,
+                        effective_to=str(entry["effective_to"]) if entry["effective_to"] is not None else None,
+                    )
+                    if created:
+                        created_count += 1
+                    else:
+                        updated_count += 1
+                    serialized.append(serialize_cost_version(row))
+            res_payload: dict[str, object] = {
+                "ok": True,
+                "createdCount": created_count,
+                "updatedCount": updated_count,
+                "items": serialized,
+            }
+            if not is_batch:
+                res_payload["item"] = serialized[0]
+                res_payload["created"] = created_count == 1
+            return res_payload, 201 if created_count > 0 else 200
+
+        return _replay_write(request, principal, execute)
+    except Exception as error:
+        return _error(error, "写入货品历史生效成本失败")

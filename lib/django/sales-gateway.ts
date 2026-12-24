@@ -657,14 +657,20 @@ export async function createMarketGatewayAuthHeaders(
   input: SalesGatewaySignatureInput,
 ): Promise<Headers> {
   const method = input.method.toUpperCase();
-  const optionsRead = method === "GET" && (input.path === "/api/market/analysis-options"
-    || input.path === "/api/market/analysis-records/continuation");
-  if ((!optionsRead && method !== "POST") || !input.path.startsWith("/api/market/")) {
+  const allowedGetRead = method === "GET" && (
+    input.path === "/api/market/analysis-options"
+    || input.path === "/api/market/analysis-records/continuation"
+    || input.path === "/api/market/benchmark-groups"
+    || input.path === "/api/market/monthly-coverage"
+  );
+  const allowedBenchmarkWrite = (method === "PATCH" || method === "DELETE")
+    && input.path === "/api/market/benchmark-groups";
+  if ((!allowedGetRead && !allowedBenchmarkWrite && method !== "POST") || !input.path.startsWith("/api/market/")) {
     throw marketConfigurationUnavailable();
   }
   const bodySha256 = input.bodySha256?.trim().toLowerCase() ?? "";
   if (!/^[a-f0-9]{64}$/.test(bodySha256)) throw marketConfigurationUnavailable();
-  if (optionsRead && bodySha256 !== EMPTY_SHA256) throw marketConfigurationUnavailable();
+  if (allowedGetRead && bodySha256 !== EMPTY_SHA256) throw marketConfigurationUnavailable();
   if (!Number.isSafeInteger(input.timestamp) || input.timestamp <= 0) {
     throw marketConfigurationUnavailable();
   }

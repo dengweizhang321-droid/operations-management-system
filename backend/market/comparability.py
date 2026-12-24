@@ -124,6 +124,37 @@ def _slot(b: Board, start: date, monthly: bool, kind: str) -> tuple[int, tuple[A
     return 0, ((s.year - start.year, s.month, s.day), (e.year - start.year, e.month, e.day))
 
 
+def _full_month_daily_groups(
+    boards: Sequence[Board],
+    owners: Mapping[str, str],
+    anchor: date,
+) -> dict[tuple[str, int, str, str], dict[str, list[Board]]]:
+    """Identify (owner, month_offset, scope, price_band_filter) -> {category: [Board...]}
+    where every calendar day of that (year, month) has a daily board."""
+    grouped: dict[tuple[str, int, str, str, str, int, int], list[Board]] = defaultdict(list)
+    for b in boards:
+        if b.source != "daily":
+            continue
+        owner = owners.get(b.category, b.category)
+        month_offset = (b.period_start.year - anchor.year) * 12 + b.period_start.month - anchor.month
+        grouped[
+            owner,
+            month_offset,
+            b.scope,
+            b.price_band_filter,
+            b.category,
+            b.period_start.year,
+            b.period_start.month,
+        ].append(b)
+    full: dict[tuple[str, int, str, str], dict[str, list[Board]]] = defaultdict(dict)
+    for (owner, month_offset, scope, band, cat, year, month), cat_boards in grouped.items():
+        expected_days = monthrange(year, month)[1]
+        present_days = {b.period_start.day for b in cat_boards}
+        if len(present_days) == expected_days and present_days == set(range(1, expected_days + 1)):
+            full[owner, month_offset, scope, band][cat] = cat_boards
+    return full
+
+
 def align(
     current: Iterable[Board],
     base: Iterable[Board],
@@ -133,23 +164,55 @@ def align(
     monthly: bool,
     kind: str,
     max_dropped: float,
+    *,
+    expected_days: int | None = None,
 ) -> dict[str, Any]:
     current_list = list(current)
     base_list = list(base)
+    keep: set[Board] = set()
+    prev: set[Board] = set()
+    excluded: dict[str, set[str]] = defaultdict(set)
+    full_month_matched_owners: set[str] = set()
+    consumed_cur: set[Board] = set()
+    consumed_base: set[Board] = set()
 
-    def index(boards: Sequence[Board], anchor: date) -> dict[tuple[Any, ...], dict[str, Board]]:
+    if monthly:
+        cur_full = _full_month_daily_groups(current_list, owners, start)
+        base_full = _full_month_daily_groups(base_list, owners, base_start)
+        for mkey in cur_full.keys() & base_full.keys():
+            a_cats, b_cats = cur_full[mkey], base_full[mkey]
+            if len(a_cats) == len(b_cats) == 1:
+                for b_list in a_cats.values():
+                    keep.update(b_list)
+                    consumed_cur.update(b_list)
+                for b_list in b_cats.values():
+                    prev.update(b_list)
+                    consumed_base.update(b_list)
+                full_month_matched_owners.add(mkey[0])
+            else:
+                common_names = a_cats.keys() & b_cats.keys()
+                for name in common_names:
+                    keep.update(a_cats[name])
+                    consumed_cur.update(a_cats[name])
+                    prev.update(b_cats[name])
+                    consumed_base.update(b_cats[name])
+                if common_names:
+                    full_month_matched_owners.add(mkey[0])
+                if a_cats.keys() != b_cats.keys():
+                    excluded["别名叠加不一致"].add(mkey[0])
+
+    def index(boards: Sequence[Board], anchor: date, skip: set[Board]) -> dict[tuple[Any, ...], dict[str, Board]]:
         result: dict[tuple[Any, ...], dict[str, Board]] = defaultdict(dict)
         for b in boards:
+            if b in skip:
+                continue
             month, dates = _slot(b, anchor, monthly, kind)
             owner = owners.get(b.category, b.category)
             key = (owner, month, b.source, dates, b.scope, b.price_band_filter)
             result[key][b.category] = b
         return result
 
-    left, right = index(current_list, start), index(base_list, base_start)
-    keep: set[Board] = set()
-    prev: set[Board] = set()
-    excluded: dict[str, set[str]] = defaultdict(set)
+    left, right = index(current_list, start, consumed_cur), index(base_list, base_start, consumed_base)
     for key in left.keys() & right.keys():
         a, b = left[key], right[key]
         if len(a) == len(b) == 1:
@@ -169,11 +232,44 @@ def align(
             if not missing:
                 break
             present = {k[:n] for k in other}
+            if n == 1:
+                present |= {(owner,) for owner in full_month_matched_owners}
             diff = {k for k in missing if k[:n] not in present}
             excluded[reason].update(k[0] for k in diff)
             missing -= diff
-    union = {k[0] for k in left} | {k[0] for k in right}
+
+    cur_owners = {owners.get(b.category, b.category) for b in current_list}
+    base_owners = {owners.get(b.category, b.category) for b in base_list}
+    union = cur_owners | base_owners
     common = {owners.get(b.category, b.category) for b in keep}
+
+    # Verify per-category slot/day coverage ratio so e.g. 1 day vs 30 days on a
+    # single category cannot pass simply because 0/1 categories were dropped.
+    cur_count_by_owner: dict[str, int] = defaultdict(int)
+    base_count_by_owner: dict[str, int] = defaultdict(int)
+    keep_count_by_owner: dict[str, int] = defaultdict(int)
+    prev_count_by_owner: dict[str, int] = defaultdict(int)
+    for b in current_list:
+        cur_count_by_owner[owners.get(b.category, b.category)] += 1
+    for b in base_list:
+        base_count_by_owner[owners.get(b.category, b.category)] += 1
+    for b in keep:
+        keep_count_by_owner[owners.get(b.category, b.category)] += 1
+    for b in prev:
+        prev_count_by_owner[owners.get(b.category, b.category)] += 1
+
+    leftover_owners = {k[0] for k in left} | {k[0] for k in right}
+    insufficient_coverage_owners: dict[str, tuple[int, int]] = {}
+    for owner in sorted(common):
+        if owner in full_month_matched_owners and owner not in leftover_owners:
+            continue
+        denom = max(cur_count_by_owner[owner], base_count_by_owner[owner], expected_days or 0)
+        aligned_count = min(keep_count_by_owner[owner], prev_count_by_owner[owner])
+        if denom > 0 and (denom - aligned_count) > max_dropped * denom:
+            insufficient_coverage_owners[owner] = (aligned_count, denom)
+            excluded["缺天不可比"].add(owner)
+
+    sufficient_common = common - set(insufficient_coverage_owners)
     reason: str | None = None
     if not base_list:
         reason = "对比期缺榜"
@@ -181,6 +277,9 @@ def align(
         reason = "两期无可比交集"
     elif len(union - common) > max_dropped * len(union):
         reason = f"排除类目超过 {max_dropped:.0%}"
+    elif len(union - sufficient_common) > max_dropped * len(union):
+        sample_aligned, sample_denom = next(iter(insufficient_coverage_owners.values()))
+        reason = f"有效覆盖天数不足（对齐 {sample_aligned}/{sample_denom} 天，缺天不可比）"
     return {
         "current": frozenset(keep),
         "base": frozenset(prev),
@@ -239,6 +338,7 @@ def check_period_comparability(
     monthly: bool = False,
     kind: str = "mom",
     max_dropped: float = 0.25,
+    expected_days: int | None = None,
     cur_totals: Mapping[str, Any] | None = None,
     base_totals: Mapping[str, Any] | None = None,
     keys: Sequence[str] = ("gmv_wan",),
@@ -260,5 +360,6 @@ def check_period_comparability(
         monthly,
         kind,
         max_dropped,
+        expected_days=expected_days,
     )
     return comparison(match, resolved_owners, kind, cur_totals, base_totals, keys)

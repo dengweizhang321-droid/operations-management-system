@@ -14,6 +14,10 @@ export const CUSTOMER_SERVICE_AUTO_ANALYSIS_PATH = "/api/customer-service/conver
 export const CUSTOMER_SERVICE_CONSUMER_PATH = "/api/customer-service/consumers/query";
 export const CUSTOMER_SERVICE_UPLOADS_PATH = "/api/customer-service/uploads";
 export const CUSTOMER_SERVICE_UPLOAD_CHUNK_PATH = "/api/customer-service/uploads/chunk";
+export const CUSTOMER_SERVICE_SETTINGS_PATH = "/api/customer-service/settings";
+export const CUSTOMER_SERVICE_AGENT_GROUPS_PATH = "/api/customer-service/agent-groups";
+export const CUSTOMER_SERVICE_EXCLUSIONS_PATH = "/api/customer-service/exclusions";
+export const CUSTOMER_SERVICE_INSIGHTS_PATH = "/api/customer-service/insights";
 
 const readerMethods = new Set([
   `GET ${CUSTOMER_SERVICE_IMPORTS_PATH}`,
@@ -21,6 +25,10 @@ const readerMethods = new Set([
   `GET ${CUSTOMER_SERVICE_AUTO_ANALYSIS_PATH}`,
   `POST ${CUSTOMER_SERVICE_SNAPSHOTS_PATH}`,
   `POST ${CUSTOMER_SERVICE_CONSUMER_PATH}`,
+  `GET ${CUSTOMER_SERVICE_SETTINGS_PATH}`,
+  `GET ${CUSTOMER_SERVICE_AGENT_GROUPS_PATH}`,
+  `GET ${CUSTOMER_SERVICE_EXCLUSIONS_PATH}`,
+  `GET ${CUSTOMER_SERVICE_INSIGHTS_PATH}`,
 ]);
 const writerMethods = new Set([
   `POST ${CUSTOMER_SERVICE_IMPORTS_PATH}`,
@@ -29,6 +37,13 @@ const writerMethods = new Set([
   `POST ${CUSTOMER_SERVICE_UPLOADS_PATH}`,
   `GET ${CUSTOMER_SERVICE_UPLOAD_CHUNK_PATH}`,
   `PUT ${CUSTOMER_SERVICE_UPLOAD_CHUNK_PATH}`,
+  `POST ${CUSTOMER_SERVICE_SETTINGS_PATH}`,
+  `PUT ${CUSTOMER_SERVICE_SETTINGS_PATH}`,
+  `POST ${CUSTOMER_SERVICE_AGENT_GROUPS_PATH}`,
+  `PUT ${CUSTOMER_SERVICE_AGENT_GROUPS_PATH}`,
+  `DELETE ${CUSTOMER_SERVICE_AGENT_GROUPS_PATH}`,
+  `POST ${CUSTOMER_SERVICE_EXCLUSIONS_PATH}`,
+  `DELETE ${CUSTOMER_SERVICE_EXCLUSIONS_PATH}`,
 ]);
 
 const encoder = new TextEncoder();

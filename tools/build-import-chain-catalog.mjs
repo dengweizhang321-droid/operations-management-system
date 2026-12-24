@@ -41,12 +41,12 @@ export async function buildImportChainCatalog() {
       humanRule: "会话或 Mac 钥匙串 登录失效（MANUAL_ACTION_LOGIN_REQUIRED）或导入结果未知（MANUAL_ACTION_IMPORT_RESULT_UNKNOWN）时立即暂停并钉钉通知，人工核对后重新排队。",
     },
     {
-      key: "jd_self_operated", backendChain: "jd_self_operated", label: "京东自营 · 入仓、采购、对账与企业购", platform: "京东", timeoutMinutes: 40,
-      modules: ["供应链库存-商品明细日报表（配送中心·全部纵版）", "VC 采购订单明细（非图书）", "VC 自营对账列表", "商智企业购商品明细"],
-      steps: ["校验供应商登录态与身份", "采集自营供应链库存与企业购明细", "导出 VC 采购订单明细与自营对账列表", "校验导入并回查精确批次"],
+      key: "jd_self_operated", backendChain: "jd_self_operated", label: "京东自营 · 入仓、采购、对账、企业购与商品主档", platform: "京东", timeoutMinutes: 40,
+      modules: ["供应链库存-商品明细日报表（配送中心·全部纵版）", "VC 采购订单明细（非图书）", "VC 自营对账列表", "商智企业购商品明细", "VC 自营商品主档"],
+      steps: ["校验供应商登录态与身份", "采集自营供应链库存与企业购明细", "导出 VC 采购订单明细、自营对账列表与商品主档", "校验导入并回查精确批次"],
       slotNote: "独立自营专用浏览器，归属 jd 浏览器组与所有京东链路串行执行",
-      scopeRule: "每日采集商智自营供应链库存、商智企业购商品明细、VC 采购订单明细（按单×SKU，近90天）与 VC 自营对账列表（按单据保留正负号，近365天），分别导入到「自营入仓监控」与「店铺分析 · 企业购」。",
-      resumeRule: "四类来源独立记账；某项失败不影响已验真来源，下轮重试仅补跑未完成来源。",
+      scopeRule: "每日采集商智自营供应链库存、商智企业购商品明细、VC 采购订单明细（按单×SKU，近90天）、VC 自营对账列表（按单据保留正负号，近365天）与 VC 自营商品主档快照，分别导入到「自营入仓监控」与「店铺分析 · 企业购」。",
+      resumeRule: "五类来源独立记账；某项失败不影响已验真来源，下轮重试仅补跑未完成来源。",
       humanRule: "登录态失效、验证码、凭据被拒、账号身份不符或任务不唯一时暂停并钉钉提醒，人工处理后在运行记录重新排队。",
     },
     {

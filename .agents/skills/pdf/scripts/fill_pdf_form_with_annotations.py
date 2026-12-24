@@ -3,11 +3,15 @@ import re
 import sys
 import unicodedata
 
-from pypdf import PdfReader, PdfWriter, Transformation
-from pypdf.annotations import FreeText
-from pypdf.generic import (
-    ArrayObject, DecodedStreamObject, DictionaryObject, FloatObject, NameObject, NumberObject, TextStringObject,
-)
+try:
+    from pypdf import PdfReader, PdfWriter, Transformation
+    from pypdf.annotations import FreeText
+    from pypdf.generic import (
+        ArrayObject, DecodedStreamObject, DictionaryObject, FloatObject, NameObject, NumberObject, TextStringObject,
+    )
+except ImportError:
+    sys.stderr.write("Error: host-only dependency 'pypdf' is not installed in this container environment.\n")
+    sys.exit(2)
 
 
 

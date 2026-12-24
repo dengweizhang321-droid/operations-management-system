@@ -110,7 +110,48 @@ class ComparabilityUnitTests(SimpleTestCase):
         self.assertEqual(len(cfg["categories"]), 7)
         self.assertEqual(cfg["scope"], "pop")
         self.assertEqual(cfg["scopes"], ["pop", "self"])
+        self.assertEqual(cfg["selfMaxLookbackDays"], 30)
         self.assertEqual(cfg["monthlyWholeBoardDays"], [2, 3, 4, 5])
+
+    def test_single_category_1_day_vs_30_days_is_not_comparable_and_full_months_30_vs_31_are_comparable(self) -> None:
+        owners = {"商用洗碗机": "商用洗碗机"}
+        cur_one = [Board("商用洗碗机", date(2026, 11, 1), date(2026, 11, 1), False, "pop", "全部")]
+        base_thirty = [
+            Board("商用洗碗机", date(2026, 10, day), date(2026, 10, day), False, "pop", "全部")
+            for day in range(2, 32)
+        ]
+        m = align(cur_one, base_thirty, owners, date(2026, 11, 1), date(2026, 10, 2), monthly=False, kind="mom", max_dropped=0.25)
+        res = comparison(m, owners, "mom", {"gmv_wan": 1.0}, {"gmv_wan": 1.0}, ("gmv_wan",))
+        self.assertFalse(res["comparable"])
+        self.assertIn("缺天不可比", res["reason"])
+        self.assertIn("缺天不可比", res["note"])
+
+        # Monthly daily_sum comparing full 30-day November vs full 31-day October must be comparable without dropping day 31
+        nov_full = [
+            Board("商用净水设备", date(2026, 11, day), date(2026, 11, day), False, "pop", "全部")
+            for day in range(1, 31)
+        ]
+        oct_full = [
+            Board("商用净水设备", date(2026, 10, day), date(2026, 10, day), False, "pop", "全部")
+            for day in range(1, 32)
+        ]
+        m_full = align(
+            nov_full,
+            oct_full,
+            {"商用净水设备": "商用净水设备"},
+            date(2026, 11, 1),
+            date(2026, 10, 1),
+            monthly=True,
+            kind="mom",
+            max_dropped=0.25,
+        )
+        res_full = comparison(
+            m_full, {"商用净水设备": "商用净水设备"}, "mom", {"gmv_wan": 300.0}, {"gmv_wan": 310.0}, ("gmv_wan",)
+        )
+        self.assertTrue(res_full["comparable"])
+        self.assertEqual(res_full["excluded"], {})
+        self.assertEqual(len(m_full["current"]), 30)
+        self.assertEqual(len(m_full["base"]), 31)
 
 
 class MarketSourceSelectionAndAnalysisComparabilityTests(TestCase):
@@ -209,3 +250,50 @@ class MarketSourceSelectionAndAnalysisComparabilityTests(TestCase):
                 [cur_entry], [self_entry], start="2026-09-01", base_start="2026-08-31", monthly=False
             )["comparable"]
         )
+
+    def test_analysis_read_page_clips_comparison_totals_to_aligned_window_and_flags_1_vs_30_days(self) -> None:
+        # Current 30-day window (2026-11-01..2026-11-30) has ONLY 1 covered day (1,000,000 cents = 1.00 万元)
+        self._seed("商用炒菜机", "pop", "2026-11-01", "2026-11-01", gmv_low=1_000_000, gmv_high=1_200_000)
+        # Previous 30-day window (2026-10-02..2026-10-31) has ALL 30 days (1,000,000 cents each = 30.00 万元 unclipped)
+        for day in range(2, 32):
+            d = f"2026-10-{day:02d}"
+            self._seed("商用炒菜机", "pop", d, d, gmv_low=1_000_000, gmv_high=1_200_000)
+
+        page = read_page(
+            self.admin,
+            {
+                "operation": "analysis_records",
+                "platform": "京东",
+                "category": "商用炒菜机",
+                "scope": "pop",
+                "priceBandFilter": "全部",
+                "rankingDimension": "SKU",
+                "startDate": "2026-11-01",
+                "endDate": "2026-11-30",
+                "window": "current",
+            },
+        )
+        cmp_info = page["comparability"]
+        self.assertFalse(cmp_info["comparable"])
+        self.assertIn("缺天不可比", cmp_info["reason"])
+        # Aligned intersection is 1 day (2026-11-01 vs 2026-10-02): base gmv_wan must be 1.0, NEVER unclipped 30.0!
+        self.assertAlmostEqual(cmp_info["current"]["gmv_wan"], 1.0)
+        self.assertAlmostEqual(cmp_info["base"]["gmv_wan"], 1.0)
+
+        # Full 30-day Nov vs full 31-day Oct via resolve_comparable_month_sources
+        for day in range(1, 31):
+            self._seed("商用切菜机", "pop", f"2026-11-{day:02d}", f"2026-11-{day:02d}")
+        for day in range(1, 32):
+            self._seed("商用切菜机", "pop", f"2026-10-{day:02d}", f"2026-10-{day:02d}")
+        month_cmp = resolve_comparable_month_sources(
+            ["商用切菜机"],
+            "pop",
+            "SKU",
+            "2026-11",
+            "2026-10",
+            kind="mom",
+            cur_totals={"gmv_wan": 30.0},
+            base_totals={"gmv_wan": 31.0},
+        )
+        self.assertTrue(month_cmp["comparable"])
+        self.assertEqual(month_cmp["excluded"], {})

@@ -30,11 +30,20 @@ DINGTALK_REQUEST_BUDGET_SECONDS = 360
 DINGTALK_MAX_ACTIVE_QUEUE = 48
 _SUPPORTED_MSGTYPES = frozenset({"text", "audio", "picture", "file", "richText"})
 _CONFIRM_CMD_RE = re.compile(r"^(?:确认|同意|执行)\s*#?([23456789A-HJ-NP-Z]{4,6})$", re.I)
-_CANCEL_CMD_RE = re.compile(r"^(?:取消|驳回|拒绝)\s*#?([23456789A-HJ-NP-Z]{4,6})$", re.I)
+_CANCEL_CMD_RE = re.compile(r"^(?:取消|驳回|拒绝)\s*#?([23456789A-HJ-NP-Z]{4,6})(?:\s+.*)?$", re.I)
+_LEADING_BOT_MENTION_RE = re.compile(r"^(?:[\s\u2005\u00a0]*[@＠]志高助手[\s\u2005\u00a0]*|[\s\u2005\u00a0]*[@＠][^\s@＠\u2005\u00a0]+[\s\u2005\u00a0]+)+")
+_TRAILING_BOT_MENTION_RE = re.compile(r"(?:[\s\u2005\u00a0]+[@＠][^\s@＠\u2005\u00a0]+[\s\u2005\u00a0]*)+$")
+
+
+def _strip_at_mentions(prompt: str) -> str:
+    cleaned = (prompt or "").replace("\u2005", " ").replace("\u00a0", " ").strip()
+    cleaned = _LEADING_BOT_MENTION_RE.sub("", cleaned).strip()
+    cleaned = _TRAILING_BOT_MENTION_RE.sub("", cleaned).strip()
+    return cleaned
 
 
 def _is_confirm_shortcut(prompt: str) -> bool:
-    stripped = (prompt or "").strip()
+    stripped = _strip_at_mentions(prompt)
     return bool(_CONFIRM_CMD_RE.match(stripped) or _CANCEL_CMD_RE.match(stripped))
 
 
@@ -314,51 +323,100 @@ def _load_inbound_attachments(config, attachments_json: str, media_downloader) -
     return images, documents
 
 
-def _handle_confirm_shortcut(prompt: str, principal, config_reader) -> tuple[str, list[dict]] | None:
-    """Handle in-DingTalk `确认 XXXX` / `取消 XXXX` commands directly for L1 unscoped admin."""
-    stripped = (prompt or "").strip()
+def _handle_confirm_shortcut(
+    prompt: str,
+    principal,
+    config_reader,
+    *,
+    session=None,
+) -> tuple[str, list[dict]] | None:
+    """Handle in-DingTalk `确认 XXXX` / `取消 XXXX` (including `@志高助手 确认 XXXX` in groups)
+    with exact per-draft RBAC enforcement via `action_drafts`."""
+    stripped = _strip_at_mentions(prompt)
     m_confirm = _CONFIRM_CMD_RE.match(stripped)
     m_cancel = _CANCEL_CMD_RE.match(stripped)
     if not m_confirm and not m_cancel:
         return None
-    if principal.role != "admin" or principal.scope is not None:
-        return "仅 L1 超级管理员可在钉钉内确认或取消系统与写操作草稿。", []
+    if principal.role not in {"operator", "admin"} or principal.scope is not None:
+        return "仅无数据范围限制的管理员或运营人员可在钉钉内确认或取消系统与业务操作草稿。", []
 
+    conv_type = str(getattr(session, "conversation_type", "") or "")
+    conv_id = str(getattr(session, "external_conversation_id", "") or "")
     from . import action_drafts
     if m_confirm:
         code = m_confirm.group(1).upper()
         try:
-            res = action_drafts.confirm_by_code(code, principal, config_reader=config_reader)
+            res = action_drafts.confirm_by_code(
+                code,
+                principal,
+                config_reader=config_reader,
+                conversation_type=conv_type,
+                conversation_id=conv_id,
+            )
             item = res["item"]
             deliveries = []
+            seen_file_ids: set[str] = set()
+            for pre_saved in res.get("deliveries") or []:
+                if isinstance(pre_saved, dict) and pre_saved.get("fileId") and pre_saved["fileId"] not in seen_file_ids:
+                    seen_file_ids.add(str(pre_saved["fileId"]))
+                    deliveries.append({
+                        "source": "generated_file",
+                        "fileId": pre_saved["fileId"],
+                        "fileName": pre_saved.get("fileName") or "attachment.xlsx",
+                        "kind": pre_saved.get("kind") or "file",
+                    })
             if res.get("delivery"):
                 dlv = res["delivery"]
-                raw_dlv = base64.b64decode(dlv["contentBase64"])
-                stored = action_drafts.save_generated_file(
-                    {
-                        "fileName": dlv["fileName"],
-                        "format": "png" if dlv.get("kind") == "image" else dlv["fileName"].rsplit(".", 1)[-1].lower(),
-                        "mimeType": dlv.get("mimeType", "image/png"),
-                        "contentBase64": dlv["contentBase64"],
-                        "sha256": hashlib.sha256(raw_dlv).hexdigest(),
-                    },
-                    principal.email,
-                )
-                deliveries.append({
-                    "source": "generated_file",
-                    "fileId": stored["fileId"],
-                    "fileName": stored["fileName"],
-                    "kind": stored["kind"],
-                })
+                if dlv.get("fileId") and dlv["fileId"] not in seen_file_ids:
+                    seen_file_ids.add(str(dlv["fileId"]))
+                    deliveries.append({
+                        "source": "generated_file",
+                        "fileId": dlv["fileId"],
+                        "fileName": dlv.get("fileName") or "attachment",
+                        "kind": dlv.get("kind") or "file",
+                    })
+                elif dlv.get("contentBase64"):
+                    raw_dlv = base64.b64decode(dlv["contentBase64"])
+                    stored = action_drafts.save_generated_file(
+                        {
+                            "fileName": dlv["fileName"],
+                            "format": "png" if dlv.get("kind") == "image" else dlv["fileName"].rsplit(".", 1)[-1].lower(),
+                            "mimeType": dlv.get("mimeType", "image/png"),
+                            "contentBase64": dlv["contentBase64"],
+                            "sha256": hashlib.sha256(raw_dlv).hexdigest(),
+                        },
+                        principal.email,
+                    )
+                    deliveries.append({
+                        "source": "generated_file",
+                        "fileId": stored["fileId"],
+                        "fileName": stored["fileName"],
+                        "kind": stored["kind"],
+                    })
             status_note = "（已执行过，幂等返回原回执）" if res.get("replayed") else ""
-            reply = f"已确认并执行【{item['title']}】（确认码 {code}）{status_note}。\n动作类型：{item['actionKind']}；执行状态：{item['status']}。"
+            attach_note = (
+                f"\n已随消息附上生成文件：{', '.join(d['fileName'] for d in deliveries)}。"
+                if deliveries
+                else ""
+            )
+            reply = (
+                f"已确认并执行【{item['title']}】（确认码 {code}）{status_note}。\n"
+                f"动作类型：{item['actionKind']}；执行状态：{item['status']}；确认人：{principal.email}。{attach_note}"
+            )
             return reply, deliveries
         except AiError as err:
             return f"确认码 {code} 执行未完成：{err}", []
 
     code = m_cancel.group(1).upper()
     try:
-        res = action_drafts.reject_by_code(code, principal, reason="管理员在钉钉内回复取消")
+        res = action_drafts.reject_by_code(
+            code,
+            principal,
+            reason=f"{principal.email} 在钉钉内回复取消",
+            config_reader=config_reader,
+            conversation_type=conv_type,
+            conversation_id=conv_id,
+        )
         item = res["item"]
         return f"已取消待确认草稿【{item['title']}】（确认码 {code}），未执行任何外部或系统写入。", []
     except AiError as err:
@@ -380,7 +438,7 @@ def _pending_drafts_footer(owner_email: str, since_dt) -> str:
     for d in drafts:
         code = d.confirm_code or d.id[-6:]
         lines.append(f"- {d.title}（确认码：{code}）")
-        lines.append(f"  回复「确认 {code}」立即执行，回复「取消 {code}」驳回。")
+        lines.append(f"  群内请回复「@志高助手 确认 {code}」（私聊直接回复「确认 {code}」）；取消请回复「@志高助手 取消 {code}」。")
     return "\n".join(lines)
 
 
@@ -468,7 +526,7 @@ def _step_authorized(
     markdown_sender=None,
 ):
     if row.status == "running":
-        shortcut_res = _handle_confirm_shortcut(row.prompt, principal, config_reader)
+        shortcut_res = _handle_confirm_shortcut(row.prompt, principal, config_reader, session=session)
         if shortcut_res is not None:
             reply_text, deliveries = shortcut_res
             formatted_reply, final_deliveries = _format_and_render_reply(reply_text, principal, deliveries)
@@ -530,7 +588,7 @@ def _step_authorized(
             )
         check()
         reply_full = answer["reply"]
-        if principal.role == "admin" and principal.scope is None:
+        if principal.role in {"admin", "operator"} and principal.scope is None:
             reply_full += _pending_drafts_footer(principal.email, turn_started)
         deliveries = answer.get("deliveries") or []
         formatted_reply, final_deliveries = _format_and_render_reply(reply_full, principal, deliveries)

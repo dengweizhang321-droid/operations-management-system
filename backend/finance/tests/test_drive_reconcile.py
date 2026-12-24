@@ -209,7 +209,13 @@ class DwsBridgeDriveTests(TestCase):
                         b"Content-Length: abc\r\n"
                         b"Connection: close\r\n\r\n"
                     )
-                    raw_http = sock.recv(4096).decode("utf-8", errors="replace")
+                    chunks: list[bytes] = []
+                    while True:
+                        chunk = sock.recv(4096)
+                        if not chunk:
+                            break
+                        chunks.append(chunk)
+                    raw_http = b"".join(chunks).decode("utf-8", errors="replace")
                 self.assertIn("400", raw_http.splitlines()[0])
                 self.assertIn("invalid_content_length", raw_http)
 
@@ -227,6 +233,78 @@ class DwsBridgeDriveTests(TestCase):
                 with self.assertRaises(urllib.error.HTTPError) as auth_err:
                     urllib.request.urlopen(bad_req, timeout=5)
                 self.assertEqual(auth_err.exception.code, 403)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_bridge_drive_upload_and_profile_injection(self) -> None:
+        import urllib.error
+        import urllib.request
+
+        bridge = _load_bridge_module()
+        bridge.SECRET = BRIDGE_TEST_SECRET
+        seen_cmds: list[list[str]] = []
+
+        def fake_subprocess_run(cmd, **_kwargs):
+            seen_cmds.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"ok": True, "nodeId": "uploaded-1"}), stderr="")
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), bridge.BridgeHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with (
+                patch.dict("os.environ", {"TERUISI_DWS_PROFILE": "corp-main"}),
+                patch.object(bridge.subprocess, "run", side_effect=fake_subprocess_run),
+            ):
+                def _post_upload(payload: dict):
+                    body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+                    ts = str(int(time.time()))
+                    sig = hmac.new(
+                        BRIDGE_TEST_SECRET.encode("utf-8"),
+                        ts.encode("utf-8") + b"\n" + body,
+                        hashlib.sha256,
+                    ).hexdigest()
+                    req = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/drive/upload",
+                        data=body,
+                        method="POST",
+                        headers={
+                            "Content-Type": "application/json",
+                            "X-Teruisi-Timestamp": ts,
+                            "X-Teruisi-Signature": sig,
+                        },
+                    )
+                    return urllib.request.urlopen(req, timeout=5)
+
+                raw_png = b"\x89PNG\r\n\x1a\nhello"
+                with _post_upload({
+                    "fileName": "report.png",
+                    "folderId": "fld-target-1",
+                    "contentBase64": base64.b64encode(raw_png).decode("ascii"),
+                }) as resp:
+                    self.assertEqual(resp.status, 200)
+                    parsed = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(parsed["ok"])
+                self.assertEqual(parsed["folderId"], "fld-target-1")
+                self.assertEqual(parsed["result"]["nodeId"], "uploaded-1")
+                self.assertEqual(len(seen_cmds), 1)
+                cmd = seen_cmds[0]
+                self.assertEqual(cmd[1:3], ["drive", "upload"])
+                self.assertIn("--folder", cmd)
+                self.assertEqual(cmd[cmd.index("--folder") + 1], "fld-target-1")
+                self.assertIn("--profile", cmd)
+                self.assertEqual(cmd[cmd.index("--profile") + 1], "corp-main")
+
+                # Invalid folderId rejected with 422
+                with self.assertRaises(urllib.error.HTTPError) as bad_folder:
+                    _post_upload({
+                        "fileName": "report.png",
+                        "folderId": "--evil",
+                        "contentBase64": base64.b64encode(raw_png).decode("ascii"),
+                    })
+                self.assertEqual(bad_folder.exception.code, 422)
         finally:
             server.shutdown()
             server.server_close()
@@ -663,19 +741,24 @@ class FinanceDriveIngestAndReconcileTests(TestCase):
 
         def fake_http(base_url, path, *, method="POST", query="", payload=None, timeout=10.0):
             calls.append((base_url, path, query))
-            if path == "/api/ai/dataset-records":
+            if path == "/api/sales/consumers/query":
+                assert payload is not None and payload.get("operation") == "finance_shop_monthly"
                 return {
-                    "rows": [
-                        {
-                            "business_date": "2026-08-10",
-                            "platform_key": "京东",
-                            "shop_key": "自营旗舰店",
-                            "business_type": "正常销售",
-                            "allocated_amount_cents": 500_000,
-                        }
-                    ],
-                    "hasMore": False,
-                    "nextCursor": None,
+                    "data": {
+                        "rows": [
+                            {
+                                "month": "2026-08",
+                                "platform": "京东",
+                                "shopName": "自营旗舰店",
+                                "channel": "京东自营",
+                                "shippedAmountCents": 500_000,
+                                "exchangeAmountCents": 0,
+                                "singleReturnCents": 0,
+                                "netSalesCents": 500_000,
+                            }
+                        ],
+                        "truncated": False,
+                    }
                 }
             if "operation=reconciliation" in query:
                 return {"data": {"items": [{"docCode": "HTTP-R1", "bizDate": "2026-08-01", "deductionMonth": "2026-08", "rootType": "返利", "amountCents": -1000}], "total": 1}}
@@ -690,8 +773,18 @@ class FinanceDriveIngestAndReconcileTests(TestCase):
         self.assertEqual(sales_rows[0]["shippedAmountCents"], 500_000)  # type: ignore[index]
         self.assertEqual(len(recon_rows), 1)
         self.assertEqual(recon_rows[0]["docCode"], "HTTP-R1")
-        self.assertTrue(any(p == "/api/ai/dataset-records" for _, p, _ in calls))
+        self.assertTrue(any(p == "/api/sales/consumers/query" for _, p, _ in calls))
         self.assertTrue(any(p == "/api/inventory/jd-self-operated" for _, p, _ in calls))
+
+        # Truncated finance_shop_monthly payload fails closed with 503
+        with self.settings(DJANGO_PROCESS_ROLE="finance_writer"), patch.object(
+            reconcile_service,
+            "_internal_hmac_get_or_post",
+            return_value={"data": {"rows": [], "truncated": True}},
+        ):
+            with self.assertRaises(FinanceApiError) as trunc_err:
+                reconcile_service._try_load_sales_shop_rows(["2026-08"])
+            self.assertEqual(trunc_err.exception.status, 503)
 
     @patch.dict("os.environ", {"TERUISI_DJANGO_INTERNAL_SECRET": TEST_SECRET})
     def test_shipping_rate_confirm_access_control_and_sales_order_line_diff(self) -> None:
@@ -766,3 +859,51 @@ class FinanceDriveIngestAndReconcileTests(TestCase):
         self.assertEqual(flagship["diffCents"], 0)
         self.assertEqual(flagship["status"], "匹配")
         self.assertEqual(SalesOrderLine.objects.count(), 3)
+
+    def test_legacy_xls_rejection_and_store_alias_normalization(self) -> None:
+        from finance.import_service import import_finance_payload
+
+        # 1. Legacy .xls dry-run gives explicit xlsx conversion hint
+        ole2_bytes = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\x00" * 64
+        with patch.dict("sys.modules", {"xlrd": None}):
+            dry_xls = dry_run_workbook_bytes(ole2_bytes, file_name="2026年8月财报.xls")
+        self.assertFalse(dry_xls["valid"])
+        self.assertEqual(dry_xls["errors"][0]["code"], "LEGACY_XLS_FORMAT_UNSUPPORTED")
+        self.assertIn("另存为 .xlsx", dry_xls["errors"][0]["message"])
+
+        # 2. poll_drive_folder skips duplicate .xls when matching .xlsx exists, rejects standalone .xls
+        fin_xlsx = _make_monthly_finance_xlsx(month_sheet="26.8", valid=True)
+        client = self._mock_bridge_for_files(
+            {
+                "n-xlsx": ("2026年8月财报.xlsx", fin_xlsx),
+                "n-xls-dup": ("2026年8月财报.xls", ole2_bytes),
+                "n-xls-only": ("旧版补充表.xls", ole2_bytes),
+            }
+        )
+        poll_res = poll_drive_folder({"folderId": "folder-fin"}, bridge=client)
+        self.assertEqual(poll_res["skippedDuplicateXlsCount"], 1)
+        self.assertEqual(poll_res["candidateCount"], 1)
+        self.assertEqual(poll_res["rejectedCount"], 1)
+        self.assertEqual(poll_res["rejectedFiles"][0]["errors"][0]["code"], "LEGACY_XLS_FORMAT_UNSUPPORTED")
+
+        # 3. Short finance store names normalize to Jackyun standard full names
+        dry_fin = dry_run_workbook_bytes(fin_xlsx, file_name="2026年8月财报.xlsx")
+        import_finance_payload(dry_fin["normalizedPayload"], "admin@example.test")
+        alias_wb = generate_finance_vs_erp_diff_workbook(
+            ["2026-08"],
+            erp_shop_rows=[
+                {
+                    "month": "2026-08",
+                    "platform": "京东",
+                    "shopName": "京东-志高商用厨电旗舰店",
+                    "shippedAmountCents": 10_200_000,
+                    "exchangeAmountCents": 0,
+                    "singleReturnCents": 400_000,
+                }
+            ],
+        )
+        pop_row = next(r for r in alias_wb["rows"] if r["shopName"] == "商用厨电店")
+        self.assertEqual(pop_row["erpShopName"], "京东-志高商用厨电旗舰店")
+        # 10,200,000 - 300,000 (kingdee rebate) - 400,000 (return) == 9,500,000 (reported net) -> diff 0
+        self.assertEqual(pop_row["diffCents"], 0)
+        self.assertEqual(pop_row["status"], "匹配")

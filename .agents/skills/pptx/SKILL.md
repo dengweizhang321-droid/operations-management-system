@@ -9,8 +9,12 @@ metadata:
 ---
 
 # TERUISI Agent 环境（优先于下方通用说明）
-基于 Anthropic 技能改编，见 NOTICE。交付前参考可用的 deliverable-spec，保留原件，另存成品。下文脚本路径相对本技能目录。先核实依赖，不假设有 npm 包、额外 Python 库或 LibreOffice Writer/Impress，不修改系统环境。无渲染能力时明确仅完成结构核验；缺必要工具时说明限制，不虚报成功。
-首选 python-pptx 的 Presentation，按模板版心和占位符生成可编辑文本、表格和图表。回读检查页数、标题、备注与图表数据，计算形状边界检查越界，排查意外重叠与长文本溢出。
+基于 Anthropic 技能改编，见 NOTICE。交付前参考可用的 deliverable-spec，保留原件，另存成品。下文脚本路径相对本技能目录。
+
+> **运行环境边界（最高优先级，覆盖下方英文原作中的“已预装”表述）**：
+> - **AI 沙箱容器环境未预装** `pptxgenjs`、`jszip`、`react-icons`/`react`/`sharp`、`python-pptx`、`lxml`、LibreOffice（`soffice`）或 `pdftoppm`（Poppler）。容器内严禁执行 `npm install` / `pip install`。
+> - **容器与纯 Python 标准库环境直接可用**：使用 Python 标准库 `zipfile` + `xml.etree.ElementTree`（或 `defusedxml`，对应 `scripts/add_slide.py`、`scripts/clean.py`）解包修改或构建 `.pptx` OOXML（`ppt/slides/slideN.xml`），或交付离线自包含 16:9 演示 HTML；无视觉渲染器时如实注明“仅完成 OOXML 结构核验，未执行幻灯片转图视觉渲染”。
+> - **仅限已装对应依赖的宿主机环境可用**：`pptxgenjs` 与 `scripts/apply_theme.js`（依赖 `jszip`）、`scripts/slide_text.py`（依赖 `python-pptx`）、`scripts/office/validate.py`（依赖 `lxml`）、`scripts/office/soffice.py` 与 `scripts/thumbnail.py`（依赖 LibreOffice `soffice` + Poppler `pdftoppm`）。
 
 
 # PPTX creation, editing, and analysis
@@ -39,9 +43,9 @@ Paths are relative to this skill's directory. Everything else is plain Python, `
 | `scripts/office/validate.py deck.pptx [--original src.pptx]` | Schema, relationship, content-type, chart and slide checks; each failure names its fix. Pass `--original` for any template-derived deck — it baselines the schema checks against the template, so the template's own XSD errors don't read as yours |
 | `scripts/office/soffice.py --headless --convert-to pdf deck.pptx` | LibreOffice wrapper — bare `soffice` hangs in this sandbox |
 
-## Creating with pptxgenjs — gotchas
+## Creating with pptxgenjs — gotchas (Host-Only; NOT preinstalled in AI container)
 
-`pptxgenjs` is preinstalled — do not run `npm install` first; write the script and `require('pptxgenjs')` directly. Only if that require fails: `npm install pptxgenjs`. The model knows the API; these are the footguns:
+`pptxgenjs` is **NOT preinstalled in AI sandbox containers** (inside containers use pure Python `zipfile` + OOXML XML or self-contained presentation HTML; never run `npm install` in containers). On a host environment where `pptxgenjs` is already installed, these are the footguns:
 
 - **Set `pres.layout` before adding slides.** The default canvas is `LAYOUT_16x9` = **10" × 5.625"**, not 13.3" wide. Coordinates past the edge are written, not clamped — the shape just isn't on the slide. (`LAYOUT_WIDE` is 13.3" × 7.5".)
 - **Hex colors: never `#`, never 8 digits.** `color: "FF0000"`. Both `"#FF0000"` and alpha baked into the hex (`"00000020"`) **corrupt the file**. For translucency: `transparency: 0-100` on fills and images, `opacity: 0.0-1.0` on shadows — each is silently ignored on the other.
@@ -61,7 +65,7 @@ Paths are relative to this skill's directory. Everything else is plain Python, `
 - **A combo series using `secondaryValAxis`/`secondaryCatAxis` needs both `valAxes` and `catAxes` on the chart options, two entries each.** Without them pptxgenjs writes axis *ids* it never declares, and PowerPoint **discards that chart** and reports the file as corrupt. Supplying only `valAxes` is not enough.
 - **After `writeFile()`, run `python scripts/office/validate.py deck.pptx`.** It reports many of the chart and slide-XML faults PowerPoint refuses or repairs, the two above among them, and names the fix for each. Fix them in your generator, not by hand-editing the packed XML.
 - **Never reorder the children of `<p:presentation>`.** pptxgenjs writes `<p:notesMasterIdLst>` right after `<p:sldIdLst>` and points both masters at one theme part. PowerPoint reads that happily — move the element and the same deck becomes unopenable.
-- **Icons:** render `react-icons` to SVG (`ReactDOMServer.renderToStaticMarkup`), rasterize with `sharp` at ≥256px, and insert via `addImage({ data: "image/png;base64," + buf.toString("base64") })` — the `image/png;base64,` prefix is required (`react-icons`, `react`, `react-dom`, and `sharp` are preinstalled — `npm install react-icons react react-dom sharp` only if a require fails).
+- **Icons (host-only when `react-icons` + `sharp` exist):** render `react-icons` to SVG (`ReactDOMServer.renderToStaticMarkup`), rasterize with `sharp` at ≥256px, and insert via `addImage({ data: "image/png;base64," + buf.toString("base64") })` — the `image/png;base64,` prefix is required (`react-icons`, `react`, `react-dom`, and `sharp` are NOT preinstalled in AI containers).
 - **`defineSlideMaster()` creates a slide *layout*, not a master** — one `slideLayoutN.xml` per call, under a single master you cannot change. Call them layouts when talking to the user.
 - **`pres.company` and a `defineSlideMaster()` `title` are written into the XML unescaped** — an `&` in either (`"Harrow & Sons"`) leaves `docProps/app.xml` or the layout unparseable, and `validate.py` fails. Write `&amp;` there, and in the matching `masterName`. `title`, `subject`, `author`, section titles, `objectName`, notes and slide text are escaped for you.
 
@@ -276,6 +280,7 @@ ls -1 "$PWD"/slide-*.jpg
 
 **After fixes, rerun all four commands above** — the PDF must be regenerated from the edited `.pptx` before `pdftoppm` can reflect your changes.
 
-## Dependencies
+## Host-Only Optional Dependencies (NOT preinstalled in AI container)
 
-`pptxgenjs` (npm, preinstalled — install only if `require('pptxgenjs')` fails) · `python-pptx`, `Pillow`, `defusedxml`, `lxml` (pip — slide_text, thumbnail, clean, validate) · LibreOffice (`soffice`, auto-configured for sandboxed environments via `scripts/office/soffice.py`) · `pdftoppm` (Poppler)
+- Pure Python container baseline: Python stdlib (`zipfile`, `xml.etree.ElementTree`), plus `defusedxml` / `Pillow` where present (`add_slide.py`, `clean.py`).
+- Host-only optional tools: `pptxgenjs` & `jszip` (`apply_theme.js`) · `python-pptx` (`slide_text.py`) · `lxml` (`validate.py`) · LibreOffice (`soffice.py`) · `pdftoppm` (`thumbnail.py`).

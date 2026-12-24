@@ -824,6 +824,48 @@ def _parse_shipping_rate_sheet(
     }
 
 
+_OLE2_BIFF_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+
+
+def _is_legacy_xls(raw: bytes, file_name: str) -> bool:
+    lower_name = (file_name or "").strip().lower()
+    if raw.startswith(_OLE2_BIFF_MAGIC):
+        return True
+    if lower_name.endswith(".xls") and not lower_name.endswith(".xlsx") and not raw.startswith(b"PK\x03\x04"):
+        return True
+    return False
+
+
+def _try_read_legacy_xls_sheets(raw: bytes) -> list[dict[str, Any]] | None:
+    """Read legacy .xls via xlrd only if installed; return None when unavailable (never feed .xls to ZIP parser)."""
+    if len(raw) > MAX_WORKBOOK_BYTES:
+        raise FinanceApiError("工作簿大小超过 8 MiB 上限", code="payload_too_large", status=413)
+    try:
+        import xlrd  # type: ignore[import-not-found]
+    except ImportError:
+        return None
+    wb = xlrd.open_workbook(file_contents=raw)
+    sheets_out: list[dict[str, Any]] = []
+    for sh in wb.sheets():
+        if sh.nrows > MAX_ROWS_PER_SHEET:
+            raise FinanceApiError(
+                f"工作表“{sh.name}”超过 {MAX_ROWS_PER_SHEET} 行上限",
+                code="payload_too_large",
+                status=413,
+            )
+        dense: list[list[Any]] = []
+        for r_i in range(sh.nrows):
+            row_vals: list[Any] = []
+            for c_i in range(sh.ncols):
+                v = sh.cell_value(r_i, c_i)
+                if isinstance(v, float) and v.is_integer():
+                    v = int(v)
+                row_vals.append(None if v == "" else v)
+            dense.append(row_vals)
+        sheets_out.append({"name": sh.name.strip(), "rows": dense, "formulas": {}})
+    return sheets_out
+
+
 def dry_run_workbook_bytes(raw_bytes: bytes, *, file_name: str) -> dict[str, Any]:
     """Perform pure in-memory dry-run schema/header/row validation with ZERO DB writes."""
     if not isinstance(raw_bytes, (bytes, bytearray)) or not raw_bytes:
@@ -836,16 +878,49 @@ def dry_run_workbook_bytes(raw_bytes: bytes, *, file_name: str) -> dict[str, Any
     raw = bytes(raw_bytes)
     raw_file_hash = hashlib.sha256(raw).hexdigest()
     safe_name = Path(file_name or "workbook.xlsx").name[:255] or "workbook.xlsx"
-    try:
-        sheets = _read_xlsx_sheets(raw)
-    except FinanceApiError as err:
-        return {
-            "valid": False,
-            "workbookKind": "unknown",
-            "rawFileHash": raw_file_hash,
-            "errors": [{"code": err.code, "message": str(err)}],
-            "warnings": [],
-        }
+
+    if _is_legacy_xls(raw, safe_name):
+        try:
+            xls_sheets = _try_read_legacy_xls_sheets(raw)
+        except Exception as err:
+            return {
+                "valid": False,
+                "workbookKind": "unknown",
+                "rawFileHash": raw_file_hash,
+                "fileName": safe_name,
+                "fileSizeBytes": len(raw),
+                "errors": [{"code": "INVALID_LEGACY_XLS", "message": f"旧版 .xls 解析失败：{err}，请另存为 .xlsx 投递"}],
+                "warnings": [],
+            }
+        if xls_sheets is None:
+            return {
+                "valid": False,
+                "workbookKind": "unknown",
+                "rawFileHash": raw_file_hash,
+                "fileName": safe_name,
+                "fileSizeBytes": len(raw),
+                "errors": [
+                    {
+                        "code": "LEGACY_XLS_FORMAT_UNSUPPORTED",
+                        "message": f"检测到旧版 .xls 文件《{safe_name}》，请另存为 .xlsx 投递",
+                    }
+                ],
+                "warnings": [],
+            }
+        sheets = xls_sheets
+    else:
+        try:
+            sheets = _read_xlsx_sheets(raw)
+        except FinanceApiError as err:
+            return {
+                "valid": False,
+                "workbookKind": "unknown",
+                "rawFileHash": raw_file_hash,
+                "fileName": safe_name,
+                "fileSizeBytes": len(raw),
+                "errors": [{"code": err.code, "message": str(err)}],
+                "warnings": [],
+            }
 
     # 1. Check shipping-rate sheet ("SKU累计")
     shipping_sheet = next((s for s in sheets if str(s["name"]).strip() == "SKU累计"), None)
@@ -926,9 +1001,21 @@ def poll_drive_folder(
     """Poll Drive folder via 5792 bridge, run zero-write dry-run prechecks, and emit confirmation drafts."""
     req = payload or {}
     folder_id = str(req.get("folderId") or os.environ.get("TERUISI_FINANCE_DRIVE_FOLDER_ID") or "").strip()
-    query = str(req.get("query") or "").strip()
+    query = str(req.get("query") or os.environ.get("TERUISI_FINANCE_DRIVE_QUERY") or "").strip()
     if not folder_id and not query:
-        raise FinanceApiError("缺少钉盘财报目录 folderId 或搜索关键词", code="invalid_request", status=400)
+        return {
+            "ok": True,
+            "status": "not_configured",
+            "message": "尚未配置 TERUISI_FINANCE_DRIVE_FOLDER_ID 或 TERUISI_FINANCE_DRIVE_QUERY，本次钉盘财报轮询已跳过",
+            "folderId": "",
+            "query": "",
+            "polledCount": 0,
+            "skippedSeenCount": 0,
+            "candidateCount": 0,
+            "rejectedCount": 0,
+            "drafts": [],
+            "rejectedFiles": [],
+        }
     try:
         max_files = int(req.get("maxFiles", 10))
     except (TypeError, ValueError) as err:
@@ -947,9 +1034,24 @@ def poll_drive_folder(
         if isinstance(extra, str) and HEX_64_RE.fullmatch(extra.strip().lower()):
             seen_hashes.add(extra.strip().lower())
 
+    # Collect stems that already have a .xlsx file in the folder so legacy .xls copies are skipped cleanly
+    xlsx_stems: set[str] = set()
+    for item in items:
+        if str(item.get("type") or "").upper() == "FOLDER":
+            continue
+        nm = str(item.get("name") or "").strip()
+        ex = str(item.get("extension") or "").lower().lstrip(".")
+        if not ex and "." in nm:
+            ex = nm.rsplit(".", 1)[-1].lower()
+        if ex == "xlsx":
+            stem = nm.rsplit(".", 1)[0].strip() if "." in nm else nm
+            if stem:
+                xlsx_stems.add(stem)
+
     drafts: list[dict[str, Any]] = []
     rejected: list[dict[str, Any]] = []
     skipped_seen = 0
+    skipped_legacy_xls = 0
     processed = 0
 
     for item in items:
@@ -967,8 +1069,29 @@ def poll_drive_folder(
         node_id = str(item.get("nodeId") or item.get("fileId") or "").strip()
         if not node_id:
             continue
-        processed += 1
 
+        if ext == "xls":
+            stem = name.rsplit(".", 1)[0].strip() if "." in name else name.strip()
+            if stem and stem in xlsx_stems:
+                skipped_legacy_xls += 1
+                continue
+            processed += 1
+            rejected.append({
+                "nodeId": node_id,
+                "fileName": name or f"{node_id}.xls",
+                "rawFileHash": "",
+                "workbookKind": "unknown",
+                "errors": [
+                    {
+                        "code": "LEGACY_XLS_FORMAT_UNSUPPORTED",
+                        "message": f"发现旧版 .xls 文件《{name or node_id}》，请另存为 .xlsx 投递",
+                    }
+                ],
+                "warnings": [],
+            })
+            continue
+
+        processed += 1
         downloaded = client.download_file(node_id, max_bytes=MAX_WORKBOOK_BYTES)
         raw_hash = downloaded["sha256"]
         if raw_hash in seen_hashes:
@@ -990,9 +1113,12 @@ def poll_drive_folder(
 
     return {
         "ok": True,
+        "status": "ok",
         "folderId": folder_id,
+        "query": query,
         "polledCount": processed,
         "skippedSeenCount": skipped_seen,
+        "skippedDuplicateXlsCount": skipped_legacy_xls,
         "candidateCount": len(drafts),
         "rejectedCount": len(rejected),
         "drafts": drafts,
@@ -1113,14 +1239,39 @@ def confirm_drive_import(
                 payload={"importResult": import_res},
             )
         months = [str(m["month"]) for m in (normalized.get("months") or []) if isinstance(m, dict) and m.get("month")]
+        include_b64 = bool(payload.get("includeWorkbookBase64", True))
         reconciliations = generate_post_import_reconciliations(
             months,
             erp_shop_rows=payload.get("erpShopRows"),
             kingdee_rebates=payload.get("kingdeeRebates"),
             selfop_recon_rows=payload.get("selfopReconRows"),
             logistics_bill_rows=payload.get("logisticsBillRows"),
-            include_base64=bool(payload.get("includeWorkbookBase64", True)),
+            include_base64=include_b64,
         )
+        diff_doc = reconciliations["financeVsErpDiff"]
+        selfop_doc = reconciliations["selfopRebateReconciliation"]
+        generated_files = [
+            {
+                "kind": "finance_vs_erp_diff",
+                "label": "月度财报 vs 吉客云逐店差异表",
+                "format": "xlsx",
+                "fileName": diff_doc["fileName"],
+                "mimeType": diff_doc["mimeType"],
+                "sha256": diff_doc["sha256"],
+                "fileSizeBytes": diff_doc["fileSizeBytes"],
+                **({"contentBase64": diff_doc["contentBase64"]} if "contentBase64" in diff_doc else {}),
+            },
+            {
+                "kind": "selfop_rebate_reconciliation",
+                "label": "自营对账 + 7类物流单 + 扣款月返点核销表",
+                "format": "xlsx",
+                "fileName": selfop_doc["fileName"],
+                "mimeType": selfop_doc["mimeType"],
+                "sha256": selfop_doc["sha256"],
+                "fileSizeBytes": selfop_doc["fileSizeBytes"],
+                **({"contentBase64": selfop_doc["contentBase64"]} if "contentBase64" in selfop_doc else {}),
+            },
+        ]
         return {
             "ok": True,
             "workbookKind": "monthly_finance",
@@ -1128,6 +1279,7 @@ def confirm_drive_import(
             "rawFileHash": raw_hash,
             "importResult": import_res,
             "reconciliations": reconciliations,
+            "generatedFiles": generated_files,
         }
 
     # shipping_rate -> dispatch to products writer
@@ -1149,4 +1301,5 @@ def confirm_drive_import(
         "rawFileHash": raw_hash,
         "importResult": prod_res,
         "reconciliations": None,
+        "generatedFiles": [],
     }

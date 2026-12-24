@@ -365,6 +365,24 @@ def get_trial_state(day: date | None = None) -> dict[str, object]:
     }
 
 
+def _clear_paused_trial_rule(rule_key: str, target_day: date | None = None) -> list[str]:
+    day_key = (target_day or _local_today()).isoformat()
+    state_path = _trial_state_path()
+    if not state_path.exists():
+        return []
+    with _trial_state_lock(state_path):
+        state = _read_trial_state_unlocked(state_path)
+        dates_map = state["dates"]
+        existing_paused = set((dates_map.get(day_key) or {}).get("trial_paused_rules") or [])
+        if rule_key in existing_paused:
+            existing_paused.discard(rule_key)
+            dates_map[day_key] = {"trial_paused_rules": sorted(existing_paused)}
+            keep_keys = sorted(dates_map.keys())[-TRIAL_STATE_KEEP_DAYS:]
+            pruned = {"dates": {k: dates_map[k] for k in keep_keys}}
+            _write_trial_state_atomic(state_path, pruned)
+        return sorted(existing_paused)
+
+
 def pause_trial_today(rule_key: str) -> dict[str, object]:
     if not isinstance(rule_key, str) or not RULE_KEY_RE.fullmatch(rule_key):
         raise WorkflowApiError("ruleKey 无效", code="invalid_request", status=400)
@@ -399,13 +417,28 @@ def pause_trial_today(rule_key: str) -> dict[str, object]:
                 continue
             summary["trialPausedToday"] = True
             is_partial = run.overall_status == "finished" and summary.get("finalOutcome") == "partial"
-            if run.overall_status == "pending_claim" or is_partial:
-                run.overall_status = "failed"
-                summary["finalOutcome"] = "failed"
-                summary["lastErrorClass"] = "TRIAL_PAUSED_TODAY"
+            any_progress = (
+                AutomationModuleResult.objects.filter(logical_run_id=run.logical_run_id)
+                .filter(Q(import_status="succeeded") | Q(business_state__in=["verified", "partial"]))
+                .exists()
+            )
+            if is_partial:
+                # Preserve already-succeeded child sources as partial; only halt remaining unfinished sources today.
+                summary["finalOutcome"] = "partial"
                 summary["heartbeatAt"] = None
                 summary["currentAttemptId"] = ""
                 summary["notBeforeAt"] = None
+            elif run.overall_status == "pending_claim":
+                summary["heartbeatAt"] = None
+                summary["currentAttemptId"] = ""
+                summary["notBeforeAt"] = None
+                if any_progress:
+                    run.overall_status = "finished"
+                    summary["finalOutcome"] = "partial"
+                else:
+                    run.overall_status = "failed"
+                    summary["finalOutcome"] = "failed"
+                    summary["lastErrorClass"] = "TRIAL_PAUSED_TODAY"
             run.plan_summary = summary
             run.save(update_fields=["overall_status", "plan_summary", "updated_at"])
     return {
@@ -413,6 +446,52 @@ def pause_trial_today(rule_key: str) -> dict[str, object]:
         "planDate": today_key,
         "paused": True,
         "trialPausedRules": sorted(existing_paused),
+    }
+
+
+def resume_trial_today(rule_key: str) -> dict[str, object]:
+    """Clears today's trial-pause state for `rule_key` so remaining unfinished or paused tasks can run."""
+    if not isinstance(rule_key, str) or not RULE_KEY_RE.fullmatch(rule_key):
+        raise WorkflowApiError("ruleKey 无效", code="invalid_request", status=400)
+    rules = load_rules()
+    rule = next((item for item in rules if item["ruleKey"] == rule_key), None)
+    if rule is None:
+        raise WorkflowApiError("自动导入规则不存在", code="not_found", status=404)
+    if not rule.get("trial"):
+        raise WorkflowApiError("仅试用中规则支持恢复今日试用", code="conflict", status=409)
+    today = _local_today()
+    today_key = today.isoformat()
+    remaining_paused = _clear_paused_trial_rule(rule_key, today)
+    before_cutoff = django_timezone.now().astimezone(BEIJING).time() < _parse_hhmm(rule["retry"]["until"])
+    with transaction.atomic():
+        runs = AutomationLogicalRun.objects.select_for_update().filter(
+            chain_key=rule["chain"],
+            subject_key=rule["accountKey"],
+            plan_date=today,
+            trigger_source__in=TASK_TRIGGERS,
+        )
+        for run in runs:
+            summary = dict(run.plan_summary) if isinstance(run.plan_summary, dict) else {}
+            if summary.get("ruleKey") not in {None, rule_key}:
+                continue
+            summary.pop("trialPausedToday", None)
+            is_partial = run.overall_status == "finished" and summary.get("finalOutcome") == "partial"
+            was_paused_before_start = (
+                run.overall_status == "failed" and summary.get("lastErrorClass") == "TRIAL_PAUSED_TODAY"
+            )
+            if before_cutoff and (was_paused_before_start or is_partial):
+                run.overall_status = "pending_claim"
+                summary["notBeforeAt"] = None
+                if was_paused_before_start:
+                    summary["finalOutcome"] = None
+                    summary["lastErrorClass"] = ""
+            run.plan_summary = summary
+            run.save(update_fields=["overall_status", "plan_summary", "updated_at"])
+    return {
+        "ruleKey": rule_key,
+        "planDate": today_key,
+        "paused": False,
+        "trialPausedRules": remaining_paused,
     }
 
 
@@ -715,28 +794,43 @@ def _create_history_tasks(
             continue
         existing_run = existing.get((run.chain_key, run.subject_key))
         if existing_run is not None:
-            if existing_run.overall_status == "pending_claim":
-                existing_sources = list(
-                    AutomationModuleResult.objects.filter(logical_run_id=existing_run.logical_run_id)
-                    .values_list("dataset", flat=True)
-                )
-                added = [source for source in sources if source not in existing_sources]
-                if added:
-                    summary = dict(existing_run.plan_summary) if isinstance(existing_run.plan_summary, dict) else {}
-                    merged_sources = [source for source in rule["sources"] if source in (set(existing_sources) | set(added))]
-                    merged_gap = {**(summary.get("historyGap") or {}), **{source: gap[source] for source in added}}
-                    for source in added:
-                        AutomationModuleResult.objects.get_or_create(
-                            logical_run_id=existing_run.logical_run_id,
-                            module_key=_module_key(run.chain_key, source),
-                            subject_key=run.subject_key,
-                            dataset=source,
-                            date_range=today.isoformat(),
-                        )
-                    summary["sources"] = merged_sources
-                    summary["historyGap"] = merged_gap
-                    existing_run.plan_summary = summary
-                    existing_run.save(update_fields=["plan_summary", "updated_at"])
+            # Never interrupt a currently running backfill attempt; once it finishes, the next tick
+            # merges any newly recovered sibling sources and re-queues `existing_run`.
+            if existing_run.overall_status == "running":
+                continue
+            existing_sources = list(
+                AutomationModuleResult.objects.filter(logical_run_id=existing_run.logical_run_id)
+                .values_list("dataset", flat=True)
+            )
+            added = [source for source in sources if source not in existing_sources]
+            if added:
+                summary = dict(existing_run.plan_summary) if isinstance(existing_run.plan_summary, dict) else {}
+                merged_sources = [source for source in rule["sources"] if source in (set(existing_sources) | set(added))]
+                merged_gap = {**(summary.get("historyGap") or {}), **{source: gap[source] for source in added}}
+                for source in added:
+                    AutomationModuleResult.objects.get_or_create(
+                        logical_run_id=existing_run.logical_run_id,
+                        module_key=_module_key(run.chain_key, source),
+                        subject_key=run.subject_key,
+                        dataset=source,
+                        date_range=today.isoformat(),
+                    )
+                summary["sources"] = merged_sources
+                summary["historyGap"] = merged_gap
+                update_fields = ["plan_summary", "updated_at"]
+                if (
+                    existing_run.overall_status in {"finished", "failed"}
+                    and not summary.get("trialPausedToday")
+                    and now.astimezone(BEIJING).time() < _parse_hhmm(rule["retry"]["until"])
+                ):
+                    existing_run.overall_status = "pending_claim"
+                    summary["finalOutcome"] = "partial" if existing_sources else None
+                    summary["heartbeatAt"] = None
+                    summary["currentAttemptId"] = ""
+                    summary["notBeforeAt"] = None
+                    update_fields.append("overall_status")
+                existing_run.plan_summary = summary
+                existing_run.save(update_fields=update_fields)
             continue
         not_before = now + timedelta(minutes=rule["retry"]["intervalMinutes"])
         local_not_before = not_before.astimezone(BEIJING)
@@ -1524,7 +1618,20 @@ def requeue(logical_run_id: str) -> dict[str, object]:
                 raise WorkflowApiError(
                     "今天已过该补缺任务的截止时间，剩余日期由明天的任务重新登记", code="conflict", status=409,
                 )
+        plan_summary = {
+            **(run.plan_summary if isinstance(run.plan_summary, dict) else {}),
+            "heartbeatAt": None,
+            "noAutoRetry": False,
+            "notBeforeAt": None,
+        }
+        plan_summary.pop("trialPausedToday", None)
+        rule_key = plan_summary.get("ruleKey")
         run.overall_status = "pending_claim"
-        run.plan_summary = {**run.plan_summary, "heartbeatAt": None, "noAutoRetry": False}
+        run.plan_summary = plan_summary
         run.save(update_fields=["overall_status", "plan_summary", "updated_at"])
-        return {"status": "pending_claim"}
+    if isinstance(rule_key, str) and RULE_KEY_RE.fullmatch(rule_key):
+        _clear_paused_trial_rule(rule_key, run.plan_date)
+        today = _local_today()
+        if run.plan_date != today:
+            _clear_paused_trial_rule(rule_key, today)
+    return {"status": "pending_claim"}

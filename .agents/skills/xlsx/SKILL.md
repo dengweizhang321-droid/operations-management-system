@@ -1,15 +1,18 @@
 ---
 name: xlsx
-description: 生成 Excel 明细表、做或改带公式的工作簿（.xlsx / .xlsm）、读改用户传来的表格时用（只在 Agent 模式可用）：用 openpyxl 建表改表，用 LibreOffice 重算公式（scripts/recalc.py）并核对错误值，再回读算出来的数。清洗脏表、csv / tsv / xls 转 xlsx、读懂别人表里的公式也用它。交付物不是表格文件时不用。
+description: 生成 Excel 明细表、做或改带公式的工作簿（.xlsx / .xlsm）、读改用户传来的表格时用：容器与纯 Python 环境使用 openpyxl / pandas 建表改表（仅在已安装 LibreOffice 的宿主机环境才可调用 scripts/recalc.py 重算公式缓存）。清洗脏表、csv / tsv 转 xlsx、读懂别人表里的公式也用它。交付物不是表格文件时不用。
 license: Apache-2.0。改编自 Anthropic 的 xlsx 技能，许可见 LICENSE.txt，改动见 NOTICE
 metadata:
   requires:
     bins:
     - python3
-    - soffice
 ---
 
-# Excel 工作簿：公式、重算、校验
+# Excel 工作簿：建表、公式与校验
+
+> **运行环境边界（重要）**：AI 沙箱容器环境仅保证 Python 标准库 + `openpyxl` / `pandas` / `Pillow`，**未预装 LibreOffice（`soffice`）**。
+> - **容器与纯 Python 环境直接可用**：`openpyxl` 读写 `.xlsx`/`.xlsm`、`scripts/symbol_rows.py`、以及通过相对路径引用 `../deliverable-spec/scripts/common/xlsx_safe.py` 防公式注入。
+> - **仅限已装 LibreOffice 的宿主机运行**：`scripts/recalc.py`（公式缓存值重算）与 `scripts/office/soffice.py`（老格式 `.xls`/`.ods` 转换）。容器内无 LibreOffice 时用 `pandas`/Python 独立验算公式逻辑并在回复中如实说明未执行 LibreOffice 缓存重算，严禁谎称已重算。
 
 下文的 `<本技能目录>` 是这份 `SKILL.md` 所在的目录（只读）。
 
@@ -53,32 +56,39 @@ metadata:
 
 ## 三、系统数据和外来文本要防公式注入
 
-商品名、买家备注、客服消息这类文本如果以 `=` `+` `-` `@` 开头，Excel 会当公式执行。**数据值一律过 `safe_cell` 再写**，
-只有你自己写的公式直接赋值：
+商品名、买家备注、客服消息这类文本如果以 `=` `+` `-` `@` 开头，Excel 会当公式执行。**数据值一律过 `deliverable-spec/scripts/common/xlsx_safe.py` 的 `safe_cell` 再写**（不假设容器全局 `PYTHONPATH` 存在顶层 `common` 包），只有你自己写的公式直接赋值：
 
 ```python
-from common.xlsx_safe import safe_cell          # 容器里直接 import 得到
+import importlib.util
+from pathlib import Path
+
+_safe_path = Path("<deliverable-spec技能目录>/scripts/common/xlsx_safe.py")  # 相对本技能目录为 ../deliverable-spec/scripts/common/xlsx_safe.py
+_spec = importlib.util.spec_from_file_location("xlsx_safe", _safe_path)
+_mod = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_mod)
+safe_cell = _mod.safe_cell
 
 ws.append([safe_cell(v) for v in row])          # 数据
 ws["D2"] = "=B2*C2"                             # 自己的公式：不要过 safe_cell，否则变成文本
 ```
 
-## 四、重算（只要文件里有公式就必须做）
+## 四、公式重算（仅限已安装 LibreOffice 的宿主机；容器内未预装）
 
-openpyxl 写公式只存字符串、**没有缓存值**：不重算的话，`pandas`、`load_workbook(data_only=True)` 和多数预览器读到的都是空。
+openpyxl 写公式只存字符串、**没有缓存值**：不重算的话，`pandas`、`load_workbook(data_only=True)` 和部分无公式引擎预览器读到的都是空（桌面 Excel / WPS 打开时会自动重算）。
+
+仅当宿主机环境已安装 LibreOffice 时，运行：
 
 ```bash
 python3 <本技能目录>/scripts/recalc.py <xlsx 的绝对路径> [超时秒数，默认 30]
 ```
 
-LibreOffice 在一份**副本**上计算，只把算出来的值写回你的文件，然后打印 JSON：
+宿主机 LibreOffice 在一份**副本**上计算，只把算出来的值写回你的文件，然后打印 JSON：
 
 - `status`：`success` 或 `errors_found`；`total_formulas`、`total_errors`；`error_summary` 列出出错的单元格
   （每类最多 100 个，超出看 `locations_truncated`，以 `total_errors` 为准）。
 - **`errors_found` 时退出码也是 0**：看 JSON，不要看退出码。改掉点名的格子再跑，直到 `success`。
   认为某个错是原来就有的，要用 `data_only=True` 打开**原始**文件看那一格来证明。
-- **只有 `error` 键、没有 `status` = 根本没重算**。其中 `soffice not found` 表示当前会话的运行环境是旧版本、
-  没装 LibreOffice：告诉用户在页面上点「升级环境」，**不要**把没算过的文件说成已核对。
+- **只有 `error` 键、没有 `status` = 根本没重算**。AI 容器环境默认未预装 LibreOffice：此时在 Python / `pandas` 中用同一套公式逻辑独立验算并核对引用区间，如实向用户说明「容器内未安装 LibreOffice，公式已由 Python 独立验算，桌面 Excel 打开后自动刷新缓存值」，**绝不要**把没经 LibreOffice 重算的文件说成已完成重算。
 - `not_computed`（`success` 时也要看）：LibreOffice 算不了的公式（没有的函数、引用别的工作簿）。这些格子保持原样，
   要等 Excel 打开才有值。依赖它们的公式会报 `#NAME?`，`IFERROR` 包着的会拿到兜底值——如实告诉用户。
 
@@ -120,14 +130,13 @@ print(wb["测算"]["D2"].value)
 - 先看有哪些工作表、表头在第几行、有没有合并和公式，再动手。
 - Symbol / Wingdings 字体的文字，读出来是存储的字母、不是屏幕上的符号（`µg` 读成 `mg`）。引用单位或要改存这类文件前跑
   `python3 <本技能目录>/scripts/symbol_rows.py file.xlsx`，受影响的行以它打印的为准；没有就不用提。
-- 老格式 `.xls` / `.ods` 先转成 xlsx 再处理：
+- 老格式 `.xls` / `.ods`：容器环境未预装 LibreOffice，若用户上传 `.xls` 请提示其另存为 `.xlsx`/`.csv`；仅在已安装 LibreOffice 的宿主机环境可先转成 xlsx 再处理：
 
 ```bash
 python3 <本技能目录>/scripts/office/soffice.py --headless --convert-to xlsx --outdir <work 的绝对路径> <原文件>
 ```
 
-- 本环境只装了 LibreOffice 的表格组件，`docx` / `pptx` 转换用不了。
-- 调 LibreOffice 只用上面两个脚本（或带 `--convert-to`）：直接 `soffice 某文件` 打开文档，在本环境会崩溃。
+- 在已装 LibreOffice 的宿主机调起时只用上面两个脚本（带 `--headless --convert-to`），不要直接以 GUI 方式打开文档。
 
 ## 八、回话里写什么
 

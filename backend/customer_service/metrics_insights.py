@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
+from decimal import Decimal
 import re
 from typing import Iterable, Sequence
 from zoneinfo import ZoneInfo
@@ -43,9 +44,112 @@ DEFAULT_WELCOME_PATTERNS: tuple[str, ...] = (
 _ROBOT_NAME_TOKENS = ("机器人", "智能客服", "小蜜", "咚咚助手", "ai助手", "robot", "bot")
 _AFTERSALE_TOKENS = ("售后", "维修", "退换", "安装", "投诉")
 _CUSTOMER_SENDER_TOKENS = ("顾客", "客户", "买家", "用户", "buyer", "customer")
-_MAX_PATTERN_LEN = 200
-_MAX_PATTERNS = 50
+_MAX_PATTERN_LEN = 120
+_MAX_PATTERNS = 30
+_MAX_WELCOME_CHECK_CHARS = 300
 _MAX_MARKDOWN_CHARS = 3_400
+_REGEX_METACHARS = frozenset(r".^$*+?{}[]\|()")
+_BACKREF_OR_LOOKAROUND_RE = re.compile(r"\\[1-9]|\(\?(?:=|!|<=|<!|P=)")
+_CHAINED_WILDCARD_RE = re.compile(r"(?:\.\*|\.\+){2,}")
+
+
+def _validate_safe_welcome_pattern(raw_pattern: str) -> str:
+    if not isinstance(raw_pattern, str):
+        raise CustomerServiceApiError("welcomeStripPatterns 规则必须是字符串")
+    cleaned = raw_pattern.strip()
+    if len(cleaned) > _MAX_PATTERN_LEN:
+        raise CustomerServiceApiError(f"welcomeStripPatterns 每条规则长度不能超过 {_MAX_PATTERN_LEN} 字符")
+    if not cleaned:
+        return ""
+    # Pure literal substring or ^literal prefix -> O(N) string match, zero ReDoS surface
+    body = cleaned[1:] if cleaned.startswith("^") else cleaned
+    if not any(ch in _REGEX_METACHARS for ch in body):
+        return cleaned
+    if _BACKREF_OR_LOOKAROUND_RE.search(cleaned) or _CHAINED_WILDCARD_RE.search(cleaned):
+        raise CustomerServiceApiError("welcomeStripPatterns 禁止使用回溯引用、环视或连续通配符")
+
+    # Detect nested quantifiers such as (a+)+, (.*a)*, ([a-z]+){2,}, (a|aa)+
+    group_stack: list[dict[str, bool]] = []
+    quantifier_count = 0
+    escaped = False
+    in_char_class = False
+    i = 0
+    n = len(cleaned)
+    while i < n:
+        ch = cleaned[i]
+        if escaped:
+            escaped = False
+            i += 1
+            continue
+        if ch == "\\":
+            escaped = True
+            i += 1
+            continue
+        if in_char_class:
+            if ch == "]":
+                in_char_class = False
+            i += 1
+            continue
+        if ch == "[":
+            in_char_class = True
+            i += 1
+            continue
+        if ch == "(":
+            group_stack.append({"has_quantifier": False, "has_alt": False})
+            i += 1
+            continue
+        if ch == "|" and group_stack:
+            group_stack[-1]["has_alt"] = True
+            i += 1
+            continue
+        if ch == ")":
+            frame = group_stack.pop() if group_stack else {"has_quantifier": False, "has_alt": False}
+            next_ch = cleaned[i + 1] if i + 1 < n else ""
+            is_repeated_group = next_ch in {"*", "+", "{", "?"}
+            if is_repeated_group and next_ch in {"*", "+", "{"}:
+                if frame["has_quantifier"] or frame["has_alt"]:
+                    raise CustomerServiceApiError(
+                        "welcomeStripPatterns 禁止嵌套量词或重复分支正则（防 ReDoS），请改用子串或前缀匹配"
+                    )
+            if group_stack and (frame["has_quantifier"] or is_repeated_group):
+                group_stack[-1]["has_quantifier"] = True
+            i += 1
+            continue
+        if ch in {"*", "+"} or (ch == "{" and "}" in cleaned[i + 1 : i + 12]):
+            quantifier_count += 1
+            if quantifier_count > 4:
+                raise CustomerServiceApiError("welcomeStripPatterns 单条正则量词数量超过安全上限（最多 4 个）")
+            if group_stack:
+                group_stack[-1]["has_quantifier"] = True
+        i += 1
+
+    try:
+        re.compile(cleaned, re.IGNORECASE)
+    except re.error as err:
+        raise CustomerServiceApiError(f"welcomeStripPatterns 正则语法无效：{err}") from err
+    return cleaned
+
+
+class WelcomePatternMatcher:
+    """Safe welcome-script matcher preferring O(N) prefix/substring checks over regex backtracking."""
+
+    __slots__ = ("raw", "_kind", "_literal", "_regex")
+
+    def __init__(self, raw: str, *, kind: str, literal: str = "", regex: re.Pattern[str] | None = None) -> None:
+        self.raw = raw
+        self._kind = kind
+        self._literal = literal
+        self._regex = regex
+
+    def search(self, text: str) -> object | None:
+        bounded = text[:_MAX_WELCOME_CHECK_CHARS]
+        if self._kind == "prefix":
+            return True if bounded.casefold().startswith(self._literal) else None
+        if self._kind == "substring":
+            return True if self._literal in bounded.casefold() else None
+        if self._regex is not None:
+            return self._regex.search(bounded)
+        return None
 
 
 @dataclass(frozen=True)
@@ -234,9 +338,7 @@ def upsert_setting(body: dict[str, object], actor_email: str) -> dict[str, objec
             raise CustomerServiceApiError(f"welcomeStripPatterns 必须是最多 {_MAX_PATTERNS} 条规则的数组")
         patterns: list[str] = []
         for item in raw_patterns:
-            if not isinstance(item, str) or len(item.strip()) > _MAX_PATTERN_LEN:
-                raise CustomerServiceApiError("welcomeStripPatterns 每条规则长度不能超过 200 字符")
-            cleaned = item.strip()
+            cleaned = _validate_safe_welcome_pattern(item)
             if cleaned and cleaned not in patterns:
                 patterns.append(cleaned)
     else:
@@ -254,8 +356,15 @@ def upsert_setting(body: dict[str, object], actor_email: str) -> dict[str, objec
                 "updated_by": actor_email,
             },
         )
-        bump_revision({"op": "cs_setting_upsert", "shopName": shop_name})
-    return {"item": setting_payload(obj), "created": created}
+        recalculated_count = apply_shop_governance_to_conversations(
+            shop_name, force_robot_scope=True
+        )
+        bump_revision({"op": "cs_setting_upsert", "shopName": shop_name, "recalculated": recalculated_count})
+    return {
+        "item": setting_payload(obj),
+        "created": created,
+        "recalculatedConversations": recalculated_count,
+    }
 
 
 def list_agent_groups(*, shop_name: str | None = None, group_type: str | None = None) -> dict[str, object]:
@@ -291,8 +400,22 @@ def upsert_agent_group(body: dict[str, object], actor_email: str) -> dict[str, o
                 "updated_by": actor_email,
             },
         )
-        bump_revision({"op": "cs_agent_group_upsert", "shopName": shop_name, "agentName": agent_name})
-    return {"item": agent_group_payload(obj), "created": created}
+        recalculated_count = apply_shop_governance_to_conversations(
+            shop_name, force_robot_scope=True
+        )
+        bump_revision(
+            {
+                "op": "cs_agent_group_upsert",
+                "shopName": shop_name,
+                "agentName": agent_name,
+                "recalculated": recalculated_count,
+            }
+        )
+    return {
+        "item": agent_group_payload(obj),
+        "created": created,
+        "recalculatedConversations": recalculated_count,
+    }
 
 
 def delete_agent_group(body: dict[str, object]) -> dict[str, object]:
@@ -300,23 +423,31 @@ def delete_agent_group(body: dict[str, object]) -> dict[str, object]:
     if not set(body).issubset(allowed):
         raise CustomerServiceApiError("删除客服分组请求字段无效")
     with transaction.atomic():
+        target_shop_name = ""
         if "id" in body:
             row_id = body["id"]
             if isinstance(row_id, bool) or not isinstance(row_id, int) or row_id <= 0:
                 raise CustomerServiceApiError("id 无效")
+            existing = CustomerServiceAgentGroup.objects.filter(id=row_id).first()
+            if existing is not None:
+                target_shop_name = existing.shop_name
             deleted, _ = CustomerServiceAgentGroup.objects.filter(id=row_id).delete()
         else:
             shop_name = str(body.get("shopName") or "").strip()
             agent_name = str(body.get("agentName") or "").strip()
             if not shop_name or not agent_name:
                 raise CustomerServiceApiError("必须提供 id 或 shopName + agentName")
+            target_shop_name = shop_name
             deleted, _ = CustomerServiceAgentGroup.objects.filter(
                 shop_name=shop_name, agent_name=agent_name
             ).delete()
         if not deleted:
             raise CustomerServiceApiError("客服分组规则不存在", code="not_found", status=404)
-        bump_revision({"op": "cs_agent_group_delete"})
-    return {"deleted": int(deleted)}
+        recalculated_count = apply_shop_governance_to_conversations(
+            target_shop_name, force_robot_scope=True
+        )
+        bump_revision({"op": "cs_agent_group_delete", "recalculated": recalculated_count})
+    return {"deleted": int(deleted), "recalculatedConversations": recalculated_count}
 
 
 def list_exclusions(*, shop_name: str | None = None, reason: str | None = None) -> dict[str, object]:
@@ -449,9 +580,12 @@ def is_customer_excluded(
     return False
 
 
-def compile_welcome_patterns(custom_patterns: Sequence[str] = ()) -> list[re.Pattern[str]]:
-    compiled: list[re.Pattern[str]] = []
+def compile_welcome_patterns(
+    custom_patterns: Sequence[str] = (),
+) -> list[WelcomePatternMatcher]:
+    compiled: list[WelcomePatternMatcher] = []
     seen: set[str] = set()
+    default_set = frozenset(DEFAULT_WELCOME_PATTERNS)
     for raw in (*DEFAULT_WELCOME_PATTERNS, *custom_patterns):
         if not isinstance(raw, str):
             continue
@@ -459,18 +593,43 @@ def compile_welcome_patterns(custom_patterns: Sequence[str] = ()) -> list[re.Pat
         if not pat or pat in seen:
             continue
         seen.add(pat)
-        try:
-            compiled.append(re.compile(pat, re.IGNORECASE))
-        except re.error:
-            compiled.append(re.compile(re.escape(pat), re.IGNORECASE))
+        if pat not in default_set:
+            if len(pat) > _MAX_PATTERN_LEN:
+                pat = pat[:_MAX_PATTERN_LEN]
+            is_prefix = pat.startswith("^")
+            literal_body = pat[1:] if is_prefix else pat
+            if literal_body and not any(ch in _REGEX_METACHARS for ch in literal_body):
+                compiled.append(
+                    WelcomePatternMatcher(
+                        pat,
+                        kind="prefix" if is_prefix else "substring",
+                        literal=literal_body.casefold(),
+                    )
+                )
+                continue
+            try:
+                _validate_safe_welcome_pattern(pat)
+                compiled.append(
+                    WelcomePatternMatcher(pat, kind="regex", regex=re.compile(pat, re.IGNORECASE))
+                )
+            except CustomerServiceApiError:
+                # Defense-in-depth for any legacy DB pattern: degrade unsafe regex to literal substring
+                compiled.append(
+                    WelcomePatternMatcher(pat, kind="substring", literal=pat.casefold())
+                )
+            continue
+        compiled.append(
+            WelcomePatternMatcher(pat, kind="regex", regex=re.compile(pat, re.IGNORECASE))
+        )
     return compiled
 
 
-def is_welcome_message(content: str, patterns: Sequence[re.Pattern[str]]) -> bool:
+def is_welcome_message(content: str, patterns: Sequence[WelcomePatternMatcher | re.Pattern[str]]) -> bool:
     text = (content or "").strip()
     if not text:
         return False
-    return any(p.search(text) is not None for p in patterns)
+    bounded = text[:_MAX_WELCOME_CHECK_CHARS]
+    return any(p.search(bounded) is not None for p in patterns)
 
 
 def _classify_sender(
@@ -633,19 +792,101 @@ def recalculate_conversation_metrics(
     }
 
 
+def apply_shop_governance_to_conversations(
+    shop_name: str,
+    *,
+    batch_id: str | None = None,
+    ai_reset_keys: set[str] | None = None,
+    force_robot_scope: bool = False,
+) -> int:
+    """Recalculate true first-response seconds and robot_scope after stripping welcome scripts and persist to DB."""
+    clean_shop = (shop_name or "").strip()
+    if clean_shop:
+        target_shops = [clean_shop]
+    else:
+        target_shops = list(
+            CustomerServiceConversation.objects.exclude(shop_name="")
+            .values_list("shop_name", flat=True)
+            .distinct()[:100]
+        )
+    if not target_shops:
+        return 0
+
+    now = timezone.now()
+    total_updated = 0
+    reset_keys = ai_reset_keys or set()
+
+    for s_name in target_shops:
+        has_shop_setting = CustomerServiceShopSetting.objects.filter(shop_name=s_name).exists()
+        setting = get_setting_for_shop(s_name)
+        agent_groups = load_agent_groups(s_name)
+        has_shop_groups = bool(agent_groups)
+        compiled_patterns = compile_welcome_patterns(setting.welcome_strip_patterns)
+
+        qs = CustomerServiceConversation.objects.filter(shop_name=s_name)
+        if batch_id:
+            qs = qs.filter(last_import_batch_id=batch_id)
+
+        to_update: list[CustomerServiceConversation] = []
+        for conv in qs.order_by("id"):
+            messages = conv.messages if isinstance(conv.messages, list) else []
+            has_messages = bool(messages)
+            recalc = recalculate_conversation_metrics(
+                conv,
+                setting=setting,
+                agent_groups=agent_groups,
+                compiled_patterns=compiled_patterns,
+            )
+            new_secs_raw = recalc["firstResponseSeconds"]
+            new_resp = (
+                Decimal(str(new_secs_raw)).quantize(Decimal("0.001"))
+                if new_secs_raw is not None
+                else None
+            )
+            if not has_messages:
+                new_resp = conv.response_seconds
+
+            if conv.analysis_source == "manual":
+                new_rscope = conv.robot_scope
+            elif (
+                not force_robot_scope
+                and conv.conversation_key in reset_keys
+                and not has_shop_setting
+                and not has_shop_groups
+                and int(recalc["strippedWelcomeCount"] or 0) == 0
+                and recalc["robotScope"] not in {"robot_only", "contains_robot"}
+            ):
+                # Preserve empty robot_scope on AI-reset reimport when no shop governance or robot/welcome strip fired
+                new_rscope = ""
+            elif not force_robot_scope and not has_messages and not has_shop_groups and not (conv.robot_scope or "").strip():
+                new_rscope = ""
+            else:
+                new_rscope = str(recalc["robotScope"] or "")
+
+            resp_changed = conv.response_seconds != new_resp
+            scope_changed = conv.robot_scope != new_rscope
+            if resp_changed or scope_changed:
+                conv.response_seconds = new_resp
+                conv.robot_scope = new_rscope
+                conv.updated_at = now
+                to_update.append(conv)
+
+        if to_update:
+            CustomerServiceConversation.objects.bulk_update(
+                to_update,
+                ["response_seconds", "robot_scope", "updated_at"],
+                batch_size=500,
+            )
+            total_updated += len(to_update)
+
+    return total_updated
+
+
 def _default_week_range(shop_name: str | None = None, end_date: date | None = None) -> tuple[date, date]:
+    """Resolve real Shanghai last-7-days calendar window (never anchoring to stale historical DB timestamps)."""
+    _ = shop_name
     if end_date is not None:
         return end_date - timedelta(days=6), end_date
-    qs = CustomerServiceConversation.objects.all()
-    if shop_name:
-        qs = qs.filter(shop_name=shop_name)
-    latest = qs.order_by("-consulted_at").values_list("consulted_at", flat=True).first()
-    if isinstance(latest, str) and len(latest) >= 10:
-        try:
-            anchor = date.fromisoformat(latest[:10])
-            return anchor - timedelta(days=6), anchor
-        except ValueError:
-            pass
     today = datetime.now(BEIJING).date()
     end = today - timedelta(days=1)
     return end - timedelta(days=6), end
@@ -974,6 +1215,7 @@ def build_weekly_slow_and_unconverted_insights(
         for issue, cnt in unconverted_service_issues.most_common(top_limit)
     ]
 
+    no_new_conversations = (len(kept_records) == 0 and excluded_count == 0)
     title = "《24h 慢响应与未转化高频问题榜》"
     markdown = _format_weekly_insights_markdown(
         title=title,
@@ -981,6 +1223,7 @@ def build_weekly_slow_and_unconverted_insights(
         start_date=start_date,
         end_date=end_date,
         excluded_count=excluded_count,
+        no_new_conversations=no_new_conversations,
         summary=by_group_out["all"],
         slow_peak_hours=slow_peak_hours,
         slow_agents=slow_agents[:10],
@@ -994,6 +1237,7 @@ def build_weekly_slow_and_unconverted_insights(
         "weekStart": start_date.isoformat(),
         "weekEnd": end_date.isoformat(),
         "recalculated": recalculate,
+        "noNewConversations": no_new_conversations,
         "excludedCount": excluded_count,
         "summary": by_group_out["all"],
         "byGroup": by_group_out,
@@ -1015,6 +1259,7 @@ def _format_weekly_insights_markdown(
     start_date: date,
     end_date: date,
     excluded_count: int,
+    no_new_conversations: bool = False,
     summary: dict[str, object],
     slow_peak_hours: list[dict[str, object]],
     slow_agents: list[dict[str, object]],
@@ -1022,6 +1267,14 @@ def _format_weekly_insights_markdown(
     unconverted_top_problems: list[dict[str, object]],
 ) -> str:
     scope_label = shop_name or "全部店铺"
+    if no_new_conversations:
+        return "\n".join(
+            [
+                f"### {title}",
+                f"- 范围：{scope_label} | 周期：{start_date.isoformat()} ~ {end_date.isoformat()}",
+                "- 近 7 天无新导入客服会话，暂不播报历史旧数据；请核查客服会话采集与导入链路。",
+            ]
+        )
     avg_resp = summary.get("avgFirstResponseSeconds")
     avg_txt = f"{avg_resp:.1f}s" if avg_resp is not None else "—"
     slow_rate = summary.get("slowRate")

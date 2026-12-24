@@ -228,8 +228,8 @@ class TrialRulePauseTests(TestCase):
                 autoimport.pause_trial_today("jd-products-equipment-daily")
 
             run = AutomationLogicalRun.objects.get(logical_run_id=claimed["logicalRunId"])
-            self.assertEqual(run.overall_status, "failed")
-            self.assertEqual(run.plan_summary["lastErrorClass"], "TRIAL_PAUSED_TODAY")
+            self.assertEqual(run.overall_status, "finished")
+            self.assertEqual(run.plan_summary["finalOutcome"], "partial")
             self.assertTrue(run.plan_summary.get("trialPausedToday"))
 
             with _frozen_beijing(_beijing(2026, 12, 23, 12, 0)):
@@ -665,12 +665,54 @@ class OpsChecksAndReportsEndpointTests(TestCase):
                 self.assertEqual(resp.status_code, 200)
                 self.assertEqual(json.loads(resp.content)["status"], "ok_no_gap")
                 self.assertEqual(mock_gap.call_count, 1)
+                mock_gap.assert_called_once_with(check_date=date(2026, 12, 23), dry_run=True, force=False, commit_digest=False)
 
                 replay_req = factory.post("/api/workflow/ops-checks/gap", data=body_gap, content_type="application/json", headers=gap_headers)
                 replay_resp = autoimport_views.ops_checks_gap(replay_req)
                 self.assertEqual(replay_resp.status_code, 200)
                 self.assertEqual(replay_resp["X-Teruisi-Write-Replay"], "1")
                 self.assertEqual(mock_gap.call_count, 1)
+
+            # Two-phase ackDigest commit does not swallow alerts before delivery succeeds
+            with _isolated_rules_and_states([TRIAL_PRODUCTS_RULE]):
+                preview = autoimport_daily_gap.run_daily_gap_reconcile(
+                    date(2026, 12, 23),
+                    now=_beijing(2026, 12, 23, 12, 30),
+                    dry_run=False,
+                    commit_digest=False,
+                )
+                self.assertTrue(preview["shouldNotify"])
+                self.assertFalse(preview["digestCommitted"])
+                second_preview = autoimport_daily_gap.run_daily_gap_reconcile(
+                    date(2026, 12, 23),
+                    now=_beijing(2026, 12, 23, 12, 35),
+                    dry_run=False,
+                    commit_digest=False,
+                )
+                self.assertTrue(second_preview["shouldNotify"])
+                self.assertFalse(second_preview["deduplicated"])
+                ack_body = json.dumps({
+                    "date": "2026-12-23",
+                    "ackDigest": preview["gapDigest"],
+                    "counts": preview["counts"],
+                })
+                ack_req = factory.post(
+                    "/api/workflow/ops-checks/gap",
+                    data=ack_body,
+                    content_type="application/json",
+                    headers=signed_headers("/api/workflow/ops-checks/gap", method="POST", body=ack_body, role="admin", request_id="ops-gap-ack-1"),
+                )
+                ack_resp = autoimport_views.ops_checks_gap(ack_req)
+                self.assertEqual(ack_resp.status_code, 200)
+                self.assertTrue(json.loads(ack_resp.content)["digestCommitted"])
+                after_ack = autoimport_daily_gap.run_daily_gap_reconcile(
+                    date(2026, 12, 23),
+                    now=_beijing(2026, 12, 23, 12, 40),
+                    dry_run=False,
+                    commit_digest=True,
+                )
+                self.assertFalse(after_ack["shouldNotify"])
+                self.assertTrue(after_ack["deduplicated"])
 
             # Valid jackyun-links call
             body_links = json.dumps({"date": "2026-12-23", "lookbackDays": 7, "dryRun": True})
@@ -687,7 +729,7 @@ class OpsChecksAndReportsEndpointTests(TestCase):
                 resp = autoimport_views.ops_checks_jackyun_links(req)
                 self.assertEqual(resp.status_code, 200)
                 self.assertEqual(json.loads(resp.content)["status"], "ok_no_issue")
-                mock_links.assert_called_once_with(check_date=date(2026, 12, 23), lookback_days=7, dry_run=True, force=False)
+                mock_links.assert_called_once_with(check_date=date(2026, 12, 23), lookback_days=7, dry_run=True, force=False, commit_digest=False)
 
             # Valid daily-sales call encodes png bytes into pngBase64
             body_sales = json.dumps({"date": "2026-12-22", "dryRun": True})
@@ -775,6 +817,22 @@ class SplitRoleCrossDomainHttpReaderTests(TestCase):
             body = json.loads(req.data.decode("utf-8")) if req.data else None
             seen_requests.append((req.get_method(), url, body))
 
+            if url.endswith("/api/sales/consumers/query"):
+                self.assertEqual(body.get("operation"), "link_check_summary")
+                return _FakeResp({
+                    "data": {
+                        "hasEndDaySales": True,
+                        "shops": [{"platform": "京东", "shopName": "志高商用设备旗舰店", "shopKey": "志高商用设备旗舰店"}],
+                        "positiveCostCodes": [],
+                        "products": [{"productCode": "ERP-MISSING", "productName": "测试机"}],
+                        "zeroCostProducts": [{"productCode": "ERP-MISSING", "productName": "测试机"}],
+                        "emptyCodeOrders": [],
+                        "warehouses": ["广州总仓"],
+                        "emptyWarehouseOrders": [],
+                        "emptyShopOrders": [],
+                        "truncated": False,
+                    }
+                })
             if "/api/inventory/jd-logistics" in url:
                 return _FakeResp({
                     "success": True,
@@ -845,11 +903,27 @@ class SplitRoleCrossDomainHttpReaderTests(TestCase):
             self.assertEqual(link_res["counts"]["missingProductCosts"], 1)
 
         urls = [u for _, u, _ in seen_requests]
-        self.assertTrue(any(u.startswith("http://127.0.0.1:8001/api/ai/dataset-records") for u in urls))
+        self.assertTrue(any(u.startswith("http://127.0.0.1:8001/api/sales/consumers/query") for u in urls))
         self.assertTrue(any(u.startswith("http://127.0.0.1:8021/api/ai/dataset-records") for u in urls))
         self.assertTrue(any(u.startswith("http://127.0.0.1:8031/api/ai/dataset-records") for u in urls))
         self.assertTrue(any(u.startswith("http://127.0.0.1:8051/api/inventory/jd-logistics") for u in urls))
         self.assertTrue(any(u.startswith("http://127.0.0.1:8091/api/ai/dataset-records") for u in urls))
+
+        # Truncated sales consumer payload must fail closed
+        def _fake_truncated(req, timeout=15):
+            if req.full_url.endswith("/api/sales/consumers/query"):
+                return _FakeResp({"data": {"truncated": True}})
+            raise AssertionError(f"Unexpected URL: {req.full_url}")
+
+        with (
+            override_settings(DJANGO_PROCESS_ROLE="workflow_writer"),
+            patch.dict(os.environ, {"TERUISI_DJANGO_INTERNAL_SECRET": TEST_SECRET}),
+            patch("urllib.request.urlopen", side_effect=_fake_truncated),
+        ):
+            with self.assertRaises(RuntimeError):
+                autoimport_daily_gap._post_sales_consumer(
+                    {"operation": "link_check_summary", "startDate": "2026-12-22", "endDate": "2026-12-22"}
+                )
 
     def test_insufficient_privilege_falls_back_to_http(self):
         from django.db import ProgrammingError

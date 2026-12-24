@@ -6,12 +6,15 @@ import logging
 import re
 import uuid
 from collections.abc import Iterable
+from datetime import date
+from zoneinfo import ZoneInfo
 
 from django.db import transaction
 from django.utils import timezone
 
 from sales.models import SalesDataRevision, SalesOrderLine
 
+from .cost_history import get_effective_cost, upsert_cost_version
 from .errors import ErpReferenceApiError
 from .locking import lock_erp_reference_for_replace
 from .models import (
@@ -102,17 +105,26 @@ def _warnings(value: object) -> list[dict[str, object]]:
     return normalized
 
 
+_PRODUCT_REQUIRED_FIELDS = {
+    "productCode", "productName", "brand", "specification", "barcode",
+    "category", "supplier", "productStatus", "sourceRowNumber",
+}
+_PRODUCT_OPTIONAL_COST_FIELDS = {
+    "unitCostCents", "costPriceCents", "purchaseCostCents", "costCurrency", "effectiveFrom",
+}
+
+
 def _product_rows(value: object) -> list[dict[str, object]]:
-    fields = {
-        "productCode", "productName", "brand", "specification", "barcode",
-        "category", "supplier", "productStatus", "sourceRowNumber",
-    }
     if not isinstance(value, list) or not value or len(value) > MAX_ROWS:
         raise _error(f"rows 必须是 1 到 {MAX_ROWS} 项的数组")
     rows: list[dict[str, object]] = []
     seen: set[str] = set()
     for raw in value:
-        if not isinstance(raw, dict) or set(raw) != fields:
+        if (
+            not isinstance(raw, dict)
+            or not _PRODUCT_REQUIRED_FIELDS.issubset(raw)
+            or not set(raw).issubset(_PRODUCT_REQUIRED_FIELDS | _PRODUCT_OPTIONAL_COST_FIELDS)
+        ):
             raise _error("货品主数据行字段集合无效")
         code = _text(raw["productCode"], "productCode", 512)
         if code in seen:
@@ -130,6 +142,88 @@ def _product_rows(value: object) -> list[dict[str, object]]:
             "sourceRowNumber": _integer(raw["sourceRowNumber"], "sourceRowNumber", 1, 10_000_000),
         })
     return sorted(rows, key=lambda row: str(row["productCode"]).encode("utf-8"))
+
+
+def _extract_product_cost_entries(
+    raw_rows: object,
+    totals: dict[str, object],
+    default_day: date,
+) -> list[tuple[str, date, int, str]]:
+    """Extract optional positive cost snapshots from products import rows / totals.costSnapshots."""
+    by_code_day: dict[tuple[str, date], tuple[int, str]] = {}
+
+    def _collect(item: object, idx_label: str) -> None:
+        if not isinstance(item, dict):
+            return
+        raw_cost = None
+        for key in ("unitCostCents", "costPriceCents", "purchaseCostCents"):
+            if key in item and item[key] is not None:
+                raw_cost = item[key]
+                break
+        if raw_cost is None:
+            return
+        cost_cents = _integer(raw_cost, f"{idx_label}.unitCostCents", 0, 10**12)
+        if cost_cents <= 0:
+            return
+        code = _text(item.get("productCode"), f"{idx_label}.productCode", 512)
+        eff_raw = item.get("effectiveFrom")
+        if eff_raw is None or eff_raw == "":
+            eff_day = default_day
+        elif isinstance(eff_raw, str):
+            try:
+                eff_day = date.fromisoformat(eff_raw.strip())
+            except ValueError as err:
+                raise _error(f"{idx_label}.effectiveFrom 日期必须为 YYYY-MM-DD") from err
+        else:
+            raise _error(f"{idx_label}.effectiveFrom 日期无效")
+        currency = "CNY"
+        if item.get("costCurrency") is not None:
+            currency = _text(item["costCurrency"], f"{idx_label}.costCurrency", 16).upper()
+        by_code_day[(code, eff_day)] = (cost_cents, currency)
+
+    if isinstance(raw_rows, list):
+        for idx, raw in enumerate(raw_rows, 1):
+            _collect(raw, f"rows[{idx}]")
+
+    extra_snapshots = totals.get("costSnapshots")
+    if extra_snapshots is not None:
+        if not isinstance(extra_snapshots, list) or len(extra_snapshots) > MAX_ROWS:
+            raise _error("totals.costSnapshots 格式无效或超出上限")
+        for idx, snap in enumerate(extra_snapshots, 1):
+            _collect(snap, f"costSnapshots[{idx}]")
+
+    return [
+        (code, eff_day, cost_cents, currency)
+        for (code, eff_day), (cost_cents, currency) in sorted(by_code_day.items())
+    ]
+
+
+def _sync_imported_product_costs(
+    entries: list[tuple[str, date, int, str]],
+    *,
+    batch_id: str,
+    actor_email: str,
+) -> int:
+    recorded = 0
+    for code, eff_day, cost_cents, currency in entries:
+        active = get_effective_cost(code, eff_day)
+        if (
+            active is not None
+            and int(active.unit_cost_cents) == cost_cents
+            and active.cost_currency == currency
+        ):
+            continue
+        upsert_cost_version(
+            code,
+            eff_day,
+            cost_cents,
+            cost_currency=currency,
+            source_kind="erp_import",
+            source_ref=batch_id,
+            created_by=actor_email,
+        )
+        recorded += 1
+    return recorded
 
 
 def _combo_rows(value: object) -> list[dict[str, object]]:
@@ -360,6 +454,12 @@ def import_payload(payload: dict[str, object], actor_email: str) -> dict[str, ob
     if not isinstance(totals, dict) or len(_json(totals).encode("utf-8")) > 64 * 1024:
         raise _error("totals 无效或超过上限")
     rows = _product_rows(payload.get("rows")) if source == "products" else _combo_rows(payload.get("rows"))
+    today_beijing = timezone.now().astimezone(ZoneInfo("Asia/Shanghai")).date()
+    cost_entries = (
+        _extract_product_cost_entries(payload.get("rows"), totals, today_beijing)
+        if source == "products"
+        else []
+    )
     if source_row_count < len(rows):
         raise _error("sourceRowCount 不能小于规范化行数")
     digest = content_hash(source, rows)
@@ -386,6 +486,13 @@ def import_payload(payload: dict[str, object], actor_email: str) -> dict[str, ob
                 id=head.current_batch_id, source_key=source, status="completed"
             ).first()
             if current_batch is not None and current_digest == digest:
+                cost_recorded = (
+                    _sync_imported_product_costs(
+                        cost_entries, batch_id=current_batch.id, actor_email=actor_email
+                    )
+                    if cost_entries
+                    else 0
+                )
                 _record_attempt(
                     source=source, raw_file_hash=raw_hash, outcome="duplicate",
                     actor_email=actor_email, file_name=file_name, file_size_bytes=file_size,
@@ -397,6 +504,7 @@ def import_payload(payload: dict[str, object], actor_email: str) -> dict[str, ob
                     "ok": True, "status": "duplicate",
                     "message": "全部标准化 ERP 业务资料与当前数据一致，无需重复导入",
                     "batch": _batch_payload(current_batch), "warnings": warnings,
+                    "costHistoryRecordedCount": cost_recorded,
                 }
             previous = head.state_token
             try:
@@ -502,11 +610,19 @@ def import_payload(payload: dict[str, object], actor_email: str) -> dict[str, ob
             head.owner_started_at = None
             head.heartbeat_at = None
             head.save()
+            cost_recorded = (
+                _sync_imported_product_costs(
+                    cost_entries, batch_id=batch_id, actor_email=actor_email
+                )
+                if cost_entries
+                else 0
+            )
             ErpReferenceImportAttempt.objects.filter(id=attempt_id).update(outcome="imported")
         return {
             "ok": True, "status": "imported",
             "message": "货品主数据导入成功" if source == "products" else "组合装及子件导入成功",
             "batch": _batch_payload(batch), "warnings": warnings,
+            "costHistoryRecordedCount": cost_recorded,
             "verification": {"verified": True, "parsedRowCount": len(rows), "readbackRowCount": len(readback)},
         }
     except Exception as error:

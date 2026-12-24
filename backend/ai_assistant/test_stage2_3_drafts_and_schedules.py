@@ -448,6 +448,149 @@ class Stage23DraftsAndHmacDispatchTests(TestCase):
         self.assertEqual(replayed["item"]["id"], "older-executed-same-code")
         self.assertTrue(replayed["replayed"])
 
+    def test_dingtalk_group_mention_confirm_unscoped_operator_and_reconciliation_attachments(self):
+        boss2 = self.user("boss2-m9@example.invalid", "admin", None)
+        scoped_op = self.user("scoped-m9@example.invalid", "operator", SCOPED_OPERATOR_SCOPE)
+        cfg = {
+            "version": 1,
+            "enabled": True,
+            "profile": "corp:operator",
+            "corpId": "corp",
+            "unifiedAppId": "app",
+            "robotCode": "robot",
+            "robotName": "志高助手",
+            "groups": [{"id": "grp-test", "name": "测试群聊"}],
+            "bindings": [
+                {"senderId": "boss1", "ownerEmail": self.l1_admin.email, "role": "admin", "scope": None},
+                {"senderId": "boss2", "ownerEmail": boss2.email, "role": "admin", "scope": None},
+                {"senderId": "op1", "ownerEmail": self.l2_operator.email, "role": "operator", "scope": None},
+                {"senderId": "op-scoped", "ownerEmail": scoped_op.email, "role": "operator", "scope": SCOPED_OPERATOR_SCOPE},
+            ],
+        }
+        dingtalk_settings.initialize(cfg)
+        reader = lambda: dingtalk_settings.effective(cfg)
+        group_session = Mock(conversation_type="2", external_conversation_id="grp-test")
+
+        # 1) _is_confirm_shortcut strips @志高助手 / full-width ＠ mentions and \u2005
+        self.assertTrue(dingtalk._is_confirm_shortcut("@志高助手 确认 ABCD"))
+        self.assertTrue(dingtalk._is_confirm_shortcut("＠志高助手\u2005确认 abcd"))
+        self.assertTrue(dingtalk._is_confirm_shortcut("@志高助手 取消 ABCD 稍后再发"))
+
+        # 2) Schedule-created replenishment draft owned by boss1 can be confirmed by unscoped operator in group
+        sha = "9" * 64
+        inv_draft = action_drafts.create_draft(
+            {
+                "actionKind": "replenishment_dispatch_draft",
+                "title": "09:15 群内备货派单",
+                "sourceChannel": "dingtalk",
+                "payload": {
+                    "asOfDate": "2026-12-23",
+                    "items": [{"skuCode": "SKU-88", "productCode": "P-88", "plannedQuantity": 12}],
+                    "payloadSha256": sha,
+                    "expectedSha256": sha,
+                    "dryRun": True,
+                },
+            },
+            self.l1_admin,
+        )["item"]
+
+        # Scoped operator is rejected at shortcut gate
+        scoped_reply, scoped_dlv = dingtalk._handle_confirm_shortcut(
+            f"@志高助手 确认 {inv_draft['confirmCode']}",
+            scoped_op,
+            reader,
+            session=group_session,
+        )
+        self.assertIn("无数据范围限制", scoped_reply)
+        self.assertEqual(scoped_dlv, [])
+
+        mock_inv_reply = {"ok": True, "dryRun": True, "committedCount": 1, "planIds": ["plan-88"]}
+        with patch("inventory.views.commit_confirmed_dispatch_plans", return_value=mock_inv_reply), \
+                patch("ai_assistant.system_actions.urllib.request.urlopen", side_effect=_route_to_django_view(self.rf, inventory_views.replenishment_dispatch_confirm)):
+            op_reply, op_dlv = dingtalk._handle_confirm_shortcut(
+                f"@志高助手\u2005确认 {inv_draft['confirmCode']}",
+                self.l2_operator,
+                reader,
+                session=group_session,
+            )
+        self.assertIn("已确认并执行", op_reply)
+        self.assertIn(self.l2_operator.email, op_reply)
+        self.assertEqual(op_dlv, [])
+        saved_inv = AiConfirmedActionDraft.objects.get(pk=inv_draft["id"])
+        self.assertEqual(saved_inv.status, "executed")
+        self.assertEqual(json.loads(saved_inv.receipt_json)["confirmedBy"], self.l2_operator.email)
+
+        # 3) Finance L1 draft created by boss1: unscoped operator is denied 403, sibling unscoped admin boss2 succeeds
+        #    and reconciliation Base64 .xlsx workbooks are saved as attachments & stripped from receipt_json!
+        raw_hash = "8" * 64
+        fin_draft = action_drafts.create_draft(
+            {
+                "actionKind": "finance_workbook_import_draft",
+                "title": "钉盘11月财报导入",
+                "sourceChannel": "dingtalk",
+                "payload": {
+                    "workbookKind": "monthly_finance",
+                    "nodeId": "node-fin-11",
+                    "fileName": "2026-11.xlsx",
+                    "rawFileHash": raw_hash,
+                    "normalizedPayload": {"rawFileHash": raw_hash, "months": []},
+                },
+            },
+            self.l1_admin,
+        )["item"]
+
+        op_fin_reply, _ = dingtalk._handle_confirm_shortcut(
+            f"@志高助手 确认 {fin_draft['confirmCode']}",
+            self.l2_operator,
+            reader,
+            session=group_session,
+        )
+        self.assertIn("执行未完成", op_fin_reply)
+        self.assertEqual(AiConfirmedActionDraft.objects.get(pk=fin_draft["id"]).status, "draft")
+
+        fake_xlsx_bytes = b"PK\x03\x04fake-reconciliation-workbook-bytes"
+        fake_xlsx_b64 = base64.b64encode(fake_xlsx_bytes).decode("ascii")
+        fin_resp = {
+            "ok": True,
+            "workbookKind": "monthly_finance",
+            "status": "imported",
+            "rawFileHash": raw_hash,
+            "reconciliations": [
+                {
+                    "month": "2026-11",
+                    "fileName": "财报核销表-2026-11.xlsx",
+                    "mimeType": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    "sha256": hashlib.sha256(fake_xlsx_bytes).hexdigest(),
+                    "contentBase64": fake_xlsx_b64,
+                }
+            ],
+        }
+        with patch("finance.drive_ingest.confirm_drive_import", return_value=fin_resp), \
+                patch("ai_assistant.system_actions.urllib.request.urlopen", side_effect=_route_to_django_view(self.rf, finance_views.drive_ingest_confirm)):
+            boss2_reply, boss2_dlv = dingtalk._handle_confirm_shortcut(
+                f"@志高助手 确认 {fin_draft['confirmCode']}",
+                boss2,
+                reader,
+                session=group_session,
+            )
+
+        self.assertIn("已确认并执行", boss2_reply)
+        self.assertIn("财报核销表-2026-11.xlsx", boss2_reply)
+        self.assertEqual(len(boss2_dlv), 1)
+        self.assertEqual(boss2_dlv[0]["fileName"], "财报核销表-2026-11.xlsx")
+        loaded_meta, loaded_bytes = action_drafts.load_generated_file(boss2_dlv[0]["fileId"], boss2)
+        loaded_name = loaded_meta["fileName"]
+        self.assertEqual(loaded_bytes, fake_xlsx_bytes)
+        self.assertEqual(loaded_name, "财报核销表-2026-11.xlsx")
+
+        saved_fin = AiConfirmedActionDraft.objects.get(pk=fin_draft["id"])
+        self.assertEqual(saved_fin.status, "executed")
+        self.assertNotIn("contentBase64", saved_fin.receipt_json)
+        self.assertNotIn(fake_xlsx_b64, saved_fin.receipt_json)
+        fin_receipt = json.loads(saved_fin.receipt_json)
+        self.assertEqual(fin_receipt["confirmedBy"], boss2.email)
+        self.assertEqual(fin_receipt["result"]["reconciliations"][0]["generatedFileId"], boss2_dlv[0]["fileId"])
+
 
 @override_settings(DJANGO_PROCESS_ROLE="development", DJANGO_ENVIRONMENT="test")
 class Stage23DeterministicSchedulesTests(TestCase):
@@ -475,7 +618,7 @@ class Stage23DeterministicSchedulesTests(TestCase):
             "unifiedAppId": "app",
             "robotCode": "robot",
             "robotName": "志高助手",
-            "groups": [{"id": "group", "name": "运营群"}],
+            "groups": [{"id": "group", "name": "测试群聊"}],
             "bindings": [
                 {"senderId": "boss", "ownerEmail": self.l1_admin.email, "role": "admin", "scope": None},
             ],
@@ -553,6 +696,67 @@ class Stage23DeterministicSchedulesTests(TestCase):
             )["item"]
             self.assertEqual(item["executionMode"], mode)
 
+    def test_rule_75_deterministic_schedule_group_and_robot_enforcement(self):
+        # 1) Reject targetType="person" DM fallback
+        with self.assertRaises(AiError) as deny_person:
+            schedules.save(
+                {
+                    "name": "违规单聊巡检",
+                    "prompt": "执行对账",
+                    "executionMode": "ops_daily_gap_reconcile",
+                    "cadence": "daily",
+                    "hour": 12,
+                    "minute": 30,
+                    "day": 1,
+                    "targetType": "person",
+                    "targetId": "boss",
+                    "senderId": "boss",
+                    "enabled": True,
+                },
+                self.l1_admin,
+            )
+        self.assertEqual(deny_person.exception.status, 403)
+
+        # 2) Reject unapproved group name ("运营群")
+        unapproved_cfg = {
+            **self.config,
+            "groups": [{"id": "group", "name": "测试群聊"}, {"id": "other-grp", "name": "运营群"}],
+        }
+        dingtalk_settings.initialize(unapproved_cfg)
+        with self.assertRaises(AiError) as deny_group:
+            schedules.save(
+                {
+                    "name": "违规未批准群",
+                    "prompt": "执行对账",
+                    "executionMode": "ops_jackyun_link_check",
+                    "cadence": "daily",
+                    "hour": 0,
+                    "minute": 45,
+                    "day": 1,
+                    "targetType": "group",
+                    "targetId": "other-grp",
+                    "senderId": "boss",
+                    "enabled": True,
+                },
+                self.l1_admin,
+            )
+        self.assertEqual(deny_group.exception.status, 403)
+
+        # 3) Create valid schedule on "测试群聊", then mutate robotName before step() -> live() denies 403
+        dingtalk_settings.initialize(self.config)
+        _, queued = self._create_and_queue("ops_daily_gap_reconcile", hour=12, minute=30)
+        tampered_cfg = {**self.config, "robotName": "错误机器人"}
+        m.AiDingTalkSettings.objects.filter(pk=1).update(
+            identity_json=json.dumps(dingtalk_settings.identity(tampered_cfg), ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+        )
+        sender = Mock(side_effect=_accepted_delivery)
+        schedules.step(lambda: dingtalk_settings.effective(tampered_cfg), sender)
+        sender.assert_not_called()
+        self.assertEqual(m.AiDingTalkScheduleRun.objects.get(pk=queued["id"]).status, "denied")
+        m.AiDingTalkSettings.objects.filter(pk=1).update(
+            identity_json=json.dumps(dingtalk_settings.identity(self.config), ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+        )
+
     def test_no_in_process_cross_domain_imports_in_schedules_or_actions(self):
         forbidden_roots = {"workflow", "market", "netshop", "customer_service", "finance", "inventory"}
         base_dir = Path(__file__).resolve().parent
@@ -585,20 +789,42 @@ class Stage23DeterministicSchedulesTests(TestCase):
 
         _, q2 = self._create_and_queue("ops_daily_gap_reconcile", hour=12, minute=31)
         with patch("workflow.autoimport_daily_gap.run_daily_gap_reconcile", return_value={"date": "2026-12-23", "status": "gaps_found", "shouldNotify": True, "gapDigest": "abc123", "counts": {"missing": 1}, "digestText": "【12:30 自动导入日对账】真缺失 1 项"}), \
-                patch("ai_assistant.system_actions.urllib.request.urlopen", side_effect=_route_map(self.rf, routes)):
+                patch("workflow.autoimport_daily_gap.ack_daily_gap_digest", return_value={"ok": True, "gapDigest": "abc123"}) as mock_ack_gap, \
+                patch("ai_assistant.system_actions.urllib.request.urlopen", side_effect=_route_map(self.rf, routes)) as mock_gap_calls:
             schedules.step(reader, sender)
         self.assertEqual(m.AiDingTalkScheduleRun.objects.get(pk=q2["id"]).status, "sent")
         self.assertIn("真缺失", sender.call_args.args[1])
+        # Verify two-phase digest fencing: pre-send commitDigest=False/dryRun=True, post-send ackDigest/commitDigest=True
+        self.assertEqual(mock_gap_calls.call_count, 2)
+        first_gap_body = json.loads(mock_gap_calls.call_args_list[0].args[0].data.decode("utf-8"))
+        second_gap_body = json.loads(mock_gap_calls.call_args_list[1].args[0].data.decode("utf-8"))
+        self.assertIs(first_gap_body["commitDigest"], False)
+        self.assertIs(first_gap_body["dryRun"], True)
+        self.assertIs(second_gap_body["commitDigest"], True)
+        self.assertEqual(second_gap_body["ackDigest"], "abc123")
+        mock_ack_gap.assert_called_once()
 
-        # 2) ops_jackyun_link_check via HMAC HTTP
-        _, q3 = self._create_and_queue("ops_jackyun_link_check", hour=0, minute=10)
+        # Delivery failure must NEVER commit digest!
+        _, q_fail = self._create_and_queue("ops_daily_gap_reconcile", hour=12, minute=32)
+        failing_sender = Mock(side_effect=RuntimeError("dingtalk webhook timeout"))
+        with patch("workflow.autoimport_daily_gap.run_daily_gap_reconcile", return_value={"date": "2026-12-23", "status": "gaps_found", "shouldNotify": True, "gapDigest": "never-commit", "counts": {"missing": 2}, "digestText": "【12:30 自动导入日对账】真缺失 2 项"}), \
+                patch("workflow.autoimport_daily_gap.ack_daily_gap_digest") as mock_ack_never, \
+                patch("ai_assistant.system_actions.urllib.request.urlopen", side_effect=_route_map(self.rf, routes)) as mock_fail_calls:
+            schedules.step(reader, failing_sender)
+        self.assertEqual(mock_fail_calls.call_count, 1)
+        mock_ack_never.assert_not_called()
+
+        # 2) ops_jackyun_link_check via HMAC HTTP + post-delivery ackDigest
+        _, q3 = self._create_and_queue("ops_jackyun_link_check", hour=0, minute=45)
         sender.reset_mock()
         with patch("workflow.autoimport_daily_gap.run_jackyun_post_import_link_check", return_value={"date": "2026-12-23", "status": "issues_found", "shouldNotify": True, "digestHash": "def456", "counts": {"unmappedErpCodes": 2}, "digestText": "【00:10 吉客云入库后跨表断链核查】未映射 2"}), \
+                patch("workflow.autoimport_daily_gap.ack_jackyun_link_digest", return_value={"ok": True, "digestHash": "def456"}) as mock_ack_link, \
                 patch("ai_assistant.system_actions.urllib.request.urlopen", side_effect=_route_map(self.rf, routes)) as mock_open:
             schedules.step(reader, sender)
-        self.assertEqual(mock_open.call_args.args[0].full_url, "http://127.0.0.1:8062/api/workflow/ops-checks/jackyun-links")
+        self.assertEqual(mock_open.call_args_list[0].args[0].full_url, "http://127.0.0.1:8062/api/workflow/ops-checks/jackyun-links")
         self.assertEqual(m.AiDingTalkScheduleRun.objects.get(pk=q3["id"]).status, "sent")
         self.assertIn("跨表断链", sender.call_args.args[1])
+        mock_ack_link.assert_called_once()
 
         # 3) market_benchmark_sentinel via HMAC GET HTTP
         _, q4 = self._create_and_queue("market_benchmark_sentinel", hour=10, minute=50)
@@ -658,6 +884,31 @@ class Stage23DeterministicSchedulesTests(TestCase):
         self.assertEqual(media_sender.call_args.args[1], raw_png)
         self.assertEqual(media_sender.call_args.args[2], "销售额日报-2026-12-22.png")
         self.assertEqual(media_sender.call_args.args[3], "image")
+
+        # At 12:29:30 (within 60s of 12:30 deadline), force=True is passed automatically so 12:30 never deadlocks!
+        item_dl, q_deadline = self._create_and_queue("daily_sales_report", hour=12, minute=29)
+        media_sender.reset_mock()
+        near_deadline = datetime(2026, 12, 23, 12, 29, 30, tzinfo=SHANGHAI).astimezone(dt_timezone.utc)
+        with patch.object(schedules.timezone, "now", return_value=near_deadline), \
+                patch("workflow.daily_sales_report.run_daily_sales_report", return_value=ready_res), \
+                patch("ai_assistant.system_actions.urllib.request.urlopen", side_effect=_route_map(self.rf, routes)) as mock_dl_open:
+            schedules.step(reader, sender, media_sender)
+        sent_dl_body = json.loads(mock_dl_open.call_args.args[0].data.decode("utf-8"))
+        self.assertIs(sent_dl_body.get("force"), True)
+        self.assertEqual(m.AiDingTalkScheduleRun.objects.get(pk=q_deadline["id"]).status, "sent")
+
+        # Even if upstream ever returned waiting past 12:30:00, retry_at schedules +5s fallback instead of jumping to tomorrow
+        _, q_past = self._create_and_queue("daily_sales_report", hour=12, minute=30)
+        past_deadline = datetime(2026, 12, 23, 12, 30, 2, tzinfo=SHANGHAI).astimezone(dt_timezone.utc)
+        with patch.object(schedules.timezone, "now", return_value=past_deadline), \
+                patch("workflow.daily_sales_report.run_daily_sales_report", return_value=wait_res), \
+                patch("ai_assistant.system_actions.urllib.request.urlopen", side_effect=_route_map(self.rf, routes)):
+            schedules.step(reader, sender, media_sender)
+        sched_dl = m.AiDingTalkSchedule.objects.get(pk=item_dl["id"])
+        # Verify q_past's schedule next_run_at was pulled back to past_deadline + 5s (not tomorrow)
+        q_past_sched = m.AiDingTalkScheduleRun.objects.get(pk=q_past["id"]).schedule
+        self.assertEqual(q_past_sched.next_run_at, past_deadline + timedelta(seconds=5))
+        _ = sched_dl
 
     def test_netshop_weekly_report_and_cs_weekly_insights(self):
         reader = lambda: dingtalk_settings.effective(self.config)

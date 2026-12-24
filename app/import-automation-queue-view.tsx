@@ -134,6 +134,7 @@ export default function ImportAutomationQueueView({ currentUser, initialFocus, o
   const [requeueTarget, setRequeueTarget] = useState<LogicalRunRow | null>(null);
   const [requeueBusy, setRequeueBusy] = useState(false);
   const [pausingRuleKey, setPausingRuleKey] = useState<string | null>(null);
+  const [resumingRuleKey, setResumingRuleKey] = useState<string | null>(null);
   const [trialState, setTrialState] = useState<AutoimportTrialState | null>(null);
   const [actionFeedback, setActionFeedback] = useState<{ tone: "success" | "error"; text: string } | null>(null);
   const confirmDialog = useRef<HTMLDialogElement>(null);
@@ -277,6 +278,34 @@ export default function ImportAutomationQueueView({ currentUser, initialFocus, o
     }
   }
 
+  async function resumeTrialToday(targetRuleKey: string, label: string) {
+    setResumingRuleKey(targetRuleKey);
+    setActionFeedback(null);
+    try {
+      const response = await requestJson<{ ruleKey: string; planDate: string; trialPausedRules: string[] }>(
+        "/api/workflow/autoimport/resume-trial-today",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ ruleKey: targetRuleKey }),
+        },
+      );
+      setTrialState((prev) => ({
+        date: response?.planDate || prev?.date || "",
+        trialRuleKeys: prev?.trialRuleKeys.includes(targetRuleKey)
+          ? prev.trialRuleKeys
+          : [...(prev?.trialRuleKeys ?? []), targetRuleKey],
+        trialPausedRules: response?.trialPausedRules ?? (prev?.trialPausedRules ?? []).filter((key) => key !== targetRuleKey),
+      }));
+      setActionFeedback({ tone: "success", text: `已恢复试用规则「${label}」今日试用。` });
+      setRefresh((v) => v + 1);
+    } catch (err) {
+      setActionFeedback({ tone: "error", text: err instanceof Error ? err.message : "恢复今日试用失败，请稍后重试。" });
+    } finally {
+      setResumingRuleKey(null);
+    }
+  }
+
   async function confirmRequeue() {
     if (!requeueTarget) return;
     setRequeueBusy(true);
@@ -411,6 +440,7 @@ export default function ImportAutomationQueueView({ currentUser, initialFocus, o
               const ruleIsTrial = isTrialRule({ trial: (row as LogicalRunRow & { trial?: boolean }).trial, ruleKey: row.ruleKey }, trialRuleKeys);
               const rulePausedToday = isTrialPausedToday(row.ruleKey, pausedTrialRules);
               const showPauseTrial = canPauseTrialToday(ruleIsTrial, rulePausedToday, canOperateTrial) && Boolean(row.ruleKey);
+              const showResumeTrial = canOperateTrial && ruleIsTrial && rulePausedToday && Boolean(row.ruleKey);
               return <Fragment key={row.logicalRunId}>
                 <tr className={open ? "import-run-expanded" : ""}>
                   <td>
@@ -459,6 +489,14 @@ export default function ImportAutomationQueueView({ currentUser, initialFocus, o
                           disabled={pausingRuleKey === row.ruleKey}
                           onClick={() => void pauseTrialToday(row.ruleKey!, entityLabelForRow(row))}
                         >{pausingRuleKey === row.ruleKey ? "停试中…" : "今日停试"}</button>
+                      )}
+                      {showResumeTrial && row.ruleKey && (
+                        <button
+                          type="button"
+                          className="secondary-button"
+                          disabled={resumingRuleKey === row.ruleKey}
+                          onClick={() => void resumeTrialToday(row.ruleKey!, entityLabelForRow(row))}
+                        >{resumingRuleKey === row.ruleKey ? "恢复中…" : "恢复今日试用"}</button>
                       )}
                       {canRequeue ? (
                         <button

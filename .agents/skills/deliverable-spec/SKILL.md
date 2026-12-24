@@ -45,4 +45,4 @@ description: 交付可编辑产物或文件时用：出 xlsx、HTML 页面或报
 ## 五、做不到的两件
 
 1. **排版工具不算数**。聚合、口径、剔除都在你自己的分析里；排版脚本只负责外观。
-2. **不默认出 PDF / docx**。先想清楚对方是不是真的要 PDF：xlsx 与 HTML 覆盖了绝大多数场景，而 PDF 既不能算也不能交互；真要转格式，Agent 环境里有 `pandoc` 与 `poppler-utils`。
+2. **不默认出 PDF / docx**。先想清楚对方是不是真的要 PDF：xlsx 与 HTML 覆盖了绝大多数场景，而 PDF 既不能算也不能交互；AI 容器环境未预装 `pandoc`、`poppler-utils`（`pdftoppm`）、`LibreOffice`（`soffice`）或 `Playwright`，在对话/容器内可通过系统工具 `generate_business_file` 导出 `.pdf`/`.docx`/`.xlsx`/`.html`，仅在已安装上述外部二进制的宿主机环境才可直接调用命令行转换。

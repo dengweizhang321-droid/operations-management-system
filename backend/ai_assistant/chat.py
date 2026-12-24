@@ -331,6 +331,11 @@ def _fit_execution(execution):
         encoded = canonical(working)
         if len(encoded.encode()) <= EXECUTION_MAX_BYTES:
             return encoded, working
+    if "skillPackages" in working:
+        working.pop("skillPackages", None)
+        encoded = canonical(working)
+        if len(encoded.encode()) <= EXECUTION_MAX_BYTES:
+            return encoded, working
     without = {k: v for k, v in working.items() if k != "guidance"}
     # canonical(without) omits the key itself, so reserve '"guidance":' plus the
     # separating comma before handing the remainder to the fitter.
@@ -2106,8 +2111,16 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
                     frames[-1]["content"] += "\n<verified_promotion_diagnostic>" + canonical(promotion_data).replace("<", "\\u003c") + "</verified_promotion_diagnostic>"
                     if promotion_data["status"] != "complete":
                         finish_only = True
+            from . import skill_packages
             skill_prompt, skill_evidence = ("", {}) if scheduled_analysis is not None else report_library.guidance(prompt, effective_context, eligible_tools, mentioned_skill_ids, library=library_snapshot)
+            pkg_skill_prompt, pkg_skill_evidence = (
+                ("", {})
+                if (scheduled_analysis is not None or is_colleague_only)
+                else skill_packages.skill_packages_prompt_context(prompt, effective_context)
+            )
             execution["skills"] = skill_evidence
+            if pkg_skill_evidence:
+                execution["skillPackages"] = pkg_skill_evidence
             if settings_applicable:
                 execution["conversationSettings"] = {
                     "thinkingLevel": thinking_level or None,
@@ -2139,7 +2152,7 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
                 )
             if chat_images and frames:
                 frames[-1] = _apply_images_to_user_frame(frames[-1], chat_images, model.protocol)
-            base_system = system + skill_prompt
+            base_system = system + skill_prompt + pkg_skill_prompt
             # Interactive DingTalk questions may need to discover and page
             # across many domains. Group and direct-message entry points opt out
             # of the aggregate count ceiling while the 260-second channel

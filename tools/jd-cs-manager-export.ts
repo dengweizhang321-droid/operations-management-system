@@ -24,6 +24,14 @@ export type JdCsManagerBatch = {
   filePath: string;
 };
 
+export type JdCsSkippedEmptyOrderRange = {
+  source: "jd_cs_promoted_orders" | "jd_cs_recommended_orders";
+  startDate: string;
+  endDate: string;
+  filePath: string;
+  reason: "empty_export_fail_closed";
+};
+
 export type JdCsManagerImportResult = {
   status: "imported" | "duplicate";
   /** The reception batch (the one coverage is judged by). */
@@ -31,6 +39,8 @@ export type JdCsManagerImportResult = {
   /** Sum of the rows of all imported batches. */
   rowCount: number;
   batches: JdCsManagerBatch[];
+  /** Explicit audit of contiguous ranges where order export returned 0 rows and Netshop zero-row fail-closed skipped HTTP replacement. */
+  skippedEmptyOrderRanges?: JdCsSkippedEmptyOrderRange[];
 };
 
 // The order page also serves the reception form calls, so a round navigates once.
@@ -209,6 +219,30 @@ async function fetchRecommendSummary(page: import("playwright-core").Page, day: 
 
 export type JdCsManagerImportStep = { source: JdCsManagerBatch["source"]; fileName: string; headers: readonly string[]; rows: string[][]; skipWhenEmpty: boolean };
 
+/** Partitions fetched CS manager rows strictly by contiguous date ranges (`groupJdCsDays(finishedDates)`),
+ * preventing non-contiguous backfill ranges from wiping un-fetched middle days in NetshopRow, while keeping
+ * contiguous 7-day rolling windows together so days with 0 remaining orders are cleaned up whenever the
+ * contiguous window contains >= 1 order row. */
+export function partitionJdCsImportRanges(
+  shop: string,
+  finishedDates: readonly string[],
+  rows: { promotedRows: string[][]; recommendedRows: string[][]; receptionRows: string[][] },
+): Array<{ startDate: string; endDate: string; steps: JdCsManagerImportStep[] }> {
+  const ranges = groupJdCsDays(finishedDates);
+  const inRange = (r: string[], startDate: string, endDate: string) => {
+    const day = (r[0] ?? "").slice(0, 10);
+    return day >= startDate && day <= endDate;
+  };
+  return ranges.map(({ startDate, endDate }) => ({
+    startDate,
+    endDate,
+    steps: jdCsManagerImportPlan(shop, `${startDate}_${endDate}`, {
+      promotedRows: rows.promotedRows.filter((r) => inRange(r, startDate, endDate)),
+      recommendedRows: rows.recommendedRows.filter((r) => inRange(r, startDate, endDate)),
+      receptionRows: rows.receptionRows.filter((r) => inRange(r, startDate, endDate)),
+    }),
+  }));
+}
 /** Import order. Coverage is judged by jd_cs_reception alone, so it goes last: if an order import
  * fails, the day still reads as missing and the next attempt fetches all three again. */
 export function jdCsManagerImportPlan(
@@ -357,43 +391,58 @@ export async function runJdCsManagerExportAndImport(options: {
     })),
   );
 
-  const startDate = finishedDates[0]!;
-  const endDate = finishedDates[finishedDates.length - 1]!;
   await mkdir(downloadDir, { recursive: true });
   const shop = options.store.shopName;
-  const range = `${startDate}_${endDate}`;
-  const plan = jdCsManagerImportPlan(shop, range, { promotedRows, recommendedRows, receptionRows });
+  const partitioned = partitionJdCsImportRanges(shop, finishedDates, { promotedRows, recommendedRows, receptionRows });
   const batches: JdCsManagerBatch[] = [];
-  for (const item of plan) {
-    if (item.skipWhenEmpty && item.rows.length === 0) continue;
-    const bytes = Buffer.from(buildCsv(item.headers, item.rows), "utf8");
-    const filePath = path.join(downloadDir, item.fileName);
-    await writeFile(filePath, bytes);
-    const imported = await importNetshopCsv({
-      baseUrl: options.baseUrl,
-      request: options.request,
-      source: item.source,
-      shopName: options.store.shopName,
-      startDate,
-      endDate,
-      fileName: item.fileName,
-      bytes,
-      failureCode: `JD_CS_MANAGER_${item.source.replace(/^jd_cs_/, "").toUpperCase()}_IMPORT_FAILED`,
-    });
-    batches.push({
-      source: item.source,
-      status: imported.status,
-      batchId: imported.batchId,
-      rowCount: imported.rowCount ?? item.rows.length,
-      filePath,
-    });
+  const skippedEmptyOrderRanges: JdCsSkippedEmptyOrderRange[] = [];
+  for (const segment of partitioned) {
+    for (const item of segment.steps) {
+      const bytes = Buffer.from(buildCsv(item.headers, item.rows), "utf8");
+      const filePath = path.join(downloadDir, item.fileName);
+      await writeFile(filePath, bytes);
+      if (item.skipWhenEmpty && item.rows.length === 0) {
+        if (item.source === "jd_cs_promoted_orders" || item.source === "jd_cs_recommended_orders") {
+          skippedEmptyOrderRanges.push({
+            source: item.source,
+            startDate: segment.startDate,
+            endDate: segment.endDate,
+            filePath,
+            reason: "empty_export_fail_closed",
+          });
+          console.warn(
+            `[jd-cs-manager] skipped empty order import source=${item.source} shop=${shop} range=${segment.startDate}..${segment.endDate} (saved header-only evidence at ${filePath}; netshop zero-row fail-closed preserves existing rows without authoritative empty-set proof)`,
+          );
+        }
+        continue;
+      }
+      const imported = await importNetshopCsv({
+        baseUrl: options.baseUrl,
+        request: options.request,
+        source: item.source,
+        shopName: options.store.shopName,
+        startDate: segment.startDate,
+        endDate: segment.endDate,
+        fileName: item.fileName,
+        bytes,
+        failureCode: `JD_CS_MANAGER_${item.source.replace(/^jd_cs_/, "").toUpperCase()}_IMPORT_FAILED`,
+      });
+      batches.push({
+        source: item.source,
+        status: imported.status,
+        batchId: imported.batchId,
+        rowCount: imported.rowCount ?? item.rows.length,
+        filePath,
+      });
+    }
   }
-  const reception = batches.find((batch) => batch.source === "jd_cs_reception");
+  const reception = [...batches].reverse().find((batch) => batch.source === "jd_cs_reception");
   if (!reception) throw new Error("JD_CS_MANAGER_RECEPTION_IMPORT_FAILED");
   return {
     status: batches.some((batch) => batch.status === "imported") ? "imported" : "duplicate",
     batchId: reception.batchId,
     rowCount: batches.reduce((sum, batch) => sum + batch.rowCount, 0),
     batches,
+    ...(skippedEmptyOrderRanges.length > 0 ? { skippedEmptyOrderRanges } : {}),
   };
 }

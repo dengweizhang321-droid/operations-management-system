@@ -9,6 +9,8 @@ metadata:
 
 # 京东自营批量发品包
 
+> **运行环境边界（重要）**：本技能目录下的 6 个核心脚本（`unpack.py`、`inspect_template.py`、`scan_images.py`、`build_pkg.py`、`verify_pkg.py`、`jdpub.py`）仅依赖 Python 标准库（`zipfile`、`xml.etree.ElementTree`）+ `openpyxl` + `Pillow`（`PIL`），可在纯 Python + `openpyxl`/`Pillow` 环境直接运行。AI 容器环境**未预装** `pdftotext`（poppler-utils）、`LibreOffice` 或其他外部二进制工具；若模板包附带说明 PDF 且当前容器无 PDF 提取工具，直接基于 `inspect_template.py` 读取的模板工作表约束与本技能规则执行，并在汇报中提示用户人工核对 PDF 补充说明。
+
 ## 零、适用范围与边界
 
 - **适用**：京东自营店在京麦用「批量发品」新发商品。用户给**类目发品模板**（京麦按三级类目下载的 zip，或里面那张 xlsx）+ **素材图**，你出一个**可直接上传的 zip**（顶层 = `批量发品图片文件夹/` + 模板原名的 xlsx）。
@@ -44,7 +46,7 @@ metadata:
    python3 <本技能目录>/scripts/inspect_template.py <单>/in/<模板目录或xlsx>
    python3 <本技能目录>/scripts/inspect_template.py <模板> --col AI AU     # 看某几列的完整下拉
    ```
-   模板包里如果带说明 pdf，用 `pdftotext` 读一遍；它写的图片规则与第三节不一致时**以它为准**并在汇报里说明。
+   模板包里如果带说明 pdf：仅在已安装 poppler 工具的宿主机环境才可用 `pdftotext` 辅助读取；AI 容器内未预装该外部二进制，直接以 `inspect_template.py` 读取的模板列约束与第三节图片规则为准，并在汇报里注明说明 PDF 未在容器内解析。
 3. **扫图 + 出缩略图总览**
    ```bash
    python3 <本技能目录>/scripts/scan_images.py <单>/in/<素材目录> --sheet <单>/sheets
@@ -52,7 +54,7 @@ metadata:
    清单里标 ⚠ 的要处理（超尺寸、超 3MB、带 EXIF 旋转、CMYK）。先看 `总览_*.jpg` 认出每张图是什么，再**逐张打开所有带字的图**（带价主图、SKU 参数图、证书、详情里的参数屏）。**文件名不可信，以图的内容为准。**必查项见第三节。
 4. **查系统里的同类现有链接**（没有同类就跳过，并在汇报里说明「没有可参照的现有链接」）
    - `get_netshop_sku_attributes`（结合 `lookup_erp_goods_by_jd_sku`）：按用户给的或你查到的同类 SPU / SKU 编码查现有标题写法、款式（颜色名称）写法、采销员与商品属性。
-   - `lookup_erp_product_master` / `get_finance_page_data` / `query_system_dataset`：核对这个货品在不在定价与 ERP 档案里；在就拿它的到手价 / 后台价 / 市场价 / 自营采购价与图上的价格对一遍。
+   - `lookup_erp_goods_by_jd_sku` / `get_finance_page_data` / `query_system_dataset`（`rows_erp_product_master`）：核对这个货品在不在定价与 ERP 档案里；在就拿它的到手价 / 后台价 / 市场价 / 自营采购价与图上的价格对一遍。
 5. **定每一格填什么**：惯例与公式读 `references/填表惯例.md`（价格怎么算、哪些列留空、标题与款式怎么写）。
 6. **写发品描述** `<单>/spec.json`：写法读 `references/发品描述写法.md`。列用「字母:表头名」指，价格给到手价让脚本算。
 7. **出包**

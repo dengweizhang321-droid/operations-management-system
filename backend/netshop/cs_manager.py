@@ -165,15 +165,31 @@ def _kpi_values(totals: _Totals) -> dict[str, float | None]:
     }
 
 
-def _kpi_block(current: dict, previous: dict) -> dict[str, dict]:
+def _kpi_block(
+    current: dict,
+    previous: dict,
+    *,
+    comparable_current: dict | None = None,
+    comparable: bool = True,
+) -> dict[str, dict]:
     block = {}
+    comp_cur = current if comparable_current is None else comparable_current
     for key, value in current.items():
-        before = previous.get(key)
-        block[key] = {
+        before = previous.get(key) if comparable else None
+        cur_for_delta = comp_cur.get(key) if comparable else None
+        change_ratio = (
+            (cur_for_delta - before) / before
+            if comparable and cur_for_delta is not None and before not in (None, 0)
+            else None
+        )
+        entry = {
             "value": value,
             "previous": before,
-            "changeRatio": (value - before) / before if value is not None and before not in (None, 0) else None,
+            "changeRatio": change_ratio,
         }
+        if comparable_current is not None:
+            entry["comparableCurrent"] = cur_for_delta
+        block[key] = entry
     return block
 
 
@@ -347,19 +363,24 @@ def read_cs_manager(spec: dict[str, object]) -> dict[str, object]:
     )
     previous_rows = list(
         _rows(RECEPTION, shop, previous_start, previous_end).filter(warehouse_type="店铺合计")
-        .values_list("metrics_json", flat=True)[:ROW_HARD_LIMIT]
+        .values_list("shop_name", "business_date", "metrics_json")[:ROW_HARD_LIMIT]
     )
     dates_by_store: dict[str, set[str]] = defaultdict(set)
     for shop_name, business_date, _metrics in totals_rows:
         if shop_name and business_date:
             dates_by_store[shop_name].add(business_date)
 
+    prev_dates_by_store: dict[str, set[str]] = defaultdict(set)
+    for shop_name, business_date, _metrics in previous_rows:
+        if shop_name and business_date:
+            prev_dates_by_store[shop_name].add(business_date)
+
     if shop:
         target_stores = [shop]
         covered = sorted(dates_by_store.get(shop, set()))
     else:
         expected_stores = _expected_cs_manager_stores()
-        target_stores = sorted(set(expected_stores) | set(dates_by_store))
+        target_stores = sorted(set(expected_stores) | set(dates_by_store) | set(prev_dates_by_store))
         if expected_stores:
             all_expected_dates = set().union(*(dates_by_store.get(name, set()) for name in expected_stores))
             covered = sorted(
@@ -370,17 +391,92 @@ def read_cs_manager(spec: dict[str, object]) -> dict[str, object]:
             covered = sorted({row[1] for row in totals_rows if row[1]})
 
     store_coverage = {}
+    previous_store_coverage = {}
     for store_name in target_stores:
         store_dates = sorted(dates_by_store.get(store_name, set()))
+        prev_store_dates = sorted(prev_dates_by_store.get(store_name, set()))
         store_coverage[store_name] = {
             "coveredDays": len(store_dates),
             "requestedDays": days,
             "missingDays": days - len(store_dates),
             "latestDate": store_dates[-1] if store_dates else None,
         }
+        previous_store_coverage[store_name] = {
+            "coveredDays": len(prev_store_dates),
+            "requestedDays": days,
+            "missingDays": days - len(prev_store_dates),
+            "latestDate": prev_store_dates[-1] if prev_store_dates else None,
+        }
 
     current_totals = _totals_of(row[2] for row in totals_rows)
-    kpis = _kpi_block(_kpi_values(current_totals), _kpi_values(_totals_of(previous_rows)))
+    current_stores = {s for s, ds in dates_by_store.items() if ds}
+    previous_stores = {s for s, ds in prev_dates_by_store.items() if ds}
+    comparability_note: str | None = None
+    comparable_stores: list[str]
+    excluded_stores: list[str] = []
+
+    if shop:
+        comparable_stores = [shop] if (shop in current_stores and shop in previous_stores) else []
+        kpis = _kpi_block(
+            _kpi_values(current_totals),
+            _kpi_values(_totals_of(row[2] for row in previous_rows)),
+            comparable=True,
+        )
+    else:
+        # All-store summary (`shop == ""`): never divide 4-store current total by 3-store previous total!
+        # Compute WoW over the intersection of stores completely covered across all `days` in BOTH periods
+        # (preserving single-store parity when the exact same single store is observed in both periods).
+        full_both_stores = sorted(
+            s
+            for s in (current_stores & previous_stores)
+            if len(dates_by_store.get(s, set())) == days and len(prev_dates_by_store.get(s, set())) == days
+        )
+        all_observed = sorted(current_stores | previous_stores)
+        all_equal_full = (
+            bool(current_stores)
+            and current_stores == previous_stores
+            and len(full_both_stores) == len(current_stores)
+        )
+        single_same_store = (
+            len(all_observed) == 1 and current_stores == previous_stores
+        )
+        if all_equal_full or single_same_store:
+            comparable_stores = all_observed
+            kpis = _kpi_block(
+                _kpi_values(current_totals),
+                _kpi_values(_totals_of(row[2] for row in previous_rows)),
+                comparable=True,
+            )
+        elif full_both_stores:
+            comparable_stores = full_both_stores
+            comp_set = set(full_both_stores)
+            excluded_stores = [s for s in all_observed if s not in comp_set]
+            comp_cur_totals = _totals_of(m for s, _d, m in totals_rows if s in comp_set)
+            comp_prev_totals = _totals_of(m for s, _d, m in previous_rows if s in comp_set)
+            comparability_note = (
+                f"本期覆盖 {len(current_stores)} 店、上期覆盖 {len(previous_stores)} 店；"
+                f"为避免不等店硬加导致假环比，环比仅按两期均完整覆盖 {days} 天的 "
+                f"{len(full_both_stores)} 家可比店铺交集（{'、'.join(full_both_stores)}）计算。"
+            )
+            kpis = _kpi_block(
+                _kpi_values(current_totals),
+                _kpi_values(comp_prev_totals),
+                comparable_current=_kpi_values(comp_cur_totals),
+                comparable=True,
+            )
+        else:
+            comparable_stores = []
+            excluded_stores = all_observed if previous_stores or current_stores else []
+            if current_stores or previous_stores:
+                comparability_note = (
+                    f"本期覆盖店铺（{len(current_stores)}家）与上期覆盖店铺（{len(previous_stores)}家）"
+                    f"无共同完整覆盖 {days} 天的可比交集，环比已置空。"
+                )
+            kpis = _kpi_block(
+                _kpi_values(current_totals),
+                {},
+                comparable=False,
+            )
 
     per_day: dict[str, _Totals] = {}
     for _shop_name, business_date, metrics in totals_rows:
@@ -421,6 +517,15 @@ def read_cs_manager(spec: dict[str, object]) -> dict[str, object]:
             "latestDate": covered[-1] if covered else None,
             "storeCoverage": store_coverage,
         },
+        "previousStoreCoverage": previous_store_coverage,
+        "comparability": {
+            "comparable": len(comparable_stores) > 0 and not excluded_stores,
+            "intersectionComparable": len(comparable_stores) > 0,
+            "comparableStores": comparable_stores,
+            "excludedStores": excluded_stores,
+            "comparabilityNote": comparability_note,
+        },
+        "comparabilityNote": comparability_note,
         "storeCoverage": store_coverage,
         "kpis": kpis,
         "daily": daily,

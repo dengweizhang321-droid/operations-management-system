@@ -5,19 +5,221 @@ import { scheduleErrorLabel } from "@/lib/ai/schedule-presentation";
 import { consumeSchedulePrefillDraft, formatScheduleWeekday } from "@/lib/ai/ux-helpers";
 import { ThinkingControl } from "./ai-composer-controls";
 
-type Schedule = { id: string; name: string; prompt: string; cadence: "daily" | "weekly" | "monthly"; hour: number; minute: number; day: number;
-  modelId: string; executionMode: "open_analysis" | "guangdong_monitor"; thinkingLevel: string;
-  contentType: "text" | "screenshot" | "report_file"; sourceRef: string; targetType: "group" | "person"; targetId: string; senderId: string; enabled: boolean; version: number; nextRunAt: string | null; lastRunAt: string | null };
-type DeliveryObservation = { stage: string; outcome: string; elapsedMs?: number; platformCode?: string;
-  platformCodeSha256?: string; requestIdSha256?: string; receiptSha256?: string; transport?: { httpStatus?: number } };
-type Run = { id: string; scheduleId: string; scheduledAt: string; status: string; errorCode: string;
-  dataStatus: string; analysisStatus: string; deliveryStatus: string;
+type DeterministicExecutionMode =
+  | "ops_jackyun_link_check"
+  | "inventory_replenishment_summary"
+  | "market_benchmark_sentinel"
+  | "daily_sales_report"
+  | "ops_daily_gap_reconcile"
+  | "jzt_daily_patrol"
+  | "finance_drive_poll"
+  | "netshop_weekly_report"
+  | "cs_weekly_insights";
+
+type ExecutionMode = "open_analysis" | "guangdong_monitor" | DeterministicExecutionMode;
+
+type Schedule = {
+  id: string;
+  name: string;
+  prompt: string;
+  cadence: "daily" | "weekly" | "monthly";
+  hour: number;
+  minute: number;
+  day: number;
+  modelId: string;
+  executionMode: ExecutionMode;
+  thinkingLevel: string;
+  contentType: "text" | "screenshot" | "report_file";
+  sourceRef: string;
+  targetType: "group" | "person";
+  targetId: string;
+  senderId: string;
+  enabled: boolean;
+  version: number;
+  nextRunAt: string | null;
+  lastRunAt: string | null;
+};
+type DeliveryObservation = {
+  stage: string;
+  outcome: string;
+  elapsedMs?: number;
+  platformCode?: string;
+  platformCodeSha256?: string;
+  requestIdSha256?: string;
+  receiptSha256?: string;
+  transport?: { httpStatus?: number };
+};
+type Run = {
+  id: string;
+  scheduleId: string;
+  scheduledAt: string;
+  status: string;
+  errorCode: string;
+  dataStatus: string;
+  analysisStatus: string;
+  deliveryStatus: string;
   stages: Record<string, { errorCode: string; startedAt?: string; completedAt?: string; observation?: DeliveryObservation }>;
-  modelSnapshot: { name?: string; version?: number; adapterVersion?: string } };
-type Draft = Pick<Schedule, "name" | "prompt" | "contentType" | "sourceRef" | "modelId" | "executionMode" | "thinkingLevel" | "cadence" | "hour" | "minute" | "day" | "targetType" | "targetId" | "senderId" | "enabled"> & { id?: string; expectedVersion?: number };
+  modelSnapshot: { name?: string; version?: number; adapterVersion?: string };
+};
+type Draft = Pick<
+  Schedule,
+  | "name"
+  | "prompt"
+  | "contentType"
+  | "sourceRef"
+  | "modelId"
+  | "executionMode"
+  | "thinkingLevel"
+  | "cadence"
+  | "hour"
+  | "minute"
+  | "day"
+  | "targetType"
+  | "targetId"
+  | "senderId"
+  | "enabled"
+> & { id?: string; expectedVersion?: number };
 type Model = { id: string; name: string; status: string; modelType: string; isDefault?: boolean; supportedThinkingLevels?: string[] };
 type Group = { id: string; name: string; enabled: boolean };
 type Report = { id: string; name: string; status: string; dryRun: boolean };
+
+type DeterministicPreset = {
+  mode: DeterministicExecutionMode;
+  optionLabel: string;
+  badgeLabel: string;
+  defaultName: string;
+  defaultPrompt: string;
+  cadence: "daily" | "weekly";
+  day: number;
+  hour: number;
+  minute: number;
+  timeHint: string;
+  description: string;
+};
+
+const DETERMINISTIC_PRESETS: readonly DeterministicPreset[] = [
+  {
+    mode: "ops_jackyun_link_check",
+    optionLabel: "吉客云跨表断链体检（建议每日 00:45）",
+    badgeLabel: "00:45 跨表断链体检",
+    defaultName: "00:45 吉客云入库后跨表断链与异常单体检",
+    defaultPrompt: "执行吉客云入库后跨表映射断链、缺失货品成本及特殊标记/刷刷仓异常单自动体检（确定性执行，不消耗 AI 模型额度；仅在发现新异常指纹时投递到已批准群）。",
+    cadence: "daily",
+    day: 1,
+    hour: 0,
+    minute: 45,
+    timeHint: "建议每日 00:45（避开 00:10 吉客云五表导出窗口）",
+    description: "核查销售明细、组合装 BOM 与网店映射的未入主档 ERP 编码、缺失成本及仓店断链；顺带扫描吉客云特殊旗标与刷刷仓异常订单并推送 4 位确认码剔除草稿。投递成功后才记录当日指纹。",
+  },
+  {
+    mode: "inventory_replenishment_summary",
+    optionLabel: "自营全仓补货核算与确认派单（建议每日 09:15）",
+    badgeLabel: "09:15 自营补货派单",
+    defaultName: "09:15 自营全仓补货核算与确认派单",
+    defaultPrompt: "执行京东自营全仓补货缺口核算、>180天高龄锁仓检查，并生成 4 位确认码备货派单草稿（群内回复「@志高助手 确认 XXXX」即可落库派单）。",
+    cadence: "daily",
+    day: 1,
+    hour: 9,
+    minute: 15,
+    timeHint: "建议每日 09:15（08:40 自营入仓采集完成后）",
+    description: "汇总自营全仓补货缺口与停补/库龄锁仓状态；存在可派单 SKU 时自动创建 15 分钟有效的 4 位确认码草稿。",
+  },
+  {
+    mode: "market_benchmark_sentinel",
+    optionLabel: "竞品对标组异动哨兵（建议每日 10:55）",
+    badgeLabel: "10:55 竞品异动哨兵",
+    defaultName: "10:55 市场竞品对标组异动哨兵",
+    defaultPrompt: "扫描已启用的市场竞品对标组价格变动、排名跳变与新进榜单异动（无异动自动静默跳过，不打扰群聊）。",
+    cadence: "daily",
+    day: 1,
+    hour: 10,
+    minute: 55,
+    timeHint: "建议每日 10:55（10:30 京东市场榜单导入完成后）",
+    description: "对比同口径榜单周期内对标组竞品价格与排名异动，0 异动时记为无预警跳过。",
+  },
+  {
+    mode: "daily_sales_report",
+    optionLabel: "18 列销售日报长图播报（建议每日 12:00，最晚 12:30 出报）",
+    badgeLabel: "12:00 销售日报长图",
+    defaultName: "12:00 自品牌项目组销售额日报长图",
+    defaultPrompt: "检查吉客云、京东商智、京准通及阿里妈妈数据齐备度；未齐备则每 15 分钟自动复查，12:30 截止时刻保底强制渲染并发送 18 列高清销售日报 PNG 长图。",
+    cadence: "daily",
+    day: 1,
+    hour: 12,
+    minute: 0,
+    timeHint: "建议每日 12:00（未齐备自动每 15 分钟复查，12:30 准点保底出报）",
+    description: "自动等待全平台昨日数据齐备；若至 12:30 仍有未出数来源，自动附带缺数提示保底渲染并发出日报长图，绝不跨日漏发。",
+  },
+  {
+    mode: "ops_daily_gap_reconcile",
+    optionLabel: "全店自动导入缺口指纹对账（建议每日 12:30）",
+    badgeLabel: "12:30 抓数缺口对账",
+    defaultName: "12:30 全店应导 vs 实入缺口指纹对账",
+    defaultPrompt: "比对 autoimport_rules 启用规则与各业务库实际落库批次，区分真缺失、平台未出数、不适用与今日停试；仅当缺口指纹变化时告警，投递成功后落盘指纹。",
+    cadence: "daily",
+    day: 1,
+    hour: 12,
+    minute: 30,
+    timeHint: "建议每日 12:30（上午天猫/京东日常采集轮次结束后）",
+    description: "全量核对各店铺昨日应导与实入批次覆盖；同一缺口指纹不重复刷屏，钉钉投递成功后才写入状态指纹。",
+  },
+  {
+    mode: "jzt_daily_patrol",
+    optionLabel: "京准通成熟窗巡检与影子账本（建议每日 13:00）",
+    badgeLabel: "13:00 京准通巡检",
+    defaultName: "13:00 京准通成熟归因巡检与否词草稿",
+    defaultPrompt: "执行京准通成熟期 ROI 熔断评估、自然词/客服词保护过滤与影子账本记录；实盘模式下自动生成 4 位确认码否词工单草稿。",
+    cadence: "daily",
+    day: 1,
+    hour: 13,
+    minute: 0,
+    timeHint: "建议每日 13:00",
+    description: "按成熟归因窗口评估各店京准通 ROI 与无效花费词，影子模式仅记账验证，实盘模式推送 4 位确认码由运营/管理员确认。",
+  },
+  {
+    mode: "finance_drive_poll",
+    optionLabel: "钉盘财报与费率表轮询预检（建议每日 14:00）",
+    badgeLabel: "14:00 钉盘财报预检",
+    defaultName: "14:00 钉盘月度财报与快递费率轮询预检",
+    defaultPrompt: "通过本机 5792 DWS 桥轮询钉盘新上传的月度财报与 SKU 快递费率表（可在下方补充 folderId=目录ID 或 query=财报），零写入预检通过后推送 4 位确认码，确认入库后自动回传核销 Excel。",
+    cadence: "daily",
+    day: 1,
+    hour: 14,
+    minute: 0,
+    timeHint: "建议每日 14:00（可在执行内容中填写 folderId=钉盘目录ID 或 query=财报）",
+    description: "零数据库写入完成财报/费率表 SHA-256 去重与结构预检；管理员在群内回复「@志高助手 确认 XXXX」后正式入库并随消息回传差异与返点核销表。",
+  },
+  {
+    mode: "netshop_weekly_report",
+    optionLabel: "原生图表网店周会 Excel 归档（建议每周一 09:00）",
+    badgeLabel: "周一 09:00 网店周报",
+    defaultName: "周一 09:00 网店周会原生图表 Excel 归档",
+    defaultPrompt: "生成最近完整自然周的网店周会多店数据与原生图表 Excel 报表，自动归档至钉盘并播报文件摘要与 SHA-256。",
+    cadence: "weekly",
+    day: 1,
+    hour: 9,
+    minute: 0,
+    timeHint: "建议每周一 09:00",
+    description: "汇总最近完整周各网店销售、流量与推广指标，生成带原生 OOXML 图表的周会 Excel 并归档。",
+  },
+  {
+    mode: "cs_weekly_insights",
+    optionLabel: "客服 24h 慢响应与未转化周报（建议每周一 09:30）",
+    badgeLabel: "周一 09:30 客服洞察",
+    defaultName: "周一 09:30 客服 24h 慢响应与未转化周报",
+    defaultPrompt: "重算排除内部账号后的客服真实首响，汇总上周 24h 慢响应会话与未转化高频问题榜并推送周报。",
+    cadence: "weekly",
+    day: 1,
+    hour: 9,
+    minute: 30,
+    timeHint: "建议每周一 09:30",
+    description: "自动剔除白名单/内部测试会话，输出上周慢响应会话剖析与未转化高频咨询问题周报。",
+  },
+] as const;
+
+const PRESET_BY_MODE = new Map<string, DeterministicPreset>(DETERMINISTIC_PRESETS.map(p => [p.mode, p]));
+const isDeterministicMode = (mode: ExecutionMode): mode is DeterministicExecutionMode => PRESET_BY_MODE.has(mode);
+
 const pages = [
   ["workflow:launch-followup", "运营事务 · 上新跟进 · 钉钉周报完整表格（最近完整周）"],
   ["dashboard:overview", "BI 看板 · 总览"], ["shop:analysis", "网店分析 · 总览"],
@@ -25,7 +227,23 @@ const pages = [
   ["sales:overview", "销售分析 · 总览"], ["inventory:overview", "库存管理 · 总览"],
   ["inventory:guangdong", "库存管理 · 广东仓"], ["market:ranking", "市场分析 · 榜单"],
 ] as const;
-const empty = (): Draft => ({ name: "", prompt: "", contentType: "text", sourceRef: "", modelId: "", executionMode: "open_analysis", thinkingLevel: "", cadence: "daily", hour: 9, minute: 0, day: 1, targetType: "person", targetId: "", senderId: "", enabled: false });
+const empty = (): Draft => ({
+  name: "",
+  prompt: "",
+  contentType: "text",
+  sourceRef: "",
+  modelId: "",
+  executionMode: "open_analysis",
+  thinkingLevel: "",
+  cadence: "daily",
+  hour: 9,
+  minute: 0,
+  day: 1,
+  targetType: "person",
+  targetId: "",
+  senderId: "",
+  enabled: false,
+});
 const stageLabels: Record<string, string> = { pending: "待执行", running: "进行中", succeeded: "完成", failed: "失败", unknown: "结果未知", not_required: "未执行或不适用" };
 const labels: Record<string, string> = { queued: "等待接收器", running: "执行中", ready: "准备投递", sending: "发送请求处理中", sent: "历史发送完成记录", unknown: "结果未知，未自动重发", denied: "已拒绝或错过时段", failed: "执行失败" };
 const deliveryLabels: Record<string, string> = { preparing: "准备投递", in_flight: "发送请求处理中", not_sent: "未发出消息请求", rejected: "平台拒绝投递", unknown: "平台受理结果未知，未自动重发", accepted: "平台已受理，送达及已读未核验" };
@@ -38,6 +256,8 @@ const deliveryErrors: Record<string, string> = {
   dingtalk_send_unavailable: "钉钉消息请求未发出。",
   dingtalk_send_rejected: "钉钉明确拒绝本次投递。",
   dingtalk_preparation_interrupted: "投递准备中断，未发出消息请求。",
+  waiting_completeness: "来源数据尚未齐备，已安排 15 分钟后复查（12:30 截止保底出报）。",
+  deterministic_execution: "系统确定性直连执行（免模型调用）。",
 };
 const errorLabel = (code: string) => deliveryErrors[code] || scheduleErrorLabel(code);
 const digestPrefix = (value: string | undefined) => value?.slice(0, 12);
@@ -58,6 +278,7 @@ function ScheduleRunDetails({ run }: { run: Run }) {
   const observation = run.stages?.delivery?.observation;
   const delivery = observation && deliveryLabels[observation.outcome];
   const status = run.errorCode === "schedule_no_alerts" ? "无预警，无需发送"
+    : run.errorCode === "waiting_completeness" ? "等待数据齐备（自动复查）"
     : run.errorCode === "caption_sent_image_unknown" ? "文案已发送，图片未确认，未重发"
     : delivery ? "" : labels[run.status] || run.status;
   const phases = [["data", "取数", run.dataStatus], ["analysis", "分析", run.analysisStatus], ["delivery", "投递", run.deliveryStatus]] as const;
@@ -67,10 +288,13 @@ function ScheduleRunDetails({ run }: { run: Run }) {
     {Object.keys(run.stages || {}).length ? <div aria-label="分阶段执行状态">{phases.map(([key, title, phase]) => {
       const detail = run.stages[key];
       const withinAnalysis = key === "data" && detail?.errorCode === "data_within_open_analysis";
-      const result = withinAnalysis ? "随开放分析查询" : key === "analysis" && phase === "succeeded" ? "已生成"
+      const deterministicSkip = key === "analysis" && detail?.errorCode === "deterministic_execution";
+      const result = withinAnalysis ? "随开放分析查询"
+        : deterministicSkip ? "系统确定性直算（免模型）"
+        : key === "analysis" && phase === "succeeded" ? "已生成"
         : key === "delivery" && delivery ? delivery : stageLabels[phase] || phase;
       return <small key={key} title={[detail?.startedAt, detail?.completedAt].filter(Boolean).join(" → ")}>{title}：{result}
-        {detail?.errorCode && detail.errorCode !== run.errorCode && !withinAnalysis && ` · ${errorLabel(detail.errorCode)}`}</small>;
+        {detail?.errorCode && detail.errorCode !== run.errorCode && !withinAnalysis && !deterministicSkip && ` · ${errorLabel(detail.errorCode)}`}</small>;
     })}</div> : <small>旧记录未分段</small>}
     {observation && <DeliveryDetails observation={observation} />}
     {run.errorCode && !(delivery && run.errorCode === "delivery_unknown") && <small role="status">{errorLabel(run.errorCode)}</small>}
@@ -119,24 +343,116 @@ export default function AiDingTalkSchedulesView() {
   }, []);
   useEffect(() => {
     if (!editing || draft.contentType !== "text" || !draft.thinkingLevel) return;
+    if (isDeterministicMode(draft.executionMode)) {
+      setDraft(current => ({ ...current, modelId: "", thinkingLevel: "" }));
+      return;
+    }
     const resolved = models.find(model => model.id === (draft.modelId || models.find(m => m.isDefault)?.id));
     const supported = (resolved?.supportedThinkingLevels ?? []).filter(level => level !== "off");
     if (!supported.includes(draft.thinkingLevel)) setDraft(current => ({ ...current, thinkingLevel: "" }));
-  }, [editing, draft.contentType, draft.modelId, draft.thinkingLevel, models]);
+  }, [editing, draft.contentType, draft.executionMode, draft.modelId, draft.thinkingLevel, models]);
   useEffect(() => {
     if (!runs.some(run => ["queued", "running", "ready", "sending"].includes(run.status))) return;
     const timer = window.setTimeout(() => void load(), 5000);
     return () => window.clearTimeout(timer);
   }, [runs, load]);
+
+  const preferredApprovedGroupId = useCallback(() => {
+    const testGroup = groups.find(g => g.enabled && g.name === "测试群聊");
+    if (testGroup) return testGroup.id;
+    return groups.find(g => g.enabled)?.id || "";
+  }, [groups]);
+
+  const applyPresetToDraft = useCallback((preset: DeterministicPreset, overwriteAll: boolean) => {
+    setDraft(current => {
+      const prevPreset = PRESET_BY_MODE.get(current.executionMode);
+      const shouldFillName = overwriteAll || !current.name.trim() || (prevPreset && current.name === prevPreset.defaultName);
+      const shouldFillPrompt = overwriteAll || !current.prompt.trim() || (prevPreset && current.prompt === prevPreset.defaultPrompt);
+      const targetGroupId = current.targetType === "group" && current.targetId ? current.targetId : preferredApprovedGroupId();
+      return {
+        ...current,
+        contentType: "text",
+        sourceRef: "",
+        executionMode: preset.mode,
+        modelId: "",
+        thinkingLevel: "",
+        name: shouldFillName ? preset.defaultName : current.name,
+        prompt: shouldFillPrompt ? preset.defaultPrompt : current.prompt,
+        cadence: overwriteAll || !current.id ? preset.cadence : current.cadence,
+        day: overwriteAll || !current.id ? preset.day : current.day,
+        hour: overwriteAll || !current.id ? preset.hour : current.hour,
+        minute: overwriteAll || !current.id ? preset.minute : current.minute,
+        targetType: "group",
+        targetId: targetGroupId,
+      };
+    });
+  }, [preferredApprovedGroupId]);
+
+  const handleModeChange = (nextMode: ExecutionMode) => {
+    const preset = PRESET_BY_MODE.get(nextMode);
+    if (preset) {
+      applyPresetToDraft(preset, false);
+      return;
+    }
+    setDraft(current => {
+      const prevPreset = PRESET_BY_MODE.get(current.executionMode);
+      const clearPresetName = prevPreset && current.name === prevPreset.defaultName;
+      const clearPresetPrompt = prevPreset && current.prompt === prevPreset.defaultPrompt;
+      if (nextMode === "guangdong_monitor") {
+        return {
+          ...current,
+          executionMode: nextMode,
+          name: clearPresetName || !current.name.trim() ? "广东仓入仓监控风险播报" : current.name,
+          prompt: clearPresetPrompt || !current.prompt.trim() ? "请重点汇总广东仓缺货与低周转风险 SKU，按优先级列出跟进建议。" : current.prompt,
+        };
+      }
+      return {
+        ...current,
+        executionMode: nextMode,
+        name: clearPresetName ? "" : current.name,
+        prompt: clearPresetPrompt ? "" : current.prompt,
+      };
+    });
+  };
+
+  const openQuickCreatePreset = (preset: DeterministicPreset) => {
+    const existingSender = items[0]?.senderId || "";
+    setDraft({
+      ...empty(),
+      senderId: existingSender,
+      targetType: "group",
+      targetId: preferredApprovedGroupId(),
+      executionMode: preset.mode,
+      name: preset.defaultName,
+      prompt: preset.defaultPrompt,
+      cadence: preset.cadence,
+      day: preset.day,
+      hour: preset.hour,
+      minute: preset.minute,
+    });
+    setEditing(true);
+    setError("");
+    setNotice(`已填入「${preset.defaultName}」推荐时间与模板，请确认目标群（测试群聊）和执行账号 staffId 后保存。`);
+  };
+
   const save = async (event: FormEvent) => {
     event.preventDefault(); setBusy(true); setError(""); setNotice("");
     try {
-      await json(await fetch("/api/ai/dingtalk-schedules", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(draft) }));
+      const payload: Draft = isDeterministicMode(draft.executionMode)
+        ? { ...draft, modelId: "", thinkingLevel: "", targetType: "group" }
+        : draft;
+      await json(await fetch("/api/ai/dingtalk-schedules", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(payload) }));
       setDraft(empty()); setEditing(false); setNotice("任务已保存；启用任务将在接收器运行且身份核验通过后执行。"); await load();
     } catch (reason) { setError(reason instanceof Error ? reason.message : "保存失败"); } finally { setBusy(false); }
   };
   const run = async (item: Schedule) => {
-    const effect = item.contentType === "screenshot" ? (item.prompt ? "截取指定系统页面并由机器人发送一条标题与图片合并的图文消息" : "截取指定系统页面并由机器人发送图片") : item.contentType === "report_file" ? "读取已复核报告并由机器人发送 Excel 文件" : "调用付费 AI 模型并由机器人发送文字";
+    const effect = item.contentType === "screenshot"
+      ? (item.prompt ? "截取指定系统页面并由机器人发送一条标题与图片合并的图文消息" : "截取指定系统页面并由机器人发送图片")
+      : item.contentType === "report_file"
+        ? "读取已复核报告并由机器人发送 Excel 文件"
+        : isDeterministicMode(item.executionMode)
+          ? "执行系统确定性巡检/日报程序（不调用付费 AI 模型）并按规则由机器人投递"
+          : "调用付费 AI 模型并由机器人发送文字";
     if (!window.confirm(`确认立即执行“${item.name}”？将${effect}到钉钉${item.targetType === "group" ? "群" : "个人"}。`)) return;
     setBusy(true); setError(""); setNotice("");
     try {
@@ -145,25 +461,79 @@ export default function AiDingTalkSchedulesView() {
     } catch (reason) { setError(reason instanceof Error ? reason.message : "执行失败"); } finally { setBusy(false); }
   };
   const edit = (item: Schedule) => { setDraft({ id: item.id, expectedVersion: item.version, name: item.name, prompt: item.prompt, contentType: item.contentType || "text", sourceRef: item.sourceRef || "", modelId: item.modelId || "", executionMode: item.executionMode || "open_analysis", thinkingLevel: item.thinkingLevel || "", cadence: item.cadence, hour: item.hour, minute: item.minute, day: item.day, targetType: item.targetType, targetId: item.targetId, senderId: item.senderId, enabled: item.enabled }); setEditing(true); };
+
+  const activePreset = draft.contentType === "text" ? PRESET_BY_MODE.get(draft.executionMode) : undefined;
+  const configuredModes = new Set(items.map(i => i.executionMode));
+
   return <section className="panel ai-admin-card ai-ding-schedules">
-    <div className="section-header"><div><h3>AI定时任务</h3><p>按上海时间发送只读 AI 结果、指定系统页面截图或已复核的 Excel 报告。截图和文件由机器人身份发送；创建任务不会直接发送。</p></div><div><button type="button" className="secondary-button" onClick={() => void load()} disabled={busy}>刷新状态</button><button type="button" className="secondary-button" onClick={() => { setDraft(empty()); setEditing(true); }} disabled={busy}>新增任务</button></div></div>
+    <div className="section-header"><div><h3>AI定时任务</h3><p>按上海时间发送确定性巡检/日报播报、只读 AI 分析、系统页面截图或已复核 Excel 报告。工作流巡检与播报任务固定由「志高助手」发送到已批准群（测试群聊）；创建任务不会立即发送。</p></div><div><button type="button" className="secondary-button" onClick={() => void load()} disabled={busy}>刷新状态</button><button type="button" className="secondary-button" onClick={() => { setDraft(empty()); setEditing(true); }} disabled={busy}>新增任务</button></div></div>
+    <div className="ai-ding-preset-strip" aria-label="一键创建确定性自动化巡检与播报任务" style={{ display: "flex", flexWrap: "wrap", gap: "8px", alignItems: "center", marginBottom: "12px" }}>
+      <small style={{ fontWeight: 600 }}>快捷新建标准巡检/日报：</small>
+      {DETERMINISTIC_PRESETS.map(preset => (
+        <button
+          key={preset.mode}
+          type="button"
+          className="secondary-button"
+          disabled={busy}
+          title={`${preset.optionLabel} — ${preset.description}`}
+          onClick={() => openQuickCreatePreset(preset)}
+        >
+          {preset.badgeLabel}{configuredModes.has(preset.mode) ? "（已建）" : " +"}
+        </button>
+      ))}
+    </div>
     {(error || notice) && <p role={error ? "alert" : "status"} className={error ? "ai-ding-error" : "ai-ding-notice"}>{error || notice}</p>}
-    <div className="ai-ding-table-wrap"><table><thead><tr><th>名称</th><th>周期</th><th>执行内容</th><th>推送到</th><th>状态</th><th>下次执行</th><th>最近执行</th><th>操作</th></tr></thead><tbody>
-      {items.map(item => { const latest = runs.find(run => run.scheduleId === item.id); return <tr key={item.id}><td>{item.name}</td><td>{item.cadence === "daily" ? "每天" : item.cadence === "weekly" ? `每${formatScheduleWeekday(item.day)}` : `每月${item.day}日`} {String(item.hour).padStart(2, "0")}:{String(item.minute).padStart(2, "0")}</td><td className="ai-ding-prompt" title={item.prompt || item.sourceRef}>{item.contentType === "screenshot" ? `图片：${pages.find(p => p[0] === item.sourceRef)?.[1] || item.sourceRef}${item.prompt ? `；文案：${item.prompt}` : ""}` : item.contentType === "report_file" ? `Excel 报告 · ${item.sourceRef}` : item.prompt}</td><td>{item.targetType === "group" ? groups.find(g => g.id === item.targetId)?.name || item.targetId : `本人 · ${item.targetId}`}</td><td>{item.enabled ? "启用" : "已停用（可随时重新启用）"}</td><td>{when(item.nextRunAt)}</td><td>{latest ? <ScheduleRunDetails run={latest} /> : "尚未执行"}</td><td><button type="button" className="row-action" onClick={() => edit(item)}>编辑</button><button type="button" className="row-action" disabled={!item.enabled || busy} onClick={() => void run(item)}>立即执行</button></td></tr>; })}
-      {!items.length && <tr><td colSpan={8}>暂无定时任务；新增后默认停用，请核对目标和执行账号再启用。</td></tr>}
+    <div className="ai-ding-table-wrap"><table><thead><tr><th>名称</th><th>周期</th><th>执行模式 / 内容</th><th>推送到</th><th>状态</th><th>下次执行</th><th>最近执行</th><th>操作</th></tr></thead><tbody>
+      {items.map(item => {
+        const latest = runs.find(run => run.scheduleId === item.id);
+        const itemPreset = PRESET_BY_MODE.get(item.executionMode);
+        return <tr key={item.id}><td>{item.name}</td><td>{item.cadence === "daily" ? "每天" : item.cadence === "weekly" ? `每${formatScheduleWeekday(item.day)}` : `每月${item.day}日`} {String(item.hour).padStart(2, "0")}:{String(item.minute).padStart(2, "0")}</td><td className="ai-ding-prompt" title={item.prompt || item.sourceRef}>{item.contentType === "screenshot" ? `图片：${pages.find(p => p[0] === item.sourceRef)?.[1] || item.sourceRef}${item.prompt ? `；文案：${item.prompt}` : ""}` : item.contentType === "report_file" ? `Excel 报告 · ${item.sourceRef}` : itemPreset ? `[${itemPreset.badgeLabel}] ${item.prompt}` : item.prompt}</td><td>{item.targetType === "group" ? groups.find(g => g.id === item.targetId)?.name || item.targetId : `本人 · ${item.targetId}`}</td><td>{item.enabled ? "启用" : "已停用（可随时重新启用）"}</td><td>{when(item.nextRunAt)}</td><td>{latest ? <ScheduleRunDetails run={latest} /> : "尚未执行"}</td><td><button type="button" className="row-action" onClick={() => edit(item)}>编辑</button><button type="button" className="row-action" disabled={!item.enabled || busy} onClick={() => void run(item)}>立即执行</button></td></tr>;
+      })}
+      {!items.length && <tr><td colSpan={8}>暂无定时任务；可点击上方快捷按钮 10 秒创建标准巡检/日报，核对目标群和执行账号后再启用。</td></tr>}
     </tbody></table></div>
     {editing && <div className="ai-ding-modal-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) setEditing(false); }}><div className="ai-ding-modal" role="dialog" aria-modal="true" aria-label={draft.id ? "编辑定时任务" : "新增定时任务"}>
       <div className="section-header"><h3>{draft.id ? "编辑定时任务" : "新增定时任务"}</h3><button type="button" className="text-button" onClick={() => setEditing(false)} aria-label="关闭">×</button></div>
       <form className="ai-config-form" onSubmit={event => void save(event)}>
         <label className="ai-form-wide"><span>任务名称</span><input required maxLength={100} value={draft.name} onChange={e => setDraft({ ...draft, name: e.target.value })} /></label>
-        <label><span>发送内容</span><select value={draft.contentType} onChange={e => setDraft({ ...draft, contentType: e.target.value as Draft["contentType"], sourceRef: "", prompt: "", modelId: "", executionMode: "open_analysis", thinkingLevel: "" })}><option value="text">只读 AI 文字</option><option value="screenshot">运营系统页面截图（可附文案）</option><option value="report_file">已复核的 Excel 报告</option></select></label>
+        <label><span>发送内容</span><select value={draft.contentType} onChange={e => setDraft({ ...draft, contentType: e.target.value as Draft["contentType"], sourceRef: "", prompt: "", modelId: "", executionMode: "open_analysis", thinkingLevel: "" })}><option value="text">文本巡检 / 只读 AI 文字 / 确定性日报</option><option value="screenshot">运营系统页面截图（可附文案）</option><option value="report_file">已复核的 Excel 报告</option></select></label>
         {draft.contentType === "text" && <>
-          <label><span>分析方式</span><select value={draft.executionMode} onChange={e => setDraft({ ...draft, executionMode: e.target.value as Draft["executionMode"] })}><option value="open_analysis">开放分析 · 多轮工具与复杂推理</option><option value="guangdong_monitor">广东仓监控 · 系统取数与风险计算后解读</option></select></label>
-          <label><span>任务模型</span><select value={draft.modelId} onChange={e => setDraft({ ...draft, modelId: e.target.value, thinkingLevel: "" })}><option value="">每轮采用当前默认模型</option>{draft.modelId && !models.some(model => model.id === draft.modelId) && <option value={draft.modelId}>已绑定模型不可用（需重新选择）</option>}{models.map(model => <option key={model.id} value={model.id}>{model.name}</option>)}</select><small>独立于历史会话；沿用该模型配置的输出、上下文和时限。显式绑定失效时停止执行。</small></label>
-          <label><span>思考强度</span><ThinkingControl value={draft.thinkingLevel} supported={models.find(model => model.id === (draft.modelId || models.find(m => m.isDefault)?.id))?.supportedThinkingLevels ?? []} disabled={busy} onSelect={level => setDraft({ ...draft, thinkingLevel: level })} note={!draft.modelId && !(models.find(m => m.isDefault)?.supportedThinkingLevels?.filter(level => level !== "off").length) && <small>当前默认模型未开放思考档位选择；将按该模型固定方式执行。</small>} /></label>
+          <label className={activePreset ? "ai-form-wide" : undefined}>
+            <span>执行模式</span>
+            <select value={draft.executionMode} onChange={e => handleModeChange(e.target.value as ExecutionMode)}>
+              <optgroup label="AI 模型分析模式">
+                <option value="open_analysis">开放分析 · 多轮工具与复杂推理</option>
+                <option value="guangdong_monitor">广东仓监控 · 系统取数与风险计算后 AI 解读</option>
+              </optgroup>
+              <optgroup label="确定性巡检与自动播报（零模型费用 · 固定群聊）">
+                {DETERMINISTIC_PRESETS.map(preset => (
+                  <option key={preset.mode} value={preset.mode}>{preset.optionLabel}</option>
+                ))}
+              </optgroup>
+            </select>
+          </label>
+          {activePreset ? (
+            <div className="ai-form-wide" role="note" style={{ padding: "10px 12px", borderRadius: "8px", border: "1px solid var(--line-subtle, #dbe3ec)", background: "var(--surface-muted, #f6f9fc)" }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "12px", flexWrap: "wrap" }}>
+                <strong>{activePreset.timeHint}</strong>
+                <button
+                  type="button"
+                  className="secondary-button"
+                  onClick={() => applyPresetToDraft(activePreset, true)}
+                >
+                  一键填入推荐时间与标题
+                </button>
+              </div>
+              <small style={{ display: "block", marginTop: "6px" }}>{activePreset.description} 无需绑定 AI 模型或思考强度，且严格锁定「志高助手 + 已批准群（测试群聊）」投递。</small>
+            </div>
+          ) : (
+            <>
+              <label><span>任务模型</span><select value={draft.modelId} onChange={e => setDraft({ ...draft, modelId: e.target.value, thinkingLevel: "" })}><option value="">每轮采用当前默认模型</option>{draft.modelId && !models.some(model => model.id === draft.modelId) && <option value={draft.modelId}>已绑定模型不可用（需重新选择）</option>}{models.map(model => <option key={model.id} value={model.id}>{model.name}</option>)}</select><small>独立于历史会话；沿用该模型配置的输出、上下文和时限。显式绑定失效时停止执行。</small></label>
+              <label><span>思考强度</span><ThinkingControl value={draft.thinkingLevel} supported={models.find(model => model.id === (draft.modelId || models.find(m => m.isDefault)?.id))?.supportedThinkingLevels ?? []} disabled={busy} onSelect={level => setDraft({ ...draft, thinkingLevel: level })} note={!draft.modelId && !(models.find(m => m.isDefault)?.supportedThinkingLevels?.filter(level => level !== "off").length) && <small>当前默认模型未开放思考档位选择；将按该模型固定方式执行。</small>} /></label>
+            </>
+          )}
           {draft.executionMode === "guangdong_monitor" && <p className="ai-form-wide">只覆盖广东仓人工启用监控清单：完整系统汇总和前 20 行重点明细。沿用库存已有过期规则，并展示真实销售及库龄日期；AI不重算指标。来源、权限或配置变化时停止投递；不会自动发送基础简报。</p>}
         </>}
-        {draft.contentType === "text" && <label className="ai-form-wide"><span>执行内容（只读 AI 指令）</span><textarea required maxLength={4000} rows={5} value={draft.prompt} onChange={e => setDraft({ ...draft, prompt: e.target.value })} /><small>此类型生成文字回复。要发送表格截图，请将“发送内容”改为“运营系统页面截图”，再选择对应表格。</small></label>}
+        {draft.contentType === "text" && <label className="ai-form-wide"><span>{activePreset ? "任务说明 / 附加参数（如财报轮询可填 folderId=目录ID）" : "执行内容（只读 AI 指令）"}</span><textarea required maxLength={4000} rows={activePreset ? 3 : 5} value={draft.prompt} onChange={e => setDraft({ ...draft, prompt: e.target.value })} /><small>{activePreset ? "确定性模式不调用大语言模型，由后端按系统固定口径执行；产生待确认草稿时可在群内回复「@志高助手 确认 XXXX」执行。" : "此类型生成文字回复。要发送表格截图，请将“发送内容”改为“运营系统页面截图”，再选择对应表格。"}</small></label>}
         {draft.contentType === "screenshot" && <label className="ai-form-wide"><span>截图页面</span><select required value={draft.sourceRef} onChange={e => setDraft({ ...draft, sourceRef: e.target.value })}><option value="">选择页面</option>{pages.map(([key, label]) => <option key={key} value={key}>{label}</option>)}</select><small>{draft.sourceRef === "workflow:launch-followup" ? "按上海时间取最近一个完整周（周一至周日），截取周报标题、产品图、趋势、全部行和累计周列；超出图片上限会报错，不会截掉内容。" : "使用专用已登录浏览器截取该页面当前内容。"} 登录账号必须与任务创建人一致。</small></label>}
         {draft.contentType === "screenshot" && <label className="ai-form-wide"><span>附带文案（可选）</span><textarea maxLength={4000} rows={4} placeholder="例如：新品周销量趋势数据" value={draft.prompt} onChange={e => setDraft({ ...draft, prompt: e.target.value })} /><small>每次将这段原文和最新完整截图合并为一条图文消息，标题在上、图片在下；留空只发图片。这里填写要发送的文案，不执行 AI 分析指令。编辑保存后从下一次执行生效。</small></label>}
         {draft.contentType === "report_file" && <label className="ai-form-wide"><span>报告文件</span><select required value={draft.sourceRef} onChange={e => setDraft({ ...draft, sourceRef: e.target.value })}><option value="">选择已复核报告</option>{draft.sourceRef && !reports.some(r => r.id === draft.sourceRef) && <option value={draft.sourceRef}>{draft.sourceRef}（不在最近 50 条列表中）</option>}{reports.map(report => <option key={report.id} value={report.id}>{report.name} · {report.id}</option>)}</select><small>每次发送从该报告已保存的证据生成 Excel；报告必须仍归任务创建人所有。</small></label>}
@@ -179,9 +549,19 @@ export default function AiDingTalkSchedulesView() {
         {draft.cadence === "monthly" && <label><span>日期（1–28）</span><input type="number" min={1} max={28} value={draft.day} onChange={e => setDraft({ ...draft, day: Number(e.target.value) })} /></label>}
         <label><span>小时 · 上海时间</span><input type="number" min={0} max={23} value={draft.hour} onChange={e => setDraft({ ...draft, hour: Number(e.target.value) })} /></label>
         <label><span>分钟</span><input type="number" min={0} max={59} value={draft.minute} onChange={e => setDraft({ ...draft, minute: Number(e.target.value) })} /></label>
-        <label><span>投递目标</span><select value={draft.targetType} onChange={e => setDraft({ ...draft, targetType: e.target.value as Draft["targetType"], targetId: e.target.value === "person" ? draft.senderId : "" })}><option value="person">执行账号本人私聊</option><option value="group">已批准的钉钉群</option></select></label>
-        {draft.targetType === "group" && <label><span>目标群</span><select required value={draft.targetId} onChange={e => setDraft({ ...draft, targetId: e.target.value })}><option value="">选择已启用群</option>{draft.targetId && !groups.some(g => g.id === draft.targetId && g.enabled) && <option value={draft.targetId}>当前目标群不可用</option>}{groups.filter(g => g.enabled).map(g => <option key={g.id} value={g.id}>{g.name}</option>)}</select>{!groups.some(g => g.enabled) && <small>尚未配置已启用群，请先前往 <a href="/?module=settings&view=dingtalk">系统设置 → 钉钉机器人设置</a> 添加并启用机器人对话群。</small>}</label>}
-        <label className="ai-form-wide"><span>执行账号 staffId（必须已绑定系统账号）</span><input required maxLength={160} value={draft.senderId} onChange={e => setDraft({ ...draft, senderId: e.target.value, targetId: draft.targetType === "person" ? e.target.value : draft.targetId })} /><small>文字任务按此人的现行权限查询。截图和报告要求该账号为创建任务的无范围限制管理员；个人投递仅发给该账号本人。</small></label>
+        <label>
+          <span>投递目标</span>
+          <select
+            value={activePreset ? "group" : draft.targetType}
+            disabled={Boolean(activePreset)}
+            onChange={e => setDraft({ ...draft, targetType: e.target.value as Draft["targetType"], targetId: e.target.value === "person" ? draft.senderId : preferredApprovedGroupId() })}
+          >
+            {!activePreset && <option value="person">执行账号本人私聊</option>}
+            <option value="group">已批准的钉钉群</option>
+          </select>
+        </label>
+        {(activePreset || draft.targetType === "group") && <label><span>目标群</span><select required value={draft.targetId} onChange={e => setDraft({ ...draft, targetId: e.target.value })}><option value="">选择已启用群</option>{draft.targetId && !groups.some(g => g.id === draft.targetId && g.enabled) && <option value={draft.targetId}>当前目标群不可用</option>}{groups.filter(g => g.enabled).map(g => <option key={g.id} value={g.id}>{g.name}</option>)}</select>{!groups.some(g => g.enabled) && <small>尚未配置已启用群，请先前往 <a href="/?module=settings&view=dingtalk">系统设置 → 钉钉机器人设置</a> 添加并启用机器人对话群（测试群聊）。</small>}</label>}
+        <label className="ai-form-wide"><span>执行账号 staffId（必须已绑定系统账号）</span><input required maxLength={160} value={draft.senderId} onChange={e => setDraft({ ...draft, senderId: e.target.value, targetId: !activePreset && draft.targetType === "person" ? e.target.value : draft.targetId })} /><small>文字与确定性巡检任务按此人的现行无范围管理员权限执行；工作流确定性任务严禁回退个人单聊。</small></label>
         <label className="ai-check-field"><input type="checkbox" checked={draft.enabled} onChange={e => setDraft({ ...draft, enabled: e.target.checked })} /><span>启用定时执行</span></label>
         <div className="ai-form-actions"><button type="button" className="secondary-button" onClick={() => setEditing(false)}>取消</button><button className="primary-button" disabled={busy}>{busy ? "保存中…" : "保存任务"}</button></div>
       </form>

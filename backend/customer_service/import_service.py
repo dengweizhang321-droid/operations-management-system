@@ -326,6 +326,7 @@ def import_customer_service(payload: dict[str, object], actor_email: str) -> dic
             actor_email=actor_email[:320],
         )
         now = timezone.now()
+        ai_reset_keys: set[str] = set()
         for row in rows:
             if row["matchStatus"] == "chat_only" and row["chatStartedAt"] and row["messages"]:
                 CustomerServiceConversation.objects.filter(
@@ -364,6 +365,7 @@ def import_customer_service(payload: dict[str, object], actor_email: str) -> dic
                     existing.analysis_source = ""
                     existing.analyzed_at = None
                     existing.annotated_at = None
+                    ai_reset_keys.add(str(row["conversationKey"]))
                 for field, value in values.items():
                     setattr(existing, field, value)
                 existing.version = int(existing.version) + 1
@@ -373,6 +375,13 @@ def import_customer_service(payload: dict[str, object], actor_email: str) -> dic
                     conversation_key=row["conversationKey"], first_import_batch_id=batch_id,
                     version=1, **values,
                 )
+        from .metrics_insights import apply_shop_governance_to_conversations
+
+        apply_shop_governance_to_conversations(
+            shop_name,
+            batch_id=batch_id,
+            ai_reset_keys=ai_reset_keys,
+        )
         if CustomerServiceConversation.objects.filter(last_import_batch_id=batch_id).count() != len(rows):
             raise CustomerServiceApiError("客服会话发布后批次行数回查不一致", code="service_unavailable", status=503)
         state_token = _digest({"previous": head.state_token, "batchId": batch_id, "contentHash": content_hash, "rowCount": len(rows)})

@@ -1,10 +1,22 @@
 """Stage 3-C: Breakeven ROI & max CPC economics from margin, fee ratios & ERP cost history."""
 from __future__ import annotations
 
+import base64
 from dataclasses import asdict, dataclass, field
 from datetime import date
 from decimal import Decimal, ROUND_DOWN, ROUND_HALF_UP
+import hashlib
+import hmac
+import json
+import os
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
 
+from django.conf import settings
+from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
 
@@ -148,22 +160,196 @@ def max_cpc_yuan(pred_cvr, aov_yuan, target_roi_val) -> Decimal | None:
     return (cvr * aov / roi).quantize(_Q2, rounding=ROUND_DOWN)
 
 
+def _erp_reader_base_url() -> str:
+    raw = (
+        os.getenv("TERUISI_DJANGO_ERP_REFERENCE_READER_BASE_URL", "").strip()
+        or "http://127.0.0.1:8091"
+    ).rstrip("/")
+    parsed = urllib.parse.urlsplit(raw)
+    if (
+        parsed.scheme != "http"
+        or (parsed.hostname or "").lower() not in {"127.0.0.1", "localhost", "::1"}
+        or parsed.username
+        or parsed.password
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise ValueError("ERP读取服务地址必须为本机回环 HTTP 地址")
+    return raw
+
+
+def _signed_erp_headers(method: str, path: str, query: str, body: bytes) -> dict[str, str] | None:
+    secret = os.getenv("TERUISI_DJANGO_INTERNAL_SECRET", "")
+    if len(secret.encode("utf-8")) < 32:
+        return None
+    envelope = (
+        base64.urlsafe_b64encode(
+            json.dumps(
+                {
+                    "email": "netshop-jzt-economics@local.system",
+                    "displayName": "京准通经济模型系统服务",
+                    "role": "admin",
+                    "scope": None,
+                },
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        )
+        .decode("ascii")
+        .rstrip("=")
+    )
+    stamp = str(int(time.time()))
+    req_id = f"ns-jzt-econ-{uuid.uuid4().hex[:16]}"
+    body_sha = hashlib.sha256(body).hexdigest()
+    canonical = "\n".join(["v1", stamp, req_id, method.upper(), path, query, body_sha, envelope])
+    sig = hmac.new(secret.encode("utf-8"), canonical.encode("utf-8"), hashlib.sha256).hexdigest()
+    headers = {
+        "Accept": "application/json",
+        "X-Teruisi-Timestamp": stamp,
+        "X-Teruisi-Request-Id": req_id,
+        "X-Teruisi-Content-SHA256": body_sha,
+        "X-Teruisi-Principal": envelope,
+        "X-Teruisi-Signature": f"v1={sig}",
+    }
+    if body:
+        headers["Content-Type"] = "application/json; charset=utf-8"
+    return headers
+
+
+def _lookup_erp_unit_cost_cents_http(product_codes: list[str], as_of: date) -> tuple[dict[str, int], bool]:
+    """Query erp_reference.reader:8091 via HMAC HTTP (/cost-history/lookup or /api/ai/dataset-records)."""
+    try:
+        base_url = _erp_reader_base_url()
+    except ValueError:
+        return {}, False
+
+    clean_codes = list(dict.fromkeys(c for c in product_codes if c))
+    if not clean_codes:
+        return {}, True
+
+    # 1) Prefer dedicated /api/erp-reference/cost-history/lookup if exposed on erp_reference.reader:8091
+    lookup_path = "/api/erp-reference/cost-history/lookup"
+    body_lookup = json.dumps(
+        {"productCodes": clean_codes[:500], "asOf": as_of.isoformat()},
+        ensure_ascii=False,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    headers_lookup = _signed_erp_headers("POST", lookup_path, "", body_lookup)
+    if not headers_lookup:
+        return {}, False
+    try:
+        req = urllib.request.Request(f"{base_url}{lookup_path}", data=body_lookup, headers=headers_lookup, method="POST")
+        with urllib.request.urlopen(req, timeout=6) as resp:
+            parsed = json.loads(resp.read(2 * 1024 * 1024).decode("utf-8") or "{}")
+        if isinstance(parsed, dict):
+            costs_raw = parsed.get("costs") if isinstance(parsed.get("costs"), dict) else parsed.get("items")
+            if isinstance(costs_raw, dict):
+                return {
+                    str(k): int(v["unitCostCents"] if isinstance(v, dict) else v)
+                    for k, v in costs_raw.items()
+                    if v is not None and (not isinstance(v, dict) or v.get("unitCostCents") is not None)
+                }, True
+            if isinstance(costs_raw, list):
+                out_list: dict[str, int] = {}
+                for row in costs_raw:
+                    if isinstance(row, dict) and row.get("productCode") and row.get("unitCostCents") is not None:
+                        out_list[str(row["productCode"])] = int(row["unitCostCents"])
+                return out_list, True
+    except urllib.error.HTTPError as err:
+        if err.code not in {404, 405}:
+            return {}, True
+    except (OSError, ValueError, urllib.error.URLError):
+        return {}, False
+
+    # 2) Fallback to dataset-records on erp_reference.reader:8091 for rows_erp_product_cost_history
+    ds_path = "/api/ai/dataset-records"
+    as_of_str = as_of.isoformat()
+    best_by_code: dict[str, tuple[str, int]] = {}
+    reached = False
+    for offset in range(0, len(clean_codes), 50):
+        chunk = clean_codes[offset : offset + 50]
+        cursor: str | None = None
+        for _page in range(20):
+            q_obj: dict[str, object] = {
+                "columns": ["product_code", "effective_from", "effective_to", "unit_cost_cents"],
+                "filters": [
+                    {"field": "product_code", "op": "in", "value": chunk},
+                    {"field": "effective_from", "op": "lte", "value": as_of_str},
+                ],
+                "pageSize": 100,
+            }
+            if cursor:
+                q_obj["cursor"] = cursor
+            ds_body = json.dumps(
+                {"dataset": "rows_erp_product_cost_history", "query": q_obj},
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ).encode("utf-8")
+            ds_headers = _signed_erp_headers("POST", ds_path, "", ds_body)
+            if not ds_headers:
+                return {}, reached
+            try:
+                req = urllib.request.Request(f"{base_url}{ds_path}", data=ds_body, headers=ds_headers, method="POST")
+                with urllib.request.urlopen(req, timeout=6) as resp:
+                    parsed = json.loads(resp.read(2 * 1024 * 1024).decode("utf-8") or "{}")
+                reached = True
+            except (OSError, ValueError, urllib.error.URLError):
+                return {k: v[1] for k, v in best_by_code.items()}, reached
+            rows = parsed.get("rows") if isinstance(parsed, dict) else None
+            if not isinstance(rows, list):
+                break
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                code = str(row.get("product_code") or "").strip()
+                eff_from = str(row.get("effective_from") or "")[:10]
+                eff_to = row.get("effective_to")
+                if not code or not eff_from:
+                    continue
+                if eff_to is not None and str(eff_to)[:10] and str(eff_to)[:10] < as_of_str:
+                    continue
+                unit_cost = row.get("unit_cost_cents")
+                if unit_cost is None:
+                    continue
+                prev = best_by_code.get(code)
+                if prev is None or eff_from > prev[0]:
+                    best_by_code[code] = (eff_from, int(unit_cost))
+            if not parsed.get("hasMore"):
+                break
+            cursor = parsed.get("nextCursor") if isinstance(parsed.get("nextCursor"), str) else None
+            if not cursor:
+                break
+    return {k: v[1] for k, v in best_by_code.items()}, reached
+
+
 def _lookup_erp_unit_cost_cents(product_codes: list[str], as_of: date) -> dict[str, int]:
-    """Read effective historical cost from ErpProductCostHistory when accessible."""
+    """Read effective historical cost from erp_reference.reader:8091 (strictly no cross-role ORM in split PG)."""
     if not product_codes:
         return {}
+    role = getattr(settings, "DJANGO_PROCESS_ROLE", "development")
+    if role in {"netshop_reader", "netshop_writer"}:
+        costs, _reached = _lookup_erp_unit_cost_cents_http(product_codes, as_of)
+        return costs
+
+    if os.getenv("TERUISI_DJANGO_ERP_REFERENCE_READER_BASE_URL", "").strip():
+        costs, reached = _lookup_erp_unit_cost_cents_http(product_codes, as_of)
+        if reached:
+            return costs
+
+    # Single-DB development fallback wrapped in a savepoint so failed SQL never poisons outer atomic()!
     try:
         from erp_reference.models import ErpProductCostHistory
 
-        rows = (
-            ErpProductCostHistory.objects.filter(
-                product_code__in=product_codes,
-                effective_from__lte=as_of,
+        with transaction.atomic():
+            rows = list(
+                ErpProductCostHistory.objects.filter(
+                    product_code__in=product_codes,
+                    effective_from__lte=as_of,
+                )
+                .filter(Q(effective_to__isnull=True) | Q(effective_to__gte=as_of))
+                .order_by("product_code", "-effective_from")
+                .values_list("product_code", "unit_cost_cents")
             )
-            .filter(Q(effective_to__isnull=True) | Q(effective_to__gte=as_of))
-            .order_by("product_code", "-effective_from")
-            .values_list("product_code", "unit_cost_cents")
-        )
         costs: dict[str, int] = {}
         for code, unit_cost_cents in rows:
             if code not in costs:

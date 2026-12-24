@@ -1,11 +1,23 @@
 """Stage 3-C: Natural-term & CS-inquiry keyword-protected JZT negative tickets & verification."""
 from __future__ import annotations
 
-import logging
-import re
+import base64
 from collections.abc import Mapping, Sequence
 from datetime import date, timedelta
+import hashlib
+import hmac
+import json
+import logging
+import os
+import re
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
 
+from django.conf import settings
+from django.db import transaction
 from django.utils import timezone
 
 from .errors import NetshopApiError
@@ -27,42 +39,207 @@ def _key(word: object) -> str:
     return _norm(word).lower()
 
 
+def _cs_reader_base_url() -> str:
+    raw = (
+        os.getenv("TERUISI_DJANGO_CUSTOMER_SERVICE_READER_BASE_URL", "").strip()
+        or "http://127.0.0.1:8071"
+    ).rstrip("/")
+    parsed = urllib.parse.urlsplit(raw)
+    if (
+        parsed.scheme != "http"
+        or (parsed.hostname or "").lower() not in {"127.0.0.1", "localhost", "::1"}
+        or parsed.username
+        or parsed.password
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise ValueError("客服读取服务地址必须为本机回环 HTTP 地址")
+    return raw
+
+
+def _signed_cs_get_headers(path: str, query: str) -> dict[str, str] | None:
+    secret = os.getenv("TERUISI_DJANGO_INTERNAL_SECRET", "")
+    if len(secret.encode("utf-8")) < 32:
+        return None
+    envelope = (
+        base64.urlsafe_b64encode(
+            json.dumps(
+                {
+                    "email": "netshop-jzt-negatives@local.system",
+                    "displayName": "京准通否词保护系统服务",
+                    "role": "admin",
+                    "scope": None,
+                },
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        )
+        .decode("ascii")
+        .rstrip("=")
+    )
+    stamp = str(int(time.time()))
+    req_id = f"ns-jzt-cs-{uuid.uuid4().hex[:16]}"
+    body_sha = hashlib.sha256(b"").hexdigest()
+    canonical = "\n".join(["v1", stamp, req_id, "GET", path, query, body_sha, envelope])
+    sig = hmac.new(secret.encode("utf-8"), canonical.encode("utf-8"), hashlib.sha256).hexdigest()
+    return {
+        "Accept": "application/json",
+        "X-Teruisi-Timestamp": stamp,
+        "X-Teruisi-Request-Id": req_id,
+        "X-Teruisi-Content-SHA256": body_sha,
+        "X-Teruisi-Principal": envelope,
+        "X-Teruisi-Signature": f"v1={sig}",
+    }
+
+
+def _ingest_cs_text_fragment(val: object, cs_terms: set[str], cs_texts: list[str]) -> None:
+    txt = _norm(val)
+    if not txt:
+        return
+    lowered = txt.lower()
+    cs_texts.append(lowered)
+    for tok in _WORD_SPLIT_RE.split(lowered):
+        if len(tok) >= 2:
+            cs_terms.add(tok)
+
+
+def _fetch_cs_texts_via_http(
+    shop_name: str, start_date: str, end_date: str
+) -> tuple[set[str], list[str], bool]:
+    """Read CS inquiry summaries & conversations from customer_service.reader:8071 via HMAC HTTP."""
+    cs_terms: set[str] = set()
+    cs_texts: list[str] = []
+    try:
+        base_url = _cs_reader_base_url()
+    except ValueError:
+        return cs_terms, cs_texts, False
+
+    reached = False
+    # 1) /api/customer-service/insights
+    insights_path = "/api/customer-service/insights"
+    insights_q = urllib.parse.urlencode(
+        {
+            "shopName": shop_name,
+            "startDate": start_date,
+            "endDate": end_date,
+            "recalculate": "false",
+            "topLimit": "100",
+        }
+    )
+    h1 = _signed_cs_get_headers(insights_path, insights_q)
+    if not h1:
+        return cs_terms, cs_texts, False
+    try:
+        req1 = urllib.request.Request(f"{base_url}{insights_path}?{insights_q}", headers=h1, method="GET")
+        with urllib.request.urlopen(req1, timeout=6) as resp1:
+            parsed1 = json.loads(resp1.read(2 * 1024 * 1024).decode("utf-8") or "{}")
+        reached = True
+        if isinstance(parsed1, dict):
+            for prob in parsed1.get("unconvertedTopProblems") or []:
+                if isinstance(prob, dict):
+                    _ingest_cs_text_fragment(prob.get("problemType"), cs_terms, cs_texts)
+                    _ingest_cs_text_fragment(prob.get("productName"), cs_terms, cs_texts)
+                    for samp in prob.get("sampleSummaries") or []:
+                        _ingest_cs_text_fragment(samp, cs_terms, cs_texts)
+            for item in parsed1.get("unconvertedByProblemType") or []:
+                if isinstance(item, dict):
+                    _ingest_cs_text_fragment(item.get("problemType"), cs_terms, cs_texts)
+            for conv in parsed1.get("slowTopConversations") or []:
+                if isinstance(conv, dict):
+                    _ingest_cs_text_fragment(conv.get("productName"), cs_terms, cs_texts)
+                    _ingest_cs_text_fragment(conv.get("summaryText") or conv.get("summary"), cs_terms, cs_texts)
+    except (OSError, ValueError, urllib.error.URLError):
+        pass
+
+    # 2) /api/customer-service/conversations (recent conversation summaries/messages)
+    conv_path = "/api/customer-service/conversations"
+    conv_q = urllib.parse.urlencode(
+        {
+            "shop": shop_name,
+            "startDate": start_date,
+            "endDate": end_date,
+            "pageSize": "100",
+        }
+    )
+    h2 = _signed_cs_get_headers(conv_path, conv_q)
+    if h2:
+        try:
+            req2 = urllib.request.Request(f"{base_url}{conv_path}?{conv_q}", headers=h2, method="GET")
+            with urllib.request.urlopen(req2, timeout=6) as resp2:
+                parsed2 = json.loads(resp2.read(2 * 1024 * 1024).decode("utf-8") or "{}")
+            reached = True
+            items = parsed2.get("items") if isinstance(parsed2, dict) else None
+            if isinstance(items, list):
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    for k in ("productName", "consultationType", "summaryText", "summary"):
+                        _ingest_cs_text_fragment(item.get(k), cs_terms, cs_texts)
+                    msgs = item.get("messages")
+                    if isinstance(msgs, list):
+                        for msg in msgs[:50]:
+                            if isinstance(msg, dict):
+                                sender = str(msg.get("sender") or msg.get("role") or "").lower()
+                                content = _norm(msg.get("text") or msg.get("content") or msg.get("message"))
+                                if content and sender not in {"agent", "assistant", "robot", "system"}:
+                                    cs_texts.append(content.lower())
+        except (OSError, ValueError, urllib.error.URLError):
+            pass
+
+    return cs_terms, cs_texts, reached
+
+
 def _extract_cs_texts(shop_name: str, start_date: str, end_date: str, platform: str) -> tuple[set[str], list[str]]:
-    """Collect inquiry texts & terms from CustomerServiceConversation and netshop jd_cs rows."""
+    """Collect inquiry texts & terms via customer_service.reader:8071 HTTP + same-domain jd_cs rows.
+
+    NEVER queries CustomerServiceConversation directly via ORM in split-role processes
+    (`netshop_reader` / `netshop_writer`), preventing PG 42501 & InFailedSqlTransaction!
+    """
     cs_terms: set[str] = set()
     cs_texts: list[str] = []
 
-    # 1) Cross-domain CustomerServiceConversation (best-effort; wrapped for PG role isolation)
-    try:
-        from customer_service.models import CustomerServiceConversation
+    role = getattr(settings, "DJANGO_PROCESS_ROLE", "development")
+    if role in {"netshop_reader", "netshop_writer"}:
+        http_terms, http_texts, _reached = _fetch_cs_texts_via_http(shop_name, start_date, end_date)
+        cs_terms.update(http_terms)
+        cs_texts.extend(http_texts)
+    else:
+        cs_env_set = bool(os.getenv("TERUISI_DJANGO_CUSTOMER_SERVICE_READER_BASE_URL", "").strip())
+        used_http = False
+        if cs_env_set:
+            http_terms, http_texts, reached = _fetch_cs_texts_via_http(shop_name, start_date, end_date)
+            if reached:
+                cs_terms.update(http_terms)
+                cs_texts.extend(http_texts)
+                used_http = True
+        if not used_http:
+            # Single-DB development fallback wrapped in a savepoint so failed SQL never aborts outer txns!
+            try:
+                from customer_service.models import CustomerServiceConversation
 
-        rows = (
-            CustomerServiceConversation.objects.filter(
-                shop_name=shop_name,
-                consulted_at__gte=start_date,
-                consulted_at__lte=f"{end_date} 23:59:59",
-            )
-            .values_list("product_name", "consultation_type", "summary_text", "messages")[:2000]
-        )
-        for pname, ctype, summary, messages in rows:
-            for val in (pname, ctype, summary):
-                txt = _norm(val)
-                if txt:
-                    cs_texts.append(txt.lower())
-                    for tok in _WORD_SPLIT_RE.split(txt.lower()):
-                        if len(tok) >= 2:
-                            cs_terms.add(tok)
-            if isinstance(messages, list):
-                for msg in messages[:50]:
-                    if isinstance(msg, dict):
-                        sender = str(msg.get("sender") or msg.get("role") or "").lower()
-                        content = _norm(msg.get("text") or msg.get("content") or msg.get("message"))
-                        if content and sender not in {"agent", "assistant", "robot", "system"}:
-                            cs_texts.append(content.lower())
-                    elif isinstance(msg, str) and msg.strip():
-                        cs_texts.append(msg.strip().lower())
-    except Exception:
-        logger.debug("CustomerServiceConversation read skipped or unavailable for %s", shop_name)
+                with transaction.atomic():
+                    rows = list(
+                        CustomerServiceConversation.objects.filter(
+                            shop_name=shop_name,
+                            consulted_at__gte=start_date,
+                            consulted_at__lte=f"{end_date} 23:59:59",
+                        )
+                        .values_list("product_name", "consultation_type", "summary_text", "messages")[:2000]
+                    )
+                for pname, ctype, summary, messages in rows:
+                    for val in (pname, ctype, summary):
+                        _ingest_cs_text_fragment(val, cs_terms, cs_texts)
+                    if isinstance(messages, list):
+                        for msg in messages[:50]:
+                            if isinstance(msg, dict):
+                                sender = str(msg.get("sender") or msg.get("role") or "").lower()
+                                content = _norm(msg.get("text") or msg.get("content") or msg.get("message"))
+                                if content and sender not in {"agent", "assistant", "robot", "system"}:
+                                    cs_texts.append(content.lower())
+                            elif isinstance(msg, str) and msg.strip():
+                                cs_texts.append(msg.strip().lower())
+            except Exception:
+                logger.debug("CustomerServiceConversation read skipped or unavailable for %s", shop_name)
 
     # 2) Same-domain jd_cs NetshopRow (if imported)
     jd_cs_rows = (
@@ -253,16 +430,21 @@ def filter_negative_candidates(
     platform: str = "京东",
     extra_natural_terms: Sequence[str] | None = None,
     extra_cs_terms: Sequence[str] | None = None,
+    protected_override: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
     """Filter candidate negative words, blocking any natural/CS-protected terms."""
     normalized = normalize_negative_items(items)
-    protected = collect_protected_terms(
-        shop_name,
-        as_of=as_of,
-        lookback_days=lookback_days,
-        platform=platform,
-        extra_natural_terms=extra_natural_terms,
-        extra_cs_terms=extra_cs_terms,
+    protected = (
+        protected_override
+        if protected_override is not None
+        else collect_protected_terms(
+            shop_name,
+            as_of=as_of,
+            lookback_days=lookback_days,
+            platform=platform,
+            extra_natural_terms=extra_natural_terms,
+            extra_cs_terms=extra_cs_terms,
+        )
     )
     allowed_items: list[dict[str, object]] = []
     blocked_words: list[dict[str, object]] = []
@@ -342,6 +524,7 @@ def create_negative_tickets(
     extra_natural_terms: Sequence[str] | None = None,
     extra_cs_terms: Sequence[str] | None = None,
     draft_id: str = "",
+    protected_override: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
     """Create natural/CS-protected JztNegativeTicket rows and return draft payload."""
     filtered = filter_negative_candidates(
@@ -350,6 +533,7 @@ def create_negative_tickets(
         as_of=as_of,
         extra_natural_terms=extra_natural_terms,
         extra_cs_terms=extra_cs_terms,
+        protected_override=protected_override,
     )
     allowed_items: list[dict[str, object]] = filtered["allowedItems"]  # type: ignore[assignment]
     blocked_protected: list[dict[str, object]] = filtered["blockedProtected"]  # type: ignore[assignment]

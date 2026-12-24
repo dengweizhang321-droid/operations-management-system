@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import date, timedelta
 import hashlib
 import json
+from pathlib import Path
 import re
 import uuid
 from zoneinfo import ZoneInfo
@@ -359,8 +360,23 @@ def _shanghai_today(as_of_date: date | None = None) -> date:
     return timezone.now().astimezone(SHANGHAI_TZ).date()
 
 
+def _is_autoimport_rule_enabled(rule_key: str, *, default: bool = True) -> bool:
+    rules_path = Path(__file__).resolve().parents[1] / "workflow" / "autoimport_rules.json"
+    try:
+        raw = json.loads(rules_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return default
+    rules = raw.get("rules") if isinstance(raw, dict) else None
+    if not isinstance(rules, list):
+        return default
+    for rule in rules:
+        if isinstance(rule, dict) and rule.get("ruleKey") == rule_key:
+            return bool(rule.get("enabled", default))
+    return default
+
+
 def verify_three_warehouse_snapshots_fresh(as_of_date: date | None = None) -> dict[str, object]:
-    """Verify own-stock, Tmall warehouse, and JD warehouse snapshots are all updated to today/yesterday."""
+    """Verify enabled warehouse snapshots (own-stock, JD warehouse, and Tmall if enabled) are fresh."""
     ref_date = _shanghai_today(as_of_date)
 
     own_batch = (
@@ -371,6 +387,7 @@ def verify_three_warehouse_snapshots_fresh(as_of_date: date | None = None) -> di
     own_date = own_batch.snapshot_date if own_batch else None
     own_fresh = own_date is not None and 0 <= (ref_date - own_date).days <= 1
 
+    tmall_required = _is_autoimport_rule_enabled("tmall-warehouse-daily", default=False)
     tmall_batch = (
         TmallWarehouseBatch.objects.filter(status="completed")
         .order_by("-snapshot_date", "-created_at", "-id")
@@ -404,22 +421,34 @@ def verify_three_warehouse_snapshots_fresh(as_of_date: date | None = None) -> di
     snapshots = {
         "own_stock": {
             "fresh": own_fresh,
+            "required": True,
+            "status": "fresh" if own_fresh else "stale",
             "snapshotDate": own_date.isoformat() if own_date else None,
             "batchId": own_batch.id if own_batch else None,
         },
         "tmall_warehouse": {
             "fresh": tmall_fresh,
+            "required": tmall_required,
+            "status": (
+                "disabled_not_required"
+                if not tmall_required
+                else ("fresh" if tmall_fresh else "stale")
+            ),
             "snapshotDate": tmall_date.isoformat() if tmall_date else None,
             "batchId": str(tmall_batch.id) if tmall_batch else None,
         },
         "jd_warehouse": {
             "fresh": jd_fresh,
+            "required": True,
+            "status": "fresh" if jd_fresh else "stale",
             "snapshotDate": jd_date.isoformat() if jd_date else None,
             "batchId": str(jd_batch.id) if jd_batch else None,
             "sourceKind": jd_batch.source_kind if jd_batch else None,
         },
     }
-    stale_warehouses = [name for name, info in snapshots.items() if not info["fresh"]]
+    stale_warehouses = [
+        name for name, info in snapshots.items() if info["required"] and not info["fresh"]
+    ]
     return {
         "fresh": len(stale_warehouses) == 0,
         "asOfDate": ref_date.isoformat(),
@@ -431,6 +460,64 @@ def verify_three_warehouse_snapshots_fresh(as_of_date: date | None = None) -> di
 def _canonical_digest(payload: object) -> str:
     raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _dispatch_block_reasons(item: dict[str, object]) -> list[str]:
+    reasons: list[str] = []
+    product_code = str(item.get("productCode") or "").strip()
+    if item.get("erpMapped") is False or not product_code:
+        reasons.append("unmapped_erp_product_code")
+    buyers = [p.strip() for p in NAME_SPLIT_RE.split(str(item.get("buyer") or "")) if p.strip()]
+    if len(buyers) == 0:
+        reasons.append("missing_buyer")
+    elif len(buyers) > 1:
+        reasons.append("multiple_buyers_ambiguous")
+    if not str(item.get("supplier") or "").strip():
+        reasons.append("missing_supplier")
+    return reasons
+
+
+def _validate_dispatch_warehouse(raw_warehouse: object, *, label: str) -> str:
+    if raw_warehouse is None:
+        return "京东自营仓"
+    if not isinstance(raw_warehouse, str):
+        raise InventoryApiError(f"{label} 入库库房必须是字符串", code="invalid_request", status=422)
+    wh = raw_warehouse.strip()
+    if not wh or len(wh) > 100 or any(ord(c) < 32 or ord(c) == 127 for c in wh):
+        raise InventoryApiError(f"{label} 入库库房不能为空且不超过 100 字符", code="invalid_request", status=422)
+    if wh == "刷刷仓":
+        raise InventoryApiError(f"{label} 入库库房不能为刷刷仓", code="invalid_request", status=422)
+    return wh
+
+
+def _validate_dispatch_buyer_and_supplier(
+    *,
+    product_code: str,
+    buyer: str,
+    supplier: str,
+    operator_name: str = "",
+) -> str:
+    if not supplier.strip():
+        raise InventoryApiError(
+            f"{product_code} 缺少对应工厂，拒绝确认派单",
+            code="invalid_request",
+            status=422,
+        )
+    buyers = [name.strip() for name in NAME_SPLIT_RE.split(buyer) if name.strip()]
+    if len(buyers) != 1:
+        raise InventoryApiError(
+            f"{product_code} 必须填写一名准确的对应采购",
+            code="invalid_request",
+            status=422,
+        )
+    operators = [name.strip() for name in NAME_SPLIT_RE.split(operator_name) if name.strip()]
+    if len(operators) > 10:
+        raise InventoryApiError(
+            f"{product_code} 对应运营人数超过上限",
+            code="invalid_request",
+            status=422,
+        )
+    return buyers[0]
 
 
 def build_0915_replenishment_summary(
@@ -454,6 +541,8 @@ def build_0915_replenishment_summary(
             "snapshots": freshness["snapshots"],
             "staleWarehouses": freshness["staleWarehouses"],
             "items": [],
+            "dispatchableItems": [],
+            "unmappedOrMissingBuyerItems": [],
             "anomalies": [],
             "ageLocksApplied": 0,
             "ageWarnings": [],
@@ -461,6 +550,8 @@ def build_0915_replenishment_summary(
             "totals": {
                 "skuCount": 0,
                 "totalPlannedQuantity": 0,
+                "unmappedOrMissingBuyerCount": 0,
+                "unmappedOrMissingBuyerQuantity": 0,
                 "anomalyCount": 0,
                 "ageWarningCount": 0,
                 "stopInboundGapCount": 0,
@@ -478,14 +569,36 @@ def build_0915_replenishment_summary(
         auto_lock=auto_lock_age,
         actor_email=actor_email,
     )
-    inputs = (
-        selfop_restock_gates.load_latest_selfop_sku_inputs()
-        if selfop_rows is None
-        else selfop_rows
-    )
+    if selfop_rows is None:
+        inputs = selfop_restock_gates.load_latest_selfop_sku_inputs()
+    else:
+        # Enrich caller-supplied selfop_rows when ERP mapping / buyer / supplier are missing
+        raw_skus = [
+            str(r.get("skuCode") or r.get("goodsCode") or "").strip()
+            for r in selfop_rows
+            if isinstance(r, dict)
+        ]
+        profiles = selfop_restock_gates.resolve_selfop_sku_master_profiles(
+            [s for s in raw_skus if s]
+        )
+        inputs = []
+        for r in selfop_rows:
+            row_copy = dict(r)
+            sku = str(row_copy.get("skuCode") or row_copy.get("goodsCode") or "").strip()
+            prof = profiles.get(sku)
+            if prof and prof.get("erpMapped"):
+                if not str(row_copy.get("productCode") or "").strip():
+                    row_copy["productCode"] = prof["productCode"]
+                row_copy.setdefault("erpMapped", True)
+                for field in ("productName", "brand", "category", "supplier", "buyer", "operatorName", "department"):
+                    if not str(row_copy.get(field) or "").strip() and prof.get(field):
+                        row_copy[field] = prof[field]
+            inputs.append(row_copy)
+
     restock = selfop_restock_gates.evaluate_selfop_restock(inputs)
 
     dispatch_items: list[dict[str, object]] = []
+    unmapped_or_missing_buyer: list[dict[str, object]] = []
     anomalies: list[dict[str, object]] = []
     for item in restock["items"]:
         planned_qty = int(item["plannedQuantity"])
@@ -516,6 +629,7 @@ def build_0915_replenishment_summary(
         row_out = {
             "skuCode": item["skuCode"],
             "productCode": item["productCode"],
+            "erpMapped": item["erpMapped"],
             "productName": item["productName"],
             "shopName": item["shopName"],
             "brand": item["brand"],
@@ -528,9 +642,11 @@ def build_0915_replenishment_summary(
             "currentStockQuantity": item["availableQuantity"],
             "inTransitQuantity": item["inTransitQuantity"],
             "sales30dQuantity": sales_30d,
+            "requestedQuantity": item["requestedQuantity"],
             "capQuantity": item["capQuantity"],
             "suggestedQuantity": item["suggestedQuantity"],
             "plannedQuantity": planned_qty,
+            "missingWindows": item["missingWindows"],
             "decision": item["decision"],
             "decisionLabel": item["decisionLabel"],
             "limitingGate": item["gates"]["limitingGate"],
@@ -538,6 +654,15 @@ def build_0915_replenishment_summary(
             "ratioPct": ratio_pct,
             "anomalyReason": anomaly_reason,
         }
+        block_reasons = _dispatch_block_reasons(row_out)
+        if block_reasons:
+            unmapped_or_missing_buyer.append(
+                {
+                    **row_out,
+                    "blockReasons": block_reasons,
+                }
+            )
+            continue
         dispatch_items.append(row_out)
         if exceeds_200:
             anomalies.append(row_out)
@@ -545,11 +670,13 @@ def build_0915_replenishment_summary(
     age_warnings = list(age_result["earlyWarnings"])
     stop_inbound_gaps = list(restock["stopInboundWithGap"])
     total_qty = sum(int(item["plannedQuantity"]) for item in dispatch_items)
+    blocked_qty = sum(int(item["plannedQuantity"]) for item in unmapped_or_missing_buyer)
 
     digest_source = {
         "asOfDate": freshness["asOfDate"],
         "snapshots": freshness["snapshots"],
         "items": dispatch_items,
+        "unmappedOrMissingBuyerItems": unmapped_or_missing_buyer,
         "anomalies": anomalies,
         "ageWarnings": age_warnings,
         "stopInboundWithGap": stop_inbound_gaps,
@@ -557,10 +684,15 @@ def build_0915_replenishment_summary(
     payload_sha256 = _canonical_digest(digest_source)
 
     summary_lines = [
-        f"09:15 自营全仓备货汇总（{freshness['asOfDate']}）：三仓快照齐备，拟备货 {len(dispatch_items)} 个 SKU、共 {total_qty} 件。",
+        f"09:15 自营全仓备货汇总（{freshness['asOfDate']}）：已启用仓库快照齐备，可派单备货 {len(dispatch_items)} 个 SKU、共 {total_qty} 件。",
         f"超 30 日销量 200% 异常 {len(anomalies)} 项；>180 天新锁仓 {age_result['newlyLockedCount']} 项；"
         f"151–180 天零动销临线预警 {len(age_warnings)} 项；停止入仓仍有缺口 {len(stop_inbound_gaps)} 项。",
     ]
+    if unmapped_or_missing_buyer:
+        summary_lines.append(
+            f"另有 {len(unmapped_or_missing_buyer)} 个 SKU（拟补 {blocked_qty} 件）未映射吉客云编码或缺少明确采购员/工厂，"
+            "已隔离至待补主档清单（未混入一键派单）。"
+        )
     return {
         "ok": True,
         "locked": False,
@@ -569,6 +701,8 @@ def build_0915_replenishment_summary(
         "snapshots": freshness["snapshots"],
         "staleWarehouses": [],
         "items": dispatch_items,
+        "dispatchableItems": dispatch_items,
+        "unmappedOrMissingBuyerItems": unmapped_or_missing_buyer,
         "anomalies": anomalies,
         "ageLocksApplied": int(age_result["newlyLockedCount"]),
         "ageAlreadyLockedCount": int(age_result["alreadyLockedCount"]),
@@ -577,6 +711,8 @@ def build_0915_replenishment_summary(
         "totals": {
             "skuCount": len(dispatch_items),
             "totalPlannedQuantity": total_qty,
+            "unmappedOrMissingBuyerCount": len(unmapped_or_missing_buyer),
+            "unmappedOrMissingBuyerQuantity": blocked_qty,
             "anomalyCount": len(anomalies),
             "ageWarningCount": len(age_warnings),
             "stopInboundGapCount": len(stop_inbound_gaps),
@@ -640,27 +776,116 @@ def commit_confirmed_dispatch_plans(
     if not raw_plan_ids and not raw_items:
         raise InventoryApiError("派单确认必须提供 planIds 或 items")
 
+    if notify_group:
+        if target_group != APPROVED_GROUP_NAME or robot_name != APPROVED_ROBOT_NAME:
+            raise InventoryApiError(
+                f"备货群消息只允许由“{APPROVED_ROBOT_NAME}”发送到“{APPROVED_GROUP_NAME}”",
+                code="conflict",
+                status=409,
+            )
+
     source_batch_id = str(payload.get("sourceBatchId") or f"dispatch-{(as_of or _shanghai_today()).isoformat()}").strip()[:128]
     held_selfop = bulk_hold.active_hold_skus("jd_self_operated")
     held_own = bulk_hold.active_hold_skus("own_warehouse")
     all_held = held_selfop | held_own
 
+    # Pre-validate ALL items and planIds BEFORE committing any confirmed rows to DB!
+    cleaned_ids: list[str] = []
+    if raw_plan_ids is not None:
+        if not isinstance(raw_plan_ids, list) or not raw_plan_ids:
+            raise InventoryApiError("planIds 必须是非空字符串数组")
+        for item in raw_plan_ids:
+            if not isinstance(item, str) or not item.strip():
+                raise InventoryApiError("planIds 包含无效标识")
+            if item.strip() not in cleaned_ids:
+                cleaned_ids.append(item.strip())
+
+    validated_items: list[dict[str, object]] = []
+    if raw_items is not None:
+        if not isinstance(raw_items, list) or not raw_items:
+            raise InventoryApiError("items 必须是非空备货明细数组")
+        for idx, raw in enumerate(raw_items, start=1):
+            if not isinstance(raw, dict):
+                raise InventoryApiError(f"第 {idx} 条备货明细无效")
+            product_code = str(raw.get("productCode") or "").strip()
+            sku_code = str(raw.get("skuCode") or product_code).strip()
+            if not product_code and sku_code:
+                # Allow non-numeric explicit code fallback, reject unmapped numeric JD SKU without ERP productCode
+                if raw.get("erpMapped") is False:
+                    raise InventoryApiError(
+                        f"第 {idx} 条 SKU {sku_code} 尚未映射吉客云货品编码，禁止直接确认派单",
+                        code="invalid_request",
+                        status=422,
+                    )
+                product_code = sku_code
+            if not product_code or len(product_code) > 512:
+                raise InventoryApiError(f"第 {idx} 条货品编码无效")
+            if raw.get("erpMapped") is False:
+                raise InventoryApiError(
+                    f"第 {idx} 条 SKU {sku_code} 尚未映射吉客云货品编码，禁止直接确认派单",
+                    code="invalid_request",
+                    status=422,
+                )
+            if sku_code in all_held or product_code in all_held:
+                raise InventoryApiError(
+                    f"{sku_code or product_code} 在停补名单锁定中，拒绝确认补货",
+                    code="conflict",
+                    status=409,
+                )
+            planned_qty = raw.get("plannedQuantity")
+            if isinstance(planned_qty, bool) or not isinstance(planned_qty, int) or planned_qty < 1:
+                raise InventoryApiError(f"第 {idx} 条 plannedQuantity 必须是正整数")
+            warehouse = _validate_dispatch_warehouse(raw.get("warehouse"), label=f"第 {idx} 条")
+            supplier = str(raw.get("supplier") or "").strip()
+            buyer = str(raw.get("buyer") or "").strip()
+            operator_name = str(raw.get("operatorName") or "").strip()
+            _validate_dispatch_buyer_and_supplier(
+                product_code=product_code,
+                buyer=buyer,
+                supplier=supplier,
+                operator_name=operator_name,
+            )
+            order_date = _parse_optional_iso_date(raw.get("orderDate"), "orderDate") or (as_of or _shanghai_today())
+            expected_arrival_date = _parse_optional_iso_date(raw.get("expectedArrivalDate"), "expectedArrivalDate")
+            validated_items.append(
+                {
+                    "sourceBatchId": source_batch_id,
+                    "productCode": product_code,
+                    "productName": str(raw.get("productName") or product_code),
+                    "brand": str(raw.get("brand") or ""),
+                    "category": str(raw.get("category") or ""),
+                    "supplier": supplier,
+                    "warehouse": warehouse,
+                    "buyer": buyer,
+                    "operatorName": operator_name,
+                    "department": str(raw.get("department") or ""),
+                    "planType": str(raw.get("planType") or "常规"),
+                    "orderDate": order_date,
+                    "expectedArrivalDate": expected_arrival_date,
+                    "requiresInspection": bool(raw.get("requiresInspection", False)),
+                    "currentStockQuantity": int(raw.get("currentStockQuantity") or 0),
+                    "sales30dQuantity": int(raw["sales30dQuantity"]) if raw.get("sales30dQuantity") is not None else None,
+                    "suggestedQuantity": int(raw.get("suggestedQuantity") if raw.get("suggestedQuantity") is not None else planned_qty),
+                    "plannedQuantity": planned_qty,
+                    "coverageDays": raw.get("coverageDays"),
+                    "reason": str(raw.get("reason") or "09:15 汇总确认派单"),
+                    "notes": str(raw.get("notes") or ""),
+                    "status": "confirmed",
+                }
+            )
+
     committed_plans: list[ReplenishmentPlanItem] = []
     with transaction.atomic():
         lock_active_authority()
-        if isinstance(raw_plan_ids, list) and raw_plan_ids:
-            cleaned_ids: list[str] = []
-            for item in raw_plan_ids:
-                if not isinstance(item, str) or not item.strip():
-                    raise InventoryApiError("planIds 包含无效标识")
-                if item.strip() not in cleaned_ids:
-                    cleaned_ids.append(item.strip())
+        locked_existing_plans: list[ReplenishmentPlanItem] = []
+        if cleaned_ids:
             rows = {
                 p.id: p
                 for p in ReplenishmentPlanItem.objects.select_for_update().filter(id__in=cleaned_ids)
             }
             if len(rows) != len(cleaned_ids):
                 raise InventoryApiError("部分备货计划不存在", code="not_found", status=404)
+            # Validate ALL existing plans before mutating any row!
             for pid in cleaned_ids:
                 plan = rows[pid]
                 if plan.product_code in all_held:
@@ -669,79 +894,55 @@ def commit_confirmed_dispatch_plans(
                         code="conflict",
                         status=409,
                     )
-                if plan.status == "draft":
-                    previous_qty = plan.planned_quantity
-                    plan.status = "confirmed"
-                    start_cycle(plan, previous_qty)
-                    plan.save()
-                elif plan.status != "confirmed":
+                if plan.status not in {"draft", "confirmed"}:
                     raise InventoryApiError(
                         f"备货计划 {plan.id} 状态为 {plan.status}，无法确认派单",
                         code="conflict",
                         status=409,
                     )
+                _validate_dispatch_warehouse(plan.warehouse, label=plan.product_code)
+                _validate_dispatch_buyer_and_supplier(
+                    product_code=plan.product_code,
+                    buyer=plan.buyer,
+                    supplier=plan.supplier,
+                    operator_name=plan.operator_name,
+                )
+                locked_existing_plans.append(plan)
+
+            for plan in locked_existing_plans:
+                if plan.status == "draft":
+                    previous_qty = plan.planned_quantity
+                    plan.status = "confirmed"
+                    start_cycle(plan, previous_qty)
+                    plan.save()
                 committed_plans.append(plan)
 
-        if isinstance(raw_items, list) and raw_items:
-            for idx, raw in enumerate(raw_items, start=1):
-                if not isinstance(raw, dict):
-                    raise InventoryApiError(f"第 {idx} 条备货明细无效")
-                product_code = str(raw.get("productCode") or raw.get("skuCode") or "").strip()
-                sku_code = str(raw.get("skuCode") or product_code).strip()
-                if not product_code or len(product_code) > 512:
-                    raise InventoryApiError(f"第 {idx} 条货品编码无效")
-                if sku_code in all_held or product_code in all_held:
-                    raise InventoryApiError(
-                        f"{sku_code} 在停补名单锁定中，拒绝确认补货",
-                        code="conflict",
-                        status=409,
-                    )
-                planned_qty = raw.get("plannedQuantity")
-                if isinstance(planned_qty, bool) or not isinstance(planned_qty, int) or planned_qty < 1:
-                    raise InventoryApiError(f"第 {idx} 条 plannedQuantity 必须是正整数")
-                warehouse = str(raw.get("warehouse") or "京东自营仓").strip()
-                existing = (
-                    ReplenishmentPlanItem.objects.select_for_update()
-                    .filter(
-                        source_batch_id=source_batch_id,
-                        warehouse=warehouse,
-                        product_code=product_code,
-                        status="confirmed",
-                    )
-                    .order_by("-created_at")
-                    .first()
+        for item_data in validated_items:
+            warehouse = str(item_data["warehouse"])
+            product_code = str(item_data["productCode"])
+            planned_qty = int(item_data["plannedQuantity"])  # type: ignore[arg-type]
+            existing = (
+                ReplenishmentPlanItem.objects.select_for_update()
+                .filter(
+                    source_batch_id=source_batch_id,
+                    warehouse=warehouse,
+                    product_code=product_code,
+                    status="confirmed",
                 )
-                if existing is not None and existing.planned_quantity == planned_qty:
-                    committed_plans.append(existing)
-                    continue
-                plan = _upsert_plan_locked(
-                    {
-                        "sourceBatchId": source_batch_id,
-                        "productCode": product_code,
-                        "productName": str(raw.get("productName") or product_code),
-                        "brand": str(raw.get("brand") or ""),
-                        "category": str(raw.get("category") or ""),
-                        "supplier": str(raw.get("supplier") or ""),
-                        "warehouse": warehouse,
-                        "buyer": str(raw.get("buyer") or ""),
-                        "operatorName": str(raw.get("operatorName") or ""),
-                        "department": str(raw.get("department") or ""),
-                        "planType": str(raw.get("planType") or "常规"),
-                        "orderDate": _parse_optional_iso_date(raw.get("orderDate"), "orderDate") or (as_of or _shanghai_today()),
-                        "expectedArrivalDate": _parse_optional_iso_date(raw.get("expectedArrivalDate"), "expectedArrivalDate"),
-                        "requiresInspection": bool(raw.get("requiresInspection", False)),
-                        "currentStockQuantity": int(raw.get("currentStockQuantity") or 0),
-                        "sales30dQuantity": int(raw["sales30dQuantity"]) if raw.get("sales30dQuantity") is not None else None,
-                        "suggestedQuantity": int(raw.get("suggestedQuantity") if raw.get("suggestedQuantity") is not None else planned_qty),
-                        "plannedQuantity": planned_qty,
-                        "coverageDays": raw.get("coverageDays"),
-                        "reason": str(raw.get("reason") or "09:15 汇总确认派单"),
-                        "notes": str(raw.get("notes") or ""),
-                        "status": "confirmed",
-                    },
-                    actor_email,
+                .order_by("-created_at")
+                .first()
+            )
+            if existing is not None and existing.planned_quantity == planned_qty:
+                _validate_dispatch_buyer_and_supplier(
+                    product_code=existing.product_code,
+                    buyer=existing.buyer,
+                    supplier=existing.supplier,
+                    operator_name=existing.operator_name,
                 )
-                committed_plans.append(plan)
+                committed_plans.append(existing)
+                continue
+            plan = _upsert_plan_locked(item_data, actor_email)
+            committed_plans.append(plan)
 
         if committed_plans:
             bump_revision(

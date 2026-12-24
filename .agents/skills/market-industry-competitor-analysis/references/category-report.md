@@ -27,9 +27,9 @@
 
 ## 取数与口径要点
 
-- 结构数从 `get_market_overview`、`get_market_brand_analysis`、`get_market_price_band_analysis`、`get_market_top_ranking_items` 取；要再加工就经 `describe_system_datasets` 核对后，通过 `start_pi_dataset_export` + `get_pi_dataset_export`（或 `request_codex_domain_dataset`、`run_pandas_analysis`）取三张月度/明细数据集。
-- 新入场：优先用 `get_market_top_ranking_items` / 榜单对比核对新上榜；自己从 `market_rank` 判时，`first_period_start` 只表示「在本次取数窗口里第一次出现」，不是有史以来第一次上榜，写结论时照这个意思写。
-- 单品与自有上榜明细从 `market_rank` 取（必须带类目），按 `gmv_est` 排序，带商品图与链接。
+- 结构数从 `get_market_overview`、`get_market_brand_analysis`、`get_market_price_band_analysis`、`get_market_top_ranking_items` 取；要再加工就经 `describe_system_datasets` 核对后，通过 `start_pi_dataset_export` + `get_pi_dataset_export`（或 `request_codex_domain_dataset`、`query_system_dataset`、`run_pandas_analysis`）读取 `rows_market_ranking_entries`、`rows_market_master_identities`、`rows_market_sku_gmv_totals`、`rows_market_price_snapshots`、`rows_market_sku_annotations` 等真实系统数据集。
+- 新入场：优先用 `get_market_top_ranking_items` / 榜单对比核对新上榜；自己从 `rows_market_ranking_entries` 判时，首次出现日期只表示「在本次取数窗口里第一次出现」，不是有史以来第一次上榜，写结论时照这个意思写。
+- 单品与自有上榜明细从 `get_market_top_ranking_items` / `get_market_analysis_records` 或 `rows_market_ranking_entries` 取（必须带类目），按估算销额排序，带商品图与链接。
 - 分价格带之前先看价格列的非空率（技能正文第 4 个坑）：整列为空时直接分档会得出「全部落在最低档」的假图。
 - 细分标注覆盖不足时跳过细分拆解（见共用口径）。
 

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Regression checks using supplied real parquet inputs as read-only baselines.
+"""Regression checks using supplied real JSON/CSV inputs as read-only baselines.
 
 Run this script with python -I. All subprocesses also use -I. Mutations are
 written only to temporary directories inside this skill package and removed.
-No source parquet is rewritten. The final stdout line is UTF-8 JSON.
+No source input file is rewritten. The final stdout line is UTF-8 JSON.
 """
 from __future__ import annotations
 
@@ -35,14 +35,44 @@ def digest(path):
     return h.hexdigest()
 
 
+def _load_frame(path: Path) -> pd.DataFrame:
+    if path.suffix.lower() == ".csv":
+        return pd.read_csv(path, dtype={"sku": "object", "follow_sku_id": "object", "smart_sku_id": "object", "plan_id": "object"})
+    if path.suffix.lower() == ".tsv":
+        return pd.read_csv(path, sep="\t", dtype={"sku": "object", "follow_sku_id": "object", "smart_sku_id": "object", "plan_id": "object"})
+    if path.suffix.lower() == ".jsonl":
+        return pd.DataFrame([json.loads(ln) for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()])
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if isinstance(raw, dict) and isinstance(raw.get("rows"), list):
+        raw = raw["rows"]
+    return pd.DataFrame(raw)
+
+
+def _dump_frame(df: pd.DataFrame, path: Path) -> None:
+    def _clean(val):
+        if isinstance(val, pd.Timestamp):
+            return None if pd.isna(val) else val.isoformat()
+        if isinstance(val, float) and (math.isnan(val) or math.isinf(val)):
+            return "NaN" if math.isnan(val) else ("Infinity" if val > 0 else "-Infinity")
+        try:
+            if pd.isna(val):
+                return None
+        except (TypeError, ValueError):
+            pass
+        return val.item() if hasattr(val, "item") and not isinstance(val, (str, bytes, bool, int, float)) else val
+
+    records = [{str(col): _clean(row[idx]) for idx, col in enumerate(df.columns)} for row in df.itertuples(index=False, name=None)]
+    path.write_text(json.dumps(records, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
 class ValidatorTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.npath = Path(OPTIONS.natural).resolve()
         cls.ppath = Path(OPTIONS.paid).resolve()
         cls.hashes = {str(path): digest(path) for path in (cls.npath, cls.ppath)}
-        cls.natural = pd.read_parquet(cls.npath)
-        cls.paid = pd.read_parquet(cls.ppath)
+        cls.natural = _load_frame(cls.npath)
+        cls.paid = _load_frame(cls.ppath)
         cls.temp = tempfile.TemporaryDirectory(prefix=".validator-tests-", dir=PACKAGE)
         cls.addClassCleanup(cls.temp.cleanup)
 
@@ -58,11 +88,11 @@ class ValidatorTests(unittest.TestCase):
         if natural is not None or paid is not None:
             folder.mkdir(exist_ok=True)
         if natural is not None:
-            npath = folder / "natural.parquet"
-            natural.to_parquet(npath, index=False)
+            npath = folder / "natural.json"
+            _dump_frame(natural, npath)
         if paid is not None:
-            ppath = folder / "paid.parquet"
-            paid.to_parquet(ppath, index=False)
+            ppath = folder / "paid.json"
+            _dump_frame(paid, ppath)
         flags = {"--natural": str(npath), "--paid": str(ppath), "--sku": OPTIONS.sku,
                  "--shop": OPTIONS.shop, "--date-from": OPTIONS.date_from, "--date-to": OPTIONS.date_to}
         flags.update(replace or {})
@@ -344,7 +374,7 @@ def main():
     hashes = getattr(ValidatorTests, "hashes", {})
     unchanged = all(digest(path) == before for path, before in hashes.items()) and bool(hashes)
     print(json.dumps({"tests_run": result.testsRun, "failures": len(result.failures),
-                      "errors": len(result.errors), "source_parquet_unchanged": unchanged,
+                      "errors": len(result.errors), "source_input_unchanged": unchanged,
                       "source_sha256": hashes, "isolated_python": True,
                       "success": result.wasSuccessful() and unchanged}, ensure_ascii=False, allow_nan=False, indent=2))
     return 0 if result.wasSuccessful() and unchanged else 1

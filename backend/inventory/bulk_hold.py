@@ -81,22 +81,34 @@ def serialize_hold(row: InventoryBulkHold) -> dict[str, object]:
 def active_holds_map(
     warehouse_type: str,
     shop_name: str | None = None,
+    *,
+    include_cross_warehouse_age_locks: bool = True,
 ) -> dict[str, InventoryBulkHold]:
     wh_type = _clean_warehouse_type(warehouse_type)
-    qs = InventoryBulkHold.objects.filter(active=True, warehouse_type=wh_type)
+    same_wh_q = Q(warehouse_type=wh_type)
     if shop_name is not None:
         cleaned_shop = _clean_shop_name(shop_name)
         if cleaned_shop:
-            qs = qs.filter(Q(shop_name=cleaned_shop) | Q(shop_name=""))
+            same_wh_q &= Q(shop_name=cleaned_shop) | Q(shop_name="")
         else:
-            qs = qs.filter(shop_name="")
+            same_wh_q &= Q(shop_name="")
+    if include_cross_warehouse_age_locks:
+        qs = InventoryBulkHold.objects.filter(active=True).filter(
+            same_wh_q | Q(hold_reason="age_gt_180_lock")
+        )
+    else:
+        qs = InventoryBulkHold.objects.filter(active=True).filter(same_wh_q)
     result: dict[str, InventoryBulkHold] = {}
     for row in qs.order_by("id"):
-        # Shop-specific hold takes precedence over global hold when both exist.
-        if row.sku_code not in result or row.shop_name:
-            result[row.sku_code] = row
+        is_same_wh = row.warehouse_type == wh_type
+        # Same-warehouse & shop-specific hold takes precedence when multiple holds match.
+        if row.sku_code:
+            prev = result.get(row.sku_code)
+            if prev is None or (is_same_wh and (row.shop_name or prev.warehouse_type != wh_type)):
+                result[row.sku_code] = row
         if row.product_code and row.product_code != row.sku_code:
-            if row.product_code not in result or row.shop_name:
+            prev_p = result.get(row.product_code)
+            if prev_p is None or (is_same_wh and (row.shop_name or prev_p.warehouse_type != wh_type)):
                 result[row.product_code] = row
     return result
 
@@ -104,8 +116,16 @@ def active_holds_map(
 def active_hold_skus(
     warehouse_type: str,
     shop_name: str | None = None,
+    *,
+    include_cross_warehouse_age_locks: bool = True,
 ) -> set[str]:
-    return set(active_holds_map(warehouse_type, shop_name=shop_name).keys())
+    return set(
+        active_holds_map(
+            warehouse_type,
+            shop_name=shop_name,
+            include_cross_warehouse_age_locks=include_cross_warehouse_age_locks,
+        ).keys()
+    )
 
 
 def list_holds(

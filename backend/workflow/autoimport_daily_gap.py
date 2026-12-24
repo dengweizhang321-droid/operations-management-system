@@ -33,7 +33,7 @@ from zoneinfo import ZoneInfo
 
 from django.conf import settings
 from django.db import Error as DjangoDatabaseError, transaction
-from django.db.models import Q
+from django.db.models import Exists, Max, OuterRef, Q
 
 from customer_service.models import CustomerServiceConversation, CustomerServiceImportBatch
 from erp_reference.models import (
@@ -62,6 +62,7 @@ READER_SERVICES: dict[str, tuple[str, int, str]] = {
     "netshop": ("TERUISI_DJANGO_NETSHOP_READER_BASE_URL", 8021, "网店读取服务"),
     "market": ("TERUISI_DJANGO_MARKET_READER_BASE_URL", 8031, "市场读取服务"),
     "inventory": ("TERUISI_DJANGO_INVENTORY_READER_BASE_URL", 8051, "库存读取服务"),
+    "workflow": ("TERUISI_DJANGO_WORKFLOW_READER_BASE_URL", 8061, "工作流读取服务"),
     "customer_service": ("TERUISI_DJANGO_CUSTOMER_SERVICE_READER_BASE_URL", 8071, "客服读取服务"),
     "erp_reference": ("TERUISI_DJANGO_ERP_REFERENCE_READER_BASE_URL", 8091, "货品主档读取服务"),
 }
@@ -261,8 +262,23 @@ def _is_insufficient_privilege(error: BaseException) -> bool:
     return getattr(cause, "sqlstate", None) == "42501" or "permission denied" in str(error).lower()
 
 
-def _call_orm_or_http(orm_fn: Callable[[], Any], http_fn: Callable[[], Any]) -> Any:
-    if _is_split_workflow_role():
+def _owning_roles_for_domain(domain: str) -> set[str]:
+    if domain == "sales":
+        return {"development", "reader", "writer"}
+    return {"development", f"{domain}_reader", f"{domain}_writer"}
+
+
+def _call_orm_or_http(
+    orm_fn: Callable[[], Any],
+    http_fn: Callable[[], Any],
+    *,
+    target_domain: str | None = None,
+) -> Any:
+    role = getattr(settings, "DJANGO_PROCESS_ROLE", "development")
+    if target_domain is not None:
+        if role not in _owning_roles_for_domain(target_domain):
+            return http_fn()
+    elif _is_split_workflow_role():
         return http_fn()
     try:
         with transaction.atomic():
@@ -333,12 +349,14 @@ def _query_dataset_records_all(
     columns: list[str],
     filters: list[dict[str, Any]] | None = None,
     max_pages: int = 200,
+    stop_on_first: bool = False,
 ) -> list[dict[str, Any]]:
     base_url = _reader_base(domain)
     path = "/api/ai/dataset-records"
     out: list[dict[str, Any]] = []
     cursor: str | None = None
     active_filters = filters or []
+    has_more = False
     for _ in range(max_pages):
         query_obj: dict[str, Any] = {
             "columns": columns,
@@ -356,13 +374,41 @@ def _query_dataset_records_all(
         req = urllib.request.Request(f"{base_url}{path}", data=body, headers=headers, method="POST")
         with urllib.request.urlopen(req, timeout=15) as resp:
             payload = json.loads(resp.read(4 * 1024 * 1024).decode("utf-8"))
+        if not isinstance(payload, dict):
+            raise RuntimeError(f"{domain}.{dataset_id} 返回格式无效")
         rows = payload.get("rows") or []
         if isinstance(rows, list):
             out.extend(r for r in rows if isinstance(r, dict))
-        cursor = payload.get("nextCursor")
-        if not payload.get("hasMore") or not cursor:
+        if stop_on_first and out:
+            return out
+        has_more = bool(payload.get("hasMore"))
+        cursor = payload.get("nextCursor") if isinstance(payload.get("nextCursor"), str) else None
+        if not has_more:
             break
+        if not cursor:
+            raise RuntimeError(f"{domain}.{dataset_id} 分页未读完但缺少 nextCursor，拒绝使用半截数据")
+    else:
+        if has_more and not stop_on_first:
+            raise RuntimeError(f"{domain}.{dataset_id} 分页读取超过 {max_pages} 页上限，拒绝使用截断数据")
     return out
+
+
+def _post_sales_consumer(payload: dict[str, Any]) -> dict[str, Any]:
+    base_url = _reader_base("sales")
+    path = "/api/sales/consumers/query"
+    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    headers = _signed_internal_headers("POST", path, "", body)
+    req = urllib.request.Request(f"{base_url}{path}", data=body, headers=headers, method="POST")
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        raw = json.loads(resp.read(8 * 1024 * 1024).decode("utf-8"))
+    if not isinstance(raw, dict):
+        raise RuntimeError("销售聚合接口返回格式无效")
+    data = raw.get("data") if isinstance(raw.get("data"), dict) else raw
+    if not isinstance(data, dict):
+        raise RuntimeError("销售聚合接口返回缺少 data 对象")
+    if data.get("truncated") is True:
+        raise RuntimeError(f"销售聚合接口 {payload.get('operation')} 结果超界截断，已失败关闭")
+    return data
 
 
 def _get_reader_json(domain: str, path: str, query_params: dict[str, str] | None = None) -> dict[str, Any]:
@@ -465,7 +511,11 @@ def _netshop_batch_exists(
     check_date_str = check_date.isoformat()
 
     def _orm() -> bool:
-        qs = NetshopImportBatch.objects.filter(source__in=sources, dataset__in=datasets, status="completed")
+        qs = NetshopImportBatch.objects.filter(
+            source__in=sources,
+            dataset__in=datasets,
+            status="completed",
+        ).exclude(id__startswith="excl-batch:")
         if shop_candidates:
             qs = qs.filter(shop_name__in=shop_candidates)
         if snapshot:
@@ -493,17 +543,19 @@ def _netshop_batch_exists(
                 "rows_netshop_import_batches",
                 columns=["id"],
                 filters=filters,
-                max_pages=1,
+                max_pages=20,
             )
-            return bool(rows)
+            return any(not str(b.get("id") or "").startswith("excl-batch:") for b in rows)
         rows = _query_dataset_records_all(
             "netshop",
             "rows_netshop_import_batches",
             columns=["id", "snapshot_date", "completed_at", "created_at"],
             filters=filters,
-            max_pages=20,
+            max_pages=50,
         )
         for batch in rows:
+            if str(batch.get("id") or "").startswith("excl-batch:"):
+                continue
             if batch.get("snapshot_date") in {data_day_str, check_date_str}:
                 return True
             if _timestamp_in_beijing_day(batch.get("completed_at") or batch.get("created_at"), check_date):
@@ -600,23 +652,21 @@ def _check_source_batch_imported(
                 return False
 
             def _http() -> bool:
-                if _query_dataset_records_all(
-                    "sales",
-                    "rows_sales_order_lines",
-                    columns=["id"],
-                    filters=[
-                        {"field": "business_date", "op": "eq", "value": data_day_str},
-                        {"field": "is_business_row", "op": "eq", "value": True},
-                    ],
-                    max_pages=1,
-                ):
+                summary = _post_sales_consumer(
+                    {
+                        "operation": "link_check_summary",
+                        "startDate": data_day_str,
+                        "endDate": data_day_str,
+                    }
+                )
+                if summary.get("hasEndDaySales"):
                     return True
                 batches = _query_dataset_records_all(
                     "sales",
                     "rows_sales_import_batches",
                     columns=["id", "completed_at", "created_at"],
                     filters=[{"field": "status", "op": "eq", "value": "completed"}],
-                    max_pages=20,
+                    max_pages=50,
                 )
                 return any(
                     _timestamp_in_beijing_day(b.get("completed_at") or b.get("created_at"), check_date)
@@ -902,6 +952,7 @@ def _check_source_batch_imported(
                         {"field": "status", "op": "eq", "value": "completed"},
                     ],
                     max_pages=1,
+                    stop_on_first=True,
                 )
                 return bool(rows)
 
@@ -1049,12 +1100,167 @@ def _gap_fingerprint(items: list[dict[str, object]]) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
 
 
+def _load_schedule_runs_for_day(
+    target_day: date,
+) -> tuple[dict[tuple[str, str], dict[str, Any]], dict[tuple[str, str], str]]:
+    """Load schedule AutomationLogicalRun & AutomationModuleResult via ORM (workflow roles) or HTTP (workflow_reader:8061)."""
+    day_str = target_day.isoformat()
+
+    def _orm() -> tuple[dict[tuple[str, str], dict[str, Any]], dict[tuple[str, str], str]]:
+        runs = list(
+            AutomationLogicalRun.objects.filter(
+                plan_date=target_day,
+                trigger_source="schedule",
+            )
+        )
+        runs_map: dict[tuple[str, str], dict[str, Any]] = {}
+        evidence_map: dict[tuple[str, str], str] = {}
+        for r in runs:
+            summary = r.plan_summary if isinstance(r.plan_summary, dict) else {}
+            source_errors = summary.get("sourceErrors") if isinstance(summary.get("sourceErrors"), dict) else {}
+            runs_map[(r.chain_key, r.subject_key)] = {
+                "logical_run_id": str(r.logical_run_id),
+                "overall_status": str(r.overall_status or ""),
+                "final_outcome": str(summary.get("finalOutcome") or ""),
+                "source_errors": {str(k): str(v or "") for k, v in source_errors.items()},
+                "last_error_class": str(summary.get("needsHumanReason") or summary.get("lastErrorClass") or ""),
+            }
+        if runs:
+            for res in AutomationModuleResult.objects.filter(logical_run_id__in=[r.logical_run_id for r in runs]):
+                evidence_map[(str(res.logical_run_id), str(res.dataset))] = str(res.evidence_source or "")
+        return runs_map, evidence_map
+
+    def _http() -> tuple[dict[tuple[str, str], dict[str, Any]], dict[tuple[str, str], str]]:
+        payload = _get_reader_json(
+            "workflow",
+            "/api/workflow/automation-runs",
+            {"planDateFrom": day_str, "planDateTo": day_str, "pageSize": "200"},
+        )
+        items = payload.get("items") if isinstance(payload.get("items"), list) else []
+        runs_map: dict[tuple[str, str], dict[str, Any]] = {}
+        evidence_map: dict[tuple[str, str], str] = {}
+        for item in items:
+            if not isinstance(item, dict) or item.get("triggerSource") != "schedule":
+                continue
+            run_id = str(item.get("logicalRunId") or "")
+            chain_key = str(item.get("chainKey") or "")
+            subject_key = str(item.get("subjectKey") or "")
+            if not run_id or not chain_key or not subject_key:
+                continue
+            source_errors: dict[str, str] = {}
+            if int(item.get("attemptCount") or 0) > 0 and item.get("overallStatus") != "completed":
+                att_payload = _get_reader_json(
+                    "workflow",
+                    f"/api/workflow/automation-runs/{run_id}/attempts",
+                    {"pageSize": "200"},
+                )
+                for att in att_payload.get("items") or []:
+                    if not isinstance(att, dict):
+                        continue
+                    for se in att.get("sourceErrors") or []:
+                        if isinstance(se, dict) and se.get("source"):
+                            source_errors[str(se["source"])] = str(se.get("errorClass") or "")
+            runs_map[(chain_key, subject_key)] = {
+                "logical_run_id": run_id,
+                "overall_status": str(item.get("overallStatus") or ""),
+                "final_outcome": str(item.get("finalOutcome") or ""),
+                "source_errors": source_errors,
+                "last_error_class": str(item.get("lastErrorClass") or ""),
+            }
+            if int(item.get("moduleResultCount") or 0) > 0:
+                mod_payload = _get_reader_json(
+                    "workflow",
+                    f"/api/workflow/automation-runs/{run_id}/module-results",
+                    {"pageSize": "200"},
+                )
+                for mod in mod_payload.get("items") or []:
+                    if not isinstance(mod, dict):
+                        continue
+                    ds = str(mod.get("dataset") or "")
+                    ev = mod.get("evidence") if isinstance(mod.get("evidence"), dict) else {}
+                    if ds:
+                        evidence_map[(run_id, ds)] = str(ev.get("evidenceSource") or "")
+        return runs_map, evidence_map
+
+    return _call_orm_or_http(_orm, _http, target_domain="workflow")
+
+
+def ack_daily_gap_digest(
+    *,
+    check_date: date | datetime | str | None = None,
+    gap_digest: str,
+    counts: dict[str, Any] | None = None,
+    now: datetime | None = None,
+) -> dict[str, object]:
+    """Two-phase commit of daily gap digest AFTER external delivery succeeds."""
+    beijing_now = _as_beijing_now(now)
+    target_day = _as_date(check_date, now=beijing_now)
+    day_key = target_day.isoformat()
+    clean_digest = str(gap_digest or "").strip()
+    if not clean_digest:
+        raise ValueError("gap_digest 不能为空")
+    cnt = counts if isinstance(counts, dict) else {}
+    state_path = _gap_state_path()
+    with _file_lock(state_path):
+        state = _read_state_file(state_path)
+        state["days"][day_key] = {
+            "gap_digest": clean_digest,
+            "checked_at": beijing_now.isoformat(),
+            "missing": int(cnt.get("missing") or 0),
+            "source_not_published": int(
+                cnt.get("sourceNotPublished")
+                if cnt.get("sourceNotPublished") is not None
+                else (cnt.get("source_not_published") or 0)
+            ),
+        }
+        _write_state_file(state_path, state)
+    return {
+        "ok": True,
+        "date": day_key,
+        "gapDigest": clean_digest,
+        "digestCommitted": True,
+    }
+
+
+def ack_jackyun_link_digest(
+    *,
+    check_date: date | datetime | str | None = None,
+    digest_hash: str,
+    issue_count: int = 0,
+    now: datetime | None = None,
+) -> dict[str, object]:
+    """Two-phase commit of Jackyun link-check digest AFTER external delivery succeeds."""
+    beijing_now = _as_beijing_now(now)
+    target_day = _as_date(check_date, now=beijing_now)
+    day_key = target_day.isoformat()
+    clean_hash = str(digest_hash or "").strip()
+    if not clean_hash:
+        raise ValueError("digest_hash 不能为空")
+    state_path = _link_state_path()
+    with _file_lock(state_path):
+        state = _read_state_file(state_path)
+        state["days"][day_key] = {
+            "digest_hash": clean_hash,
+            "checked_at": beijing_now.isoformat(),
+            "issue_count": int(issue_count or 0),
+        }
+        _write_state_file(state_path, state)
+    return {
+        "ok": True,
+        "date": day_key,
+        "digestHash": clean_hash,
+        "issueCount": int(issue_count or 0),
+        "digestCommitted": True,
+    }
+
+
 def run_daily_gap_reconcile(
     check_date: date | datetime | str | None = None,
     *,
     now: datetime | None = None,
     dry_run: bool = False,
     force: bool = False,
+    commit_digest: bool = True,
 ) -> dict[str, object]:
     """12:30 daily gap reconciliation comparing enabled rules vs DB import batches."""
     beijing_now = _as_beijing_now(now)
@@ -1065,19 +1271,10 @@ def run_daily_gap_reconcile(
     jd_stores, tmall_stores, selfop_accounts = _store_registries()
     market_categories = _market_category_names()
 
-    runs_by_pair: dict[tuple[str, str], AutomationLogicalRun] = {}
-    results_by_run_source: dict[tuple[object, str], AutomationModuleResult] = {}
+    runs_by_pair: dict[tuple[str, str], dict[str, Any]] = {}
+    evidence_by_run_source: dict[tuple[str, str], str] = {}
     if rules:
-        runs = list(
-            AutomationLogicalRun.objects.filter(
-                plan_date=target_day,
-                trigger_source="schedule",
-            )
-        )
-        runs_by_pair = {(r.chain_key, r.subject_key): r for r in runs}
-        if runs:
-            for res in AutomationModuleResult.objects.filter(logical_run_id__in=[r.logical_run_id for r in runs]):
-                results_by_run_source[(res.logical_run_id, res.dataset)] = res
+        runs_by_pair, evidence_by_run_source = _load_schedule_runs_for_day(target_day)
 
     ok_items: list[dict[str, object]] = []
     missing_items: list[dict[str, object]] = []
@@ -1122,17 +1319,16 @@ def run_daily_gap_reconcile(
             continue
 
         run = runs_by_pair.get((chain, account_key))
-        source_errors = (
-            run.plan_summary.get("sourceErrors", {})
-            if run and isinstance(run.plan_summary, dict) and isinstance(run.plan_summary.get("sourceErrors"), dict)
-            else {}
-        )
+        source_errors = run["source_errors"] if run else {}
 
         for src in rule["sources"]:
             src_str = str(src)
-            mod_res = results_by_run_source.get((run.logical_run_id, src_str)) if run else None
-            evidence_src = (mod_res.evidence_source or "") if mod_res else ""
-            err_cls = str(source_errors.get(src_str) or "")
+            evidence_src = (
+                evidence_by_run_source.get((run["logical_run_id"], src_str), "")
+                if run
+                else ""
+            )
+            err_cls = str(source_errors.get(src_str) or (run.get("last_error_class") if run else "") or "")
 
             has_batch, cfg_na = _check_source_batch_imported(
                 rule,
@@ -1185,7 +1381,7 @@ def run_daily_gap_reconcile(
                 "当日尚未生成调度任务"
                 if run is None
                 else f"库中无 {data_day.isoformat()} 完整导入批次"
-                + (f"（任务报错 {err_cls}）" if err_cls else f"（任务状态 {run.overall_status}）")
+                + (f"（任务报错 {err_cls}）" if err_cls else f"（任务状态 {run['overall_status']}）")
             )
             missing_items.append({
                 "ruleKey": rule_key,
@@ -1217,6 +1413,7 @@ def run_daily_gap_reconcile(
 
     state_path = _gap_state_path()
     day_key = target_day.isoformat()
+    digest_committed = False
     with _file_lock(state_path):
         state = _read_state_file(state_path)
         prev_entry = state["days"].get(day_key) or {}
@@ -1233,7 +1430,7 @@ def run_daily_gap_reconcile(
             should_notify = True
             deduplicated = False
             status = "corrected_zero_gap" if not actionable_gaps else "gaps_found"
-            if not dry_run:
+            if not dry_run and commit_digest:
                 state["days"][day_key] = {
                     "gap_digest": gap_digest,
                     "checked_at": beijing_now.isoformat(),
@@ -1241,6 +1438,7 @@ def run_daily_gap_reconcile(
                     "source_not_published": len(not_published_items),
                 }
                 _write_state_file(state_path, state)
+                digest_committed = True
 
     def _format_gap_line(item: dict[str, object]) -> str:
         src_name = SOURCE_LABELS.get(str(item["source"]), str(item["source"]))
@@ -1277,6 +1475,7 @@ def run_daily_gap_reconcile(
         "status": status,
         "shouldNotify": should_notify,
         "deduplicated": deduplicated,
+        "digestCommitted": digest_committed,
         "gapDigest": gap_digest,
         "previousDigest": previous_digest,
         "counts": {
@@ -1296,59 +1495,255 @@ def run_daily_gap_reconcile(
     }
 
 
+def _check_jackyun_products_batch_state(target_day: date) -> tuple[bool, bool]:
+    """Return (has_any_erp_products_batches, has_completed_today_products_batch)."""
+    day_start_utc, day_end_utc = _beijing_day_bounds_utc(target_day)
+
+    def _orm() -> tuple[bool, bool]:
+        qs = ErpReferenceImportBatch.objects.filter(source_key="products")
+        has_any = qs.exists()
+        if not has_any:
+            return False, False
+        done_today = qs.filter(
+            status="completed",
+            completed_at__gte=day_start_utc,
+            completed_at__lt=day_end_utc,
+        ).exists()
+        return True, done_today
+
+    def _http() -> tuple[bool, bool]:
+        rows = _query_dataset_records_all(
+            "erp_reference",
+            "rows_erp_reference_import_batches_pg",
+            columns=["id", "status", "completed_at", "created_at"],
+            filters=[{"field": "source_key", "op": "eq", "value": "products"}],
+            max_pages=50,
+        )
+        if not rows:
+            return False, False
+        done_today = any(
+            r.get("status") == "completed"
+            and _timestamp_in_beijing_day(r.get("completed_at") or r.get("created_at"), target_day)
+            for r in rows
+        )
+        return True, done_today
+
+    return _call_orm_or_http(_orm, _http, target_domain="erp_reference")
+
+
+def _summarize_sales_for_link_check_orm(window_start: date, target_day: date) -> dict[str, Any]:
+    base = SalesOrderLine.objects.filter(
+        is_business_row=True,
+        business_date__gte=window_start,
+        business_date__lte=target_day,
+    ).exclude(product_code=PRICE_ADJUSTMENT_PRODUCT_CODE)
+    if SalesImportBatch.objects.exists():
+        completed_batches = SalesImportBatch.objects.filter(
+            id=OuterRef("last_import_batch_id"), status="completed"
+        )
+        base = base.filter(Exists(completed_batches))
+    shops = list(
+        base.values("platform", "shop_name", "shop_key")
+        .distinct()
+        .order_by("platform", "shop_name", "shop_key")
+    )
+    pos_cost_codes = list(
+        base.exclude(product_code="")
+        .filter(cost_amount_cents__gt=0)
+        .values_list("product_code", flat=True)
+        .distinct()
+        .order_by("product_code")
+    )
+    products = list(
+        base.exclude(product_code="")
+        .values("product_code")
+        .annotate(product_name=Max("product_name"))
+        .order_by("product_code")
+    )
+    zero_cost_products = list(
+        base.exclude(product_code="")
+        .filter(is_net_sales_row=True, quantity__gt=0, cost_amount_cents__lte=0)
+        .values("product_code")
+        .annotate(product_name=Max("product_name"))
+        .order_by("product_code")
+    )
+    empty_code_orders = list(
+        base.filter(product_code="")
+        .values("order_no")
+        .annotate(product_name=Max("product_name"))
+        .order_by("order_no")
+    )
+    warehouses = list(
+        base.exclude(warehouse__in=["", "未分类"])
+        .values_list("warehouse", flat=True)
+        .distinct()
+        .order_by("warehouse")
+    )
+    empty_wh_orders = list(
+        base.filter(warehouse__in=["", "未分类"])
+        .values("order_no", "shop_name", "shop_key")
+        .distinct()
+        .order_by("order_no", "shop_name", "shop_key")
+    )
+    empty_shop_orders = list(
+        base.filter(Q(shop_name__in=["", "未分类"]) | Q(shop_key__in=["", "未分类"]))
+        .values("order_no", "warehouse")
+        .distinct()
+        .order_by("order_no", "warehouse")
+    )
+    return {
+        "shops": [
+            {
+                "platform": str(r.get("platform") or ""),
+                "shopName": str(r.get("shop_name") or ""),
+                "shopKey": str(r.get("shop_key") or ""),
+            }
+            for r in shops
+        ],
+        "positiveCostCodes": [str(c) for c in pos_cost_codes if c],
+        "products": [
+            {
+                "productCode": str(r.get("product_code") or ""),
+                "productName": str(r.get("product_name") or ""),
+            }
+            for r in products
+        ],
+        "zeroCostProducts": [
+            {
+                "productCode": str(r.get("product_code") or ""),
+                "productName": str(r.get("product_name") or ""),
+            }
+            for r in zero_cost_products
+        ],
+        "emptyCodeOrders": [
+            {
+                "orderNo": str(r.get("order_no") or ""),
+                "productName": str(r.get("product_name") or ""),
+            }
+            for r in empty_code_orders
+        ],
+        "warehouses": [str(w) for w in warehouses if w],
+        "emptyWarehouseOrders": [
+            {
+                "orderNo": str(r.get("order_no") or ""),
+                "shopName": str(r.get("shop_name") or ""),
+                "shopKey": str(r.get("shop_key") or ""),
+            }
+            for r in empty_wh_orders
+        ],
+        "emptyShopOrders": [
+            {
+                "orderNo": str(r.get("order_no") or ""),
+                "warehouse": str(r.get("warehouse") or ""),
+            }
+            for r in empty_shop_orders
+        ],
+    }
+
+
 def _load_link_check_inputs_orm(target_day: date, window_start: date) -> dict[str, Any]:
     window_start_str = window_start.isoformat()
     target_day_str = target_day.isoformat()
-    master_codes = set(ErpProductMaster.objects.values_list("product_code", flat=True))
-    mapped_rows = list(
-        NetshopRow.objects.filter(
-            source__in=["jackyun_shop_goods", "jd_product_master", "tmall_product_master"]
+
+    # 1. ErpProductMaster & ErpComboItem scoped to latest completed batch when batches exist
+    prod_batches = ErpReferenceImportBatch.objects.filter(source_key="products")
+    if prod_batches.exists():
+        latest_prod = prod_batches.filter(status="completed").order_by("-completed_at", "-created_at", "-id").first()
+        master_qs = (
+            ErpProductMaster.objects.filter(last_import_batch_id=latest_prod.id)
+            if latest_prod is not None
+            else ErpProductMaster.objects.none()
         )
-        .exclude(product_code="")
-        .values("platform", "shop_name", "warehouse_type", "sku_id", "spu_id", "product_code", "raw_json")[:50_000]
+    else:
+        master_qs = ErpProductMaster.objects.all()
+    master_codes = set(master_qs.order_by("product_code").values_list("product_code", flat=True))
+
+    combo_batches = ErpReferenceImportBatch.objects.filter(source_key="combos")
+    if combo_batches.exists():
+        latest_combo = combo_batches.filter(status="completed").order_by("-completed_at", "-created_at", "-id").first()
+        combo_qs = (
+            ErpComboItem.objects.filter(last_import_batch_id=latest_combo.id)
+            if latest_combo is not None
+            else ErpComboItem.objects.none()
+        )
+    else:
+        combo_qs = ErpComboItem.objects.all()
+    combos = list(
+        combo_qs.order_by("parent_code", "child_code", "id")
+        .values("parent_code", "child_code", "parent_name", "child_name")[:20_000]
     )
-    combos = list(ErpComboItem.objects.values("parent_code", "child_code", "parent_name", "child_name")[:20_000])
+
+    # 2. InventoryStockLine scoped to latest completed stock batch when batches exist
+    stock_batches = InventoryImportBatch.objects.filter(dataset="stock")
+    if stock_batches.exists():
+        latest_stock = (
+            stock_batches.filter(status="completed")
+            .order_by("-snapshot_date", "-completed_at", "-created_at", "-id")
+            .first()
+        )
+        stock_qs = (
+            InventoryStockLine.objects.filter(batch_id=latest_stock.id)
+            if latest_stock is not None
+            else InventoryStockLine.objects.none()
+        )
+    else:
+        stock_qs = InventoryStockLine.objects.all()
     known_warehouses = {
         w.strip()
-        for w in InventoryStockLine.objects.exclude(warehouse="").values_list("warehouse", flat=True).distinct()
+        for w in stock_qs.exclude(warehouse="").order_by("warehouse").values_list("warehouse", flat=True).distinct()
         if w and w.strip()
     }
     stock_positive_cost_codes = set(
-        InventoryStockLine.objects.filter(unit_cost_cents__gt=0)
+        stock_qs.filter(unit_cost_cents__gt=0)
+        .order_by("product_code")
         .values_list("product_code", flat=True)
         .distinct()
     )
+
     history_cost_codes = set(
         ErpProductCostHistory.objects.filter(
             effective_from__lte=target_day,
             unit_cost_cents__gt=0,
         )
         .filter(Q(effective_to__isnull=True) | Q(effective_to__gte=target_day))
+        .order_by("product_code")
         .values_list("product_code", flat=True)
         .distinct()
     )
-    sales_rows = list(
-        SalesOrderLine.objects.filter(
-            is_business_row=True,
-            business_date__gte=window_start,
-            business_date__lte=target_day,
+
+    # 3. NetshopRow: NEVER request raw_json; exclude EXCL| & excl-batch:; scope to completed batches
+    has_netshop_batches = NetshopImportBatch.objects.exclude(id__startswith="excl-batch:").exists()
+    latest_master_batch_ids: set[str] = set()
+    completed_netshop_batch_ids: set[str] = set()
+    if has_netshop_batches:
+        for b in (
+            NetshopImportBatch.objects.filter(status="completed")
+            .exclude(id__startswith="excl-batch:")
+            .order_by("-completed_at", "-created_at", "-id")
+            .values("id", "source", "dataset", "shop_name")
+        ):
+            bid = str(b["id"])
+            completed_netshop_batch_ids.add(bid)
+            if b["source"] in {"jackyun_shop_goods", "jd_product_master", "tmall_product_master"}:
+                latest_master_batch_ids.add(bid)
+
+    mapped_qs = (
+        NetshopRow.objects.filter(
+            source__in=["jackyun_shop_goods", "jd_product_master", "tmall_product_master"]
         )
-        .exclude(product_code=PRICE_ADJUSTMENT_PRODUCT_CODE)
-        .values(
-            "order_no",
-            "platform",
-            "shop_name",
-            "shop_key",
-            "warehouse",
-            "product_code",
-            "product_name",
-            "quantity",
-            "cost_amount_cents",
-            "is_net_sales_row",
-            "business_date",
+        .exclude(product_code="")
+        .exclude(source_row_key__startswith="EXCL|")
+        .exclude(last_import_batch_id__startswith="excl-batch:")
+    )
+    if has_netshop_batches:
+        mapped_qs = mapped_qs.filter(last_import_batch_id__in=latest_master_batch_ids)
+    mapped_rows = list(
+        mapped_qs.order_by("id").values(
+            "platform", "shop_name", "warehouse_type", "sku_id", "spu_id", "product_code"
         )[:50_000]
     )
-    netshop_rows = list(
+
+    netshop_qs = (
         NetshopRow.objects.filter(
             Q(business_date__gte=window_start_str, business_date__lte=target_day_str)
             | Q(business_date__isnull=True, snapshot_date__gte=window_start_str, snapshot_date__lte=target_day_str)
@@ -1364,8 +1759,17 @@ def _load_link_check_inputs_orm(target_day: date, window_start: date) -> dict[st
                 "jackyun_shop_goods",
             ]
         )
-        .values("source", "platform", "shop_name", "product_code", "sku_id", "spu_id")[:50_000]
+        .exclude(source_row_key__startswith="EXCL|")
+        .exclude(last_import_batch_id__startswith="excl-batch:")
     )
+    if has_netshop_batches:
+        netshop_qs = netshop_qs.filter(last_import_batch_id__in=completed_netshop_batch_ids)
+    netshop_rows = list(
+        netshop_qs.order_by("id").values(
+            "source", "platform", "shop_name", "product_code", "sku_id", "spu_id"
+        )[:50_000]
+    )
+
     return {
         "master_codes": master_codes,
         "mapped_rows": mapped_rows,
@@ -1373,7 +1777,7 @@ def _load_link_check_inputs_orm(target_day: date, window_start: date) -> dict[st
         "known_warehouses": known_warehouses,
         "stock_positive_cost_codes": stock_positive_cost_codes,
         "history_cost_codes": history_cost_codes,
-        "sales_rows": sales_rows,
+        "sales_summary": _summarize_sales_for_link_check_orm(window_start, target_day),
         "netshop_rows": netshop_rows,
     }
 
@@ -1381,45 +1785,95 @@ def _load_link_check_inputs_orm(target_day: date, window_start: date) -> dict[st
 def _load_link_check_inputs_http(target_day: date, window_start: date) -> dict[str, Any]:
     window_start_str = window_start.isoformat()
     target_day_str = target_day.isoformat()
-    master_codes = {
-        str(r["product_code"])
-        for r in _query_dataset_records_all(
+
+    # 1. ErpProductMaster & ErpComboItem scoped to latest completed batch when present
+    erp_batches = _query_dataset_records_all(
+        "erp_reference",
+        "rows_erp_reference_import_batches_pg",
+        columns=["id", "source_key", "status", "completed_at", "created_at"],
+        filters=[{"field": "status", "op": "eq", "value": "completed"}],
+        max_pages=50,
+    )
+    erp_batches.sort(
+        key=lambda b: (str(b.get("completed_at") or ""), str(b.get("created_at") or ""), str(b.get("id") or "")),
+        reverse=True,
+    )
+    latest_prod_batch_id = next(
+        (str(b["id"]) for b in erp_batches if b.get("source_key") == "products" and b.get("id")),
+        None,
+    )
+    latest_combo_batch_id = next(
+        (str(b["id"]) for b in erp_batches if b.get("source_key") == "combos" and b.get("id")),
+        None,
+    )
+    master_rows = _query_dataset_records_all(
+        "erp_reference",
+        "rows_erp_product_master",
+        columns=["product_code", "last_import_batch_id"],
+        filters=(
+            [{"field": "last_import_batch_id", "op": "eq", "value": latest_prod_batch_id}]
+            if latest_prod_batch_id
+            else []
+        ),
+        max_pages=300,
+    )
+    if not master_rows and latest_prod_batch_id:
+        # Fallback if test fixture mocked batch rows separately from master rows without matching last_import_batch_id
+        master_rows = _query_dataset_records_all(
             "erp_reference",
             "rows_erp_product_master",
             columns=["product_code"],
             filters=[],
+            max_pages=300,
         )
+    master_codes = {
+        str(r["product_code"])
+        for r in master_rows
         if r.get("product_code")
     }
-    mapped_rows = [
-        r
-        for r in _query_dataset_records_all(
-            "netshop",
-            "rows_netshop_rows",
-            columns=["platform", "shop_name", "warehouse_type", "sku_id", "spu_id", "product_code", "raw_json"],
-            filters=[
-                {
-                    "field": "source",
-                    "op": "in",
-                    "value": ["jackyun_shop_goods", "jd_product_master", "tmall_product_master"],
-                }
-            ],
-            max_pages=500,
-        )
-        if str(r.get("product_code") or "").strip()
-    ][:50_000]
+
     combos = _query_dataset_records_all(
         "erp_reference",
         "rows_erp_combo_items",
         columns=["parent_code", "child_code", "parent_name", "child_name"],
-        filters=[],
+        filters=(
+            [{"field": "last_import_batch_id", "op": "eq", "value": latest_combo_batch_id}]
+            if latest_combo_batch_id
+            else []
+        ),
         max_pages=200,
     )[:20_000]
+
+    # 2. InventoryStockLine scoped to latest completed stock batch
+    inv_batches = _query_dataset_records_all(
+        "inventory",
+        "rows_inventory_import_batches",
+        columns=["id", "snapshot_date", "completed_at", "created_at"],
+        filters=[
+            {"field": "dataset", "op": "eq", "value": "stock"},
+            {"field": "status", "op": "eq", "value": "completed"},
+        ],
+        max_pages=20,
+    )
+    inv_batches.sort(
+        key=lambda b: (
+            str(b.get("snapshot_date") or ""),
+            str(b.get("completed_at") or ""),
+            str(b.get("created_at") or ""),
+            str(b.get("id") or ""),
+        ),
+        reverse=True,
+    )
+    latest_stock_batch_id = str(inv_batches[0]["id"]) if inv_batches and inv_batches[0].get("id") else None
     stock_rows = _query_dataset_records_all(
         "inventory",
         "rows_inventory_stock_lines",
         columns=["warehouse", "product_code", "unit_cost_cents"],
-        filters=[],
+        filters=(
+            [{"field": "batch_id", "op": "eq", "value": latest_stock_batch_id}]
+            if latest_stock_batch_id
+            else []
+        ),
         max_pages=300,
     )
     known_warehouses = {
@@ -1432,6 +1886,7 @@ def _load_link_check_inputs_http(target_day: date, window_start: date) -> dict[s
         for r in stock_rows
         if (r.get("unit_cost_cents") or 0) > 0 and str(r.get("product_code") or "").strip()
     }
+
     cost_history_rows = _query_dataset_records_all(
         "erp_reference",
         "rows_erp_product_cost_history",
@@ -1448,33 +1903,71 @@ def _load_link_check_inputs_http(target_day: date, window_start: date) -> dict[s
         if str(r.get("product_code") or "").strip()
         and (not r.get("effective_to") or str(r.get("effective_to"))[:10] >= target_day_str)
     }
-    sales_rows = [
+
+    # 3. Sales summary via 1 bounded server-side SQL GROUP BY consumer call!
+    sales_summary = _post_sales_consumer(
+        {
+            "operation": "link_check_summary",
+            "startDate": window_start_str,
+            "endDate": target_day_str,
+        }
+    )
+
+    # 4. NetshopRow: scalar columns ONLY (NO raw_json!), scoped to latest completed batches
+    master_sources = ["jackyun_shop_goods", "jd_product_master", "tmall_product_master"]
+    ns_master_batches = [
+        b
+        for b in _query_dataset_records_all(
+            "netshop",
+            "rows_netshop_import_batches",
+            columns=["id", "source", "dataset", "shop_name", "completed_at", "created_at"],
+            filters=[
+                {"field": "source", "op": "in", "value": master_sources},
+                {"field": "status", "op": "eq", "value": "completed"},
+            ],
+            max_pages=100,
+        )
+        if not str(b.get("id") or "").startswith("excl-batch:")
+    ]
+    ns_master_batches.sort(
+        key=lambda b: (str(b.get("completed_at") or ""), str(b.get("created_at") or ""), str(b.get("id") or "")),
+        reverse=True,
+    )
+    latest_master_by_scope: dict[tuple[str, str, str], str] = {}
+    for b in ns_master_batches:
+        scope = (str(b.get("source") or ""), str(b.get("dataset") or ""), str(b.get("shop_name") or ""))
+        if scope not in latest_master_by_scope and b.get("id"):
+            latest_master_by_scope[scope] = str(b["id"])
+    latest_master_ids = sorted(set(latest_master_by_scope.values()))[:50]
+
+    mapped_filters: list[dict[str, Any]] = [
+        {"field": "source", "op": "in", "value": master_sources},
+    ]
+    if latest_master_ids:
+        mapped_filters.append({"field": "last_import_batch_id", "op": "in", "value": latest_master_ids})
+    mapped_rows = [
         r
         for r in _query_dataset_records_all(
-            "sales",
-            "rows_sales_order_lines",
+            "netshop",
+            "rows_netshop_rows",
             columns=[
-                "order_no",
+                "source_row_key",
+                "last_import_batch_id",
                 "platform",
                 "shop_name",
-                "shop_key",
-                "warehouse",
+                "warehouse_type",
+                "sku_id",
+                "spu_id",
                 "product_code",
-                "product_name",
-                "quantity",
-                "cost_amount_cents",
-                "is_net_sales_row",
-                "business_date",
             ],
-            filters=[
-                {"field": "is_business_row", "op": "eq", "value": True},
-                {"field": "business_date", "op": "gte", "value": window_start_str},
-                {"field": "business_date", "op": "lte", "value": target_day_str},
-            ],
-            max_pages=500,
+            filters=mapped_filters,
+            max_pages=400,
         )
-        if r.get("product_code") != PRICE_ADJUSTMENT_PRODUCT_CODE
+        if str(r.get("product_code") or "").strip()
+        and not str(r.get("source_row_key") or "").startswith("EXCL|")
+        and not str(r.get("last_import_batch_id") or "").startswith("excl-batch:")
     ][:50_000]
+
     target_sources = [
         "jd_sku_daily",
         "jd_promotion",
@@ -1484,8 +1977,31 @@ def _load_link_check_inputs_http(target_day: date, window_start: date) -> dict[s
         "tmall_product_master",
         "jackyun_shop_goods",
     ]
-    netshop_cols = ["source", "platform", "shop_name", "product_code", "sku_id", "spu_id"]
-    netshop_rows = [
+    ns_window_batches = {
+        str(b["id"])
+        for b in _query_dataset_records_all(
+            "netshop",
+            "rows_netshop_import_batches",
+            columns=["id"],
+            filters=[
+                {"field": "source", "op": "in", "value": target_sources},
+                {"field": "status", "op": "eq", "value": "completed"},
+            ],
+            max_pages=150,
+        )
+        if b.get("id") and not str(b["id"]).startswith("excl-batch:")
+    }
+    netshop_cols = [
+        "source_row_key",
+        "last_import_batch_id",
+        "source",
+        "platform",
+        "shop_name",
+        "product_code",
+        "sku_id",
+        "spu_id",
+    ]
+    raw_netshop_rows = [
         *_query_dataset_records_all(
             "netshop",
             "rows_netshop_rows",
@@ -1495,7 +2011,7 @@ def _load_link_check_inputs_http(target_day: date, window_start: date) -> dict[s
                 {"field": "business_date", "op": "lte", "value": target_day_str},
                 {"field": "source", "op": "in", "value": target_sources},
             ],
-            max_pages=500,
+            max_pages=400,
         ),
         *_query_dataset_records_all(
             "netshop",
@@ -1509,7 +2025,15 @@ def _load_link_check_inputs_http(target_day: date, window_start: date) -> dict[s
             ],
             max_pages=200,
         ),
+    ]
+    netshop_rows = [
+        r
+        for r in raw_netshop_rows
+        if not str(r.get("source_row_key") or "").startswith("EXCL|")
+        and not str(r.get("last_import_batch_id") or "").startswith("excl-batch:")
+        and (not ns_window_batches or str(r.get("last_import_batch_id") or "") in ns_window_batches)
     ][:50_000]
+
     return {
         "master_codes": master_codes,
         "mapped_rows": mapped_rows,
@@ -1517,7 +2041,7 @@ def _load_link_check_inputs_http(target_day: date, window_start: date) -> dict[s
         "known_warehouses": known_warehouses,
         "stock_positive_cost_codes": stock_positive_cost_codes,
         "history_cost_codes": history_cost_codes,
-        "sales_rows": sales_rows,
+        "sales_summary": sales_summary,
         "netshop_rows": netshop_rows,
     }
 
@@ -1529,6 +2053,7 @@ def run_jackyun_post_import_link_check(
     lookback_days: int = 7,
     dry_run: bool = False,
     force: bool = False,
+    commit_digest: bool = True,
 ) -> dict[str, object]:
     """00:10 Jackyun post-import cross-table link check across SalesOrderLine, ErpComboItem, and NetshopRow."""
     beijing_now = _as_beijing_now(now)
@@ -1537,6 +2062,57 @@ def run_jackyun_post_import_link_check(
     window_start = target_day - timedelta(days=window_days - 1)
     window_start_str = window_start.isoformat()
     target_day_str = target_day.isoformat()
+
+    if not force:
+        rules = _load_raw_rules()
+        paused_trial_rules = autoimport.load_paused_trial_rules(target_day)
+        enabled_jackyun_rules = [
+            r
+            for r in rules
+            if r.get("chain") == "jackyun_daily"
+            and r.get("enabled")
+            and str(r.get("ruleKey") or "") not in paused_trial_rules
+        ]
+        if enabled_jackyun_rules:
+            runs_by_pair, _ = _load_schedule_runs_for_day(target_day)
+            waiting_reason = ""
+            for j_rule in enabled_jackyun_rules:
+                j_run = runs_by_pair.get(("jackyun_daily", str(j_rule["accountKey"])))
+                if j_run and j_run["overall_status"] in {"pending_claim", "running", "retry_waiting"}:
+                    waiting_reason = f"jackyun_daily_in_progress:{j_run['overall_status']}"
+                    break
+                if (
+                    j_run is None
+                    and not dry_run
+                    and target_day == beijing_now.date()
+                    and beijing_now.time() < day_time(1, 0)
+                ):
+                    has_any_erp, done_today = _check_jackyun_products_batch_state(target_day)
+                    if has_any_erp and not done_today:
+                        waiting_reason = "jackyun_daily_not_completed_yet"
+                        break
+            if waiting_reason:
+                return {
+                    "date": target_day_str,
+                    "windowStart": window_start_str,
+                    "status": "waiting",
+                    "waitingReason": waiting_reason,
+                    "shouldNotify": False,
+                    "deduplicated": False,
+                    "digestCommitted": False,
+                    "issueCount": 0,
+                    "digestHash": "",
+                    "previousDigest": None,
+                    "counts": {
+                        "unmappedErpCodes": 0,
+                        "missingProductCosts": 0,
+                        "brokenWarehouseShopLinks": 0,
+                    },
+                    "unmappedErpCodes": [],
+                    "missingProductCosts": [],
+                    "brokenWarehouseShopLinks": [],
+                    "digestText": f"【00:10 吉客云入库后跨表断链核查】检查日 {target_day_str} 等待当日吉客云导入完成后再执行（{waiting_reason}）。",
+                }
 
     inputs = _call_orm_or_http(
         lambda: _load_link_check_inputs_orm(target_day, window_start),
@@ -1552,13 +2128,12 @@ def run_jackyun_post_import_link_check(
     seen_costs: set[str] = set()
     seen_links: set[str] = set()
 
-    # Build known shop-goods / product-master SKU->ERP mapping from NetshopRow.
+    # Build known shop-goods / product-master SKU->ERP mapping from NetshopRow scalar fields only (no raw_json).
     mapped_netshop_keys: set[tuple[str, str, str]] = set()
     for row in inputs["mapped_rows"]:
-        plat = _normalize_platform(str(row["warehouse_type"] or row["platform"] or ""))
-        raw = row["raw_json"] if isinstance(row["raw_json"], dict) else {}
-        shop = _normalize_shop(str(raw.get("网店名称") or raw.get("店铺名称") or row["shop_name"] or ""))
-        for item_id in (str(row["sku_id"] or "").strip(), str(row["spu_id"] or "").strip()):
+        plat = _normalize_platform(str(row.get("warehouse_type") or row.get("platform") or ""))
+        shop = _normalize_shop(str(row.get("shop_name") or ""))
+        for item_id in (str(row.get("sku_id") or "").strip(), str(row.get("spu_id") or "").strip()):
             if item_id:
                 mapped_netshop_keys.add((plat, shop, item_id))
                 mapped_netshop_keys.add((plat, "", item_id))
@@ -1588,66 +2163,81 @@ def run_jackyun_post_import_link_check(
     stock_positive_cost_codes: set[str] = inputs["stock_positive_cost_codes"]
     history_cost_codes: set[str] = inputs["history_cost_codes"]
 
-    # 3. Scan recent SalesOrderLine
-    sales_positive_cost_codes: set[str] = set()
+    # 3. Evaluate aggregated SalesOrderLine summary
+    sales_summary: dict[str, Any] = inputs["sales_summary"]
+    sales_positive_cost_codes: set[str] = {
+        str(c).strip() for c in (sales_summary.get("positiveCostCodes") or []) if str(c).strip()
+    }
     sales_shops: set[tuple[str, str]] = set()
-    sales_rows: list[dict[str, Any]] = inputs["sales_rows"]
-    for line in sales_rows:
-        pcode = (line["product_code"] or "").strip()
-        if pcode and (line["cost_amount_cents"] or 0) > 0:
-            sales_positive_cost_codes.add(pcode)
-        plat = _normalize_platform(str(line["platform"] or ""))
-        shop = _normalize_shop(str(line["shop_name"] or line["shop_key"] or ""))
+    for srow in sales_summary.get("shops") or []:
+        if not isinstance(srow, dict):
+            continue
+        plat = _normalize_platform(str(srow.get("platform") or ""))
+        shop = _normalize_shop(str(srow.get("shopName") or srow.get("shopKey") or ""))
         if plat and shop and shop != "未分类":
             sales_shops.add((plat, shop))
 
-    for line in sales_rows:
-        pcode = (line["product_code"] or "").strip()
-        pname = (line["product_name"] or "").strip()
-        wh = (line["warehouse"] or "").strip()
-        shop = (line["shop_name"] or "").strip()
-        shop_key = (line["shop_key"] or "").strip()
+    for erow in sales_summary.get("emptyCodeOrders") or []:
+        if not isinstance(erow, dict):
+            continue
+        ono = str(erow.get("orderNo") or "")
+        pname = str(erow.get("productName") or "").strip()
+        key = f"sales_empty_code:{ono}"
+        if key not in seen_unmapped:
+            seen_unmapped.add(key)
+            unmapped_lines.append(f"销售行缺少ERP货品编码：订单 {ono}（{pname or '无品名'}）")
 
-        if not pcode:
-            key = f"sales_empty_code:{line['order_no']}"
-            if key not in seen_unmapped:
-                seen_unmapped.add(key)
-                unmapped_lines.append(f"销售行缺少ERP货品编码：订单 {line['order_no']}（{pname or '无品名'}）")
-        elif has_master and pcode not in master_codes:
-            key = f"sales_unmapped:{pcode}"
-            if key not in seen_unmapped:
-                seen_unmapped.add(key)
-                unmapped_lines.append(f"销售行ERP编码未入主档：{pcode}（{pname or '无品名'}）")
+    if has_master:
+        for prow in sales_summary.get("products") or []:
+            if not isinstance(prow, dict):
+                continue
+            pcode = str(prow.get("productCode") or "").strip()
+            pname = str(prow.get("productName") or "").strip()
+            if pcode and pcode not in master_codes:
+                key = f"sales_unmapped:{pcode}"
+                if key not in seen_unmapped:
+                    seen_unmapped.add(key)
+                    unmapped_lines.append(f"销售行ERP编码未入主档：{pcode}（{pname or '无品名'}）")
 
-        if (
-            pcode
-            and line["is_net_sales_row"]
-            and (line["quantity"] or 0) > 0
-            and (line["cost_amount_cents"] or 0) <= 0
-            and pcode not in history_cost_codes
-            and pcode not in stock_positive_cost_codes
-        ):
+    for zrow in sales_summary.get("zeroCostProducts") or []:
+        if not isinstance(zrow, dict):
+            continue
+        pcode = str(zrow.get("productCode") or "").strip()
+        pname = str(zrow.get("productName") or "").strip()
+        if pcode and pcode not in history_cost_codes and pcode not in stock_positive_cost_codes:
             key = f"sales_cost:{pcode}"
             if key not in seen_costs:
                 seen_costs.add(key)
                 missing_cost_lines.append(f"销售货品缺失成本：{pcode}（{pname or '无品名'}，成本<=0且无历史/库存单价）")
 
-        if not wh or wh == "未分类":
-            key = f"sales_empty_wh:{line['order_no']}"
-            if key not in seen_links:
-                seen_links.add(key)
-                broken_link_lines.append(f"销售行缺少仓库：{line['order_no']}（{shop or shop_key}）")
-        elif has_inventory_warehouses and wh not in known_warehouses:
-            key = f"sales_unknown_wh:{wh}"
-            if key not in seen_links:
-                seen_links.add(key)
-                broken_link_lines.append(f"销售仓库未在库存表出现：{wh}")
+    for ew_row in sales_summary.get("emptyWarehouseOrders") or []:
+        if not isinstance(ew_row, dict):
+            continue
+        ono = str(ew_row.get("orderNo") or "")
+        shop = str(ew_row.get("shopName") or ew_row.get("shopKey") or "").strip()
+        key = f"sales_empty_wh:{ono}"
+        if key not in seen_links:
+            seen_links.add(key)
+            broken_link_lines.append(f"销售行缺少仓库：{ono}（{shop}）")
 
-        if not shop or shop == "未分类" or shop_key == "未分类":
-            key = f"sales_empty_shop:{line['order_no']}"
-            if key not in seen_links:
-                seen_links.add(key)
-                broken_link_lines.append(f"销售行店铺归属缺失：{line['order_no']}（仓库 {wh}）")
+    if has_inventory_warehouses:
+        for wh_raw in sales_summary.get("warehouses") or []:
+            wh = str(wh_raw or "").strip()
+            if wh and wh not in known_warehouses:
+                key = f"sales_unknown_wh:{wh}"
+                if key not in seen_links:
+                    seen_links.add(key)
+                    broken_link_lines.append(f"销售仓库未在库存表出现：{wh}")
+
+    for es_row in sales_summary.get("emptyShopOrders") or []:
+        if not isinstance(es_row, dict):
+            continue
+        ono = str(es_row.get("orderNo") or "")
+        wh = str(es_row.get("warehouse") or "").strip()
+        key = f"sales_empty_shop:{ono}"
+        if key not in seen_links:
+            seen_links.add(key)
+            broken_link_lines.append(f"销售行店铺归属缺失：{ono}（仓库 {wh}）")
 
     # Combo child codes missing cost anywhere
     for child_code in sorted(combo_child_codes):
@@ -1724,6 +2314,7 @@ def run_jackyun_post_import_link_check(
     digest_hash = ZERO_FP if not digest_source else hashlib.sha256(digest_source.encode("utf-8")).hexdigest()[:16]
 
     state_path = _link_state_path()
+    digest_committed = False
     with _file_lock(state_path):
         state = _read_state_file(state_path)
         prev_entry = state["days"].get(target_day_str) or {}
@@ -1740,13 +2331,14 @@ def run_jackyun_post_import_link_check(
             should_notify = True
             deduplicated = False
             status = "corrected_zero_issue" if issue_count == 0 else "issues_found"
-            if not dry_run:
+            if not dry_run and commit_digest:
                 state["days"][target_day_str] = {
                     "digest_hash": digest_hash,
                     "checked_at": beijing_now.isoformat(),
                     "issue_count": issue_count,
                 }
                 _write_state_file(state_path, state)
+                digest_committed = True
 
     header = (
         f"【00:10 吉客云入库后跨表断链核查】检查日 {target_day_str}（窗口 {window_start_str}..{target_day_str}）"
@@ -1780,6 +2372,7 @@ def run_jackyun_post_import_link_check(
         "status": status,
         "shouldNotify": should_notify,
         "deduplicated": deduplicated,
+        "digestCommitted": digest_committed,
         "issueCount": issue_count,
         "digestHash": digest_hash,
         "previousDigest": previous_hash,

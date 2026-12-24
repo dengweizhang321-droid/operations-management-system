@@ -7,12 +7,14 @@ from . import views
 read_patterns = [
     path("imports", views.imports, name="erp-imports"),
     path("consumers/query", views.consumer_query, name="erp-consumer-query"),
+    path("cost-history/lookup", views.cost_history_lookup, name="erp-cost-history-lookup"),
 ]
 write_patterns = [
     path("imports/recovery", views.import_recovery, name="erp-import-recovery"),
     path("imports", views.imports, name="erp-imports"),
     path("uploads", views.uploads, name="erp-uploads"),
     path("uploads/chunk", views.upload_chunk, name="erp-upload-chunk"),
+    path("cost-history", views.cost_history_upsert, name="erp-cost-history-upsert"),
 ]
 
 urlpatterns: list[object] = []

@@ -1,10 +1,12 @@
 """Administrator-defined Shanghai schedules; no missed-slot replay or ambiguous resend."""
 import base64
 import json
+import os
 import re
 from datetime import datetime, time as dt_time, timedelta, timezone as utc
 from zoneinfo import ZoneInfo
 
+from django.conf import settings
 from django.utils import timezone
 from sales.auth import Principal
 
@@ -35,6 +37,44 @@ DETERMINISTIC_EXECUTION_MODES = (
     "jzt_daily_patrol",
 )
 VALID_EXECUTION_MODES = ("open_analysis", "guangdong_monitor", *DETERMINISTIC_EXECUTION_MODES)
+APPROVED_WORKFLOW_ROBOT_NAME = "志高助手"
+DEFAULT_APPROVED_WORKFLOW_GROUP = "测试群聊"
+
+
+def _approved_workflow_group_names() -> tuple[str, ...]:
+    raw = os.getenv("TERUISI_DINGTALK_ALLOWED_GROUPS", "").strip()
+    if raw:
+        groups = tuple(dict.fromkeys(item.strip() for item in raw.split(",") if item.strip()))
+        if groups:
+            return groups
+    if getattr(settings, "MAC_DEPLOYED", False):
+        return ()
+    return (DEFAULT_APPROVED_WORKFLOW_GROUP,)
+
+
+def _validate_deterministic_group_binding(target_type: str, target_id: str, config: dict, *, require_enabled_group: bool = False) -> None:
+    """Rule 75 enforcement: deterministic workflow schedules must bind to approved group(s)
+    (e.g. '测试群聊') and exact robot '志高助手', never falling back to personal DM."""
+    if target_type != "group":
+        raise AiError("工作流巡检与自动播报任务必须投递到已批准的钉钉群，禁止配置为个人单聊", "access_denied", 403)
+    if config.get("robotName") != APPROVED_WORKFLOW_ROBOT_NAME:
+        raise AiError(f"工作流巡检与自动播报任务的机器人名称必须精确等于“{APPROVED_WORKFLOW_ROBOT_NAME}”", "access_denied", 403)
+    matched = next(
+        (
+            g
+            for g in (config.get("groups") or [])
+            if isinstance(g, dict) and g.get("id") == target_id and (not require_enabled_group or g.get("enabled") is True)
+        ),
+        None,
+    )
+    allowed_names = _approved_workflow_group_names()
+    if not matched or str(matched.get("name") or "").strip() not in allowed_names:
+        allowed_label = "、".join(allowed_names) if allowed_names else DEFAULT_APPROVED_WORKFLOW_GROUP
+        raise AiError(
+            f"工作流巡检与自动播报任务仅允许投递到已批准群聊（{allowed_label}），禁止发送到未批准群",
+            "access_denied",
+            403,
+        )
 
 
 def next_slot(cadence, hour, minute, day, after):
@@ -120,6 +160,8 @@ def save(body, principal):
         raise AiError("目标或开关无效")
     target = dingtalk.opaque(body["targetId"], "目标 ID", 256)
     sender = dingtalk.opaque(body["senderId"], "执行账号 staffId")
+    if mode in DETERMINISTIC_EXECUTION_MODES and body["targetType"] != "group":
+        raise AiError("工作流巡检与自动播报任务必须投递到已批准的钉钉群，禁止配置为个人单聊", "access_denied", 403)
     if body["targetType"] == "person" and target != sender:
         raise AiError("个人投递只允许执行账号本人", "access_denied", 403)
     now = timezone.now()
@@ -140,10 +182,6 @@ def save(body, principal):
             report = reports.get(source_ref, principal)
             if report.workflow.status != "completed" or report.workflow.dry_run:
                 raise AiError("报告尚未完成复核，不能定时投递", "conflict", 409)
-        if body["targetType"] == "group" and (body["enabled"] or (row.target_type, row.target_id) != ("group", target)):
-            config = dingtalk_settings.read(principal)["config"]
-            if not config["configured"] or not config["enabled"] or target not in {g["id"] for g in config["groups"] if g["enabled"]}:
-                raise AiError("目标群尚未批准并启用", "access_denied", 403)
         # Old clients may omit these fields when editing an existing task.
         # An explicit empty binding means resolve the default at each run.
         if "modelId" not in body and row.pk and row.model_id and content_type == "text":
@@ -152,6 +190,21 @@ def save(body, principal):
             mode = row.execution_mode
         if "thinkingLevel" not in body and row.pk and content_type == "text":
             thinking_level = row.thinking_level
+        if mode in DETERMINISTIC_EXECUTION_MODES and body["targetType"] != "group":
+            raise AiError("工作流巡检与自动播报任务必须投递到已批准的钉钉群，禁止配置为个人单聊", "access_denied", 403)
+        if body["targetType"] == "group" and (
+            body["enabled"]
+            or (row.target_type, row.target_id) != ("group", target)
+            or (mode in DETERMINISTIC_EXECUTION_MODES and row.execution_mode != mode)
+        ):
+            config = dingtalk_settings.read(principal)["config"]
+            if not config["configured"] or not config["enabled"] or target not in {g["id"] for g in config["groups"] if g["enabled"]}:
+                raise AiError("目标群尚未批准并启用", "access_denied", 403)
+            if mode in DETERMINISTIC_EXECUTION_MODES:
+                _validate_deterministic_group_binding("group", target, config, require_enabled_group=True)
+        elif mode in DETERMINISTIC_EXECUTION_MODES and not row.pk:
+            config = dingtalk_settings.read(principal)["config"]
+            _validate_deterministic_group_binding("group", target, config, require_enabled_group=False)
         if model_id and (body["enabled"] or row.model_id != model_id):
             resolve_model(model_id)
         # A dependency revocation cannot prevent stopping its existing task:
@@ -260,10 +313,30 @@ def _create_schedule_draft(
     payload: dict,
     principal,
 ) -> dict:
+    from .project_models import AiConfirmedActionDraft
+
+    clean_title = str(title)[:200]
+    try:
+        normalized_payload = action_drafts._validate_kind_payload(action_kind, payload)
+        expected_digest = digest({"actionKind": action_kind, "title": clean_title, "payload": normalized_payload})
+        existing = (
+            AiConfirmedActionDraft.objects.filter(
+                action_kind=action_kind,
+                payload_digest=expected_digest,
+                status="draft",
+                expires_at__gt=timezone.now(),
+            )
+            .order_by("-created_at")
+            .first()
+        )
+        if existing is not None:
+            return action_drafts.draft_record(existing)
+    except AiError:
+        pass
     created = action_drafts.create_draft(
         {
             "actionKind": action_kind,
-            "title": str(title)[:200],
+            "title": clean_title,
             "summary": str(summary)[:800],
             "payload": payload,
             "sourceChannel": "dingtalk",
@@ -278,8 +351,112 @@ def _format_draft_confirm_block(draft_item: dict) -> list[str]:
     return [
         f"· 【{draft_item['title']}】（确认码：{code}）",
         f"  {draft_item.get('summary') or ''}".strip(),
-        f"  回复「确认 {code}」立即执行，回复「取消 {code}」驳回。",
+        f"  群内请回复「@志高助手 确认 {code}」（私聊直接回复「确认 {code}」）；取消请回复「@志高助手 取消 {code}」。",
     ]
+
+
+def _extract_finance_poll_payload(prompt_text: str) -> dict:
+    out: dict = {}
+    cleaned = (prompt_text or "").strip()
+    if cleaned.startswith("{") and cleaned.endswith("}"):
+        try:
+            parsed = json.loads(cleaned)
+            if isinstance(parsed, dict):
+                for key in ("folderId", "query", "maxFiles"):
+                    if parsed.get(key) not in (None, ""):
+                        out[key] = parsed[key]
+        except ValueError:
+            pass
+    if "folderId" not in out:
+        m_folder = re.search(r"(?:folderId|目录ID)\s*[:=：]\s*([A-Za-z0-9._:=+-]{1,200})", cleaned, re.I)
+        if m_folder:
+            out["folderId"] = m_folder.group(1).strip()
+    if "query" not in out:
+        m_query = re.search(r"(?:query|关键词)\s*[:=：]\s*([^\s,，;；\n]{1,100})", cleaned, re.I)
+        if m_query:
+            out["query"] = m_query.group(1).strip()
+    if not out.get("folderId"):
+        env_folder = os.environ.get("TERUISI_FINANCE_DRIVE_FOLDER_ID", "").strip()
+        if env_folder:
+            out["folderId"] = env_folder
+    if not out.get("folderId") and not out.get("query"):
+        out["query"] = os.environ.get("TERUISI_FINANCE_DRIVE_QUERY", "").strip() or "财报"
+    return out
+
+
+def _collect_exclusion_drafts_from_scan(scan_res: dict, local_date, principal) -> list[dict]:
+    created_drafts: list[dict] = []
+    if not isinstance(scan_res, dict):
+        return created_drafts
+    raw_drafts = scan_res.get("drafts")
+    if isinstance(raw_drafts, list):
+        for cand in raw_drafts[:10]:
+            if not isinstance(cand, dict):
+                continue
+            payload = cand.get("payload") if isinstance(cand.get("payload"), dict) else (cand if cand.get("exclusions") else None)
+            if not isinstance(payload, dict):
+                continue
+            created_drafts.append(
+                _create_schedule_draft(
+                    action_kind="netshop_exclusion_draft",
+                    title=str(cand.get("title") or f"网店异常单剔除确认（{local_date.isoformat()}）"),
+                    summary=str(cand.get("summary") or "检测到吉客云特殊标记或刷刷仓异常订单"),
+                    payload=payload,
+                    principal=principal,
+                )
+            )
+        return created_drafts
+
+    single_draft = scan_res.get("draft")
+    if isinstance(single_draft, dict) and isinstance(single_draft.get("payload"), dict):
+        created_drafts.append(
+            _create_schedule_draft(
+                action_kind="netshop_exclusion_draft",
+                title=str(single_draft.get("title") or f"网店异常单剔除确认（{local_date.isoformat()}）"),
+                summary=str(single_draft.get("summary") or "检测到吉客云特殊标记或刷刷仓异常订单"),
+                payload=single_draft["payload"],
+                principal=principal,
+            )
+        )
+        return created_drafts
+
+    candidates = scan_res.get("candidates")
+    if isinstance(candidates, list) and candidates:
+        grouped: dict[tuple[str, str, str], list[dict]] = {}
+        for item in candidates[:50]:
+            if not isinstance(item, dict):
+                continue
+            plat = str(item.get("platform") or "").strip()
+            shop = str(item.get("shopName") or item.get("shop_name") or "").strip()
+            bdate = str(item.get("businessDate") or item.get("business_date") or "").strip()
+            if not (plat and shop and bdate):
+                continue
+            grouped.setdefault((plat, shop, bdate), []).append({
+                "platform": plat,
+                "shopName": shop,
+                "businessDate": bdate,
+                "codeType": str(item.get("codeType") or item.get("code_type") or "sku"),
+                "code": str(item.get("code") or ""),
+                "salesDeductCents": int(item.get("salesDeductCents") or item.get("sales_deduct_cents") or 0),
+                "qtyDeduct": int(item.get("qtyDeduct") or item.get("qty_deduct") or 0),
+                "uvDeduct": int(item.get("uvDeduct") or item.get("uv_deduct") or 0),
+                "buyersDeduct": int(item.get("buyersDeduct") or item.get("buyers_deduct") or 0),
+                "adSpendDeductCents": int(item.get("adSpendDeductCents") or item.get("ad_spend_deduct_cents") or 0),
+                "triggerSource": str(item.get("triggerSource") or item.get("trigger_source") or "jackyun_flag"),
+                "note": str(item.get("note") or ""),
+            })
+        for (plat, shop, bdate), items in list(grouped.items())[:10]:
+            total_yuan = sum(i["salesDeductCents"] for i in items) / 100.0
+            created_drafts.append(
+                _create_schedule_draft(
+                    action_kind="netshop_exclusion_draft",
+                    title=f"网店异常单剔除确认 · {shop}（{bdate}）",
+                    summary=f"吉客云标记/刷刷仓异常候选 {len(items)} 条，拟冲减销售额 ¥{total_yuan:,.2f}",
+                    payload={"exclusions": items},
+                    principal=principal,
+                )
+            )
+    return created_drafts
 
 
 def _run_deterministic_schedule(row, run, principal, channel_guard):
@@ -289,7 +466,10 @@ def _run_deterministic_schedule(row, run, principal, channel_guard):
     local_date = local_now.date()
 
     if mode == "ops_daily_gap_reconcile":
-        res = system_actions.run_ops_daily_gap_reconcile({"date": local_date.isoformat()}, principal)
+        res = system_actions.run_ops_daily_gap_reconcile(
+            {"date": local_date.isoformat(), "dryRun": True, "commitDigest": False},
+            principal,
+        )
         channel_guard()
         facts = {
             "mode": mode,
@@ -301,22 +481,58 @@ def _run_deterministic_schedule(row, run, principal, channel_guard):
         }
         if not res.get("shouldNotify"):
             return "schedule_no_alerts", facts, "", None, {}
-        return None, facts, dingtalk.plain_reply(str(res.get("digestText") or ""), truncate=True), None, {}
+        commit_body: dict = {"date": local_date.isoformat(), "dryRun": False, "commitDigest": True}
+        if isinstance(res.get("gapDigest"), str) and res["gapDigest"].strip():
+            commit_body["ackDigest"] = res["gapDigest"].strip()
+            if isinstance(res.get("counts"), dict):
+                commit_body["counts"] = res["counts"]
+        extra = {"postDeliveryCommit": ("ops_daily_gap_reconcile", commit_body)}
+        return None, facts, dingtalk.plain_reply(str(res.get("digestText") or ""), truncate=True), None, extra
 
     if mode == "ops_jackyun_link_check":
-        res = system_actions.run_ops_jackyun_link_check({"date": local_date.isoformat()}, principal)
+        res = system_actions.run_ops_jackyun_link_check(
+            {"date": local_date.isoformat(), "dryRun": True, "commitDigest": False},
+            principal,
+        )
         channel_guard()
+        excl_drafts: list[dict] = []
+        try:
+            scan_res = system_actions.scan_netshop_exclusions(
+                {"date": (local_date - timedelta(days=1)).isoformat()},
+                principal,
+            )
+            excl_drafts = _collect_exclusion_drafts_from_scan(scan_res, local_date - timedelta(days=1), principal)
+        except Exception:
+            excl_drafts = []
         facts = {
             "mode": mode,
             "date": res.get("date"),
             "status": res.get("status"),
-            "shouldNotify": bool(res.get("shouldNotify")),
+            "shouldNotify": bool(res.get("shouldNotify")) or bool(excl_drafts),
             "digestHash": res.get("digestHash"),
             "counts": res.get("counts"),
+            "createdDraftIds": [d["id"] for d in excl_drafts],
         }
-        if not res.get("shouldNotify"):
+        if not res.get("shouldNotify") and not excl_drafts:
             return "schedule_no_alerts", facts, "", None, {}
-        return None, facts, dingtalk.plain_reply(str(res.get("digestText") or ""), truncate=True), None, {}
+        msg_parts: list[str] = []
+        if res.get("shouldNotify") and res.get("digestText"):
+            msg_parts.append(str(res.get("digestText") or ""))
+        if excl_drafts:
+            if msg_parts:
+                msg_parts.append("")
+            msg_parts.append(f"【网店异常订单自动扫描 · {(local_date - timedelta(days=1)).isoformat()}】发现待确认剔除草稿 {len(excl_drafts)} 份")
+            for d in excl_drafts:
+                msg_parts.extend(_format_draft_confirm_block(d))
+        extra = {}
+        if res.get("shouldNotify"):
+            commit_body = {"date": local_date.isoformat(), "dryRun": False, "commitDigest": True}
+            if isinstance(res.get("digestHash"), str) and res["digestHash"].strip():
+                commit_body["ackDigest"] = res["digestHash"].strip()
+                counts_dict = res.get("counts") if isinstance(res.get("counts"), dict) else {}
+                commit_body["issueCount"] = sum(int(v) for v in counts_dict.values() if type(v) is int and v >= 0)
+            extra = {"postDeliveryCommit": ("ops_jackyun_link_check", commit_body)}
+        return None, facts, dingtalk.plain_reply("\n".join(msg_parts), truncate=True), None, extra
 
     if mode == "market_benchmark_sentinel":
         res = system_actions.run_market_benchmark_sentinel(principal)
@@ -332,8 +548,14 @@ def _run_deterministic_schedule(row, run, principal, channel_guard):
         return None, facts, dingtalk.plain_reply(str(res.get("digest") or ""), truncate=True), None, {}
 
     if mode == "daily_sales_report":
+        now_sh = timezone.now().astimezone(SHANGHAI)
+        deadline_sh = datetime.combine(now_sh.date(), dt_time(12, 30), tzinfo=SHANGHAI)
+        force_due_to_deadline = (deadline_sh - now_sh).total_seconds() < 60
         report_date = local_date - timedelta(days=1)
-        res = system_actions.run_daily_sales_report({"date": report_date.isoformat()}, principal)
+        req_payload: dict = {"date": report_date.isoformat()}
+        if force_due_to_deadline:
+            req_payload["force"] = True
+        res = system_actions.run_daily_sales_report(req_payload, principal)
         channel_guard()
         facts = {
             "mode": mode,
@@ -341,6 +563,7 @@ def _run_deterministic_schedule(row, run, principal, channel_guard):
             "status": res.get("status"),
             "completeness": res.get("completeness"),
             "missingSources": res.get("missingSources") or [],
+            "forcedAtDeadline": force_due_to_deadline,
         }
         if res.get("status") == "waiting":
             deadline_str = str((res.get("readiness") or {}).get("deadline") or "12:30")
@@ -393,7 +616,8 @@ def _run_deterministic_schedule(row, run, principal, channel_guard):
         return None, facts, dingtalk.plain_reply(str(res.get("markdown") or ""), truncate=True), None, {}
 
     if mode == "finance_drive_poll":
-        res = system_actions.poll_finance_drive({}, principal)
+        poll_req = _extract_finance_poll_payload(row.prompt)
+        res = system_actions.poll_finance_drive(poll_req, principal)
         channel_guard()
         candidates = res.get("drafts") or []
         rejected = res.get("rejectedFiles") or []
@@ -611,11 +835,14 @@ def step(config_reader, sender, media_sender=None, *, min_dispatch_interval_seco
         config = config_reader()
         if row.target_type == "group" and row.target_id not in {g["id"] for g in config["groups"]}:
             raise AiError("目标群已撤销", "access_denied", 403)
+        if row.execution_mode in DETERMINISTIC_EXECUTION_MODES:
+            _validate_deterministic_group_binding(row.target_type, row.target_id, config)
         return config, dingtalk.principal_for(config, row.sender_id)
     active_phase = None
     bound_model = None
     snapshot = None
     facts = None
+    post_delivery_commit = None
     try:
         config, principal = live()
         if row.content_type != "text" and (principal.email.lower() != row.owner_email.lower() or principal.role != "admin" or principal.scope is not None):
@@ -641,6 +868,7 @@ def step(config_reader, sender, media_sender=None, *, min_dispatch_interval_seco
                 no_op_code, det_facts, content, attachment, extra_meta = _run_deterministic_schedule(
                     row, run, principal, channel_guard
                 )
+                post_delivery_commit = extra_meta.get("postDeliveryCommit")
                 channel_guard()
                 with mutation(principal):
                     run.facts_json = canonical(det_facts)
@@ -658,15 +886,17 @@ def step(config_reader, sender, media_sender=None, *, min_dispatch_interval_seco
                         run.status, run.error_code, run.completed_at = "denied", no_op_code, timezone.now()
                         run.save(update_fields=["status", "error_code", "completed_at"])
                         if no_op_code == "waiting_completeness":
-                            now_sh = timezone.now().astimezone(SHANGHAI)
+                            now_utc = timezone.now()
+                            now_sh = now_utc.astimezone(SHANGHAI)
                             hh, mm = (int(x) for x in str(extra_meta.get("deadline") or "12:30").split(":"))
                             deadline_utc = datetime.combine(
                                 now_sh.date(), dt_time(hh, mm), tzinfo=SHANGHAI
                             ).astimezone(utc.utc)
-                            retry_at = min(timezone.now() + timedelta(minutes=15), deadline_utc)
-                            if retry_at > timezone.now() and (
-                                locked_task.next_run_at is None or locked_task.next_run_at > retry_at
-                            ):
+                            if now_utc >= deadline_utc - timedelta(seconds=60):
+                                retry_at = now_utc + timedelta(seconds=5)
+                            else:
+                                retry_at = min(now_utc + timedelta(minutes=15), deadline_utc)
+                            if locked_task.next_run_at is None or locked_task.next_run_at > retry_at:
                                 locked_task.next_run_at = retry_at
                                 locked_task.save(update_fields=["next_run_at"])
                         else:
@@ -797,6 +1027,15 @@ def step(config_reader, sender, media_sender=None, *, min_dispatch_interval_seco
             if task.last_run_at is None or task.last_run_at < run.scheduled_at:
                 task.last_run_at = run.scheduled_at
                 task.save(update_fields=["last_run_at"])
+        if post_delivery_commit:
+            commit_mode, commit_payload = post_delivery_commit
+            try:
+                if commit_mode == "ops_daily_gap_reconcile":
+                    system_actions.run_ops_daily_gap_reconcile(commit_payload, principal)
+                elif commit_mode == "ops_jackyun_link_check":
+                    system_actions.run_ops_jackyun_link_check(commit_payload, principal)
+            except Exception:
+                pass
     except Exception as error:
         with mutation():
             locked = m.AiDingTalkScheduleRun.objects.select_for_update().get(pk=run.id)

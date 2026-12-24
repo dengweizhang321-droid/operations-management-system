@@ -396,10 +396,11 @@ def _own_sales_metrics_detail(rows: list[MarketRankingEntry]) -> tuple[dict[int,
         dates, prefix = series_by_identity.get((dimension, row.sku_code), ([], [0]))
         start = bisect_left(dates, row.period_start)
         end = bisect_right(dates, row.period_end)
-        real = prefix[end] - prefix[start]
-        if real > 0:
+        has_own_records = end > start
+        real = max(0, prefix[end] - prefix[start]) if has_own_records else 0
+        if has_own_records:
             real_ids.add(row.id)
-        effective[row.id] = real if real > 0 else int(row.gmv_cents)
+        effective[row.id] = real if has_own_records else int(row.gmv_cents)
     return effective, owned, real_ids
 
 

@@ -31,6 +31,8 @@ test("Pi explicitly admits its reviewed read tools without inheriting legacy age
     "get_finance_page_data",
     "get_inventory_health",
     "get_inventory_page_data",
+    "get_jd_self_operated_reconciliation",
+    "get_market_benchmark_groups",
     "get_market_brand_analysis",
     "get_market_filter_options",
     "get_market_overview",
@@ -154,4 +156,73 @@ test("Pi paged netshop reader preserves domain pagination and rejects unsupporte
   const scoped = { ...actor, scope: { warehouses: ["no-attribution"], channels: [], platforms: ["京东"] } };
   await assert.rejects(entry.handler(args, { principal: scoped, surface: "pi_agent", requestId: "deny-fixture" }));
   assert.equal(calls, 1);
+});
+
+test("bounded read-only market benchmark groups and JD self-operated reconciliation tools use signed readers and enforce unscoped bounds", async t => {
+  const savedFetch = globalThis.fetch;
+  const env = {
+    TERUISI_DJANGO_INTERNAL_SECRET: "isolated-pi-stage23-secret-abcdefghijklmnopqrstuvwxyz",
+    TERUISI_DJANGO_MARKET_MODE: "django",
+    TERUISI_DJANGO_MARKET_READER_BASE_URL: "http://127.0.0.1:18031",
+    TERUISI_DJANGO_MARKET_WRITER_BASE_URL: "http://127.0.0.1:18032",
+    TERUISI_DJANGO_INVENTORY_READER_BASE_URL: "http://127.0.0.1:18051",
+    TERUISI_DJANGO_INVENTORY_WRITER_BASE_URL: "http://127.0.0.1:18052",
+  };
+  const saved = Object.fromEntries(Object.keys(env).map(key => [key, process.env[key]]));
+  Object.assign(process.env, env);
+  t.after(() => {
+    globalThis.fetch = savedFetch;
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+
+  const marketTool = aiToolRegistry.find(item => item.name === "get_market_benchmark_groups")!;
+  const selfOpTool = aiToolRegistry.find(item => item.name === "get_jd_self_operated_reconciliation")!;
+  assert.equal(marketTool.risk, "read_only");
+  assert.equal(marketTool.annotations.readOnlyHint, true);
+  assert.ok(marketTool.execution.timeoutMs <= 30_000);
+  assert.equal(selfOpTool.risk, "read_only");
+  assert.equal(selfOpTool.annotations.readOnlyHint, true);
+  assert.ok(selfOpTool.execution.timeoutMs <= 30_000);
+
+  const scoped = { ...actor, scope: { warehouses: [], channels: [], platforms: ["京东"] } };
+  assert.ok(!getToolsForPrincipal(scoped, "pi_agent").some(item => item.name === "get_market_benchmark_groups"));
+  assert.ok(!getToolsForPrincipal(scoped, "pi_agent").some(item => item.name === "get_jd_self_operated_reconciliation"));
+
+  const seenUrls: string[] = [];
+  globalThis.fetch = async (input, init) => {
+    const url = new URL(String(input));
+    seenUrls.push(`${url.origin}${url.pathname}${url.search}`);
+    assert.equal(init?.method, "GET");
+    assert.match(new Headers(init?.headers).get("x-teruisi-signature")!, /^v1=[a-f0-9]{64}$/);
+    if (url.origin === env.TERUISI_DJANGO_MARKET_READER_BASE_URL) {
+      return Response.json(
+        { status: "ok", groupsScanned: 2, anomalyCount: 0 },
+        { headers: { "x-market-data-revision": "3:bbbbbbbbbbbb" } },
+      );
+    }
+    return Response.json(
+      { items: [{ billingKey: "fee:pickup_delivery:F001", settleAmountCents: -1200 }], total: 1 },
+      { headers: { "x-inventory-data-revision": "9:cccccccccccc" } },
+    );
+  };
+
+  const marketRes = await marketTool.handler(
+    { action: "sentinel", asOfDate: "2026-12-23" },
+    { principal: actor, surface: "pi_agent", requestId: "bench-1" },
+  ) as Record<string, unknown>;
+  assert.equal(marketRes.sourceRevision, "3:bbbbbbbbbbbb");
+  assert.equal(marketRes.groupsScanned, 2);
+
+  const selfOpRes = await selfOpTool.handler(
+    { operation: "logistics_bills", billType: "pickup_delivery", diffOnly: true, page: 1, limit: 25 },
+    { principal: actor, surface: "pi_agent", requestId: "selfop-1" },
+  ) as Record<string, unknown>;
+  assert.equal(selfOpRes.sourceRevision, "9:cccccccccccc");
+  assert.deepEqual(seenUrls, [
+    "http://127.0.0.1:18031/api/market/benchmark-groups?action=sentinel&asOfDate=2026-12-23",
+    "http://127.0.0.1:18051/api/inventory/jd-self-operated?operation=logistics_bills&page=1&pageSize=25&billType=pickup_delivery&diffOnly=true",
+  ]);
 });

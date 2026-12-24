@@ -1,7 +1,11 @@
 import json
 import sys
 
-from pypdf import PdfReader, PdfWriter
+try:
+    from pypdf import PdfReader, PdfWriter
+except ImportError:
+    sys.stderr.write("Error: host-only dependency 'pypdf' is not installed in this container environment.\n")
+    sys.exit(2)
 
 from extract_form_field_info import get_field_info
 

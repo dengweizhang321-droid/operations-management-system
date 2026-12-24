@@ -35,7 +35,9 @@ PORT = int(os.environ.get("TERUISI_DWS_BRIDGE_PORT", "5792"))
 SECRET = os.environ.get("TERUISI_DWS_BRIDGE_SECRET", "").strip()
 SHANGHAI_TZ = timezone(timedelta(hours=8))
 MAX_DRIVE_DOWNLOAD_BYTES = 16 * 1024 * 1024
+MAX_DRIVE_UPLOAD_BYTES = 20 * 1024 * 1024
 PARSEABLE_FILE_EXTS = frozenset({"xlsx", "xls", "docx", "pdf", "csv", "tsv", "md", "markdown", "txt", "json", "yaml", "yml"})
+_SAFE_PROFILE_RE = re.compile(r"^[A-Za-z0-9._:@-]{1,200}$")
 
 # Allow importing backend/ai_assistant/document_parser.py without full Django startup.
 _BACKEND_DIR = str(Path(__file__).resolve().parents[2] / "backend")
@@ -102,10 +104,43 @@ def _ms_to_iso(ts_ms: Any) -> str | None:
         return None
 
 
+def _resolve_dws_profile() -> str:
+    explicit = os.environ.get("TERUISI_DWS_PROFILE", "").strip()
+    if explicit:
+        if not explicit.startswith("-") and _SAFE_PROFILE_RE.fullmatch(explicit):
+            return explicit
+        return ""
+    cfg_candidates: list[Path] = []
+    cfg_env = os.environ.get("TERUISI_DINGTALK_CONFIG_PATH", "").strip()
+    if cfg_env:
+        cfg_candidates.append(Path(cfg_env))
+    runtime_env = os.environ.get("TERUISI_MAC_RUNTIME", "").strip()
+    if runtime_env:
+        rt_path = Path(runtime_env)
+        cfg_candidates.append(rt_path.parent / "pg" / "dingtalk-ask.json")
+        cfg_candidates.append(rt_path.parent.parent / "PostgreSQL" / "dingtalk-ask.json")
+    for cand in cfg_candidates:
+        try:
+            if not cand.is_file() or cand.is_symlink() or cand.stat().st_size > 256 * 1024:
+                continue
+            raw = json.loads(cand.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(raw, dict):
+            prof = str(raw.get("profile") or raw.get("dwsProfile") or "").strip()
+            if prof and not prof.startswith("-") and _SAFE_PROFILE_RE.fullmatch(prof):
+                return prof
+    return ""
+
+
 def _run_dws(cli_args: list[str], *, stdin_text: str | None = None, cwd: str | None = None, timeout: int = 28) -> tuple[int, Any, str]:
     dws_bin = resolve_dws_bin()
+    full_args = list(cli_args)
+    profile = _resolve_dws_profile()
+    if profile and "--profile" not in full_args:
+        full_args.extend(["--profile", profile])
     proc = subprocess.run(
-        [dws_bin, *cli_args],
+        [dws_bin, *full_args],
         input=stdin_text,
         cwd=cwd,
         capture_output=True,
@@ -502,7 +537,7 @@ def _handle_drive_archive_file(p: dict[str, Any]) -> tuple[int, dict[str, Any]]:
     with tempfile.TemporaryDirectory(prefix="teruisi-dws-upload-") as tmpdir:
         local_path = os.path.join(tmpdir, safe_name)
         Path(local_path).write_bytes(raw)
-        up_args = ["drive", "+upload", "--file", safe_name, "--file-name", safe_name]
+        up_args = ["drive", "upload", "--file", safe_name, "--file-name", safe_name]
         if target_folder:
             up_args += ["--folder", target_folder]
         up_args += ["--yes", "--format", "json"]
@@ -1146,6 +1181,82 @@ def _handle_drive_download_endpoint(p: dict[str, Any]) -> tuple[int, dict[str, A
     }
 
 
+def _handle_drive_upload_endpoint(p: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    raw_file_name = _clean_str(p.get("fileName"), 200)
+    safe_name = _sanitize_file_name(raw_file_name, "")
+    content_b64 = _clean_str(p.get("contentBase64"), 30 * 1024 * 1024)
+    if not safe_name or not content_b64:
+        return 422, {
+            "ok": False,
+            "nonRetryable": True,
+            "error": "invalid_params",
+            "message": "/drive/upload 必须提供有效的 fileName 和 contentBase64",
+        }
+    folder_raw = p.get("folderId") if p.get("folderId") is not None else p.get("folder")
+    folder = ""
+    if folder_raw is not None and str(folder_raw).strip():
+        try:
+            folder = _validate_node_id(folder_raw)
+        except ValueError:
+            return 422, {
+                "ok": False,
+                "nonRetryable": True,
+                "error": "invalid_folder_id",
+                "message": "folderId 包含非法字符、路径穿越片段或以连字符开头",
+            }
+    try:
+        raw = base64.b64decode(content_b64, validate=True)
+    except ValueError:
+        return 422, {
+            "ok": False,
+            "nonRetryable": True,
+            "error": "invalid_base64",
+            "message": "contentBase64 解码失败",
+        }
+    if not 0 < len(raw) <= MAX_DRIVE_UPLOAD_BYTES:
+        return 422, {
+            "ok": False,
+            "nonRetryable": True,
+            "error": "file_too_large",
+            "message": f"上传文件必须非空且不超过 {MAX_DRIVE_UPLOAD_BYTES} bytes",
+        }
+
+    ext = re.sub(r"[^a-z0-9]", "", safe_name.rsplit(".", 1)[-1].lower())[:12] if "." in safe_name else "bin"
+    safe_local_name = f"upload_payload.{ext or 'bin'}"
+    with tempfile.TemporaryDirectory(prefix="teruisi-dws-up-") as tmpdir:
+        tmp_root = os.path.realpath(tmpdir)
+        local_path = os.path.realpath(os.path.join(tmp_root, safe_local_name))
+        if not local_path.startswith(tmp_root + os.sep) or os.path.islink(local_path):
+            return 422, {"ok": False, "nonRetryable": True, "error": "unsafe_path", "message": "上传临时路径越界"}
+        Path(local_path).write_bytes(raw)
+        up_args = ["drive", "upload", "--file", local_path, "--file-name", safe_name]
+        if folder:
+            up_args.extend(["--folder", folder])
+        up_args.extend(["--format", "json"])
+        try:
+            rc, parsed, err = _run_dws(up_args, cwd=tmpdir, timeout=60)
+        except Exception as exc:
+            return 502, {"ok": False, "error": f"exec_failed: {exc}"}
+
+    if rc != 0:
+        err_obj = parsed.get("error") if isinstance(parsed, dict) and isinstance(parsed.get("error"), dict) else {}
+        cat = str(err_obj.get("category") or err_obj.get("type") or "").lower()
+        http_status = 422 if cat in ("validation", "permission", "not_found", "auth") else 502
+        msg = str(err_obj.get("message") or err[:400] or "上传钉盘文件失败")
+        return http_status, {"ok": False, "error": "drive_upload_failed", "message": msg, "returncode": rc}
+
+    receipt = parsed if isinstance(parsed, dict) else {"raw": parsed}
+    return 200, {
+        "ok": True,
+        "command": "drive.upload",
+        "fileName": safe_name,
+        "folderId": folder or None,
+        "sha256": hashlib.sha256(raw).hexdigest(),
+        "fileSize": len(raw),
+        "result": receipt,
+    }
+
+
 def _verify(ts: str, body: bytes, sig: str) -> bool:
     if not SECRET or len(SECRET) < 16:
         return False
@@ -1178,7 +1289,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
         except ValueError:
             self._send(400, {"error": "invalid_content_length"})
             return None
-        if length <= 0 or length > 24 * 1024 * 1024:
+        if length <= 0 or length > 30 * 1024 * 1024:
             self._send(413, {"error": "invalid_payload_size"})
             return None
         body = self.rfile.read(length)
@@ -1209,14 +1320,15 @@ class BridgeHandler(BaseHTTPRequestHandler):
                     "port": PORT,
                     "dwsFound": dws_found,
                     "pid": os.getpid(),
-                    "driveEndpoints": ["/drive/list", "/drive/download"],
+                    "profileConfigured": bool(_resolve_dws_profile()),
+                    "driveEndpoints": ["/drive/list", "/drive/download", "/drive/upload"],
                 },
             )
             return
         self._send(404, {"error": "not_found"})
 
     def do_POST(self) -> None:
-        if self.path not in ("/v1/dws", "/drive/list", "/drive/download"):
+        if self.path not in ("/v1/dws", "/drive/list", "/drive/download", "/drive/upload"):
             self._send(404, {"error": "not_found"})
             return
         req = self._read_authenticated_json()
@@ -1230,6 +1342,11 @@ class BridgeHandler(BaseHTTPRequestHandler):
         if self.path == "/drive/download":
             params = req.get("params") if isinstance(req.get("params"), dict) else req
             status, payload = _handle_drive_download_endpoint(params)
+            self._send(status, payload)
+            return
+        if self.path == "/drive/upload":
+            params = req.get("params") if isinstance(req.get("params"), dict) else req
+            status, payload = _handle_drive_upload_endpoint(params)
             self._send(status, payload)
             return
         command = str(req.get("command") or "")

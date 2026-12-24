@@ -213,6 +213,77 @@ def pause_trial_today(request):
         return _error(error, "暂停试用规则失败")
 
 
+def _fallback_resume_trial_today(rule_key: str) -> dict[str, object]:
+    if not isinstance(rule_key, str) or not autoimport.RULE_KEY_RE.fullmatch(rule_key):
+        raise WorkflowApiError("ruleKey 无效", code="invalid_request", status=400)
+    rules = autoimport.load_rules()
+    rule = next((item for item in rules if item["ruleKey"] == rule_key), None)
+    if rule is None:
+        raise WorkflowApiError("自动导入规则不存在", code="not_found", status=404)
+    if not rule.get("trial"):
+        raise WorkflowApiError("仅试用中规则支持恢复今日试用", code="conflict", status=409)
+    today = autoimport._local_today()
+    today_key = today.isoformat()
+    state_path = autoimport._trial_state_path()
+    with autoimport._trial_state_lock(state_path):
+        state = autoimport._read_trial_state_unlocked(state_path)
+        dates_map = state["dates"]
+        remaining = set((dates_map.get(today_key) or {}).get("trial_paused_rules") or [])
+        remaining.discard(rule_key)
+        dates_map[today_key] = {"trial_paused_rules": sorted(remaining)}
+        keep_keys = sorted(dates_map.keys())[-autoimport.TRIAL_STATE_KEEP_DAYS:]
+        autoimport._write_trial_state_atomic(state_path, {"dates": {k: dates_map[k] for k in keep_keys}})
+    from .automation_models import AutomationLogicalRun
+
+    with transaction.atomic():
+        runs = AutomationLogicalRun.objects.select_for_update().filter(
+            chain_key=rule["chain"],
+            subject_key=rule["accountKey"],
+            plan_date=today,
+            trigger_source__in=autoimport.TASK_TRIGGERS,
+        )
+        for logical_run in runs:
+            summary = dict(logical_run.plan_summary) if isinstance(logical_run.plan_summary, dict) else {}
+            if summary.get("ruleKey") not in {None, rule_key} or not summary.get("trialPausedToday"):
+                continue
+            summary["trialPausedToday"] = False
+            if logical_run.overall_status == "failed" and summary.get("lastErrorClass") == "TRIAL_PAUSED_TODAY":
+                logical_run.overall_status = "pending_claim"
+                summary["finalOutcome"] = None
+                summary["lastErrorClass"] = ""
+            logical_run.plan_summary = summary
+            logical_run.save(update_fields=["overall_status", "plan_summary", "updated_at"])
+    trial_keys = {r["ruleKey"] for r in rules if r.get("trial")}
+    return {
+        "ruleKey": rule_key,
+        "planDate": today_key,
+        "paused": False,
+        "trialPausedRules": sorted(remaining & trial_keys),
+    }
+
+
+@require_POST
+def resume_trial_today(request):
+    try:
+        principal = _principal(request, WRITE_ROLES)
+        payload = _body(request)
+        if set(payload) != {"ruleKey"}:
+            raise WorkflowApiError("resume-trial-today 请求字段无效", code="invalid_request", status=400)
+        rule_key = payload.get("ruleKey")
+        if not isinstance(rule_key, str) or not rule_key.strip():
+            raise WorkflowApiError("ruleKey 必须是字符串", code="invalid_request", status=400)
+
+        def run():
+            fn = getattr(autoimport, "resume_trial_today", None)
+            if callable(fn):
+                return fn(rule_key.strip()), 200
+            return _fallback_resume_trial_today(rule_key.strip()), 200
+
+        return _replay_autoimport_write(request, principal, run)
+    except Exception as error:
+        return _error(error, "恢复试用规则失败")
+
+
 def _optional_iso_date(payload: dict[str, object], key: str = "date") -> date | None:
     if key not in payload or payload[key] is None:
         return None
@@ -239,17 +310,32 @@ def ops_checks_gap(request):
     try:
         principal = _principal(request, REQUEUE_ROLES)
         payload = _body(request)
-        if set(payload) - {"date", "dryRun", "force"}:
+        if set(payload) - {"date", "dryRun", "force", "commitDigest", "ackDigest", "counts"}:
             raise WorkflowApiError("ops-checks/gap 请求字段无效", code="invalid_request", status=400)
         check_date = _optional_iso_date(payload, "date")
         dry_run = _optional_bool(payload, "dryRun", False)
         force = _optional_bool(payload, "force", False)
+        commit_digest = _optional_bool(payload, "commitDigest", False)
+        ack_digest = payload.get("ackDigest")
+        if ack_digest is not None and (not isinstance(ack_digest, str) or not ack_digest.strip() or len(ack_digest.strip()) > 64):
+            raise WorkflowApiError("ackDigest 必须是非空指纹字符串", code="invalid_request", status=400)
+        counts = payload.get("counts")
+        if counts is not None and not isinstance(counts, dict):
+            raise WorkflowApiError("counts 必须是对象", code="invalid_request", status=400)
 
         def run():
+            if isinstance(ack_digest, str) and ack_digest.strip():
+                res = autoimport_daily_gap.ack_daily_gap_digest(
+                    check_date=check_date,
+                    gap_digest=ack_digest.strip(),
+                    counts=counts,
+                )
+                return json.loads(json.dumps(res, cls=DjangoJSONEncoder)), 200
             res = autoimport_daily_gap.run_daily_gap_reconcile(
                 check_date=check_date,
                 dry_run=dry_run,
                 force=force,
+                commit_digest=commit_digest,
             )
             return json.loads(json.dumps(res, cls=DjangoJSONEncoder)), 200
 
@@ -263,11 +349,18 @@ def ops_checks_jackyun_links(request):
     try:
         principal = _principal(request, REQUEUE_ROLES)
         payload = _body(request)
-        if set(payload) - {"date", "lookbackDays", "dryRun", "force"}:
+        if set(payload) - {"date", "lookbackDays", "dryRun", "force", "commitDigest", "ackDigest", "issueCount"}:
             raise WorkflowApiError("ops-checks/jackyun-links 请求字段无效", code="invalid_request", status=400)
         check_date = _optional_iso_date(payload, "date")
         dry_run = _optional_bool(payload, "dryRun", False)
         force = _optional_bool(payload, "force", False)
+        commit_digest = _optional_bool(payload, "commitDigest", False)
+        ack_digest = payload.get("ackDigest")
+        if ack_digest is not None and (not isinstance(ack_digest, str) or not ack_digest.strip() or len(ack_digest.strip()) > 64):
+            raise WorkflowApiError("ackDigest 必须是非空指纹字符串", code="invalid_request", status=400)
+        issue_count = payload.get("issueCount", 0)
+        if issue_count is not None and (type(issue_count) is not int or issue_count < 0):
+            raise WorkflowApiError("issueCount 必须是非负整数", code="invalid_request", status=400)
         lookback_days = 7
         if "lookbackDays" in payload and payload["lookbackDays"] is not None:
             raw_days = payload["lookbackDays"]
@@ -276,11 +369,19 @@ def ops_checks_jackyun_links(request):
             lookback_days = raw_days
 
         def run():
+            if isinstance(ack_digest, str) and ack_digest.strip():
+                res = autoimport_daily_gap.ack_jackyun_link_digest(
+                    check_date=check_date,
+                    digest_hash=ack_digest.strip(),
+                    issue_count=int(issue_count or 0),
+                )
+                return json.loads(json.dumps(res, cls=DjangoJSONEncoder)), 200
             res = autoimport_daily_gap.run_jackyun_post_import_link_check(
                 check_date=check_date,
                 lookback_days=lookback_days,
                 dry_run=dry_run,
                 force=force,
+                commit_digest=commit_digest,
             )
             return json.loads(json.dumps(res, cls=DjangoJSONEncoder)), 200
 

@@ -4,16 +4,19 @@ from __future__ import annotations
 import json
 import os
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import date, timedelta
 from decimal import Decimal
+from pathlib import Path
 
+from django.conf import settings
 from django.db import transaction
 from django.db.models import Max
 from django.utils import timezone
 
 from . import jzt_economics, jzt_maturity, jzt_negatives
 from .errors import NetshopApiError
+from .import_service import assert_active_authority
 from .models import JztAutopilotConfig, JztNegativeTicket, JztPatrolRun, NetshopRow
 
 
@@ -25,17 +28,96 @@ SCALE_UP_ACTIONS = frozenset({"bid_up", "budget_up", "add_keyword", "plan_create
 NEGATIVE_MIN_CLICKS = 10
 
 
-def get_or_create_config(shop_name: str, *, account_id: str = "") -> JztAutopilotConfig:
+def _jd_store_registry() -> dict[str, dict[str, object]]:
+    """Load JD store registry from config/jd-store-accounts.json keyed by canonical shopName."""
+    reg_path = Path(__file__).resolve().parents[2] / "config" / "jd-store-accounts.json"
+    out: dict[str, dict[str, object]] = {}
+    try:
+        raw = json.loads(reg_path.read_text(encoding="utf-8"))
+        for item in raw.get("stores", []) if isinstance(raw, dict) else []:
+            if (
+                isinstance(item, dict)
+                and item.get("platform") == "京东"
+                and isinstance(item.get("shopName"), str)
+                and item["shopName"].strip()
+            ):
+                out[item["shopName"].strip()] = item
+    except (OSError, ValueError):
+        pass
+    return out
+
+
+def normalize_jzt_shop_name(raw_shop_name: str) -> str:
+    """Normalize `京东-志高商用设备旗舰店` / `志高商用设备旗舰店` to canonical Netshop shop_name."""
+    text = str(raw_shop_name or "").strip()
+    if not text:
+        return ""
+    for prefix in ("京东-", "JD-", "jd-"):
+        if text.startswith(prefix):
+            stripped = text[len(prefix) :].strip()
+            if stripped:
+                return stripped
+    return text
+
+
+def active_jzt_promotion_stores() -> list[tuple[str, str]]:
+    """Return [(shop_name, shop_id)] for JD stores with active JZT promotion."""
+    reg = _jd_store_registry()
+    active: list[tuple[str, str]] = []
+    for sname, info in reg.items():
+        if info.get("enabled", True) is False:
+            continue
+        if str(info.get("promotionStatus") or "active") == "active":
+            active.append((sname, str(info.get("shopId") or "").strip()))
+    if not active:
+        active = [
+            ("志高商用设备旗舰店", "701455"),
+            ("志高切肉机旗舰店", "745866"),
+        ]
+    return sorted(active, key=lambda kv: kv[0])
+
+
+def get_or_create_config(
+    shop_name: str,
+    *,
+    account_id: str = "",
+    enabled_default: bool = False,
+) -> JztAutopilotConfig:
+    canonical_shop = normalize_jzt_shop_name(shop_name)
+    if not canonical_shop:
+        raise NetshopApiError("shopName 不能为空", code="invalid_request", status=400)
+    if not account_id:
+        reg_entry = _jd_store_registry().get(canonical_shop)
+        if reg_entry:
+            account_id = str(reg_entry.get("shopId") or "").strip()
     cfg, _created = JztAutopilotConfig.objects.get_or_create(
-        shop_name=shop_name,
+        shop_name=canonical_shop,
         defaults={
             "account_id": account_id,
             "dry_run": True,
             "shadow_started_at": timezone.now(),
-            "enabled": False,
+            "enabled": bool(enabled_default),
         },
     )
     return cfg
+
+
+def ensure_default_shadow_configs(*, now=None) -> list[JztAutopilotConfig]:
+    """Auto-initialize `dry_run=True, enabled=True` shadow configs for active JD promotion stores."""
+    now = now or timezone.now()
+    created_or_loaded: list[JztAutopilotConfig] = []
+    for sname, shop_id in active_jzt_promotion_stores():
+        cfg, _ = JztAutopilotConfig.objects.get_or_create(
+            shop_name=sname,
+            defaults={
+                "account_id": shop_id,
+                "dry_run": True,
+                "shadow_started_at": now,
+                "enabled": True,
+            },
+        )
+        created_or_loaded.append(cfg)
+    return created_or_loaded
 
 
 def oauth_credentials_configured(config: JztAutopilotConfig | None = None) -> bool:
@@ -139,8 +221,32 @@ def check_intraday_budget_spike(
     }
 
 
-def check_live_write_gate(config: JztAutopilotConfig, *, now=None) -> dict[str, object]:
-    """Block live OAuth writes unless dry_run=False, >=7d shadow with runs, and OAuth configured."""
+def _qualified_shadow_dates(config: JztAutopilotConfig) -> tuple[int, list[str]]:
+    """Return (total_shadow_runs, sorted distinct patrol_dates with status=shadow_logged & readiness.ok=True)."""
+    runs = list(
+        JztPatrolRun.objects.filter(
+            config=config,
+            dry_run=True,
+            status="shadow_logged",
+        ).values_list("patrol_date", "mature_roi_payload")
+    )
+    ready_dates: set[str] = set()
+    for pdate, roi_payload in runs:
+        if not pdate or not isinstance(roi_payload, dict):
+            continue
+        readiness = roi_payload.get("readiness")
+        if isinstance(readiness, dict) and readiness.get("ok") is True:
+            ready_dates.add(str(pdate))
+    return len(runs), sorted(ready_dates)
+
+
+def check_live_write_gate(
+    config: JztAutopilotConfig,
+    *,
+    now=None,
+    oauth_dispatcher: Callable[..., Mapping[str, object]] | None = None,
+) -> dict[str, object]:
+    """Block live OAuth writes unless dry_run=False, >=7 distinct ready shadow_logged days, and real OAuth client."""
     now = now or timezone.now()
     reasons: list[str] = []
     if config.dry_run:
@@ -154,26 +260,39 @@ def check_live_write_gate(config: JztAutopilotConfig, *, now=None) -> dict[str, 
         if shadow_days < SHADOW_MIN_DAYS:
             reasons.append("shadow_period_lt_7_days")
 
-    shadow_runs = JztPatrolRun.objects.filter(
-        config=config,
-        dry_run=True,
-        status__in=["shadow_logged", "applied"],
-    ).count()
+    shadow_runs, qualified_dates = _qualified_shadow_dates(config)
     if shadow_runs < 1:
         reasons.append("no_shadow_patrol_runs")
+    if len(qualified_dates) < SHADOW_MIN_DAYS:
+        reasons.append("shadow_ready_days_lt_7")
 
     oauth_ok = oauth_credentials_configured(config)
+    has_dispatcher = callable(oauth_dispatcher)
     if not oauth_ok:
         reasons.append("oauth_credentials_missing")
+        live_dispatch_supported = False
+        live_dispatch_reason: str | None = "oauth_credentials_missing"
+    elif not has_dispatcher:
+        reasons.append("oauth_client_not_configured")
+        live_dispatch_supported = False
+        live_dispatch_reason = "oauth_client_not_configured"
+    else:
+        live_dispatch_supported = True
+        live_dispatch_reason = None
 
     return {
-        "allowed": not reasons,
+        "allowed": not reasons and live_dispatch_supported,
+        "liveDispatchSupported": live_dispatch_supported,
+        "reason": live_dispatch_reason or (reasons[0] if reasons else None),
         "reasons": reasons,
         "dryRun": bool(config.dry_run),
         "shadowDaysElapsed": round(shadow_days, 2),
         "shadowMinDays": SHADOW_MIN_DAYS,
         "shadowRunsCount": shadow_runs,
+        "qualifiedShadowDaysCount": len(qualified_dates),
+        "qualifiedShadowDates": qualified_dates,
         "oauthConfigured": oauth_ok,
+        "executionMode": "live_oauth_dispatch" if (not reasons and live_dispatch_supported) else "shadow_or_manual_export",
     }
 
 
@@ -227,9 +346,11 @@ def evaluate_fuse(
             }
 
     # 2) Matured ROI fuse check (skip ROI re-fuse on the exact day an admin manually reset it)
+    # Use [matured_cutoff - (W - 1), matured_cutoff] (default [T-28, T-15]) so all W days are matured!
     if roi_known is None:
-        date_to = as_of - timedelta(days=1)
-        date_from = date_to - timedelta(days=max(1, int(config.roi_fuse_window_days or 14)) - 1)
+        window_days = max(1, int(config.roi_fuse_window_days or 14))
+        date_to = jzt_maturity.matured_cutoff(as_of)
+        date_from = date_to - timedelta(days=window_days - 1)
         summary = jzt_maturity.window_maturity_summary(config.shop_name, date_from, date_to, as_of=as_of)
         roi_known = bool(summary["roiKnown"])
         roi_value = summary["maturedRoi"]  # type: ignore[assignment]
@@ -350,7 +471,7 @@ def _discover_negative_candidates_from_reports(
     Never kills terms on intraday or 3-day 0 orders: enforces matured cutoff (>=7d ago).
     """
     cutoff = jzt_maturity.matured_cutoff(as_of, days=7)
-    date_from = as_of - timedelta(days=max(7, window_days))
+    date_from = cutoff - timedelta(days=max(7, window_days) - 1)
     rows = (
         NetshopRow.objects.filter(
             source="jd_promotion",
@@ -420,8 +541,10 @@ def run_daily_patrol(
     as_of = as_of or timezone.localtime(now).date()
 
     if shop_name:
-        configs = [get_or_create_config(shop_name)]
+        configs = [get_or_create_config(shop_name, enabled_default=True)]
     else:
+        if not JztAutopilotConfig.objects.exists():
+            ensure_default_shadow_configs(now=now)
         configs = list(JztAutopilotConfig.objects.filter(enabled=True).order_by("id"))
 
     results: list[dict[str, object]] = []
@@ -442,8 +565,9 @@ def run_daily_patrol(
 
         verification = jzt_negatives.verify_negative_tickets(cfg, as_of=as_of)
         readiness = data_readiness(cfg.shop_name, as_of=as_of)
-        date_to = as_of - timedelta(days=1)
-        date_from = date_to - timedelta(days=max(1, int(cfg.roi_fuse_window_days or 14)) - 1)
+        window_days = max(1, int(cfg.roi_fuse_window_days or 14))
+        date_to = jzt_maturity.matured_cutoff(as_of)
+        date_from = date_to - timedelta(days=window_days - 1)
         maturity_summary = jzt_maturity.window_maturity_summary(cfg.shop_name, date_from, date_to, as_of=as_of)
         be_margin = jzt_economics.breakeven_from_margin_bps(target_margin_bps=cfg.target_margin_bps)
         mature_roi_payload = {
@@ -548,18 +672,205 @@ def run_daily_patrol(
     }
 
 
+def upsert_jzt_config(
+    payload: Mapping[str, object],
+    actor_email: str,
+    *,
+    role: str = "admin",
+    scope: object = None,
+    now=None,
+) -> dict[str, object]:
+    """Initialize or update JZT autopilot config(s) (`POST /api/netshop/jzt/config`)."""
+    del actor_email
+    if role not in {"operator", "admin"} or scope is not None:
+        raise NetshopApiError("仅无数据范围限制的运营或管理员可配置京准通巡检", code="access_denied", status=403)
+    if not isinstance(payload, Mapping):
+        raise NetshopApiError("京准通配置载荷必须是对象", code="invalid_request", status=400)
+    allowed_keys = {
+        "action",
+        "shopName",
+        "shop_name",
+        "shops",
+        "accountId",
+        "account_id",
+        "enabled",
+        "dryRun",
+        "dry_run",
+        "roiFuseWindowDays",
+        "roiFuseThreshold",
+        "maxTotalDayBudgetCents",
+        "targetMarginBps",
+        "bootstrapDefaults",
+    }
+    if set(payload) - allowed_keys:
+        raise NetshopApiError("京准通配置包含未知字段", code="invalid_request", status=400)
+    if "fused" in payload:
+        raise NetshopApiError("解除熔断必须调用 reset_fuse 由超级管理员执行", code="invalid_request", status=400)
+
+    now = now or timezone.now()
+    reg = _jd_store_registry()
+
+    raw_shops: list[str] = []
+    if isinstance(payload.get("shops"), list):
+        for s in payload["shops"]:  # type: ignore[union-attr]
+            if not isinstance(s, str) or not s.strip():
+                raise NetshopApiError("shops 包含无效店铺名称", code="invalid_request", status=400)
+            raw_shops.append(s.strip())
+    single_shop = str(payload.get("shopName") or payload.get("shop_name") or "").strip()
+    if single_shop:
+        raw_shops.append(single_shop)
+
+    if not raw_shops or payload.get("action") == "bootstrap_defaults" or payload.get("bootstrapDefaults") is True:
+        if not raw_shops:
+            raw_shops = [sname for sname, _sid in active_jzt_promotion_stores()]
+
+    enabled_val = payload.get("enabled", True)
+    if not isinstance(enabled_val, bool):
+        raise NetshopApiError("enabled 必须是布尔值", code="invalid_request", status=400)
+    dry_run_raw = payload.get("dryRun") if "dryRun" in payload else payload.get("dry_run", True)
+    if not isinstance(dry_run_raw, bool):
+        raise NetshopApiError("dryRun 必须是布尔值", code="invalid_request", status=400)
+
+    updated_items: list[dict[str, object]] = []
+    with transaction.atomic():
+        if settings.DJANGO_PROCESS_ROLE == "netshop_writer":
+            assert_active_authority()
+        for raw_s in dict.fromkeys(raw_shops):
+            canonical_shop = normalize_jzt_shop_name(raw_s)
+            if not canonical_shop or len(canonical_shop) > 100:
+                raise NetshopApiError("shopName 无效", code="invalid_request", status=400)
+            reg_info = reg.get(canonical_shop)
+            if enabled_val and reg_info and str(reg_info.get("promotionStatus") or "") == "not_applicable":
+                raise NetshopApiError(
+                    f"店铺 {canonical_shop} 当前未开通或未委托京准通计划（not_applicable），不启用巡检",
+                    code="not_applicable",
+                    status=422,
+                )
+            account_id = str(
+                payload.get("accountId")
+                or payload.get("account_id")
+                or (reg_info.get("shopId") if reg_info else "")
+                or ""
+            ).strip()[:128]
+            cfg, _created = JztAutopilotConfig.objects.select_for_update().get_or_create(
+                shop_name=canonical_shop,
+                defaults={
+                    "account_id": account_id,
+                    "dry_run": True,
+                    "shadow_started_at": now,
+                    "enabled": enabled_val,
+                },
+            )
+            if not dry_run_raw:
+                # Enforce 7 distinct ready shadow days before allowing dry_run=False
+                _runs, ready_dates = _qualified_shadow_dates(cfg)
+                elapsed = (
+                    (now - cfg.shadow_started_at).total_seconds() / 86400.0
+                    if cfg.shadow_started_at
+                    else 0.0
+                )
+                if len(ready_dates) < SHADOW_MIN_DAYS or elapsed < SHADOW_MIN_DAYS:
+                    raise NetshopApiError(
+                        f"店铺 {canonical_shop} 尚未完成 7 个独立自然日且数据就绪的影子巡检（当前合格自然日：{len(ready_dates)}），禁止关闭 dry_run",
+                        code="jzt_live_write_blocked",
+                        status=409,
+                        payload={
+                            "qualifiedShadowDaysCount": len(ready_dates),
+                            "qualifiedShadowDates": ready_dates,
+                            "shadowMinDays": SHADOW_MIN_DAYS,
+                        },
+                    )
+            if account_id:
+                cfg.account_id = account_id
+            cfg.enabled = enabled_val
+            cfg.dry_run = dry_run_raw
+            if cfg.dry_run and cfg.shadow_started_at is None:
+                cfg.shadow_started_at = now
+            if payload.get("roiFuseWindowDays") is not None:
+                w_days = payload["roiFuseWindowDays"]
+                if isinstance(w_days, bool) or not isinstance(w_days, int) or not 7 <= w_days <= 60:
+                    raise NetshopApiError("roiFuseWindowDays 必须是 7 到 60 的整数", code="invalid_request", status=400)
+                cfg.roi_fuse_window_days = w_days
+            if payload.get("roiFuseThreshold") is not None:
+                thresh = Decimal(str(payload["roiFuseThreshold"]))
+                if thresh <= 0 or thresh > Decimal("100"):
+                    raise NetshopApiError("roiFuseThreshold 超出合理范围", code="invalid_request", status=400)
+                cfg.roi_fuse_threshold = thresh
+            if payload.get("maxTotalDayBudgetCents") is not None:
+                b_cents = payload["maxTotalDayBudgetCents"]
+                if isinstance(b_cents, bool) or not isinstance(b_cents, int) or b_cents < 0:
+                    raise NetshopApiError("maxTotalDayBudgetCents 必须是非负整数", code="invalid_request", status=400)
+                cfg.max_total_day_budget_cents = b_cents
+            if payload.get("targetMarginBps") is not None:
+                m_bps = payload["targetMarginBps"]
+                if isinstance(m_bps, bool) or not isinstance(m_bps, int) or not 100 <= m_bps <= 9500:
+                    raise NetshopApiError("targetMarginBps 必须是 100 到 9500 的整数", code="invalid_request", status=400)
+                cfg.target_margin_bps = m_bps
+            cfg.save()
+            updated_items.append(
+                {
+                    "id": cfg.id,
+                    "shopName": cfg.shop_name,
+                    "accountId": cfg.account_id,
+                    "enabled": cfg.enabled,
+                    "dryRun": cfg.dry_run,
+                    "shadowStartedAt": cfg.shadow_started_at.isoformat() if cfg.shadow_started_at else None,
+                    "fused": cfg.fused,
+                    "roiFuseWindowDays": cfg.roi_fuse_window_days,
+                    "roiFuseThreshold": float(cfg.roi_fuse_threshold),
+                    "maxTotalDayBudgetCents": cfg.max_total_day_budget_cents,
+                    "targetMarginBps": cfg.target_margin_bps,
+                    "liveWriteGate": check_live_write_gate(cfg, now=now),
+                }
+            )
+    return {
+        "ok": True,
+        "count": len(updated_items),
+        "items": updated_items,
+    }
+
+
+def _assert_not_blocked_by_fuse(cfg: JztAutopilotConfig, action: str, payload: Mapping[str, object]) -> None:
+    """Reject any scale-up / bid-up / budget-up confirmation action on write side when fused."""
+    if not cfg.fused:
+        return
+    act_lower = action.lower()
+    if act_lower in SCALE_UP_ACTIONS or act_lower in {"scale_up", "confirm_scale_up"}:
+        raise NetshopApiError(
+            f"店铺 {cfg.shop_name} 当前处于京准通熔断状态（{cfg.fuse_kind}），严禁执行扩量或加价确认动作",
+            code="jzt_fused_scale_up_blocked",
+            status=409,
+        )
+    for list_key in ("proposals", "adjustments", "items"):
+        entries = payload.get(list_key)
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if not isinstance(entry, Mapping):
+                continue
+            atype = str(entry.get("actionType") or entry.get("action_type") or "").strip().lower()
+            if atype and classify_action_direction(atype) != "downgrade":
+                raise NetshopApiError(
+                    f"店铺 {cfg.shop_name} 当前处于京准通熔断状态，已拒绝扩量/加价动作：{atype}",
+                    code="jzt_fused_scale_up_blocked",
+                    status=409,
+                )
+
+
 def confirm_jzt_action(
     payload: Mapping[str, object],
     actor_email: str,
     *,
     role: str = "admin",
     scope: object = None,
+    oauth_dispatcher: Callable[..., Mapping[str, object]] | None = None,
 ) -> dict[str, object]:
     """Handle confirmed / governed JZT actions on netshop.writer."""
     if not isinstance(payload, Mapping):
         raise NetshopApiError("京准通请求载荷必须是对象", code="invalid_request", status=400)
     action = str(payload.get("action") or "confirm_negative_draft").strip()
-    shop_name = str(payload.get("shopName") or payload.get("shop_name") or "").strip()
+    raw_shop = str(payload.get("shopName") or payload.get("shop_name") or "").strip()
+    shop_name = normalize_jzt_shop_name(raw_shop)
     config_id = payload.get("configId") or payload.get("config_id")
 
     cfg = None
@@ -594,6 +905,9 @@ def confirm_jzt_action(
             "fuseResetAt": updated_cfg.fuse_reset_at.isoformat() if updated_cfg.fuse_reset_at else None,
         }
 
+    # Write-side mandatory fuse enforcement before any confirmation action!
+    _assert_not_blocked_by_fuse(cfg, action, payload)
+
     if action == "verify_negatives":
         as_of_raw = payload.get("asOf")
         as_of = date.fromisoformat(str(as_of_raw)) if as_of_raw else timezone.localdate()
@@ -601,7 +915,7 @@ def confirm_jzt_action(
         res = jzt_negatives.verify_negative_tickets(cfg, as_of=as_of, clean_days_required=clean_days)
         return {"ok": True, "action": "verify_negatives", "shopName": cfg.shop_name, **res}
 
-    if action in {"confirm_negative_draft", "apply_negatives", "live_dispatch"}:
+    if action in {"confirm_negative_draft", "apply_negatives", "live_dispatch", "manual_export_confirm"}:
         as_of_raw = payload.get("asOf")
         patrol_run_id = payload.get("patrolRunId")
         check_as_of: date | None = date.fromisoformat(str(as_of_raw)) if as_of_raw else None
@@ -610,11 +924,30 @@ def confirm_jzt_action(
             if pr and pr.patrol_date:
                 check_as_of = date.fromisoformat(pr.patrol_date)
 
+        # Pre-collect protected natural/CS keywords BEFORE opening any transaction.atomic()!
+        ticket_ids = [int(x) for x in (payload.get("ticketIds") or [])]
+        existing_tickets_pre = (
+            list(JztNegativeTicket.objects.select_related("patrol_run").filter(config=cfg, id__in=ticket_ids))
+            if ticket_ids
+            else []
+        )
+        as_of_dates_needed: set[date | None] = {check_as_of}
+        for t in existing_tickets_pre:
+            if check_as_of is None and t.patrol_run and t.patrol_run.patrol_date:
+                as_of_dates_needed.add(date.fromisoformat(t.patrol_run.patrol_date))
+        protected_by_as_of = {
+            d: jzt_negatives.collect_protected_terms(cfg.shop_name, as_of=d)
+            for d in as_of_dates_needed
+        }
+
         # 1) Defense-in-depth: never negate natural/CS protected keywords
         items = payload.get("items")
         if isinstance(items, list) and items:
             check = jzt_negatives.filter_negative_candidates(
-                cfg.shop_name, items, as_of=check_as_of
+                cfg.shop_name,
+                items,
+                as_of=check_as_of,
+                protected_override=protected_by_as_of[check_as_of],
             )
             if check["blockedProtected"]:
                 raise NetshopApiError(
@@ -624,38 +957,110 @@ def confirm_jzt_action(
                     payload={"blockedProtected": check["blockedProtected"]},
                 )
 
-        # 2) Enforce mandatory 7-day shadow + dry_run=False + OAuth credentials gate
-        gate = check_live_write_gate(cfg)
-        if not gate["allowed"]:
+        gate = check_live_write_gate(cfg, oauth_dispatcher=oauth_dispatcher)
+        draft_id = str(payload.get("draftId") or "").strip()[:128]
+
+        # Manual export / shadow confirmation flow: never fakes external API execution!
+        if action == "manual_export_confirm" or str(payload.get("executionMode") or "") == "manual_export":
+            with transaction.atomic():
+                if ticket_ids:
+                    qs = JztNegativeTicket.objects.select_for_update().filter(config=cfg, id__in=ticket_ids)
+                    for ticket in qs:
+                        t_as_of = check_as_of
+                        if t_as_of is None and ticket.patrol_run and ticket.patrol_run.patrol_date:
+                            t_as_of = date.fromisoformat(ticket.patrol_run.patrol_date)
+                        prot_check = jzt_negatives.filter_negative_candidates(
+                            cfg.shop_name,
+                            [{"campaign_id": ticket.campaign_id, "adgroup_id": ticket.adgroup_id, "words": ticket.words_json}],
+                            as_of=t_as_of,
+                            protected_override=protected_by_as_of.get(t_as_of) or protected_by_as_of[check_as_of],
+                        )
+                        if prot_check["blockedProtected"]:
+                            raise NetshopApiError(
+                                f"工单 #{ticket.id} 包含受保护关键词，禁止确认导出",
+                                code="protected_keyword_blocked",
+                                status=422,
+                                payload={"blockedProtected": prot_check["blockedProtected"]},
+                            )
+                        ticket.status = "draft" if cfg.dry_run else "open"
+                        if draft_id:
+                            ticket.draft_id = draft_id
+                        ticket.save(update_fields=["status", "draft_id"])
+                elif isinstance(items, list) and items:
+                    created = jzt_negatives.create_negative_tickets(
+                        cfg,
+                        items,
+                        patrol_run=JztPatrolRun.objects.filter(id=patrol_run_id, config=cfg).first() if patrol_run_id else None,
+                        as_of=check_as_of,
+                        force_shadow=cfg.dry_run,
+                        draft_id=draft_id,
+                        protected_override=protected_by_as_of[check_as_of],
+                    )
+                    ticket_ids.extend(created["ticketIds"])  # type: ignore[arg-type]
+            return {
+                "ok": True,
+                "action": "manual_export_confirm",
+                "executionMode": "manual_export_receipt",
+                "externalDispatched": False,
+                "liveDispatchSupported": bool(gate["liveDispatchSupported"]),
+                "shopName": cfg.shop_name,
+                "ticketIds": ticket_ids,
+                "liveGate": gate,
+                "status": "draft" if cfg.dry_run else "open",
+            }
+
+        # 2) Enforce mandatory 7 distinct ready shadow days + dry_run=False + real OAuth dispatch!
+        if not gate["allowed"] or not callable(oauth_dispatcher):
             raise NetshopApiError(
-                "京准通实时下发门禁未通过（须满足：dry_run=False、已连续影子运行≥7天且有巡检记录、已配置OAuth凭据）",
+                "京准通实时下发门禁未通过（须满足：dry_run=False、至少 7 个不同自然日且数据就绪的 shadow_logged 巡检记录、已配置真实 OAuth 凭据与下发客户端）",
                 code="jzt_live_write_blocked",
                 status=409,
                 payload={"liveGate": gate},
             )
 
-        ticket_ids = [int(x) for x in (payload.get("ticketIds") or [])]
-        draft_id = str(payload.get("draftId") or "").strip()[:128]
+        # Pre-validate ticket words before external OAuth call
+        dispatch_items: list[dict[str, object]] = []
+        for ticket in existing_tickets_pre:
+            t_as_of = check_as_of
+            if t_as_of is None and ticket.patrol_run and ticket.patrol_run.patrol_date:
+                t_as_of = date.fromisoformat(ticket.patrol_run.patrol_date)
+            prot_check = jzt_negatives.filter_negative_candidates(
+                cfg.shop_name,
+                [{"campaign_id": ticket.campaign_id, "adgroup_id": ticket.adgroup_id, "words": ticket.words_json}],
+                as_of=t_as_of,
+                protected_override=protected_by_as_of.get(t_as_of) or protected_by_as_of[check_as_of],
+            )
+            if prot_check["blockedProtected"]:
+                raise NetshopApiError(
+                    f"工单 #{ticket.id} 包含受保护关键词，禁止下发",
+                    code="protected_keyword_blocked",
+                    status=422,
+                    payload={"blockedProtected": prot_check["blockedProtected"]},
+                )
+            dispatch_items.append(
+                {
+                    "ticketId": ticket.id,
+                    "campaign_id": ticket.campaign_id,
+                    "adgroup_id": ticket.adgroup_id,
+                    "words": ticket.words_json,
+                }
+            )
+        if not dispatch_items and isinstance(items, list) and items:
+            dispatch_items = list(jzt_negatives.normalize_negative_items(items))
+
+        # Execute real external OAuth dispatch BEFORE marking tickets/patrol externally applied!
+        external_receipt = oauth_dispatcher(config=cfg, items=dispatch_items, actor_email=actor_email)
+        if not isinstance(external_receipt, Mapping) or external_receipt.get("ok") is not True:
+            raise NetshopApiError(
+                "京准通开放平台 OAuth 下发未确认成功，工单保持未生效状态",
+                code="jzt_oauth_dispatch_failed",
+                status=502,
+            )
+
         with transaction.atomic():
             if ticket_ids:
                 qs = JztNegativeTicket.objects.select_for_update().filter(config=cfg, id__in=ticket_ids)
                 for ticket in qs:
-                    t_as_of = check_as_of
-                    if t_as_of is None and ticket.patrol_run and ticket.patrol_run.patrol_date:
-                        t_as_of = date.fromisoformat(ticket.patrol_run.patrol_date)
-                    # Re-check words stored on ticket against protection before opening
-                    prot_check = jzt_negatives.filter_negative_candidates(
-                        cfg.shop_name,
-                        [{"campaign_id": ticket.campaign_id, "adgroup_id": ticket.adgroup_id, "words": ticket.words_json}],
-                        as_of=t_as_of,
-                    )
-                    if prot_check["blockedProtected"]:
-                        raise NetshopApiError(
-                            f"工单 #{ticket.id} 包含受保护关键词，禁止下发",
-                            code="protected_keyword_blocked",
-                            status=422,
-                            payload={"blockedProtected": prot_check["blockedProtected"]},
-                        )
                     ticket.status = "open"
                     if draft_id:
                         ticket.draft_id = draft_id
@@ -668,6 +1073,7 @@ def confirm_jzt_action(
                     as_of=check_as_of,
                     force_shadow=False,
                     draft_id=draft_id,
+                    protected_override=protected_by_as_of[check_as_of],
                 )
                 for ticket in created["tickets"]:
                     ticket.status = "open"
@@ -681,6 +1087,9 @@ def confirm_jzt_action(
         return {
             "ok": True,
             "action": action,
+            "executionMode": "live_oauth_dispatch",
+            "externalDispatched": True,
+            "externalReceipt": dict(external_receipt),
             "shopName": cfg.shop_name,
             "ticketIds": ticket_ids,
             "liveGate": gate,
@@ -694,7 +1103,7 @@ def read_jzt_status(*, shop_name: str | None = None, limit: int = 20) -> dict[st
     """Read-only status summary of JZT autopilot configs, shadow/live gates, runs & tickets."""
     qs = JztAutopilotConfig.objects.all().order_by("shop_name")
     if shop_name:
-        qs = qs.filter(shop_name=shop_name)
+        qs = qs.filter(shop_name=normalize_jzt_shop_name(shop_name))
     configs = list(qs[:50])
     items: list[dict[str, object]] = []
     for cfg in configs:

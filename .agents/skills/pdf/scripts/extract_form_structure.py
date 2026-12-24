@@ -14,7 +14,12 @@ Usage: python extract_form_structure.py <input.pdf> <output.json>
 
 import json
 import sys
-import pdfplumber
+
+try:
+    import pdfplumber
+except ImportError:
+    sys.stderr.write("Error: host-only dependency 'pdfplumber' is not installed in this container environment.\n")
+    sys.exit(2)
 
 
 def extract_form_structure(pdf_path):

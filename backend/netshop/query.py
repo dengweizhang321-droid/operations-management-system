@@ -153,7 +153,7 @@ def _date_sequence(start: str, end: str) -> list[str]:
 
 
 def overview(*, shop: str | None, platforms: Sequence[str]) -> dict[str, object]:
-    rows = NetshopRow.objects.all()
+    rows = NetshopRow.objects.exclude(source_row_key__startswith="EXCL|")
     if shop:
         rows = rows.filter(Q(shop_name=shop) | Q(source="inv_selfop"))
     if platforms:
@@ -171,7 +171,7 @@ def overview(*, shop: str | None, platforms: Sequence[str]) -> dict[str, object]
             source=row["source"],
             platform=row["platform"],
             status="completed",
-        )
+        ).exclude(id__startswith="excl-batch:")
         if shop and row["source"] != "inv_selfop":
             batches = batches.filter(shop_name=shop)
         latest = batches.order_by("-completed_at", "-created_at", "-id").first()
@@ -197,9 +197,11 @@ def overview(*, shop: str | None, platforms: Sequence[str]) -> dict[str, object]
 
 
 def _latest_batches(sources: Sequence[str]) -> list[NetshopImportBatch]:
-    ordered = NetshopImportBatch.objects.filter(
-        source__in=sources, status="completed"
-    ).order_by("-completed_at", "-created_at", "-id")
+    ordered = (
+        NetshopImportBatch.objects.filter(source__in=sources, status="completed")
+        .exclude(id__startswith="excl-batch:")
+        .order_by("-completed_at", "-created_at", "-id")
+    )
     result: list[NetshopImportBatch] = []
     seen: set[tuple[str, str]] = set()
     for item in ordered:
@@ -216,9 +218,13 @@ def _latest_asset_batches(scopes: Sequence[tuple[str, str]]) -> dict[tuple[str, 
         return {}
     requested = set(scopes)
     result: dict[tuple[str, str, str], NetshopImportBatch] = {}
-    rows = NetshopImportBatch.objects.filter(
-        source__in=["tmall_product_assets", "jd_yimei_sku"], status="completed"
-    ).order_by("-snapshot_date", "-completed_at", "-created_at", "-id")
+    rows = (
+        NetshopImportBatch.objects.filter(
+            source__in=["tmall_product_assets", "jd_yimei_sku"], status="completed"
+        )
+        .exclude(id__startswith="excl-batch:")
+        .order_by("-snapshot_date", "-completed_at", "-created_at", "-id")
+    )
     for batch in rows:
         matched_scope = (batch.platform, batch.shop_name)
         if batch.source == "jd_yimei_sku" and batch.shop_name == "":
@@ -663,7 +669,11 @@ def _performance_summary_payload(
             "visitors": visitors,
             "searchImpressions": search_impressions,
             "searchClicks": search_clicks,
-            "searchClickRate": search_clicks / search_impressions if search_impressions > 0 else None,
+            "searchClickRate": (
+                search_clicks / search_impressions
+                if search_impressions > 0 and search_clicks >= 0
+                else None
+            ),
             "addCartCustomers": _zero(aggregate.get("add_cart_customers")),
             "addCartQuantity": _zero(aggregate.get("add_cart_quantity")),
             "orderCustomers": _zero(aggregate.get("order_customers")),
@@ -679,8 +689,16 @@ def _performance_summary_payload(
             "refundAmountCents": _zero(aggregate.get("refund_amount_cents")),
             "searchVisitors": _zero(aggregate.get("search_visitors")),
             "searchTransactionCustomers": _zero(aggregate.get("search_transaction_customers")),
-            "uvValue": transaction_amount_cents / 100 / visitors if visitors > 0 else None,
-            "conversionRate": transaction_customers / visitors if visitors > 0 else None,
+            "uvValue": (
+                transaction_amount_cents / 100 / visitors
+                if visitors > 0 and transaction_amount_cents >= 0
+                else None
+            ),
+            "conversionRate": (
+                transaction_customers / visitors
+                if visitors > 0 and transaction_customers >= 0
+                else None
+            ),
         },
     }
 
@@ -740,7 +758,8 @@ def product_performance(
         **{identity_field: ""}
     )
     unrestricted = _apply_platform_outlets(unrestricted, platforms, outlets)
-    available = unrestricted.aggregate(date_min=Min("business_date"), date_max=Max("business_date"))
+    unrestricted_real = unrestricted.exclude(source_row_key__startswith="EXCL|")
+    available = unrestricted_real.aggregate(date_min=Min("business_date"), date_max=Max("business_date"))
     rows = unrestricted
     if requested_period:
         rows = rows.filter(
@@ -811,11 +830,12 @@ def product_performance(
         requested_period=requested_period,
     )
     summary_payload["sourceRevision"] = revision
-    selected_shops = {(o["platform"], o["shopName"]) for o in outlets} if outlets else set(unrestricted.values_list("platform", "shop_name").distinct()[:MAX_OUTLETS+1])
+    selected_shops = {(o["platform"], o["shopName"]) for o in outlets} if outlets else set(unrestricted_real.values_list("platform", "shop_name").distinct()[:MAX_OUTLETS+1])
     if len(selected_shops) > MAX_OUTLETS:
         raise NetshopApiError("商品表现店铺超过50家，请缩小范围")
+    real_rows = rows.exclude(source_row_key__startswith="EXCL|")
     expected_pairs = len(selected_shops)*int(requested_period["days"]) if requested_period else 0
-    actual_pairs = rows.values("platform", "shop_name", "business_date").distinct().count()
+    actual_pairs = real_rows.values("platform", "shop_name", "business_date").distinct().count()
     safe_limit = 9_007_199_254_740_991
     summary_payload["summaryFieldAvailability"] = {
         aliases[0]: {"complete": expected_pairs > 0 and actual_pairs == expected_pairs and aggregate[field+"_present"] == aggregate["row_count"] and abs(_zero(aggregate[field])) <= safe_limit,
@@ -894,7 +914,11 @@ def product_performance(
                 "visitors": visitors,
                 "searchImpressions": search_impressions,
                 "searchClicks": search_clicks,
-                "searchClickRate": search_clicks / search_impressions if search_impressions > 0 else None,
+                "searchClickRate": (
+                    search_clicks / search_impressions
+                    if search_impressions > 0 and search_clicks >= 0
+                    else None
+                ),
                 "addCartCustomers": _zero(row["add_cart_customers"]),
                 "addCartQuantity": _zero(row["add_cart_quantity"]),
                 "orderCustomers": _zero(row["order_customers"]),
@@ -910,8 +934,16 @@ def product_performance(
                 "refundAmountCents": _zero(row["refund_amount_cents"]),
                 "searchVisitors": _zero(row["search_visitors"]),
                 "searchTransactionCustomers": _zero(row["search_transaction_customers"]),
-                "uvValue": transaction_amount / 100 / visitors if visitors > 0 else None,
-                "conversionRate": transaction_customers / visitors if visitors > 0 else None,
+                "uvValue": (
+                    transaction_amount / 100 / visitors
+                    if visitors > 0 and transaction_amount >= 0
+                    else None
+                ),
+                "conversionRate": (
+                    transaction_customers / visitors
+                    if visitors > 0 and transaction_customers >= 0
+                    else None
+                ),
                 "fieldAvailability": {aliases[0]: {"complete": bool(requested_period) and row["data_days"] == requested_period["days"] and row[field+"_present"] == row["row_count"] and abs(_zero(row[field])) <= safe_limit,
                                                    "reasonCode": "unsafe_integer" if abs(_zero(row[field])) > safe_limit else "missing_field" if row[field+"_present"] != row["row_count"] else "incomplete_coverage" if not requested_period or row["data_days"] != requested_period["days"] else None}
                                       for field, aliases in PERFORMANCE_FIELD_ALIASES.items()},
@@ -934,7 +966,7 @@ def product_performance(
         return {**page_payload, "unmatched": [list(i) for i in identities if i not in found], "pairing": "exact_identity", "dimension": dimension}
     if view == "page":
         return page_payload
-    daily_total = int(aggregate["date_count"] or 0)
+    daily_total = int(real_rows.values("business_date").distinct().count())
     daily_rows = list(
         rows.values("business_date")
         .annotate(
@@ -951,7 +983,13 @@ def product_performance(
         .order_by("-business_date")[:MAX_DAYS]
     )
     daily_rows.reverse()
-    actual_dates = [str(item["business_date"]) for item in daily_rows]
+    actual_dates = sorted(
+        str(d)
+        for d in real_rows.order_by("-business_date")
+        .values_list("business_date", flat=True)
+        .distinct()[:MAX_DAYS]
+        if d
+    )
     missing_dates = (
         sorted(
             set(_date_sequence(str(requested_period["startDate"]), str(requested_period["endDate"])))
@@ -1117,8 +1155,14 @@ def _payment_daily(
     return {
         (str(item["platform"]), str(item["shop_name"]), str(item["business_date"])): item
         for item in rows.values("platform", "shop_name", "business_date")
-        .annotate(payment=Sum("transaction_amount_cents"), row_count=Count("id"), present=Count("id", filter=NumericMetricPresent(("transactionAmountCents", "成交金额"))))
+        .annotate(
+            payment=Sum("transaction_amount_cents"),
+            row_count=Count("id"),
+            real_row_count=Count("id", filter=~Q(source_row_key__startswith="EXCL|")),
+            present=Count("id", filter=NumericMetricPresent(("transactionAmountCents", "成交金额"))),
+        )
         .order_by("platform", "shop_name", "business_date")
+        if int(item["real_row_count"] or 0) > 0
     }
 
 
@@ -1178,16 +1222,36 @@ def promotion_overview(
     promotion_pairs = {(r["platform"], r["shop_name"], r["business_date"]): r for r in shops.values("platform", "shop_name", "business_date", "spend_cents", "net_transaction_amount_cents", "source_row_count")}
     from .store_overview import aggregate as source_aggregate, PROMOTION
     valid_promotion = {}
+    real_promo_pairs: set[tuple[str, str, str]] = set()
+    real_completed_batches = NetshopImportBatch.objects.filter(status="completed").exclude(
+        id__startswith="excl-batch:"
+    ).values("id")
     for platform in platforms:
         source, dataset = ("jd_promotion", "ad") if platform == "京东" else ("tmall_promotion", "promotion_daily")
         raw = NetshopRow.objects.filter(platform=platform, source=source, dataset=dataset, business_date__gte=requested_period["startDate"], business_date__lte=requested_period["endDate"], last_import_batch_id__in=NetshopImportBatch.objects.filter(status="completed").values("id"))
         raw = _apply_platform_outlets(raw, platforms, outlets)
         valid_promotion.update({(platform, name, day): r for (name, day), r in source_aggregate(raw, PROMOTION).items()})
+        real_raw = raw.exclude(source_row_key__startswith="EXCL|").filter(
+            last_import_batch_id__in=real_completed_batches
+        )
+        for name, day in real_raw.values_list("shop_name", "business_date").distinct():
+            if name and day:
+                real_promo_pairs.add((platform, str(name), str(day)))
     if outlets:
         identities = {(o["platform"], o["shopName"]) for o in outlets}
     else:
-        identities = set(NetshopRow.objects.filter(platform__in=platforms, source__in=["jd_sku_daily", "tmall_product_daily", "jd_promotion", "tmall_promotion"]).values_list("platform", "shop_name").distinct()[:MAX_OUTLETS+1])
-        identities |= set(NetshopPromotionShopDaily.objects.filter(platform__in=platforms).values_list("platform", "shop_name").distinct()[:MAX_OUTLETS+1])
+        identities = set(
+            NetshopRow.objects.exclude(source_row_key__startswith="EXCL|")
+            .filter(platform__in=platforms, source__in=["jd_sku_daily", "tmall_product_daily", "jd_promotion", "tmall_promotion"])
+            .values_list("platform", "shop_name")
+            .distinct()[:MAX_OUTLETS+1]
+        )
+        identities |= set(
+            NetshopPromotionShopDaily.objects.exclude(source_batch_id__startswith="excl-batch:")
+            .filter(platform__in=platforms)
+            .values_list("platform", "shop_name")
+            .distinct()[:MAX_OUTLETS+1]
+        )
         identities.discard(("京东", "")); identities.discard(("天猫", ""))
     if len(identities) > MAX_OUTLETS:
         raise NetshopApiError("费率店铺范围超过50家，请明确筛选店铺")
@@ -1196,7 +1260,7 @@ def promotion_overview(
     states = {(r["platform"], r["shop_name"], r["business_date"]): r for r in _apply_platform_outlets(NetshopPromotionAggregateState.objects.filter(platform__in=platforms, business_date__gte=requested_period["startDate"], business_date__lte=requested_period["endDate"]), platforms, outlets).values("platform", "shop_name", "business_date", "ready", "raw_row_count")}
     # Exact store-day intersection with source-field presence and aggregate
     # reconciliation, never A's ad divided by B's payment on the same date.
-    matched_pairs = {key for key in expected_pairs if key in payment_pairs and key in promotion_pairs and key in valid_promotion
+    matched_pairs = {key for key in expected_pairs if key in real_promo_pairs and key in payment_pairs and key in promotion_pairs and key in valid_promotion
                      and payment_pairs[key]["present"] == payment_pairs[key]["row_count"]
                      and valid_promotion[key]["spend_present"] == valid_promotion[key]["row_count"]
                      and valid_promotion[key]["promotionPayment_present"] == valid_promotion[key]["row_count"]
@@ -1208,7 +1272,8 @@ def promotion_overview(
     payment_by_date = defaultdict(int)
     for key in matched_pairs: payment_by_date[key[2]] += _zero(payment_pairs[key]["payment"])
     complete_dates = {d for d in requested_dates if identities and all((p, n, d) in matched_pairs for p, n in identities)}
-    daily_by_date = {str(item["business_date"]): item for item in daily_rows}
+    real_promo_dates_set = {key[2] for key in real_promo_pairs}
+    daily_by_date = {str(item["business_date"]): item for item in daily_rows if str(item["business_date"]) in real_promo_dates_set}
     promotion_dates = sorted(daily_by_date)
     product_daily_dates = sorted({key[2] for key in payment_pairs})
     intersection_dates = sorted({key[2] for key in matched_pairs})
@@ -1219,7 +1284,7 @@ def promotion_overview(
     net = _zero(aggregate["net_transaction_amount_cents"])
     impressions = _zero(aggregate["impressions"])
     clicks = _zero(aggregate["clicks"])
-    option_rows = NetshopPromotionShopDaily.objects.filter(platform__in=platforms)
+    option_rows = NetshopPromotionShopDaily.objects.exclude(source_batch_id__startswith="excl-batch:").filter(platform__in=platforms)
     option_values = list(
         option_rows.values("platform", "shop_name")
         .distinct()
@@ -1233,17 +1298,17 @@ def promotion_overview(
             "startDate": requested_period["startDate"],
             "endDate": requested_period["endDate"],
         },
-        "dataCutoffDate": aggregate["date_max"],
+        "dataCutoffDate": max(promotion_dates) if promotion_dates else None,
         "coverage": {
             "promotionDates": promotion_dates,
             "productDailyDates": product_daily_dates,
             "intersectionDates": intersection_dates,
-            "missingProductDailyDates": [item for item in requested_dates if item not in payment_by_date],
+            "missingProductDailyDates": [item for item in requested_dates if item not in product_daily_dates],
             "missingPromotionDates": [item for item in requested_dates if item not in daily_by_date],
             "promotionDatesPagination": {
-                "total": _zero(aggregate["date_count"]),
+                "total": len(real_promo_dates_set),
                 "returned": len(promotion_dates),
-                "truncated": len(promotion_dates) < _zero(aggregate["date_count"]),
+                "truncated": len(promotion_dates) < len(real_promo_dates_set),
             },
             "productDailyDatesPagination": {
                 "total": len(product_daily_dates),
@@ -1267,14 +1332,14 @@ def promotion_overview(
             "netOrders": _zero(aggregate["net_orders"]),
             "favorites": _zero(aggregate["favorites"]),
             "cartQuantity": _zero(aggregate["cart_quantity"]),
-            "clickThroughRate": clicks / impressions if impressions > 0 else None,
-            "averageClickCostCents": spend / clicks if clicks > 0 else None,
-            "roas": net / spend if spend > 0 else None,
-            "spendRate": ratio_spend / platform_payment if complete_pairs and platform_payment > 0 else None,
-            "promotionTransactionShare": ratio_transaction / platform_payment if complete_pairs and platform_payment > 0 else None,
-            "spendRateReason": None if complete_pairs and platform_payment > 0 else "zero_denominator" if complete_pairs else "incomplete_coverage",
+            "clickThroughRate": clicks / impressions if impressions > 0 and clicks >= 0 else None,
+            "averageClickCostCents": spend / clicks if clicks > 0 and spend >= 0 else None,
+            "roas": net / spend if spend > 0 and net >= 0 else None,
+            "spendRate": ratio_spend / platform_payment if complete_pairs and platform_payment > 0 and ratio_spend >= 0 else None,
+            "promotionTransactionShare": ratio_transaction / platform_payment if complete_pairs and platform_payment > 0 and ratio_transaction >= 0 else None,
+            "spendRateReason": None if complete_pairs and platform_payment > 0 and ratio_spend >= 0 else "zero_denominator" if complete_pairs else "incomplete_coverage",
             **({"storeLevel": store_level} if store_level is not None else {}),
-            "matchedRange": {"spendCents": ratio_spend, "platformPaymentAmountCents": platform_payment, "spendRate": ratio_spend/platform_payment if platform_payment > 0 else None,
+            "matchedRange": {"spendCents": ratio_spend, "platformPaymentAmountCents": platform_payment, "spendRate": ratio_spend/platform_payment if platform_payment > 0 and ratio_spend >= 0 else None,
                              "coveredShopDatePairs": len(matched_pairs), "expectedShopDatePairs": len(expected_pairs),
                              "byShop": [{"shopKey": p+OUTLET_SEPARATOR+n, "dates": [d for d in requested_dates if (p, n, d) in matched_pairs]} for p, n in sorted(identities)]},
         },

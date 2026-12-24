@@ -57,6 +57,7 @@
   ],
   "scope": "pop",
   "scopes": ["pop", "self"],
+  "selfMaxLookbackDays": 30,
   "monthlyWholeBoardDays": [2, 3, 4, 5],
   "priceBandFilter": "全部",
   "earliestDate": "2026-01-01",

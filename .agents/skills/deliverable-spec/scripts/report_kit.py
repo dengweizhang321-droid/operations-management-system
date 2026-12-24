@@ -50,42 +50,83 @@ METRICS: dict = {}
 #: 而且下面三处读取点都是「**已注入的优先**」——`runner.py` 赋过值就不再看文件。
 #: 判据：`sandbox/test_runner_pure.py` 与 `assistant/test_report_kit.py` 全绿。
 METRICS_PATH_ENV = "REPORT_KIT_METRICS_PATH"
+BUNDLED_METRICS_PATH = os.path.normpath(
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "references", "report_kit_metrics.json")
+)
 _METRICS_FILE_TRIED = False
+_METRICS_LOADED_ENV: str | None = None
+_METRICS_LOAD_ERROR = ""
+
+_UNREGISTERED_NON_ADDITIVE_RE = _re.compile(
+    r"(?:^|_)(?:uv|visitors?|buyers?|customers?|people|users|brands|nunique|distinct|"
+    r"stock|inventory|on_hand|in_transit|age_days)(?:$|_)|"
+    r"(?:访客|买家|客户数|人数|人次|去重|品牌数|库存|现货|在途|库龄)",
+    _re.IGNORECASE,
+)
 
 
 def _load_metrics_file() -> None:
-    """从 `REPORT_KIT_METRICS_PATH` 读一次指标注册表与页脚元信息（只读一次，成败都不再读）。
+    """从 `REPORT_KIT_METRICS_PATH`（未设置时自动回退同包 `../references/report_kit_metrics.json`）
+    加载指标注册表与页脚元信息。
 
-    **读不到要出声**（stderr）而不是静默按空表跑：`agg()` 在没有注册表时会对每一列说
-    「这一列没登记，按 sum 处理」——那在「其实登记了、只是这次没读到」的情况下**是一句假话**，
-    而模型会据此放心把一列去重人数加起来。同 `_metrics_truncated_note()` 那条。
+    若显式指定的路径或同包默认文件读取失败 / defs 为空，记录 `_METRICS_LOAD_ERROR`，
+    由 `agg()` 显式抛 `ReportKitError` 拒绝盲目聚合，彻底杜绝把去重 UV / 买家数 / 时点库存静默 `sum` 相加。
     """
-    global METRICS, REPORT_META, _METRICS_FILE_TRIED
-    if _METRICS_FILE_TRIED:
+    global METRICS, REPORT_META, _METRICS_FILE_TRIED, _METRICS_LOADED_ENV, _METRICS_LOAD_ERROR
+    env_path = (os.environ.get(METRICS_PATH_ENV) or "").strip()
+    if _METRICS_FILE_TRIED and env_path == (_METRICS_LOADED_ENV or ""):
         return
     _METRICS_FILE_TRIED = True
-    path = os.environ.get(METRICS_PATH_ENV) or ""
-    if not path:
+    _METRICS_LOADED_ENV = env_path
+    _METRICS_LOAD_ERROR = ""
+
+    # 沙箱 runner 已预先向模块注入非空 defs 且未另设 REPORT_KIT_METRICS_PATH 时，直接沿用注入表。
+    if not env_path and isinstance(METRICS, dict) and isinstance(METRICS.get("defs"), dict) and METRICS.get("defs"):
         return
+
+    path = env_path or BUNDLED_METRICS_PATH
+    source_desc = f"{METRICS_PATH_ENV}={path}" if env_path else f"bundled={path}"
     try:
         with open(path, "r", encoding="utf-8") as fh:
             blob = json.load(fh)
     except (OSError, ValueError) as exc:
+        _METRICS_LOAD_ERROR = f"指标注册表读取失败（{source_desc}）：{exc}"
         import sys as _sys
-        _sys.stderr.write(
-            f"[report_kit] 指标注册表读不到（{METRICS_PATH_ENV}={path}）：{exc}。"
-            "本次 agg() 会把每一列都当「没登记」按 sum 处理——"
-            "涉及去重人数 / 时点库存的合计请自己核一遍口径。\n")
+        _sys.stderr.write(f"[report_kit] {_METRICS_LOAD_ERROR}；agg() 将拒绝盲目聚合。\n")
+        if env_path:
+            METRICS = {}
         return
-    if not isinstance(blob, dict):
+    if not isinstance(blob, dict) or not isinstance(blob.get("defs"), dict) or not blob.get("defs"):
+        _METRICS_LOAD_ERROR = f"指标注册表为空或缺少有效 defs（{source_desc}）"
+        import sys as _sys
+        _sys.stderr.write(f"[report_kit] {_METRICS_LOAD_ERROR}；agg() 将拒绝盲目聚合。\n")
+        if env_path:
+            METRICS = {}
         return
-    # **已注入的优先**：沙箱那条路先赋值、这里就不覆盖（两条路同时成立时以注入为准）。
-    if not METRICS:
+    if env_path or not METRICS:
         METRICS = {k: blob[k] for k in
                    ("defs", "columns", "truncated", "defs_total", "columns_total")
                    if k in blob}
     if not REPORT_META:
         REPORT_META = str(blob.get("report_meta") or "")
+
+
+def _require_loaded_metric_defs() -> dict:
+    """确保指标字典已成功加载且非空；加载失败或为空时显式报错拒绝盲目聚合。"""
+    _load_metrics_file()
+    if _METRICS_LOAD_ERROR:
+        raise ReportKitError(
+            f"agg() 拒绝在指标口径表加载失败时盲目聚合：{_METRICS_LOAD_ERROR}。"
+            "缺少口径表会把去重 UV / 买家数 / 时点库存静默按 sum 相加，请先修复口径表路径或格式。"
+        )
+    defs = _metric_defs()
+    if not defs:
+        raise ReportKitError(
+            "agg() 拒绝在指标口径字典为空（defs 为空）时盲目聚合："
+            f"请确认同包 {BUNDLED_METRICS_PATH} 存在且非空，或通过 {METRICS_PATH_ENV} 指定有效口径表；"
+            "严禁在无口径定义时把去重 UV / 买家数 / 时点库存静默 sum 相加。"
+        )
+    return defs
 
 
 def _report_meta() -> str:
@@ -222,7 +263,7 @@ def _metrics_truncated_note() -> str:
     下发体离上限（`runner.METRICS_MAX_BYTES`）还有多远**不在这里写数**（2026-09-16 审计 B-7：这里原先手抄的
     是 2026-08-02 的数，后来真发出去的那份涨到了它的两倍多，注释还在说「不远了」）——
     跑 `common/test_metrics_registry.py::SandboxPayloadTest.test_payload_is_json_serializable_and_not_bloated`，
-    它每次都把 `run_analysis` 真发出去的那份的实测字节与占比打出来。
+    它每次都把 `run_pandas_analysis` 真发出去的那份的实测字节与占比打出来。
 
     所以不改判定（口径的唯一出处仍是 backend），只把话说清楚：这一列**可能**其实已登记。
     """
@@ -340,17 +381,17 @@ def _agg_metric_map(cols, metrics):
     模型是特意写下这个 id 的，静默回落成 sum 等于把它写的口径悄悄换掉，
     而它拿到的数看起来完全正常。
     """
+    defs = _require_loaded_metric_defs()
     mapping = {str(k): str(v) for k, v in _metric_columns().items() if v}
     if metrics is None:
         return mapping
     if not isinstance(metrics, dict):
         raise ReportKitError(
             f"agg(metrics=) 要一个 {{列名: metric id}} 的字典，拿到的是 {type(metrics).__name__}；"
-            "不传就用后端随本次数据集下发的映射（print(report_kit.metrics()['columns']) 可以看；"
+            "不传就用随包/后端下发的映射（print(report_kit.metrics()['columns']) 可以看；"
             "**别写 report_kit.METRICS['columns']**——Agent 执行环境里它是懒加载的，"
             "没人碰过之前恒为空，直接下标会 KeyError，而那句报错读起来像「这次没有口径表」）。"
         )
-    defs = _metric_defs()
     for k, v in metrics.items():
         name, mid = str(k), str(v or "")
         if not mid:                      # 显式置空 = 「这一列别按注册表算」，按未登记走 sum
@@ -644,19 +685,25 @@ def agg(df, by=None, values=None, metrics=None):
             "先把明细/月度表整理成 DataFrame 再调。"
         )
     cols = [str(c) for c in df.columns]
+    defs = _require_loaded_metric_defs()
     keys = _agg_keys(by, cols)
     vals = _agg_values(df, values, keys, cols)
     mapping = _agg_metric_map(cols, metrics)
-    defs = _metric_defs()
+    explicit_unregistered = {
+        str(k) for k, v in (metrics.items() if isinstance(metrics, dict) else ()) if not str(v or "")
+    }
 
     # ---- 先分类，再一次性抛错：拦一列改一列的话，一张表要撞好几轮 ----
-    sum_cols, ratio_plan, unknown, bad_distinct, bad_snapshot = [], [], [], [], []
+    sum_cols, ratio_plan, unknown, bad_distinct, bad_snapshot, bad_unregistered = [], [], [], [], [], []
     for col in vals:
         spec = defs.get(mapping.get(col, ""))
         plan = additive_plan((spec or {}).get("additive"))
         if plan == PLAN_UNREGISTERED:
-            unknown.append(col)
-            sum_cols.append(col)
+            if col not in explicit_unregistered and _UNREGISTERED_NON_ADDITIVE_RE.search(col):
+                bad_unregistered.append(col)
+            else:
+                unknown.append(col)
+                sum_cols.append(col)
         elif plan == PLAN_DISTINCT:
             bad_distinct.append(col)
         elif plan == PLAN_SNAPSHOT:
@@ -665,6 +712,14 @@ def agg(df, by=None, values=None, metrics=None):
             ratio_plan.append((col, spec))
         else:                                  # PLAN_SUM：可加型
             sum_cols.append(col)
+
+    if bad_unregistered:
+        raise ReportKitError(
+            f"agg() 拒绝盲目按 sum 聚合疑似去重人数/时点库存列：{'、'.join(bad_unregistered)}。"
+            "这些列未在 columns 映射中绑定明确指标 ID，但列名命中去重 UV / 买家数 / 时点库存特征；"
+            "请通过 metrics={'列名': '指标id'} 显式指定指标口径（print(sorted(report_kit.metrics()['defs'])) 查看），"
+            "或把不可加列从 values= 中移除。"
+        )
 
     if bad_distinct:
         col = bad_distinct[0]
@@ -827,7 +882,7 @@ COLUMN_LABELS = {
     "direct_orders": "直接订单数", "direct_amount": "直接成交额",
     "indirect_orders": "间接订单数", "indirect_amount": "间接成交额",
     "total_orders": "总订单数", "total_amount": "总成交额",
-    # 2026-09-21 同上：`ad_spend` 是网店日表的推广花费（`get_netshop_performance` 与 `shop_daily`
+    # 2026-09-21 同上：`ad_spend` 是网店日表的推广花费（`get_netshop_performance` 与 `rows_netshop_rows`
     # 数据集同一列）；`roi` 译成缩写本身，只去掉「代码列名」的样子、不替它下口径定义。
     "ad_spend": "推广花费", "roi": "ROI",
     # 库存 / 库龄
@@ -1333,6 +1388,26 @@ _SECTION_KEYS = ("title", "data", "columns", "number_formats", "image_col", "lin
 _ALL_SOFT = frozenset({"image_col", "link_col"})
 
 
+def _load_safe_cell():
+    """优先从同包相对路径 `./common/xlsx_safe.py` 加载 `safe_cell`（不依赖 `sys.path` 预装顶层 `common` 包）。"""
+    local_xlsx_safe = os.path.join(os.path.dirname(os.path.abspath(__file__)), "common", "xlsx_safe.py")
+    if os.path.isfile(local_xlsx_safe):
+        import importlib.util as _ilu
+        spec = _ilu.spec_from_file_location("deliverable_spec_xlsx_safe", local_xlsx_safe)
+        if spec is not None and spec.loader is not None:
+            mod = _ilu.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            fn = getattr(mod, "safe_cell", None)
+            if callable(fn):
+                return fn
+    try:
+        from sandbox.xlsx_safe import safe_cell  # type: ignore[no-redef]
+        return safe_cell
+    except ImportError:
+        from xlsx_safe import safe_cell  # type: ignore[no-redef]
+        return safe_cell
+
+
 def excel(path, sheets, index=False, columns=None, freeze_header=True,
           image_col=None, link_col=None, image_budget_bytes=None) -> str:
     """把一批表写成交付用的 xlsx，返回写入的路径。
@@ -1481,26 +1556,7 @@ def excel(path, sheets, index=False, columns=None, freeze_header=True,
     from openpyxl import Workbook
     from openpyxl.cell import WriteOnlyCell
 
-    # `safe_cell` 的三种运行布局（import 链三条都要留，顺序不能换；2026-12-12 补第三条）：
-    #   ① backend 包名：`sandbox.xlsx_safe`（Django 进程里跑 `assistant/test_report_kit.py` 那条路）；
-    #   ② Chat 沙箱容器平铺：只挂 `./backend/sandbox:<挂载目录>:ro`，`report_kit.py` 与 `xlsx_safe.py` 同在 `<挂载目录>`，
-    #      `from xlsx_safe import …`——这里 import 不到 backend 的 `common`（也没装 Django）；
-    #   ③ Agent 共用库（`<共享库>`，经 `teruisi_lib.pth` 进 sys.path，`report_kit` 复制成
-    #      `<当前共享库>`）：`report_kit.py` 平铺在 lib/，`xlsx_safe` 在 lib/common/ 下，
-    #      只能 `from common.xlsx_safe import …`。此前只有①②，Agent 容器里每次 `excel()` 都
-    #      `ModuleNotFoundError: No module named 'sandbox' / 'xlsx_safe'`（历史对话 实测）。
-    # 2026-09-02 曾把这里写成**裸的** `from common.xlsx_safe import …`：backend 侧用例绿着，Chat 沙箱里每一次都
-    # ModuleNotFoundError（活库 09-04~09-22 实测 27 次）。所以 `common` 只能作**最后一条回退**，不许提前；
-    # 三份是同一个文件的拷贝（`sandbox/xlsx_safe.py` ↔ `common/xlsx_safe.py` 由
-    # `sandbox/tests/test_no_backend_imports.py` 字节对拿；Agent 共用库那份是镜像构建时从 `common/` 直接 COPY 的），
-    # 按共用库布局真跑 `excel()` 的用例是 `sandbox/tests/test_report_kit_agent_layout.py`。
-    try:
-        from sandbox.xlsx_safe import safe_cell
-    except ImportError:
-        try:
-            from xlsx_safe import safe_cell  # type: ignore[no-redef]
-        except ImportError:
-            from common.xlsx_safe import safe_cell  # type: ignore[no-redef]
+    safe_cell = _load_safe_cell()
 
     from openpyxl.styles import Alignment, Font, PatternFill
     from openpyxl.utils import get_column_letter
@@ -1524,7 +1580,7 @@ def excel(path, sheets, index=False, columns=None, freeze_header=True,
         # 所以闸挂在这里就等于覆盖了整份 xlsx（表头 / 小节标题 / 明细 / 链接文字）。
         # 值来自模型写的报告与库里的自由文本，以 `= + - @` 开头会在收件人的
         # Excel/WPS 里被解析成公式或 DDE；数值/日期一个字节不动（safe_cell 的语义）。
-        # 判据只有 `common.xlsx_safe.safe_cell` 一份，不许在这里另写。
+        # 判据只有同包 `./common/xlsx_safe.py` 的 `safe_cell` 一份，不许在这里另写。
         cell = WriteOnlyCell(ws, value=safe_cell(value))
         if font is not None:
             cell.font = font
@@ -1620,7 +1676,7 @@ def excel(path, sheets, index=False, columns=None, freeze_header=True,
                         # 第一版 IF-06 只把闸挂在 `_styled` 里，而这里 `else v` 是**未打格式的
                         # 文本列**的主路径——也就是最可能装着人写的自由文本（备注 / 商品名 /
                         # AI 标注写回的细分品类）的那些列，恰恰一个都没过闸。
-                        # 「闸装在够不着的位置」在本仓有判例（market_rank.scope 那道闸写在
+                        # 「闸装在够不着的位置」在本仓有判例（rows_market_ranking_entries.scope 那道闸写在
                         # 数据依赖早退的后面，空库下用例照样绿）。所以这一支显式 safe_cell。
                         cells.append(_styled(ws, v, fmt=fmts.get(ci)) if fmts.get(ci)
                                      else safe_cell(v))

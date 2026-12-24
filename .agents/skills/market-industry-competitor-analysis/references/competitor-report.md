@@ -29,9 +29,9 @@
 ## 取数与口径要点
 
 - 本期与上期等长；用户没给区间按共用口径的默认取。
-- 异动优先用 `get_market_top_ranking_items` / `get_market_workspace_data`（与页面同源）。要自己对齐两期时，`market_rank` 本期与上期分两次导出、各传各的区间，再按 `sku_code` 对齐；不要一次导完再按榜期列切。
-- 跟本月动态用 `market_rank` 的 `granularity=day`；同一个月的整月榜与单日榜取覆盖天数多的那份，永不相加。
-- 重点竞品的逐期轨迹从 `get_market_sku_trend` / `market_rank` 按 `sku_code` 取；竞品的细分、手动维护价格、经营模式这类基础信息用 `get_market_top_ranking_items` / `get_market_workspace_data`。
+- 异动优先用 `get_market_top_ranking_items` / `get_market_workspace_data`（与页面同源）。要自己对齐两期时，`rows_market_ranking_entries`（或 `get_market_analysis_records`）本期与上期分两次按区间读取，再按 SKU 编码对齐；不要把整月榜与单日榜混在同一批里切分。
+- 跟本月动态用日粒度榜单（单日榜累计）；同一个月的官方整月榜与单日榜累计取权威口径选定的那份，永不相加。
+- 重点竞品的逐期轨迹从 `get_market_sku_trend` 或 `rows_market_ranking_entries` 按 SKU 编码取；竞品的细分、手动维护价格（`rows_market_price_snapshots`）、经营模式这类基础信息用 `get_market_top_ranking_items` / `get_market_workspace_data`。
 - 品牌格局变化用 `get_market_brand_analysis` 两期各取一次；价格带迁移用 `get_market_price_band_analysis` 两期对比。
 - 想补「大盘在搜什么、什么词在涨」，用 `get_jd_hot_keywords` 做两期同词对比（见共用口径的热词一节）。
 - 三张异动表和自有上榜明细都是一行一个 SKU，带商品图与链接。

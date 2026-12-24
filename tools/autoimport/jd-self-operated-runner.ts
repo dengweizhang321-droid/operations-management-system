@@ -174,6 +174,7 @@ export function classifyJdSelfOperatedError(error: unknown): { needsHuman: boole
 export type JdVcProductMasterRow = {
   spuId: string;
   skuId: string;
+  granularity: "sku" | "spu";
   productName: string;
   brand: string;
   category: string;
@@ -211,6 +212,7 @@ function normalizeVcImageUrl(raw: unknown): string {
 export function mapJdVcWareProductRow(item: Record<string, unknown>): JdVcProductMasterRow | null {
   const spuId = cleanVcText(item.productId ?? item.wareId ?? item.spuId);
   if (!spuId) return null;
+  const skuId = cleanVcText(item.skuId ?? item.wareSkuId);
   const brandVo = (item.brandVO && typeof item.brandVO === "object" ? item.brandVO : {}) as Record<string, unknown>;
   const shopCategories = Array.isArray(item.shopCategoryPath)
     ? item.shopCategoryPath.map((v) => cleanVcText(v)).filter(Boolean)
@@ -221,7 +223,8 @@ export function mapJdVcWareProductRow(item: Record<string, unknown>): JdVcProduc
   const skuCount = Number.isFinite(skuCountRaw) && skuCountRaw >= 0 ? Math.round(skuCountRaw) : 1;
   return {
     spuId,
-    skuId: cleanVcText(item.skuId),
+    skuId,
+    granularity: skuId ? "sku" : "spu",
     productName: cleanVcText(item.productName ?? item.wareName ?? item.title),
     brand: cleanVcText(brandVo.brandName ?? item.brandName),
     category: shopCategories.join(" / ") || cleanVcText(item.categoryName ?? item.cid3Name),
@@ -231,6 +234,48 @@ export function mapJdVcWareProductRow(item: Record<string, unknown>): JdVcProduc
     skuCount,
     priceCents,
   };
+}
+
+/** Expands a VC wareList entry into child SKU rows when nested `skus`/`skuList`/`wareSkus`/`skuVOList`
+ * are present; falls back to an explicit `granularity: "spu"` row preserving `spuId` when only SPU-level. */
+export function expandJdVcWareProductRows(item: Record<string, unknown>): JdVcProductMasterRow[] {
+  const base = mapJdVcWareProductRow(item);
+  if (!base) return [];
+  const rawChildList = [item.skus, item.skuList, item.wareSkus, item.skuVOList].find((v) => Array.isArray(v) && v.length > 0);
+  if (!Array.isArray(rawChildList)) {
+    return [base];
+  }
+  const seenSkus = new Set<string>();
+  const expanded: JdVcProductMasterRow[] = [];
+  for (const childRaw of rawChildList) {
+    if (!childRaw || typeof childRaw !== "object" || Array.isArray(childRaw)) continue;
+    const child = childRaw as Record<string, unknown>;
+    const childSkuId = cleanVcText(child.skuId ?? child.wareSkuId ?? child.sku ?? child.id);
+    if (!childSkuId || seenSkus.has(childSkuId)) continue;
+    seenSkus.add(childSkuId);
+    const childPriceRaw = child.jdPrice ?? child.marketPrice ?? child.price;
+    const parsedChildPrice = childPriceRaw !== undefined && childPriceRaw !== null && String(childPriceRaw).trim() !== ""
+      ? Number(String(childPriceRaw).replace(/[¥￥,\s]/g, "").trim())
+      : Number.NaN;
+    const priceCents = Number.isFinite(parsedChildPrice) ? Math.round(parsedChildPrice * 100) : base.priceCents;
+    const childName = cleanVcText(child.skuName ?? child.productName ?? child.wareName ?? child.title) || base.productName;
+    const childStatus = cleanVcText(child.skuStatusName ?? child.wareStatusName ?? child.statusName ?? child.productStateName) || base.status;
+    const childImg = normalizeVcImageUrl(child.logo ?? child.mainPic ?? child.imageUrl ?? child.imgUrl) || base.imageUrl;
+    expanded.push({
+      ...base,
+      skuId: childSkuId,
+      granularity: "sku",
+      productName: childName,
+      status: childStatus,
+      imageUrl: childImg,
+      priceCents,
+    });
+  }
+  if (expanded.length === 0) {
+    return [base];
+  }
+  const effectiveSkuCount = Math.max(base.skuCount, expanded.length);
+  return expanded.map((r) => ({ ...r, skuCount: effectiveSkuCount }));
 }
 
 export async function runJdVcProductMasterExportAndImport(options: {
@@ -264,6 +309,7 @@ export async function runJdVcProductMasterExportAndImport(options: {
         const page = await openOwnedJdPage(browser);
         try {
           const collected = new Map<string, JdVcProductMasterRow>();
+          const collectedSpus = new Set<string>();
           let totalCount = 0;
           let responseCounter = 0;
           const capture = async (res: { url: () => string; json: () => Promise<unknown> }) => {
@@ -278,9 +324,12 @@ export async function runJdVcProductMasterExportAndImport(options: {
                   totalCount = json.data.totalCount;
                 }
                 for (const item of json.data.data) {
-                  const mapped = mapJdVcWareProductRow(item);
-                  if (mapped && !collected.has(mapped.spuId)) {
-                    collected.set(mapped.spuId, mapped);
+                  for (const mapped of expandJdVcWareProductRows(item)) {
+                    collectedSpus.add(mapped.spuId);
+                    const rowIdentity = `${mapped.spuId}::${mapped.skuId}`;
+                    if (!collected.has(rowIdentity)) {
+                      collected.set(rowIdentity, mapped);
+                    }
                   }
                 }
                 responseCounter += 1;
@@ -304,7 +353,7 @@ export async function runJdVcProductMasterExportAndImport(options: {
 
           for (let step = 0; step < 60; step += 1) {
             if (options.onProgress) await options.onProgress();
-            if (totalCount > 0 && collected.size >= totalCount) break;
+            if (totalCount > 0 && collectedSpus.size >= totalCount) break;
             const nextBtn = page.locator("button.btn-next:not([disabled])").first();
             if ((await nextBtn.count()) === 0) break;
             const prev = responseCounter;
@@ -336,10 +385,11 @@ export async function runJdVcProductMasterExportAndImport(options: {
   await mkdir(options.artifactDir, { recursive: true });
   const wb = XLSX.utils.book_new();
   const sheet = XLSX.utils.aoa_to_sheet([
-    ["SPU编码", "SKU编码", "商品名称", "品牌", "类目", "采销员", "状态", "SKU数", "价格(元)", "主图"],
+    ["SPU编码", "SKU编码", "粒度", "商品名称", "品牌", "类目", "采销员", "状态", "SKU数", "价格(元)", "主图"],
     ...rows.map((r) => [
       r.spuId,
       r.skuId,
+      r.granularity,
       r.productName,
       r.brand,
       r.category,
@@ -392,7 +442,7 @@ export async function runJdVcProductMasterExportAndImport(options: {
     batchId: importJson.data.batchId,
     departmentId: importJson.data.departmentId ?? `jd-selfop-${account.supplierCode}`,
     rowCount: importJson.data.rowCount ?? rows.length,
-    spuCount: importJson.data.spuCount ?? rows.length,
+    spuCount: importJson.data.spuCount ?? new Set(rows.map((r) => r.spuId)).size,
     snapshotDate: importJson.data.snapshotDate ?? options.planDate,
     rawFileSha256: rawFileHash,
     filePath,

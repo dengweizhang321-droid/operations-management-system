@@ -546,3 +546,160 @@ class WeeklyReportWorkbookTests(TestCase):
         self.assertIn("weeklyDigest=1", url)
         self.assertIn("X-teruisi-signature", {k.capitalize(): v for k, v in headers.items()})
         self.assertEqual(data["csInsights"]["byGroup"]["all"]["sessions"], 12)
+
+    def test_pure_ooxml_iso29500_chart_axes_emu_styles_and_third_promo_chart(self) -> None:
+        with patch.dict(sys.modules, {"openpyxl": None}):
+            raw_bytes, meta = wr.build_bytes("志高商用设备旗舰店", end=date(2026, 12, 13))
+        self.assertEqual(meta["engine"], "pure_ooxml")
+
+        ns = {
+            "c": "http://schemas.openxmlformats.org/drawingml/2006/chart",
+            "a": "http://schemas.openxmlformats.org/drawingml/2006/main",
+            "xdr": "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing",
+            "s": "http://schemas.openxmlformats.org/spreadsheetml/2006/main",
+        }
+        with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
+            names = set(zf.namelist())
+            # Sheet 1 (drawing1: chart1 + chart2) and Sheet 3 付费推广报表 (drawing2: chart3)
+            for required in (
+                "xl/charts/chart1.xml",
+                "xl/charts/chart2.xml",
+                "xl/charts/chart3.xml",
+                "xl/drawings/drawing1.xml",
+                "xl/drawings/drawing2.xml",
+                "xl/drawings/_rels/drawing1.xml.rels",
+                "xl/drawings/_rels/drawing2.xml.rels",
+                "xl/worksheets/_rels/sheet1.xml.rels",
+                "xl/worksheets/_rels/sheet3.xml.rels",
+            ):
+                self.assertIn(required, names)
+
+            sheet3_rels = zf.read("xl/worksheets/_rels/sheet3.xml.rels").decode("utf-8")
+            self.assertIn("../drawings/drawing2.xml", sheet3_rels)
+
+            # Every chart must satisfy ISO/IEC 29500 catAx & valAx required child elements
+            for chart_path in ("xl/charts/chart1.xml", "xl/charts/chart2.xml", "xl/charts/chart3.xml"):
+                root = ET.fromstring(zf.read(chart_path))
+                cat_ax = root.find(".//c:catAx", ns)
+                val_ax = root.find(".//c:valAx", ns)
+                self.assertIsNotNone(cat_ax, chart_path)
+                self.assertIsNotNone(val_ax, chart_path)
+                for ax in (cat_ax, val_ax):
+                    self.assertIsNotNone(ax.find("c:majorTickMark", ns), chart_path)
+                    self.assertIsNotNone(ax.find("c:minorTickMark", ns), chart_path)
+                    self.assertIsNotNone(ax.find("c:tickLblPos", ns), chart_path)
+                    self.assertIsNotNone(ax.find("c:crossAx", ns), chart_path)
+                    self.assertIsNotNone(ax.find("c:crosses", ns), chart_path)
+                cross_between = val_ax.find("c:crossBetween", ns)
+                self.assertIsNotNone(cross_between, chart_path)
+                self.assertEqual(cross_between.attrib.get("val"), "between")
+
+            # Every drawing anchor must have non-zero EMU extents (never cx="0" cy="0")
+            for draw_path in ("xl/drawings/drawing1.xml", "xl/drawings/drawing2.xml"):
+                d_root = ET.fromstring(zf.read(draw_path))
+                exts = d_root.findall(".//xdr:ext", ns) + d_root.findall(".//a:ext", ns)
+                self.assertGreaterEqual(len(exts), 1, draw_path)
+                for ext_el in exts:
+                    self.assertGreater(int(ext_el.attrib["cx"]), 0, draw_path)
+                    self.assertGreater(int(ext_el.attrib["cy"]), 0, draw_path)
+
+            # styles.xml must define #,##0, #,##0.00, and 0.00% number formats and apply them to cells
+            styles_xml = zf.read("xl/styles.xml").decode("utf-8")
+            self.assertIn('formatCode="#,##0"', styles_xml)
+            self.assertIn('formatCode="#,##0.00"', styles_xml)
+            self.assertIn('formatCode="0.00%"', styles_xml)
+            s_root = ET.fromstring(styles_xml)
+            self.assertGreaterEqual(len(s_root.findall(".//s:cellXfs/s:xf", ns)), 7)
+
+            sheet1_xml = zf.read("xl/worksheets/sheet1.xml").decode("utf-8")
+            # Percentage style index s="8" and currency style index s="6" applied to data cells
+            self.assertIn('s="6"', sheet1_xml)
+            self.assertIn('s="8"', sheet1_xml)
+
+    @patch.dict(
+        "os.environ",
+        {
+            "TERUISI_DJANGO_INTERNAL_SECRET": "s" * 40,
+            "TERUISI_DWS_BRIDGE_URL": "http://127.0.0.1:5792",
+            "TERUISI_DWS_BRIDGE_SECRET": "b" * 32,
+        },
+    )
+    def test_drive_upload_prefers_5792_dws_bridge_and_archive_view_maps_command_error(self) -> None:
+        import json
+        from django.core.management.base import CommandError
+        from access_control.models import AppUser
+        from netshop.models import NetshopWriteAuthority
+        from django.utils import timezone
+        from sales.tests.factories import TEST_SECRET, signed_headers
+
+        bridge_calls = []
+
+        class FakeBridgeResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, _n=None):
+                return json.dumps({"ok": True, "result": {"nodeId": "bridge-999"}}).encode("utf-8")
+
+        def fake_urlopen(req, timeout=45):
+            bridge_calls.append((req.full_url, req.get_method(), dict(req.header_items()), json.loads(req.data.decode("utf-8"))))
+            return FakeBridgeResp()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sample = Path(tmp) / "weekly.xlsx"
+            sample.write_bytes(b"PK\x03\x04test")
+            with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+                receipt = wr._default_drive_uploader(sample, file_name="weekly.xlsx", folder_id="fld-1")
+
+        self.assertEqual(receipt["receipt"]["nodeId"], "bridge-999")
+        self.assertEqual(len(bridge_calls), 1)
+        self.assertIn("127.0.0.1:5792/drive/upload", bridge_calls[0][0])
+        self.assertIn("X-teruisi-signature", {k.capitalize(): v for k, v in bridge_calls[0][2].items()})
+        self.assertEqual(bridge_calls[0][3]["folderId"], "fld-1")
+
+        # Verify POST /api/netshop/weekly-report/archive catches CommandError into 502 JSON instead of 500
+        NetshopWriteAuthority.objects.filter(id=1).update(
+            status="postgres",
+            authority_epoch=uuid4(),
+            cutover_id="wr-err-test",
+            migration_verify_run_id="wr-err-test",
+            activated_at=timezone.now(),
+        )
+        AppUser.objects.update_or_create(
+            email="admin@example.test",
+            defaults={
+                "display_name": "Admin",
+                "role_id": "admin",
+                "status": "active",
+                "scope": None,
+                "version": 1,
+                "created_at": timezone.now(),
+                "updated_at": timezone.now(),
+            },
+        )
+        body = json.dumps({"shop": "志高商用设备旗舰店", "end": "2026-12-13", "dryRun": False}).encode("utf-8")
+        with (
+            patch.dict("os.environ", {"TERUISI_DJANGO_INTERNAL_SECRET": TEST_SECRET}),
+            patch(
+                "netshop.weekly_report.archive_monday_weekly_report",
+                side_effect=CommandError("上传周报到钉盘失败：DWS 未登录"),
+            ),
+        ):
+            resp = self.client.post(
+                "/api/netshop/weekly-report/archive",
+                data=body,
+                content_type="application/json; charset=utf-8",
+                headers=signed_headers(
+                    "/api/netshop/weekly-report/archive",
+                    method="POST",
+                    body=body,
+                    email="admin@example.test",
+                    secret=TEST_SECRET,
+                    request_id="wr-cmd-err-502",
+                ),
+            )
+        self.assertEqual(resp.status_code, 502, resp.content)
+        self.assertEqual(resp.json()["code"], "drive_upload_failed")

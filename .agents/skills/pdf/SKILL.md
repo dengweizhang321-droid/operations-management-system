@@ -9,8 +9,14 @@ metadata:
 ---
 
 # TERUISI Agent 环境（优先于下方通用说明）
-基于 Anthropic 技能改编，见 NOTICE。交付前参考可用的 deliverable-spec，保留原件，另存成品。下文脚本路径相对本技能目录。先核实依赖，不假设有 npm 包、额外 Python 库或 LibreOffice Writer/Impress，不修改系统环境。无渲染能力时明确仅完成结构核验；缺必要工具时说明限制，不虚报成功。
-优先用 pdfinfo 查页数、pdftotext -layout 提取、pdftoppm -png 渲染核查；pdfseparate 拆页，pdfunite 按明确顺序合并。扫描件无文字层时查 OCR 工具和语言包，不能把空结果当空白页。生成用本地 HTML（lang=zh-CN、UTF-8、中文字体、分页样式），Python playwright 的 chromium.launch(executable_path=shutil.which("chromium"))，等待 document.fonts.ready 后 page.pdf(format="A4", print_background=True)。核对页数和文字，抽查图表、分页和末页。
+基于 Anthropic 技能改编，见 NOTICE。交付前参考可用的 deliverable-spec，保留原件，另存成品。下文脚本路径相对本技能目录。
+
+> **运行环境边界（最高优先级，覆盖下方通用说明）**：
+> - **AI 沙箱容器环境未预装** `pypdf`、`pdfplumber`、`pdf2image`、`pypdfium2`、`reportlab`、`pytesseract`、`playwright`、`poppler-utils`（`pdfinfo`/`pdftotext`/`pdftoppm`/`pdfimages`）、`qpdf`、`pdftk` 或 `pdf-lib`。容器内严禁执行 `pip install` / `npm install`。
+> - **容器与纯 Python 标准库环境可用方案**：
+>   1. 生成业务 PDF：优先调用系统工具 `generate_business_file`（`format="pdf"`），或输出带 `@media print` A4 分页样式与内联 UTF-8 中文字体声明的自包含离线 HTML 供浏览器打印导出。
+>   2. 检查上传文档：对话附件已由系统后端文档解析器预提取文本摘要；纯 Python 环境仅可做基础 PDF 头/页对象扫描或 `Pillow` 图像合成（`scripts/create_validation_image.py`、`scripts/check_bounding_boxes.py`）。无外部渲染/OCR 工具时必须如实说明未执行视觉栅格化或扫描件 OCR，严禁虚报成功。
+> - **仅限已装对应依赖的宿主机环境运行**：`scripts/check_fillable_fields.py`、`scripts/extract_form_field_info.py`、`scripts/fill_fillable_fields.py`、`scripts/fill_pdf_form_with_annotations.py`（依赖 `pypdf`），`scripts/extract_form_structure.py`（依赖 `pdfplumber`），`scripts/convert_pdf_to_images.py`（依赖 `pdf2image` + Poppler），以及下方列出的 `poppler-utils` / `qpdf` / `playwright` 命令。
 
 
 # PDF Processing Guide

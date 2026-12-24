@@ -156,6 +156,7 @@ export default function ImportChainRulesView({ currentUser, initialView = "timel
   const [requeueTarget, setRequeueTarget] = useState<{ rule: Rule; logicalRunId: string; entityName: string } | null>(null);
   const [requeueBusy, setRequeueBusy] = useState(false);
   const [pausingRuleKey, setPausingRuleKey] = useState<string | null>(null);
+  const [resumingRuleKey, setResumingRuleKey] = useState<string | null>(null);
   const [trialState, setTrialState] = useState<AutoimportTrialState | null>(null);
   const [actionFeedback, setActionFeedback] = useState<{ tone: "success" | "error"; text: string } | null>(null);
   const [status, setStatus] = useState<ChainTodayResponse | null>(null);
@@ -359,6 +360,34 @@ export default function ImportChainRulesView({ currentUser, initialView = "timel
     }
   }
 
+  async function resumeTrialToday(targetRuleKey: string, label: string) {
+    setResumingRuleKey(targetRuleKey);
+    setActionFeedback(null);
+    try {
+      const response = await requestJson<{ ruleKey: string; planDate: string; trialPausedRules: string[] }>(
+        "/api/workflow/autoimport/resume-trial-today",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ ruleKey: targetRuleKey }),
+        },
+      );
+      setTrialState((prev) => ({
+        date: response?.planDate || prev?.date || "",
+        trialRuleKeys: prev?.trialRuleKeys.includes(targetRuleKey)
+          ? prev.trialRuleKeys
+          : [...(prev?.trialRuleKeys ?? []), targetRuleKey],
+        trialPausedRules: response?.trialPausedRules ?? (prev?.trialPausedRules ?? []).filter((key) => key !== targetRuleKey),
+      }));
+      setActionFeedback({ tone: "success", text: `已恢复试用规则「${label}」今日试用。` });
+      setRefresh((v) => v + 1);
+    } catch (error) {
+      setActionFeedback({ tone: "error", text: error instanceof Error ? error.message : "恢复今日试用失败，请稍后重试。" });
+    } finally {
+      setResumingRuleKey(null);
+    }
+  }
+
   async function confirmRequeue() {
     if (!requeueTarget) return;
     setRequeueBusy(true);
@@ -538,6 +567,7 @@ export default function ImportChainRulesView({ currentUser, initialView = "timel
                       const ruleIsTrial = isTrialRule(rule as Rule & { trial?: boolean }, trialRuleKeys);
                       const rulePausedToday = isTrialPausedToday(rule.ruleKey, pausedTrialRules);
                       const showPauseTrial = canPauseTrialToday(ruleIsTrial, rulePausedToday, canOperateTrial);
+                      const showResumeTrial = canOperateTrial && ruleIsTrial && rulePausedToday;
                       return <div className={`import-rule-cell ${cellClass}`} key={rule.workflowId}>
                         <span className={`import-run-badge is-${visual.tone}`}>{loading && !currentStatus ? "读取今天状态…" : visual.label}</span>
                         {ruleIsTrial && <span className={`import-run-badge ${rulePausedToday ? "is-neutral" : "is-warning"}`}>{trialBadgeLabel(rulePausedToday)}</span>}
@@ -554,6 +584,14 @@ export default function ImportChainRulesView({ currentUser, initialView = "timel
                               disabled={pausingRuleKey === rule.ruleKey}
                               onClick={() => void pauseTrialToday(rule.ruleKey, entity.name)}
                             >{pausingRuleKey === rule.ruleKey ? "停试中…" : "今日停试"}</button>
+                          )}
+                          {showResumeTrial && (
+                            <button
+                              type="button"
+                              className="secondary-button"
+                              disabled={resumingRuleKey === rule.ruleKey}
+                              onClick={() => void resumeTrialToday(rule.ruleKey, entity.name)}
+                            >{resumingRuleKey === rule.ruleKey ? "恢复中…" : "恢复今日试用"}</button>
                           )}
                           {canRequeue && item?.executionId && (
                             <button
@@ -588,6 +626,7 @@ export default function ImportChainRulesView({ currentUser, initialView = "timel
               const ruleIsTrial = isTrialRule(rule as Rule & { trial?: boolean }, trialRuleKeys);
               const rulePausedToday = isTrialPausedToday(rule.ruleKey, pausedTrialRules);
               const showPauseTrial = canPauseTrialToday(ruleIsTrial, rulePausedToday, canOperateTrial);
+              const showResumeTrial = canOperateTrial && ruleIsTrial && rulePausedToday;
 
               return <article className={`import-timeline-card ${cardClass}`} key={rule.workflowId}>
                 <div className="import-timeline-time">{rule.scheduleAt}<small>北京时间</small></div>
@@ -633,6 +672,14 @@ export default function ImportChainRulesView({ currentUser, initialView = "timel
                         disabled={pausingRuleKey === rule.ruleKey}
                         onClick={() => void pauseTrialToday(rule.ruleKey, entity?.name || rule.ruleKey)}
                       >{pausingRuleKey === rule.ruleKey ? "停试中…" : "今日停试"}</button>
+                    )}
+                    {showResumeTrial && (
+                      <button
+                        type="button"
+                        className="secondary-button"
+                        disabled={resumingRuleKey === rule.ruleKey}
+                        onClick={() => void resumeTrialToday(rule.ruleKey, entity?.name || rule.ruleKey)}
+                      >{resumingRuleKey === rule.ruleKey ? "恢复中…" : "恢复今日试用"}</button>
                     )}
                     {canRequeue && item?.executionId && (
                       <button
@@ -805,6 +852,16 @@ export default function ImportChainRulesView({ currentUser, initialView = "timel
                 disabled={pausingRuleKey === selection.rule.ruleKey}
                 onClick={() => void pauseTrialToday(selection.rule.ruleKey, selectedEntity?.name || selection.rule.ruleKey)}
               >{pausingRuleKey === selection.rule.ruleKey ? "停试中…" : "今日停试"}</button>
+            )}
+            {canOperateTrial
+              && isTrialRule(selection.rule as Rule & { trial?: boolean }, trialRuleKeys)
+              && isTrialPausedToday(selection.rule.ruleKey, pausedTrialRules) && (
+              <button
+                type="button"
+                className="secondary-button"
+                disabled={resumingRuleKey === selection.rule.ruleKey}
+                onClick={() => void resumeTrialToday(selection.rule.ruleKey, selectedEntity?.name || selection.rule.ruleKey)}
+              >{resumingRuleKey === selection.rule.ruleKey ? "恢复中…" : "恢复今日试用"}</button>
             )}
             {isAdmin && canRequeueBucket(selectedVisual.bucket) && selectedStatus?.executionId ? (
               <button

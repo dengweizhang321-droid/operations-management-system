@@ -13,7 +13,7 @@ import uuid
 import time
 import json
 
-from django.db.models import BooleanField, Count, F, Func, Q, Sum
+from django.db.models import BooleanField, Count, F, Func, Max, Q, Sum
 from django.db.models.expressions import Col
 
 from sales.summary import _custom_comparison_period, _period_for
@@ -184,13 +184,20 @@ class NumericMetricPresent(Func):
 
 
 def aggregate(queryset, fields):
-    annotations = {"row_count": Count("id")}
+    annotations = {
+        "row_count": Count("id"),
+        "real_row_count": Count("id", filter=~Q(source_row_key__startswith="EXCL|")),
+    }
     for key, (column, source_fields) in fields.items():
         # One JSON predicate per field, instead of repeating TOAST extraction
         # in sums and several scalar comparisons on the large JD source.
         annotations[key] = Sum(column)
         annotations[key + "_present"] = Count("id", filter=NumericMetricPresent(source_fields))
-    return {(row["shop_name"], row["business_date"]): row for row in queryset.values("shop_name", "business_date").annotate(**annotations)}
+    return {
+        (row["shop_name"], row["business_date"]): row
+        for row in queryset.values("shop_name", "business_date").annotate(**annotations)
+        if int(row["real_row_count"] or 0) > 0
+    }
 
 
 def grouped_dates(selected, grain):
@@ -261,10 +268,10 @@ def _read_once(principal, spec, revision, deadline):
         # Owning completed batch identities are the BI discovery contract;
         # scanning every historical wide fact only to discover names costs
         # more than the bounded current-period summary itself.
-        published = NetshopImportBatch.objects.filter(status="completed", platform=platform).filter(Q(source=product_source, dataset=product_dataset) | Q(source=promo_source, dataset=promo_dataset))
+        published = NetshopImportBatch.objects.filter(status="completed", platform=platform).exclude(id__startswith="excl-batch:").filter(Q(source=product_source, dataset=product_dataset) | Q(source=promo_source, dataset=promo_dataset))
         names = sorted(set(published.values_list("shop_name", flat=True).distinct()))
     else:
-        names = sorted(set(product_base.values_list("shop_name", flat=True).distinct()) | set(promo_base.values_list("shop_name", flat=True).distinct()))
+        names = sorted(set(product_base.exclude(source_row_key__startswith="EXCL|").values_list("shop_name", flat=True).distinct()) | set(promo_base.exclude(source_row_key__startswith="EXCL|").values_list("shop_name", flat=True).distinct()))
     if len(names) > 50:
         raise NetshopApiError("授权店铺超过50家，请缩小范围", code="quality_incomplete", status=422)
     options = [{"shopKey": platform + "\x1f" + name, "shopName": name} for name in names if name]
@@ -341,9 +348,18 @@ def _read_once(principal, spec, revision, deadline):
         for key, numerator, denominator in [("conversion", "customers", "visitors"), ("spendRate", "spend", "payment"), ("roas", "promotionPayment", "spend")]:
             a, b = result[numerator], result[denominator]
             sources = list(dict.fromkeys(a["sourceIds"] + b["sourceIds"]))
-            if a["status"] != "available" or b["status"] != "available": result[key] = metric(key, reason="incomplete_coverage", sources=sources)
-            elif b["value"] == 0: result[key] = metric(key, reason="zero_denominator", sources=sources)
-            else: result[key] = metric(key, a["value"] / b["value"], "available", None, sources)
+            if a["status"] != "available" or b["status"] != "available":
+                result[key] = metric(key, reason="incomplete_coverage", sources=sources)
+            elif b["value"] == 0:
+                result[key] = metric(key, reason="zero_denominator", sources=sources)
+            elif b["value"] < 0 or a["value"] < 0:
+                result[key] = metric(
+                    key,
+                    reason="negative_denominator" if b["value"] < 0 else "negative_baseline",
+                    sources=sources,
+                )
+            else:
+                result[key] = metric(key, a["value"] / b["value"], "available", None, sources)
         for key in KEYS:
             if key not in result: result[key] = metric(key)
         return result
@@ -429,14 +445,25 @@ def _read_once(principal, spec, revision, deadline):
         covered = expected - sum(len(s["dates"]) for s in missing)
         return {"expectedShopDatePairs": expected, "coveredShopDatePairs": covered, "complete": expected > 0 and covered == expected, "missingByShop": [s for s in missing if s["dates"]], "truncated": False}
 
+    real_completed = NetshopImportBatch.objects.filter(
+        status="completed", platform=platform
+    ).exclude(id__startswith="excl-batch:").values("id")
     freshness = []
     for source, dataset, rows in [(product_source, product_dataset, product_base),
                                   (promo_source, promo_dataset, promo_base)]:
         check_budget()
-        qualified = rows.filter(shop_name__in=selected_names, last_import_batch_id__in=completed)
-        freshness.append({"sourceId": source, "dataThrough": source_latest_date(
-            qualified, platform, selected_names, source, dataset,
-        )})
+        has_excl = rows.filter(
+            shop_name__in=selected_names, source_row_key__startswith="EXCL|"
+        ).exists()
+        qualified = rows.exclude(source_row_key__startswith="EXCL|").filter(
+            shop_name__in=selected_names, last_import_batch_id__in=real_completed
+        )
+        data_through = (
+            qualified.aggregate(day=Max("business_date"))["day"]
+            if has_excl
+            else source_latest_date(qualified, platform, selected_names, source, dataset)
+        )
+        freshness.append({"sourceId": source, "dataThrough": data_through})
     check_budget()
     return {"schemaVersion": "netshop-store-overview-v1", "requestId": str(uuid.uuid4()), "scopeKey": scope_key, "overviewToken": token, "sourceRevisions": source_revisions,
             "filters": {"platform": platform, "shopKeys": [platform+"\x1f"+n for n in selected_names], "periodKind": spec["kind"], "trendGrain": spec["trend"], "detailGrain": spec["detail"]},

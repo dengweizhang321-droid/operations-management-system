@@ -265,6 +265,8 @@ def classify_scope(changed_files: list[str]) -> dict[str, bool]:
         "npmDeps": False,
         "pythonDeps": False,
         "helperTools": False,
+        "dwsBridge": False,
+        "skillSync": False,
         "docsOnly": False,
     }
     for rel in changed_files:
@@ -279,13 +281,19 @@ def classify_scope(changed_files: list[str]) -> dict[str, bool]:
             scope["backend"] = True
             if "/migrations/" in rel and rel.endswith(".py"):
                 scope["migrations"] = True
+            if rel == "backend/ai_assistant/skill_packages.py":
+                scope["skillSync"] = True
         elif rel.startswith(("app/", "worker/", "public/", "build/")) or rel in ("next.config.ts", "vite.config.ts", "postcss.config.mjs", "tsconfig.json"):
             scope["frontend"] = True
         elif rel.startswith(("lib/", "config/")):
             scope["frontend"] = True
             scope["helperTools"] = True
+        elif rel == "tools/mac/dws_local_bridge.py":
+            scope["dwsBridge"] = True
         elif rel.startswith("tools/"):
             scope["helperTools"] = True
+        elif rel.startswith(".agents/skills/"):
+            scope["skillSync"] = True
     if changed_files and not any(v for k, v in scope.items() if k != "docsOnly"):
         scope["docsOnly"] = True
     return scope
@@ -371,6 +379,24 @@ def restart_django_and_worker(keep_worker: bool = False) -> None:
         busy = [rec["port"] for rec in django if is_port_listening(int(rec["port"]))]
         raise RuntimeError(f"Django 端口 {busy} 在 {DJANGO_STOP_SECONDS} 秒内未释放")
     start_stack()
+
+
+def restart_dws_bridge_only() -> None:
+    subprocess.run([str(VENV_PYTHON), str(VERIFY_STACK_SCRIPT), "dws-restart"], cwd=str(MIGRATION_BASE), check=True)
+
+
+def sync_local_skills_after_ready() -> tuple[bool, str]:
+    res = subprocess.run(
+        [str(VENV_PYTHON), str(VERIFY_STACK_SCRIPT), "manage", "sync_local_skills"],
+        cwd=str(MIGRATION_BASE),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode == 0:
+        return True, (res.stdout or "").strip().splitlines()[0] if (res.stdout or "").strip() else "ok"
+    detail = (res.stderr or res.stdout or "sync_local_skills_failed").strip()[-300:]
+    return False, f"exit={res.returncode}: {detail}"
 
 
 def restart_dingtalk_if_enabled() -> None:
@@ -500,7 +526,14 @@ def do_publish(pull: bool, scheduled: bool, force: bool, include_dirty: bool) ->
             return
 
         scope = classify_scope(changed)
-        with maintenance_window(scope["helperTools"] or scope["backend"] or scope["frontend"]) as (token, deferred):
+        needs_maintenance = (
+            scope["helperTools"]
+            or scope["backend"]
+            or scope["frontend"]
+            or scope["dwsBridge"]
+            or scope["skillSync"]
+        )
+        with maintenance_window(needs_maintenance) as (token, deferred):
             if deferred:
                 log_line(f"暂缓发布：{deferred}，待任务结束后再试。")
                 if scheduled:
@@ -531,6 +564,8 @@ def do_publish(pull: bool, scheduled: bool, force: bool, include_dirty: bool) ->
                 log_line("重启 23 个 Django 服务" + ("及 3000 前端 Worker" if scope["frontend"] else "（保留 PostgreSQL 与前端）") + " ...")
                 restart_django_and_worker(keep_worker=not scope["frontend"])
                 restarted.append("django")
+                if scope["dwsBridge"]:
+                    restarted.append("dws_bridge_5792")
                 if scope["frontend"]:
                     restarted.append("worker")
                 restart_dingtalk_if_enabled()
@@ -539,6 +574,14 @@ def do_publish(pull: bool, scheduled: bool, force: bool, include_dirty: bool) ->
                 log_line("仅前端变动：热重启 3000 前端 Worker（保留 PostgreSQL 与全部 23 个 Django 服务）...")
                 restart_worker_only()
                 restarted.append("worker")
+                if scope["dwsBridge"]:
+                    log_line("检测到 5792 DWS 回环桥变动，重启 dws_local_bridge ...")
+                    restart_dws_bridge_only()
+                    restarted.append("dws_bridge_5792")
+            elif scope["dwsBridge"]:
+                log_line("检测到 5792 DWS 回环桥变动，重启 dws_local_bridge ...")
+                restart_dws_bridge_only()
+                restarted.append("dws_bridge_5792")
 
             if scope["helperTools"]:
                 if not restart_helper_if_idle(token):
@@ -555,6 +598,17 @@ def do_publish(pull: bool, scheduled: bool, force: bool, include_dirty: bool) ->
             if "PostgreSQL: running" not in status_res.stdout or "Django services ready: 23/23" not in status_res.stdout or "Worker (127.0.0.1:3000): ready" not in status_res.stdout:
                 raise RuntimeError(f"发布后健康核验未全绿：\n{status_res.stdout}")
 
+            skill_sync_warning = ""
+            if scope["skillSync"]:
+                log_line("检测到本地技能包或 skill_packages.py 变动，执行 manage.py sync_local_skills 同步至 PostgreSQL ...")
+                synced_ok, sync_msg = sync_local_skills_after_ready()
+                if synced_ok:
+                    log_line(f"本地技能包同步完成：{sync_msg}")
+                    restarted.append("sync_local_skills")
+                else:
+                    skill_sync_warning = sync_msg
+                    log_line(f"警告：manage.py sync_local_skills 未完全成功（{sync_msg}）")
+
             ai_runtime_degraded = "AI runtime: unavailable" in status_res.stdout
             out_receipt = {
                 "status": "deployed_and_ready",
@@ -567,6 +621,7 @@ def do_publish(pull: bool, scheduled: bool, force: bool, include_dirty: bool) ->
                 "restarted": restarted,
                 "restartSkipped": restart_skipped,
                 **({"aiRuntimeStatus": "unavailable"} if ai_runtime_degraded else {}),
+                **({"skillSyncWarning": skill_sync_warning} if skill_sync_warning else {}),
             }
             receipt_tmp = PUBLISHED_RECEIPT.with_name(f".publish-{token}.tmp")
             receipt_tmp.write_text(json.dumps(out_receipt, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

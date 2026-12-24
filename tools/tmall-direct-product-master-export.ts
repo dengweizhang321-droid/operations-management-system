@@ -35,6 +35,8 @@ export const TMALL_EXPORT_RECORDS_URL = "https://sell.publish.tmall.com/excel/ma
 export const TMALL_DIRECT_PRODUCT_MASTER_PROTOCOL = "tmall_mtop_batch_export_v1" as const;
 export const TMALL_MTOP_PAGE_SIZE = 20;
 export const TMALL_MTOP_MAX_PAGES = 100;
+export const TMALL_MTOP_MAX_ITEMS = TMALL_MTOP_PAGE_SIZE * TMALL_MTOP_MAX_PAGES;
+export const TMALL_PRIMARY_IMAGE_DEFAULT_CONCURRENCY = 6;
 
 const defaultAuditDirectory = path.join(tmallAutomationProjectRoot, "outputs", "tmall-direct-product-master-export");
 const pagewiseAuditDirectory = path.join(tmallAutomationProjectRoot, "outputs", "tmall-pagewise-product-master-export");
@@ -66,6 +68,7 @@ export type TmallDirectPrimaryImageIngestResult = {
   skippedCount: number;
   batchId?: string;
   error?: string;
+  warnings?: string[];
 };
 export type TmallDirectProductBatch = {
   index: number;
@@ -128,6 +131,7 @@ type DirectMasterAudit = {
   batches: DirectBatchAudit[];
   mergedFile?: Awaited<ReturnType<typeof inspectTmallMasterFile>>;
   importResult?: { status: "imported" | "duplicate"; batchId: string; rowCount: number; warningCount: number };
+  primaryImageIngest?: { status: string; totalItems: number; skippedCount: number; warning?: string };
   error?: string;
 };
 
@@ -215,13 +219,80 @@ export function buildTmallMtopSign(token: string, timestamp: string, data: strin
 
 function normalizeItem(value: unknown): TmallDirectProductItem {
   const row = asRecord(value);
-  const itemId = String(row.itemId ?? "").trim();
-  const catId = row.catId;
-  if (!/^\d{1,32}$/.test(itemId) || !(typeof catId === "string" || typeof catId === "number")
-    || !String(catId).trim() || String(catId).length > 64) {
+  const itemId = extractMtopCellText(row.itemId, ["value", "text", "id"]);
+  const catIdRaw = row.catId && typeof row.catId === "object"
+    ? extractMtopCellText(row.catId, ["value", "text", "id"])
+    : row.catId;
+  if (!/^\d{1,32}$/.test(itemId) || !(typeof catIdRaw === "string" || typeof catIdRaw === "number")
+    || !String(catIdRaw).trim() || String(catIdRaw).length > 64) {
     throw new Error("天猫 MTOP 商品列表存在无效 itemId/catId");
   }
-  return { itemId, catId };
+  return { itemId, catId: catIdRaw };
+}
+
+/** Extracts scalar text from Qianniu MTOP componentized table cells (`{ text, value, title, desc }`),
+ * strictly refusing to turn non-scalar objects into `"[object Object]"`. */
+export function extractMtopCellText(
+  value: unknown,
+  preferredKeys: readonly string[] = ["text", "title", "value", "label", "name", "min", "price", "desc"],
+  depth = 0,
+): string {
+  if (value === null || value === undefined || depth > 4) return "";
+  if (typeof value === "string") return value.trim();
+  if (typeof value === "number") return Number.isFinite(value) ? String(value) : "";
+  if (typeof value === "boolean") return "";
+  if (Array.isArray(value)) {
+    for (const entry of value) {
+      const candidate = extractMtopCellText(entry, preferredKeys, depth + 1);
+      if (candidate) return candidate;
+    }
+    return "";
+  }
+  if (typeof value === "object") {
+    const rec = value as JsonRecord;
+    for (const key of preferredKeys) {
+      if (!(key in rec)) continue;
+      const candidate = extractMtopCellText(rec[key], preferredKeys, depth + 1);
+      if (candidate) return candidate;
+    }
+  }
+  return "";
+}
+
+function isProductDetailHtmlUrl(urlString: string): boolean {
+  try {
+    const u = new URL(urlString);
+    const host = u.hostname.toLowerCase();
+    return ((host === "detail.tmall.com" || host === "item.taobao.com") && /\/item\.htm$/i.test(u.pathname));
+  } catch {
+    return false;
+  }
+}
+
+function extractMtopImageUrlFromValue(value: unknown, allowUrlField: boolean, depth = 0): string {
+  if (value === null || value === undefined || depth > 4) return "";
+  if (typeof value === "string") {
+    const normalized = normalizeTmallMtopImageUrl(value);
+    return normalized && !isProductDetailHtmlUrl(normalized) ? normalized : "";
+  }
+  if (Array.isArray(value)) {
+    for (const entry of value) {
+      const candidate = extractMtopImageUrlFromValue(entry, allowUrlField, depth + 1);
+      if (candidate) return candidate;
+    }
+    return "";
+  }
+  if (typeof value === "object") {
+    const rec = value as JsonRecord;
+    const directKeys = ["img", "imgUrl", "img_url", "pic", "picUrl", "pic_url", "image", "imageUrl", "image_url", "mainPic", "mainImgUrl", "auctionImg", "src", "thumb"];
+    const keys = allowUrlField ? [...directKeys, "url", "value"] : directKeys;
+    for (const key of keys) {
+      if (!(key in rec)) continue;
+      const candidate = extractMtopImageUrlFromValue(rec[key], true, depth + 1);
+      if (candidate) return candidate;
+    }
+  }
+  return "";
 }
 
 export function normalizeTmallMtopImageUrl(value: unknown): string {
@@ -245,27 +316,50 @@ export function normalizeTmallMtopImageUrl(value: unknown): string {
   }
 }
 
-export function extractTmallMtopPrimaryImages(rows: readonly unknown[]): TmallDirectPrimaryImageMeta[] {
+export function extractTmallMtopPrimaryImages(
+  rows: readonly unknown[],
+  maxItems = TMALL_MTOP_MAX_ITEMS,
+): TmallDirectPrimaryImageMeta[] {
   const seen = new Set<string>();
   const output: TmallDirectPrimaryImageMeta[] = [];
   const imageKeys = ["pic", "picUrl", "pic_url", "image", "imageUrl", "image_url", "img", "imgUrl", "img_url", "mainPic", "mainImgUrl", "auctionImg"] as const;
+  const containerKeys = ["itemDesc", "itemInfo", "desc", "goods", "item"] as const;
   for (const rawRow of rows) {
     const row = asRecord(rawRow);
-    const itemId = String(row.itemId ?? "").trim();
+    const itemId = extractMtopCellText(row.itemId, ["value", "text", "id"]);
     if (!/^\d{1,32}$/.test(itemId) || seen.has(itemId)) continue;
+    const itemDesc = asRecord(row.itemDesc);
     const info = asRecord(row.itemInfo);
     let imageUrl = "";
     for (const key of imageKeys) {
-      imageUrl = normalizeTmallMtopImageUrl(row[key]) || normalizeTmallMtopImageUrl(info[key]);
+      imageUrl = extractMtopImageUrlFromValue(row[key], true);
       if (imageUrl) break;
+    }
+    if (!imageUrl) {
+      for (const cKey of containerKeys) {
+        imageUrl = extractMtopImageUrlFromValue(row[cKey], false);
+        if (imageUrl) break;
+      }
     }
     if (!imageUrl) continue;
     seen.add(itemId);
-    const title = String(row.title ?? row.itemTitle ?? info.title ?? "").trim().slice(0, 200);
-    const priceText = String(row.price ?? row.reservePrice ?? info.price ?? "").trim().slice(0, 40);
+    const title = (
+      extractMtopCellText(row.title)
+      || extractMtopCellText(row.itemTitle)
+      || extractMtopCellText(itemDesc, ["title", "text", "desc", "value", "label"])
+      || extractMtopCellText(info, ["title", "text", "desc", "value", "label"])
+    ).slice(0, 200);
+    const rawPriceText = (
+      extractMtopCellText(row.price, ["value", "text", "min", "price"])
+      || extractMtopCellText(row.itemPrice, ["value", "text", "min", "price"])
+      || extractMtopCellText(row.reservePrice, ["value", "text", "min", "price"])
+      || extractMtopCellText(itemDesc.price, ["value", "text", "min", "price"])
+      || extractMtopCellText(info.price, ["value", "text", "min", "price"])
+    );
+    const priceText = rawPriceText.replace(/^[¥￥]\s*/, "").trim().slice(0, 40);
     const productUrl = `https://detail.tmall.com/item.htm?id=${itemId}`;
     output.push({ itemId, title, priceText, productUrl, imageUrl });
-    if (output.length >= 500) break;
+    if (output.length >= maxItems) break;
   }
   return output;
 }
@@ -420,69 +514,124 @@ export async function ingestTmallDirectPrimaryImages(options: {
   items: readonly TmallDirectPrimaryImageMeta[];
   request?: typeof fetch;
   imageRequest?: typeof fetch;
+  concurrency?: number;
+  maxItems?: number;
 }): Promise<TmallDirectPrimaryImageIngestResult> {
   const MAX_SINGLE_BYTES = 6 * 1024 * 1024;
   const MAX_TOTAL_BYTES = 64 * 1024 * 1024;
   const CHUNK_BYTES = 2 * 1024 * 1024;
+  const MAX_WARNING_SAMPLES = 20;
   const fetcher = options.request ?? fetch;
   const imgFetcher = options.imageRequest ?? fetch;
+  const maxItems = Math.max(1, Math.min(TMALL_MTOP_MAX_ITEMS, Math.trunc(options.maxItems ?? TMALL_MTOP_MAX_ITEMS)));
+  const concurrency = Math.max(1, Math.min(16, Math.trunc(options.concurrency ?? TMALL_PRIMARY_IMAGE_DEFAULT_CONCURRENCY)));
   if (options.items.length === 0) {
     return { status: "empty", totalItems: 0, uniqueImages: 0, dedupedCount: 0, skippedCount: 0 };
   }
-  const urlCache = new Map<string, { bytes: Uint8Array; extension: "jpg" | "png" | "webp"; sha256: string }>();
-  const shaCache = new Map<string, { bytes: Uint8Array; extension: "jpg" | "png" | "webp"; sha256: string }>();
-  const resolved: Array<{ meta: TmallDirectPrimaryImageMeta; bytes: Uint8Array; extension: "jpg" | "png" | "webp"; sha256: string }> = [];
-  let totalBytes = 0;
-  let skippedCount = 0;
+  const targetItems = options.items.slice(0, maxItems);
+  type DownloadedAsset =
+    | { ok: true; bytes: Uint8Array; extension: "jpg" | "png" | "webp"; sha256: string }
+    | { ok: false; reason: string };
+  const inflightByUrl = new Map<string, Promise<DownloadedAsset>>();
 
-  for (const meta of options.items.slice(0, 500)) {
-    const url = normalizeTmallMtopImageUrl(meta.imageUrl);
-    if (!url) {
-      skippedCount += 1;
-      continue;
-    }
-    try {
-      let cached = urlCache.get(url);
-      if (!cached) {
+  const fetchImageOnce = (url: string): Promise<DownloadedAsset> => {
+    const existing = inflightByUrl.get(url);
+    if (existing) return existing;
+    const promise = (async (): Promise<DownloadedAsset> => {
+      try {
         const resp = await imgFetcher(url, { redirect: "follow", signal: AbortSignal.timeout(15_000) });
         if (!resp.ok || !resp.body) {
-          skippedCount += 1;
-          continue;
+          return { ok: false, reason: `HTTP_${resp.status}` };
         }
         const declared = Number(resp.headers.get("content-length") ?? 0);
         if (Number.isFinite(declared) && declared > MAX_SINGLE_BYTES) {
-          skippedCount += 1;
-          continue;
+          return { ok: false, reason: `OVERSIZED_HEADER_${declared}` };
         }
         const buf = new Uint8Array(await resp.arrayBuffer());
         const fmt = detectImageFormat(buf);
         if (!fmt || buf.byteLength === 0 || buf.byteLength > MAX_SINGLE_BYTES) {
-          skippedCount += 1;
-          continue;
+          return { ok: false, reason: buf.byteLength > MAX_SINGLE_BYTES ? `OVERSIZED_BODY_${buf.byteLength}` : "INVALID_IMAGE_FORMAT" };
         }
         const sha256 = createHash("sha256").update(buf).digest("hex");
-        const deduped = shaCache.get(sha256);
-        if (deduped) {
-          cached = deduped;
-        } else {
-          if (totalBytes + buf.byteLength > MAX_TOTAL_BYTES) {
-            skippedCount += 1;
-            continue;
-          }
-          totalBytes += buf.byteLength;
-          cached = { bytes: buf, extension: fmt.extension, sha256 };
-          shaCache.set(sha256, cached);
-        }
-        urlCache.set(url, cached);
+        return { ok: true, bytes: buf, extension: fmt.extension, sha256 };
+      } catch (err) {
+        const msg = (err instanceof Error ? err.message : String(err)).replace(/\s+/g, " ").slice(0, 120);
+        return { ok: false, reason: `FETCH_ERROR:${msg}` };
       }
-      resolved.push({ meta, ...cached });
-    } catch {
+    })();
+    inflightByUrl.set(url, promise);
+    return promise;
+  };
+
+  const fetchedResults = new Array<{ meta: TmallDirectPrimaryImageMeta; asset: DownloadedAsset }>(targetItems.length);
+  let cursor = 0;
+  const workerCount = Math.min(concurrency, targetItems.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (true) {
+        const idx = cursor;
+        cursor += 1;
+        if (idx >= targetItems.length) break;
+        const meta = targetItems[idx]!;
+        const url = normalizeTmallMtopImageUrl(meta.imageUrl);
+        if (!url || isProductDetailHtmlUrl(url)) {
+          fetchedResults[idx] = { meta, asset: { ok: false, reason: "INVALID_IMAGE_URL" } };
+          continue;
+        }
+        const asset = await fetchImageOnce(url);
+        fetchedResults[idx] = { meta, asset };
+      }
+    }),
+  );
+
+  const shaCache = new Map<string, { bytes: Uint8Array; extension: "jpg" | "png" | "webp"; sha256: string }>();
+  const resolved: Array<{ meta: TmallDirectPrimaryImageMeta; bytes: Uint8Array; extension: "jpg" | "png" | "webp"; sha256: string }> = [];
+  const warnings: string[] = [];
+  let totalBytes = 0;
+  let skippedCount = Math.max(0, options.items.length - targetItems.length);
+  if (options.items.length > targetItems.length) {
+    warnings.push(`ITEMS_CAPPED:${options.items.length}->${targetItems.length}`);
+  }
+
+  for (const entry of fetchedResults) {
+    if (!entry.asset.ok) {
       skippedCount += 1;
+      if (warnings.length < MAX_WARNING_SAMPLES) {
+        warnings.push(`item=${entry.meta.itemId}:${entry.asset.reason}`);
+      }
+      continue;
     }
+    let cached = shaCache.get(entry.asset.sha256);
+    if (!cached) {
+      if (totalBytes + entry.asset.bytes.byteLength > MAX_TOTAL_BYTES) {
+        skippedCount += 1;
+        if (warnings.length < MAX_WARNING_SAMPLES) {
+          warnings.push(`item=${entry.meta.itemId}:TOTAL_BYTES_CAP_EXCEEDED`);
+        }
+        continue;
+      }
+      totalBytes += entry.asset.bytes.byteLength;
+      cached = { bytes: entry.asset.bytes, extension: entry.asset.extension, sha256: entry.asset.sha256 };
+      shaCache.set(entry.asset.sha256, cached);
+    }
+    resolved.push({ meta: entry.meta, ...cached });
+  }
+
+  if (skippedCount > 0) {
+    console.warn(
+      `[tmall-primary-images] shop=${options.shopName} snapshot=${options.snapshotDate} resolved=${resolved.length} skipped=${skippedCount} sample=${warnings.slice(0, 3).join("; ")}`,
+    );
   }
 
   if (resolved.length === 0) {
-    return { status: "skipped", totalItems: 0, uniqueImages: 0, dedupedCount: 0, skippedCount };
+    return {
+      status: "skipped",
+      totalItems: 0,
+      uniqueImages: 0,
+      dedupedCount: 0,
+      skippedCount,
+      ...(warnings.length > 0 ? { warnings } : {}),
+    };
   }
 
   const workbookBytes = buildTmallProductAssetsWorkbook({ shopName: options.shopName, entries: resolved });
@@ -551,6 +700,7 @@ export async function ingestTmallDirectPrimaryImages(options: {
     uniqueImages: shaCache.size,
     dedupedCount: resolved.length - shaCache.size,
     skippedCount,
+    ...(warnings.length > 0 ? { warnings } : {}),
   };
 }
 
@@ -1192,14 +1342,31 @@ export async function runTmallDirectProductMasterStage(options: {
       request: options.request,
     });
     if (listed.primaryImages.length > 0) {
-      await ingestTmallDirectPrimaryImages({
-        baseUrl,
-        shopName: store.shopName,
-        snapshotDate,
-        items: listed.primaryImages,
-        request: options.request,
-        imageRequest: options.downloadRequest,
-      }).catch(() => undefined);
+      try {
+        const imgRes = await ingestTmallDirectPrimaryImages({
+          baseUrl,
+          shopName: store.shopName,
+          snapshotDate,
+          items: listed.primaryImages,
+          request: options.request,
+          imageRequest: options.downloadRequest,
+        });
+        audit.primaryImageIngest = {
+          status: imgRes.status,
+          totalItems: imgRes.totalItems,
+          skippedCount: imgRes.skippedCount,
+          ...(imgRes.warnings?.length ? { warning: imgRes.warnings.slice(0, 3).join("; ") } : {}),
+        };
+      } catch (imgErr) {
+        const warningMsg = (imgErr instanceof Error ? imgErr.message : String(imgErr)).replace(/\s+/g, " ").slice(0, 300);
+        console.warn(`[tmall-primary-images] ingest failed shop=${store.shopName} snapshot=${snapshotDate} error=${warningMsg}`);
+        audit.primaryImageIngest = {
+          status: "failed",
+          totalItems: 0,
+          skippedCount: listed.primaryImages.length,
+          warning: warningMsg,
+        };
+      }
     }
     audit.importResult = imported;
     audit.stage = "completed";

@@ -8,6 +8,7 @@ import {
   WORKFLOW_AUTOIMPORT_PAUSE_TRIAL_TODAY_PATH,
   WORKFLOW_AUTOIMPORT_REPORT_PATH,
   WORKFLOW_AUTOIMPORT_REQUEUE_PATH,
+  WORKFLOW_AUTOIMPORT_RESUME_TRIAL_TODAY_PATH,
   WORKFLOW_AUTOIMPORT_TRIAL_STATE_PATH,
 } from "@/lib/django/workflow-service";
 import { PublicApiError, safeApiErrorResponse } from "@/lib/http/api-error";
@@ -41,6 +42,7 @@ const ACTIONS = {
   report: WORKFLOW_AUTOIMPORT_REPORT_PATH,
   requeue: WORKFLOW_AUTOIMPORT_REQUEUE_PATH,
   "pause-trial-today": WORKFLOW_AUTOIMPORT_PAUSE_TRIAL_TODAY_PATH,
+  "resume-trial-today": WORKFLOW_AUTOIMPORT_RESUME_TRIAL_TODAY_PATH,
 } as const;
 type Action = keyof typeof ACTIONS;
 

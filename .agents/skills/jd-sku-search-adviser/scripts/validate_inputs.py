@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Read-only JD single-SKU parquet checks. Run with python -I; stdout is UTF-8 JSON.
+"""Read-only JD single-SKU JSON/CSV checks. Run with python -I; stdout is UTF-8 JSON.
 
-Requires pandas and a parquet engine (usually pyarrow); installs nothing.
+Requires pandas only (reads .json / .jsonl / .csv / .tsv without external columnar binaries); installs nothing.
 Only explicit additive whitelists are summed. No bids, budgets, or API writes.
 """
 from __future__ import annotations
@@ -110,13 +110,35 @@ def require_text(df, columns, label):
             raise InputError("missing_dimension", f"{label}.{column} 须为非空文本；不自动补零或改写 '-' ")
 
 
+SUPPORTED_INPUT_SUFFIXES = (".json", ".jsonl", ".csv", ".tsv")
+
+
+def _load_tabular_file(path: Path) -> pd.DataFrame:
+    suffix = path.suffix.lower()
+    if suffix == ".csv":
+        return pd.read_csv(path, dtype={"sku": "object", "follow_sku_id": "object", "smart_sku_id": "object", "plan_id": "object"}, keep_default_na=True)
+    if suffix == ".tsv":
+        return pd.read_csv(path, sep="\t", dtype={"sku": "object", "follow_sku_id": "object", "smart_sku_id": "object", "plan_id": "object"}, keep_default_na=True)
+    if suffix == ".jsonl":
+        rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        return pd.DataFrame(rows)
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if isinstance(raw, dict) and isinstance(raw.get("rows"), list):
+        raw = raw["rows"]
+    elif isinstance(raw, dict) and isinstance(raw.get("items"), list):
+        raw = raw["items"]
+    if not isinstance(raw, list):
+        raise ValueError("JSON root must be a list of row objects or {'rows': [...]}")
+    return pd.DataFrame(raw)
+
+
 def read_frame(path, label, required):
-    if not path.is_file() or path.suffix.lower() != ".parquet":
-        raise InputError("input_file", f"{label} 必须为存在的 parquet 文件", file=str(path))
+    if not path.is_file() or path.suffix.lower() not in SUPPORTED_INPUT_SUFFIXES:
+        raise InputError("input_file", f"{label} 必须为存在的 JSON/CSV 文件（支持 {', '.join(SUPPORTED_INPUT_SUFFIXES)}）", file=str(path))
     try:
-        frame = pd.read_parquet(path)
+        frame = _load_tabular_file(path)
     except Exception as exc:
-        raise InputError("parquet_read", f"{label} 读取失败：{type(exc).__name__}，请检查文件与 parquet 引擎") from exc
+        raise InputError("table_read", f"{label} 读取失败：{type(exc).__name__}，请检查 JSON/CSV 文件格式") from exc
     if frame.empty:
         raise InputError("empty_table", f"{label} 为空表；先核参数、权限和导入，不以 0 继续分析")
     if not frame.columns.is_unique:
@@ -391,8 +413,8 @@ def run(args):
 
 def main():
     parser = JSONArgumentParser(description=__doc__)
-    parser.add_argument("--natural", required=True, help="完整商品词排名 parquet")
-    parser.add_argument("--paid", required=True, help="完整付费搜索词 parquet")
+    parser.add_argument("--natural", required=True, help="完整商品词排名 JSON/CSV")
+    parser.add_argument("--paid", required=True, help="完整付费搜索词 JSON/CSV")
     parser.add_argument("--sku", required=True, help="单一京东 SKU")
     parser.add_argument("--shop", required=True, help="单一店铺完整名，精确比较")
     parser.add_argument("--date-from", help="YYYY-MM-DD；须与 --date-to 成对")

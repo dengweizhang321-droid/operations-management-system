@@ -140,8 +140,20 @@ def build_django_env(process_role: str) -> dict[str, str]:
         env["TERUISI_DJANGO_AI_AUTHORITY_EPOCH"] = epoch
         env["TERUISI_DJANGO_AI_CUTOVER_ID"] = cutover
         env["TERUISI_DJANGO_AI_EDGE_BASE_URL"] = "http://127.0.0.1:3000"
+        env["TERUISI_DJANGO_SALES_READER_BASE_URL"] = "http://127.0.0.1:8001"
+        env["TERUISI_DJANGO_NETSHOP_READER_BASE_URL"] = "http://127.0.0.1:8021"
+        env["TERUISI_DJANGO_MARKET_READER_BASE_URL"] = "http://127.0.0.1:8031"
+        env["TERUISI_DJANGO_INVENTORY_READER_BASE_URL"] = "http://127.0.0.1:8051"
         env["TERUISI_DJANGO_WORKFLOW_READER_BASE_URL"] = "http://127.0.0.1:8061"
+        env["TERUISI_DJANGO_CUSTOMER_SERVICE_READER_BASE_URL"] = "http://127.0.0.1:8071"
+        env["TERUISI_DJANGO_ERP_REFERENCE_READER_BASE_URL"] = "http://127.0.0.1:8091"
         env["TERUISI_DJANGO_WORKFLOW_WRITER_BASE_URL"] = "http://127.0.0.1:8062"
+        env["TERUISI_DJANGO_FINANCE_WRITER_BASE_URL"] = "http://127.0.0.1:8012"
+        env["TERUISI_DJANGO_INVENTORY_WRITER_BASE_URL"] = "http://127.0.0.1:8052"
+        env["TERUISI_DJANGO_NETSHOP_WRITER_BASE_URL"] = "http://127.0.0.1:8022"
+        for fin_key in ("TERUISI_FINANCE_DRIVE_FOLDER_ID", "TERUISI_FINANCE_DRIVE_QUERY"):
+            if dev_vars.get(fin_key):
+                env[fin_key] = dev_vars[fin_key]
         env["TERUISI_DINGTALK_CONFIG_PATH"] = str(DINGTALK_CONFIG_PATH)
         env["AI_SECRET_ENCRYPTION_KEY"] = ai_encryption_key
         dws_secret_path = PG_ROOT / "dws_bridge.secret"
@@ -165,6 +177,14 @@ def build_django_env(process_role: str) -> dict[str, str]:
         env["TERUISI_DJANGO_WORKFLOW_CUTOVER_ID"] = wf_cutover
         env["TERUISI_DJANGO_WORKFLOW_OPERATIONS_AUTHORITY_EPOCH"] = op_epoch
         env["TERUISI_DJANGO_WORKFLOW_OPERATIONS_CUTOVER_ID"] = op_cutover
+        env["TERUISI_DJANGO_SALES_READER_BASE_URL"] = "http://127.0.0.1:8001"
+        env["TERUISI_DJANGO_FINANCE_READER_BASE_URL"] = "http://127.0.0.1:8011"
+        env["TERUISI_DJANGO_NETSHOP_READER_BASE_URL"] = "http://127.0.0.1:8021"
+        env["TERUISI_DJANGO_MARKET_READER_BASE_URL"] = "http://127.0.0.1:8031"
+        env["TERUISI_DJANGO_PRODUCTS_READER_BASE_URL"] = "http://127.0.0.1:8041"
+        env["TERUISI_DJANGO_INVENTORY_READER_BASE_URL"] = "http://127.0.0.1:8051"
+        env["TERUISI_DJANGO_CUSTOMER_SERVICE_READER_BASE_URL"] = "http://127.0.0.1:8071"
+        env["TERUISI_DJANGO_ERP_REFERENCE_READER_BASE_URL"] = "http://127.0.0.1:8091"
     return env
 
 

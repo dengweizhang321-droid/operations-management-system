@@ -394,3 +394,43 @@ class CustomerServiceInsightsTests(TestCase):
         self.assertIn("customer_service_agent_groups", sql_text)
         self.assertIn("customer_service_customer_exclusions", sql_text)
         self.assertIn("teruisi_customer_service_reader", sql_text)
+
+    @patch.dict("os.environ", {"TERUISI_DJANGO_INTERNAL_SECRET": TEST_SECRET})
+    def test_redos_welcome_patterns_rejected_and_stale_collection_notice(self) -> None:
+        from customer_service.errors import CustomerServiceApiError
+        from customer_service.metrics_insights import _validate_safe_welcome_pattern
+
+        for dangerous in (r"(a+)+$", r"(.*a)*", r"(a|aa)+", r"a\1", r"(?=abc)"):
+            with self.subTest(pattern=dangerous):
+                with self.assertRaises(CustomerServiceApiError):
+                    _validate_safe_welcome_pattern(dangerous)
+                body = json.dumps(
+                    {
+                        "shopName": "ReDoS测试店",
+                        "welcomeStripPatterns": [dangerous],
+                    },
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                ).encode("utf-8")
+                resp = self.client.put(
+                    "/api/customer-service/settings",
+                    data=body,
+                    content_type="application/json; charset=utf-8",
+                    headers=signed_headers(
+                        "/api/customer-service/settings",
+                        method="PUT",
+                        body=body,
+                        request_id=f"redos-{abs(hash(dangerous))}",
+                    ),
+                )
+                self.assertEqual(resp.status_code, 400, resp.content)
+
+        # Safe literal prefix passes
+        self.assertEqual(_validate_safe_welcome_pattern("^亲爱的，欢迎光临"), "^亲爱的，欢迎光临")
+
+        # Only old historical conversations exist -> default weekly digest reports noNewConversations instead of anchoring to old date
+        _make_conv(key="old-only-1", shop_name="停采测试店", consulted_at="2025-01-10 10:00:00")
+        insights = build_weekly_slow_and_unconverted_insights(shop_name="停采测试店")
+        self.assertTrue(insights["noNewConversations"])
+        self.assertEqual(insights["summary"]["sessions"], 0)
+        self.assertIn("近 7 天无新导入客服会话，暂不播报历史旧数据", insights["markdown"])

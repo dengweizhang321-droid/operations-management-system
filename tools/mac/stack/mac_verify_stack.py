@@ -228,6 +228,35 @@ def pid_alive(pid: int) -> bool:
         return False
 
 
+def _valid_dingtalk_profile(cfg_path: Path) -> str | None:
+    if not cfg_path.is_file() or cfg_path.is_symlink():
+        return None
+    try:
+        if cfg_path.stat().st_size > 32768:
+            return None
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(cfg, dict):
+        return None
+    corp = cfg.get("corpId")
+    profile = cfg.get("profile")
+    if (
+        not isinstance(profile, str)
+        or not profile
+        or profile.count(":") != 1
+        or profile.startswith("-")
+        or any(ch.isspace() for ch in profile)
+    ):
+        return None
+    p_corp, p_user = profile.split(":", 1)
+    if not p_corp or not p_user:
+        return None
+    if isinstance(corp, str) and corp and p_corp != corp:
+        return None
+    return profile
+
+
 def stack_context() -> dict:
     dev_vars = parse_dev_vars()
     internal_secret = dev_vars.get("TERUISI_DJANGO_INTERNAL_SECRET", "")
@@ -237,6 +266,7 @@ def stack_context() -> dict:
     return {"internal_secret": internal_secret, "ai_encryption_key": ai_encryption_key,
             "django_secret": ensure_django_secret_key(),
             "dws_bridge_secret": ensure_dws_bridge_secret(),
+            "dev_vars": dev_vars,
             "role_passwords": json.loads(ROLES_SECRET_PATH.read_text(encoding="utf-8")),
             "authorities": load_authorities()}
 
@@ -389,26 +419,93 @@ def build_service_env(service: tuple, ctx: dict, application_name: str | None = 
         env["TERUISI_MAC_SUPPORT_DIR"] = str(LAYOUT.support_dir)
         if os.getenv(stack_layout.CONFIG_ENV):
             env[stack_layout.CONFIG_ENV] = os.environ[stack_layout.CONFIG_ENV]
+    dws_bridge_secret = ctx.get("dws_bridge_secret", "")
+    dev_vars = ctx.get("dev_vars") or {}
     if process_role == "inventory_writer":
         # 仅库存写服务开放钉钉备货表同步与备货群消息；其他服务仍保持外部发送关闭。
         env["TERUISI_DWS_NODE_PATH"] = str(NODE_BIN)
         env["TERUISI_DWS_SCRIPT_PATH"] = str(DWS_SCRIPT)
+        env["TERUISI_DJANGO_SALES_READER_BASE_URL"] = "http://127.0.0.1:8001"
+        env["TERUISI_DJANGO_NETSHOP_READER_BASE_URL"] = "http://127.0.0.1:8021"
+        env["TERUISI_DJANGO_PRODUCTS_READER_BASE_URL"] = "http://127.0.0.1:8041"
+        env["TERUISI_DJANGO_INVENTORY_READER_BASE_URL"] = "http://127.0.0.1:8051"
+        env["TERUISI_DJANGO_CUSTOMER_SERVICE_READER_BASE_URL"] = "http://127.0.0.1:8071"
+        env["TERUISI_DJANGO_ERP_REFERENCE_READER_BASE_URL"] = "http://127.0.0.1:8091"
+    if process_role == "finance_writer":
+        env["TERUISI_DWS_BRIDGE_URL"] = f"http://127.0.0.1:{DWS_BRIDGE_PORT}"
+        env["TERUISI_DWS_BRIDGE_SECRET"] = dws_bridge_secret
+        env["TERUISI_DJANGO_PRODUCTS_WRITER_BASE_URL"] = "http://127.0.0.1:8042"
+        env["TERUISI_DJANGO_SALES_READER_BASE_URL"] = "http://127.0.0.1:8001"
+        env["TERUISI_DJANGO_NETSHOP_READER_BASE_URL"] = "http://127.0.0.1:8021"
+        env["TERUISI_DJANGO_INVENTORY_READER_BASE_URL"] = "http://127.0.0.1:8051"
+        env["TERUISI_DJANGO_CUSTOMER_SERVICE_READER_BASE_URL"] = "http://127.0.0.1:8071"
+        env["TERUISI_DJANGO_ERP_REFERENCE_READER_BASE_URL"] = "http://127.0.0.1:8091"
+        for fin_key in ("TERUISI_FINANCE_DRIVE_FOLDER_ID", "TERUISI_FINANCE_DRIVE_QUERY"):
+            if dev_vars.get(fin_key):
+                env[fin_key] = dev_vars[fin_key]
+    if process_role == "netshop_writer":
+        env["TERUISI_DWS_BRIDGE_URL"] = f"http://127.0.0.1:{DWS_BRIDGE_PORT}"
+        env["TERUISI_DWS_BRIDGE_SECRET"] = dws_bridge_secret
+        env["TERUISI_DJANGO_SALES_READER_BASE_URL"] = "http://127.0.0.1:8001"
+        env["TERUISI_DJANGO_FINANCE_READER_BASE_URL"] = "http://127.0.0.1:8011"
+        env["TERUISI_DJANGO_NETSHOP_READER_BASE_URL"] = "http://127.0.0.1:8021"
+        env["TERUISI_DJANGO_MARKET_READER_BASE_URL"] = "http://127.0.0.1:8031"
+        env["TERUISI_DJANGO_INVENTORY_READER_BASE_URL"] = "http://127.0.0.1:8051"
+        env["TERUISI_DJANGO_WORKFLOW_READER_BASE_URL"] = "http://127.0.0.1:8061"
+        env["TERUISI_DJANGO_CUSTOMER_SERVICE_READER_BASE_URL"] = "http://127.0.0.1:8071"
+        env["TERUISI_DJANGO_ERP_REFERENCE_READER_BASE_URL"] = "http://127.0.0.1:8091"
+        dws_profile = _valid_dingtalk_profile(PG_ROOT / "dingtalk-ask.json")
+        if dws_profile:
+            env["TERUISI_DWS_PROFILE"] = dws_profile
+            env["TERUISI_WEEKLY_DWS_PROFILE"] = dws_profile
+        for jzt_key in (
+            "TERUISI_JZT_APP_KEY",
+            "TERUISI_JZT_APP_SECRET",
+            "TERUISI_JZT_ACCESS_TOKEN",
+            "TERUISI_JZT_OAUTH_TOKENS_JSON",
+        ):
+            if dev_vars.get(jzt_key):
+                env[jzt_key] = dev_vars[jzt_key]
+    if process_role == "workflow_writer":
+        env["TERUISI_DJANGO_SALES_READER_BASE_URL"] = "http://127.0.0.1:8001"
+        env["TERUISI_DJANGO_FINANCE_READER_BASE_URL"] = "http://127.0.0.1:8011"
+        env["TERUISI_DJANGO_NETSHOP_READER_BASE_URL"] = "http://127.0.0.1:8021"
+        env["TERUISI_DJANGO_MARKET_READER_BASE_URL"] = "http://127.0.0.1:8031"
+        env["TERUISI_DJANGO_PRODUCTS_READER_BASE_URL"] = "http://127.0.0.1:8041"
+        env["TERUISI_DJANGO_INVENTORY_READER_BASE_URL"] = "http://127.0.0.1:8051"
+        env["TERUISI_DJANGO_CUSTOMER_SERVICE_READER_BASE_URL"] = "http://127.0.0.1:8071"
+        env["TERUISI_DJANGO_ERP_REFERENCE_READER_BASE_URL"] = "http://127.0.0.1:8091"
     if process_role in {"netshop_reader", "bi_reader"}:
         env["TERUISI_DJANGO_SALES_READER_BASE_URL"] = "http://127.0.0.1:8001"
         env["TERUISI_DJANGO_FINANCE_READER_BASE_URL"] = "http://127.0.0.1:8011"
         env["TERUISI_DJANGO_WORKFLOW_READER_BASE_URL"] = "http://127.0.0.1:8061"
+    if process_role == "netshop_reader":
+        env["TERUISI_DJANGO_CUSTOMER_SERVICE_READER_BASE_URL"] = "http://127.0.0.1:8071"
+        env["TERUISI_DJANGO_ERP_REFERENCE_READER_BASE_URL"] = "http://127.0.0.1:8091"
     if process_role == "bi_reader":
         env["TERUISI_DJANGO_INVENTORY_READER_BASE_URL"] = "http://127.0.0.1:8051"
         env["TERUISI_DJANGO_NETSHOP_READER_BASE_URL"] = "http://127.0.0.1:8021"
     if process_role in {"ai_reader", "ai_writer"}:
         env["TERUISI_MAC_RUNTIME"] = str(RUNTIME_DIR)
         env["TERUISI_DJANGO_AI_EDGE_BASE_URL"] = f"http://127.0.0.1:{FRONTEND_PORT}"
+        env["TERUISI_DJANGO_SALES_READER_BASE_URL"] = "http://127.0.0.1:8001"
+        env["TERUISI_DJANGO_NETSHOP_READER_BASE_URL"] = "http://127.0.0.1:8021"
+        env["TERUISI_DJANGO_MARKET_READER_BASE_URL"] = "http://127.0.0.1:8031"
+        env["TERUISI_DJANGO_INVENTORY_READER_BASE_URL"] = "http://127.0.0.1:8051"
         env["TERUISI_DJANGO_WORKFLOW_READER_BASE_URL"] = "http://127.0.0.1:8061"
+        env["TERUISI_DJANGO_CUSTOMER_SERVICE_READER_BASE_URL"] = "http://127.0.0.1:8071"
+        env["TERUISI_DJANGO_ERP_REFERENCE_READER_BASE_URL"] = "http://127.0.0.1:8091"
         env["AI_SECRET_ENCRYPTION_KEY"] = ai_encryption_key if process_role == "ai_writer" else ""
         env["TERUISI_DWS_BRIDGE_URL"] = f"http://127.0.0.1:{DWS_BRIDGE_PORT}"
-        env["TERUISI_DWS_BRIDGE_SECRET"] = ctx["dws_bridge_secret"]
+        env["TERUISI_DWS_BRIDGE_SECRET"] = dws_bridge_secret
         if process_role == "ai_writer":
             env["TERUISI_DJANGO_WORKFLOW_WRITER_BASE_URL"] = "http://127.0.0.1:8062"
+            env["TERUISI_DJANGO_FINANCE_WRITER_BASE_URL"] = "http://127.0.0.1:8012"
+            env["TERUISI_DJANGO_INVENTORY_WRITER_BASE_URL"] = "http://127.0.0.1:8052"
+            env["TERUISI_DJANGO_NETSHOP_WRITER_BASE_URL"] = "http://127.0.0.1:8022"
+            for fin_key in ("TERUISI_FINANCE_DRIVE_FOLDER_ID", "TERUISI_FINANCE_DRIVE_QUERY"):
+                if dev_vars.get(fin_key):
+                    env[fin_key] = dev_vars[fin_key]
             dt_cfg = PG_ROOT / "dingtalk-ask.json"
             dt_creds = PG_ROOT / "dingtalk-bot.mac.json"
             if dt_cfg.is_file():
@@ -548,8 +645,11 @@ def ensure_dws_bridge(records: dict, ctx: dict) -> None:
         "PYTHONDONTWRITEBYTECODE": "1",
         "PYTHONUTF8": "1",
         "TERUISI_DWS_BRIDGE_PORT": str(DWS_BRIDGE_PORT),
-        "TERUISI_DWS_BRIDGE_SECRET": ctx["dws_bridge_secret"],
+        "TERUISI_DWS_BRIDGE_SECRET": ctx.get("dws_bridge_secret", ""),
     }
+    dws_profile = _valid_dingtalk_profile(PG_ROOT / "dingtalk-ask.json")
+    if dws_profile:
+        bridge_env["TERUISI_DWS_PROFILE"] = dws_profile
     out_path = LOGS_DIR / "dws.bridge.stdout.log"
     err_path = LOGS_DIR / "dws.bridge.stderr.log"
     with out_path.open("ab") as out_f, err_path.open("ab") as err_f:
@@ -726,9 +826,18 @@ def stop_ai_worker_only() -> None:
         print(f"停止 Pi worker / 预览校验进程时出现提示：{type(exc).__name__}: {exc}", flush=True)
 
 
+def restart_dws_bridge_only() -> None:
+    """Restart the 5792 host DWS loopback bridge without bouncing Django services."""
+    LOGS_DIR.mkdir(parents=True, exist_ok=True)
+    records = load_pids()
+    stop_dws_bridge(records)
+    save_pids(records)
+    ensure_dws_bridge(records, stack_context())
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=("start", "stop", "status", "ai-ensure", "ai-stop-worker", "manage"))
+    parser.add_argument("action", choices=("start", "stop", "status", "ai-ensure", "ai-stop-worker", "dws-restart", "manage"))
     parser.add_argument("--with-postgres", action="store_true")
     args, extra = parser.parse_known_args()
     LAYOUT.require_running_copy()
@@ -740,6 +849,9 @@ def main() -> None:
         raise SystemExit(0 if ensure_ai_runtime(stack_context(), light=True) else 1)
     if args.action == "ai-stop-worker":
         stop_ai_worker_only()
+        return
+    if args.action == "dws-restart":
+        restart_dws_bridge_only()
         return
     if args.action == "start":
         start_stack()

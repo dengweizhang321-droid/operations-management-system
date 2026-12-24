@@ -6,13 +6,14 @@ import json
 import uuid
 from unittest.mock import patch
 
-from django.test import SimpleTestCase, TestCase
+from django.test import SimpleTestCase, TestCase, override_settings
 from django.utils import timezone
 
+from erp_reference.models import ErpProductMaster
 from inventory import bulk_hold, plans, selfop_restock_gates
 from inventory.errors import InventoryApiError
 from inventory.jd_logistics import SELF_OPERATED_KIND
-from inventory.jd_logistics_models import JdLogisticsBatch, JdLogisticsDepartment
+from inventory.jd_logistics_models import JdLogisticsBatch, JdLogisticsDepartment, JdLogisticsFact
 from inventory.models import (
     InventoryAgeLine,
     InventoryBulkHold,
@@ -712,3 +713,449 @@ class SummaryAndDispatchConfirmTests(TestCase):
         self.assertEqual(len(group_gw.sends), 2)
         self.assertEqual(ReplenishmentGroupDelivery.objects.filter(status="delivered").count(), 2)
         self.assertNotEqual(chunks_live[0]["previewToken"], chunks_live[1]["previewToken"])
+
+    def test_tmall_warehouse_disabled_not_required_unlocks_three_warehouse_check(self) -> None:
+        # Seed ONLY own_stock (today) and jd_warehouse (yesterday), with ZERO TmallWarehouseBatch rows!
+        InventoryImportBatch.objects.create(
+            id=f"own-only-{uuid.uuid4().hex[:8]}",
+            dataset="stock",
+            source="test",
+            file_name="own.xlsx",
+            file_size_bytes=100,
+            file_hash=uuid.uuid4().hex * 2,
+            raw_file_hash=uuid.uuid4().hex * 2,
+            content_hash=uuid.uuid4().hex * 2,
+            scope_key="own-scope",
+            sheet_name="库存",
+            snapshot_date=self.today,
+            status="completed",
+            completed_at=timezone.now(),
+        )
+        dept, _ = JdLogisticsDepartment.objects.get_or_create(
+            id="selfop_fssmst",
+            defaults={"name": "志高商用自营", "business_unit_code": "selfop_fssmst", "updated_by": "test@example.invalid"},
+        )
+        JdLogisticsBatch.objects.create(
+            id=uuid.uuid4().hex,
+            department=dept,
+            source_kind=SELF_OPERATED_KIND,
+            range_start=self.today - timedelta(days=1),
+            range_end=self.today,
+            raw_file_hash="c" * 64,
+            content_hash="d" * 64,
+            file_name="selfop.xlsx",
+            row_count=1,
+            status="imported",
+            scope_revision=1,
+            origin="manual",
+            actor="test@example.invalid",
+        )
+        self.assertEqual(TmallWarehouseBatch.objects.count(), 0)
+
+        # In backend/workflow/autoimport_rules.json, tmall-warehouse-daily.enabled is False
+        with patch("inventory.plans._is_autoimport_rule_enabled", return_value=False):
+            fresh_disabled = plans.verify_three_warehouse_snapshots_fresh(self.today)
+        self.assertTrue(fresh_disabled["fresh"])
+        self.assertEqual(fresh_disabled["staleWarehouses"], [])
+        self.assertEqual(fresh_disabled["snapshots"]["tmall_warehouse"]["status"], "disabled_not_required")
+        self.assertFalse(fresh_disabled["snapshots"]["tmall_warehouse"]["required"])
+
+        # When tmall-warehouse-daily IS enabled, missing Tmall snapshot must still fail closed!
+        with patch("inventory.plans._is_autoimport_rule_enabled", return_value=True):
+            fresh_enabled = plans.verify_three_warehouse_snapshots_fresh(self.today)
+        self.assertFalse(fresh_enabled["fresh"])
+        self.assertEqual(fresh_enabled["staleWarehouses"], ["tmall_warehouse"])
+
+    def test_gap_vs_cap_distinction_missing_windows_none_and_14d_zero_sales_lock(self) -> None:
+        dept, _ = JdLogisticsDepartment.objects.get_or_create(
+            id="selfop_gap_test",
+            defaults={"name": "志高商用自营", "business_unit_code": "selfop_gap_test", "updated_by": "test@example.invalid"},
+        )
+        batch = JdLogisticsBatch.objects.create(
+            id=uuid.uuid4().hex,
+            department=dept,
+            source_kind=SELF_OPERATED_KIND,
+            range_start=self.today,
+            range_end=self.today,
+            raw_file_hash="e" * 64,
+            content_hash="f" * 64,
+            file_name="selfop-gap.xlsx",
+            row_count=3,
+            status="imported",
+            scope_revision=1,
+            origin="manual",
+            actor="test@example.invalid",
+        )
+        # 1) 38 days sufficient stock + missing 14d/28d columns (omitted from fact.data!)
+        JdLogisticsFact.objects.create(
+            id="fact-gap-1",
+            batch=batch,
+            department=dept,
+            source_kind=SELF_OPERATED_KIND,
+            warehouse_code="wh1",
+            warehouse_key="wh1:广州仓",
+            goods_code="10008801",
+            row_hash="1" * 64,
+            occurrence=1,
+            business_date=self.today,
+            data={
+                "goodsCode": "10008801",
+                "goodsName": "库存充足38天机型",
+                "availableQuantity": 38,
+                "purchaseInTransitQuantity": 0,
+                "outbound7dQuantity": 7,
+                "outbound30dQuantity": 30,
+                # outbound14dQuantity & outbound28dQuantity intentionally absent!
+            },
+        )
+        # 2) Recent 14d zero sales (7d=0, 14d=0, 30d=30, stock=2) -> must NOT replenish!
+        JdLogisticsFact.objects.create(
+            id="fact-gap-2",
+            batch=batch,
+            department=dept,
+            source_kind=SELF_OPERATED_KIND,
+            warehouse_code="wh1",
+            warehouse_key="wh1:广州仓",
+            goods_code="10008802",
+            row_hash="2" * 64,
+            occurrence=1,
+            business_date=self.today,
+            data={
+                "goodsCode": "10008802",
+                "goodsName": "连续14天零动销滞销品",
+                "availableQuantity": 2,
+                "purchaseInTransitQuantity": 0,
+                "outbound7dQuantity": 0,
+                "outbound14dQuantity": 0,
+                "outbound28dQuantity": 15,
+                "outbound30dQuantity": 30,
+            },
+        )
+        # 3) Genuine shortage smaller than 4-gate ceiling (stock=10, 1/day -> 30d gap=20 < cap=34)
+        JdLogisticsFact.objects.create(
+            id="fact-gap-3",
+            batch=batch,
+            department=dept,
+            source_kind=SELF_OPERATED_KIND,
+            warehouse_code="wh1",
+            warehouse_key="wh1:广州仓",
+            goods_code="10008803",
+            row_hash="3" * 64,
+            occurrence=1,
+            business_date=self.today,
+            data={
+                "goodsCode": "10008803",
+                "goodsName": "真实缺口20件机型",
+                "availableQuantity": 10,
+                "purchaseInTransitQuantity": 0,
+                "outbound7dQuantity": 7,
+                "outbound14dQuantity": 14,
+                "outbound28dQuantity": 28,
+                "outbound30dQuantity": 30,
+            },
+        )
+
+        loaded = selfop_restock_gates.load_latest_selfop_sku_inputs()
+        by_loaded = {r["skuCode"]: r for r in loaded}
+        # Missing 14d/28d remain None (never initialized to 0!)
+        self.assertIsNone(by_loaded["10008801"]["outbound14dQuantity"])
+        self.assertIsNone(by_loaded["10008801"]["outbound28dQuantity"])
+        self.assertEqual(by_loaded["10008801"]["missingWindows"], ["14d", "28d"])
+        self.assertEqual(by_loaded["10008801"]["gapQuantity"], 0)
+        self.assertEqual(by_loaded["10008801"]["requestedQuantity"], 0)
+
+        eval_res = selfop_restock_gates.evaluate_selfop_restock(loaded, held_skus=set())
+        by_eval = {r["skuCode"]: r for r in eval_res["items"]}
+
+        # 10008801: 4-window avg is 1.0 (across 7d & 30d only, NOT diluted to 0.5 by /4!),
+        # cap is positive (6), yet plannedQuantity MUST be 0 because stock (38) covers 30d cycle!
+        self.assertAlmostEqual(by_eval["10008801"]["gates"]["fourWindowAvgDaily"], 1.0, places=6)
+        self.assertGreater(by_eval["10008801"]["capQuantity"], 0)
+        self.assertEqual(by_eval["10008801"]["plannedQuantity"], 0)
+        self.assertEqual(by_eval["10008801"]["decision"], "sufficient_stock")
+
+        # 10008802: 14d zero sales locked to 0 despite positive 30d outbound!
+        self.assertGreater(by_eval["10008802"]["gapQuantity"], 0)
+        self.assertEqual(by_eval["10008802"]["plannedQuantity"], 0)
+        self.assertTrue(by_eval["10008802"]["recent14dZeroSales"])
+        self.assertEqual(by_eval["10008802"]["decision"], "recent_14d_zero_sales")
+
+        # 10008803: plannedQuantity equals genuine shortage gap (20), NOT inflated to 45d cap (34)!
+        self.assertEqual(by_eval["10008803"]["requestedQuantity"], 20)
+        self.assertEqual(by_eval["10008803"]["capQuantity"], 34)
+        self.assertEqual(by_eval["10008803"]["plannedQuantity"], 20)
+        self.assertEqual(by_eval["10008803"]["decision"], "full")
+
+    @override_settings(
+        DJANGO_PROCESS_ROLE="inventory_writer",
+        INVENTORY_WRITE_AUTHORITY_EPOCH="11111111-1111-4111-8111-111111111111",
+        INVENTORY_WRITE_CUTOVER_ID="inventory-m7-test-cutover",
+    )
+    @patch.dict("os.environ", {"TERUISI_DJANGO_INTERNAL_SECRET": TEST_SECRET})
+    def test_inventory_writer_resolves_jd_sku_via_hmac_http_and_isolates_unmapped_or_missing_buyer(self) -> None:
+        _seed_three_snapshots(own_day=self.today, tmall_day=self.today, jd_day=self.today)
+        dept = JdLogisticsDepartment.objects.get(id="selfop_fssmst")
+        batch = JdLogisticsBatch.objects.filter(department=dept, source_kind=SELF_OPERATED_KIND).first()
+        assert batch is not None
+
+        ErpProductMaster.objects.create(
+            product_code="ERP-MAPPED-1",
+            product_name="志高商用制冰机100P",
+            brand="志高",
+            category="制冰机",
+            supplier="百轮",
+            source_row_number=1,
+            last_import_batch_id="erp-b-1",
+            created_at=self.today.isoformat(),
+            updated_at=self.today.isoformat(),
+        )
+        ReplenishmentPlanItem.objects.create(
+            id="hist-plan-1",
+            source_batch_id="hist-b1",
+            product_code="ERP-MAPPED-1",
+            product_name="志高商用制冰机100P",
+            brand="志高",
+            category="制冰机",
+            supplier="百轮",
+            warehouse="京东自营仓",
+            buyer="梁家明",
+            operator_name="胡博",
+            department="志高项目组",
+            order_date=self.today - timedelta(days=20),
+            current_stock_quantity=5,
+            suggested_quantity=10,
+            planned_quantity=10,
+            status="confirmed",
+            created_by="admin@example.test",
+        )
+        ErpProductMaster.objects.create(
+            product_code="ERP-NOBUYER-2",
+            product_name="缺少采购员主档机型",
+            brand="志高",
+            category="开水器",
+            supplier="新未绑定工厂",
+            source_row_number=2,
+            last_import_batch_id="erp-b-1",
+            created_at=self.today.isoformat(),
+            updated_at=self.today.isoformat(),
+        )
+
+        for idx, (sku, name) in enumerate(
+            [
+                ("10009901", "自营制冰机"),
+                ("10009902", "缺采购员开水器"),
+                ("10009903", "未映射新品"),
+            ],
+            1,
+        ):
+            JdLogisticsFact.objects.create(
+                id=f"fact-map-{idx}-{sku}",
+                batch=batch,
+                department=dept,
+                source_kind=SELF_OPERATED_KIND,
+                warehouse_code=f"wh-map-{idx}",
+                warehouse_key=f"wh-map-{idx}:广州仓",
+                goods_code=sku,
+                row_hash=f"{idx}" * 64,
+                occurrence=1,
+                business_date=self.today,
+                data={
+                    "goodsCode": sku,
+                    "goodsName": name,
+                    "availableQuantity": 2,
+                    "purchaseInTransitQuantity": 0,
+                    "outbound7dQuantity": 7,
+                    "outbound14dQuantity": 14,
+                    "outbound28dQuantity": 28,
+                    "outbound30dQuantity": 30,
+                },
+            )
+
+        http_calls = []
+
+        class FakeLookupResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, _n=None):
+                return json.dumps(
+                    {
+                        "results": [
+                            {
+                                "skuId": "10009901",
+                                "shopName": "志高商用自营",
+                                "status": "goods",
+                                "erpProductCode": "ERP-MAPPED-1",
+                            },
+                            {
+                                "skuId": "10009902",
+                                "shopName": "志高商用自营",
+                                "status": "goods",
+                                "erpProductCode": "ERP-NOBUYER-2",
+                            },
+                            {
+                                "skuId": "10009903",
+                                "shopName": "志高商用自营",
+                                "status": "sku_not_in_master",
+                            },
+                        ]
+                    }
+                ).encode("utf-8")
+
+        def fake_urlopen(req, timeout=8):
+            http_calls.append((req.full_url, dict(req.header_items())))
+            return FakeLookupResp()
+
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            summary = plans.build_0915_replenishment_summary(as_of_date=self.today, age_rows=[])
+
+        self.assertEqual(len(http_calls), 1)
+        self.assertIn("127.0.0.1:8021/api/netshop/jd-sku-erp-lookup", http_calls[0][0])
+        self.assertIn("includeShopGoods=1", http_calls[0][0])
+
+        # Only fully mapped + unambiguous-buyer SKU enters dispatchableItems!
+        self.assertEqual(len(summary["dispatchableItems"]), 1)
+        disp = summary["dispatchableItems"][0]
+        self.assertEqual(disp["skuCode"], "10009901")
+        self.assertEqual(disp["productCode"], "ERP-MAPPED-1")
+        self.assertEqual(disp["supplier"], "百轮")
+        self.assertEqual(disp["buyer"], "梁家明")
+        self.assertEqual(disp["operatorName"], "胡博")
+        self.assertEqual(disp["department"], "志高项目组")
+
+        # 10009902 (missing_buyer) & 10009903 (unmapped_erp_product_code) are isolated!
+        blocked = {r["skuCode"]: r["blockReasons"] for r in summary["unmappedOrMissingBuyerItems"]}
+        self.assertEqual(set(blocked), {"10009902", "10009903"})
+        self.assertIn("missing_buyer", blocked["10009902"])
+        self.assertIn("unmapped_erp_product_code", blocked["10009903"])
+
+        # Dispatching summary["dispatchableItems"] commits cleanly with zero 422!
+        dry = plans.commit_confirmed_dispatch_plans(
+            {"asOfDate": self.today.isoformat(), "items": summary["dispatchableItems"], "dryRun": True},
+            "admin@example.test",
+        )
+        self.assertTrue(dry["ok"])
+        self.assertEqual(dry["committedCount"], 1)
+
+    def test_dispatch_confirm_prevalidates_buyer_and_warehouse_before_any_db_write(self) -> None:
+        _seed_three_snapshots(own_day=self.today, tmall_day=self.today, jd_day=self.today)
+        bad_batches = [
+            # Item 1 is valid, Item 2 has empty buyer -> must reject BEFORE Item 1 is written!
+            [
+                {
+                    "skuCode": "ERP-VALID-1",
+                    "productCode": "ERP-VALID-1",
+                    "productName": "合法机型",
+                    "supplier": "百轮",
+                    "warehouse": "广东仓",
+                    "buyer": "梁家明",
+                    "plannedQuantity": 5,
+                },
+                {
+                    "skuCode": "ERP-EMPTY-BUYER",
+                    "productCode": "ERP-EMPTY-BUYER",
+                    "productName": "空采购员机型",
+                    "supplier": "百轮",
+                    "warehouse": "广东仓",
+                    "buyer": "",
+                    "plannedQuantity": 5,
+                },
+            ],
+            # Unmapped numeric JD SKU (erpMapped=False)
+            [
+                {
+                    "skuCode": "10005555",
+                    "productCode": "",
+                    "erpMapped": False,
+                    "productName": "未映射京东SKU",
+                    "supplier": "百轮",
+                    "warehouse": "京东自营仓",
+                    "buyer": "梁家明",
+                    "plannedQuantity": 5,
+                }
+            ],
+            # Multiple buyers in single field
+            [
+                {
+                    "skuCode": "ERP-MULTI-BUYER",
+                    "productCode": "ERP-MULTI-BUYER",
+                    "productName": "多采购员机型",
+                    "supplier": "百轮",
+                    "warehouse": "广东仓",
+                    "buyer": "梁家明/胡博",
+                    "plannedQuantity": 5,
+                }
+            ],
+        ]
+        for items in bad_batches:
+            with self.assertRaises(InventoryApiError) as ctx:
+                plans.commit_confirmed_dispatch_plans(
+                    {"asOfDate": self.today.isoformat(), "items": items, "dryRun": True},
+                    "admin@example.test",
+                )
+            self.assertEqual(ctx.exception.status, 422)
+            # Zero dirty confirmed rows persisted!
+            self.assertEqual(ReplenishmentPlanItem.objects.filter(status="confirmed").count(), 0)
+
+    def test_cross_warehouse_age_gt_180_lock_blocks_mapped_selfop_sku(self) -> None:
+        _seed_three_snapshots(own_day=self.today, tmall_day=self.today, jd_day=self.today)
+        # Age >180d lock created on own_warehouse with Jackyun ERP code ERP-AGE-185
+        bulk_hold.evaluate_age_locks_and_warnings(
+            age_rows=[
+                {
+                    "skuCode": "ERP-AGE-185",
+                    "productCode": "ERP-AGE-185",
+                    "warehouse": "广东仓",
+                    "availableQuantity": 20,
+                    "inventoryAgeDays": 195,
+                    "sales30dQuantity": 0,
+                }
+            ],
+            auto_lock=True,
+        )
+        # Evaluating JD self-operated SKU 10007777 mapped to productCode ERP-AGE-185 must hit the lock!
+        eval_res = selfop_restock_gates.evaluate_selfop_restock(
+            [
+                {
+                    "skuCode": "10007777",
+                    "productCode": "ERP-AGE-185",
+                    "erpMapped": True,
+                    "productName": "跨仓超龄锁定机型",
+                    "availableQuantity": 0,
+                    "inTransitQuantity": 0,
+                    "outbound7dQuantity": 7,
+                    "outbound14dQuantity": 14,
+                    "outbound28dQuantity": 28,
+                    "outbound30dQuantity": 30,
+                }
+            ]
+        )
+        item = eval_res["items"][0]
+        self.assertTrue(item["inBulkHold"])
+        self.assertEqual(item["decision"], "held")
+        self.assertEqual(item["plannedQuantity"], 0)
+
+        # Direct dispatch-confirm also rejects (10007777, ERP-AGE-185) with 409
+        with self.assertRaises(InventoryApiError) as ctx:
+            plans.commit_confirmed_dispatch_plans(
+                {
+                    "asOfDate": self.today.isoformat(),
+                    "dryRun": True,
+                    "items": [
+                        {
+                            "skuCode": "10007777",
+                            "productCode": "ERP-AGE-185",
+                            "productName": "跨仓超龄锁定机型",
+                            "supplier": "百轮",
+                            "warehouse": "京东自营仓",
+                            "buyer": "梁家明",
+                            "plannedQuantity": 6,
+                        }
+                    ],
+                },
+                "admin@example.test",
+            )
+        self.assertEqual(ctx.exception.status, 409)

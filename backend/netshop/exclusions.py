@@ -12,19 +12,30 @@ CRITICAL COMPLIANCE GUARDS:
 """
 from __future__ import annotations
 
+import base64
 import hashlib
+import hmac
 import json
+import os
 import re
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
-from datetime import date
+from datetime import date, timedelta
 
 from django.conf import settings
 from django.db import transaction
-from django.db.models import Max, Sum
+from django.db.models import Max, Q, Sum
 from django.utils import timezone
 
+from sales.auth import Principal
+
 from .errors import NetshopApiError
+from .sales_client import CONTROLLED_JD_ALIASES
 from .import_service import (
     _bump_global_revision,
     _bump_product_daily_revision,
@@ -601,7 +612,7 @@ def _resync_excl_scope(platform: str, shop_name: str, business_date: str, *, act
                     shop_name=shop_name,
                     business_date=business_date,
                     snapshot_date=None,
-                    product_code=ref["product_code"] or EXCL_LABEL,
+                    product_code=ref["product_code"],
                     product_name=ref["product_name"] or EXCL_LABEL,
                     sku_id=str(item["sku_id"]),
                     spu_id=str(item["spu_id"]),
@@ -912,4 +923,545 @@ def list_exclusions(
             for row in rows
         ],
         "count": len(rows),
+    }
+
+
+def _loopback_base_url(env_key: str, default_url: str, label: str) -> str:
+    raw = (os.getenv(env_key, "").strip() or default_url).rstrip("/")
+    parsed = urllib.parse.urlsplit(raw)
+    if (
+        parsed.scheme != "http"
+        or (parsed.hostname or "").lower() not in {"127.0.0.1", "localhost", "::1"}
+        or parsed.username
+        or parsed.password
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise NetshopApiError(f"{label}地址必须为本机回环 HTTP 地址", code="invalid_request", status=400)
+    return raw
+
+
+def _signed_post_internal(
+    base_url: str,
+    path: str,
+    payload: Mapping[str, object],
+    principal: Principal,
+    *,
+    timeout: int = 15,
+) -> dict[str, object]:
+    secret = os.getenv("TERUISI_DJANGO_INTERNAL_SECRET", "")
+    if len(secret.encode("utf-8")) < 32:
+        raise NetshopApiError("内部服务签名密钥未配置", code="service_unavailable", status=503)
+    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    digest = hashlib.sha256(body).hexdigest()
+    stamp = str(int(time.time()))
+    req_id = f"ns-excl-scan-{uuid.uuid4().hex[:16]}"
+    envelope = (
+        base64.urlsafe_b64encode(
+            json.dumps(
+                {
+                    "email": principal.email,
+                    "displayName": principal.display_name,
+                    "role": principal.role,
+                    "scope": principal.scope,
+                },
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        )
+        .decode("ascii")
+        .rstrip("=")
+    )
+    canonical = "\n".join(["v1", stamp, req_id, "POST", path, "", digest, envelope])
+    sig = hmac.new(secret.encode("utf-8"), canonical.encode("utf-8"), hashlib.sha256).hexdigest()
+    req = urllib.request.Request(
+        f"{base_url}{path}",
+        data=body,
+        method="POST",
+        headers={
+            "Accept": "application/json",
+            "Content-Type": "application/json; charset=utf-8",
+            "X-Teruisi-Content-SHA256": digest,
+            "X-Teruisi-Principal": envelope,
+            "X-Teruisi-Request-Id": req_id,
+            "X-Teruisi-Signature": f"v1={sig}",
+            "X-Teruisi-Timestamp": stamp,
+        },
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read(4 * 1024 * 1024).decode("utf-8")
+        parsed = json.loads(raw) if raw else {}
+    if not isinstance(parsed, dict):
+        raise NetshopApiError("跨服务读取返回格式异常", code="service_unavailable", status=503)
+    return parsed
+
+
+def _canonical_netshop_outlet(raw_platform: str, raw_shop: str, raw_channel: str = "") -> tuple[str, str] | None:
+    p_text = (raw_platform or "").strip()
+    s_text = (raw_shop or "").strip()
+    c_text = (raw_channel or "").strip()
+    if "京东" in p_text or p_text.upper() == "JD" or c_text.startswith("京东-"):
+        plat = "京东"
+    elif "天猫" in p_text or "淘宝" in p_text or p_text.upper() in {"TMALL", "TB"} or c_text.startswith("天猫-"):
+        plat = "天猫"
+    else:
+        return None
+
+    if plat == "京东":
+        for canonical_shop, aliases in CONTROLLED_JD_ALIASES.items():
+            if s_text == canonical_shop or s_text in aliases or c_text in aliases:
+                return plat, canonical_shop
+        cleaned = s_text.removeprefix("京东-").strip()
+        return (plat, cleaned) if cleaned else None
+
+    # Tmall canonical shop names in netshop usually keep '天猫-...' or exact shop name
+    if s_text:
+        if NetshopRow.objects.exclude(source_row_key__startswith=EXCL_PREFIX).filter(platform="天猫", shop_name=s_text).exists():
+            return plat, s_text
+        prefixed = f"天猫-{s_text.removeprefix('天猫-')}"
+        if NetshopRow.objects.exclude(source_row_key__startswith=EXCL_PREFIX).filter(platform="天猫", shop_name=prefixed).exists():
+            return plat, prefixed
+        return plat, s_text
+    if c_text:
+        return plat, c_text
+    return None
+
+
+def _resolve_netshop_code_for_order_line(
+    *,
+    platform: str,
+    shop_name: str,
+    online_spec_code: str,
+    product_code: str,
+) -> tuple[str, str] | None:
+    """Resolve (codeType, code) on Netshop from Jackyun order line online_spec_code / product_code."""
+    code_type = "sku" if platform == "京东" else "spu"
+    id_col = "sku_id" if platform == "京东" else "spu_id"
+    spec = (online_spec_code or "").strip()
+    pcode = (product_code or "").strip()
+
+    if spec and (
+        (platform == "京东" and spec.isdigit())
+        or (platform == "天猫" and spec.isdigit())
+    ):
+        return code_type, spec
+
+    # Look up in NetshopRow (shop_goods_mapping / product_master / daily) owned by netshop domain
+    candidates = [c for c in (spec, pcode) if c]
+    if candidates:
+        row_val = (
+            NetshopRow.objects.exclude(source_row_key__startswith=EXCL_PREFIX)
+            .filter(platform=platform, shop_name=shop_name)
+            .filter(Q(product_code__in=candidates) | Q(**{f"{id_col}__in": candidates}))
+            .exclude(**{id_col: ""})
+            .order_by("-snapshot_date", "-business_date", "-id")
+            .values_list(id_col, flat=True)
+            .first()
+        )
+        if row_val:
+            return code_type, str(row_val).strip()
+
+    fallback = spec or pcode
+    return (code_type, fallback) if fallback else None
+
+
+def _fetch_flagged_sales_lines_via_http(
+    principal: Principal,
+    *,
+    start_date: str,
+    end_date: str,
+) -> list[dict[str, object]]:
+    """Query sales.reader:8001 via HMAC HTTP for brush-warehouse & special-flag lines (paginated, fail-closed)."""
+    sales_base = _loopback_base_url(
+        "TERUISI_DJANGO_SALES_READER_BASE_URL",
+        os.getenv("TERUISI_DJANGO_SALES_BASE_URL", "").strip() or "http://127.0.0.1:8001",
+        "销售读取服务",
+    )
+    columns = [
+        "id",
+        "order_no",
+        "online_order_no",
+        "platform",
+        "shop_name",
+        "channel",
+        "warehouse",
+        "business_type",
+        "is_business_row",
+        "business_date",
+        "product_code",
+        "online_spec_code",
+        "quantity",
+        "allocated_amount_cents",
+    ]
+    filter_groups = [
+        [
+            {"field": "is_business_row", "op": "eq", "value": False},
+            {"field": "business_date", "op": "gte", "value": start_date},
+            {"field": "business_date", "op": "lte", "value": end_date},
+        ],
+        [
+            {"field": "business_type", "op": "in", "value": sorted(JACKYUN_SPECIAL_FLAGS)},
+            {"field": "business_date", "op": "gte", "value": start_date},
+            {"field": "business_date", "op": "lte", "value": end_date},
+        ],
+    ]
+    by_id: dict[object, dict[str, object]] = {}
+    for filters in filter_groups:
+        cursor: str | None = None
+        pages = 0
+        while True:
+            pages += 1
+            if pages > 500:
+                raise NetshopApiError("扫描异常订单行数超过单次巡检安全上限，请缩短日期区间", code="payload_too_large", status=413)
+            q_obj: dict[str, object] = {
+                "columns": columns,
+                "filters": filters,
+                "pageSize": 100,
+            }
+            if cursor:
+                q_obj["cursor"] = cursor
+            resp = _signed_post_internal(
+                sales_base,
+                "/api/ai/dataset-records",
+                {"dataset": "rows_sales_order_lines", "query": q_obj},
+                principal,
+            )
+            rows = resp.get("rows")
+            if not isinstance(rows, list):
+                raise NetshopApiError("销售读取服务返回结构无效", code="service_unavailable", status=503)
+            for r in rows:
+                if isinstance(r, dict):
+                    by_id[r.get("id") or len(by_id)] = r
+            if not resp.get("hasMore"):
+                break
+            next_cursor = resp.get("nextCursor")
+            if not isinstance(next_cursor, str) or not next_cursor:
+                raise NetshopApiError("销售读取服务分页游标缺失，已中止不完整扫描", code="service_unavailable", status=503)
+            cursor = next_cursor
+    return list(by_id.values())
+
+
+def _fetch_flagged_sales_lines_orm_dev(*, start_date: str, end_date: str) -> list[dict[str, object]]:
+    """Single-DB development fallback wrapped in a savepoint so failed SQL never poisons outer txns."""
+    from sales.models import SalesOrderLine
+
+    with transaction.atomic():
+        qs = (
+            SalesOrderLine.objects.filter(
+                business_date__gte=start_date,
+                business_date__lte=end_date,
+            )
+            .filter(
+                Q(is_business_row=False)
+                | Q(warehouse__in=list(BRUSH_WAREHOUSES))
+                | Q(business_type__in=list(JACKYUN_SPECIAL_FLAGS))
+            )
+            .order_by("id")
+            .values(
+                "id",
+                "order_no",
+                "online_order_no",
+                "platform",
+                "shop_name",
+                "channel",
+                "warehouse",
+                "business_type",
+                "is_business_row",
+                "business_date",
+                "product_code",
+                "online_spec_code",
+                "quantity",
+                "allocated_amount_cents",
+            )[:10_000]
+        )
+        out: list[dict[str, object]] = []
+        for r in qs:
+            item = dict(r)
+            if hasattr(item.get("business_date"), "isoformat"):
+                item["business_date"] = item["business_date"].isoformat()
+            out.append(item)
+        return out
+
+
+def _mint_action_drafts_for_exclusions(
+    draft_specs: Sequence[Mapping[str, object]],
+    principal: Principal,
+) -> list[dict[str, object]]:
+    """Mint 4-digit confirmation code drafts via ai.writer:8112 (or savepoint ORM in development)."""
+    if not draft_specs:
+        return []
+    role = getattr(settings, "DJANGO_PROCESS_ROLE", "development")
+    minted: list[dict[str, object]] = []
+    ai_base_env = os.getenv("TERUISI_DJANGO_AI_WRITER_BASE_URL", "").strip()
+    if role in {"netshop_reader", "netshop_writer"} or ai_base_env:
+        try:
+            ai_base = _loopback_base_url(
+                "TERUISI_DJANGO_AI_WRITER_BASE_URL",
+                "http://127.0.0.1:8112",
+                "AI写入服务",
+            )
+            for spec in draft_specs:
+                res = _signed_post_internal(
+                    ai_base,
+                    "/api/ai/action-drafts",
+                    {
+                        "actionKind": "netshop_exclusion_draft",
+                        "title": spec["title"],
+                        "summary": spec["summary"],
+                        "payload": spec["payload"],
+                    },
+                    principal,
+                )
+                if isinstance(res.get("item"), dict):
+                    minted.append(res["item"])
+            return minted
+        except Exception:
+            if role in {"netshop_reader", "netshop_writer"}:
+                return []
+
+    if role == "development":
+        try:
+            from ai_assistant import action_drafts
+
+            for spec in draft_specs:
+                with transaction.atomic():
+                    res = action_drafts.create_draft(
+                        {
+                            "actionKind": "netshop_exclusion_draft",
+                            "title": spec["title"],
+                            "summary": spec["summary"],
+                            "payload": spec["payload"],
+                        },
+                        principal,
+                    )
+                if isinstance(res.get("item"), dict):
+                    minted.append(res["item"])
+        except Exception:
+            return []
+    return minted
+
+
+def scan_exclusion_candidates(
+    payload: Mapping[str, object] | None,
+    principal: Principal,
+) -> dict[str, object]:
+    """Scan recent Jackyun brush-warehouse / special-flag orders and build 4-char confirmable drafts."""
+    body = dict(payload or {})
+    allowed_keys = {
+        "startDate",
+        "endDate",
+        "lookbackDays",
+        "platform",
+        "shopName",
+        "orders",
+        "createActionDrafts",
+    }
+    if set(body) - allowed_keys:
+        raise NetshopApiError("异常单扫描请求包含未知字段", code="invalid_request", status=400)
+
+    today = timezone.localdate()
+    lookback = int(body.get("lookbackDays") or 7)
+    if isinstance(body.get("lookbackDays"), bool) or not 1 <= lookback <= 90:
+        raise NetshopApiError("lookbackDays 必须是 1 到 90 的整数", code="invalid_request", status=400)
+    end_date = _iso_date(body["endDate"], "endDate") if body.get("endDate") else today.isoformat()
+    start_date = (
+        _iso_date(body["startDate"], "startDate")
+        if body.get("startDate")
+        else (date.fromisoformat(end_date) - timedelta(days=lookback - 1)).isoformat()
+    )
+    if start_date > end_date:
+        raise NetshopApiError("startDate 不能晚于 endDate", code="invalid_request", status=400)
+
+    filter_platform = str(body.get("platform") or "").strip()
+    if filter_platform and filter_platform not in SUPPORTED_PLATFORMS:
+        raise NetshopApiError("platform 必须是 京东 或 天猫", code="invalid_request", status=400)
+    filter_shop = str(body.get("shopName") or "").strip()
+    create_drafts = bool(body.get("createActionDrafts", True))
+
+    if "orders" in body and body["orders"] is not None:
+        raw_orders = body["orders"]
+        if not isinstance(raw_orders, list):
+            raise NetshopApiError("orders 必须是数组", code="invalid_request", status=400)
+        detection = detect_exclusion_candidates(raw_orders)
+        source_mode = "explicit_orders"
+        scanned_line_count = len(raw_orders)
+    else:
+        role = getattr(settings, "DJANGO_PROCESS_ROLE", "development")
+        sales_env_set = bool(
+            os.getenv("TERUISI_DJANGO_SALES_READER_BASE_URL", "").strip()
+            or os.getenv("TERUISI_DJANGO_SALES_BASE_URL", "").strip()
+        )
+        raw_lines: list[dict[str, object]]
+        if role in {"netshop_reader", "netshop_writer"}:
+            try:
+                raw_lines = _fetch_flagged_sales_lines_via_http(
+                    principal, start_date=start_date, end_date=end_date
+                )
+            except NetshopApiError:
+                raise
+            except (OSError, ValueError, urllib.error.URLError) as err:
+                raise NetshopApiError(
+                    f"调用销售读取服务扫描异常订单失败：{err}",
+                    code="service_unavailable",
+                    status=503,
+                ) from err
+            source_mode = "sales_reader_hmac_http"
+        else:
+            if sales_env_set:
+                try:
+                    raw_lines = _fetch_flagged_sales_lines_via_http(
+                        principal, start_date=start_date, end_date=end_date
+                    )
+                    source_mode = "sales_reader_hmac_http"
+                except (OSError, ValueError, urllib.error.URLError, NetshopApiError):
+                    raw_lines = _fetch_flagged_sales_lines_orm_dev(
+                        start_date=start_date, end_date=end_date
+                    )
+                    source_mode = "single_db_orm_fallback"
+            else:
+                try:
+                    raw_lines = _fetch_flagged_sales_lines_via_http(
+                        principal, start_date=start_date, end_date=end_date
+                    )
+                    source_mode = "sales_reader_hmac_http"
+                except Exception:
+                    raw_lines = _fetch_flagged_sales_lines_orm_dev(
+                        start_date=start_date, end_date=end_date
+                    )
+                    source_mode = "single_db_orm_fallback"
+
+        scanned_line_count = len(raw_lines)
+        aggregated: dict[tuple[str, str, str, str, str, str], dict[str, object]] = {}
+        for line in raw_lines:
+            outlet = _canonical_netshop_outlet(
+                str(line.get("platform") or ""),
+                str(line.get("shop_name") or ""),
+                str(line.get("channel") or ""),
+            )
+            if outlet is None:
+                continue
+            plat, shop = outlet
+            if filter_platform and plat != filter_platform:
+                continue
+            if filter_shop and shop != filter_shop:
+                continue
+            bdate = str(line.get("business_date") or "")[:10]
+            if not ISO_DATE_RE.fullmatch(bdate):
+                continue
+            amt = int(line.get("allocated_amount_cents") or 0)
+            qty = int(line.get("quantity") or 0)
+            if amt <= 0 and qty <= 0:
+                continue
+            resolved = _resolve_netshop_code_for_order_line(
+                platform=plat,
+                shop_name=shop,
+                online_spec_code=str(line.get("online_spec_code") or ""),
+                product_code=str(line.get("product_code") or ""),
+            )
+            if resolved is None:
+                continue
+            code_type, code = resolved
+            biz_type = str(line.get("business_type") or "").strip()
+            wh = str(line.get("warehouse") or "").strip()
+            is_brush_wh = wh in BRUSH_WAREHOUSES or line.get("is_business_row") is False
+            has_flag = biz_type in JACKYUN_SPECIAL_FLAGS
+            if not is_brush_wh and not has_flag:
+                continue
+            trig = "jackyun_flag" if has_flag else "brush_warehouse"
+            agg_key = (plat, shop, bdate, code_type, code, trig)
+            bucket = aggregated.setdefault(
+                agg_key,
+                {
+                    "platform": plat,
+                    "shopName": shop,
+                    "businessDate": bdate,
+                    "codeType": code_type,
+                    "code": code,
+                    "salesDeductCents": 0,
+                    "qtyDeduct": 0,
+                    "warehouse": wh if is_brush_wh else "",
+                    "jackyunFlag": biz_type if has_flag else "",
+                    "is_business_row": bool(line.get("is_business_row", True)),
+                    "sourceOrderRefs": [],
+                    "note": f"自动扫描：{wh or biz_type}",
+                },
+            )
+            bucket["salesDeductCents"] = int(bucket["salesDeductCents"]) + max(0, amt)
+            bucket["qtyDeduct"] = int(bucket["qtyDeduct"]) + max(0, qty)
+            order_ref = str(line.get("online_order_no") or line.get("order_no") or "").strip()
+            if order_ref and order_ref not in bucket["sourceOrderRefs"]:  # type: ignore[operator]
+                bucket["sourceOrderRefs"].append(order_ref)  # type: ignore[attr-defined]
+
+        detection = detect_exclusion_candidates(list(aggregated.values()))
+
+    # Filter out candidates already applied in NetshopExclusion
+    fresh_candidates: list[dict[str, object]] = []
+    skipped_already_applied = 0
+    for cand in detection["candidates"]:  # type: ignore[attr-defined]
+        if filter_platform and cand["platform"] != filter_platform:
+            continue
+        if filter_shop and cand["shop_name"] != filter_shop:
+            continue
+        existing = (
+            NetshopExclusion.objects.filter(
+                platform=cand["platform"],
+                shop_name=cand["shop_name"],
+                business_date=cand["business_date"],
+                code_type=cand["code_type"],
+                code=cand["code"],
+                status="applied",
+            )
+            .first()
+        )
+        if existing is not None:
+            cand_refs = set(cand.get("source_order_refs") or [])
+            exist_refs = set(existing.source_order_refs or [])
+            if (cand_refs and cand_refs.issubset(exist_refs)) or (
+                not cand_refs
+                and existing.sales_deduct_cents == cand["sales_deduct_cents"]
+                and existing.qty_deduct == cand["qty_deduct"]
+            ):
+                skipped_already_applied += 1
+                continue
+        fresh_candidates.append(cand)
+
+    by_scope: dict[tuple[str, str, str], list[dict[str, object]]] = defaultdict(list)
+    for cand in fresh_candidates:
+        by_scope[(str(cand["platform"]), str(cand["shop_name"]), str(cand["business_date"]))].append(cand)
+
+    drafts: list[dict[str, object]] = []
+    for _scope, items in sorted(by_scope.items()):
+        first = items[0]
+        total_sales_cents = sum(int(item["sales_deduct_cents"]) for item in items)
+        total_ad_cents = sum(int(item["ad_spend_deduct_cents"]) for item in items)
+        drafts.append(
+            {
+                "actionKind": "netshop_exclusion_draft",
+                "title": f"异常剔除草稿 · {first['platform']} {first['shop_name']} {first['business_date']}（{len(items)}条）",
+                "summary": (
+                    f"触发来源：{first['trigger_source']}；扣减销售额 {total_sales_cents / 100:.2f} 元，"
+                    f"扣减推广花费 {total_ad_cents / 100:.2f} 元。"
+                ),
+                "payload": {
+                    "exclusions": items,
+                    "triggerSource": first["trigger_source"],
+                },
+            }
+        )
+    action_drafts_minted = (
+        _mint_action_drafts_for_exclusions(drafts, principal) if create_drafts else []
+    )
+    return {
+        "ok": True,
+        "sourceMode": source_mode,
+        "window": {"startDate": start_date, "endDate": end_date},
+        "scannedLineCount": scanned_line_count,
+        "candidateCount": len(fresh_candidates),
+        "skippedAovSpikes": detection["skippedAovSpikes"],
+        "skippedAlreadyApplied": skipped_already_applied,
+        "candidates": fresh_candidates,
+        "draftCount": len(drafts),
+        "drafts": drafts,
+        "actionDrafts": action_drafts_minted,
+        "confirmCodes": [d.get("confirmCode") for d in action_drafts_minted if d.get("confirmCode")],
     }

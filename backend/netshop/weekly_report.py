@@ -22,11 +22,13 @@ from zoneinfo import ZoneInfo
 import zipfile
 
 from django.conf import settings
+from django.core.management.base import CommandError
 from django.db import ProgrammingError
 from django.db.models import Exists, Max, Min, OuterRef, Sum
 
 from workflow.weekly_report_image import upload_file_to_drive
 
+from .errors import NetshopApiError
 from .models import (
     NetshopImportBatch,
     NetshopPromotionShopDaily,
@@ -96,7 +98,7 @@ def _completed_batch_exists() -> Exists:
         NetshopImportBatch.objects.filter(
             id=OuterRef("last_import_batch_id"),
             status="completed",
-        )
+        ).exclude(id__startswith="excl-batch:")
     )
 
 
@@ -898,10 +900,16 @@ def _ooxml_chart_xml(
     row_start: int,
     row_end: int,
     series_specs: list[tuple[str, str]],
+    cat_ax_id: int = 1001,
+    val_ax_id: int = 1002,
 ) -> str:
-    """Build native OOXML <c:chartSpace> with <c:lineChart> or <c:barChart>."""
+    """Build ISO/IEC 29500 compliant OOXML <c:chartSpace> with <c:lineChart> or <c:barChart>."""
     chart_tag = "c:lineChart" if kind == "line" else "c:barChart"
-    grouping = '<c:grouping val="standard"/>' if kind == "line" else '<c:barDir val="col"/><c:grouping val="clustered"/>'
+    grouping = (
+        '<c:grouping val="standard"/><c:varyColors val="0"/>'
+        if kind == "line"
+        else '<c:barDir val="col"/><c:grouping val="clustered"/><c:varyColors val="0"/>'
+    )
     s_sheet = xml_escape(sheet_name)
     cat_ref = f"'{s_sheet}'!${cat_col}${row_start}:${cat_col}${row_end}"
 
@@ -909,7 +917,7 @@ def _ooxml_chart_xml(
     for idx, (ser_name, val_col) in enumerate(series_specs):
         val_ref = f"'{s_sheet}'!${val_col}${row_start}:${val_col}${row_end}"
         series_xml_parts.append(
-            f"<c:ser><c:idx val=\"{idx}\"/><c:order val=\"{idx}\"/>"
+            f'<c:ser><c:idx val="{idx}"/><c:order val="{idx}"/>'
             f"<c:tx><c:v>{xml_escape(ser_name)}</c:v></c:tx>"
             f"<c:cat><c:strRef><c:f>{cat_ref}</c:f></c:strRef></c:cat>"
             f"<c:val><c:numRef><c:f>{val_ref}</c:f></c:numRef></c:val>"
@@ -922,29 +930,57 @@ def _ooxml_chart_xml(
         'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
         'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
         "<c:chart>"
-        f"<c:title><c:tx><c:rich><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>{xml_escape(title)}</a:t></a:r></a:p></c:rich></c:tx></c:title>"
+        f"<c:title><c:tx><c:rich><a:bodyPr/><a:lstStyle/><a:p><a:pPr><a:defRPr/></a:pPr>"
+        f"<a:r><a:t>{xml_escape(title)}</a:t></a:r></a:p></c:rich></c:tx><c:overlay val=\"0\"/></c:title>"
+        '<c:autoTitleDeleted val="0"/>'
         "<c:plotArea><c:layout/>"
         f"<{chart_tag}>{grouping}{''.join(series_xml_parts)}"
-        '<c:axId val="1"/><c:axId val="2"/>'
+        f'<c:axId val="{cat_ax_id}"/><c:axId val="{val_ax_id}"/>'
         f"</{chart_tag}>"
-        '<c:catAx><c:axId val="1"/><c:scaling><c:orientation val="minMax"/></c:scaling>'
-        '<c:delete val="0"/><c:axPos val="b"/><c:crossAx val="2"/></c:catAx>'
-        '<c:valAx><c:axId val="2"/><c:scaling><c:orientation val="minMax"/></c:scaling>'
-        '<c:delete val="0"/><c:axPos val="l"/><c:crossAx val="1"/></c:valAx>'
+        f'<c:catAx><c:axId val="{cat_ax_id}"/><c:scaling><c:orientation val="minMax"/></c:scaling>'
+        '<c:delete val="0"/><c:axPos val="b"/>'
+        '<c:majorTickMark val="out"/><c:minorTickMark val="none"/><c:tickLblPos val="nextTo"/>'
+        f'<c:crossAx val="{val_ax_id}"/><c:crosses val="autoZero"/>'
+        '<c:auto val="1"/><c:lblAlgn val="ctr"/><c:lblOffset val="100"/></c:catAx>'
+        f'<c:valAx><c:axId val="{val_ax_id}"/><c:scaling><c:orientation val="minMax"/></c:scaling>'
+        '<c:delete val="0"/><c:axPos val="l"/><c:majorGridlines/>'
+        '<c:numFmt formatCode="#,##0" sourceLinked="0"/>'
+        '<c:majorTickMark val="out"/><c:minorTickMark val="none"/><c:tickLblPos val="nextTo"/>'
+        f'<c:crossAx val="{cat_ax_id}"/><c:crosses val="autoZero"/>'
+        '<c:crossBetween val="between"/></c:valAx>'
         "</c:plotArea>"
-        '<c:legend><c:legendPos val="b"/></c:legend>'
+        '<c:legend><c:legendPos val="b"/><c:overlay val="0"/></c:legend>'
+        '<c:plotVisOnly val="1"/>'
         "</c:chart>"
         "</c:chartSpace>"
     )
 
 
 def _build_pure_ooxml_bytes(data: dict[str, object]) -> bytes:
-    """Standards-compliant pure-Python OOXML workbook with native lineChart/barChart XML."""
+    """Standards-compliant pure-Python OOXML workbook with native lineChart/barChart XML.
+
+    Style indices in `<cellXfs>`:
+    0: General text/default
+    1: Title bold 12pt
+    2: Header bold white on blue
+    3: General text + warning fill (#FFF2CC)
+    4: Integer `#,##0` (numFmtId=164)
+    5: Integer `#,##0` + warning fill
+    6: Amount/decimal `#,##0.00` (numFmtId=165)
+    7: Amount/decimal `#,##0.00` + warning fill
+    8: Percentage `0.00%` (numFmtId=166)
+    9: Percentage `0.00%` + warning fill
+    """
+    S_TXT, S_TITLE, S_HEAD, S_TXT_WARN = 0, 1, 2, 3
+    S_INT, S_INT_WARN = 4, 5
+    S_DEC, S_DEC_WARN = 6, 7
+    S_PCT, S_PCT_WARN = 8, 9
+
     weekly_rows = data["weeklyRows"]
     wk_rows: list[list[tuple[object, int]]] = [
-        [(f"网店周会报表｜{data['scopeLabel']}（截至 {data['endDate']}）", 1)],
+        [(f"网店周会报表｜{data['scopeLabel']}（截至 {data['endDate']}）", S_TITLE)],
         [
-            (h, 2)
+            (h, S_HEAD)
             for h in (
                 "周周期", "访客", "访客环比", "访客同比", "销售额", "销售环比", "销售同比",
                 "客单价", "转化率", "推广花费", "推广环比", "推广占比", "完整度/可比状态",
@@ -952,107 +988,137 @@ def _build_pure_ooxml_bytes(data: dict[str, object]) -> bytes:
         ],
     ]
     for r in weekly_rows:
-        st = 0 if r["comparable"] else 3
+        ok = bool(r["comparable"])
+        st_txt = S_TXT if ok else S_TXT_WARN
+        st_int = S_INT if ok else S_INT_WARN
+        st_dec = S_DEC if ok else S_DEC_WARN
+        st_pct = S_PCT if ok else S_PCT_WARN
         wk_rows.append(
             [
-                (r["label"], st),
-                (r["visitors"], st),
-                (r["visitors_wow"], st),
-                (r["visitors_yoy"], st),
-                (r["sales"], st),
-                (r["sales_wow"], st),
-                (r["sales_yoy"], st),
-                (r["aov"], st),
-                (r["conv"], st),
-                (r["ad_spend"], st),
-                (r["ad_wow"], st),
-                (r["ad_ratio"], st),
-                (r["comparableNote"], st),
+                (r["label"], st_txt),
+                (r["visitors"], st_int),
+                (r["visitors_wow"], st_pct),
+                (r["visitors_yoy"], st_pct),
+                (r["sales"], st_dec),
+                (r["sales_wow"], st_pct),
+                (r["sales_yoy"], st_pct),
+                (r["aov"], st_dec),
+                (r["conv"], st_pct),
+                (r["ad_spend"], st_dec),
+                (r["ad_wow"], st_pct),
+                (r["ad_ratio"], st_pct),
+                (r["comparableNote"], st_txt),
             ]
         )
 
     day_rows: list[list[tuple[object, int]]] = [
-        [(h, 2) for h in ("星期", "日期", "访客数", "成交人数", "成交单量", "成交件数", "成交金额", "客单价", "转化率", "推广花费", "推广占比", "完整状态")]
+        [(h, S_HEAD) for h in ("星期", "日期", "访客数", "成交人数", "成交单量", "成交件数", "成交金额", "客单价", "转化率", "推广花费", "推广占比", "完整状态")]
     ]
     for r in data["dailyRows"]:
-        st = 0 if r["dayComplete"] else 3
+        ok = bool(r["dayComplete"])
+        st_txt = S_TXT if ok else S_TXT_WARN
+        st_int = S_INT if ok else S_INT_WARN
+        st_dec = S_DEC if ok else S_DEC_WARN
+        st_pct = S_PCT if ok else S_PCT_WARN
         day_rows.append(
             [
-                (r["weekday"], st), (r["date"], st), (r["visitors"], st), (r["buyers"], st),
-                (r["orders"], st), (r["qty"], st), (r["sales"], st), (r["aov"], st),
-                (r["conv"], st), (r["ad_spend"], st), (r["ad_ratio"], st),
-                ("完整" if r["dayComplete"] else "缺天(转化率置空)", st),
+                (r["weekday"], st_txt), (r["date"], st_txt), (r["visitors"], st_int), (r["buyers"], st_int),
+                (r["orders"], st_int), (r["qty"], st_int), (r["sales"], st_dec), (r["aov"], st_dec),
+                (r["conv"], st_pct), (r["ad_spend"], st_dec), (r["ad_ratio"], st_pct),
+                ("完整" if ok else "缺天(转化率置空)", st_txt),
             ]
         )
 
     ad_rows: list[list[tuple[object, int]]] = [
-        [(h, 2) for h in ("周周期", "推广花费", "展现数", "点击数", "点击率", "CPC", "订单行", "推广成交额", "ROI")]
+        [(h, S_HEAD) for h in ("周周期", "推广花费", "展现数", "点击数", "点击率", "CPC", "订单行", "推广成交额", "ROI")]
     ]
     for r in weekly_rows:
         ad_rows.append(
             [
-                (r["label"], 0), (r["ad_spend"], 0), (r["ad_impressions"], 0),
-                (r["ad_clicks"], 0), (r["ad_ctr"], 0), (r["ad_cpc"], 0),
-                (r["ad_orders"], 0), (r["ad_order_amount"], 0), (r["ad_roi"], 0),
+                (r["label"], S_TXT), (r["ad_spend"], S_DEC), (r["ad_impressions"], S_INT),
+                (r["ad_clicks"], S_INT), (r["ad_ctr"], S_PCT), (r["ad_cpc"], S_DEC),
+                (r["ad_orders"], S_INT), (r["ad_order_amount"], S_DEC), (r["ad_roi"], S_DEC),
             ]
         )
 
     prod_rows: list[list[tuple[object, int]]] = [
-        [(h, 2) for h in ("店铺", "平台", "商品ID", "商品名称", "访客数", "成交人数", "成交件数", "成交金额", "转化率", "UV价值")]
+        [(h, S_HEAD) for h in ("店铺", "平台", "商品ID", "商品名称", "访客数", "成交人数", "成交件数", "成交金额", "转化率", "UV价值")]
     ]
     for item in data["topProducts"]:
         prod_rows.append(
             [
-                (item["shopName"], 0), (item["platform"], 0), (item["productId"], 0),
-                (item["productName"], 0), (item["visitors"], 0), (item["buyers"], 0),
-                (item["qty"], 0), (item["sales"], 0), (item["conv"], 0), (item["uvValue"], 0),
+                (item["shopName"], S_TXT), (item["platform"], S_TXT), (item["productId"], S_TXT),
+                (item["productName"], S_TXT), (item["visitors"], S_INT), (item["buyers"], S_INT),
+                (item["qty"], S_INT), (item["sales"], S_DEC), (item["conv"], S_PCT), (item["uvValue"], S_DEC),
             ]
         )
 
     cs = data.get("csInsights") or {}
     by_group = cs.get("byGroup") or {}
     cs_rows: list[list[tuple[object, int]]] = [
-        [(h, 2) for h in ("分组", "会话数", "接待客户数", "平均首响(秒)", "慢响应数", "慢响应率", "已转化", "未转化")]
+        [(h, S_HEAD) for h in ("分组", "会话数", "接待客户数", "平均首响(秒)", "慢响应数", "慢响应率", "已转化", "未转化")]
     ]
     for gkey in ("presale", "aftersale", "robot", "all"):
         g = by_group.get(gkey, {})
         cs_rows.append(
             [
-                (gkey, 0), (g.get("sessions", 0), 0), (g.get("uniqueCustomers", 0), 0),
-                (g.get("avgFirstResponseSeconds"), 0), (g.get("slowCount", 0), 0),
-                (g.get("slowRate"), 0), (g.get("convertedCount", 0), 0), (g.get("notConvertedCount", 0), 0),
+                (gkey, S_TXT), (g.get("sessions", 0), S_INT), (g.get("uniqueCustomers", 0), S_INT),
+                (g.get("avgFirstResponseSeconds"), S_DEC), (g.get("slowCount", 0), S_INT),
+                (g.get("slowRate"), S_PCT), (g.get("convertedCount", 0), S_INT), (g.get("notConvertedCount", 0), S_INT),
             ]
         )
 
     notes_rows: list[list[tuple[object, int]]] = [
-        [("报表范围", 1), (data["scopeLabel"], 0)],
-        [("数据截至", 1), (data["endDate"], 0)],
-        [("混合平台规则", 1), ("京东与天猫同时汇总时，访客口径不同，访客数与转化率强制置空（不可合计）", 0)],
-        [("缺天可比规则", 1), ("任意周若存在缺失天，标记为不可比，环比/同比/转化率均强制置空", 0)],
-        [("公式注入防护", 1), ("所有文本单元格均经 safe_cell 转义处理（= + - @ \\t \\r 前置单引号）", 0)],
+        [("报表范围", S_TITLE), (data["scopeLabel"], S_TXT)],
+        [("数据截至", S_TITLE), (data["endDate"], S_TXT)],
+        [("混合平台规则", S_TITLE), ("京东与天猫同时汇总时，访客口径不同，访客数与转化率强制置空（不可合计）", S_TXT)],
+        [("缺天可比规则", S_TITLE), ("任意周若存在缺失天，标记为不可比，环比/同比/转化率均强制置空", S_TXT)],
+        [("公式注入防护", S_TITLE), ("所有文本单元格均经 safe_cell 转义处理（= + - @ \\t \\r 前置单引号）", S_TXT)],
     ]
 
     last_wk_row = max(3, 2 + len(weekly_rows))
     first_wk_row = max(3, last_wk_row - CHART_WEEKS + 1)
+    span_wk = last_wk_row - first_wk_row + 1
     chart1_xml = _ooxml_chart_xml(
         kind="line",
-        title="近8周销售额趋势",
+        title=f"近{span_wk}周销售额趋势",
         sheet_name="日周报表对比",
         cat_col="A",
         row_start=first_wk_row,
         row_end=last_wk_row,
         series_specs=[("销售额", "E")],
+        cat_ax_id=1001,
+        val_ax_id=1002,
     )
     chart2_xml = _ooxml_chart_xml(
         kind="bar",
-        title="销售额 vs 推广花费对比",
+        title=f"近{span_wk}周销售额 vs 推广花费对比",
         sheet_name="日周报表对比",
         cat_col="A",
         row_start=first_wk_row,
         row_end=last_wk_row,
         series_specs=[("销售额", "E"), ("推广花费", "J")],
+        cat_ax_id=2001,
+        val_ax_id=2002,
     )
 
+    last_ad_row = max(2, 1 + len(weekly_rows))
+    first_ad_row = max(2, last_ad_row - CHART_WEEKS + 1)
+    chart3_xml = _ooxml_chart_xml(
+        kind="bar",
+        title="周推广花费与成交额",
+        sheet_name="付费推广报表",
+        cat_col="A",
+        row_start=first_ad_row,
+        row_end=last_ad_row,
+        series_specs=[("推广花费", "B"), ("推广成交额", "H")],
+        cat_ax_id=3001,
+        val_ax_id=3002,
+    )
+
+    # Non-zero valid EMU sizes (~15.8cm x 7.9cm = 5715000 x 2857500 EMUs)
+    emu_cx = 5_715_000
+    emu_cy = 2_857_500
     drawing_row = last_wk_row + 2
     drawing1_xml = (
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
@@ -1063,7 +1129,7 @@ def _build_pure_ooxml_bytes(data: dict[str, object]) -> bytes:
         f"<xdr:from><xdr:col>1</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>{drawing_row}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>"
         f"<xdr:to><xdr:col>7</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>{drawing_row + 14}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to>"
         '<xdr:graphicFrame macro=""><xdr:nvGraphicFramePr><xdr:cNvPr id="2" name="LineChart"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr>'
-        '<xdr:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/></xdr:xfrm>'
+        f'<xdr:xfrm><a:off x="0" y="0"/><a:ext cx="{emu_cx}" cy="{emu_cy}"/></xdr:xfrm>'
         '<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart">'
         '<c:chart xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" r:id="rId1"/>'
         "</a:graphicData></a:graphic></xdr:graphicFrame><xdr:clientData/>"
@@ -1072,7 +1138,7 @@ def _build_pure_ooxml_bytes(data: dict[str, object]) -> bytes:
         f"<xdr:from><xdr:col>8</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>{drawing_row}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>"
         f"<xdr:to><xdr:col>13</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>{drawing_row + 14}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to>"
         '<xdr:graphicFrame macro=""><xdr:nvGraphicFramePr><xdr:cNvPr id="3" name="BarChart"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr>'
-        '<xdr:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/></xdr:xfrm>'
+        f'<xdr:xfrm><a:off x="0" y="0"/><a:ext cx="{emu_cx}" cy="{emu_cy}"/></xdr:xfrm>'
         '<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart">'
         '<c:chart xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" r:id="rId2"/>'
         "</a:graphicData></a:graphic></xdr:graphicFrame><xdr:clientData/>"
@@ -1088,6 +1154,31 @@ def _build_pure_ooxml_bytes(data: dict[str, object]) -> bytes:
         "</Relationships>"
     )
 
+    ad_drawing_row = last_ad_row + 2
+    drawing2_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" '
+        'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+        "<xdr:twoCellAnchor>"
+        f"<xdr:from><xdr:col>1</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>{ad_drawing_row}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>"
+        f"<xdr:to><xdr:col>8</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>{ad_drawing_row + 14}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to>"
+        '<xdr:graphicFrame macro=""><xdr:nvGraphicFramePr><xdr:cNvPr id="4" name="AdBarChart"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr>'
+        f'<xdr:xfrm><a:off x="0" y="0"/><a:ext cx="{emu_cx}" cy="{emu_cy}"/></xdr:xfrm>'
+        '<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart">'
+        '<c:chart xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" r:id="rId1"/>'
+        "</a:graphicData></a:graphic></xdr:graphicFrame><xdr:clientData/>"
+        "</xdr:twoCellAnchor>"
+        "</xdr:wsDr>"
+    )
+
+    drawing2_rels_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart" Target="../charts/chart3.xml"/>'
+        "</Relationships>"
+    )
+
     sheet1_rels_xml = (
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
         '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
@@ -1095,9 +1186,21 @@ def _build_pure_ooxml_bytes(data: dict[str, object]) -> bytes:
         "</Relationships>"
     )
 
+    sheet3_rels_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing2.xml"/>'
+        "</Relationships>"
+    )
+
     styles_xml = (
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
         '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        '<numFmts count="3">'
+        '<numFmt numFmtId="164" formatCode="#,##0"/>'
+        '<numFmt numFmtId="165" formatCode="#,##0.00"/>'
+        '<numFmt numFmtId="166" formatCode="0.00%"/>'
+        "</numFmts>"
         '<fonts count="3">'
         '<font><sz val="10"/><name val="微软雅黑"/></font>'
         '<font><b/><sz val="12"/><name val="微软雅黑"/></font>'
@@ -1111,11 +1214,17 @@ def _build_pure_ooxml_bytes(data: dict[str, object]) -> bytes:
         "</fills>"
         '<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>'
         '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>'
-        '<cellXfs count="4">'
+        '<cellXfs count="10">'
         '<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>'
         '<xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/>'
         '<xf numFmtId="0" fontId="2" fillId="2" borderId="0" xfId="0" applyFont="1" applyFill="1"/>'
         '<xf numFmtId="0" fontId="0" fillId="3" borderId="0" xfId="0" applyFill="1"/>'
+        '<xf numFmtId="164" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>'
+        '<xf numFmtId="164" fontId="0" fillId="3" borderId="0" xfId="0" applyNumberFormat="1" applyFill="1"/>'
+        '<xf numFmtId="165" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>'
+        '<xf numFmtId="165" fontId="0" fillId="3" borderId="0" xfId="0" applyNumberFormat="1" applyFill="1"/>'
+        '<xf numFmtId="166" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>'
+        '<xf numFmtId="166" fontId="0" fillId="3" borderId="0" xfId="0" applyNumberFormat="1" applyFill="1"/>'
         "</cellXfs>"
         "</styleSheet>"
     )
@@ -1123,7 +1232,7 @@ def _build_pure_ooxml_bytes(data: dict[str, object]) -> bytes:
     sheet_specs = [
         ("日周报表对比", "visible", _ooxml_sheet_xml(wk_rows, col_widths=[18] + [14] * 12, drawing_rid="rId1")),
         ("日报表对比", "visible", _ooxml_sheet_xml(day_rows, col_widths=[12] * 12)),
-        ("付费推广报表", "visible", _ooxml_sheet_xml(ad_rows, col_widths=[16] + [14] * 8)),
+        ("付费推广报表", "visible", _ooxml_sheet_xml(ad_rows, col_widths=[16] + [14] * 8, drawing_rid="rId1")),
         ("单品表现", "visible", _ooxml_sheet_xml(prod_rows, col_widths=[16, 10, 18, 30, 12, 12, 12, 14, 12, 12])),
         ("客服数据", "visible", _ooxml_sheet_xml(cs_rows, col_widths=[14] * 8)),
         ("口径说明", "hidden", _ooxml_sheet_xml(notes_rows, col_widths=[24, 80])),
@@ -1168,8 +1277,10 @@ def _build_pure_ooxml_bytes(data: dict[str, object]) -> bytes:
         '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>'
         f"{sheet_overrides}"
         '<Override PartName="/xl/drawings/drawing1.xml" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/>'
+        '<Override PartName="/xl/drawings/drawing2.xml" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/>'
         '<Override PartName="/xl/charts/chart1.xml" ContentType="application/vnd.openxmlformats-officedocument.drawingml.chart+xml"/>'
         '<Override PartName="/xl/charts/chart2.xml" ContentType="application/vnd.openxmlformats-officedocument.drawingml.chart+xml"/>'
+        '<Override PartName="/xl/charts/chart3.xml" ContentType="application/vnd.openxmlformats-officedocument.drawingml.chart+xml"/>'
         "</Types>"
     )
 
@@ -1183,10 +1294,14 @@ def _build_pure_ooxml_bytes(data: dict[str, object]) -> bytes:
         for idx, (_name, _state, body) in enumerate(sheet_specs, start=1):
             zf.writestr(f"xl/worksheets/sheet{idx}.xml", body.encode("utf-8"))
         zf.writestr("xl/worksheets/_rels/sheet1.xml.rels", sheet1_rels_xml.encode("utf-8"))
+        zf.writestr("xl/worksheets/_rels/sheet3.xml.rels", sheet3_rels_xml.encode("utf-8"))
         zf.writestr("xl/drawings/drawing1.xml", drawing1_xml.encode("utf-8"))
         zf.writestr("xl/drawings/_rels/drawing1.xml.rels", drawing1_rels_xml.encode("utf-8"))
+        zf.writestr("xl/drawings/drawing2.xml", drawing2_xml.encode("utf-8"))
+        zf.writestr("xl/drawings/_rels/drawing2.xml.rels", drawing2_rels_xml.encode("utf-8"))
         zf.writestr("xl/charts/chart1.xml", chart1_xml.encode("utf-8"))
         zf.writestr("xl/charts/chart2.xml", chart2_xml.encode("utf-8"))
+        zf.writestr("xl/charts/chart3.xml", chart3_xml.encode("utf-8"))
     return buf.getvalue()
 
 
@@ -1248,6 +1363,126 @@ def build_bytes(
     return _build_pure_ooxml_bytes(data), meta
 
 
+def _upload_via_dws_bridge(
+    file_path: Path,
+    *,
+    file_name: str,
+    folder_id: str | None = None,
+) -> dict[str, object] | None:
+    """Prefer loopback 5792 DWS bridge `POST /drive/upload` when configured; return None if unconfigured/unreachable."""
+    raw_url = os.getenv("TERUISI_DWS_BRIDGE_URL", "").strip().rstrip("/")
+    secret = os.getenv("TERUISI_DWS_BRIDGE_SECRET", "").strip()
+    if not raw_url or len(secret.encode("utf-8")) < 16:
+        return None
+    parsed_url = urllib.parse.urlsplit(raw_url)
+    if parsed_url.scheme != "http" or (parsed_url.hostname or "").lower() not in {"127.0.0.1", "localhost", "::1"}:
+        raise NetshopApiError("宿主机 DWS 桥仅允许绑定本机回环地址", code="invalid_request", status=400)
+
+    raw_bytes = file_path.read_bytes()
+    b64 = base64.b64encode(raw_bytes).decode("ascii")
+    sha256_hex = hashlib.sha256(raw_bytes).hexdigest()
+
+    def _post_bridge(path: str, payload: dict[str, object]) -> dict[str, object]:
+        body_bytes = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8")
+        ts = str(int(time.time()))
+        sig = hmac.new(secret.encode("utf-8"), ts.encode("utf-8") + b"\n" + body_bytes, hashlib.sha256).hexdigest()
+        req = urllib.request.Request(
+            f"{raw_url}{path}",
+            data=body_bytes,
+            method="POST",
+            headers={
+                "Content-Type": "application/json; charset=utf-8",
+                "Accept": "application/json",
+                "X-Teruisi-Timestamp": ts,
+                "X-Teruisi-Signature": sig,
+            },
+        )
+        with urllib.request.urlopen(req, timeout=45) as resp:
+            return json.loads(resp.read(8 * 1024 * 1024).decode("utf-8") or "{}")
+
+    upload_payload: dict[str, object] = {
+        "fileName": file_name,
+        "contentBase64": b64,
+        "filePath": str(file_path.resolve()),
+        "sha256": sha256_hex,
+    }
+    if folder_id:
+        upload_payload["folderId"] = folder_id.strip()
+        upload_payload["folder"] = folder_id.strip()
+
+    try:
+        res = _post_bridge("/drive/upload", upload_payload)
+        if isinstance(res, dict) and res.get("ok"):
+            return {
+                "fileName": file_name,
+                "channel": "dws_bridge",
+                "receipt": res.get("result") or res,
+            }
+        msg = str((res or {}).get("message") or (res or {}).get("error") or "DWS 桥上传钉盘失败")
+        raise NetshopApiError(msg, code="dws_bridge_error", status=422)
+    except urllib.error.HTTPError as err:
+        if err.code == 404:
+            # Compatibility fallback to /v1/dws drive.archive_file on older bridge process
+            try:
+                v1_res = _post_bridge(
+                    "/v1/dws",
+                    {
+                        "command": "drive.archive_file",
+                        "confirmationDigest": sha256_hex,
+                        "params": {
+                            "fileName": file_name,
+                            "contentBase64": b64,
+                            **({"folderId": folder_id.strip()} if folder_id else {}),
+                        },
+                    },
+                )
+                if isinstance(v1_res, dict) and v1_res.get("ok"):
+                    return {
+                        "fileName": file_name,
+                        "channel": "dws_bridge",
+                        "receipt": v1_res.get("result") or v1_res,
+                    }
+            except urllib.error.HTTPError as err2:
+                detail2 = err2.read(2048).decode("utf-8", errors="replace")[:300]
+                raise NetshopApiError(
+                    f"DWS 桥上传失败（HTTP {err2.code}）：{detail2}",
+                    code="dws_bridge_error",
+                    status=502 if err2.code >= 500 else 422,
+                ) from err2
+            except (OSError, urllib.error.URLError):
+                return None
+        detail = err.read(2048).decode("utf-8", errors="replace")[:300]
+        raise NetshopApiError(
+            f"DWS 桥上传钉盘失败（HTTP {err.code}）：{detail}",
+            code="dws_bridge_error",
+            status=502 if err.code >= 500 else 422,
+        ) from err
+    except (OSError, urllib.error.URLError):
+        # Loopback bridge unreachable in local dev/CLI environment -> fallback to upload_file_to_drive
+        return None
+
+
+def _default_drive_uploader(
+    file_path: Path,
+    *,
+    file_name: str | None = None,
+    folder_id: str | None = None,
+) -> dict[str, object]:
+    target_name = (file_name or file_path.name).strip()
+    bridge_receipt = _upload_via_dws_bridge(
+        file_path,
+        file_name=target_name,
+        folder_id=folder_id,
+    )
+    if bridge_receipt is not None:
+        return bridge_receipt
+    return upload_file_to_drive(
+        file_path,
+        file_name=target_name,
+        folder_id=folder_id,
+    )
+
+
 def archive_monday_weekly_report(
     shop: str | None = None,
     *,
@@ -1284,7 +1519,7 @@ def archive_monday_weekly_report(
             "driveUpload": None,
         }
 
-    upload_fn = uploader or upload_file_to_drive
+    upload_fn = uploader or _default_drive_uploader
     with tempfile.TemporaryDirectory(prefix="teruisi-netshop-weekly-") as tmp_dir:
         temp_file = Path(tmp_dir) / str(meta["filename"])
         temp_file.write_bytes(xlsx_bytes)

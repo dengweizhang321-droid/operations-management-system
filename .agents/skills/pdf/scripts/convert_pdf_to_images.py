@@ -1,7 +1,11 @@
 import os
 import sys
 
-from pdf2image import convert_from_path
+try:
+    from pdf2image import convert_from_path
+except ImportError:
+    sys.stderr.write("Error: host-only dependency 'pdf2image' (and Poppler) is not installed in this container environment.\n")
+    sys.exit(2)
 
 
 

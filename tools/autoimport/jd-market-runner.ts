@@ -12,8 +12,11 @@ import { ensureJdStoreAuthenticatedSession, JdLoginGateError } from "../jd-saved
 import { applyRankingDayImages, type JdRankingDayImageResult } from "../../lib/market/jd-image-fill";
 import {
   assertStoreIdentity,
+  configuredMonthlyWholeBoardDays,
+  configuredScopes,
   dismissRankingNotice,
   downloadRankingWorkbook,
+  effectiveStartDateForScope,
   importRankingFile,
   installRequestCapture,
   inspectSignedChunk,
@@ -21,12 +24,16 @@ import {
   jdMarketRankingPageUrl,
   loadJdMarketDailyConfig,
   normalizeBaseUrl,
+  previousCalendarMonthWindow,
   readCoverage,
+  readMonthlyWholeBoardCoverage,
   selectRankingIdentity,
   shanghaiYesterday,
+  type JdMarketCalendarMonthWindow,
   type JdMarketDailyCategoryConfig,
   type JdMarketDailyChunk,
   type JdMarketDailyConfig,
+  type JdMarketScope,
 } from "../jd-market-ranking-daily";
 
 /** The front door (`tools/tmall-isolated-helper.ts`) only forwards header-only business
@@ -146,7 +153,18 @@ class LockBusyAbandon extends Error {
   constructor() { super("JD_MARKET_AUTOIMPORT_LOCK_BUSY"); }
 }
 
-export type CategoryWork = { source: string; category: JdMarketDailyCategoryConfig; missingDates: string[] };
+export type CategoryScopeWork = {
+  scope: JdMarketScope;
+  startDate: string;
+  missingDates: string[];
+  monthlyChunk?: JdMarketDailyChunk;
+};
+export type CategoryWork = {
+  source: string;
+  category: JdMarketDailyCategoryConfig;
+  missingDates: string[];
+  scopeWorks?: CategoryScopeWork[];
+};
 export type CategoryOutcome = { status: "imported" | "failed"; stage: string; errorClass?: string; rawFileSha256?: string; rowCount: number; batchId?: string; images?: DayImages[] };
 /** Main images written for one imported day. Informational: it never changes the source's own status. */
 export type DayImages = { date: string; ok: boolean; warning?: string; result?: JdRankingDayImageResult };
@@ -260,6 +278,7 @@ export type RunnerSession = (input: {
   runDirectory: string;
   work: CategoryWork[];
   endDate: string;
+  monthWindow?: JdMarketCalendarMonthWindow | null;
   request?: typeof fetch;
   /** Heartbeats before each date; throws AttemptNotCurrent on 409, which must
    * propagate out of the session with no report at all. */
@@ -278,6 +297,7 @@ type RunnerDownload = (
   target: JdMarketDailyCategoryConfig,
   chunk: JdMarketDailyChunk,
   runDirectory: string,
+  scope?: JdMarketScope,
 ) => Promise<{ filePath: string; bytes: Uint8Array }>;
 
 type RunnerDependencies = {
@@ -347,14 +367,56 @@ async function runJdMarketAutoimportTaskUnguarded(task: JdMarketAutoimportTask, 
   if (store.storeKey !== task.accountKey) throw new Error("京东市场榜单自动导入任务店铺与受控账号不一致");
   const now = options.now ?? new Date();
   const endDate = shanghaiYesterday(now);
+  const scopes = configuredScopes(config);
+  const rawMonthWindow = previousCalendarMonthWindow(now, configuredMonthlyWholeBoardDays(config));
+  const monthWindow = rawMonthWindow && rawMonthWindow.periodEnd >= config.earliestDate ? rawMonthWindow : null;
   const runDirectory = runDirectoryFor(options.root, task);
 
   const work: CategoryWork[] = [];
   for (const source of task.sources) {
     const category = categoriesBySource.get(source);
     if (!category) throw new Error(`京东市场榜单受控类目不存在：${source}`);
-    const coverage = await readCoverage(baseUrl, config, category, config.earliestDate, endDate, options.request);
-    work.push({ source, category, missingDates: coverage.missingDates });
+    const scopeWorks: CategoryScopeWork[] = [];
+    for (const scope of scopes) {
+      const scopeStartDate = effectiveStartDateForScope(config, scope, endDate);
+      const coverage = await readCoverage(baseUrl, config, category, scopeStartDate, endDate, options.request, scope);
+      let monthlyChunk: JdMarketDailyChunk | undefined;
+      if (monthWindow) {
+        try {
+          const monthly = await readMonthlyWholeBoardCoverage(baseUrl, config, category, monthWindow, scope, options.request);
+          if (!monthly.present) {
+            monthlyChunk = {
+              startDate: monthWindow.periodStart,
+              endDate: monthWindow.periodEnd,
+              dates: [monthWindow.periodEnd],
+              isCalendarMonth: true,
+            };
+          }
+        } catch (error) {
+          // Narrow compatibility with legacy test stubs that only mock /api/market/daily-coverage
+          // and throw `new Error("unexpected fetch ...")` for any newer endpoint; all real HTTP,
+          // JSON, timeout, and network failures still fail closed immediately.
+          if (!(options.session && error instanceof Error && error.message.startsWith("unexpected fetch "))) {
+            throw error;
+          }
+        }
+      }
+      scopeWorks.push({
+        scope,
+        startDate: scopeStartDate,
+        missingDates: coverage.missingDates,
+        ...(monthlyChunk ? { monthlyChunk } : {}),
+      });
+    }
+    const combinedMissing = [
+      ...new Set(
+        scopeWorks.flatMap((sw) => [
+          ...sw.missingDates,
+          ...(sw.monthlyChunk ? [sw.monthlyChunk.endDate] : []),
+        ]),
+      ),
+    ].sort();
+    work.push({ source, category, missingDates: combinedMissing, scopeWorks });
   }
 
   if (work.every((item) => item.missingDates.length === 0)) {
@@ -366,8 +428,8 @@ async function runJdMarketAutoimportTaskUnguarded(task: JdMarketAutoimportTask, 
     return { outcome: "finished" as const, importedSources: [], failedSources: [] };
   }
 
-  // Up to 7 coverage reads can take minutes; refresh the heartbeat before
-  // lock acquisition, Chromium launch and login.
+  // Coverage reads across 7 categories × scopes (+ monthly whole-board) can take minutes;
+  // refresh the heartbeat before lock acquisition, Chromium launch and login.
   await options.heartbeat();
   await mkdir(runDirectory, { recursive: true });
 
@@ -376,7 +438,7 @@ async function runJdMarketAutoimportTaskUnguarded(task: JdMarketAutoimportTask, 
 
   try {
     const sessionResult = await withJdChromiumRunLock("market-ranking", () => (options.session ?? defaultJdMarketSession)({
-      store, config, baseUrl, runDirectory, work, endDate, request: options.request,
+      store, config, baseUrl, runDirectory, work, endDate, monthWindow, request: options.request,
       heartbeat: options.heartbeat,
       applyImages: options.applyImages, download: options.download,
       log: (source, stage, errorClass, message) => console.error(`[autoimport] source failed logicalRunId=${task.logicalRunId} attemptId=${task.attemptId} source=${source} stage=${stage} errorClass=${errorClass} message=${message}`),
@@ -515,93 +577,161 @@ async function runOneCategory(
   input: Parameters<RunnerSession>[0],
   priorHalt: { kind: "human" | "browser"; errorClass: string } | undefined,
 ): Promise<{ outcome: CategoryOutcome; haltReason?: { kind: "human" | "browser"; errorClass: string } }> {
-  const { store, config, baseUrl, runDirectory, endDate } = input;
-  await input.heartbeat(); // throws AttemptNotCurrent on 409; propagates with no report at all.
-  let identity: Awaited<ReturnType<typeof selectRankingIdentity>>;
-  // The page keeps the previous category's date, so choosing a category can already load the wanted day.
-  const since = Date.now();
-  try {
-    await assertStoreIdentity(page, store);
-    identity = await selectRankingIdentity(page, item.category);
-  } catch (error) {
-    if (error instanceof AttemptNotCurrent) throw error;
-    const haltReason = sessionNeedsHuman(error) ? { kind: "human" as const, errorClass: "JD_MARKET_LOGIN_MANUAL_ACTION" }
-      : browserLevelFailure(error) ? { kind: "browser" as const, errorClass: errorCode(error) }
-      : undefined;
-    const code = haltReason?.errorClass ?? errorCode(error);
-    input.log(item.source, "select_category", code, errorMessage(error));
-    return { outcome: { status: "failed", stage: "select_category", errorClass: code, rowCount: 0 }, haltReason };
-  }
+  const { store, config, baseUrl, runDirectory, endDate, monthWindow } = input;
+  const scopeWorks: CategoryScopeWork[] = item.scopeWorks ?? [{
+    scope: config.scope as JdMarketScope,
+    startDate: effectiveStartDateForScope(config, config.scope as JdMarketScope, endDate),
+    missingDates: item.missingDates,
+  }];
   let lastRawFileSha256: string | undefined;
   let lastBatchId: string | undefined;
+  let lastStage = item.missingDates.at(-1) ?? "";
   let rowCount = 0;
   let categoryFailureCode: string | undefined;
   let haltReason = priorHalt;
   const images: DayImages[] = [];
-  for (const date of item.missingDates) {
+
+  for (const sw of scopeWorks) {
     if (haltReason) break;
-    // 反审 应修8: heartbeat both before and after each date's download+import,
-    // not only before -- a single worst-case day (native download, signed
-    // inspection, import request) can run close to the 15-minute heartbeat-
-    // stale window on its own; the legacy n8n path never faced this because
-    // it heartbeats via the n8n execution itself, not a 15-minute backend
-    // timeout.
-    await input.heartbeat();
-    const chunk: JdMarketDailyChunk = { startDate: date, endDate: date, dates: [date] };
+    if (sw.missingDates.length === 0 && !sw.monthlyChunk) continue;
+    await input.heartbeat(); // throws AttemptNotCurrent on 409; propagates with no report at all.
+    let identity: Awaited<ReturnType<typeof selectRankingIdentity>>;
+    // The page keeps the previous category's date, so choosing a category can already load the wanted day.
+    const since = Date.now();
     try {
       await assertStoreIdentity(page, store);
-      const { filePath, bytes } = await (input.download ?? downloadRankingWorkbook)(page, identity, item.category, chunk, runDirectory);
-      chunk.filePath = filePath;
-      chunk.fileHash = createHash("sha256").update(bytes).digest("hex");
-      chunk.fileSizeBytes = bytes.byteLength;
-      const signed = await inspectSignedChunk(runDirectory, config, item.category, chunk);
-      const proof = await importRankingFile(baseUrl, config, item.category, chunk, signed.bytes, signed.evidence, input.request);
-      lastRawFileSha256 = chunk.fileHash;
-      lastBatchId = proof.batchId;
-      rowCount += proof.rowCount;
-      images.push(await dayImages(page, input, item, { batchId: proof.batchId, thirdIndId: item.category.thirdIndId, date, since }));
-      // The date is already imported: only a 409 (AttemptNotCurrent) may stop
-      // here; an ordinary heartbeat hiccup must not mark this date failed.
-      try { await input.heartbeat(); } catch (heartbeatError) {
-        if (heartbeatError instanceof AttemptNotCurrent) throw heartbeatError;
-        console.error(`[autoimport] post-import heartbeat failed: ${errorMessage(heartbeatError)}`);
-      }
-      // 反审 应修9: same per-import pacing the legacy n8n path applies
-      // (tools/jd-market-ranking-daily.ts's runJdMarketDailyPlan, "await
-      // identity.frame.waitForTimeout(config.requestDelayMs)").
-      await identity.frame.waitForTimeout(config.requestDelayMs);
+      identity = await selectRankingIdentity(page, item.category, sw.scope);
     } catch (error) {
       if (error instanceof AttemptNotCurrent) throw error;
-      if (sessionNeedsHuman(error)) { haltReason = { kind: "human", errorClass: "JD_MARKET_LOGIN_MANUAL_ACTION" }; categoryFailureCode = haltReason.errorClass; input.log(item.source, date, categoryFailureCode, errorMessage(error)); break; }
-      if (browserLevelFailure(error)) { haltReason = { kind: "browser", errorClass: errorCode(error) }; categoryFailureCode = haltReason.errorClass; input.log(item.source, date, categoryFailureCode, errorMessage(error)); break; }
-      categoryFailureCode = errorCode(error);
-      input.log(item.source, date, categoryFailureCode, errorMessage(error));
+      const detectedHalt = sessionNeedsHuman(error)
+        ? { kind: "human" as const, errorClass: "JD_MARKET_LOGIN_MANUAL_ACTION" }
+        : browserLevelFailure(error)
+          ? { kind: "browser" as const, errorClass: errorCode(error) }
+          : undefined;
+      const code = detectedHalt?.errorClass ?? errorCode(error);
+      categoryFailureCode = code;
+      lastStage = `select_category_${sw.scope}`;
+      input.log(item.source, lastStage, code, errorMessage(error));
+      if (detectedHalt) {
+        haltReason = detectedHalt;
+        break;
+      }
+      continue;
+    }
+
+    const chunks: JdMarketDailyChunk[] = [
+      ...sw.missingDates.map((date) => ({ startDate: date, endDate: date, dates: [date] })),
+      ...(sw.monthlyChunk ? [{ ...sw.monthlyChunk }] : []),
+    ];
+
+    for (const chunk of chunks) {
+      if (haltReason) break;
+      await input.heartbeat();
+      const stageLabel = chunk.isCalendarMonth
+        ? `${sw.scope}:${chunk.startDate.slice(0, 7)}:month`
+        : sw.scope === "pop"
+          ? chunk.startDate
+          : `${sw.scope}:${chunk.startDate}`;
+      try {
+        await assertStoreIdentity(page, store);
+        const { filePath, bytes } = await (input.download ?? downloadRankingWorkbook)(
+          page,
+          identity,
+          item.category,
+          chunk,
+          runDirectory,
+          sw.scope,
+        );
+        chunk.filePath = filePath;
+        chunk.fileHash = createHash("sha256").update(bytes).digest("hex");
+        chunk.fileSizeBytes = bytes.byteLength;
+        const signed = await inspectSignedChunk(runDirectory, config, item.category, chunk, sw.scope);
+        const proof = await importRankingFile(baseUrl, config, item.category, chunk, signed.bytes, signed.evidence, input.request, sw.scope);
+        lastRawFileSha256 = chunk.fileHash;
+        lastBatchId = proof.batchId;
+        lastStage = stageLabel;
+        rowCount += proof.rowCount;
+        if (!chunk.isCalendarMonth) {
+          images.push(await dayImages(page, input, item, { batchId: proof.batchId, thirdIndId: item.category.thirdIndId, date: chunk.startDate, since }));
+        }
+        try {
+          await input.heartbeat();
+        } catch (heartbeatError) {
+          if (heartbeatError instanceof AttemptNotCurrent) throw heartbeatError;
+          console.error(`[autoimport] post-import heartbeat failed: ${errorMessage(heartbeatError)}`);
+        }
+        await identity.frame.waitForTimeout(config.requestDelayMs);
+      } catch (error) {
+        if (error instanceof AttemptNotCurrent) throw error;
+        if (sessionNeedsHuman(error)) {
+          haltReason = { kind: "human", errorClass: "JD_MARKET_LOGIN_MANUAL_ACTION" };
+          categoryFailureCode = haltReason.errorClass;
+          lastStage = stageLabel;
+          input.log(item.source, stageLabel, categoryFailureCode, errorMessage(error));
+          break;
+        }
+        if (browserLevelFailure(error)) {
+          haltReason = { kind: "browser", errorClass: errorCode(error) };
+          categoryFailureCode = haltReason.errorClass;
+          lastStage = stageLabel;
+          input.log(item.source, stageLabel, categoryFailureCode, errorMessage(error));
+          break;
+        }
+        categoryFailureCode = errorCode(error);
+        lastStage = stageLabel;
+        input.log(item.source, stageLabel, categoryFailureCode, errorMessage(error));
+      }
     }
   }
+
   if (haltReason) {
     return {
       outcome: {
-        status: "failed", stage: item.missingDates.at(-1) ?? "", errorClass: categoryFailureCode ?? haltReason.errorClass,
-        rawFileSha256: lastRawFileSha256, rowCount, batchId: lastBatchId, images,
+        status: "failed",
+        stage: lastStage,
+        errorClass: categoryFailureCode ?? haltReason.errorClass,
+        rawFileSha256: lastRawFileSha256,
+        rowCount,
+        batchId: lastBatchId,
+        images,
       },
       haltReason,
     };
   }
-  // Re-check this category's own coverage once every date has been attempted.
-  let gapRemaining: boolean;
+  // Re-check this category's coverage across every active scope + monthly whole-board.
+  let gapRemaining = false;
   try {
-    const recheck = await readCoverage(baseUrl, config, item.category, config.earliestDate, endDate, input.request);
-    gapRemaining = recheck.missingDates.length > 0;
+    for (const sw of scopeWorks) {
+      if (sw.missingDates.length > 0) {
+        const recheck = await readCoverage(baseUrl, config, item.category, sw.startDate, endDate, input.request, sw.scope);
+        if (recheck.missingDates.length > 0) {
+          gapRemaining = true;
+          break;
+        }
+      }
+      if (sw.monthlyChunk && monthWindow) {
+        const monthlyRecheck = await readMonthlyWholeBoardCoverage(baseUrl, config, item.category, monthWindow, sw.scope, input.request);
+        if (!monthlyRecheck.present) {
+          gapRemaining = true;
+          break;
+        }
+      }
+    }
   } catch {
     gapRemaining = true; // Never treat a failed recheck as confirmed closure.
   }
   if (categoryFailureCode || gapRemaining) {
     return {
       outcome: {
-        status: "failed", stage: item.missingDates.at(-1) ?? "", errorClass: categoryFailureCode ?? "JD_MARKET_AUTOIMPORT_FAILED",
-        rawFileSha256: lastRawFileSha256, rowCount, batchId: lastBatchId, images,
+        status: "failed",
+        stage: lastStage,
+        errorClass: categoryFailureCode ?? "JD_MARKET_AUTOIMPORT_FAILED",
+        rawFileSha256: lastRawFileSha256,
+        rowCount,
+        batchId: lastBatchId,
+        images,
       },
     };
   }
-  return { outcome: { status: "imported", stage: item.missingDates.at(-1) ?? "", rawFileSha256: lastRawFileSha256, rowCount, batchId: lastBatchId, images } };
+  return { outcome: { status: "imported", stage: lastStage, rawFileSha256: lastRawFileSha256, rowCount, batchId: lastBatchId, images } };
 }

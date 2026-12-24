@@ -1,7 +1,11 @@
 import json
 import sys
 
-from pypdf import PdfReader
+try:
+    from pypdf import PdfReader
+except ImportError:
+    sys.stderr.write("Error: host-only dependency 'pypdf' is not installed in this container environment.\n")
+    sys.exit(2)
 
 
 

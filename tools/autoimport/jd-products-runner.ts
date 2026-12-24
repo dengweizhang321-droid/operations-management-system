@@ -709,6 +709,8 @@ type GapFillLimits = {
   historyDaysPerAttempt?: number;
   /** One successful backfill per store and day; the remaining days wait for tomorrow. */
   historyOncePerDay?: boolean;
+  /** On daily (`schedule`) runs, execute a rolling refresh even when yesterday already has rows in DB. */
+  refreshRollingWindowOnDaily?: boolean;
   /** Matches the platform's own rate-limit answer: no further request today. */
   throttled?: RegExp;
   /** Matches a missing account permission: only the shop's main account can grant it, so retrying
@@ -726,7 +728,7 @@ async function runGapFilledSource(
   heartbeat: Heartbeat,
   now: Date,
   attemptHasProgress: () => boolean,
-  readMissing: (window: { startDate: string; endDate: string }) => Promise<string[]>,
+  readCoverage: (window: { startDate: string; endDate: string }) => Promise<{ coveredDates?: readonly string[]; missingDates: string[] }>,
   runExport: (dates: string[]) => Promise<{ status: "imported" | "duplicate"; batchId: string; rowCount: number }>,
   limits: GapFillLimits = {},
 ): Promise<SourceOutcome> {
@@ -734,12 +736,20 @@ async function runGapFilledSource(
   const yesterday = window.endDate;
   const olderThanYesterday = (dates: readonly string[]) => dates.filter((date) => date !== yesterday);
   let missingDates: string[];
+  let coveredDates: readonly string[] = [];
   try {
-    missingDates = await readMissing(window);
+    const cov = await readCoverage(window);
+    missingDates = cov.missingDates;
+    coveredDates = cov.coveredDates ?? [];
   } catch {
     return { status: "failed", stage, errorClass: "JD_PRODUCTS_AUTOIMPORT_COVERAGE_UNAVAILABLE", rowCount: 0 };
   }
-  const wantedDates = scope === "history" ? missingDates.slice(-(limits.historyDaysPerAttempt ?? 7)) : missingDates.filter((d) => d === yesterday);
+  let wantedDates = scope === "history"
+    ? missingDates.slice(-(limits.historyDaysPerAttempt ?? 7))
+    : missingDates.filter((d) => d === yesterday);
+  if (wantedDates.length === 0 && scope === "daily" && limits.refreshRollingWindowOnDaily && coveredDates.includes(yesterday)) {
+    wantedDates = [yesterday];
+  }
   if (wantedDates.length === 0) {
     return { status: "duplicate", stage: "no_gap", rowCount: 0, historyMissingDates: olderThanYesterday(missingDates) };
   }
@@ -747,7 +757,7 @@ async function runGapFilledSource(
     const res = await withSubprocessHeartbeat(heartbeat, () => runExport(wantedDates));
     let remaining = missingDates.filter((d) => !wantedDates.includes(d));
     try {
-      remaining = await readMissing(window);
+      remaining = (await readCoverage(window)).missingDates;
     } catch {
       /* keep computed remaining */
     }
@@ -807,17 +817,25 @@ async function runCsManagerSource(
 ): Promise<SourceOutcome> {
   return runGapFilledSource(
     "cs_manager", "CS_MANAGER", scope, heartbeat, now, attemptHasProgress,
-    async (window) => (await (options.readCsManagerCoverage ?? readJdCsManagerCoverage)({
+    (window) => (options.readCsManagerCoverage ?? readJdCsManagerCoverage)({
       baseUrl, store, startDate: window.startDate, endDate: window.endDate, request: options.request ?? fetch,
-    })).missingDates,
+    }),
     (dates) => (options.runCsManager ?? runJdCsManagerExportAndImport)({
-      store, dates, baseUrl, request: options.request ?? fetch, noZeroBefore: jdDailyGapWindow(now).startDate,
+      store,
+      dates,
+      baseUrl,
+      request: options.request ?? fetch,
+      noZeroBefore: jdDailyGapWindow(now).startDate,
+      now,
+      rollingRefresh: scope === "daily",
     }),
     // One export covers the whole round. Still one backfill per store and day, out of caution: JD
-    // has refused these pages before.
+    // has refused these pages before. Daily scheduled first run always executes one 7-day rolling
+    // refresh even when yesterday already had rows, catching 7-day price/order revisions.
     {
       historyDaysPerAttempt: CS_MANAGER_HISTORY_DAYS_PER_ATTEMPT,
       historyOncePerDay: true,
+      refreshRollingWindowOnDaily: true,
       throttled: /\bJD_CS_MANAGER_[A-Z]+_HTTP_(?:403|429)\b/,
       noPermission: /\bJD_CS_MANAGER_ORDERS_NO_PERMISSION\b/,
     },
@@ -858,9 +876,9 @@ async function runHotKeywordsSource(
   }
   return runGapFilledSource(
     "hot_keywords", "HOT_KEYWORDS", scope, heartbeat, now, attemptHasProgress,
-    async (window) => (await (options.readHotKeywordsCoverage ?? readJdszHotKeywordsCoverage)({
+    (window) => (options.readHotKeywordsCoverage ?? readJdszHotKeywordsCoverage)({
       baseUrl, store, startDate: window.startDate, endDate: window.endDate, request: options.request ?? fetch,
-    })).missingDates,
+    }),
     (dates) => (options.runHotKeywords ?? runJdszHotKeywordsExportAndImport)({
       store, dates, baseUrl, request: options.request ?? fetch, root: options.root,
     }),

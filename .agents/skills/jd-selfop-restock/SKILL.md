@@ -26,7 +26,7 @@ argument-hint: '[SKU/货品]'
    滞销/不动销是**区域层（中小件按 RDC、大件按配送中心）算完再汇总**的，
    SKU 级数字再按区域拆分会对不上；压资金是成本口径、长库龄金额是供货价口径，两者不可比。
 2. SKU 级现货/在途/周转/近30天出库用 `get_inventory_page_data`（`view="inbound"` / `"jd_logistics"`）或 `query_system_dataset`（全国汇总行，一个 SKU 一行）。
-3. 精算时，仅在有工作区的 Agent 轮用 `describe_system_datasets` 核对字段后，通过 `start_pi_dataset_export` + `get_pi_dataset_export`（或 `request_codex_domain_dataset`、`run_pandas_analysis`）逐张导出并分析：`selfop_stock` 或 `selfop_bulk_monitor` 对应的系统数据集。核对店铺、快照日与 SKU；前者没有近 7 / 14 日出库，后者也没有近 14 日出库。缺少窗口或在途口径未核实时，请用户补齐，不要当作零或声称已算出完整上限。
+3. 精算时，仅在有工作区的 Agent 轮用 `describe_system_datasets` 核对字段后，通过 `start_pi_dataset_export` + `get_pi_dataset_export`（或 `request_codex_domain_dataset`、`query_system_dataset`、`run_pandas_analysis`）结合 `get_inventory_page_data(view="inbound")`、`rows_inventory_bulk_holds`、`rows_replenishment_plan_items` 与 `rows_netshop_rows`（`dataset="sku_daily"` / `"vc_product_master"`）逐张核对。核对店铺、快照日与 SKU；当报表未提供近 7 / 14 / 28 日出库窗口或在途口径未核实时，保留为缺失（`None`）并请用户补齐，严禁初始化当作零或声称已算出完整上限。
 4. 只查场景仅用上面的查询工具，按已知数据解释监控建议，不导出、不跑代码。
 
 ## 四道周转闸（2026-08-14 用户确认版）

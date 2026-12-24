@@ -26,9 +26,9 @@ argument-hint: '[SPU/SKU编号]'
    - POP 店：亿美停在 2026-07-06，而且颜色名优先取亿美——`attrs_updated_at` 早于一周就明说「系统里的颜色名可能不是后台现在的名字，请确认」；用户贴了最新名字，就以用户给的为准。
    - `color_name` 整列为空：说明该 SPU 没有颜色变体或源导出缺这一格，直说，**不要编一个「当前名」**。
 3. **入仓与销量**：先调用 `describe_system_datasets` 核对对应数据集 ID 及 querySchema，再在 Agent 工作区调用 `start_pi_dataset_export` + `get_pi_dataset_export`（或 `request_codex_dataset` / `request_codex_domain_dataset`、`run_pandas_analysis`），一次一张表。按店分开处理，空表先核参数和筛选条件，权限不足或缺数就说明缺口，不换店、不猜：
-   - 商品属性数据集（如 `netshop_sku_attributes`）：按本店该 SPU 的全部编码取全量。
-   - 网店日表现数据集（如 `pi_netshop_product_daily` / `sku_daily`）：按 `shop`、`sku` 与最近 30 天（昨天减 29 天至昨天）加总销量；没有行 = 商智明细里没有这个 SKU，不是卖了 0 件。
-   - **只有自营店查询入仓监控**（`get_inventory_page_data(view="inbound")` 或导出对应自营监控数据集）：**有行的 SKU 就是入仓 SKU**（入仓判定的唯一出处，厂直 / 影分身已剔除）。自营未能核实入仓状态时先停下；POP 店没有入仓，全部按非入仓。
+   - 商品属性数据集（`rows_netshop_rows`，`dataset="product_master"` / `"yimei_sku"`，或 `get_netshop_sku_attributes`）：按本店该 SPU 的全部编码取全量。
+   - 网店日表现数据集（`rows_netshop_rows`，`dataset="sku_daily"`）：按 `shop`、`sku` 与最近 30 天（昨天减 29 天至昨天）加总销量；没有行 = 商智明细里没有这个 SKU，不是卖了 0 件。
+   - **只有自营店查询入仓监控**（`get_inventory_page_data(view="inbound")` 或导出 `rows_inventory_bulk_holds` / `rows_replenishment_plan_items`）：**有行的 SKU 就是入仓 SKU**（入仓判定的唯一出处，厂直 / 影分身已剔除）。自营未能核实入仓状态时先停下；POP 店没有入仓，全部按非入仓。
 
 ## 二、先分出三类 SKU
 
@@ -68,19 +68,34 @@ argument-hint: '[SPU/SKU编号]'
 
 ## 四、自检 + 出 xlsx（工作区 Python）
 
-建议名是你定的文本（没改的原样照抄当前名），可以写成代码里的 dict；**其余一切（当前颜色名、价格、状态、销量、入仓）都从导出的 parquet 读，不许手抄数字**。
+建议名是你定的文本（没改的原样照抄当前名），可以写成代码里的 dict；**其余一切（当前颜色名、价格、状态、销量、入仓）都从系统导出的 JSON / CSV 文件（或 `run_pandas_analysis` 注入的 `frames[...]`）读取，严禁使用容器未预装的二进制列式存储库或 `xlsxwriter`，也不许手抄数字**。
 再用 `get_netshop_sku_attributes` / `get_netshop_product_detail` 取本店全部 SKU 的商品图与商详链接 URL 元数据（缺图的行留着不删）。
-下面脚本的路径改用每次实际导出的文件绝对路径，交付目录填本轮工作区说明中的 `out/` 绝对路径。POP 店把监控表路径设为 None。
+下面脚本的路径改用每次实际导出的 `.json` / `.csv` 文件绝对路径，单元格写入统一通过相对路径引用 `../deliverable-spec/scripts/common/xlsx_safe.py` 防公式注入，交付目录填本轮工作区说明中的 `out/` 绝对路径。POP 店把监控表路径设为 None。
 
 ```python
-import collections, re
+import base64, collections, importlib.util, io, re
 from pathlib import Path
 import pandas as pd
+from openpyxl import Workbook
+from openpyxl.drawing.image import Image as XLImage
+from openpyxl.styles import Font
 
-属性 = pd.read_parquet("<sku_attrs 导出的 file>")
-日销 = pd.read_parquet("<sku_daily 导出的 file>")
-物料 = pd.read_parquet("<商品媒体元数据表，含 sku/thumb_b64/item_url>")
-监控表路径 = "<selfop_bulk_monitor 导出的 file>"
+def load_table(p):
+    path = Path(p)
+    return pd.read_csv(path) if path.suffix.lower() == ".csv" else pd.read_json(path)
+
+_safe_spec = importlib.util.spec_from_file_location(
+    "xlsx_safe",
+    Path(__file__).resolve().parents[1] / "deliverable-spec" / "scripts" / "common" / "xlsx_safe.py",
+)
+_safe_mod = importlib.util.module_from_spec(_safe_spec)
+_safe_spec.loader.exec_module(_safe_mod)
+safe_cell = _safe_mod.safe_cell
+
+属性 = load_table("<rows_netshop_rows(product_master/yimei_sku) 导出的 json/csv>")
+日销 = load_table("<rows_netshop_rows(sku_daily) 导出的 json/csv>")
+物料 = load_table("<商品媒体元数据 json/csv，含 sku/thumb_b64/item_url>")
+监控表路径 = "<rows_inventory_bulk_holds 或 get_inventory_page_data(inbound) 导出的 json/csv>"
 交付目录 = Path("<本轮 out 绝对路径>")
 
 建议 = {                      # 你给的最终名字；key = SKU 编码。一个字没改的也放进来（原样照抄）
@@ -109,7 +124,7 @@ def 宽度(s):                  # = Excel LENB：中文与全角算 2，半角�
 a = 属性.drop_duplicates("sku").copy()
 a["sku"] = a["sku"].astype(str)
 销量 = 日销.assign(sku=日销["sku"].astype(str)).groupby("sku")["qty"].sum()
-bm = pd.read_parquet(监控表路径) if 监控表路径 is not None else None
+bm = load_table(监控表路径) if 监控表路径 is not None else None
 入仓 = set(bm["jd_sku"].astype(str)) if bm is not None else set()
 京仓 = "|京仓直发"
 禁词 = ["新品钜惠", "店长推荐", "旗舰新款", "爆款", "热卖", "限时", "特惠",
@@ -182,30 +197,37 @@ else:
         "item_url": a["sku"].map(媒["item_url"]).fillna(""),
     })
     名字 = "SPU" + "_".join(sorted(a["spu"].astype(str).unique())) + "_颜色命名规划.xlsx"
-    import base64, io
     result = t.drop(columns=["thumb_b64", "item_url"])
-    选项 = {"strings_to_formulas": False, "strings_to_urls": False}
-    with pd.ExcelWriter(交付目录 / 名字, engine="xlsxwriter",
-                        engine_kwargs={"options": 选项}) as 文件:
-        result.to_excel(文件, sheet_name="颜色命名规划", index=False, startcol=1)
-        pd.DataFrame(规则说明, columns=["项目", "内容"]).to_excel(文件, sheet_name="命名规则说明", index=False)
-        页 = 文件.sheets["颜色命名规划"]
-        页.freeze_panes(1, 2)
-        页.write(0, 0, "商品图")
-        页.set_column("A:A", 12)
-        页.set_column("B:D", 20)
-        页.set_column("E:F", 16, 文件.book.add_format({"num_format": "#,##0.00"}))
-        页.set_column("G:I", 18)
-        页.set_column("J:N", 42)
-        文件.sheets["命名规则说明"].set_column("A:B", 50)
-        for 行, (图, 链接, 编码) in enumerate(zip(t["thumb_b64"], t["item_url"], t["SKU编码"]), 1):
-            if 图:
-                页.set_row(行, 54)
-                页.insert_image(行, 0, "商品图.png", {"image_data": io.BytesIO(base64.b64decode(图.split(",", 1)[1]))})
-            else:
-                页.write(行, 0, "缺图")
-            if 链接:
-                页.write_url(行, 1, 链接, string=str(编码))
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "颜色命名规划"
+    ws.freeze_panes = "C2"
+    ws.append(["商品图", *[safe_cell(c) for c in result.columns]])
+    link_font = Font(name="微软雅黑", size=10, color="1155CC", underline="single")
+    keep_bufs = []
+    for idx, row_vals in enumerate(result.itertuples(index=False, name=None), start=2):
+        图 = t["thumb_b64"].iloc[idx - 2]
+        链接 = t["item_url"].iloc[idx - 2]
+        ws.append([None if 图 else "缺图", *[safe_cell(v) for v in row_vals]])
+        if 图:
+            ws.row_dimensions[idx].height = 54
+            buf = io.BytesIO(base64.b64decode(图.split(",", 1)[1]))
+            keep_bufs.append(buf)
+            img = XLImage(buf)
+            img.width = img.height = 56
+            ws.add_image(img, f"A{idx}")
+        if 链接:
+            code_cell = ws.cell(row=idx, column=2)
+            code_cell.hyperlink = str(链接)
+            code_cell.font = link_font
+    for col_letter in ("F", "G"):
+        for r_idx in range(2, len(result) + 2):
+            ws[f"{col_letter}{r_idx}"].number_format = "#,##0.00"
+    ws2 = wb.create_sheet("命名规则说明")
+    ws2.append(["项目", "内容"])
+    for k_item, v_item in 规则说明:
+        ws2.append([safe_cell(k_item), safe_cell(v_item)])
+    wb.save(交付目录 / 名字)
 ```
 
 自检没过就改名重跑，**直到打印里没有问题行才算完成**；不许为了过自检去删检查项。

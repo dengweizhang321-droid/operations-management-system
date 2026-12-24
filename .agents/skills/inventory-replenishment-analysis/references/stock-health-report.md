@@ -30,17 +30,17 @@ Agent 按需调用 `describe_system_datasets` 核对数据集，并通过 `start
 ## 取数与口径要点
 
 - 用户没给时间：库存取最新快照，出货窗口取最近 3 个完整自然月（不含当月）。
-- 期末库存用 `get_inventory_health` 或通过 `describe_system_datasets` + `start_pi_dataset_export` / `get_pi_dataset_export`（或 `request_codex_domain_dataset`）导出 `own_stock`（与库存总览页同口径，按人员品牌权限，剔除「计入库存 = 否」的仓库 / 货品）；只要快速看一眼用 `get_inventory_health`。做「某月月报」就给 `own_stock` 传 `snapshot_date` 为该月最后一天——它取的是该日或之前最近一次快照，月末没导入时会落到更早的一天，真实取到的日期写进口径说明。
-- `own_stock` 里 `warehouse_type` 为「京东仓」的行，是已入京东仓、ERP 侧仍记在我方账上的库存：讲「能直接自己发货的可用库存」要把它排掉，讲「我方账面总库存」才算它；两个都要就分开列。
-- 库龄用数据集 `stock_age`，自有仓传 `source=own`（别用它的另一个参数 `selfops`，那个的「只看」是只看京东自营）。库龄段是文字，按固定顺序排：0-7天 / 8-15天 / 16-30天 / 31-60天 / 61-90天 / 91-120天 / 121-150天 / 151-180天 / 181-360天 / 1年以上 / 无库龄记录。「长库龄」= `age_band` 为 old（系统参数的长库龄线，默认 180 天）。
+- 期末库存用 `get_inventory_health` 或通过 `describe_system_datasets` + `start_pi_dataset_export` / `get_pi_dataset_export`（或 `request_codex_domain_dataset`、`query_system_dataset`）读取 `rows_inventory_stock_lines`（与库存总览页同口径，按人员品牌权限，剔除「计入库存 = 否」的仓库 / 货品）；只要快速看一眼用 `get_inventory_health`。做「某月月报」就按该月最后一天（或之前最近一次快照）核对——月末没导入时会落到更早的一天，真实取到的日期写进口径说明。
+- `rows_inventory_stock_lines` 里仓库类型为「京东仓」的行，是已入京东仓、ERP 侧仍记在我方账上的库存：讲「能直接自己发货的可用库存」要把它排掉，讲「我方账面总库存」才算它；两个都要就分开列。
+- 自有仓库龄用数据集 `rows_inventory_age_lines`（配合 `get_inventory_page_data(view="age")` / `get_inventory_health`）。库龄段是文字，按固定顺序排：0-7天 / 8-15天 / 16-30天 / 31-60天 / 61-90天 / 91-120天 / 121-150天 / 151-180天 / 181-360天 / 1年以上 / 无库龄记录。「长库龄」= 系统参数的长库龄线（默认 >180 天）。
 - 自有仓库龄是 ERP 先进先出库龄；没有库龄记录的库存（含负库存）进「无库龄记录」，那一段可以是负数，照样计入合计。平均库龄要按件数加权（Σ库龄天数×件数 ÷ Σ件数），不能对 `age_days` 直接求平均。
-- `stock_age` 与 `own_stock` 不要关联后再求和（会重复计）：总量用 `own_stock`，结构（分段）用 `stock_age`。两边的自有件数合计应当相等，对不上说明筛选条件不一致，先查参数，别硬调数字。
-- 出货用数据集 `erp_sales`，保持页面默认口径（不传 `include_hidden_shops`，那是含隐藏店的公司全量，与库存总览对不上）；时间维度是发货日期 `shipped_date`；净出货件数 = Σ`quantity`（退货行本身是负数，直接相加就是净额）；按 `product_code` 与库存关联。
-- 库存没有店铺维度。做某个事业部的月报时，出货侧可以给 `erp_sales` 传 `business_unit`，库存侧切不动——分子换了口径、分母没换，周转与缺口会失真。要么两边都用默认视角，要么写明「库存 = 全公司自有仓、出货 = 某事业部」，并且只给结构结论、不给绝对的周转天数。
+- `rows_inventory_age_lines` 与 `rows_inventory_stock_lines` 不要关联后再求和（会重复计）：总量用 `rows_inventory_stock_lines`，结构（分段）用 `rows_inventory_age_lines`。两边的自有件数合计应当相等，对不上说明筛选条件不一致，先查参数，别硬调数字。
+- 出货用数据集 `rows_sales_order_lines`（配合 `get_sales_summary` / `get_sales_analysis_records` / `request_codex_erp_dataset`），保持页面默认口径（不混入隐藏店全量，否则与库存总览对不上）；时间维度是发货日期；净出货件数 = Σ净销量（退货已按负向扣减）；按货品编码 `product_code`（吉客云货品/规格编码）与库存关联。
+- 库存没有店铺维度。做某个事业部的月报时，出货侧可以给 `rows_sales_order_lines` / 销售查询工具按事业部或店铺范围过滤，库存侧切不动——分子换了口径、分母没换，周转与缺口会失真。要么两边都用默认视角，要么写明「库存 = 全公司自有仓、出货 = 某事业部」，并且只给结构结论、不给绝对的周转天数。
 - 周转天数 = 期末件数 ÷ 日均净出货（日均 = 窗口内净出货 ÷ 窗口天数）。日均为 0 的写「—」，不写 0 或无穷大，单列进零动销。
 - 缺口 = 日均净出货 × 补货周期 − 可用库存，只取正值。用户没给补货周期就取 45 天，并写明这是沿用京东入仓备货「补货后周转不超过 45 天」的上限口径。
-- 京东自营那套账：通过 `describe_system_datasets` + `start_pi_dataset_export` / `get_pi_dataset_export`（或 `query_system_dataset` / `get_inventory_page_data`）读取 `stock_age`（`source=selfop`，来自京东供应链报表，金额默认按内部成本），SKU 级的现货、在途、周转、近 30 天出库用 `get_inventory_page_data`（`view="inbound"` / `"jd_logistics"`）或 `get_inventory_health`。绝不与自有仓相加。
-- 滞销 / 长库龄清单与缺口清单是一行一个货品，可附商品元数据与商详链接：通过 `get_netshop_sku_attributes` / `get_netshop_product_detail` 按京东 SKU 编码取图与链接元数据。注意库存表的行键是 ERP 货品编码 `product_code`，与京东 SKU 编码不一定是同一个号（`stock_age` 的 `jd_sku` 列可以帮着对上）；对不上的行图与链接空着、照样出表，不删行，也不拿货品编码去拼链接。
+- 京东自营那套账：通过 `get_inventory_page_data`（`view="inbound"` / `"jd_logistics"`）、`get_inventory_health` 以及 `rows_inventory_bulk_holds` / `rows_replenishment_plan_items` 读取京东入仓与自营供应链监控数据（金额区分内部成本口径与供货价口径）。绝不与自有仓相加。
+- 滞销 / 长库龄清单与缺口清单是一行一个货品，可附商品元数据与商详链接：通过 `get_netshop_sku_attributes` / `get_netshop_product_detail`（或 `lookup_erp_goods_by_jd_sku` + `rows_netshop_rows` 的 `product_master`）按京东 SKU 编码取图与链接元数据。注意库存表的行键是 ERP 货品编码，与京东 SKU 编码不一定是同一个号；对不上的行图与链接空着、照样出表，不删行，也不拿货品编码去拼链接。
 
 ## 做不到时怎么说
 

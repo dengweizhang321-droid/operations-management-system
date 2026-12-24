@@ -28,6 +28,7 @@ from finance.models import FinanceErpTarget, FinanceTarget
 from netshop.models import NetshopImportBatch, NetshopPromotionShopDaily, NetshopRow
 from sales.models import SalesImportBatch, SalesOrderLine
 
+from . import autoimport
 from .automation_models import AutomationLogicalRun, AutomationModuleResult
 from .weekly_report_image import (
     FONT_STACK,
@@ -237,7 +238,7 @@ def _query_dataset_records_all(
     *,
     columns: list[str],
     filters: list[dict[str, Any]],
-    max_pages: int = 200,
+    max_pages: int = 2000,
 ) -> list[dict[str, Any]]:
     path = "/api/ai/dataset-records"
     out: list[dict[str, Any]] = []
@@ -259,13 +260,45 @@ def _query_dataset_records_all(
         req = urllib.request.Request(f"{base_url}{path}", data=body, headers=headers, method="POST")
         with urllib.request.urlopen(req, timeout=15) as resp:
             payload = json.loads(resp.read(4 * 1024 * 1024).decode("utf-8"))
-        rows = payload.get("rows") or []
-        if isinstance(rows, list):
-            out.extend(r for r in rows if isinstance(r, dict))
-        cursor = payload.get("nextCursor")
-        if not payload.get("hasMore") or not cursor:
-            break
-    return out
+        if not isinstance(payload, dict) or not isinstance(payload.get("rows"), list):
+            raise RuntimeError(f"{dataset_id} 返回结构无效，拒绝使用半截数据")
+        rows = payload["rows"]
+        out.extend(r for r in rows if isinstance(r, dict))
+        has_more = bool(payload.get("hasMore"))
+        cursor = payload.get("nextCursor") if isinstance(payload.get("nextCursor"), str) else None
+        if not has_more:
+            return out
+        if not cursor:
+            raise RuntimeError(f"{dataset_id} 分页未完但缺少 nextCursor，拒绝截断")
+    raise RuntimeError(f"{dataset_id} 超过 {max_pages} 页安全上限，拒绝使用截断数据")
+
+
+def _fetch_sales_report_consumer_http(start_day: date, report_day: date) -> dict[str, Any]:
+    path = "/api/sales/consumers/query"
+    body = json.dumps(
+        {
+            "operation": "daily_sales_report",
+            "startDate": start_day.isoformat(),
+            "reportDate": report_day.isoformat(),
+        },
+        ensure_ascii=False,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    headers = _signed_internal_headers("POST", path, "", body)
+    req = urllib.request.Request(
+        f"{_sales_reader_base()}{path}",
+        data=body,
+        headers=headers,
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        parsed = json.loads(resp.read(4 * 1024 * 1024).decode("utf-8"))
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("data"), dict):
+        raise RuntimeError("销售聚合接口返回无效数据")
+    data = parsed["data"]
+    if data.get("truncated") is True:
+        raise RuntimeError("销售聚合接口返回 truncated=True，拒绝使用残缺数据")
+    return data
 
 
 def _fetch_finance_erp_targets_http(year: int, month: int) -> list[dict[str, Any]]:
@@ -302,139 +335,253 @@ def _netshop_shop_candidates(shop: str, platform: str = "") -> list[str]:
     return candidates
 
 
-def _automation_verified(chain_key: str, module_prefix: str, report_date: date) -> bool:
+def _config_dir() -> Path:
+    return Path(__file__).resolve().parents[2] / "config"
+
+
+def _load_store_configs() -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    jd_map: dict[str, dict[str, Any]] = {}
+    tm_map: dict[str, dict[str, Any]] = {}
+    for fname, target in (("jd-store-accounts.json", jd_map), ("tmall-store-accounts.json", tm_map)):
+        try:
+            raw = json.loads((_config_dir() / fname).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            raw = {}
+        for item in (raw.get("stores") or []) if isinstance(raw, dict) else []:
+            if isinstance(item, dict) and item.get("storeKey"):
+                target[str(item["storeKey"])] = item
+    return jd_map, tm_map
+
+
+def _load_expected_store_groups(report_date: date) -> dict[str, list[tuple[str, list[str]]]]:
+    """Return enabled (account_key, shop_candidates) per module from autoimport_rules.json."""
     plan_date = report_date + timedelta(days=1)
-    if AutomationModuleResult.objects.filter(
-        logical_run__chain_key=chain_key,
-        logical_run__plan_date__gte=plan_date,
-        module_key__startswith=module_prefix,
-        business_state__in=["verified", "no_new_needed"],
-    ).exists():
-        return True
-    return AutomationLogicalRun.objects.filter(
-        chain_key=chain_key,
-        plan_date__gte=plan_date,
-        overall_status="finished",
-    ).exists()
+    paused = autoimport.load_paused_trial_rules(plan_date)
+    jd_stores, tmall_stores = _load_store_configs()
+    try:
+        raw = json.loads(autoimport._rules_path().read_text(encoding="utf-8"))
+        raw_rules = raw.get("rules") if isinstance(raw, dict) and isinstance(raw.get("rules"), list) else []
+    except (OSError, ValueError):
+        raw_rules = []
+
+    trade_subjects: list[tuple[str, list[str]]] = []
+    jzt_subjects: list[tuple[str, list[str]]] = []
+    alimama_subjects: list[tuple[str, list[str]]] = []
+
+    for entry in raw_rules:
+        if not isinstance(entry, dict) or entry.get("enabled") is not True:
+            continue
+        rule_key = str(entry.get("ruleKey") or "")
+        if rule_key in paused:
+            continue
+        chain = str(entry.get("chain") or "")
+        account_key = str(entry.get("accountKey") or "")
+        sources = set(entry.get("sources") or []) if isinstance(entry.get("sources"), list) else set()
+        if chain == "jd_products" and (sources & {"trade_overview", "sku_daily", "spu_daily"}):
+            scfg = jd_stores.get(account_key) or {}
+            if scfg.get("enabled") is False:
+                continue
+            shop_name = str(scfg.get("shopName") or account_key).strip()
+            trade_subjects.append((account_key, _netshop_shop_candidates(shop_name, "京东")))
+        elif chain == "jd_promotion":
+            scfg = jd_stores.get(account_key) or {}
+            if scfg.get("enabled") is False or scfg.get("promotionStatus") == "not_applicable":
+                continue
+            shop_name = str(scfg.get("shopName") or account_key).strip()
+            jzt_subjects.append((account_key, _netshop_shop_candidates(shop_name, "京东")))
+        elif chain == "tmall_daily" and "promotion_daily" in sources:
+            scfg = tmall_stores.get(account_key) or {}
+            if scfg.get("enabled") is False:
+                continue
+            shop_name = str(scfg.get("shopName") or account_key).strip()
+            alimama_subjects.append((account_key, _netshop_shop_candidates(shop_name, "天猫")))
+
+    return {
+        "trade_summary": trade_subjects,
+        "jzt": jzt_subjects,
+        "alimama_report": alimama_subjects,
+    }
+
+
+def _automation_verified(
+    chain_key: str,
+    module_prefix: str,
+    report_date: date,
+    *,
+    subject_key: str | None = None,
+) -> bool:
+    plan_date = report_date + timedelta(days=1)
+    try:
+        mod_qs = AutomationModuleResult.objects.filter(
+            logical_run__chain_key=chain_key,
+            logical_run__plan_date__gte=plan_date,
+            logical_run__trigger_source="schedule",
+            module_key__startswith=module_prefix,
+            business_state__in=["verified", "no_new_needed"],
+        )
+        if subject_key:
+            mod_qs = mod_qs.filter(logical_run__subject_key=subject_key)
+        if mod_qs.exists():
+            return True
+        run_qs = AutomationLogicalRun.objects.filter(
+            chain_key=chain_key,
+            plan_date__gte=plan_date,
+            trigger_source="schedule",
+            overall_status="finished",
+        )
+        if subject_key:
+            run_qs = run_qs.filter(subject_key=subject_key)
+        for run in run_qs[:20]:
+            summary = run.plan_summary if isinstance(run.plan_summary, dict) else {}
+            if summary.get("finalOutcome") in {"partial", "failed", "needs_human"}:
+                continue
+            return True
+        return False
+    except Exception:
+        return False
 
 
 def _completeness_via_http(day: date) -> dict[str, str]:
     day_str = day.isoformat()
-    sales_base = _sales_reader_base()
     netshop_base = _netshop_reader_base()
+    expected_groups = _load_expected_store_groups(day)
 
-    # 1. jackyun
-    sales_batches = _query_dataset_records_all(
-        sales_base,
-        "rows_sales_import_batches",
-        columns=["id", "status"],
-        filters=[],
-        max_pages=20,
-    )
-    completed_sales_ids = {
-        str(b["id"]) for b in sales_batches if b.get("status") == "completed" and b.get("id")
-    }
-    sales_lines = _query_dataset_records_all(
-        sales_base,
-        "rows_sales_order_lines",
-        columns=["last_import_batch_id"],
-        filters=[
-            {"field": "business_date", "op": "eq", "value": day_str},
-            {"field": "is_business_row", "op": "eq", "value": True},
-        ],
-        max_pages=5,
-    )
-    if completed_sales_ids:
-        jackyun_ok = any(str(r.get("last_import_batch_id") or "") in completed_sales_ids for r in sales_lines)
-    else:
-        jackyun_ok = bool(sales_lines)
+    # 1. jackyun via bounded sales consumer
+    sales_agg = _fetch_sales_report_consumer_http(day, day)
+    jackyun_ok = bool(sales_agg.get("hasReportDateSales"))
     if not jackyun_ok:
         jackyun_ok = _automation_verified("jackyun_daily", "jackyun_daily.sales", day)
 
-    # Netshop completed batches
+    # Netshop completed batches (exclude synthetic EXCL| batches)
     ns_batches = _query_dataset_records_all(
         netshop_base,
         "rows_netshop_import_batches",
         columns=["id", "status"],
         filters=[{"field": "status", "op": "eq", "value": "completed"}],
-        max_pages=50,
+        max_pages=200,
     )
-    completed_ns_ids = {str(b["id"]) for b in ns_batches if b.get("id")}
+    completed_ns_ids = {
+        str(b["id"])
+        for b in ns_batches
+        if b.get("id") and not str(b["id"]).startswith("excl-batch:")
+    }
 
-    # 2. trade_summary
+    # 2. trade_summary: every enabled JD store must be ready
     trade_rows = _query_dataset_records_all(
         netshop_base,
         "rows_netshop_rows",
-        columns=["last_import_batch_id"],
+        columns=["shop_name", "source_row_key", "last_import_batch_id"],
         filters=[
             {"field": "platform", "op": "eq", "value": "京东"},
             {"field": "source", "op": "in", "value": ["jd_shop_overview", "jd_sku_daily"]},
             {"field": "dataset", "op": "in", "value": ["trade_overview", "sku_daily", "spu_daily"]},
             {"field": "business_date", "op": "eq", "value": day_str},
         ],
-        max_pages=5,
+        max_pages=200,
     )
-    trade_ok = any(str(r.get("last_import_batch_id") or "") in completed_ns_ids for r in trade_rows)
-    if not trade_ok:
-        trade_ok = _automation_verified("jd_products", "jd_products.", day)
+    valid_trade_shops = {
+        str(r.get("shop_name") or "").strip()
+        for r in trade_rows
+        if str(r.get("last_import_batch_id") or "") in completed_ns_ids
+        and not str(r.get("source_row_key") or "").startswith("EXCL|")
+    }
+    trade_subjects = expected_groups["trade_summary"]
+    if trade_subjects:
+        trade_ok = all(
+            bool(set(cands) & valid_trade_shops)
+            or _automation_verified("jd_products", "jd_products.", day, subject_key=acct)
+            for acct, cands in trade_subjects
+        )
+    else:
+        trade_ok = bool(valid_trade_shops) or _automation_verified("jd_products", "jd_products.", day)
 
-    # 3. jzt
+    # 3. jzt: every enabled applicable JD promotion store must be ready
     jzt_agg = _query_dataset_records_all(
         netshop_base,
         "rows_netshop_promotion_shop_daily",
-        columns=["id"],
+        columns=["shop_name", "source_batch_id"],
         filters=[
             {"field": "platform", "op": "eq", "value": "京东"},
             {"field": "business_date", "op": "eq", "value": day_str},
         ],
-        max_pages=1,
+        max_pages=50,
     )
-    jzt_ok = bool(jzt_agg)
-    if not jzt_ok:
-        jzt_raw = _query_dataset_records_all(
-            netshop_base,
-            "rows_netshop_rows",
-            columns=["last_import_batch_id"],
-            filters=[
-                {"field": "platform", "op": "eq", "value": "京东"},
-                {"field": "source", "op": "eq", "value": "jd_promotion"},
-                {"field": "dataset", "op": "eq", "value": "ad"},
-                {"field": "business_date", "op": "eq", "value": day_str},
-            ],
-            max_pages=5,
+    valid_jzt_shops = {
+        str(r.get("shop_name") or "").strip()
+        for r in jzt_agg
+        if not str(r.get("source_batch_id") or "").startswith("excl-batch:")
+    }
+    jzt_raw = _query_dataset_records_all(
+        netshop_base,
+        "rows_netshop_rows",
+        columns=["shop_name", "source_row_key", "last_import_batch_id"],
+        filters=[
+            {"field": "platform", "op": "eq", "value": "京东"},
+            {"field": "source", "op": "eq", "value": "jd_promotion"},
+            {"field": "dataset", "op": "eq", "value": "ad"},
+            {"field": "business_date", "op": "eq", "value": day_str},
+        ],
+        max_pages=200,
+    )
+    valid_jzt_shops |= {
+        str(r.get("shop_name") or "").strip()
+        for r in jzt_raw
+        if str(r.get("last_import_batch_id") or "") in completed_ns_ids
+        and not str(r.get("source_row_key") or "").startswith("EXCL|")
+    }
+    jzt_subjects = expected_groups["jzt"]
+    if jzt_subjects:
+        jzt_ok = all(
+            bool(set(cands) & valid_jzt_shops)
+            or _automation_verified("jd_promotion", "jd_promotion.", day, subject_key=acct)
+            for acct, cands in jzt_subjects
         )
-        jzt_ok = any(str(r.get("last_import_batch_id") or "") in completed_ns_ids for r in jzt_raw)
-    if not jzt_ok:
-        jzt_ok = _automation_verified("jd_promotion", "jd_promotion.", day)
+    else:
+        jzt_ok = bool(valid_jzt_shops) or _automation_verified("jd_promotion", "jd_promotion.", day)
 
-    # 4. alimama_report
+    # 4. alimama_report: every enabled Tmall store must be ready (never pierced by 1st of 6 stores!)
     ali_agg = _query_dataset_records_all(
         netshop_base,
         "rows_netshop_promotion_shop_daily",
-        columns=["id"],
+        columns=["shop_name", "source_batch_id"],
         filters=[
             {"field": "platform", "op": "eq", "value": "天猫"},
             {"field": "business_date", "op": "eq", "value": day_str},
         ],
-        max_pages=1,
+        max_pages=50,
     )
-    alimama_ok = bool(ali_agg)
-    if not alimama_ok:
-        ali_raw = _query_dataset_records_all(
-            netshop_base,
-            "rows_netshop_rows",
-            columns=["last_import_batch_id"],
-            filters=[
-                {"field": "platform", "op": "eq", "value": "天猫"},
-                {"field": "source", "op": "eq", "value": "tmall_promotion"},
-                {"field": "dataset", "op": "eq", "value": "promotion_daily"},
-                {"field": "business_date", "op": "eq", "value": day_str},
-            ],
-            max_pages=5,
+    valid_ali_shops = {
+        str(r.get("shop_name") or "").strip()
+        for r in ali_agg
+        if not str(r.get("source_batch_id") or "").startswith("excl-batch:")
+    }
+    ali_raw = _query_dataset_records_all(
+        netshop_base,
+        "rows_netshop_rows",
+        columns=["shop_name", "source_row_key", "last_import_batch_id"],
+        filters=[
+            {"field": "platform", "op": "eq", "value": "天猫"},
+            {"field": "source", "op": "eq", "value": "tmall_promotion"},
+            {"field": "dataset", "op": "eq", "value": "promotion_daily"},
+            {"field": "business_date", "op": "eq", "value": day_str},
+        ],
+        max_pages=200,
+    )
+    valid_ali_shops |= {
+        str(r.get("shop_name") or "").strip()
+        for r in ali_raw
+        if str(r.get("last_import_batch_id") or "") in completed_ns_ids
+        and not str(r.get("source_row_key") or "").startswith("EXCL|")
+    }
+    ali_subjects = expected_groups["alimama_report"]
+    if ali_subjects:
+        alimama_ok = all(
+            bool(set(cands) & valid_ali_shops)
+            or _automation_verified("tmall_daily", "tmall_daily.promotion", day, subject_key=acct)
+            for acct, cands in ali_subjects
         )
-        alimama_ok = any(str(r.get("last_import_batch_id") or "") in completed_ns_ids for r in ali_raw)
-    if not alimama_ok:
-        alimama_ok = _automation_verified("tmall_daily", "tmall_daily.promotion", day)
+    else:
+        alimama_ok = bool(valid_ali_shops) or _automation_verified("tmall_daily", "tmall_daily.promotion", day)
 
     return {
         "jackyun": "ok" if jackyun_ok else "missing",
@@ -457,6 +604,7 @@ def completeness(report_date: date | datetime | str | None = None) -> dict[str, 
 
 def _completeness_via_orm(day: date) -> dict[str, str]:
     day_str = day.isoformat()
+    expected_groups = _load_expected_store_groups(day)
 
     # 1. jackyun: SalesOrderLine for report_date (paired with completed SalesImportBatch if batches exist)
     sales_qs = SalesOrderLine.objects.filter(business_date=day, is_business_row=True)
@@ -470,55 +618,94 @@ def _completeness_via_orm(day: date) -> dict[str, str]:
     if not jackyun_ok:
         jackyun_ok = _automation_verified("jackyun_daily", "jackyun_daily.sales", day)
 
-    completed_netshop_batches = NetshopImportBatch.objects.filter(
-        id=OuterRef("last_import_batch_id"), status="completed"
+    completed_netshop_batches = (
+        NetshopImportBatch.objects.filter(
+            id=OuterRef("last_import_batch_id"), status="completed"
+        )
+        .exclude(id__startswith="excl-batch:")
     )
 
-    # 2. trade_summary: JD product/trade overview facts for report_date
-    trade_ok = (
+    # 2. trade_summary: every enabled JD store must have non-EXCL completed facts or verified run
+    trade_base_qs = (
         NetshopRow.objects.filter(
             platform="京东",
             source__in=["jd_shop_overview", "jd_sku_daily"],
             dataset__in=["trade_overview", "sku_daily", "spu_daily"],
             business_date=day_str,
         )
+        .exclude(source_row_key__startswith="EXCL|")
         .filter(Exists(completed_netshop_batches))
-        .exists()
     )
-    if not trade_ok:
-        trade_ok = _automation_verified("jd_products", "jd_products.", day)
+    trade_subjects = expected_groups["trade_summary"]
+    if trade_subjects:
+        valid_trade_shops = set(trade_base_qs.values_list("shop_name", flat=True).distinct())
+        trade_ok = all(
+            bool(set(cands) & valid_trade_shops)
+            or _automation_verified("jd_products", "jd_products.", day, subject_key=acct)
+            for acct, cands in trade_subjects
+        )
+    else:
+        trade_ok = trade_base_qs.exists() or _automation_verified("jd_products", "jd_products.", day)
 
-    # 3. jzt: JD promotion spend/orders for report_date
-    jzt_ok = NetshopPromotionShopDaily.objects.filter(
-        platform="京东", business_date=day_str
-    ).exists() or (
+    # 3. jzt: every enabled applicable JD promotion store must have facts or verified run
+    jzt_daily_shops = set(
+        NetshopPromotionShopDaily.objects.filter(platform="京东", business_date=day_str)
+        .exclude(source_batch_id__startswith="excl-batch:")
+        .values_list("shop_name", flat=True)
+        .distinct()
+    )
+    jzt_row_shops = set(
         NetshopRow.objects.filter(
             platform="京东",
             source="jd_promotion",
             dataset="ad",
             business_date=day_str,
         )
+        .exclude(source_row_key__startswith="EXCL|")
         .filter(Exists(completed_netshop_batches))
-        .exists()
+        .values_list("shop_name", flat=True)
+        .distinct()
     )
-    if not jzt_ok:
-        jzt_ok = _automation_verified("jd_promotion", "jd_promotion.", day)
+    valid_jzt_shops = jzt_daily_shops | jzt_row_shops
+    jzt_subjects = expected_groups["jzt"]
+    if jzt_subjects:
+        jzt_ok = all(
+            bool(set(cands) & valid_jzt_shops)
+            or _automation_verified("jd_promotion", "jd_promotion.", day, subject_key=acct)
+            for acct, cands in jzt_subjects
+        )
+    else:
+        jzt_ok = bool(valid_jzt_shops) or _automation_verified("jd_promotion", "jd_promotion.", day)
 
-    # 4. alimama_report: Tmall promotion spend/orders for report_date
-    alimama_ok = NetshopPromotionShopDaily.objects.filter(
-        platform="天猫", business_date=day_str
-    ).exists() or (
+    # 4. alimama_report: every enabled Tmall store must have facts or verified run
+    ali_daily_shops = set(
+        NetshopPromotionShopDaily.objects.filter(platform="天猫", business_date=day_str)
+        .exclude(source_batch_id__startswith="excl-batch:")
+        .values_list("shop_name", flat=True)
+        .distinct()
+    )
+    ali_row_shops = set(
         NetshopRow.objects.filter(
             platform="天猫",
             source="tmall_promotion",
             dataset="promotion_daily",
             business_date=day_str,
         )
+        .exclude(source_row_key__startswith="EXCL|")
         .filter(Exists(completed_netshop_batches))
-        .exists()
+        .values_list("shop_name", flat=True)
+        .distinct()
     )
-    if not alimama_ok:
-        alimama_ok = _automation_verified("tmall_daily", "tmall_daily.promotion", day)
+    valid_ali_shops = ali_daily_shops | ali_row_shops
+    ali_subjects = expected_groups["alimama_report"]
+    if ali_subjects:
+        alimama_ok = all(
+            bool(set(cands) & valid_ali_shops)
+            or _automation_verified("tmall_daily", "tmall_daily.promotion", day, subject_key=acct)
+            for acct, cands in ali_subjects
+        )
+    else:
+        alimama_ok = bool(valid_ali_shops) or _automation_verified("tmall_daily", "tmall_daily.promotion", day)
 
     return {
         "jackyun": "ok" if jackyun_ok else "missing",
@@ -630,21 +817,20 @@ def _discover_shops_orm(month_start: date, report_date: date, period_key: str) -
     )
 
 
-def _discover_shops_http(month_start: date, report_date: date, period_key: str) -> list[tuple[str, str]]:
+def _discover_shops_http(
+    month_start: date,
+    report_date: date,
+    period_key: str,
+    *,
+    sales_agg: dict[str, Any] | None = None,
+) -> list[tuple[str, str]]:
     shop_platform: dict[str, str] = {}
-    sales_rows = _query_dataset_records_all(
-        _sales_reader_base(),
-        "rows_sales_order_lines",
-        columns=["shop_key", "platform_key"],
-        filters=[
-            {"field": "business_date", "op": "gte", "value": month_start.isoformat()},
-            {"field": "business_date", "op": "lte", "value": report_date.isoformat()},
-            {"field": "is_business_row", "op": "eq", "value": True},
-        ],
-    )
-    for row in sales_rows:
-        shop = str(row.get("shop_key") or "").strip()
-        plat = str(row.get("platform_key") or "").strip()
+    agg = sales_agg if sales_agg is not None else _fetch_sales_report_consumer_http(month_start, report_date)
+    for row in agg.get("shops") or []:
+        if not isinstance(row, dict):
+            continue
+        shop = str(row.get("shopKey") or row.get("shop_key") or "").strip()
+        plat = str(row.get("platformKey") or row.get("platform_key") or "").strip()
         if shop:
             shop_platform[shop] = plat if plat and plat != "未分类" else shop_platform.get(shop, "")
 
@@ -949,6 +1135,7 @@ def _load_visitor_conversion_orm(
     completed = NetshopImportBatch.objects.filter(
         id=OuterRef("last_import_batch_id"), status="completed"
     )
+    non_excl_completed = completed.exclude(id__startswith="excl-batch:")
     out: dict[str, dict[str, object]] = {}
     for shop, platform in shop_platforms:
         is_tmall = "天猫" in (platform or "")
@@ -962,7 +1149,7 @@ def _load_visitor_conversion_orm(
             business_date__gte=ms,
             business_date__lte=rd,
         ).filter(Exists(completed))
-        if not is_tmall and not qs.exists():
+        if not is_tmall and not qs.exclude(source_row_key__startswith="EXCL|").exists():
             # Fallback to jd_sku_daily (spu_daily) or jd_shop_overview (trade_overview)
             qs = NetshopRow.objects.filter(
                 shop_name__in=candidates,
@@ -972,7 +1159,12 @@ def _load_visitor_conversion_orm(
                 business_date__lte=rd,
             ).filter(Exists(completed))
 
-        covered_dates = set(qs.values_list("business_date", flat=True).distinct())
+        covered_dates = set(
+            qs.exclude(source_row_key__startswith="EXCL|")
+            .filter(Exists(non_excl_completed))
+            .values_list("business_date", flat=True)
+            .distinct()
+        )
         agg = qs.aggregate(visitors=Sum("visitors"), buyers=Sum("transaction_customers"))
         visitors = int(agg["visitors"] or 0)
         buyers = int(agg["buyers"] or 0)
@@ -1004,18 +1196,30 @@ def _load_visitor_conversion_http(
         "rows_netshop_import_batches",
         columns=["id", "status"],
         filters=[{"field": "status", "op": "eq", "value": "completed"}],
+        max_pages=200,
     )
     completed_ids = {str(b["id"]) for b in batches if b.get("id")}
+    non_excl_completed_ids = {bid for bid in completed_ids if not bid.startswith("excl-batch:")}
     rows = _query_dataset_records_all(
         netshop_base,
         "rows_netshop_rows",
-        columns=["shop_name", "source", "dataset", "business_date", "visitors", "transaction_customers", "last_import_batch_id"],
+        columns=[
+            "shop_name",
+            "source",
+            "dataset",
+            "business_date",
+            "visitors",
+            "transaction_customers",
+            "last_import_batch_id",
+            "source_row_key",
+        ],
         filters=[
             {"field": "source", "op": "in", "value": ["jd_sku_daily", "jd_shop_overview", "tmall_product_daily"]},
             {"field": "dataset", "op": "in", "value": ["sku_daily", "spu_daily", "trade_overview"]},
             {"field": "business_date", "op": "gte", "value": ms},
             {"field": "business_date", "op": "lte", "value": rd},
         ],
+        max_pages=2000,
     )
     out: dict[str, dict[str, object]] = {}
     for shop, platform in shop_platforms:
@@ -1031,7 +1235,13 @@ def _load_visitor_conversion_http(
             and r.get("source") == primary_src
             and r.get("dataset") == primary_ds
         ]
-        if not is_tmall and not matched:
+        real_matched = [
+            r
+            for r in matched
+            if not str(r.get("source_row_key") or "").startswith("EXCL|")
+            and str(r.get("last_import_batch_id") or "") in non_excl_completed_ids
+        ]
+        if not is_tmall and not real_matched:
             matched = [
                 r
                 for r in rows
@@ -1040,7 +1250,13 @@ def _load_visitor_conversion_http(
                 and r.get("source") in {"jd_sku_daily", "jd_shop_overview"}
                 and r.get("dataset") in {"spu_daily", "trade_overview"}
             ]
-        covered_dates = {str(r["business_date"]) for r in matched if r.get("business_date")}
+            real_matched = [
+                r
+                for r in matched
+                if not str(r.get("source_row_key") or "").startswith("EXCL|")
+                and str(r.get("last_import_batch_id") or "") in non_excl_completed_ids
+            ]
+        covered_dates = {str(r["business_date"]) for r in real_matched if r.get("business_date")}
         visitors = sum(int(r.get("visitors") or 0) for r in matched)
         buyers = sum(int(r.get("transaction_customers") or 0) for r in matched)
         missing_days = max(0, expected_days - len(covered_dates))
@@ -1142,7 +1358,11 @@ def _load_sales_mtd_orm(
 
 
 def _load_sales_mtd_http(
-    shops: list[str], month_start: date, day: date
+    shops: list[str],
+    month_start: date,
+    day: date,
+    *,
+    sales_agg: dict[str, Any] | None = None,
 ) -> tuple[dict[str, dict[str, dict[str, dict[str, int]]]], dict[str, dict[date, int]]]:
     per_shop_cat: dict[str, dict[str, dict[str, dict[str, int]]]] = defaultdict(
         lambda: defaultdict(lambda: {"mtd": defaultdict(int), "day": defaultdict(int)})
@@ -1152,49 +1372,36 @@ def _load_sales_mtd_http(
         return per_shop_cat, daily_trend_cents
 
     shop_set = set(shops)
-    rows = _query_dataset_records_all(
-        _sales_reader_base(),
-        "rows_sales_order_lines",
-        columns=[
-            "shop_key",
-            "resolved_category",
-            "business_date",
-            "is_net_sales_row",
-            "is_net_quantity_row",
-            "allocated_amount_cents",
-            "cost_amount_cents",
-            "quantity",
-        ],
-        filters=[
-            {"field": "business_date", "op": "gte", "value": month_start.isoformat()},
-            {"field": "business_date", "op": "lte", "value": day.isoformat()},
-            {"field": "is_business_row", "op": "eq", "value": True},
-        ],
-    )
-    for row in rows:
-        shop = str(row.get("shop_key") or "").strip()
+    agg = sales_agg if sales_agg is not None else _fetch_sales_report_consumer_http(month_start, day)
+
+    for row in agg.get("shopCategoryRows") or []:
+        if not isinstance(row, dict):
+            continue
+        shop = str(row.get("shopKey") or "").strip()
         if shop not in shop_set:
             continue
-        cat = str(row.get("resolved_category") or "").strip() or "未分类"
-        bdate_raw = str(row.get("business_date") or "")[:10]
+        cat = str(row.get("category") or "").strip() or "未分类"
+        bucket_mtd = per_shop_cat[shop][cat]["mtd"]
+        bucket_mtd["amt"] += int(row.get("mtdAmtCents") or 0)
+        bucket_mtd["cost"] += int(row.get("mtdCostCents") or 0)
+        bucket_mtd["qty"] += int(row.get("mtdQty") or 0)
+
+        bucket_day = per_shop_cat[shop][cat]["day"]
+        bucket_day["amt"] += int(row.get("dayAmtCents") or 0)
+        bucket_day["cost"] += int(row.get("dayCostCents") or 0)
+        bucket_day["qty"] += int(row.get("dayQty") or 0)
+
+    for row in agg.get("dailyTrendRows") or []:
+        if not isinstance(row, dict):
+            continue
+        shop = str(row.get("shopKey") or "").strip()
+        if shop not in shop_set:
+            continue
+        bdate_raw = str(row.get("businessDate") or "")[:10]
         if not bdate_raw:
             continue
-        bdate = date.fromisoformat(bdate_raw)
-        amt = int(row.get("allocated_amount_cents") or 0) if row.get("is_net_sales_row") else 0
-        cost = int(row.get("cost_amount_cents") or 0) if row.get("is_net_sales_row") else 0
-        qty = int(row.get("quantity") or 0) if row.get("is_net_quantity_row") else 0
+        daily_trend_cents[shop][date.fromisoformat(bdate_raw)] += int(row.get("amtCents") or 0)
 
-        bucket_mtd = per_shop_cat[shop][cat]["mtd"]
-        bucket_mtd["amt"] += amt
-        bucket_mtd["cost"] += cost
-        bucket_mtd["qty"] += qty
-        daily_trend_cents[shop][bdate] += amt
-
-        if bdate == day:
-            bucket_day = per_shop_cat[shop][cat]["day"]
-            bucket_day["amt"] += amt
-            bucket_day["cost"] += cost
-            bucket_day["qty"] += qty
     return per_shop_cat, daily_trend_cents
 
 
@@ -1212,14 +1419,22 @@ def build(
     time_progress = round(day_index / month_days, 6)
     period_key = f"{day.year:04d}-{day.month:02d}"
 
-    shop_platforms = _discover_shops(month_start, day, period_key)
+    sales_agg_cache: dict[str, Any] | None = None
+    if _is_split_workflow_role():
+        sales_agg_cache = _fetch_sales_report_consumer_http(month_start, day)
+        shop_platforms = _discover_shops_http(month_start, day, period_key, sales_agg=sales_agg_cache)
+    else:
+        shop_platforms = _discover_shops(month_start, day, period_key)
     shops = [s for s, _p in shop_platforms]
     targets = _load_targets(period_key, shop_platforms)
     ads = _load_promotion_metrics(shop_platforms, month_start, day)
     visitors_by_shop = _load_visitor_conversion(shop_platforms, month_start, day)
 
     # Query SalesOrderLine for MTD & single day
-    per_shop_cat, daily_trend_cents = _load_sales_mtd(shops, month_start, day)
+    if sales_agg_cache is not None:
+        per_shop_cat, daily_trend_cents = _load_sales_mtd_http(shops, month_start, day, sales_agg=sales_agg_cache)
+    else:
+        per_shop_cat, daily_trend_cents = _load_sales_mtd(shops, month_start, day)
 
     def _group_rows_for(cat_map: dict[str, dict[str, dict[str, int]]]) -> list[dict[str, object]]:
         rows: list[dict[str, object]] = []
@@ -1477,8 +1692,8 @@ def render_html(data: dict[str, object]) -> tuple[str, int, int]:
     n_gaps = max(0, len(blocks) - 1)
     readiness = data.get("readiness") or {}
     missing_labels = readiness.get("missingLabels") or []
-    banner_h = 34 if missing_labels else 0
-    height = max(240, 56 + banner_h + 48 + n_rows * 28 + n_gaps * 8 + 44)
+    banner_h = 36 if missing_labels else 0
+    height = max(260, 64 + banner_h + 52 + n_rows * 29 + n_gaps * 10 + 60)
 
     col_styles = "\n".join(
         f"col:nth-child({idx + 1}){{width:{w * px_per_unit:.1f}px}}"

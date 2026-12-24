@@ -387,60 +387,47 @@ def _aggregate_sales_lines(raw_lines: Sequence[dict[str, Any]], month_set: set[s
     ]
 
 
-def _fetch_sales_shop_rows_http(months: Sequence[str]) -> list[dict[str, Any]] | None:
+def _fetch_sales_shop_rows_http(months: Sequence[str]) -> list[dict[str, Any]]:
     base_url = _reader_base_url("TERUISI_DJANGO_SALES_READER_BASE_URL", "http://127.0.0.1:8001")
     if not base_url:
-        return None
-    month_set = set(months)
-    if not month_set:
+        raise FinanceApiError("销售读取服务地址配置无效，无法执行财报对账", code="service_unavailable", status=503)
+    month_list = sorted({str(m).strip() for m in months if str(m).strip()})
+    if not month_list:
         return []
-    min_month = min(month_set)
-    max_month = max(month_set)
-    year, mon = (int(x) for x in max_month.split("-"))
-    next_y, next_m = (year + 1, 1) if mon == 12 else (year, mon + 1)
-    start_date = f"{min_month}-01"
-    end_exclusive = f"{next_y:04d}-{next_m:02d}-01"
-    all_lines: list[dict[str, Any]] = []
-    cursor: str | None = None
-    for _ in range(50):
-        query_body: dict[str, Any] = {
-            "columns": ["business_date", "platform_key", "shop_key", "business_type", "allocated_amount_cents"],
-            "filters": [
-                {"field": "business_date", "op": "gte", "value": start_date},
-                {"field": "business_date", "op": "lt", "value": end_exclusive},
-                {"field": "is_business_row", "op": "eq", "value": True},
-                {"field": "is_net_sales_row", "op": "eq", "value": True},
-            ],
-            "pageSize": 100,
-        }
-        if cursor:
-            query_body["cursor"] = cursor
-        resp = _internal_hmac_get_or_post(
-            base_url,
-            "/api/ai/dataset-records",
-            method="POST",
-            payload={"dataset": "rows_sales_order_lines", "query": query_body},
-        )
-        if resp is None or not isinstance(resp.get("rows"), list):
-            return None if not all_lines else _aggregate_sales_lines(all_lines, month_set)
-        all_lines.extend(r for r in resp["rows"] if isinstance(r, dict))
-        cursor = resp.get("nextCursor")
-        if not resp.get("hasMore") or not cursor:
-            break
-    return _aggregate_sales_lines(all_lines, month_set)
+    resp = _internal_hmac_get_or_post(
+        base_url,
+        "/api/sales/consumers/query",
+        method="POST",
+        payload={"operation": "finance_shop_monthly", "months": month_list},
+        timeout=20.0,
+    )
+    if not isinstance(resp, dict):
+        raise FinanceApiError("无法从销售读取服务获取月度逐店聚合数据（已失败关闭）", code="service_unavailable", status=503)
+    data = resp.get("data") if isinstance(resp.get("data"), dict) else resp
+    if not isinstance(data, dict) or not isinstance(data.get("rows"), list):
+        raise FinanceApiError("销售月度逐店聚合返回结构异常（已失败关闭）", code="service_unavailable", status=503)
+    if data.get("truncated") is True:
+        raise FinanceApiError("销售月度逐店聚合结果超界截断，拒绝使用半截数据算账", code="service_unavailable", status=503)
+    return [dict(r) for r in data["rows"] if isinstance(r, dict)]
 
 
-def _try_load_sales_shop_rows(months: Sequence[str]) -> list[dict[str, Any]] | None:
-    """Load SalesOrderLine shop aggregates via ORM in single-DB mode, or HMAC reader HTTP in split-role mode."""
-    month_set = set(months)
+def _is_insufficient_privilege(error: BaseException) -> bool:
+    cause = getattr(error, "__cause__", None)
+    return getattr(cause, "sqlstate", None) == "42501" or "permission denied" in str(error).lower()
+
+
+def _try_load_sales_shop_rows(months: Sequence[str]) -> list[dict[str, Any]]:
+    """Load SalesOrderLine shop aggregates via ORM in single-DB mode, or 1 HMAC consumer query in split-role mode."""
+    month_set = {str(m).strip() for m in months if str(m).strip()}
     if not month_set:
         return []
-    if getattr(settings, "DJANGO_PROCESS_ROLE", "development") == "finance_writer":
-        return _fetch_sales_shop_rows_http(months)
+    if getattr(settings, "DJANGO_PROCESS_ROLE", "development") in {"finance_reader", "finance_writer"}:
+        return _fetch_sales_shop_rows_http(sorted(month_set))
     try:
-        from sales.models import SalesOrderLine
+        from django.db.models import Exists, OuterRef
+        from sales.models import SalesImportBatch, SalesOrderLine
     except Exception:
-        return _fetch_sales_shop_rows_http(months)
+        return _fetch_sales_shop_rows_http(sorted(month_set))
 
     try:
         min_month = min(month_set)
@@ -449,19 +436,181 @@ def _try_load_sales_shop_rows(months: Sequence[str]) -> list[dict[str, Any]] | N
         next_y, next_m = (year + 1, 1) if mon == 12 else (year, mon + 1)
         start_date = f"{min_month}-01"
         end_exclusive = f"{next_y:04d}-{next_m:02d}-01"
+        base_qs = SalesOrderLine.objects.filter(
+            business_date__gte=start_date,
+            business_date__lt=end_exclusive,
+            is_business_row=True,
+            is_net_sales_row=True,
+        )
+        if SalesImportBatch.objects.exists():
+            completed_batches = SalesImportBatch.objects.filter(
+                id=OuterRef("last_import_batch_id"), status="completed"
+            )
+            base_qs = base_qs.filter(Exists(completed_batches))
         qs = list(
-            SalesOrderLine.objects.filter(
-                business_date__gte=start_date,
-                business_date__lt=end_exclusive,
-                is_business_row=True,
-                is_net_sales_row=True,
-            ).values("business_date", "platform_key", "shop_key", "business_type", "allocated_amount_cents")
+            base_qs.values(
+                "business_date", "platform_key", "shop_key", "channel_key", "business_type", "allocated_amount_cents"
+            )
         )
         return _aggregate_sales_lines(qs, month_set)
-    except DatabaseError:
-        return _fetch_sales_shop_rows_http(months)
-    except Exception:
-        return None
+    except DatabaseError as err:
+        if _is_insufficient_privilege(err):
+            return _fetch_sales_shop_rows_http(sorted(month_set))
+        raise FinanceApiError("读取吉客云销售对账数据失败", code="service_unavailable", status=503) from err
+
+
+# Controlled platform-scoped canonical store alias registry (Finance short names <-> Jackyun standard full names)
+_JD_CANONICAL_SHOP_ALIASES: dict[str, tuple[str, ...]] = {
+    "jd:selfop_chudian": (
+        "京东-志高商用厨电自营旗舰店",
+        "志高商用厨电自营旗舰店",
+        "商用厨电自营旗舰店",
+        "商用厨电自营店",
+        "厨电自营旗舰店",
+        "厨电自营店",
+        "厨电自营",
+        "京东自营旗舰店",
+        "志高自营旗舰店",
+        "自营旗舰店",
+        "京东自营",
+        "志高自营",
+    ),
+    "jd:yiyong_equipment": (
+        "京东-志高商用设备旗舰店",
+        "志高商用设备旗舰店",
+        "商用设备旗舰店",
+        "商用设备店",
+        "商用设备",
+        "志高商用设备",
+        "亿用",
+        "志高亿用",
+        "京东亿用",
+        "京东-亿用",
+        "亿用旗舰店",
+        "亿用店",
+    ),
+    "jd:maidehao_slicer": (
+        "京东-志高切肉机旗舰店",
+        "志高切肉机旗舰店",
+        "切肉机旗舰店",
+        "切肉机店",
+        "切肉机",
+        "志高切肉机",
+        "商用切肉机",
+        "迈德豪",
+        "志高迈德豪",
+        "京东迈德豪",
+        "京东-迈德豪",
+        "迈德豪旗舰店",
+        "迈德豪店",
+    ),
+    "jd:chudian_pop": (
+        "京东-志高商用厨电旗舰店",
+        "志高商用厨电旗舰店",
+        "商用厨电旗舰店",
+        "商用厨电店",
+        "商用厨电",
+        "志高商用厨电",
+        "厨电旗舰店",
+        "厨电店",
+        "厨电",
+        "志高厨电",
+        "京东厨电",
+        "京东-厨电",
+    ),
+    "jd:cuizhiwang_dishwasher": (
+        "京东-志高商用洗碗机旗舰店",
+        "志高商用洗碗机旗舰店",
+        "商用洗碗机旗舰店",
+        "商用洗碗机店",
+        "商用洗碗机",
+        "志高商用洗碗机",
+        "洗碗机旗舰店",
+        "洗碗机店",
+        "洗碗机",
+        "志高洗碗机",
+        "炊之王",
+        "志高炊之王",
+        "京东炊之王",
+        "京东-炊之王",
+        "炊之王旗舰店",
+        "炊之王店",
+    ),
+}
+
+_TMALL_CANONICAL_SHOP_ALIASES: dict[str, tuple[str, ...]] = {
+    "tmall:yijiu": ("天猫-志高亿玖专卖店", "志高亿玖专卖店", "亿玖专卖店", "亿玖店", "志高亿玖", "天猫亿玖", "亿玖"),
+    "tmall:lili": ("天猫-志高丽力专卖店", "志高丽力专卖店", "丽力专卖店", "丽力店", "志高丽力", "天猫丽力", "丽力"),
+    "tmall:tuofeng": ("天猫-志高拓丰专卖店", "志高拓丰专卖店", "拓丰专卖店", "拓丰店", "志高拓丰", "天猫拓丰", "拓丰"),
+    "tmall:yiyong": ("天猫-志高亿用专卖店", "志高亿用专卖店", "亿用专卖店", "亿用店", "志高亿用", "天猫亿用", "亿用"),
+    "tmall:cuizhiwang": ("天猫-志高炊之王专卖店", "志高炊之王专卖店", "炊之王专卖店", "炊之王店", "志高炊之王", "天猫炊之王", "炊之王"),
+    "tmall:masitu": ("天猫-志高马思图专卖店", "志高马思图专卖店", "马思图专卖店", "马思图店", "志高马思图", "天猫马思图", "马思图"),
+    "tmall:ledu": ("天猫-志高乐度专卖店", "志高乐度专卖店", "乐度专卖店", "乐度店", "志高乐度", "天猫乐度", "乐度"),
+    "tmall:maidehao": ("天猫-志高迈德豪专卖店", "志高迈德豪专卖店", "迈德豪专卖店", "迈德豪店", "志高迈德豪", "天猫迈德豪", "迈德豪"),
+    "tmall:chimeng": ("天猫-志高驰梦专卖店", "志高驰梦专卖店", "驰梦专卖店", "驰梦店", "志高驰梦", "天猫驰梦", "驰梦"),
+    "tmall:chigo_flagship": ("天猫-志高官方旗舰店", "天猫-志高旗舰店", "志高官方旗舰店", "志高旗舰店"),
+}
+
+
+def _clean_shop_token(text: str) -> str:
+    return re.sub(r"[\s\u3000()（）【】\[\]·]+", "", (text or "").strip()).lower()
+
+
+_JD_ALIAS_LOOKUP: dict[str, str] = {
+    _clean_shop_token(alias): canon
+    for canon, aliases in _JD_CANONICAL_SHOP_ALIASES.items()
+    for alias in aliases
+}
+_TMALL_ALIAS_LOOKUP: dict[str, str] = {
+    _clean_shop_token(alias): canon
+    for canon, aliases in _TMALL_CANONICAL_SHOP_ALIASES.items()
+    for alias in aliases
+}
+
+
+def canonical_reconcile_platform(platform: str, shop_name: str = "", channel: str = "") -> str:
+    p = (platform or "").strip()
+    s = (shop_name or "").strip()
+    c = (channel or "").strip()
+    if "京东" in p or p.upper() == "JD" or "京东" in c or s.startswith(("京东-", "JD-")):
+        return "京东"
+    if "天猫" in p or "淘宝" in p or p.upper() in {"TMALL", "TB"} or "天猫" in c or s.startswith(("天猫-", "淘宝-", "TM-")):
+        return "天猫"
+    if "拼多多" in p or p.upper() == "PDD" or "拼多多" in c or s.startswith("拼多多-"):
+        return "拼多多"
+    if "抖音" in p or "抖音" in c or s.startswith("抖音-"):
+        return "抖音"
+    return p or "未分组"
+
+
+def canonical_reconcile_shop_key(norm_platform: str, shop_name: str) -> str:
+    """Resolve exact / controlled-alias canonical shop identity within a normalized platform."""
+    token = _clean_shop_token(shop_name)
+    if not token:
+        return ""
+    if norm_platform == "京东" and token in _JD_ALIAS_LOOKUP:
+        return _JD_ALIAS_LOOKUP[token]
+    if norm_platform == "天猫" and token in _TMALL_ALIAS_LOOKUP:
+        return _TMALL_ALIAS_LOOKUP[token]
+    return f"raw:{token}"
+
+
+def _extract_shop_core_token(shop_name: str) -> tuple[str, bool]:
+    """Return (stripped_core_token, is_self_operated) for Tier-3 unambiguous 1-to-1 fallback matching."""
+    text = _clean_shop_token(shop_name)
+    is_selfop = "自营" in text
+    for prefix in ("京东-", "天猫-", "淘宝-", "拼多多-", "抖音-", "jd-", "tm-", "京东", "天猫", "淘宝"):
+        if text.startswith(prefix) and len(text) > len(prefix):
+            text = text[len(prefix) :]
+    if text.startswith("志高") and len(text) > 2:
+        text = text[2:]
+    for suffix in ("自营官方旗舰店", "自营旗舰店", "官方旗舰店", "旗舰店", "专卖店", "专营店", "自营店", "店"):
+        if text.endswith(suffix) and len(text) > len(suffix):
+            text = text[: -len(suffix)]
+            break
+    if text.startswith("商用") and len(text) > 2:
+        text = text[2:]
+    return text, is_selfop
 
 
 def generate_finance_vs_erp_diff_workbook(
@@ -475,14 +624,39 @@ def generate_finance_vs_erp_diff_workbook(
     if not month_list:
         raise FinanceApiError("生成财报与吉客云差异表至少需要一个月份")
 
-    fin_metrics = _load_finance_shop_metrics(month_list)
-    erp_rows = list(erp_shop_rows) if erp_shop_rows is not None else (_try_load_sales_shop_rows(month_list) or [])
+    raw_fin_metrics = _load_finance_shop_metrics(month_list)
+    erp_rows = list(erp_shop_rows) if erp_shop_rows is not None else _try_load_sales_shop_rows(month_list)
 
-    erp_by_key: dict[tuple[str, str, str], dict[str, int]] = {}
-    erp_by_month_shop: dict[tuple[str, str], dict[str, int]] = {}
+    # Normalize & aggregate Finance shop buckets by (month, norm_platform, canonical_shop_key)
+    fin_buckets: dict[tuple[str, str, str], dict[str, Any]] = {}
+    exact_fin_key_by_raw: dict[tuple[str, str, str], tuple[str, str, str]] = {}
+    for (m, raw_plat, raw_shop), vals in sorted(raw_fin_metrics.items()):
+        norm_plat = canonical_reconcile_platform(raw_plat, raw_shop)
+        ckey = canonical_reconcile_shop_key(norm_plat, raw_shop)
+        bkey = (m, norm_plat, ckey)
+        exact_fin_key_by_raw[(m, norm_plat, _clean_shop_token(raw_shop))] = bkey
+        if bkey not in fin_buckets:
+            fin_buckets[bkey] = {
+                "display_platform": raw_plat,
+                "display_shop": raw_shop,
+                "gross_sales_cents": 0,
+                "return_amount_cents": 0,
+                "net_sales_cents": 0,
+                "kingdee_rebate_cents": 0,
+            }
+        fb = fin_buckets[bkey]
+        fb["gross_sales_cents"] += int(vals.get("gross_sales_cents", 0))
+        fb["return_amount_cents"] += int(vals.get("return_amount_cents", 0))
+        fb["net_sales_cents"] += int(vals.get("net_sales_cents", 0))
+        fb["kingdee_rebate_cents"] += int(vals.get("kingdee_rebate_cents", 0))
+
+    # Normalize & aggregate ERP shop buckets (Tier 1 exact match first, Tier 2 controlled alias second)
+    erp_buckets: dict[tuple[str, str, str], dict[str, Any]] = {}
+    erp_unplatformed: list[tuple[str, str, dict[str, Any]]] = []
     for row in erp_rows:
         m = str(row.get("month") or month_list[0]).strip()
-        platform = str(row.get("platform") or "").strip()
+        raw_plat = str(row.get("platform") or "").strip()
+        raw_chan = str(row.get("channel") or "").strip()
         shop_name = str(row.get("shopName") or row.get("shop_name") or "").strip()
         if not shop_name:
             continue
@@ -503,35 +677,109 @@ def generate_finance_vs_erp_diff_workbook(
         else:
             single_return_cents = _to_cents(row.get("singleReturnYuan") or 0, field_name="singleReturnYuan")
         rebate_override = row.get("kingdeeRebateCents")
-        entry = {
+        item_vals = {
+            "erp_shop_name": shop_name,
+            "display_platform": raw_plat or "未分组",
             "shipped_cents": shipped_cents,
             "exchange_cents": exchange_cents,
             "single_return_cents": single_return_cents,
             "rebate_override_cents": int(rebate_override) if rebate_override is not None else None,
         }
-        if platform:
-            erp_by_key[(m, platform, shop_name)] = entry
+        inferred_plat = canonical_reconcile_platform(raw_plat, shop_name, raw_chan) if (raw_plat or raw_chan or shop_name.startswith(("京东-", "天猫-", "淘宝-", "拼多多-", "抖音-"))) else ""
+        if not inferred_plat:
+            erp_unplatformed.append((m, shop_name, item_vals))
+            continue
+        # Tier 1: exact raw token match against Finance row in same (month, norm_platform)
+        raw_tok = _clean_shop_token(shop_name)
+        if (m, inferred_plat, raw_tok) in exact_fin_key_by_raw:
+            bkey = exact_fin_key_by_raw[(m, inferred_plat, raw_tok)]
         else:
-            erp_by_month_shop[(m, shop_name)] = entry
+            # Tier 2: canonical store registry match
+            bkey = (m, inferred_plat, canonical_reconcile_shop_key(inferred_plat, shop_name))
+        if bkey not in erp_buckets:
+            erp_buckets[bkey] = dict(item_vals)
+        else:
+            eb = erp_buckets[bkey]
+            eb["shipped_cents"] += shipped_cents
+            eb["exchange_cents"] += exchange_cents
+            eb["single_return_cents"] += single_return_cents
+            if item_vals["rebate_override_cents"] is not None:
+                eb["rebate_override_cents"] = (eb["rebate_override_cents"] or 0) + int(item_vals["rebate_override_cents"])
+
+    # Match unplatformed ERP rows when unambiguous within the month
+    for m, shop_name, item_vals in erp_unplatformed:
+        candidates = [
+            f_key
+            for f_key, fb in fin_buckets.items()
+            if f_key[0] == m
+            and (
+                _clean_shop_token(fb["display_shop"]) == _clean_shop_token(shop_name)
+                or canonical_reconcile_shop_key(f_key[1], shop_name) == f_key[2]
+            )
+        ]
+        target_key = candidates[0] if len(candidates) == 1 else (m, "未分组", canonical_reconcile_shop_key("未分组", shop_name))
+        if target_key not in erp_buckets:
+            erp_buckets[target_key] = dict(item_vals)
+        else:
+            eb = erp_buckets[target_key]
+            eb["shipped_cents"] += item_vals["shipped_cents"]
+            eb["exchange_cents"] += item_vals["exchange_cents"]
+            eb["single_return_cents"] += item_vals["single_return_cents"]
+
+    # Tier 3: unambiguous 1-to-1 normalized core-token match within (month, norm_platform)
+    unmatched_fin = [k for k in fin_buckets if k not in erp_buckets]
+    unmatched_erp = [k for k in erp_buckets if k not in fin_buckets]
+    if unmatched_fin and unmatched_erp:
+        fin_cores = {k: _extract_shop_core_token(fin_buckets[k]["display_shop"]) for k in unmatched_fin}
+        erp_cores = {k: _extract_shop_core_token(erp_buckets[k]["erp_shop_name"]) for k in unmatched_erp}
+        proposed_fin_to_erp: dict[tuple[str, str, str], list[tuple[str, str, str]]] = defaultdict(list)
+        proposed_erp_to_fin: dict[tuple[str, str, str], list[tuple[str, str, str]]] = defaultdict(list)
+        for fk in unmatched_fin:
+            f_core, f_selfop = fin_cores[fk]
+            if len(f_core) < 2:
+                continue
+            for ek in unmatched_erp:
+                if fk[0] != ek[0] or fk[1] != ek[1]:
+                    continue
+                e_core, e_selfop = erp_cores[ek]
+                if len(e_core) < 2 or f_selfop != e_selfop:
+                    continue
+                if f_core == e_core or f_core in e_core or e_core in f_core:
+                    proposed_fin_to_erp[fk].append(ek)
+                    proposed_erp_to_fin[ek].append(fk)
+        for fk, eks in proposed_fin_to_erp.items():
+            if len(eks) == 1 and len(proposed_erp_to_fin[eks[0]]) == 1:
+                erp_buckets[fk] = erp_buckets.pop(eks[0])
 
     rebate_overrides: dict[tuple[str, str, str], int] = {}
     for rrow in kingdee_rebates or []:
         m = str(rrow.get("month") or month_list[0]).strip()
-        p = str(rrow.get("platform") or "未分组").strip()
-        s = str(rrow.get("shopName") or rrow.get("shop_name") or "").strip()
+        raw_p = str(rrow.get("platform") or "未分组").strip()
+        raw_s = str(rrow.get("shopName") or rrow.get("shop_name") or "").strip()
+        if not raw_s:
+            continue
         amt = (
             int(rrow["rebateCents"])
             if "rebateCents" in rrow and rrow["rebateCents"] is not None
             else _to_cents(rrow.get("rebateYuan") or 0, field_name="rebateYuan")
         )
-        rebate_overrides[(m, p, s)] = amt
+        norm_p = canonical_reconcile_platform(raw_p, raw_s)
+        raw_tok = _clean_shop_token(raw_s)
+        rkey = (
+            exact_fin_key_by_raw[(m, norm_p, raw_tok)]
+            if (m, norm_p, raw_tok) in exact_fin_key_by_raw
+            else (m, norm_p, canonical_reconcile_shop_key(norm_p, raw_s))
+        )
+        rebate_overrides[rkey] = amt
 
-    all_keys = sorted(set(fin_metrics.keys()) | set(erp_by_key.keys()))
-    # Include unplatformed ERP rows not matched to finance
-    matched_ms = {(m, s) for (m, _, s) in all_keys}
-    for (m, s) in sorted(erp_by_month_shop.keys()):
-        if (m, s) not in matched_ms:
-            all_keys.append((m, "未分组", s))
+    all_bkeys = sorted(
+        set(fin_buckets.keys()) | set(erp_buckets.keys()),
+        key=lambda k: (
+            k[0],
+            fin_buckets[k]["display_platform"] if k in fin_buckets else erp_buckets[k]["display_platform"],
+            fin_buckets[k]["display_shop"] if k in fin_buckets else erp_buckets[k]["erp_shop_name"],
+        ),
+    )
 
     detail_rows: list[list[Any]] = [
         [
@@ -567,16 +815,20 @@ def generate_finance_vs_erp_diff_workbook(
     )
 
     records: list[dict[str, Any]] = []
-    for month, platform, shop_name in all_keys:
-        fin = fin_metrics.get((month, platform, shop_name), {})
-        erp = erp_by_key.get((month, platform, shop_name)) or erp_by_month_shop.get((month, shop_name))
+    for bkey in all_bkeys:
+        month = bkey[0]
+        fin = fin_buckets.get(bkey, {})
+        erp = erp_buckets.get(bkey)
+        platform = str(fin.get("display_platform") or (erp["display_platform"] if erp else bkey[1]))
+        shop_name = str(fin.get("display_shop") or (erp["erp_shop_name"] if erp else ""))
+        erp_shop_name = str(erp["erp_shop_name"]) if erp else ""
         gross_cents = int(fin.get("gross_sales_cents", 0))
         fin_ret_cents = int(fin.get("return_amount_cents", 0))
         reported_net_cents = int(fin.get("net_sales_cents", 0))
 
         kingdee_rebate_cents = int(fin.get("kingdee_rebate_cents", 0))
-        if (month, platform, shop_name) in rebate_overrides:
-            kingdee_rebate_cents = rebate_overrides[(month, platform, shop_name)]
+        if bkey in rebate_overrides:
+            kingdee_rebate_cents = rebate_overrides[bkey]
         elif erp is not None and erp.get("rebate_override_cents") is not None:
             kingdee_rebate_cents = int(erp["rebate_override_cents"])  # type: ignore[arg-type]
 
@@ -621,6 +873,8 @@ def generate_finance_vs_erp_diff_workbook(
             "month": month,
             "platform": platform,
             "shopName": shop_name,
+            "erpShopName": erp_shop_name,
+            "canonicalShopKey": bkey[2],
             "grossSalesCents": gross_cents,
             "returnAmountCents": fin_ret_cents,
             "reportedNetSalesCents": reported_net_cents,
@@ -767,31 +1021,37 @@ def _dedupe_logistics_bills(rows: Sequence[dict[str, Any]]) -> list[dict[str, An
 def _fetch_selfop_facts_http() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     base_url = _reader_base_url("TERUISI_DJANGO_INVENTORY_READER_BASE_URL", "http://127.0.0.1:8051")
     if not base_url:
-        return [], []
+        raise FinanceApiError("库存读取服务地址配置无效，无法加载自营对账数据", code="service_unavailable", status=503)
     recon_rows: list[dict[str, Any]] = []
     bill_rows: list[dict[str, Any]] = []
 
     for op, target in (("reconciliation", recon_rows), ("logistics_bills", bill_rows)):
-        for page in range(1, 21):
+        total = 0
+        for page in range(1, 201):
             resp = _internal_hmac_get_or_post(
                 base_url,
                 "/api/inventory/jd-self-operated",
                 method="GET",
                 query=f"operation={op}&page={page}&pageSize=100",
+                timeout=15.0,
             )
-            data = resp.get("data") if isinstance(resp, dict) and isinstance(resp.get("data"), dict) else resp
+            if not isinstance(resp, dict):
+                raise FinanceApiError(f"无法从库存读取服务获取自营 {op} 数据（已失败关闭）", code="service_unavailable", status=503)
+            data = resp.get("data") if isinstance(resp.get("data"), dict) else resp
             if not isinstance(data, dict) or not isinstance(data.get("items"), list):
-                break
+                raise FinanceApiError(f"库存读取服务自营 {op} 返回结构无效（已失败关闭）", code="service_unavailable", status=503)
             items = [item for item in data["items"] if isinstance(item, dict)]
             target.extend(items)
             total = int(data.get("total") or 0)
             if not items or len(target) >= total or len(items) < 100:
                 break
+        if total > 0 and len(target) < total:
+            raise FinanceApiError(f"库存自营 {op} 数据超过分页上限未读完，拒绝使用截断数据算账", code="service_unavailable", status=503)
     return recon_rows, bill_rows
 
 
 def _try_load_selfop_facts() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    if getattr(settings, "DJANGO_PROCESS_ROLE", "development") == "finance_writer":
+    if getattr(settings, "DJANGO_PROCESS_ROLE", "development") in {"finance_reader", "finance_writer"}:
         return _fetch_selfop_facts_http()
     try:
         from inventory.jd_logistics_models import JdLogisticsBatch, JdLogisticsFact
@@ -822,10 +1082,10 @@ def _try_load_selfop_facts() -> tuple[list[dict[str, Any]], list[dict[str, Any]]
                 ).values_list("data", flat=True)[:50_000]
             )
         return recon_rows, bill_rows
-    except DatabaseError:
-        return _fetch_selfop_facts_http()
-    except Exception:
-        return [], []
+    except DatabaseError as err:
+        if _is_insufficient_privilege(err):
+            return _fetch_selfop_facts_http()
+        raise FinanceApiError("读取自营对账与物流单事实失败", code="service_unavailable", status=503) from err
 
 
 def generate_selfop_rebate_reconciliation_workbook(

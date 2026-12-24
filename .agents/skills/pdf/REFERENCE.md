@@ -1,5 +1,7 @@
 # PDF Processing Advanced Reference
 
+> **运行环境边界（重要）**：本文所列第三方库与命令行工具（`pypdfium2`、`pdf-lib`、`pdfjs-dist`、`poppler-utils`、`qpdf`、`pdfplumber`、`reportlab`、`pypdf`、`pytesseract`、`pdf2image`）**均未在 AI 沙箱容器内预装**，仅适用于已安装对应依赖的宿主机环境。容器内请使用系统 `generate_business_file` 工具或纯 Python 标准库 / 离线打印版 HTML 方案，不要在容器内执行包安装命令。
+
 This document contains advanced PDF processing features, detailed examples, and additional libraries not covered in the main skill instructions.
 
 ## pypdfium2 Library (Apache/BSD License)

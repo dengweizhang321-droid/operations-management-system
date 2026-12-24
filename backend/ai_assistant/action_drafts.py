@@ -110,11 +110,16 @@ DRAFT_TTL_MINUTES = 15
 def _generate_confirm_code(owner_email: str) -> str:
     active_codes = set(
         AiConfirmedActionDraft.objects.filter(
-            owner_email=owner_email.lower(),
             status="draft",
         ).values_list("confirm_code", flat=True)
+    ) | set(
+        AiConfirmedActionDraft.objects.filter(
+            owner_email=owner_email.lower(),
+        )
+        .order_by("-created_at")[:40]
+        .values_list("confirm_code", flat=True)
     )
-    for _ in range(30):
+    for _ in range(40):
         code = "".join(secrets.choice(_CONFIRM_ALPHABET) for _ in range(4))
         if code not in active_codes:
             return code
@@ -428,17 +433,133 @@ def create_draft(body: dict[str, Any], principal) -> dict[str, Any]:
     return {"item": draft_record(row)}
 
 
-def confirm_and_execute(body: dict[str, Any], principal, *, config_reader=None) -> dict[str, Any]:
+def _authorize_draft_actor(
+    row: AiConfirmedActionDraft,
+    principal,
+    *,
+    action_label: str = "操作该确认草稿",
+    conversation_type: str = "",
+    conversation_id: str = "",
+    config_reader=None,
+) -> None:
+    if row.action_kind in L1_ADMIN_ONLY_KINDS:
+        dws_bridge.require_l1_admin(principal)
+    elif row.action_kind in UNSCOPED_OPERATOR_OR_ADMIN_KINDS:
+        system_actions.require_unscoped_operator_or_admin(principal, action_label)
+
+    if row.owner_email.lower() == principal.email.lower():
+        authorize_owner(row, principal)
+        return
+
+    # Allow another authorized unscoped actor in the same approved DingTalk group
+    # to confirm/reject a DingTalk-sourced draft (e.g. scheduled task created by admin).
+    if row.source_channel != "dingtalk" or getattr(principal, "scope", None) is not None:
+        authorize_owner(row, principal)
+        return
+    if row.action_kind in UNSCOPED_OPERATOR_OR_ADMIN_KINDS:
+        if getattr(principal, "role", None) not in {"operator", "admin"}:
+            raise AiError(f"仅无数据范围限制的运营人员或管理员可{action_label}", "forbidden", 403)
+    else:
+        if getattr(principal, "role", None) != "admin":
+            raise AiError(f"仅无数据范围限制的超级管理员可{action_label}", "forbidden", 403)
+
+    if conversation_type and conversation_type != "2":
+        raise AiError("定时任务或他人发起的群草稿仅允许在原钉钉群内确认或取消", "access_denied", 403)
+    if conversation_id and config_reader is not None:
+        cfg = config_reader()
+        allowed_group_ids = {g["id"] for g in (cfg.get("groups") or []) if isinstance(g, dict) and g.get("id")}
+        if conversation_id not in allowed_group_ids:
+            raise AiError("当前钉钉群未获批准，无法确认或取消草稿", "access_denied", 403)
+    if conversation_id:
+        from . import models as ai_models
+
+        sched_run = (
+            ai_models.AiDingTalkScheduleRun.objects.select_related("schedule")
+            .filter(schedule__target_type="group", facts_json__contains=row.id)
+            .order_by("-created_at")
+            .first()
+        )
+        if sched_run is not None and sched_run.schedule.target_id != conversation_id:
+            raise AiError("该确认码归属其他钉钉群定时任务，禁止跨群确认或取消", "access_denied", 403)
+
+
+def _extract_reconciliation_deliveries(
+    result_payload: dict[str, Any],
+    owner_email: str,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Save reconciliation XLSX base64 blobs as generated files for DingTalk delivery
+    and strip large `contentBase64` fields before persisting `receipt_json` in PostgreSQL."""
+    deliveries: list[dict[str, Any]] = []
+
+    def _sanitize(node: Any) -> Any:
+        if isinstance(node, list):
+            return [_sanitize(item) for item in node]
+        if not isinstance(node, dict):
+            return node
+        b64 = node.get("contentBase64")
+        if isinstance(b64, str) and b64 and (node.get("fileName") or node.get("mimeType")):
+            raw = base64.b64decode(b64)
+            sha = str(node.get("sha256") or hashlib.sha256(raw).hexdigest())
+            fname = str(node.get("fileName") or "核销工作簿.xlsx")
+            ext = fname.rsplit(".", 1)[-1].lower() if "." in fname else "xlsx"
+            mime = str(
+                node.get("mimeType")
+                or "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            )
+            stored = save_generated_file(
+                {
+                    "fileName": fname,
+                    "format": ext,
+                    "mimeType": mime,
+                    "contentBase64": b64,
+                    "sha256": sha,
+                },
+                owner_email,
+            )
+            deliveries.append(
+                {
+                    "source": "generated_file",
+                    "fileId": stored["fileId"],
+                    "fileName": stored["fileName"],
+                    "mimeType": mime,
+                    "sha256": sha,
+                    "sizeBytes": stored["sizeBytes"],
+                    "kind": stored["kind"],
+                }
+            )
+            cleaned = {k: _sanitize(v) for k, v in node.items() if k != "contentBase64"}
+            cleaned["generatedFileId"] = stored["fileId"]
+            return cleaned
+        return {
+            k: (f"<omitted:{len(v)} chars>" if k == "contentBase64" and isinstance(v, str) and len(v) > 256 else _sanitize(v))
+            for k, v in node.items()
+        }
+
+    sanitized = _sanitize(result_payload)
+    return (sanitized if isinstance(sanitized, dict) else result_payload), deliveries
+
+
+def confirm_and_execute(
+    body: dict[str, Any],
+    principal,
+    *,
+    config_reader=None,
+    conversation_type: str = "",
+    conversation_id: str = "",
+) -> dict[str, Any]:
     current_principal(principal, write=True)
     fields(body, {"action", "id", "expectedDigest"}, {"action", "id", "expectedDigest"})
     row = AiConfirmedActionDraft.objects.filter(id=identifier(body["id"], "id")).first()
     if not row:
         raise AiError("确认草稿不存在", "not_found", 404)
-    authorize_owner(row, principal)
-    if row.action_kind in L1_ADMIN_ONLY_KINDS:
-        dws_bridge.require_l1_admin(principal)
-    elif row.action_kind in UNSCOPED_OPERATOR_OR_ADMIN_KINDS:
-        system_actions.require_unscoped_operator_or_admin(principal, "确认执行该业务动作")
+    _authorize_draft_actor(
+        row,
+        principal,
+        action_label="确认执行该业务动作",
+        conversation_type=conversation_type,
+        conversation_id=conversation_id,
+        config_reader=config_reader,
+    )
     if row.status == "executed":
         return {"item": draft_record(row), "replayed": True}
     if row.status != "draft":
@@ -459,11 +580,18 @@ def confirm_and_execute(body: dict[str, Any], principal, *, config_reader=None) 
     row.save(update_fields=["status", "confirmed_at", "updated_at"])
 
     delivery_attachment = None
+    delivery_attachments: list[dict[str, Any]] = []
+    confirmed_by = principal.email.lower()
     try:
         if row.action_kind in DWS_KIND_TO_COMMAND:
             cmd = DWS_KIND_TO_COMMAND[row.action_kind]
             bridge_res = dws_bridge.execute_confirmed_write(cmd, payload, row.payload_digest, principal)
-            receipt = {"channel": "dws_loopback_bridge", "command": cmd, "bridgeResult": bridge_res}
+            receipt = {
+                "channel": "dws_loopback_bridge",
+                "command": cmd,
+                "confirmedBy": confirmed_by,
+                "bridgeResult": bridge_res,
+            }
         elif row.action_kind in DOMAIN_DISPATCH_KINDS:
             res = system_actions.dispatch_confirmed_domain_action(
                 row.action_kind,
@@ -472,7 +600,13 @@ def confirm_and_execute(body: dict[str, Any], principal, *, config_reader=None) 
                 principal,
                 draft_id=row.id,
             )
-            receipt = {"channel": "domain_writer_hmac", "actionKind": row.action_kind, "result": res}
+            clean_res, delivery_attachments = _extract_reconciliation_deliveries(res, confirmed_by)
+            receipt = {
+                "channel": "domain_writer_hmac",
+                "actionKind": row.action_kind,
+                "confirmedBy": confirmed_by,
+                "result": clean_res,
+            }
         elif row.action_kind == "dingtalk_bot_notify_draft":
             reader = config_reader or _default_dingtalk_config_reader()
             notify_res = dingtalk_transport.send_proactive_bot_message(
@@ -481,33 +615,41 @@ def confirm_and_execute(body: dict[str, Any], principal, *, config_reader=None) 
                 target_id=payload["targetId"],
                 content=payload["content"],
             )
-            receipt = {"channel": "dingtalk_enterprise_bot", "botResult": notify_res}
+            receipt = {
+                "channel": "dingtalk_enterprise_bot",
+                "confirmedBy": confirmed_by,
+                "botResult": notify_res,
+            }
         elif row.action_kind == "system_autoimport_trigger_draft":
             res = system_actions.trigger_autoimport(payload, principal)
-            receipt = {"channel": "system_autoimport_requeue", "result": res}
+            receipt = {
+                "channel": "system_autoimport_requeue",
+                "confirmedBy": confirmed_by,
+                "result": res,
+            }
         elif row.action_kind == "system_space_image_draft":
             res = system_actions.run_space_image_generation(payload, principal)
             delivery_attachment = res.pop("delivery", None)
-            receipt = {"channel": "system_ai_space", "result": res}
+            receipt = {"channel": "system_ai_space", "confirmedBy": confirmed_by, "result": res}
         elif row.action_kind == "system_knowledge_ingest_draft":
             res = system_actions.ingest_knowledge_document(payload, principal)
-            receipt = {"channel": "system_knowledge_rag", "result": res}
+            receipt = {"channel": "system_knowledge_rag", "confirmedBy": confirmed_by, "result": res}
         elif row.action_kind == "system_config_update_draft":
             res = system_actions.apply_system_config_update(payload, principal)
-            receipt = {"channel": "system_config_update", "result": res}
+            receipt = {"channel": "system_config_update", "confirmedBy": confirmed_by, "result": res}
         elif row.action_kind == "jd_promotion_adjustment_draft":
             receipt = {
                 "channel": "jd_promotion_confirmed_export",
                 "shop": payload.get("shop", ""),
                 "adjustmentCount": len(payload.get("adjustments") or []),
                 "note": "已人工确认并锁定京准通调整清单，可按回执直接操作或导出执行（系统不自动篡改京准通投放账户）。",
-                "confirmedBy": principal.email.lower(),
+                "confirmedBy": confirmed_by,
             }
         else:
             receipt = {
                 "channel": "business_confirmed_receipt",
                 "actionKind": row.action_kind,
-                "confirmedBy": principal.email.lower(),
+                "confirmedBy": confirmed_by,
             }
         done_at = timezone.now()
         row.status = "executed"
@@ -524,43 +666,105 @@ def confirm_and_execute(body: dict[str, Any], principal, *, config_reader=None) 
     out: dict[str, Any] = {"item": draft_record(row), "replayed": False}
     if delivery_attachment:
         out["delivery"] = delivery_attachment
+    if delivery_attachments:
+        out["deliveries"] = delivery_attachments
     return out
 
 
-def _lookup_by_confirm_code(owner_email: str, norm_code: str) -> AiConfirmedActionDraft | None:
-    qs = AiConfirmedActionDraft.objects.filter(
-        owner_email=owner_email.lower(),
+def _lookup_by_confirm_code(
+    principal,
+    norm_code: str,
+    *,
+    conversation_type: str = "",
+) -> AiConfirmedActionDraft | None:
+    own_qs = AiConfirmedActionDraft.objects.filter(
+        owner_email=principal.email.lower(),
         confirm_code=norm_code,
     )
-    active = qs.filter(status="draft").order_by("-created_at").first()
-    if active is not None:
-        return active
-    return qs.order_by("-created_at").first()
+    own_active = own_qs.filter(status="draft").order_by("-created_at").first()
+    if own_active is not None:
+        return own_active
+
+    can_lookup_group = (
+        getattr(principal, "scope", None) is None
+        and getattr(principal, "role", None) in {"operator", "admin"}
+        and conversation_type != "1"
+    )
+    if can_lookup_group:
+        group_active = (
+            AiConfirmedActionDraft.objects.filter(
+                source_channel="dingtalk",
+                confirm_code=norm_code,
+                status="draft",
+            )
+            .order_by("-created_at")
+            .first()
+        )
+        if group_active is not None:
+            return group_active
+
+    own_any = own_qs.order_by("-created_at").first()
+    if own_any is not None:
+        return own_any
+
+    if can_lookup_group:
+        return (
+            AiConfirmedActionDraft.objects.filter(
+                source_channel="dingtalk",
+                confirm_code=norm_code,
+            )
+            .order_by("-created_at")
+            .first()
+        )
+    return None
 
 
-def confirm_by_code(code: str, principal, *, config_reader=None) -> dict[str, Any]:
+def confirm_by_code(
+    code: str,
+    principal,
+    *,
+    config_reader=None,
+    conversation_type: str = "",
+    conversation_id: str = "",
+) -> dict[str, Any]:
     """Confirm and execute a pending action draft using its short 4-char confirmation code (in-DingTalk loop)."""
     current_principal(principal, write=True)
     norm_code = (code or "").strip().upper()
     if not norm_code or len(norm_code) > 12:
         raise AiError("确认码格式无效", "invalid_request", 400)
-    row = _lookup_by_confirm_code(principal.email, norm_code)
+    row = _lookup_by_confirm_code(principal, norm_code, conversation_type=conversation_type)
     if not row:
         raise AiError(f"未找到确认码 {norm_code} 对应的待确认草稿", "not_found", 404)
     return confirm_and_execute(
         {"action": "confirm", "id": row.id, "expectedDigest": row.payload_digest},
         principal,
         config_reader=config_reader,
+        conversation_type=conversation_type,
+        conversation_id=conversation_id,
     )
 
 
-def reject_draft(body: dict[str, Any], principal) -> dict[str, Any]:
+def reject_draft(
+    body: dict[str, Any],
+    principal,
+    *,
+    conversation_type: str = "",
+    conversation_id: str = "",
+    config_reader=None,
+) -> dict[str, Any]:
     current_principal(principal, write=True)
     fields(body, {"action", "id", "reason"}, {"action", "id"})
     row = AiConfirmedActionDraft.objects.filter(id=identifier(body["id"], "id")).first()
     if not row:
         raise AiError("确认草稿不存在", "not_found", 404)
-    authorize_owner(row, principal)
+    _authorize_draft_actor(
+        row,
+        principal,
+        action_label="驳回或取消该确认草稿",
+        conversation_type=conversation_type,
+        conversation_id=conversation_id,
+        config_reader=config_reader,
+    )
     if row.status == "executed":
         raise AiError("已执行的草稿不可拒绝", "conflict", 409)
     row.status = "rejected"
@@ -570,15 +774,29 @@ def reject_draft(body: dict[str, Any], principal) -> dict[str, Any]:
     return {"item": draft_record(row)}
 
 
-def reject_by_code(code: str, principal, reason: str = "钉钉对话内取消") -> dict[str, Any]:
+def reject_by_code(
+    code: str,
+    principal,
+    reason: str = "钉钉对话内取消",
+    *,
+    config_reader=None,
+    conversation_type: str = "",
+    conversation_id: str = "",
+) -> dict[str, Any]:
     current_principal(principal, write=True)
     norm_code = (code or "").strip().upper()
     if not norm_code or len(norm_code) > 12:
         raise AiError("确认码格式无效", "invalid_request", 400)
-    row = _lookup_by_confirm_code(principal.email, norm_code)
+    row = _lookup_by_confirm_code(principal, norm_code, conversation_type=conversation_type)
     if not row:
         raise AiError(f"未找到确认码 {norm_code} 对应的草稿", "not_found", 404)
-    return reject_draft({"action": "reject", "id": row.id, "reason": reason}, principal)
+    return reject_draft(
+        {"action": "reject", "id": row.id, "reason": reason},
+        principal,
+        conversation_type=conversation_type,
+        conversation_id=conversation_id,
+        config_reader=config_reader,
+    )
 
 
 def _generated_file_dir() -> Path:

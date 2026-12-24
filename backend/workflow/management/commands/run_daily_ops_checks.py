@@ -35,7 +35,12 @@ class Command(BaseCommand):
         parser.add_argument(
             "--dry-run",
             action="store_true",
-            help="只计算并输出摘要，不更新指纹去重状态",
+            help="只计算并输出摘要，不更新指纹去重状态（CLI 默认安全不消费通知指纹）",
+        )
+        parser.add_argument(
+            "--commit-digest",
+            action="store_true",
+            help="显式将本次核查指纹写入状态文件（默认不写入，防止手工排查吞掉正式告警）",
         )
         parser.add_argument(
             "--force",
@@ -53,6 +58,7 @@ class Command(BaseCommand):
 
         check_mode = str(options["check"])
         dry_run = bool(options["dry_run"])
+        commit_digest = bool(options["commit_digest"]) and not dry_run
         force = bool(options["force"])
         lookback_days = int(options["lookback_days"])
 
@@ -62,6 +68,7 @@ class Command(BaseCommand):
                 day,
                 dry_run=dry_run,
                 force=force,
+                commit_digest=commit_digest,
             )
             output["gap"] = {
                 "date": gap_res["date"],
@@ -69,6 +76,7 @@ class Command(BaseCommand):
                 "status": gap_res["status"],
                 "shouldNotify": gap_res["shouldNotify"],
                 "deduplicated": gap_res["deduplicated"],
+                "digestCommitted": gap_res.get("digestCommitted", False),
                 "gapDigest": gap_res["gapDigest"],
                 "counts": gap_res["counts"],
                 "digestText": gap_res["digestText"],
@@ -79,6 +87,7 @@ class Command(BaseCommand):
                 lookback_days=lookback_days,
                 dry_run=dry_run,
                 force=force,
+                commit_digest=commit_digest,
             )
             output["jackyunLinks"] = {
                 "date": link_res["date"],
@@ -86,6 +95,7 @@ class Command(BaseCommand):
                 "status": link_res["status"],
                 "shouldNotify": link_res["shouldNotify"],
                 "deduplicated": link_res["deduplicated"],
+                "digestCommitted": link_res.get("digestCommitted", False),
                 "issueCount": link_res["issueCount"],
                 "digestHash": link_res["digestHash"],
                 "counts": link_res["counts"],

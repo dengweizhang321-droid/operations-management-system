@@ -31,29 +31,53 @@ def _platform_scope(principal: Principal) -> list[str] | None:
 
 
 def _latest_rows(principal: Principal):
+    from django.db import connection
+    from django.db.models import F
+
     scope_fields = ("source", "dataset", "platform", "shop_name")
-    latest_batch_ids = (
-        NetshopImportBatch.objects.filter(status="completed")
-        .exclude(source__in=["jd_promotion", "tmall_promotion"])
-        .annotate(head_date=Coalesce("snapshot_date", "date_max", Value("")))
-        .order_by(*scope_fields, "-head_date", "-completed_at", "-created_at", "-id")
-        .distinct(*scope_fields)
-        .values("id")
-    )
-    # Select heads once, then let PostgreSQL semi-join rows to that small set.
-    # A scalar ORDER BY/LIMIT correlated to every fact row repeats the batch
-    # lookup during both the exact count and page query, exceeding search's
-    # deadline on historical imports. Match all scope fields as well as the ID
-    # so malformed cross-shop/source references cannot become visible.
-    head_for_row = NetshopImportBatch.objects.filter(
-        id__in=Subquery(latest_batch_ids),
-        id=OuterRef("last_import_batch_id"),
-        **{field: OuterRef(field) for field in scope_fields},
-    )
-    rows = (
-        NetshopRow.objects.exclude(source__in=["jd_promotion", "tmall_promotion"])
-        .filter(Exists(head_for_row))
-    )
+    if connection.vendor == "postgresql":
+        latest_batch_ids = (
+            NetshopImportBatch.objects.filter(status="completed")
+            .exclude(id__startswith="excl-batch:")
+            .exclude(source__in=["jd_promotion", "tmall_promotion"])
+            .annotate(head_date=Coalesce("snapshot_date", "date_max", Value("")))
+            .order_by(*scope_fields, "-head_date", "-completed_at", "-created_at", "-id")
+            .distinct(*scope_fields)
+            .values("id")
+        )
+        # Select heads once, then let PostgreSQL semi-join rows to that small set.
+        # A scalar ORDER BY/LIMIT correlated to every fact row repeats the batch
+        # lookup during both the exact count and page query, exceeding search's
+        # deadline on historical imports. Match all scope fields as well as the ID
+        # so malformed cross-shop/source references cannot become visible.
+        head_for_row = NetshopImportBatch.objects.filter(
+            id__in=Subquery(latest_batch_ids),
+            id=OuterRef("last_import_batch_id"),
+            **{field: OuterRef(field) for field in scope_fields},
+        )
+        rows = (
+            NetshopRow.objects.exclude(source__in=["jd_promotion", "tmall_promotion"])
+            .exclude(source_row_key__startswith="EXCL|")
+            .filter(Exists(head_for_row))
+        )
+    else:
+        latest_head = (
+            NetshopImportBatch.objects.filter(
+                **{field: OuterRef(field) for field in scope_fields},
+                status="completed",
+            )
+            .exclude(id__startswith="excl-batch:")
+            .exclude(source__in=["jd_promotion", "tmall_promotion"])
+            .annotate(head_date=Coalesce("snapshot_date", "date_max", Value("")))
+            .order_by("-head_date", "-completed_at", "-created_at", "-id")
+            .values("id")[:1]
+        )
+        rows = (
+            NetshopRow.objects.exclude(source__in=["jd_promotion", "tmall_promotion"])
+            .exclude(source_row_key__startswith="EXCL|")
+            .annotate(_latest_head_id=Subquery(latest_head))
+            .filter(last_import_batch_id=F("_latest_head_id"))
+        )
     platforms = _platform_scope(principal)
     return rows.filter(platform__in=platforms) if platforms is not None else rows
 
@@ -126,7 +150,7 @@ def _row_search(principal: Principal, request: dict[str, object]) -> dict[str, o
 
 def _batch_search(principal: Principal, request: dict[str, object]) -> dict[str, object]:
     query = str(request["query"])
-    rows = NetshopImportBatch.objects.all()
+    rows = NetshopImportBatch.objects.exclude(id__startswith="excl-batch:")
     platforms = _platform_scope(principal)
     if platforms is not None:
         rows = rows.filter(platform__in=platforms)
@@ -326,6 +350,8 @@ def _market_projection_page(
         source="jd_sku_daily", dataset__in=["sku_daily", "spu_daily"]
     )
     identity_rows = NetshopRow.objects.exclude(
+        source_row_key__startswith="EXCL|"
+    ).exclude(
         Q(sku_id="") & Q(spu_id="") & Q(product_code="")
     )
     brand_rows = _latest_rows(principal).filter(dataset="product_master").exclude(brand="")

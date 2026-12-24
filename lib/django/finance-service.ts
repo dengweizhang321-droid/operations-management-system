@@ -190,7 +190,7 @@ function jsonContentType(value: string | null): boolean {
 }
 
 function upstreamError(status: number, data: unknown): PublicApiError {
-  if ([400, 404, 409, 413, 415, 422, 503].includes(status) && isRecord(data)) {
+  if ([400, 403, 404, 409, 413, 415, 422, 503].includes(status) && isRecord(data)) {
     const message = typeof data.message === "string"
       ? data.message
       : typeof data.error === "string"
@@ -198,9 +198,9 @@ function upstreamError(status: number, data: unknown): PublicApiError {
         : "财务请求未通过校验。";
     const upstreamCode = typeof data.code === "string" ? data.code : "invalid_request";
     const publicStatus = (status === 415 ? 422 : status) as PublicApiError["status"];
-    const publicCode = (["invalid_request", "not_found", "conflict", "version_conflict", "payload_too_large", "service_unavailable"] as const)
+    const publicCode = (["invalid_request", "not_found", "conflict", "version_conflict", "payload_too_large", "service_unavailable", "access_denied"] as const)
       .find((candidate) => candidate === upstreamCode)
-      ?? (status === 404 ? "not_found" : status === 409 ? "conflict" : status === 413 ? "payload_too_large" : status === 503 ? "service_unavailable" : "invalid_request");
+      ?? (status === 403 ? "access_denied" : status === 404 ? "not_found" : status === 409 ? "conflict" : status === 413 ? "payload_too_large" : status === 503 ? "service_unavailable" : "invalid_request");
     return new DjangoFinanceServiceResponseError(publicStatus, publicCode, message, data, upstreamCode);
   }
   return unavailable();

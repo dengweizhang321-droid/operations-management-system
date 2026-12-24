@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import base64
 import hashlib
+import hmac
 import html
 import json
 import os
@@ -8,9 +10,13 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
+import urllib.error
+import urllib.parse
+import urllib.request
 
 from django.core.management.base import CommandError
 
@@ -103,7 +109,7 @@ def render_weekly_report_html(report: dict[str, object]) -> tuple[str, int, int]
     if len(items) > MAX_IMAGE_ROWS:
         raise CommandError(f"新品周报图片最多支持 {MAX_IMAGE_ROWS} 条产品线")
     width = max(1_280, 516 + 116 * len(weeks))
-    height = max(220, 136 + 76 * max(1, len(items)))
+    height = max(236, 152 + 76 * max(1, len(items)))
     if width > MAX_IMAGE_DIMENSION or height > MAX_IMAGE_DIMENSION:
         raise CommandError("新品周报图片尺寸超出安全上限")
 
@@ -205,24 +211,27 @@ def render_html_to_png(
         raise CommandError(f"{error_label} 缩放倍率无效")
     html_path = output_path.with_suffix(".html")
     html_path.write_text(document, encoding="utf-8", newline="\n")
-    command = [
-        str(chrome_executable()),
-        "--headless=new",
-        "--disable-gpu",
-        "--disable-extensions",
-        "--disable-background-networking",
-        "--disable-sync",
-        "--no-first-run",
-        "--hide-scrollbars",
-        f"--force-device-scale-factor={scale_factor}",
-        f"--window-size={width},{height}",
-        f"--screenshot={output_path}",
-        html_path.resolve().as_uri(),
-    ]
-    try:
-        completed = subprocess.run(command, capture_output=True, check=False, timeout=timeout)
-    except (OSError, subprocess.TimeoutExpired) as error:
-        raise CommandError(f"{error_label} 生成失败或超时") from error
+    with tempfile.TemporaryDirectory(prefix="teruisi-chrome-profile-") as profile_dir:
+        command = [
+            str(chrome_executable()),
+            "--headless=new",
+            f"--user-data-dir={profile_dir}",
+            "--no-default-browser-check",
+            "--disable-gpu",
+            "--disable-extensions",
+            "--disable-background-networking",
+            "--disable-sync",
+            "--no-first-run",
+            "--hide-scrollbars",
+            f"--force-device-scale-factor={scale_factor}",
+            f"--window-size={width},{height}",
+            f"--screenshot={output_path}",
+            html_path.resolve().as_uri(),
+        ]
+        try:
+            completed = subprocess.run(command, capture_output=True, check=False, timeout=timeout)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise CommandError(f"{error_label} 生成失败或超时") from error
     if completed.returncode != 0 or not output_path.is_file():
         raise CommandError(f"{error_label} 生成失败")
     image = output_path.read_bytes()
@@ -298,9 +307,29 @@ def _default_dws_command() -> list[str]:
     return [node, str(cli)]
 
 
+def _resolve_local_dws_profile() -> str:
+    for env_name in ("TERUISI_DWS_PROFILE", "TERUISI_WEEKLY_DWS_PROFILE"):
+        val = os.environ.get(env_name, "").strip()
+        if val and not val.startswith("-"):
+            return val
+    cfg_path = os.environ.get("TERUISI_DINGTALK_CONFIG_PATH", "").strip()
+    if cfg_path:
+        try:
+            p = Path(cfg_path)
+            if p.is_file() and not p.is_symlink() and p.stat().st_size <= 256 * 1024:
+                raw = json.loads(p.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    prof = str(raw.get("profile") or raw.get("dwsProfile") or "").strip()
+                    if prof and not prof.startswith("-"):
+                        return prof
+        except (OSError, ValueError):
+            pass
+    return ""
+
+
 def _run_dws_json(args: list[str], *, timeout: int = 60) -> object:
-    profile = os.environ.get("TERUISI_WEEKLY_DWS_PROFILE", "").strip()
-    selector = ["--profile", profile] if profile else []
+    profile = _resolve_local_dws_profile()
+    selector = ["--profile", profile] if profile and "--profile" not in args else []
     try:
         completed = subprocess.run(
             [*_default_dws_command(), *args, *selector, "--format", "json"],
@@ -320,6 +349,67 @@ def _run_dws_json(args: list[str], *, timeout: int = 60) -> object:
         raise CommandError("钉钉 dws 未返回有效 JSON") from error
 
 
+def _upload_file_via_dws_bridge(
+    resolved: Path,
+    *,
+    target_name: str,
+    folder_id: str | None,
+    timeout: int,
+    bridge_url: str,
+    bridge_secret: str,
+) -> dict[str, object]:
+    parsed = urllib.parse.urlsplit(bridge_url)
+    if (
+        parsed.scheme != "http"
+        or (parsed.hostname or "").lower() not in {"127.0.0.1", "localhost", "::1"}
+        or parsed.username
+        or parsed.password
+    ):
+        raise CommandError("宿主机 DWS 桥地址仅允许本机回环 HTTP 地址")
+    raw = resolved.read_bytes()
+    if not raw or len(raw) > MAX_IMAGE_BYTES:
+        raise CommandError("待上传到钉盘的文件为空或超过 20MB 安全上限")
+    payload: dict[str, object] = {
+        "fileName": target_name,
+        "contentBase64": base64.b64encode(raw).decode("ascii"),
+    }
+    if folder_id and folder_id.strip():
+        payload["folderId"] = folder_id.strip()
+    body_bytes = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    ts = str(int(time.time()))
+    sig = hmac.new(
+        bridge_secret.encode("utf-8"),
+        ts.encode("utf-8") + b"\n" + body_bytes,
+        hashlib.sha256,
+    ).hexdigest()
+    req = urllib.request.Request(
+        f"{bridge_url.rstrip('/')}/drive/upload",
+        data=body_bytes,
+        method="POST",
+        headers={
+            "Content-Type": "application/json; charset=utf-8",
+            "Accept": "application/json",
+            "X-Teruisi-Timestamp": ts,
+            "X-Teruisi-Signature": sig,
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            resp_raw = resp.read(MAX_DWS_OUTPUT_BYTES)
+        bridge_payload = json.loads(resp_raw.decode("utf-8"))
+    except (OSError, ValueError, urllib.error.URLError) as error:
+        raise CommandError("通过宿主机 DWS 桥上传钉盘失败") from error
+    if not isinstance(bridge_payload, dict) or not bridge_payload.get("ok"):
+        raise CommandError("钉盘桥接上传未返回有效成功回执")
+    receipt = bridge_payload.get("result")
+    if not isinstance(receipt, dict):
+        raise CommandError("钉盘上传未返回有效回执")
+    return {
+        "fileName": target_name,
+        "receipt": receipt,
+    }
+
+
 def upload_file_to_drive(
     file_path: Path,
     *,
@@ -332,9 +422,22 @@ def upload_file_to_drive(
     if not resolved.is_file():
         raise CommandError("待上传到钉盘的文件不存在")
     target_name = (file_name or resolved.name).strip()
+    clean_folder = folder_id.strip() if isinstance(folder_id, str) and folder_id.strip() else None
+    if dws_runner is None:
+        bridge_url = os.environ.get("TERUISI_DWS_BRIDGE_URL", "").strip()
+        bridge_secret = os.environ.get("TERUISI_DWS_BRIDGE_SECRET", "").strip()
+        if bridge_url and len(bridge_secret.encode("utf-8")) >= 16:
+            return _upload_file_via_dws_bridge(
+                resolved,
+                target_name=target_name,
+                folder_id=clean_folder,
+                timeout=timeout,
+                bridge_url=bridge_url,
+                bridge_secret=bridge_secret,
+            )
     args = ["drive", "upload", "--file", str(resolved), "--file-name", target_name]
-    if folder_id:
-        args.extend(["--parent", folder_id.strip()])
+    if clean_folder:
+        args.extend(["--folder", clean_folder])
     runner = dws_runner or (lambda cmd_args, t: _run_dws_json(cmd_args, timeout=t))
     receipt = runner(args, timeout)
     if not isinstance(receipt, dict):

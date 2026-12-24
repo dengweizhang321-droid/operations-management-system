@@ -17,20 +17,20 @@ Agent 按需调用 `describe_system_datasets` 核对数据集，并通过 `start
 
 - 优先用 `get_market_overview`、`get_market_brand_analysis`、`get_market_price_band_analysis`、`get_market_top_ranking_items`（与市场分析页逐值一致）。
 - 它已经算好的数直接用返回值：集中度、区间品牌数、均价、市场份额、区间同比。自己另算出一个不一样的数时必须改名、写明算法差别，不许还叫同一个名字；同一个指标在一份报告里只出现一个值。
-- 要自己画图、拼表、与 ERP 对照，就经 `describe_system_datasets` + `start_pi_dataset_export` / `get_pi_dataset_export`（或 `request_codex_domain_dataset`）导 `market_month`（月）、`market_brand_month`（月 × 品牌）、`market_segment_month`（月 × 细分）等对应数据集。它们与工具逐月一致，但区间合计不一致：月度表含没覆盖满整月的月（`partial` 为真），求区间合计前先剔掉这些月，或者直接用工具给的区间值。
-- 市场规模、份额都用日榜累计：每个类目每个月有全月日榜就用日榜，日榜不满月才退回整月榜（只有 Top200，漏掉榜外长尾）。有类目用了整月榜的月，`market_month` 的 `lower_bound` 为真、`month_board_cats` 点名是哪几个类目，工具与页面标「含月榜·下限」：报告里照实写这几个月的规模是下限，并点名那几个类目；拿它跟全用日榜的月比时说明变化里有一部分是换来源造成的。
+- 要自己画图、拼表、与 ERP 对照，优先用 `get_market_overview`、`get_market_brand_analysis`、`get_market_price_band_analysis`、`get_market_analysis_records` 的月度/区间结果，或经 `describe_system_datasets` + `start_pi_dataset_export` / `get_pi_dataset_export`（或 `query_system_dataset`、`request_codex_domain_dataset`）读取 `rows_market_ranking_entries`、`rows_market_master_identities`、`rows_market_sku_gmv_totals`、`rows_market_price_snapshots`、`rows_market_sku_annotations`。注意月度序列若含没覆盖满整月的月，求区间合计前先剔掉不满整月的月份，或者直接用工具给的区间值。
+- 市场规模、份额优先按权威来源选择规则：每个类目每个月有全月日榜累计或官方整月榜时按系统来源选择规则选定唯一来源，日榜不满月回退整月榜（只有 Top200，漏掉榜外长尾）时，工具与页面会标明下限与来源类目：报告里照实写这几个月的规模是下限，并点名对应类目；拿它跟全用日榜的月比时说明变化里有一部分是换来源造成的。
 - 月度表的环比、同比列为空，意思是基期不在你的取数窗口里，不是 0，不许补 0。区间同比只取 `get_market_overview` 返回的同比（它会另查去年同期）；没有就写「无同期数据」。
 - 能相加的只有金额类（`gmv_wan`、`own_gmv_est_wan`、`own_gmv_real_wan`）；均价、品牌数、各种份额与集中度都不能相加，多月的比率一律分子分母各自求和再相除。
 - 区间上榜品牌数既不是各月相加（重复计），也不是某一个月的值（漏计）：取概览返回的区间品牌数，或品牌维度返回的品牌总数。品牌维度只列前若干个品牌，列表长度不是品牌数。
-- `market_brand_month` 里 `is_other` 为真的那一行是榜外品牌的合计：排名、画图时剔掉，算大盘时算进去。`cr5` / `cr10` 是当月的值，同月每行重复，取用前先按月去重。
+- 品牌汇总里榜外品牌合计行（其他品牌）：排名、画图时剔掉，算大盘时算进去。`cr5` / `cr10` 是当月的值，同月每行重复，取用前先按月去重。
 
 ## SKU 级明细
 
-- 单品名次、价格轨迹、新上榜 / 掉榜、榜单全量这类 SKU 级的东西才用数据集 `market_rank`。绝不要拿它按月分组当月度序列：同一个月的整月榜与单日榜并存、永不相加；`first_period_start` / `last_period_end` 是这个 SKU 在整个取数窗口里的首末榜期，不是这一行属于哪个月。
-- SKU 明细与市场规模都用日榜：`market_rank` 用 `granularity=day`，跨月就按月分开导（每次 `date_from` ~ `date_to` 一个整月），不要一次拉一大段。整月起止的窗口里，没有全月日榜的类目会用该月整月榜，`source` 列写着 `month`，那几行的销额是下限。整月榜 / `period` 只用来看名次，不能加总成规模。
-- `market_rank` 必须带类目筛选：`category` 填榜单类目名，或用 `cat1` / `cat2` / `cat3`；细分品类名放 `segment`，放错位置会导出 0 行。
-- `market_rank` 的 `granularity=month` 只取日历整月榜（只看名次用），当月没结束时多半是空的，看本月动态用 `granularity=day`。不同价格段的榜不跨段相加。
-- `market_rank` 的销售额用估算销售额 `gmv_est`（页面排序键），不用区间中值 `gmv_mid`（一张榜只有约 8 个区间，取中值会把几十个 SKU 压成同一个数）；`gmv_est_floored` 为真表示这一行按名次修正过，单 SKU 结论要留意。
+- 单品名次、价格轨迹、新上榜 / 掉榜、榜单全量这类 SKU 级的东西才用 `get_market_top_ranking_items` / `get_market_analysis_records` 或数据集 `rows_market_ranking_entries`。绝不要拿它不区分榜期粒度直接按月分组求和当月度序列：同一个月的官方整月榜与单日榜并存、永不相加。
+- SKU 明细与市场规模核对榜期粒度：跨月按月分别核验覆盖天数，不要把 1 天日榜与 30 天整月榜混算。整月榜只用来看整月排名或按权威来源规则采用，不能与同月单日榜重复相加。
+- 查询 `rows_market_ranking_entries` 必须先经 `describe_system_datasets` 核对真实过滤字段（类目、榜期起止、榜单范围 `pop`/`self`），细分品类名来自 `rows_market_sku_annotations`，不要把细分名填进类目参数。
+- 不同价格段或不同榜单范围（`pop` / `self`）的榜单按各自口径分析，避免把全盘榜与子榜重复相加。
+- 榜单明细的销售额以系统估算销售额口径为准（不直接拿脱敏区间粗糙中值冒充精确成交）；按名次保底修正过的单品在下结论时注明。
 - 榜单是 Top200 截断、指标是脱敏区间的估算值：只判方向与量级，写「估算」。本期查不到不等于停售，只能写「跌出 Top200」。
 - 竞品 SKU 信息优先用 `get_market_top_ranking_items` 与 `get_market_sku_trend`。累计销额不能回答某个月的规模或份额。对标组与自有对竞品对比用 `get_market_workspace_data`（`view="compare"`）。
 
@@ -41,7 +41,7 @@ Agent 按需调用 `describe_system_datasets` 核对数据集，并通过 `start
 
 ## 自有份额（全报告只有一个定义）
 
-- 自有份额 / 自有销额 = 榜单里自有 SKU（`is_own`）的估算销额 ÷ 同一批榜单的估算销额，分子分母同源。`market_month` 的 `market_share` 与概览返回的份额就是它，直接用。
+- 自有份额 / 自有销额 = 榜单里自有 SKU（`is_own`）的估算销额 ÷ 同一批榜单的估算销额，分子分母同源。`get_market_overview` 返回的 `market_share` / 份额就是它，直接用。
 - 另外两个长得像的数必须改名并标注口径，不能与它混用：商智自有店的真实销额（`own_gmv_real_wan`，叫「自有真实销额（商智口径）」），ERP 发货额（叫「自有发货额（ERP 口径）」）。
 - 「自有」包括哪几家店由市场分析页的自有店铺配置决定：口径说明照当次配置写，不要把店名写死；当次配置只覆盖部分自有店时，说明份额可能被低估。
 
@@ -51,7 +51,7 @@ Agent 按需调用 `describe_system_datasets` 核对数据集，并通过 `start
 - ERP 侧选定货品小类（`category_mid`）之后，不许再按商品名或关键词二次过滤：榜单类目常是几个品类的合称，拿其中一个词卡商品名会把其余几片静默砍掉，数字看着照样正常。要缩小范围只能换 `category_mid` / `category_sub` 的取值。
 - 用货品细分类（`category_sub`，与榜单的 `segment` 同名同义）拆细分前先算覆盖率并写进报告；没覆盖满时注明未标注部分未计入。
 - ERP 发货额 ÷ 榜单销额不是市场份额（分子含非京东渠道、分母是京东榜单估算），只能叫「ERP 渗透率（跨口径参考）」并注明。两套数只能并列或相除，不能相加。
-- `erp_sales` 不传店铺参数就是页面默认视角；看某个事业部或渠道传对应参数。市场类工具与数据集没有店铺维度，不收店铺参数。
+- `rows_sales_order_lines`（配合 `get_sales_summary` / `get_sales_category_analysis`）不传店铺参数就是页面默认视角；看某个事业部或渠道传对应参数。市场类工具与数据集没有店铺维度，不收店铺参数。
 
 ## 热词（大盘在搜什么）
 

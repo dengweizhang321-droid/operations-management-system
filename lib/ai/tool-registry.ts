@@ -41,6 +41,8 @@ import {
 import { GLOBAL_SEARCH_COVERAGE } from "@/lib/search/global-search";
 import { getCustomerServiceConversationsForAi } from "@/lib/customer-service/database";
 import { customerServiceRobotScopes } from "@/lib/customer-service/contracts";
+import { createDjangoInventoryService, INVENTORY_JD_SELF_OPERATED_PATH } from "@/lib/django/inventory-service";
+import { requestMarketBenchmarkGroups } from "@/lib/django/market-service";
 import { callMarketTool } from "@/lib/market/ai-tools";
 import { searchAiKnowledge } from "@/lib/ai/data-knowledge";
 import { getNetshopPerformanceForAi } from "@/lib/netshop/ai-tool";
@@ -2153,6 +2155,134 @@ export const aiToolRegistry = [
       maxCallsPerRequest: 3,
     },
     handler: getSystemAutoimportStatusForAi,
+  },
+  {
+    name: "get_market_benchmark_groups",
+    title: "市场竞品对标组与异动哨兵查询",
+    shortDescription: "只读查询已配置的市场竞品对标组列表、单组竞品对比矩阵或最新价格/排名异动哨兵结果。",
+    description: "只读访问市场竞品对标组服务：action=list 返回全部已配置的对标组与成员概况；action=compare（需提供 groupId）返回指定对标组本品与竞品在最新榜单日的价格、排名、销量与变化对照；action=sentinel 执行只读异动哨兵扫描并返回价格/排名异动摘要。不包含二进制文件导出。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: { type: "string", enum: ["list", "compare", "sentinel"], default: "list", description: "list=对标组列表，compare=单组对标详情（须传 groupId），sentinel=价格与排名异动哨兵。" },
+        groupId: { type: "integer", minimum: 1, maximum: 1_000_000_000, description: "action=compare 时必填的对标组 ID。" },
+        asOfDate: { type: "string", pattern: "^\\d{4}-\\d{2}-\\d{2}$", description: "可选，基准日期 YYYY-MM-DD。" },
+      },
+      additionalProperties: false,
+    },
+    annotations: readOnlyAnnotations,
+    risk: "read_only",
+    allowedRoles: chatDataRoles,
+    scopePolicy: "unscoped_only",
+    execution: {
+      ...piReadOnly(dingTalkReadOnlyExecution),
+      timeoutMs: 20_000,
+      maxResultCharacters: 32_000,
+      maxCallsPerRequest: 4,
+    },
+    handler: async (args, context) => {
+      const action = typeof args.action === "string" ? args.action : (typeof args.groupId === "number" ? "compare" : "list");
+      const query = new URLSearchParams();
+      if (action === "sentinel") {
+        query.set("action", "sentinel");
+      } else if (action === "compare") {
+        if (typeof args.groupId !== "number" || !Number.isSafeInteger(args.groupId) || args.groupId < 1) {
+          throw new Error("compare 模式必须提供有效的整数 groupId");
+        }
+        query.set("groupId", String(args.groupId));
+      } else if (typeof args.groupId === "number" && Number.isSafeInteger(args.groupId) && args.groupId >= 1) {
+        query.set("groupId", String(args.groupId));
+      }
+      if (typeof args.asOfDate === "string" && args.asOfDate) {
+        query.set("asOfDate", args.asOfDate);
+      }
+      const res = await requestMarketBenchmarkGroups<Record<string, unknown>>(
+        context.principal,
+        { method: "GET", query },
+        { signal: context.signal },
+      );
+      return { ...res.data, sourceRevision: res.revision };
+    },
+  },
+  {
+    name: "get_jd_self_operated_reconciliation",
+    title: "京东自营物流账单、商品主档与VC对账查询",
+    shortDescription: "只读分页查询京东自营7类物流费用账单、物流核销对账、VC商品主档、采购单及结算对账。",
+    description: "只读查询京东自营供应链财务与主数据视图：operation=logistics_reconciliation（默认，7类物流费用账单核销汇总与异常对账）、logistics_bills（物流费用明细）、reconciliation（VC自营货款结算对账）、product_master（VC自营商品主档映射）、purchase_orders（VC采购订单）或 batches（导入批次）。金额单位为人民币分，单次最多返回 50 行。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        operation: {
+          type: "string",
+          enum: ["logistics_reconciliation", "logistics_bills", "reconciliation", "product_master", "purchase_orders", "batches"],
+          default: "logistics_reconciliation",
+        },
+        q: { type: "string", maxLength: 100, description: "可选，按商品编码、名称或单号关键词筛选。" },
+        goodsCode: { type: "string", maxLength: 80, description: "可选，精确京东自营 SKU 编码。" },
+        billType: {
+          type: "string",
+          enum: [
+            "transport_transfer_small",
+            "transport_transfer_large",
+            "tc_value_added_small",
+            "transport_delivery_large",
+            "transport_spare",
+            "storage_spare",
+            "pickup_delivery",
+          ],
+          description: "可选，按 7 类京东物流账单类型筛选。",
+        },
+        feeType: { type: "string", maxLength: 120, description: "可选，按具体费用项筛选。" },
+        billNo: { type: "string", maxLength: 120, description: "可选，按账单编号筛选。" },
+        poNo: { type: "string", maxLength: 120, description: "可选，按采购单号筛选。" },
+        diffOnly: { type: "boolean", description: "可选，仅查看存在对账差异的记录。" },
+        verifyStatus: { type: "string", maxLength: 40, description: "可选，按核销校验状态筛选。" },
+        page: { type: "integer", minimum: 1, maximum: 1000, default: 1 },
+        limit: { type: "integer", minimum: 1, maximum: 50, default: 20 },
+      },
+      additionalProperties: false,
+    },
+    annotations: readOnlyAnnotations,
+    risk: "read_only",
+    allowedRoles: chatDataRoles,
+    scopePolicy: "unscoped_only",
+    execution: {
+      ...piReadOnly(dingTalkReadOnlyExecution),
+      timeoutMs: 20_000,
+      maxResultCharacters: 32_000,
+      maxCallsPerRequest: 4,
+    },
+    handler: async (args, context) => {
+      const params = new URLSearchParams();
+      const operation = typeof args.operation === "string" ? args.operation : "logistics_reconciliation";
+      const page = typeof args.page === "number" && Number.isSafeInteger(args.page) ? args.page : 1;
+      const pageSize = typeof args.limit === "number" && Number.isSafeInteger(args.limit)
+        ? Math.min(50, Math.max(1, args.limit))
+        : 20;
+      params.set("operation", operation);
+      params.set("page", String(page));
+      params.set("pageSize", String(pageSize));
+      for (const key of ["q", "goodsCode", "billType", "feeType", "billNo", "poNo", "verifyStatus"] as const) {
+        const val = args[key];
+        if (typeof val === "string" && val.trim()) {
+          params.set(key, val.trim());
+        }
+      }
+      if (typeof args.diffOnly === "boolean") {
+        params.set("diffOnly", args.diffOnly ? "true" : "false");
+      }
+      const res = await createDjangoInventoryService().requestJson<Record<string, unknown>>(
+        context.principal,
+        {
+          method: "GET",
+          path: INVENTORY_JD_SELF_OPERATED_PATH,
+          service: "reader",
+          rawQuery: params.toString(),
+        },
+        { signal: context.signal },
+      );
+      return { ...res.data, sourceRevision: res.revision };
+    },
   },
 ] satisfies readonly AiToolEntry[];
 

@@ -101,7 +101,7 @@ class BenchmarkGroupsTests(TestCase):
         self.assertEqual(list_resp.status_code, 200)
         self.assertEqual(list_resp.json()["total"], 1)
 
-        # PATCH updates threshold and members
+        # PATCH updates threshold and members (owner allowed; different operator forbidden with 403)
         patch_body = json.dumps(
             {
                 "id": group_id,
@@ -113,6 +113,20 @@ class BenchmarkGroupsTests(TestCase):
                 ],
             }
         ).encode("utf-8")
+        other_op_patch = self.client.patch(
+            URL,
+            data=patch_body,
+            content_type="application/json",
+            headers=signed_headers(
+                URL,
+                method="PATCH",
+                body=patch_body,
+                role="operator",
+                email="other-operator@example.test",
+                request_id="bg-patch-other-deny",
+            ),
+        )
+        self.assertEqual(other_op_patch.status_code, 403)
         patch_resp = self.client.patch(
             URL,
             data=patch_body,
@@ -127,8 +141,19 @@ class BenchmarkGroupsTests(TestCase):
             ["OWN-100", "COMP-201"],
         )
 
-        # DELETE removes group & cascades members
+        # DELETE removes group & cascades members (non-owner operator denied with 403; admin allowed)
         del_url = f"{URL}?groupId={group_id}"
+        other_op_del = self.client.delete(
+            del_url,
+            headers=signed_headers(
+                del_url,
+                method="DELETE",
+                role="operator",
+                email="other-operator@example.test",
+                request_id="bg-del-other-deny",
+            ),
+        )
+        self.assertEqual(other_op_del.status_code, 403)
         del_resp = self.client.delete(
             del_url,
             headers=signed_headers(del_url, method="DELETE", role="admin", request_id="bg-del-1"),
@@ -251,6 +276,27 @@ class BenchmarkGroupsTests(TestCase):
             confirmation_status="confirmed",
         )
 
+        # Multi-day/monthly board rows sharing the same period_end must NOT pollute single-day benchmark periods
+        MarketRankingEntry.objects.create(
+            natural_key="month-pollute-own-1",
+            source_row_number=1,
+            period_start="2026-12-01",
+            period_end="2026-12-21",
+            category="商用净饮水设备",
+            scope="pop",
+            price_band_filter="全部",
+            ranking_dimension="SKU",
+            sku_code="OWN-1",
+            product_name="自有主力机",
+            rank=1,
+            price_cents=200000,
+            gmv_cents=99_000_000,
+            last_import_batch_id="b-month",
+        )
+        detail = benchmarks.get_benchmark_group(group.id)["item"]
+        self.assertEqual(detail["latestPeriod"], {"start": "2026-12-21", "end": "2026-12-21"})
+        self.assertEqual(detail["previousPeriod"], {"start": "2026-12-20", "end": "2026-12-20"})
+
         res = benchmarks.run_benchmark_anomaly_sentinel(as_of_date="2026-12-21")
         self.assertEqual(res["groupsScanned"], 1)
         kinds = {a["kind"] for a in res["anomalies"]}
@@ -299,6 +345,17 @@ class BenchmarkGroupsTests(TestCase):
             self.assertIn("xl/drawings/drawing1.xml", names)
             sheet_xml = zf.read("xl/worksheets/sheet1.xml").decode("utf-8")
             self.assertIn("'=cmd", sheet_xml)
+
+        # WebP image must never be embedded raw as WebP into xl/media/; skip cleanly when PIL transcode unavailable
+        webp_bytes = b"RIFF\x18\x00\x00\x00WEBPVP8 \x0c\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+        with patch.dict("sys.modules", {"PIL": None}):
+            webp_exported = benchmarks.export_benchmark_group_xlsx(group.id, image_loader=lambda _m: webp_bytes)
+        self.assertEqual(webp_exported["embeddedImageCount"], 0)
+        self.assertEqual(webp_exported["skippedWebpCount"], 1)
+        self.assertEqual(webp_exported["skippedImages"], [{"skuCode": "SKU-X", "reason": "webp_transcode_unavailable"}])
+        webp_xlsx = base64.b64decode(webp_exported["base64"])
+        with zipfile.ZipFile(io.BytesIO(webp_xlsx), "r") as zf:
+            self.assertFalse(any(name.endswith(".webp") for name in zf.namelist()))
 
     def test_0008_migration_postgres_grant_sql_guard_and_execution(self):
         # Guard: on sqlite, _apply_grants returns immediately without error

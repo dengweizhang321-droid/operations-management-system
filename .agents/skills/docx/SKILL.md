@@ -9,8 +9,12 @@ metadata:
 ---
 
 # TERUISI Agent 环境（优先于下方通用说明）
-基于 Anthropic 技能改编，见 NOTICE。交付前参考可用的 deliverable-spec，保留原件，另存成品。下文脚本路径相对本技能目录。先核实依赖，不假设有 npm 包、额外 Python 库或 LibreOffice Writer/Impress，不修改系统环境。无渲染能力时明确仅完成结构核验；缺必要工具时说明限制，不虚报成功。
-首选 python-docx 的 Document 读写，pandoc 辅助提取。保留模板样式、分节、页眉页脚与内嵌对象，避免对含多种格式的段落直接赋值 text。修订与批注检查对应 XML，不能仅靠 paragraphs 判定。回读文档核对段落、表格、中文和图片。
+基于 Anthropic 技能改编，见 NOTICE。交付前参考可用的 deliverable-spec，保留原件，另存成品。下文脚本路径相对本技能目录。
+
+> **运行环境边界（最高优先级，覆盖下方英文原作中的“已预装”表述）**：
+> - **AI 沙箱容器环境未预装** `docx`（npm `docx-js`）、`python-docx`、`lxml`、`pandoc`、LibreOffice（`soffice`）或 `pdftoppm`（Poppler）。容器内严禁执行 `npm install` / `pip install` 修改环境。
+> - **容器与纯 Python 标准库环境直接可用**：通过系统工具 `generate_business_file` 生成 `.docx`，或使用 Python 标准库 `zipfile` + `xml.etree.ElementTree`（若已装 `defusedxml` 则涵盖 `scripts/merge_runs.py`、`scripts/comment.py`）解包读写 OOXML `word/document.xml` 后重新打包，回读 XML 核对段落、表格、中文和图片。无视觉渲染器时如实注明“仅完成 OOXML 结构核验，未执行 PDF/图片视觉渲染”，严禁虚报成功。
+> - **仅限已装对应依赖的宿主机环境可用**：`docx-js`（Node.js）、`python-docx`、`scripts/office/validate.py`（依赖 `lxml`）、`scripts/office/soffice.py` 与 `scripts/accept_changes.py`（依赖 LibreOffice `soffice`）、`pandoc`、`pdftoppm`。
 
 
 # DOCX creation, editing, and analysis
@@ -19,11 +23,11 @@ If you are about to make a new document and this session offers Claude's own doc
 
 A `.docx` is a ZIP archive of XML files. Choose your approach by task:
 
-| Task | Approach |
-|---|---|
-| **Create** a new document | Write a `docx` (npm) script — see gotchas below |
-| **Edit** an existing document | unpack → edit `word/document.xml` → `zip` (docx-js cannot open existing files) |
-| **Read** content | `pandoc -t markdown file.docx` |
+| Task | Container / Pure Python Approach | Host-Only Approach (when dependencies exist) |
+|---|---|---|
+| **Create** a new document | Call `generate_business_file` or build minimal OOXML ZIP (`[Content_Types].xml`, `_rels/.rels`, `word/document.xml`) with Python `zipfile` | Write a `docx` (npm) or `python-docx` script on host |
+| **Edit** an existing document | `zipfile` unpack → edit `word/document.xml` → `zipfile` repack | unpack → `merge_runs.py` / edit XML → `validate.py` |
+| **Read** content | Python `zipfile` + `xml.etree.ElementTree` over `word/document.xml` (`w:t` / `w:tbl`) | `pandoc -t markdown file.docx` on host |
 
 > Script paths below are relative to this skill's directory.
 
@@ -31,9 +35,9 @@ A `.docx` is a ZIP archive of XML files. Choose your approach by task:
 
 When a document runs over the page limit the user asked for, cut words. Don't shrink the type, narrow the margins or tighten the spacing to fit — that makes the page harder to read. Keep body text at 11–12 pt and margins at 0.75–1 in, or at the size and margins the user's own file already uses. Cut filler and repetition before facts, and cut no more than the limit needs. Safety warnings, doses, limits, fees and contract terms are an exception: keep their full meaning, with every condition attached, because readers act on them and a dropped condition can cause harm or cost money. If a document can't fit without dropping or weakening one of these items, make the margins, spacing or type slightly smaller (body text no smaller than 10 pt) or let the document run over, and tell the user which change you made and why. Then compare your version with the original and list every fact, name, number or point you removed; don't say everything was kept unless it was. If the user asks for or allows smaller type, narrower margins or tighter spacing, or says not to cut any text, do what they said.
 
-## Creating with docx-js — gotchas
+## Creating with docx-js — gotchas (Host-Only; NOT preinstalled in AI container)
 
-`docx` is preinstalled — do not run `npm install` first; write the script and `require('docx')` directly. Only if that require fails: `npm install docx`. The model knows the API; these are the footguns:
+`docx` (npm) is **NOT preinstalled in AI sandbox containers** (inside containers use `generate_business_file` or pure Python `zipfile` + OOXML XML; never run `npm install` in containers). On a host environment where `docx` is already installed, these are the footguns:
 
 - **Page size defaults to A4.** For US Letter set `page: { size: { width: 12240, height: 15840 } }` (DXA; 1440 = 1″).
 - **Landscape:** pass portrait dimensions and `orientation: PageOrientation.LANDSCAPE` — docx-js swaps width/height internally.
@@ -50,7 +54,9 @@ When a document runs over the page limit the user asked for, cut words. Don't sh
 
 ## Verify the output
 
-After writing a `.docx`, render it and look at it:
+In AI containers (without LibreOffice or Poppler), verify via Python `zipfile` + `xml.etree.ElementTree` (well-formed XML, `[Content_Types].xml`, `.rels` targets exist, text/table rows match) and state clearly that PDF visual rendering was not executed.
+
+On a host machine where LibreOffice and Poppler are installed, render and inspect visually:
 
 ```bash
 zip -d output.docx '*/' >/dev/null || true   # drop the ZIP's folder entries: Word has refused a file that has them when opened through a cloud co-editing service
@@ -102,6 +108,7 @@ python scripts/comment.py contract.docx "This cap is too low" -o annotated.docx
 
 The script writes `comments.xml`, `commentsExtended.xml`, `commentsIds.xml`, `commentsExtensible.xml`, the relationships, and the content-type overrides. Comment IDs are auto-assigned. It then prints the `<w:commentRangeStart>`/`<w:commentRangeEnd>`/`<w:commentReference>` snippet to add to `word/document.xml` so the comment anchors to specific text — until you place those markers, the comment exists but is not visible.
 
-## Dependencies
+## Host-Only Optional Dependencies (NOT preinstalled in AI container)
 
-`docx` (npm, preinstalled — install only if `require('docx')` fails) · `pandoc` · LibreOffice (`soffice`) · `pdftoppm` (Poppler)
+- Pure Python container baseline: Python stdlib (`zipfile`, `xml.etree.ElementTree`); `defusedxml` for `merge_runs.py` / `comment.py`.
+- Host-only optional tools: `docx` (npm) · `python-docx` · `lxml` (`validate.py`) · `pandoc` · LibreOffice (`soffice.py`, `accept_changes.py`) · `pdftoppm` (Poppler).
