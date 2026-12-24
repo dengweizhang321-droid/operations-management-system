@@ -653,7 +653,7 @@ class Stage23DraftsAndHmacDispatchTests(TestCase):
             id="pi-op-p04-fa",
             session=session,
             client_request_id="c-p04-fa",
-            request_digest="d-p04",
+            request_digest="a" * 64,
             epoch=1,
             generation=1,
             seq=1,

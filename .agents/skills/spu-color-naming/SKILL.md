@@ -68,7 +68,7 @@ argument-hint: '[SPU/SKU编号]'
 
 ## 四、自检 + 出 xlsx（工作区 Python）
 
-建议名是你定的文本（没改的原样照抄当前名），可以写成代码里的 dict；**其余一切（当前颜色名、价格、状态、销量、入仓）都从系统导出的 JSON / CSV 文件（或 `run_pandas_analysis` 注入的 `frames[...]`）读取，严禁手抄数字**。`pi-agent` 容器已预装 `openpyxl`、`XlsxWriter`、`pandas`、`Pillow`、`python-docx`、`python-pptx`、`lxml`、`reportlab`、`defusedxml`（未预装 `pyarrow`/`fastparquet` 等二进制列式存储库，也未预装 `soffice`/`libreoffice`、`pdftoppm`、`pdftotext`、`qpdf`、`pandoc`、`pypdf`、`pdfplumber`、`docx-js`、`pptxgenjs`、`jszip`）；本脚本统一使用 `openpyxl` 输出两页 `.xlsx`。
+建议名是你定的文本（没改的原样照抄当前名），可以写成代码里的 dict；**其余一切（当前颜色名、价格、状态、销量、入仓）都从系统导出的 JSON / CSV 文件（或 `run_pandas_analysis` 注入的 `frames[...]`）读取，严禁手抄数字**。`pi-agent` 容器已预装 `openpyxl`、`XlsxWriter`、`pandas`、`Pillow`、`python-docx`、`python-pptx`、`lxml`、`reportlab`、`defusedxml`（未预装二进制列式存储扩展，也未预装 `soffice`/`libreoffice`、`pdftoppm`、`pdftotext`、`qpdf`、`pandoc`、`pypdf`、`pdfplumber`、`docx-js`、`pptxgenjs`、`jszip`）；本脚本统一使用 `openpyxl` 输出两页 `.xlsx`。
 再用 `get_netshop_sku_attributes` / `get_netshop_product_detail` 取本店全部 SKU 的商品图与商详链接 URL 元数据（缺图的行留着不删）。
 下面脚本的路径改用每次实际导出的 `.json` / `.csv` 文件绝对路径，单元格写入统一加载 `<deliverable-spec技能目录>/scripts/common/xlsx_safe.py`（相对本技能目录为 `../deliverable-spec/scripts/common/xlsx_safe.py`）防公式注入，交付目录填本轮工作区说明中的 `out/` 绝对路径。POP 店把监控表路径设为 None。
 
