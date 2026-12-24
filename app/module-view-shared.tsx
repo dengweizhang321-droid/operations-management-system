@@ -221,6 +221,8 @@ export type InventoryOverviewItem = {
   averageDailySales: number | null;
   coverageDays: number | null;
   suggestedQuantity: number | null;
+  suggestionHold?: "manual_stop" | "manual_review" | null;
+  suggestionNote?: string | null;
   status: InventoryHealthStatus;
   statusLabel: string;
   reason: string;
@@ -368,6 +370,7 @@ export type InventoryOverviewResponse = {
       totalSalesQuantity: number | null;
       totalTurnoverDays: number | null;
       suggestedQuantity: number | null;
+      manualReviewCount?: number;
       alertStatus: InventoryHealthStatus;
       alertLabel: string;
       alertReason: string;
@@ -376,6 +379,7 @@ export type InventoryOverviewResponse = {
   };
   pagination: { page: number; pageSize: number; limit: number; total: number; returned: number; totalPages: number; truncated: boolean };
   recommendations: InventoryOverviewItem[];
+  manualReview?: { total: number; items: InventoryOverviewItem[] };
   items: InventoryOverviewItem[];
   plans: ReplenishmentPlanItem[];
   plansPagination: { page: number; pageSize: number; total: number; returned: number; totalPages: number; truncated: boolean };

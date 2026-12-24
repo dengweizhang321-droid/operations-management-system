@@ -67,6 +67,8 @@ test("inventory APIs bound response rows while preserving totals and recommendat
   assert.match(query, /"total": len\(filtered\)/);
   assert.match(query, /"returned": len\(filtered\[offset : offset \+ page_size\]\)/);
   assert.match(query, /recommendations = \[\] if suppressed else sorted\([\s\S]*?\)\[:50\]/);
+  assert.match(query, /"manualReview": \{"total": len\(review_items\), "items": review_items\[:50\]\}/);
+  assert.match(inventoryView, /overview\.manualReview!\.total/);
   assert.match(query, /"items": filtered\[offset : offset \+ page_size\]/);
   assert.match(route, /normalizeInventorySelections\(params\.getAll\("warehouse"\)/);
   assert.match(route, /normalizeInventorySelections\(params\.getAll\("brand"\)/);

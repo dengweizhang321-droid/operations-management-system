@@ -31,6 +31,11 @@ from .warehouse_mapping_service import effective_mapping
 HEALTH_STATUSES = ("no_stock", "urgent", "warning", "stale", "slow", "healthy")
 HEALTH_WAREHOUSE_CATEGORIES = frozenset({"jd", "cainiao", "guangdong", "selfOperated"})
 LOW_TURNOVER_DAYS = 180
+# 近 30 天有货不足 7 天且只卖出 1–3 件：依据太少，不给补货数量，只标需人工判断。
+LOW_EVIDENCE_MIN_DAYS = 7
+LOW_EVIDENCE_MAX_SALES = 3
+# 广东仓型号人工设为这些状态，表示不需要补货。
+MANUAL_STOP_RISKS = frozenset({"healthy", "stale", "unknown"})
 AGE_STATUSES = ("healthy", "aged", "slow", "stagnant", "no_stock")
 AGE_BUCKETS = (
     ("0-7", "0–7 天", 0, 7),
@@ -270,6 +275,37 @@ def _health(
     if (coverage_days or 0) > LOW_TURNOVER_DAYS:
         return "slow", "低周转", f"库存周转大于 {LOW_TURNOVER_DAYS} 天"
     return "healthy", "库存健康", "库存覆盖处于目标区间"
+
+
+def _only_lead_time_missing(guangdong: dict[str, object]) -> bool:
+    return (
+        guangdong["risk"] == "unknown"
+        and not guangdong.get("riskOverride")
+        and guangdong.get("leadDays") is None
+        and guangdong.get("turnoverDays") is not None
+        and not guangdong.get("inventoryStale")
+    )
+
+
+def _suggestion_hold(
+    suggested: int | None,
+    sales_30d: int | None,
+    effective_days: int,
+    guangdong: dict[str, object] | None,
+) -> tuple[str | None, str | None]:
+    """Return (kind, note) when a positive suggestion must not be shown as a quantity.
+
+    ``manual_stop``: a person set this Guangdong product to a non-shortage status, so the system
+    must not keep asking to restock it. ``manual_review``: 1-3 units sold within fewer than 7
+    in-stock days is too little evidence; one sale on one in-stock day would become 30 units.
+    """
+    if suggested is None or suggested <= 0:
+        return None, None
+    if guangdong and guangdong.get("riskOverride") in MANUAL_STOP_RISKS:
+        return "manual_stop", f"已人工设置为不需补货（{guangdong.get('riskReasonOverride') or '未填写原因'}），不再给出补货建议"
+    if sales_30d is not None and 0 < sales_30d <= LOW_EVIDENCE_MAX_SALES and effective_days < LOW_EVIDENCE_MIN_DAYS:
+        return "manual_review", f"近 30 天只有 {effective_days} 天有货、售出 {sales_30d} 件，依据太少，需人工判断补货量"
+    return None, None
 
 
 def _sales_match(items: list[dict[str, object]]) -> tuple[int, int, float]:
@@ -581,7 +617,10 @@ def _uncached_overview_items(principal: Principal, options: dict[str, object]) -
         if velocity_method == "stockout_history_fallback":
             reason = f"近 30 日持续断货（已观测断货 {stockout_30d} 天），已沿用此前 90 日历史动销核算补货"
         gd = guangdong.get(row.product_code) if row.warehouse == "广东仓" else None
-        if gd:
+        if gd and _only_lead_time_missing(gd) and coverage_days is not None:
+            # 有库存也有销量，只差供应商生产周期：按系统通用天数判断，不当成积压。
+            reason = f"{reason}；供应商生产周期待设置，暂按系统通用天数判断"
+        elif gd:
             status = {"no_stock": "no_stock", "urgent": "urgent", "warning": "warning",
                       "healthy": "healthy", "stale": "slow", "unknown": "stale"}[gd["risk"]]
             label, reason = gd["riskLabel"], gd["riskReason"] or "库存覆盖处于广东仓目标区间"
@@ -600,6 +639,10 @@ def _uncached_overview_items(principal: Principal, options: dict[str, object]) -
             if daily_sales is not None and daily_sales > 0
             else None
         )
+        hold, hold_note = _suggestion_hold(suggested, sales_quantity, effective_sales_days, gd)
+        if hold:
+            suggested = None
+            reason = f"{reason}；{hold_note}"
         master = erp.get(row.product_code)
         supplier = row.supplier.strip() or (master.supplier.strip() if master and master.supplier.strip() else "未映射供应商")
         supplier_source = "jikexyun_inventory" if row.supplier.strip() else "erp_fallback" if master and master.supplier.strip() else "missing"
@@ -645,6 +688,8 @@ def _uncached_overview_items(principal: Principal, options: dict[str, object]) -
                 "averageDailySales": daily_sales,
                 "coverageDays": coverage_days,
                 "suggestedQuantity": suggested,
+                "suggestionHold": hold,
+                "suggestionNote": hold_note,
                 "status": status,
                 "statusLabel": label,
                 "reason": reason,
@@ -841,6 +886,7 @@ def _mapping_samples(
                 "totalSalesQuantity": product_sales,
                 "totalTurnoverDays": total_turnover,
                 "suggestedQuantity": None if suppressed or not suggested_values else sum(suggested_values),
+                "manualReviewCount": 0 if suppressed else sum(item.get("suggestionHold") == "manual_review" for item in included),
                 "alertStatus": alert_item["status"],
                 "alertLabel": alert_item["statusLabel"],
                 "alertReason": alert_item["reason"],
@@ -896,6 +942,10 @@ def inventory_overview(principal: Principal, options: dict[str, object]) -> dict
         [dict(item) for item in filtered if int(item["suggestedQuantity"] or 0) > 0],
         key=lambda item: (-int(item["suggestedQuantity"] or 0), str(item["productCode"]), str(item["warehouse"])),
     )[:50]
+    review_items = [] if suppressed else sorted(
+        [dict(item) for item in filtered if item["suggestionHold"] == "manual_review"],
+        key=lambda item: (str(item["productCode"]), str(item["warehouse"])),
+    )
     facets = {
         "warehouses": sorted({str(item["warehouse"]) for item in included_items}),
         "brands": sorted({str(item["brand"]) for item in included_items if item["brand"]}),
@@ -948,6 +998,7 @@ def inventory_overview(principal: Principal, options: dict[str, object]) -> dict
             "truncated": offset + len(filtered[offset : offset + page_size]) < len(filtered),
         },
         "recommendations": recommendations,
+        "manualReview": {"total": len(review_items), "items": review_items[:50]},
         "items": filtered[offset : offset + page_size],
         "plans": [],
         "plansPagination": {"page": 1, "pageSize": 50, "total": 0, "returned": 0, "totalPages": 0, "truncated": False},
@@ -974,6 +1025,7 @@ def inventory_overview(principal: Principal, options: dict[str, object]) -> dict
                 "projection": "plan",
                 "items": [],
                 "recommendations": [],
+                "manualReview": {"total": 0, "items": []},
                 "pagination": {"page": 1, "pageSize": 50, "limit": 50, "total": 0, "returned": 0, "totalPages": 0, "truncated": False},
                 "plans": plan_page["items"],
                 "plansPagination": plan_page["pagination"],

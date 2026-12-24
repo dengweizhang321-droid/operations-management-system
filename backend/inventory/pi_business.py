@@ -49,6 +49,8 @@ def prepare(arguments, principal):
         raise InventoryApiError("最新库存中没有该精确货品和仓库", code="not_found", status=404)
     item = items[0]
     suggested = item["suggestedQuantity"]
+    if item.get("suggestionNote"):
+        raise InventoryApiError(f"{item['suggestionNote']}；如仍要备货，请在备货计划里人工新建", code="conflict", status=409)
     if suggested is None or item.get("sales30d") is None or item.get("productSales30d") is None:
         raise InventoryApiError("近30日销量或在途依据不完整，不能保存正式补货草稿", code="conflict", status=409)
     existing = ReplenishmentPlanItem.objects.filter(source_batch_id=result["sync"]["latestInventoryBatchId"],
