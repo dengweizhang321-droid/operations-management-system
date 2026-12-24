@@ -3,8 +3,10 @@ from __future__ import annotations
 
 from django.test import TestCase
 
-from market.models import MarketRankingEntry
-from market.query import overview
+from market.admin import comparison
+from market.import_service import _refresh_derived
+from market.models import MarketRankingEntry, MarketSkuGmvTotal
+from market.query import item_trend, overview
 
 from .test_query import PRINCIPAL
 
@@ -80,3 +82,66 @@ class OverviewSingleSourceTests(TestCase):
         self.entry("2026-09-01", "2026-09-30", 4000)
         self.entry("2026-08-15", "2026-08-31", 600)
         self.assertEqual(self.gmv("2026-08-01", "2026-09-30"), 4600)
+
+    def sku_total(self, code="sku"):
+        _refresh_derived([], "batch", "", removed_sku_codes={code})
+        row = MarketSkuGmvTotal.objects.filter(sku_code=code).first()
+        return row.gmv_total_cents if row else 0
+
+    def compare(self, code="sku"):
+        identity = {"category": "净水", "scope": "pop", "rankingDimension": "SKU"}
+        items = comparison({"selections": [{**identity, "skuCode": code}, {**identity, "skuCode": "other"}]})["items"]
+        return next(item for item in items if item["skuCode"] == code)
+
+    def test_sku_total_and_comparison_count_a_month_once(self):
+        self.entry("2026-10-31", "2026-10-31", 7, code="other")
+        self.days("2026-11", 30, visitors=2, rank=9)
+        self.entry("2026-11-01", "2026-11-30", 3500, quantity=50, visitors=90, rank=4)
+        self.assertEqual(self.sku_total(), 3000)
+        item = self.compare()
+        self.assertEqual((item["gmvCents"], item["quantity"], item["visitors"], item["bestRank"]), (3000, 30, 60, 4))
+
+    def test_sku_missing_some_days_uses_its_month_row_once(self):
+        self.entry("2026-10-31", "2026-10-31", 7, code="other")
+        self.days("2026-11", 3)
+        self.entry("2026-11-01", "2026-11-30", 3500, quantity=50)
+        self.entry("2026-12-01", "2026-12-01", 40)
+        self.assertEqual(self.sku_total(), 3540)
+        self.assertEqual((self.compare()["gmvCents"], self.compare()["quantity"]), (3540, 51))
+
+    def test_sku_without_a_month_row_keeps_its_days_and_other_boards_are_separate(self):
+        self.days("2026-11", 3)
+        self.entry("2026-11-01", "2026-11-30", 900, code="other")
+        self.entry("2026-11-01", "2026-11-30", 500, scope="self")
+        self.assertEqual(self.sku_total(), 300 + 500)
+
+    def test_trend_shows_days_or_the_month_not_both(self):
+        self.days("2026-11", 3)
+        self.entry("2026-11-01", "2026-11-30", 3500)
+        self.entry("2026-10-01", "2026-10-31", 5000)
+        trend = item_trend({"operation": "trend", "skuCode": "sku", "category": "净水", "scope": "pop",
+                            "rankingDimension": "SKU"})
+        self.assertEqual([row["gmvCents"] for row in trend["items"]], [100, 100, 100, 5000])
+        self.assertEqual(trend["totalMonths"], 2)
+
+    def ranking(self, start, end, **filters):
+        return overview(PRINCIPAL, {"operation": "overview", "view": "ranking", "page": 1, "pageSize": 50,
+                                    "filters": {"startDate": start, "endDate": end, **filters}}, sales_loader=sales)
+
+    def test_ranking_list_never_mixes_the_month_board_into_daily_rows(self):
+        self.days("2026-11", 29, rank=5)
+        before = self.ranking("2026-11-01", "2026-11-30")
+        self.entry("2026-11-01", "2026-11-30", 3500, rank=1)
+        for categories in ([], ["净水"]):
+            after = self.ranking("2026-11-01", "2026-11-30", categories=categories)
+            self.assertEqual(after["items"], before["items"])
+            self.assertEqual(after["pagination"], before["pagination"])
+        self.assertEqual(self.ranking("2026-11-20", "2026-11-20")["pagination"]["total"], 1)
+        self.assertEqual(self.ranking(None, None)["pagination"]["total"], 29)
+
+    def test_ranking_list_still_shows_a_month_board_without_daily_rows(self):
+        self.entry("2025-12-01", "2025-12-31", 4000)
+        self.entry("2026-01-01", "2026-01-31", 4100)
+        self.days("2026-01", 2, category="洗碗机")
+        self.assertEqual(self.ranking("2025-12-01", "2026-01-31")["pagination"]["total"], 4)
+        self.assertEqual(self.ranking("2026-01-10", "2026-01-20")["pagination"]["total"], 1)

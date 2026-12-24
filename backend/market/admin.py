@@ -42,6 +42,7 @@ from .models import (
 from .query import FORMAL_OFFICIAL_PRICE_TYPES, _price_band, _price_band_versions, item_trend
 from .revisions import bump_revision, canonical_json, iso
 from .serialization import batch_payload
+from .source_selection import single_source_sku_rows
 from .system_kpis import system_kpis
 from .master_query import identity as _master_identity, master_page, page_context
 
@@ -600,7 +601,10 @@ def comparison(params: dict[str, object]) -> dict[str, object]:
         if latest is None:
             missing.append(identity)
             continue
-        aggregates = rows.aggregate(gmv=Sum("gmv_cents"), quantity=Sum("quantity"), visitors=Sum("visitors"), best=Min("rank"))
+        aggregates = {
+            **single_source_sku_rows(rows).aggregate(gmv=Sum("gmv_cents"), quantity=Sum("quantity"), visitors=Sum("visitors")),
+            **rows.aggregate(best=Min("rank")),
+        }
         trend = item_trend(
             {
                 "operation": "trend",

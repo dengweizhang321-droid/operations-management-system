@@ -13,7 +13,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from datetime import date
 from typing import Any
 
-from django.db.models import F, Q
+from django.db.models import Exists, F, Max, Min, OuterRef, Q, QuerySet
 
 from .comparability import Board, board, check_period_comparability
 from .models import MarketRankingEntry
@@ -158,6 +158,95 @@ def single_source_rows(
             continue
         kept.append(row)
     return kept
+
+
+def _month_spans(queryset: QuerySet) -> list[tuple[str, str, str, str, str]]:
+    """Whole-month boards in ``queryset`` as (category, scope, dimension, first day, last day)."""
+    spans = queryset.order_by().values_list(
+        "category", "scope", "ranking_dimension", "period_start", "period_end"
+    ).distinct()
+    return [span for span in spans if is_monthly_period(span[3], span[4])]
+
+
+def _daily_rows_in_span(queryset: QuerySet, span: tuple[str, str, str, str, str]) -> QuerySet:
+    category, scope, dimension, first, last = span
+    return queryset.filter(
+        category=category, scope=scope, ranking_dimension=dimension,
+        period_start=F("period_end"), period_end__gte=first, period_end__lte=last,
+    )
+
+
+def _month_row(span: tuple[str, str, str, str, str]) -> Q:
+    category, scope, dimension, first, last = span
+    return Q(category=category, scope=scope, ranking_dimension=dimension, period_start=first, period_end=last)
+
+
+def single_source_sku_rows(queryset: QuerySet) -> QuerySet:
+    """Rows of ONE product code that may be added up: per board and month, daily or whole-month.
+
+    Decided on the product's own days, so a product that left the TOP list for some
+    days uses its month row, and a product without a month row keeps its daily rows.
+    """
+    drop = Q()
+    for span in _month_spans(queryset.exclude(period_start=F("period_end"))):
+        daily = _daily_rows_in_span(queryset, span)
+        days = daily.order_by().values("period_end").distinct().count()
+        if select_monthly_source(days, month_expected_days(span[3][:7]), True)["source"] == "daily_sum":
+            drop |= _month_row(span)
+        elif days:
+            category, scope, dimension, first, last = span
+            drop |= Q(category=category, scope=scope, ranking_dimension=dimension,
+                      period_start=F("period_end"), period_end__gte=first, period_end__lte=last)
+    return queryset.exclude(drop) if drop else queryset
+
+
+def hide_ranges_beside_daily(history: QuerySet) -> QuerySet:
+    """For ONE product's history on one board: a month row is not one more point among its days.
+
+    Stays inside the caller's single statement; the trend read is limited to two.
+    """
+    days = history.order_by().filter(
+        period_start=F("period_end"), period_end__gte=OuterRef("period_start"), period_end__lte=OuterRef("period_end")
+    )
+    return history.filter(Q(period_start=F("period_end")) | ~Exists(days))
+
+
+def hide_month_boards_beside_daily(
+    queryset: QuerySet,
+    *,
+    categories: Sequence[str] = (),
+    start_date: str | None = None,
+    end_date: str | None = None,
+) -> QuerySet:
+    """For the ranking list: hide a whole-month board where the range has daily boards of that month.
+
+    No daily row is ever hidden. Boards are checked without the list's other filters,
+    and only by exact month periods, so the period index serves the lookup.
+    """
+    boards = MarketRankingEntry.objects.all()
+    data = boards.aggregate(first=Min("period_end"), last=Max("period_end"))
+    if not data["first"]:
+        return queryset
+    # A month board overlapping the range ends in one of these months.
+    month = max(data["first"], start_date or data["first"])[:7]
+    last_month = min(data["last"], end_date or data["last"])[:7]
+    whole_months = Q()
+    while month <= last_month:
+        whole_months |= Q(period_start=f"{month}-01", period_end=f"{month}-{month_expected_days(month):02d}")
+        year, number = int(month[:4]), int(month[5:])
+        month = f"{year + number // 12:04d}-{number % 12 + 1:02d}"
+    if not whole_months:
+        return queryset
+    monthly = boards.filter(whole_months)
+    if categories:
+        monthly = monthly.filter(category__in=categories)
+    drop = Q()
+    for span in _month_spans(monthly):
+        category, scope, dimension, first, last = span
+        in_range = (category, scope, dimension, max(first, start_date or first), min(last, end_date or last))
+        if _daily_rows_in_span(boards, in_range).exists():
+            drop |= _month_row(span)
+    return queryset.exclude(drop) if drop else queryset
 
 
 def resolve_category_month_source(

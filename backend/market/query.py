@@ -45,7 +45,7 @@ from .own_sales import own_daily_amounts, owned_codes
 from .revisions import iso
 from .ranking_query import ranking_page
 from .serialization import batch_payload
-from .source_selection import single_source_rows
+from .source_selection import hide_month_boards_beside_daily, hide_ranges_beside_daily, single_source_rows
 
 
 MAX_ANALYTICS_ROWS = 250_000
@@ -1257,7 +1257,11 @@ def overview(
     if not include_filters:
         global_options = {name: [] for name in ("categories", "scopes", "brands", "rankingDimensions", "operationModes", "subcategories")}
     if view == "ranking":
-        ranking_stats, ranking_bands, page_rows = ranking_page(_queryset(filters), filters["priceBands"], page, page_size)
+        listed = hide_month_boards_beside_daily(
+            _queryset(filters), categories=filters["categories"],
+            start_date=filters["startDate"], end_date=filters["endDate"],
+        )
+        ranking_stats, ranking_bands, page_rows = ranking_page(listed, filters["priceBands"], page, page_size)
         ranking_details = {item["id"]: item for item in page_rows}
         by_id = MarketRankingEntry.objects.filter(id__in=ranking_details).defer("raw_json").in_bulk()
         rows = [by_id[item["id"]] for item in page_rows]
@@ -1645,7 +1649,9 @@ def item_trend(request: dict[str, object]) -> dict[str, object]:
     # Count the complete identity history in SQL, then load only the existing
     # 60-row display window. Do not replace totalMonths with a page count.
     total = history.aggregate(months=Count(Substr("period_end", 1, 7), distinct=True))["months"]
-    rows = list(history.defer("raw_json").order_by("-period_end", "-period_start", "-id")[:60])
+    rows = list(
+        hide_ranges_beside_daily(history).defer("raw_json").order_by("-period_end", "-period_start", "-id")[:60]
+    )
     snapshots = _snapshot_map(rows)
     items = []
     for row in rows:

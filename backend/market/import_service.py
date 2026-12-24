@@ -27,6 +27,7 @@ from .models import (
 )
 from .revisions import assert_write_authority, bump_revision, canonical_json
 from .serialization import batch_payload
+from .source_selection import single_source_sku_rows
 
 
 MAX_ROWS = 5_000
@@ -541,7 +542,8 @@ def _refresh_derived(
         str(row["skuCode"]) for row in rows
     }:
         total = (
-            MarketRankingEntry.objects.filter(sku_code=sku_code).aggregate(total=Sum("gmv_cents"))["total"]
+            single_source_sku_rows(MarketRankingEntry.objects.filter(sku_code=sku_code))
+            .aggregate(total=Sum("gmv_cents"))["total"]
             or 0
         )
         if total:
