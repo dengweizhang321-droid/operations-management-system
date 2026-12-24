@@ -232,9 +232,9 @@ def _fetch_cs_texts_via_http(
                 exc,
             )
 
-    # 3) /api/customer-service/snapshots (bounded <=20 IDs) to load actual customer message text
+    # 3) /api/customer-service/conversations/snapshots (bounded <=20 IDs) to load actual customer message text
     if snapshot_ids:
-        snap_path = "/api/customer-service/snapshots"
+        snap_path = "/api/customer-service/conversations/snapshots"
         snap_body = json.dumps({"ids": snapshot_ids[:20]}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         h3 = _signed_cs_headers("POST", snap_path, body=snap_body)
         if h3:

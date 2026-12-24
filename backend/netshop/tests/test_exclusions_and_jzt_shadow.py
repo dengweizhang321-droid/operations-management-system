@@ -1302,7 +1302,7 @@ class JztShadowMaturityEconomicsNegativesTests(TestCase):
                         ]
                     }
                 )
-            if "/api/customer-service/snapshots" in req.full_url:
+            if "/api/customer-service/conversations/snapshots" in req.full_url:
                 return FakeResp(
                     {
                         "items": [
@@ -1324,12 +1324,12 @@ class JztShadowMaturityEconomicsNegativesTests(TestCase):
             )
 
         self.assertTrue(reached)
-        conv_calls = [url for method, url, _data in seen_requests if "/api/customer-service/conversations" in url]
+        conv_calls = [url for method, url, _data in seen_requests if "/api/customer-service/conversations?" in url]
         self.assertEqual(len(conv_calls), 1)
         self.assertIn("shopName=", conv_calls[0])
         self.assertNotIn("shop=", conv_calls[0])
         self.assertIn("includeOptions=false", conv_calls[0])
-        snap_calls = [(method, url, data) for method, url, data in seen_requests if "/api/customer-service/snapshots" in url]
+        snap_calls = [(method, url, data) for method, url, data in seen_requests if "/api/customer-service/conversations/snapshots" in url]
         self.assertEqual(len(snap_calls), 1)
         self.assertEqual(snap_calls[0][0], "POST")
         self.assertEqual(json.loads(snap_calls[0][2].decode("utf-8")), {"ids": [42]})
