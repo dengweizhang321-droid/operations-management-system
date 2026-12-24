@@ -430,7 +430,7 @@ function IndustryExecutiveSummary({ data }: { data: MarketOverview }) {
   const topOpportunity = report.opportunities[0];
   const profile = report.definition.profile;
   return <section className="panel market-industry-executive">
-    <header><div><span className="eyebrow">EXECUTIVE SUMMARY</span><h2>京东商用直饮机行业汇报</h2><p>所有金额与份额均为“当前 TOP 榜单覆盖市场”，不外推为京东完整行业大盘。</p></div><div className="market-industry-scope-state"><strong className={report.dataQuality.identityReady ? "ready" : "warning"}>{report.dataQuality.identityReady ? "分析身份已锁定" : "分析身份待锁定"}</strong><small>{report.dataQuality.categoryCount} 个类目 · {report.dataQuality.scopeCount} 个榜单范围 · {report.dataQuality.rankingDimensionCount} 个榜单维度</small></div></header>
+    <header><div><span className="eyebrow">EXECUTIVE SUMMARY</span><h2>{report.definition.title}</h2><p>所有金额与份额均为“当前 TOP 榜单覆盖市场”，不外推为京东完整行业大盘。</p></div><div className="market-industry-scope-state"><strong className={report.dataQuality.identityReady ? "ready" : "warning"}>{report.dataQuality.identityReady ? "分析身份已锁定" : "分析身份待锁定"}</strong><small>{report.dataQuality.categoryCount} 个类目 · {report.dataQuality.scopeCount} 个榜单范围 · {report.dataQuality.rankingDimensionCount} 个榜单维度</small></div></header>
     <div className="market-industry-insight-grid">
       <article><small>市场趋势</small><strong>{report.period.latestPeriod ?? "暂无月份"} · {money(report.period.latestGmvCents)}</strong><span>环比 {growthPercent(report.period.monthOverMonthBps)} · 同比 {growthPercent(report.period.yearOverYearBps)}</span></article>
       <article><small>主力细分</small><strong>{topSubcategory?.subcategory ?? "暂无数据"}</strong><span>{topSubcategory ? `销售占比 ${percent(topSubcategory.gmvShareBps)} · 环比 ${growthPercent(topSubcategory.monthOverMonthBps)}` : "等待细分类目数据"}</span></article>
@@ -471,7 +471,7 @@ function PriceBandSection({ data }: { data: MarketOverview }) {
   const max = Math.max(1, ...data.priceBandSummary.map((item) => item.gmvCents));
   const dimensionLabel = marketReportDimensionLabel(data);
   return <section className="panel market-section">
-    <div className="section-header"><div><h2>价格带分析</h2><p>优先使用对应月份的人工确认市场定位价；尚未确认时，以源表价格区间中位数兜底划分。</p></div></div>
+    <div className="section-header"><div><h2>价格带分析</h2><p>优先使用对应月份的人工确认市场定位价；尚未确认价格的商品归入“未确认价格”，不按源表价格推算。</p></div></div>
     <div className="market-price-band-grid">{data.priceBandSummary.map((item) => <article key={item.priceBand}>
       <div><strong>{item.priceBand}</strong><span>{money(item.gmvCents)}</span></div>
       <i><b style={{ width: `${item.gmvCents / max * 100}%` }} /></i>
@@ -583,12 +583,12 @@ function RankingTable({ data, compareKeys, loadingMore, onLoadMore, onPrevious, 
     </tr></thead><tbody>{items.map((item) => <tr key={item.id}>
       <td><button type="button" className={`market-compare-check ${compareKeys.includes(marketCompareSelectionKey(item)) ? "active" : ""}`} onClick={() => onToggleCompare(item)} aria-label={`选择对比 ${item.productName || item.skuCode}`}>{compareKeys.includes(marketCompareSelectionKey(item)) ? "✓" : "+"}</button></td>
       <td><strong>{item.rank ? `#${item.rank}` : "-"}</strong><small>{item.rankingDimension}</small></td>
-      <td><div className="market-product-cell">{item.imageUrl ? (marketProductHref(item.productUrl, item.skuCode) ? <a href={marketProductHref(item.productUrl, item.skuCode)} target="_blank" rel="noreferrer"><img src={item.imageUrl} alt={item.productName || item.skuCode} loading="lazy" /></a> : <span><img src={item.imageUrl} alt={item.productName || item.skuCode} loading="lazy" /></span>) : <span>图</span>}<div>{marketProductHref(item.productUrl, item.skuCode) ? <a className="market-product-title-link" href={marketProductHref(item.productUrl, item.skuCode)} target="_blank" rel="noreferrer">{item.productName || "未命名商品"}</a> : <strong>{item.productName || "未命名商品"}</strong>}<small>{item.periodStart} 至 {item.periodEnd} · 上榜 {count(item.periodCount)} 期 · {item.rankingDimension} {item.skuCode}</small><small>{item.operationMode} · {item.brand || "品牌待识别"} · {item.subcategory || "未分类"} · {item.marketPriceSource}</small></div></div></td>
+      <td><div className="market-product-cell">{item.imageUrl ? (marketProductHref(item.productUrl, item.skuCode) ? <a href={marketProductHref(item.productUrl, item.skuCode)} target="_blank" rel="noreferrer"><img src={item.imageUrl} alt={item.productName || item.skuCode} loading="lazy" /></a> : <span><img src={item.imageUrl} alt={item.productName || item.skuCode} loading="lazy" /></span>) : <span>图</span>}<div>{marketProductHref(item.productUrl, item.skuCode) ? <a className="market-product-title-link" href={marketProductHref(item.productUrl, item.skuCode)} target="_blank" rel="noreferrer">{item.productName || "未命名商品"}</a> : <strong>{item.productName || "未命名商品"}</strong>}<small>{item.periodStart} 至 {item.periodEnd} · 上榜 {count(item.periodCount)} 期 · {item.rankingDimension} {item.skuCode}</small><small>{item.operationMode} · {item.brand || "品牌待识别"} · {item.subcategory || "未分类"} · {marketPriceStatusLabel(item.marketPriceSource)}</small></div></div></td>
       <td><strong>{money(item.gmvCents)}</strong><small>{item.gmvIsReal ? "自有·真实值" : "竞品·估算"}</small></td>
       <td>{count(item.quantity)}</td>
       <td>{item.orderCount === null ? "-" : count(item.orderCount)}</td>
       <td>{money(item.averageOrderValueCents)}</td>
-      <td><strong>{money(item.marketPriceCents)}</strong><small>{item.marketPriceSource}</small></td>
+      <td><strong>{money(item.marketPriceCents)}</strong><small>{marketPriceStatusLabel(item.marketPriceSource)}</small></td>
       <td><strong>{money(item.averageTransactionPriceCents)}</strong><small>{item.discountBps === null ? "无折让率" : `${item.discountReference ? "参考" : "成交"}折让率 ${percent(item.discountBps)}`}</small></td>
       <td>{count(item.visitors)}</td><td><strong>{percent(item.conversionBps)}</strong>{item.conversionEstimated && <small>估算</small>}</td>
       <td>{item.rankChange === null ? "-" : item.rankChange > 0 ? `↑${item.rankChange}` : item.rankChange < 0 ? `↓${Math.abs(item.rankChange)}` : "持平"}</td>
@@ -597,6 +597,24 @@ function RankingTable({ data, compareKeys, loadingMore, onLoadMore, onPrevious, 
     {pagination.total > 0 && <footer className="market-ranking-load-more"><span>第 {pagination.page} / {pagination.pageCount} 页{loadingMore ? " · 正在读取…" : ""}</span><button type="button" className="secondary-button" disabled={pagination.page <= 1 || loadingMore} onClick={onPrevious}>上一页</button><button type="button" className="secondary-button" disabled={!hasMore || loadingMore} onClick={onLoadMore}>下一页</button></footer>}
   </section>;
 }
+
+const marketPriceStatusLabels: Record<string, string> = {
+  manual_confirmed: "人工确认", confirmed: "人工确认", ai_pending: "AI 识别待确认", source_table: "仅有源表价格，待确认", missing: "未确认价格",
+};
+const marketPriceStatusLabel = (status: unknown) => marketPriceStatusLabels[String(status ?? "")] ?? "未确认价格";
+
+/** One day as a date, a whole month as a month, anything else as a range. */
+export function marketPeriodLabel(row: Record<string, string | number | null>) {
+  const start = String(row.periodStart ?? ""), end = String(row.periodEnd ?? "");
+  if (!start || !end) return String(row.month ?? "-");
+  if (start === end) return end;
+  const [year, month] = end.split("-").map(Number);
+  const lastDay = `${end.slice(0, 7)}-${new Date(Date.UTC(year!, month!, 0)).getUTCDate()}`;
+  return start === `${end.slice(0, 7)}-01` && end === lastDay ? `${end.slice(0, 7)} 整月` : `${start} 至 ${end}`;
+}
+
+/** The service sends the newest record first; the small chart reads from old to new. */
+const marketCompareTrend = (rows: Array<Record<string, string | number | null>>) => rows.slice(0, 12).reverse();
 
 function TrendDrawer({ item, onClose }: { item: MarketItem; onClose: () => void }) {
   const requestKey = marketCompareSelectionKey(item);
@@ -622,12 +640,12 @@ function TrendDrawer({ item, onClose }: { item: MarketItem; onClose: () => void 
       });
     return () => { invalidateLatestRequest(generation); controller.abort(); };
   }, [item, requestKey, refreshKey]);
-  return <Dialog open onClose={onClose} dialogId="market-trend-dialog" ariaLabel="商品月度趋势" className="market-trend-drawer" initialFocusRef={closeButtonRef}>
-    <header><div><span>{item.skuCode}</span><h3>{item.productName || item.skuCode}</h3><small>{item.category} · {item.rankingDimension}</small>{data && <small>{`展示 ${count(data.items.length)} 条趋势记录 · 完整历史 ${count(data.totalMonths)} 个月`}</small>}</div><button ref={closeButtonRef} type="button" onClick={onClose} aria-label="关闭商品月度趋势">×</button></header>
+  return <Dialog open onClose={onClose} dialogId="market-trend-dialog" ariaLabel="单品趋势" className="market-trend-drawer" initialFocusRef={closeButtonRef}>
+    <header><div><span>{item.skuCode}</span><h3>{item.productName || item.skuCode}</h3><small>{item.category} · {item.rankingDimension}</small>{data && <small>{`展示 ${count(data.items.length)} 条趋势记录 · 完整历史 ${count(data.totalMonths)} 个月`}</small>}</div><button ref={closeButtonRef} type="button" onClick={onClose} aria-label="关闭单品趋势">×</button></header>
     {error && <div className="market-feedback error">{error}<button type="button" className="row-action" onClick={() => setRefreshKey((key) => key + 1)}>重新读取趋势</button></div>}
-    {!data && !error && <div className="table-state"><span className="state-spinner" />正在读取商品月度趋势…</div>}
-    {data && <><div className="data-table-wrap"><table className="data-table" data-column-filter-scope={data.items.length >= 60 ? "none" : "full"} data-column-filter-total={data.items.length}><thead><tr><th>月份</th><th>预估销售额</th><th>成交件数</th><th>市场定位价</th><th>成交均价</th><th>排名</th><th>POP/自营</th><th>价格确认状态</th></tr></thead><tbody>{data.items.map((row, index) => <tr key={`${row.periodStart}-${row.periodEnd}-${row.month}-${row.rank}-${index}`}>
-      <td>{String(row.month)}</td><td>{money(Number(row.gmvCents ?? 0))}</td><td>{count(Number(row.quantity ?? 0))}</td><td>{money(row.marketPriceCents === null ? null : Number(row.marketPriceCents))}</td><td>{money(row.averageTransactionPriceCents === null ? null : Number(row.averageTransactionPriceCents))}</td><td>{row.rank === null ? "-" : `#${row.rank}`}</td><td>{String(row.operationMode)}</td><td>{String(row.priceStatus)} · {String(row.confirmationStatus)}</td>
+    {!data && !error && <div className="table-state"><span className="state-spinner" />正在读取单品趋势…</div>}
+    {data && <><div className="data-table-wrap"><table className="data-table" data-column-filter-scope={data.items.length >= 60 ? "none" : "full"} data-column-filter-total={data.items.length}><thead><tr><th>日期</th><th>预估销售额</th><th>成交件数</th><th>市场定位价</th><th>成交均价</th><th>排名</th><th>POP/自营</th><th>价格确认状态</th></tr></thead><tbody>{data.items.map((row, index) => <tr key={`${row.periodStart}-${row.periodEnd}-${row.month}-${row.rank}-${index}`}>
+      <td>{marketPeriodLabel(row)}</td><td>{money(Number(row.gmvCents ?? 0))}</td><td>{count(Number(row.quantity ?? 0))}</td><td>{money(row.marketPriceCents === null ? null : Number(row.marketPriceCents))}</td><td>{money(row.averageTransactionPriceCents === null ? null : Number(row.averageTransactionPriceCents))}</td><td>{row.rank === null ? "-" : `#${row.rank}`}</td><td>{String(row.operationMode)}</td><td>{marketPriceStatusLabel(row.confirmationStatus)}</td>
     </tr>)}</tbody></table></div></>}
   </Dialog>;
 }
@@ -978,7 +996,7 @@ function CompareWorkspace({ currentUser, selections, onClear, onRemoveCompare, o
   }, [request, refreshKey]);
   if (selections.length < 2) return <>
     <section className="panel market-compare-workspace market-compare-empty">
-      <div><span className="eyebrow">COMPETITOR BENCHMARK</span><h2>竞品对比工作区</h2><p>请先从商品榜单勾选 2–5 个 SKU。系统将使用当前筛选口径，对比销售额、成交件数、主图价格、成交均价、访客、转化率、排名和月度趋势。</p></div>
+      <div><span className="eyebrow">COMPETITOR BENCHMARK</span><h2>竞品对比工作区</h2><p>请先从商品榜单勾选 2–5 个 SKU。系统将使用当前筛选口径，对比销售额、成交件数、主图价格、成交均价、访客、转化率、排名和近期趋势。</p></div>
       <div className="market-compare-selection"><strong>已选择 {selections.length} / 5</strong>{selections.map((item) => <button type="button" key={marketCompareSelectionKey(item)} onClick={() => onRemoveCompare(marketCompareSelectionKey(item))}>{item.productName || item.skuCode}<span>×</span></button>)}</div>
       <div><button type="button" className="primary-button" onClick={onGoRanking}>前往商品榜单选择</button>{selections.length > 0 && <button type="button" className="row-action" onClick={onClear}>清空</button>}</div>
     </section>
@@ -992,9 +1010,9 @@ function CompareWorkspace({ currentUser, selections, onClear, onRemoveCompare, o
   </>;
   const compared = selections.map((selection) => data?.items.find((item) => marketCompareSelectionKey(item) === marketCompareSelectionKey(selection))).filter(Boolean) as NonNullable<ComparePayload>["items"];
   const missingSelections = data?.missingSelections ?? [];
-  const maxTrend = Math.max(1, ...compared.flatMap((item) => item.trend.slice(-12).map((row) => Number(row.gmvCents ?? 0))));
+  const maxTrend = Math.max(1, ...compared.flatMap((item) => marketCompareTrend(item.trend).map((row) => Number(row.gmvCents ?? 0))));
   return <section className="panel market-compare-workspace data-refresh-region" aria-busy={loading}>
-    <header><div><span className="eyebrow">COMPETITOR BENCHMARK</span><h2>竞品对比工作区</h2><p>主指标按所选商品的完整身份汇总全部历史；日期等条件用于榜单选品。火花图展示趋势窗口中的 12 条记录。</p></div><div><strong>已选择 {selections.length} / 5</strong><button type="button" className="secondary-button" onClick={onGoRanking}>继续选择</button><button type="button" className="row-action" onClick={onClear}>清空</button></div></header>
+    <header><div><span className="eyebrow">COMPETITOR BENCHMARK</span><h2>竞品对比工作区</h2><p>主指标按所选商品的完整身份汇总全部历史；日期等条件用于榜单选品。趋势小图为最近 12 条记录，从左到右由旧到新。</p></div><div><strong>已选择 {selections.length} / 5</strong><button type="button" className="secondary-button" onClick={onGoRanking}>继续选择</button><button type="button" className="row-action" onClick={onClear}>清空</button></div></header>
     <div className="market-compare-selection">{selections.map((item) => <button type="button" key={marketCompareSelectionKey(item)} onClick={() => onRemoveCompare(marketCompareSelectionKey(item))}>{item.productName || item.skuCode}<span>×</span></button>)}</div>
     {error && <small className="red-text">{error}</small>}
     {loading && !data && !error && <small>正在读取对比数据...</small>}
@@ -1002,12 +1020,12 @@ function CompareWorkspace({ currentUser, selections, onClear, onRemoveCompare, o
     {loading && error && <small role="status">正在重新读取对比数据…</small>}
     {data && missingSelections.length > 0 && <small className="red-text">当前筛选范围无数据：{missingSelections.map((item) => `${item.skuCode}（${item.scope}）`).join("、")}。可调整筛选，或从上方移除。</small>}
     {data && <div className="market-compare-grid market-compare-grid-live">
-      <div className="metric-labels"><strong>指标</strong>{["商品信息", "销售额", "成交件数", "市场定位价", "成交均价", "访客", "转化率", "最好排名", "月度趋势"].map((label) => <span key={label}>{label}</span>)}</div>
+      <div className="metric-labels"><strong>指标</strong>{["商品信息", "销售额", "成交件数", "市场定位价", "成交均价", "访客", "转化率", "最好排名", "近期趋势"].map((label) => <span key={label}>{label}</span>)}</div>
       {compared.map((item) => <article key={marketCompareSelectionKey(item)}>
         <strong title={item.productName}>{item.productName || item.skuCode}</strong><small>{item.skuCode} · {item.scope} · {item.brand || "-"} · {item.rankingDimension}{item.trendTruncated && <><br />服务端趋势已截断 / 共 {count(item.trendTotalMonths)} 个月</>}</small><button type="button" aria-label={`移除 ${item.productName || item.skuCode}`} onClick={() => onRemoveCompare(marketCompareSelectionKey(item))}>×</button>
         <span>{money(item.gmvCents)}</span><span>{count(item.quantity)}</span><span>{money(item.marketPriceCents)}</span><span>{money(item.averageTransactionPriceCents)}</span>
         <span>{count(item.visitors)}</span><span>{percent(item.conversionBps)}</span><span>{item.bestRank ? `#${item.bestRank}` : "-"}</span>
-        <span><i className="market-compare-spark">{item.trend.slice(-12).map((row, index) => <b key={`${row.periodStart}-${row.periodEnd}-${row.month}-${index}`} style={{ height: `${Math.max(4, Number(row.gmvCents ?? 0) / maxTrend * 28)}px` }} title={`${String(row.month)} ${money(Number(row.gmvCents ?? 0))}`} />)}</i></span>
+        <span><i className="market-compare-spark">{marketCompareTrend(item.trend).map((row, index) => <b key={`${row.periodStart}-${row.periodEnd}-${row.month}-${index}`} style={{ height: `${Math.max(4, Number(row.gmvCents ?? 0) / maxTrend * 28)}px` }} title={`${marketPeriodLabel(row)} ${money(Number(row.gmvCents ?? 0))}`} />)}</i></span>
       </article>)}
     </div>}
     <MarketBenchmarkGroupsPanel
@@ -1522,7 +1540,7 @@ function MarketWorkspace({ customStartDate, customEndDate, currentUser, moduleVi
   const sectionCopy: Record<Exclude<MarketSectionKey, "settings">, { eyebrow: string; title: string; note: string }> = {
     ranking: { eyebrow: "PRODUCT RANKING", title: "商品榜单工作台", note: "查看 TOP 商品表现、成交均价、主图价格、排名变化和单品趋势。" },
     overview: { eyebrow: "INDUSTRY REPORT", title: "行业汇报", note: "按当前 TOP 榜单覆盖口径回答市场趋势、增长结构、竞争胜负和进入机会。" },
-    compare: { eyebrow: "COMPETITOR BENCHMARK", title: "竞品对比", note: "使用统一筛选口径挑选 2–5 个 SKU，进行核心指标和月度趋势对照。" },
+    compare: { eyebrow: "COMPETITOR BENCHMARK", title: "竞品对比", note: "使用统一筛选口径挑选 2–5 个 SKU，进行核心指标和近期趋势对照。" },
   };
   const activeCopy = activeSection === "settings" ? null : sectionCopy[activeSection];
   // Settings must mount from its own unfiltered status response. Reusing the

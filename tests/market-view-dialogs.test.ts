@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 
-import { canCloseMarketSkuEditor } from "../app/market-view";
+import { canCloseMarketSkuEditor, marketPeriodLabel } from "../app/market-view";
 
 function sourceSection(source: string, start: string, end: string): string {
   const startIndex = source.indexOf(start);
@@ -26,7 +26,7 @@ test("trend drawer uses the shared portal dialog with explicit initial focus", a
   assert.match(trend, /dialogId="market-trend-dialog"/);
   assert.match(trend, /className="market-trend-drawer"/);
   assert.match(trend, /initialFocusRef=\{closeButtonRef\}/);
-  assert.match(trend, /ref=\{closeButtonRef\}[^>]*aria-label="关闭商品月度趋势"/);
+  assert.match(trend, /ref=\{closeButtonRef\}[^>]*aria-label="关闭单品趋势"/);
   assert.doesNotMatch(trend, /modal-backdrop|role="dialog"|aria-modal|stopPropagation/);
 });
 
@@ -54,4 +54,14 @@ test("AI annotation workspace is loaded only when its nested tab is mounted", as
   assert.match(source, /databaseArea === "annotation" \? <Suspense fallback=/);
   assert.match(source, /role="status"[^>]*>.*正在加载 AI 标注工作区…/);
   assert.match(source, /<MarketAnnotationView currentUser=\{currentUser\} embedded \/><\/Suspense>/);
+});
+
+test("trend records show their own day, month or range, and price states are never raw codes", async () => {
+  const label = (periodStart: string, periodEnd: string) => marketPeriodLabel({ periodStart, periodEnd, month: periodEnd.slice(0, 7) });
+  assert.equal(label("2026-12-23", "2026-12-23"), "2026-12-23");
+  assert.equal(label("2026-02-01", "2026-02-28"), "2026-02 整月");
+  assert.equal(label("2026-12-01", "2026-12-23"), "2026-12-01 至 2026-12-23");
+  assert.equal(marketPeriodLabel({ month: "2026-12" }), "2026-12");
+  const source = await readFile(new URL("../app/market-view.tsx", import.meta.url), "utf8");
+  assert.doesNotMatch(source, /\{item\.marketPriceSource\}|String\(row\.confirmationStatus\)|item\.trend\.slice\(-12\)/);
 });

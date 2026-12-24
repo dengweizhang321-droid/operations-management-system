@@ -6,7 +6,7 @@ from django.test import TestCase
 from market.admin import comparison
 from market.import_service import _refresh_derived
 from market.models import MarketRankingEntry, MarketSkuGmvTotal
-from market.query import item_trend, overview
+from market.query import COMMERCIAL_DIRECT_DRINKING_PROFILE, item_trend, overview
 
 from .test_query import PRINCIPAL
 
@@ -145,3 +145,15 @@ class OverviewSingleSourceTests(TestCase):
         self.days("2026-01", 2, category="洗碗机")
         self.assertEqual(self.ranking("2025-12-01", "2026-01-31")["pagination"]["total"], 4)
         self.assertEqual(self.ranking("2026-01-10", "2026-01-20")["pagination"]["total"], 1)
+
+    def test_report_title_follows_the_selected_categories(self):
+        profile = COMMERCIAL_DIRECT_DRINKING_PROFILE
+        for filters, title in (
+            ({}, "京东市场行业汇报（全部类目）"),
+            ({"categories": ["洗碗机"]}, "京东洗碗机行业汇报"),
+            ({"categories": ["洗碗机", "净水"]}, "京东洗碗机、净水行业汇报"),
+            ({"categories": ["洗碗机", "净水", "切菜机"]}, "京东市场行业汇报（3 个类目）"),
+            ({"categories": [profile["category"]]}, "京东商用净饮水设备行业汇报"),
+            ({"categories": [profile["category"]], "subcategories": profile["coreSubcategories"]}, "京东商用直饮机行业汇报"),
+        ):
+            self.assertEqual(self.report(**filters)["industryReport"]["definition"]["title"], title)
