@@ -151,13 +151,25 @@ export async function PATCH(request: Request) {
     requireUnrestrictedDataScope(principal, "备货计划", "修改");
     const body = await request.json().catch(() => null) as Record<string, unknown> | null;
     if (!body || typeof body.id !== "string" || !body.id.trim() || body.id.length > 128) return errorResponse(400, "缺少有效的备货计划 ID");
-    if (Object.keys(body).some((key) => !["id", "status", "plannedQuantity"].includes(key))
+    if (Object.keys(body).some((key) => ![
+      "id", "status", "plannedQuantity",
+      "expectedConsumptionDays", "planType", "department", "buyer", "operatorName",
+    ].includes(key))
       || typeof body.status !== "string" || !["draft", "confirmed", "completed", "cancelled"].includes(body.status)) {
       return errorResponse(400, "备货计划更新内容无效");
     }
     if (body.plannedQuantity !== undefined
       && (!Number.isSafeInteger(body.plannedQuantity) || Number(body.plannedQuantity) < 1 || Number(body.plannedQuantity) > 10_000_000)) {
       return errorResponse(400, "计划补货量必须是 1 到 10,000,000 之间的整数");
+    }
+    for (const key of ["buyer", "operatorName", "department", "planType"] as const) {
+      const value = body[key];
+      if (value !== undefined && (typeof value !== "string" || value.length > planTextLimits[key])) {
+        return errorResponse(400, `${key} 字段无效`);
+      }
+    }
+    if (!validOptionalConsumptionDays(body.expectedConsumptionDays)) {
+      return errorResponse(400, "预计消耗周期必须是 0 到 3,650 天之间、最多一位小数的数字");
     }
     const result = await createDjangoInventoryService().requestJson<Record<string, unknown>>(
       principal,

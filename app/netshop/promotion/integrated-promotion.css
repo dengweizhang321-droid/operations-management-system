@@ -36,7 +36,7 @@
 .promotion-integrated .promotion-object-toolbar { justify-content:flex-start; align-items:end; gap:12px; margin:12px 0; }
 .promotion-integrated .promotion-object-toolbar > .promotion-filter:first-child { flex:1; min-width:200px; }
 .promotion-integrated .promotion-object-toolbar input { width:100%; }
-.promotion-integrated .data-table td:first-child { min-width:190px; max-width:300px; }
+.promotion-integrated .data-table td:first-child { min-width:190px; max-width:300px; white-space:normal; overflow-wrap:anywhere; overflow:hidden; }
 .promotion-integrated .data-table td:first-child > .row-action { text-align:left; }
 .promotion-integrated .data-table th { padding-top:11px; padding-bottom:11px; }
 .promotion-integrated .data-table td { padding-top:11px; padding-bottom:11px; }

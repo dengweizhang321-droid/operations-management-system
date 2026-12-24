@@ -37,15 +37,15 @@
 .jd-cwarehouse-matrix-wrap { container-type: inline-size; }
 .jd-cwarehouse-product-table { min-width: 760px; border-collapse: separate; border-spacing: 0; }
 .jd-cwarehouse-product-table th { min-width: 94px; text-align: center; }
-.jd-cwarehouse-product-table .jd-cwarehouse-product-column { position: sticky; left: 0; z-index: 2; width: 360px; min-width: 360px; max-width: 360px; text-align: left; background: var(--surface); box-shadow: 1px 0 0 var(--color-border-default); }
+.jd-cwarehouse-product-table .jd-cwarehouse-product-column { position: sticky; left: 0; z-index: 2; width: 360px; min-width: 360px; max-width: 360px; text-align: left; white-space: normal; overflow-wrap: anywhere; overflow: hidden; background: var(--surface); box-shadow: 1px 0 0 var(--color-border-default); }
 .jd-cwarehouse-product-table thead .jd-cwarehouse-product-column { z-index: 3; background: var(--color-bg-subtle); }
 .jd-cwarehouse-product-row>td { padding: 14px 10px; vertical-align: middle; text-align: center; }
 .jd-cwarehouse-product-row.expanded>td { background: color-mix(in srgb,var(--color-brand) 2%,var(--surface)); }
 .jd-cwarehouse-product-identity { display: flex; align-items: center; gap: 10px; }
 .jd-cwarehouse-product-identity>div { min-width: 0; display: grid; gap: 5px; }
 .jd-cwarehouse-product-identity strong { font-size: 13px; line-height: 1.5; color: var(--color-brand); }
-.jd-cwarehouse-short-title { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-.jd-cwarehouse-product-identity small { color: var(--color-text-secondary); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.jd-cwarehouse-short-title { white-space: normal; overflow-wrap: anywhere; }
+.jd-cwarehouse-product-identity small { color: var(--color-text-secondary); font-size: 11px; white-space: normal; overflow-wrap: anywhere; }
 .jd-cwarehouse-product-identity .product-thumb { display: grid; place-items: center; width: 38px; height: 44px; flex: 0 0 38px; border-radius: 5px; color: var(--color-brand); background: var(--color-brand-soft); object-fit: contain; }
 .jd-cwarehouse-expand { flex: 0 0 20px; width: 20px; height: 20px; padding: 0; border: 1px solid var(--color-border-default); border-radius: 50%; color: var(--color-brand); background: var(--surface); font-size: 16px; line-height: 16px; cursor: pointer; }
 .jd-cwarehouse-expand:focus-visible { outline: 2px solid var(--color-brand); outline-offset: 2px; }

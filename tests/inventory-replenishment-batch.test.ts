@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { confirmAndSyncDraftPlans, retainFailedPlanSelections } from "../lib/inventory/replenishment-batch";
+import { cancelReplenishmentPlans, confirmAndSyncDraftPlans, retainFailedPlanSelections } from "../lib/inventory/replenishment-batch";
 
 const plans = [
   { id: "draft-1", plannedQuantity: 10 },
@@ -59,4 +59,26 @@ test("混合选择只移除本次成功项并保留另一状态与失败项", ()
       { id: "draft-failed", ok: false },
     ],
   ), ["confirmed-kept", "draft-failed"]);
+});
+
+test("批量删除逐条取消并保留失败项，遇授权失效提前停止", async () => {
+  const deleted: string[] = [];
+  const partial = await cancelReplenishmentPlans(
+    plans,
+    async (plan) => {
+      deleted.push(plan.id);
+      if (plan.id === "draft-2") throw new Error("该条状态已变更");
+    },
+    (message) => /授权已失效/.test(message),
+  );
+  assert.deepEqual(deleted, ["draft-1", "draft-2", "draft-3"]);
+  assert.deepEqual(retainFailedPlanSelections([], partial), ["draft-2"]);
+
+  const stopped = await cancelReplenishmentPlans(
+    plans,
+    async () => { throw new Error("授权已失效"); },
+    (message) => /授权已失效/.test(message),
+  );
+  assert.deepEqual(retainFailedPlanSelections([], stopped), ["draft-1", "draft-2", "draft-3"]);
+  assert.match(stopped[1]!.error ?? "", /批量删除已停止/);
 });

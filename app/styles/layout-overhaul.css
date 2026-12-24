@@ -540,11 +540,31 @@
   position: sticky;
   left: 42px;
   z-index: 2;
-  min-width: 220px;
-  max-width: 280px;
+  width: 280px;
+  min-width: 240px;
+  max-width: 300px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  overflow: hidden;
   background: var(--color-bg-surface);
   border-right: 1px solid var(--color-border-default);
   box-shadow: 4px 0 8px -4px rgba(31, 51, 39, 0.14);
+}
+.app-shell .replenishment-plan-table td:nth-child(2) .product-cell {
+  min-width: 0;
+  max-width: 100%;
+  align-items: flex-start;
+}
+.app-shell .replenishment-plan-table td:nth-child(2) .product-cell > span:last-child {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.app-shell .replenishment-plan-table td:nth-child(2) .product-cell strong,
+.app-shell .replenishment-plan-table td:nth-child(2) .product-cell small {
+  display: block;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.4;
 }
 .app-shell .replenishment-plan-table th:last-child,
 .app-shell .replenishment-plan-table td:last-child:not([colspan]) {
@@ -610,6 +630,7 @@
   position: sticky;
   left: 0;
   z-index: 2;
+  overflow: hidden;
   background: var(--color-bg-surface);
   border-right: 1px solid var(--color-border-default);
   box-shadow: 4px 0 8px -4px rgba(31, 51, 39, 0.14);
@@ -730,9 +751,29 @@
   position: sticky;
   left: 120px;
   z-index: 2;
+  max-width: 460px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  overflow: hidden;
   background: var(--color-bg-surface);
   border-right: 1px solid var(--color-border-default);
   box-shadow: 4px 0 8px -4px rgba(31, 51, 39, 0.14);
+}
+.app-shell .market-ranking-table-v2 .market-product-cell {
+  min-width: 320px;
+  max-width: 100%;
+}
+.app-shell .market-ranking-table-v2 .market-product-cell > div {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.app-shell .market-ranking-table-v2 .market-product-cell strong,
+.app-shell .market-ranking-table-v2 .market-product-title-link,
+.app-shell .market-ranking-table-v2 .market-product-cell small {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.4;
 }
 .app-shell .market-ranking-table-v2 thead th:nth-child(-n+3) {
   z-index: 4;
@@ -757,6 +798,9 @@
   position: sticky;
   left: 72px;
   z-index: 2;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  overflow: hidden;
   background: var(--color-bg-surface);
   border-right: 1px solid var(--color-border-default);
   box-shadow: 4px 0 8px -4px rgba(31, 51, 39, 0.14);
@@ -774,17 +818,24 @@
   position: sticky;
   left: 0;
   z-index: 2;
-  width: 150px;
-  min-width: 150px;
-  max-width: 150px;
+  width: 180px;
+  min-width: 180px;
+  max-width: 180px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  overflow: hidden;
   background: var(--color-bg-surface);
 }
 .app-shell .warehouse-mapping-table th:nth-child(2),
 .app-shell .warehouse-mapping-table td:nth-child(2):not([colspan]) {
   position: sticky;
-  left: 150px;
+  left: 180px;
   z-index: 2;
   min-width: 210px;
+  max-width: 280px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  overflow: hidden;
   background: var(--color-bg-surface);
   border-right: 1px solid var(--color-border-default);
   box-shadow: 4px 0 8px -4px rgba(31, 51, 39, 0.14);

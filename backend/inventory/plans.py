@@ -326,9 +326,15 @@ def import_plans(
         return plans
 
 
-def update_plan(plan_id: str, status: str, planned_quantity: int | None) -> ReplenishmentPlanItem | None:
+def update_plan(
+    plan_id: str,
+    status: str,
+    planned_quantity: int | None,
+    draft_fields: dict[str, object] | None = None,
+) -> ReplenishmentPlanItem | None:
     if status not in STATUSES:
         raise InventoryApiError("备货计划状态无效")
+    fields = draft_fields or {}
     with transaction.atomic():
         lock_active_authority()
         if ReplenishmentPlanItem.objects.filter(id=plan_id, warehouse="广东仓").exists():
@@ -342,12 +348,23 @@ def update_plan(plan_id: str, status: str, planned_quantity: int | None) -> Repl
                 code="conflict",
                 status=409,
             )
-        if planned_quantity is not None and plan.status != "draft":
-            raise InventoryApiError("只有备货草稿可以调整计划数量", code="conflict", status=409)
+        if (planned_quantity is not None or fields) and plan.status != "draft":
+            raise InventoryApiError("只有备货草稿可以调整计划内容", code="conflict", status=409)
         previous_quantity = plan.planned_quantity
         plan.status = status
         if planned_quantity is not None:
             plan.planned_quantity = planned_quantity
+        if "buyer" in fields:
+            plan.buyer = str(fields["buyer"] or "")
+        if "operatorName" in fields:
+            plan.operator_name = str(fields["operatorName"] or "")
+        if "department" in fields:
+            plan.department = str(fields["department"] or "")
+        if "planType" in fields:
+            plan.plan_type = str(fields["planType"] or "")
+        if "expectedConsumptionDays" in fields:
+            days = fields["expectedConsumptionDays"]
+            plan.coverage_days_tenths = round(float(days) * 10) if days is not None else None
         start_cycle(plan, previous_quantity)
         plan.save()
         bump_revision({"kind": "replenishment_update", "planId": plan.id, "status": status})

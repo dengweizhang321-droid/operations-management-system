@@ -31,8 +31,8 @@
 .app-shell .jd-selfop-matrix { width: max-content; min-width: 100%; border-collapse: separate; border-spacing: 0; }
 .app-shell .jd-selfop-matrix :is(th,td) { padding: 8px 10px; text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .app-shell .jd-selfop-matrix thead tr:first-child th { text-align: center; }
-.app-shell .jd-selfop-matrix :is(thead tr:first-child th:first-child,td:first-child) { min-width: 260px; max-width: 260px; text-align: left; }
-.jd-selfop-matrix td:first-child strong { display: block; overflow: hidden; text-overflow: ellipsis; font-size: 13px; font-weight: 600; }
+.app-shell .jd-selfop-matrix :is(thead tr:first-child th:first-child,td:first-child) { min-width: 260px; max-width: 260px; text-align: left; white-space: normal; overflow-wrap: anywhere; overflow: hidden; }
+.jd-selfop-matrix td:first-child strong { display: block; white-space: normal; overflow-wrap: anywhere; line-height: 1.4; font-size: 13px; font-weight: 600; }
 .app-shell .jd-selfop-matrix thead tr:nth-child(2) th:first-child { position: static; box-shadow: none; border-right: 0; }
 .jd-selfop-matrix thead button { padding: 0; border: 0; background: none; color: var(--color-text-link); font: inherit; cursor: pointer; }
 .jd-selfop-matrix thead button:hover { text-decoration: underline; }

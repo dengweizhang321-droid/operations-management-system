@@ -107,7 +107,7 @@
 .ai-pi-agent-usage { display:block; color:var(--color-text-muted); font-size:11px; margin:2px 0 0 2px; }
 .ai-pi-agent-task { margin:2px 0 4px 2px; font-size:11px; }
 .ai-pi-agent-task summary { cursor:pointer; color:var(--color-text-muted); }
-.ai-pi-agent-task p { margin:4px 0 0; white-space:pre-wrap; overflow-wrap:anywhere; color:var(--color-text-default); }
+.ai-pi-agent-task p { margin:4px 0 0; white-space:pre-wrap; overflow-wrap:anywhere; color:var(--color-text-primary); }
 .ai-pi-history-tree li { padding:5px 0; overflow-wrap:anywhere; }
 .ai-pi-history-tree button { margin-left:8px; }
 .ai-pi-history-tree .is-current>span { color:var(--color-brand); }

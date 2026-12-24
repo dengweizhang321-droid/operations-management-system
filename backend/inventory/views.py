@@ -492,13 +492,39 @@ def replenishment(request: HttpRequest) -> JsonResponse:
                 }, principal.email)
                 return {"ok": True, "item": plan_payload(plan)}, 201
             return _replay_write(request, principal, create)
-        if set(body) - {"id", "status", "plannedQuantity"} or not isinstance(body.get("id"), str) or body.get("status") not in {"draft", "confirmed", "completed", "cancelled"}:
+        patch_allowed = {
+            "id", "status", "plannedQuantity",
+            "expectedConsumptionDays", "planType", "department", "buyer", "operatorName",
+        }
+        if set(body) - patch_allowed or not isinstance(body.get("id"), str) or body.get("status") not in {"draft", "confirmed", "completed", "cancelled"}:
             raise InventoryApiError("更新备货计划请求无效")
         quantity = body.get("plannedQuantity")
         if quantity is not None and (isinstance(quantity, bool) or not isinstance(quantity, int) or not 1 <= quantity <= 10_000_000):
             raise InventoryApiError("计划补货量必须是 1 到 10,000,000 之间的整数")
+        draft_fields: dict[str, object] = {}
+        if "buyer" in body:
+            draft_fields["buyer"] = _body_text(body, "buyer", "对应采购", 200)
+        if "operatorName" in body:
+            draft_fields["operatorName"] = _body_text(body, "operatorName", "对应运营", 200)
+        if "department" in body:
+            draft_fields["department"] = _body_text(body, "department", "部门", 200)
+        if "planType" in body:
+            draft_fields["planType"] = _body_text(body, "planType", "备货类型", 100)
+        if "expectedConsumptionDays" in body:
+            days = body.get("expectedConsumptionDays")
+            if days is not None:
+                if (
+                    isinstance(days, bool)
+                    or not isinstance(days, (int, float))
+                    or not math.isfinite(float(days))
+                    or not 0 <= float(days) <= 3_650
+                    or abs(float(days) * 10 - round(float(days) * 10)) >= 1e-9
+                ):
+                    raise InventoryApiError("预计消耗周期必须是 0 到 3,650 天之间、最多一位小数的数字")
+                days = round(float(days), 1)
+            draft_fields["expectedConsumptionDays"] = days
         def patch() -> tuple[dict[str, object], int]:
-            plan = update_plan(str(body["id"]), str(body["status"]), quantity)
+            plan = update_plan(str(body["id"]), str(body["status"]), quantity, draft_fields or None)
             if plan is None:
                 raise InventoryApiError("备货计划不存在", code="not_found", status=404)
             return {"ok": True, "item": plan_payload(plan)}, 200

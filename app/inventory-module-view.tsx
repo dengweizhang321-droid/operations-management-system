@@ -82,7 +82,7 @@ import {
   Dot,
   SectionHeader,
 } from "./module-view-shared";
-import { confirmAndSyncDraftPlans, retainFailedPlanSelections } from "../lib/inventory/replenishment-batch";
+import { cancelReplenishmentPlans, confirmAndSyncDraftPlans, retainFailedPlanSelections } from "../lib/inventory/replenishment-batch";
 import { readReplenishmentNameMemory, recallReplenishmentNames, rememberReplenishmentNames, type RecalledReplenishmentNames } from "@/lib/inventory/replenishment-name-memory";
 
 import InventoryRegionNotice from "./inventory-region-notice";
@@ -176,19 +176,64 @@ async function requestPlanDingTalkSync(planId: string) {
   return payload.outcome ?? "created";
 }
 
+type DraftPlanInlineEdit = {
+  plannedQuantity?: number;
+  expectedConsumptionDays?: number | null;
+  planType?: string;
+  department?: string;
+  buyer?: string;
+  operatorName?: string;
+};
+
+type ResolvedDraftPlanFields = {
+  plannedQuantity: number;
+  expectedConsumptionDays: number | null;
+  planType: string;
+  department: string;
+  buyer: string;
+  operatorName: string;
+};
+
+function resolveDraftPlanFields(plan: ReplenishmentPlanItem, edit?: DraftPlanInlineEdit): ResolvedDraftPlanFields {
+  return {
+    plannedQuantity: edit?.plannedQuantity ?? plan.plannedQuantity,
+    expectedConsumptionDays: edit && "expectedConsumptionDays" in edit ? (edit.expectedConsumptionDays ?? null) : plan.coverageDays,
+    planType: edit?.planType ?? plan.planType,
+    department: edit?.department ?? plan.department,
+    buyer: edit?.buyer ?? plan.buyer,
+    operatorName: edit?.operatorName ?? plan.operatorName,
+  };
+}
+
+function isDraftPlanDirty(plan: ReplenishmentPlanItem, edit?: DraftPlanInlineEdit) {
+  if (!edit) return false;
+  const resolved = resolveDraftPlanFields(plan, edit);
+  return resolved.plannedQuantity !== plan.plannedQuantity
+    || resolved.expectedConsumptionDays !== plan.coverageDays
+    || resolved.planType !== plan.planType
+    || resolved.department !== plan.department
+    || resolved.buyer !== plan.buyer
+    || resolved.operatorName !== plan.operatorName;
+}
+
 async function requestPlanStatusUpdate(
   planId: string,
   status: ReplenishmentPlanItem["status"],
-  plannedQuantity?: number,
+  draftFields?: DraftPlanInlineEdit,
 ) {
+  const body: Record<string, unknown> = { id: planId, status };
+  if (draftFields) {
+    if (draftFields.plannedQuantity !== undefined) body.plannedQuantity = draftFields.plannedQuantity;
+    if ("expectedConsumptionDays" in draftFields) body.expectedConsumptionDays = draftFields.expectedConsumptionDays ?? null;
+    if (draftFields.planType !== undefined) body.planType = draftFields.planType;
+    if (draftFields.department !== undefined) body.department = draftFields.department;
+    if (draftFields.buyer !== undefined) body.buyer = draftFields.buyer;
+    if (draftFields.operatorName !== undefined) body.operatorName = draftFields.operatorName;
+  }
   const response = await fetch("/api/inventory/replenishment", {
     method: "PATCH",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({
-      id: planId,
-      status,
-      ...(plannedQuantity === undefined ? {} : { plannedQuantity }),
-    }),
+    body: JSON.stringify(body),
   });
   const payload = await response.json().catch(() => null) as {
     ok?: boolean;
@@ -366,6 +411,33 @@ function PlanChoiceSelect({ label, value, options, maxLength, placeholder, onCha
   </label>;
 }
 
+function InlinePlanChoiceInput({ value, options, maxLength, placeholder, blankLabel, ariaLabel, disabled, onChange }: {
+  value: string;
+  options: readonly string[];
+  maxLength: number;
+  placeholder: string;
+  blankLabel?: string;
+  ariaLabel: string;
+  disabled?: boolean;
+  onChange: (value: string) => void;
+}) {
+  const [otherMode, setOtherMode] = useState(false);
+  const inList = value === "" || options.includes(value);
+  const showOther = otherMode || !inList;
+  return <>
+    <select className="plan-inline-select" aria-label={ariaLabel} disabled={disabled} value={showOther ? PLAN_OTHER_VALUE : value} onChange={(event) => {
+      if (event.target.value === PLAN_OTHER_VALUE) { setOtherMode(true); return; }
+      setOtherMode(false);
+      onChange(event.target.value);
+    }}>
+      {blankLabel !== undefined && <option value="">{blankLabel}</option>}
+      {options.map((option) => <option key={option} value={option}>{option}</option>)}
+      <option value={PLAN_OTHER_VALUE}>其他（手动输入）</option>
+    </select>
+    {showOther && <input className="plan-inline-input" type="text" maxLength={maxLength} disabled={disabled} value={value} onChange={(event) => onChange(event.target.value)} placeholder={placeholder} aria-label={`${ariaLabel}手动输入`} />}
+  </>;
+}
+
 function PlanOperatorPicker({ value, options, onChange }: { value: string; options: readonly string[]; onChange: (value: string) => void }) {
   const [extra, setExtra] = useState("");
   const [otherOpen, setOtherOpen] = useState(false);
@@ -537,7 +609,7 @@ export default function InventoryView({ customStartDate, customEndDate, currentU
   const [syncFeedback, setSyncFeedback] = useState<{ tone: "success" | "warning" | "error"; title: string; message: string } | null>(null);
   const [filters, setFilters] = useState<InventorySharedFilters>(readInventorySharedFilters);
   const [planActionId, setPlanActionId] = useState("");
-  const [planQuantities, setPlanQuantities] = useState<Record<string, number>>({});
+  const [planEdits, setPlanEdits] = useState<Record<string, DraftPlanInlineEdit>>({});
   const [linkedPlanState, setLinkedPlanState] = useState<{ principalKey: string; item: ReplenishmentPlanItem } | null>(null);
   const [linkedPlanBusy, setLinkedPlanBusy] = useState(false);
   const [linkedPlanError, setLinkedPlanError] = useState("");
@@ -557,6 +629,7 @@ export default function InventoryView({ customStartDate, customEndDate, currentU
   const [planImporting, setPlanImporting] = useState(false);
   const [batchDingTalkLoading, setBatchDingTalkLoading] = useState(false);
   const [batchDraftConfirmLoading, setBatchDraftConfirmLoading] = useState(false);
+  const [batchDeleteLoading, setBatchDeleteLoading] = useState(false);
   const [overviewPage, setOverviewPage] = useState(1);
   const [agePage, setAgePage] = useState(1);
   const [planPage, setPlanPage] = useState(1);
@@ -678,7 +751,11 @@ export default function InventoryView({ customStartDate, customEndDate, currentU
           if (request.signal.aborted || generation !== linkedPlanGeneration.current) return;
           if (!payload.item || payload.item.id !== id) throw new Error("指定备货计划响应不一致。");
           setLinkedPlanState({ principalKey, item: payload.item });
-          setPlanQuantities(current => ({ ...current, [id]: payload.item.plannedQuantity }));
+          setPlanEdits(current => {
+            const next = { ...current };
+            delete next[id];
+            return next;
+          });
         }).catch(reason => {
           if (!request.signal.aborted && generation === linkedPlanGeneration.current) setSyncFeedback({ tone: "error",
             title: "指定备货计划读取失败", message: reason instanceof Error ? reason.message : "计划不存在或当前账号无权查看。" });
@@ -1083,13 +1160,13 @@ export default function InventoryView({ customStartDate, customEndDate, currentU
   const planModalOpen = planDraft !== null;
   const fieldOptionsLoaded = fieldOptionsState?.principalKey === principalKey;
   useEffect(() => {
-    if (!planModalOpen || fieldOptionsLoaded) return;
+    if ((!planModalOpen && !(activeTab === "plan" && canManageInventory)) || fieldOptionsLoaded) return;
     const controller = new AbortController();
     void requestJson<{ fieldOptions?: ReplenishmentFieldOptions }>("/api/inventory/replenishment?fieldOptions=true", { signal: controller.signal })
       .then((payload) => { if (!controller.signal.aborted) setFieldOptionsState({ principalKey, value: payload.fieldOptions ?? null }); })
-      .catch(() => { /* 失败不缓存，下次打开弹窗重新拉取 */ });
+      .catch(() => { /* 失败不缓存，下次重新拉取 */ });
     return () => controller.abort();
-  }, [fieldOptionsLoaded, planModalOpen, principalKey]);
+  }, [activeTab, canManageInventory, fieldOptionsLoaded, planModalOpen, principalKey]);
   const planFieldOptions = fieldOptionsState?.principalKey === principalKey ? fieldOptionsState.value : null;
 
   const openPlanModal = useCallback((productCode: string, preferredKey?: string) => {
@@ -1204,8 +1281,42 @@ export default function InventoryView({ customStartDate, customEndDate, currentU
     }
   }, [activeTab, canManageInventory, planSource, planDraft, planDraftScope, planNameMemoryIdentity, planSaving, principalKey, refreshActiveInventoryTab]);
 
+  const updatePlanEdit = useCallback((planId: string, patch: Partial<DraftPlanInlineEdit>) => {
+    setPlanEdits((current) => ({ ...current, [planId]: { ...(current[planId] ?? {}), ...patch } }));
+  }, []);
+
+  const saveDraftPlan = useCallback(async (plan: ReplenishmentPlanItem) => {
+    if (!canManageInventory || plan.status !== "draft") return;
+    const resolved = resolveDraftPlanFields(plan, planEdits[plan.id]);
+    if (resolved.plannedQuantity < 1) {
+      setSyncFeedback({ tone: "error", title: "备货草稿未保存", message: "备货数量必须大于等于 1。" });
+      return;
+    }
+    setPlanActionId(plan.id);
+    try {
+      await requestPlanStatusUpdate(plan.id, "draft", resolved);
+      setPlanEdits((current) => {
+        const next = { ...current };
+        delete next[plan.id];
+        return next;
+      });
+      setFieldOptionsState(null);
+      setSyncFeedback({
+        tone: "success",
+        title: "备货草稿已保存",
+        message: `${plan.productName} · ${formatCount(resolved.plannedQuantity)} 件`,
+      });
+      await refreshActiveInventoryTab();
+    } catch (requestError) {
+      setSyncFeedback({ tone: "error", title: "备货草稿保存失败", message: requestError instanceof Error ? requestError.message : "请稍后重试" });
+    } finally {
+      setPlanActionId("");
+    }
+  }, [canManageInventory, planEdits, refreshActiveInventoryTab]);
+
   const updatePlanStatus = useCallback(async (plan: ReplenishmentPlanItem, status: ReplenishmentPlanItem["status"]) => {
     if (!canManageInventory) return;
+    const resolved = plan.status === "draft" ? resolveDraftPlanFields(plan, planEdits[plan.id]) : null;
     const confirmationText = status === "confirmed"
       ? `确认 ${plan.productName} 的备货计划、计入执行在途，并同时提交到钉钉多维表？`
       : status === "completed"
@@ -1219,15 +1330,24 @@ export default function InventoryView({ customStartDate, customEndDate, currentU
       const updatedPlan = await requestPlanStatusUpdate(
         plan.id,
         status,
-        plan.status === "draft" ? planQuantities[plan.id] ?? plan.plannedQuantity : undefined,
+        plan.status === "draft" && status !== "cancelled" && resolved ? resolved : undefined,
       );
+      if (plan.status === "draft") {
+        setPlanEdits((current) => {
+          const next = { ...current };
+          delete next[plan.id];
+          return next;
+        });
+        if (status !== "cancelled") setFieldOptionsState(null);
+      }
+      const displayQuantity = status === "cancelled" ? plan.plannedQuantity : (resolved?.plannedQuantity ?? plan.plannedQuantity);
       if (status === "confirmed") {
         try {
           await requestPlanDingTalkSync(updatedPlan.id);
           setSyncFeedback({
             tone: "success",
             title: "备货计划已确认并提交钉钉多维表",
-            message: `${plan.productName} · ${formatCount(planQuantities[plan.id] ?? plan.plannedQuantity)} 件`,
+            message: `${plan.productName} · ${formatCount(displayQuantity)} 件`,
           });
         } catch (syncError) {
           setSyncFeedback({
@@ -1240,7 +1360,7 @@ export default function InventoryView({ customStartDate, customEndDate, currentU
         setSyncFeedback({
           tone: "success",
           title: status === "completed" ? "备货计划已完成" : "备货草稿已取消",
-          message: `${plan.productName} · ${formatCount(planQuantities[plan.id] ?? plan.plannedQuantity)} 件`,
+          message: `${plan.productName} · ${formatCount(displayQuantity)} 件`,
         });
       }
       await refreshActiveInventoryTab();
@@ -1249,16 +1369,23 @@ export default function InventoryView({ customStartDate, customEndDate, currentU
     } finally {
       setPlanActionId("");
     }
-  }, [canManageInventory, planQuantities, refreshActiveInventoryTab]);
+  }, [canManageInventory, planEdits, refreshActiveInventoryTab]);
 
   const saveLinkedPlan = useCallback(async () => {
     if (!linkedPlan || linkedPlan.status !== "draft" || !canManageInventory || linkedPlanBusy) return;
     const generation = linkedPlanGeneration.current;
     setLinkedPlanBusy(true); setLinkedPlanError("");
     try {
-      const item = await requestPlanStatusUpdate(linkedPlan.id, "draft", planQuantities[linkedPlan.id] ?? linkedPlan.plannedQuantity);
+      const resolved = resolveDraftPlanFields(linkedPlan, planEdits[linkedPlan.id]);
+      const item = await requestPlanStatusUpdate(linkedPlan.id, "draft", resolved);
       if (generation !== linkedPlanGeneration.current) return;
       if (item.id !== linkedPlan.id) throw new Error("备货草稿保存回执不一致。");
+      setPlanEdits((current) => {
+        const next = { ...current };
+        delete next[linkedPlan.id];
+        return next;
+      });
+      setFieldOptionsState(null);
       setLinkedPlanState({ principalKey, item });
       setSyncFeedback({ tone: "success", title: "备货草稿已保存", message: `${item.productName} · ${formatCount(item.plannedQuantity)} 件` });
       await refreshActiveInventoryTab();
@@ -1267,7 +1394,7 @@ export default function InventoryView({ customStartDate, customEndDate, currentU
     } finally {
       if (generation === linkedPlanGeneration.current) setLinkedPlanBusy(false);
     }
-  }, [canManageInventory, linkedPlan, linkedPlanBusy, planQuantities, principalKey, refreshActiveInventoryTab]);
+  }, [canManageInventory, linkedPlan, linkedPlanBusy, planEdits, principalKey, refreshActiveInventoryTab]);
 
   const syncPlanToDingTalk = useCallback(async (plan: ReplenishmentPlanItem) => {
     if (!canManageInventory || plan.status !== "confirmed") return;
@@ -1289,7 +1416,7 @@ export default function InventoryView({ customStartDate, customEndDate, currentU
   }, [canManageInventory, refreshActiveInventoryTab]);
 
   const importReplenishmentPlans = useCallback(async (file?: File) => {
-    if (!file || !canManageInventory || planImporting || batchDraftConfirmLoading || batchDingTalkLoading || groupMessageLoading) return;
+    if (!file || !canManageInventory || planImporting || batchDraftConfirmLoading || batchDingTalkLoading || batchDeleteLoading || groupMessageLoading) return;
     if (!file.name.toLowerCase().endsWith(".xlsx")) {
       setSyncFeedback({ tone: "error", title: "文件格式不支持", message: "请使用下载的 .xlsx 备货计划导入模板。" });
       if (planImportInputRef.current) planImportInputRef.current.value = "";
@@ -1331,13 +1458,13 @@ export default function InventoryView({ customStartDate, customEndDate, currentU
       setPlanImporting(false);
       if (planImportInputRef.current) planImportInputRef.current.value = "";
     }
-  }, [batchDingTalkLoading, batchDraftConfirmLoading, canManageInventory, groupMessageLoading, overview?.sync.inventoryAsOf, overview?.sync.inventoryStale, planImporting, refreshActiveInventoryTab]);
+  }, [batchDeleteLoading, batchDingTalkLoading, batchDraftConfirmLoading, canManageInventory, groupMessageLoading, overview?.sync.inventoryAsOf, overview?.sync.inventoryStale, planImporting, refreshActiveInventoryTab]);
 
   const batchConfirmDraftPlans = useCallback(async () => {
-    if (!canManageInventory || batchDraftConfirmLoading || batchDingTalkLoading || groupMessageLoading || planImporting || selectedDraftPlans.length === 0) return;
+    if (!canManageInventory || batchDraftConfirmLoading || batchDingTalkLoading || batchDeleteLoading || groupMessageLoading || planImporting || selectedDraftPlans.length === 0) return;
     const plans = selectedDraftPlans.slice(0, 50).map((plan) => ({
       id: plan.id,
-      plannedQuantity: planQuantities[plan.id] ?? plan.plannedQuantity,
+      ...resolveDraftPlanFields(plan, planEdits[plan.id]),
     }));
     const preservedConfirmedIds = selectedConfirmedPlans.map((plan) => plan.id);
     if (!window.confirm(`确认将所选 ${plans.length} 条草稿计入执行在途，并逐条提交到钉钉多维表？`)) return;
@@ -1347,13 +1474,21 @@ export default function InventoryView({ customStartDate, customEndDate, currentU
     try {
       const results = await confirmAndSyncDraftPlans(
         plans,
-        async (plan) => { await requestPlanStatusUpdate(plan.id, "confirmed", plan.plannedQuantity); },
+        async (plan) => { await requestPlanStatusUpdate(plan.id, "confirmed", plan); },
         async (plan) => { await requestPlanDingTalkSync(plan.id); },
         (message) => /授权已失效|访问权限不足|运行组件不可用/.test(message),
       );
       const failed = results.filter((result) => !result.ok);
       const succeeded = results.length - failed.length;
       const confirmedButUnsynced = failed.filter((result) => result.confirmed).length;
+      setPlanEdits((current) => {
+        const next = { ...current };
+        for (const result of results) {
+          if (result.confirmed) delete next[result.id];
+        }
+        return next;
+      });
+      if (results.some((result) => result.confirmed)) setFieldOptionsState(null);
       setSelectedPlanIds(new Set(retainFailedPlanSelections(preservedConfirmedIds, results)));
       setSyncFeedback({
         tone: failed.length ? "warning" : "success",
@@ -1368,10 +1503,10 @@ export default function InventoryView({ customStartDate, customEndDate, currentU
     } finally {
       setBatchDraftConfirmLoading(false);
     }
-  }, [batchDingTalkLoading, batchDraftConfirmLoading, canManageInventory, groupMessageLoading, planImporting, planQuantities, refreshActiveInventoryTab, selectedConfirmedPlans, selectedDraftPlans]);
+  }, [batchDeleteLoading, batchDingTalkLoading, batchDraftConfirmLoading, canManageInventory, groupMessageLoading, planEdits, planImporting, refreshActiveInventoryTab, selectedConfirmedPlans, selectedDraftPlans]);
 
   const batchSyncPlansToDingTalk = useCallback(async () => {
-    if (!canManageInventory || batchDraftConfirmLoading || batchDingTalkLoading || groupMessageLoading || planImporting || selectedConfirmedPlans.length === 0) return;
+    if (!canManageInventory || batchDraftConfirmLoading || batchDingTalkLoading || batchDeleteLoading || groupMessageLoading || planImporting || selectedConfirmedPlans.length === 0) return;
     const planIds = selectedConfirmedPlans.slice(0, 50).map((plan) => plan.id);
     const preservedDraftIds = selectedDraftPlans.map((plan) => plan.id);
     setBatchDingTalkLoading(true);
@@ -1407,7 +1542,51 @@ export default function InventoryView({ customStartDate, customEndDate, currentU
     } finally {
       setBatchDingTalkLoading(false);
     }
-  }, [batchDingTalkLoading, batchDraftConfirmLoading, canManageInventory, groupMessageLoading, planImporting, refreshActiveInventoryTab, selectedConfirmedPlans, selectedDraftPlans]);
+  }, [batchDeleteLoading, batchDingTalkLoading, batchDraftConfirmLoading, canManageInventory, groupMessageLoading, planImporting, refreshActiveInventoryTab, selectedConfirmedPlans, selectedDraftPlans]);
+
+  const batchDeletePlans = useCallback(async () => {
+    if (!canManageInventory || batchDraftConfirmLoading || batchDingTalkLoading || batchDeleteLoading || groupMessageLoading || planImporting || selectedPlans.length === 0) return;
+    const targets = selectedPlans.slice(0, 50);
+    const draftCount = targets.filter((plan) => plan.status === "draft").length;
+    const confirmedCount = targets.length - draftCount;
+    const totalQty = targets.reduce((sum, plan) => sum + plan.plannedQuantity, 0);
+    const confirmed = window.confirm([
+      `确认批量删除所选 ${targets.length} 条备货计划？`,
+      `其中草稿 ${draftCount} 条、已确认 ${confirmedCount} 条（合计 ${formatCount(totalQty)} 件）。`,
+      "删除后将移出列表并释放计划在途，无法恢复；已提交到钉钉多维表的记录不会同步删除。",
+    ].join("\n"));
+    if (!confirmed) return;
+    setBatchDeleteLoading(true);
+    setGroupPreview(null);
+    setSyncFeedback(null);
+    try {
+      const results = await cancelReplenishmentPlans(
+        targets,
+        async (plan) => { await requestPlanStatusUpdate(plan.id, "cancelled"); },
+        (message) => /授权已失效|访问权限不足|运行组件不可用/.test(message),
+      );
+      const failed = results.filter((result) => !result.ok);
+      const succeeded = results.length - failed.length;
+      setPlanEdits((current) => {
+        const next = { ...current };
+        for (const result of results) {
+          if (result.ok) delete next[result.id];
+        }
+        return next;
+      });
+      setSelectedPlanIds(new Set(retainFailedPlanSelections([], results)));
+      setSyncFeedback({
+        tone: failed.length ? "warning" : "success",
+        title: failed.length ? `已删除 ${succeeded} 条，失败 ${failed.length} 条` : `已批量删除 ${succeeded} 条备货计划`,
+        message: failed[0]?.error
+          ? `${failed[0].error}${failed.length > 1 ? `（另有 ${failed.length - 1} 条失败，已保留勾选）` : ""}`
+          : "所选备货计划已移出列表并释放计划在途。",
+      });
+      await refreshActiveInventoryTab();
+    } finally {
+      setBatchDeleteLoading(false);
+    }
+  }, [batchDeleteLoading, batchDingTalkLoading, batchDraftConfirmLoading, canManageInventory, groupMessageLoading, planImporting, refreshActiveInventoryTab, selectedPlans]);
 
   const togglePlanSelection = useCallback((planId: string) => {
     if (!selectablePlanIds.has(planId)) return;
@@ -1618,53 +1797,119 @@ export default function InventoryView({ customStartDate, customEndDate, currentU
   useEffect(() => {
     planOrderRef.current = (planRowsSource ?? []).map((plan) => ({
       id: plan.id,
-      ok: selectablePlanIds.has(plan.id) && !(planActionId === plan.id || batchDraftConfirmLoading || batchDingTalkLoading),
+      ok: selectablePlanIds.has(plan.id) && !(planActionId === plan.id || batchDraftConfirmLoading || batchDingTalkLoading || batchDeleteLoading),
     }));
-  }, [planRowsSource, selectablePlanIds, planActionId, batchDraftConfirmLoading, batchDingTalkLoading]);
+  }, [planRowsSource, selectablePlanIds, planActionId, batchDraftConfirmLoading, batchDingTalkLoading, batchDeleteLoading]);
   const planRows = useMemo(() => {
     if (!planRowsSource) return null;
+    const planTypeChoices = mergeReplenishmentChoices(REPLENISHMENT_PLAN_TYPE_PRESETS, planFieldOptions?.planTypes ?? []);
+    const buyerChoices = planFieldOptions?.buyers ?? [];
     return planRowsSource.map((plan) => {
               const selectable = selectablePlanIds.has(plan.id);
-              const rowBusy = planActionId === plan.id || batchDraftConfirmLoading || batchDingTalkLoading;
-              return <tr key={plan.id}>
+              const rowBusy = planActionId === plan.id || batchDraftConfirmLoading || batchDingTalkLoading || batchDeleteLoading;
+              const isDraftEditable = plan.status === "draft" && canManageInventory;
+              const draftValues = isDraftEditable ? resolveDraftPlanFields(plan, planEdits[plan.id]) : null;
+              const draftDirty = isDraftEditable && isDraftPlanDirty(plan, planEdits[plan.id]);
+              const departmentOptions = draftValues && draftValues.department && !(REPLENISHMENT_DEPARTMENTS as readonly string[]).includes(draftValues.department)
+                ? [draftValues.department, ...REPLENISHMENT_DEPARTMENTS]
+                : REPLENISHMENT_DEPARTMENTS;
+              return <tr key={plan.id} aria-selected={selectedPlanIds.has(plan.id) || undefined}>
                 <td className="plan-selection-cell" onMouseDown={(event) => planSelectionMouseDown(event, plan.id)} onMouseEnter={(event) => planSelectionMouseEnter(event, plan.id)}><input
                   type="checkbox"
                   aria-label={`选择 ${plan.productName}`}
                   checked={selectedPlanIds.has(plan.id)}
                   disabled={!selectable || rowBusy}
-                  title={selectable ? (plan.status === "draft" ? "加入批量确认并提交钉钉" : "加入批量钉钉操作") : "只有草稿或已确认计划可批量操作"}
+                  title={selectable ? (plan.status === "draft" ? "加入批量确认、提交钉钉或批量删除" : "加入批量钉钉操作或批量删除") : "只有草稿或已确认计划可批量操作"}
                   onChange={(event) => { if ((event.nativeEvent as MouseEvent).detail > 0) return; planLastClickedRef.current = plan.id; togglePlanSelection(plan.id); }}
                 /></td>
-                <td><div className="product-cell"><span className="product-thumb">{plan.productName.slice(0, 1) || "货"}</span><span><strong>{plan.productName}</strong><small>{plan.productCode} · {plan.category || "未分类"}</small></span></div></td>
+                <td><div className="product-cell"><span className="product-thumb">{plan.productName.slice(0, 1) || "货"}</span><span><strong title={plan.productName}>{plan.productName}</strong><small title={`${plan.productCode} · ${plan.category || "未分类"}`}>{plan.productCode} · {plan.category || "未分类"}</small></span></div></td>
                 <td><div className="inventory-number-cell"><strong>{plan.brand || "—"}</strong><small>{plan.supplier || "未映射供应商"}</small></div></td>
                 <td>{plan.warehouse}</td>
-                <td><div className="inventory-number-cell"><strong>{plan.buyer || "—"}</strong><small>运营 {plan.operatorName || "—"}</small></div></td>
-                <td><div className="inventory-number-cell"><strong>{plan.planType || "—"}</strong><small>{plan.department || "—"}</small></div></td>
+                <td>{isDraftEditable && draftValues ? <div className="plan-inline-stack">
+                  <InlinePlanChoiceInput
+                    value={draftValues.buyer}
+                    options={buyerChoices}
+                    maxLength={200}
+                    placeholder="填写采购"
+                    blankLabel="请选择采购"
+                    ariaLabel={`${plan.productName}采购`}
+                    disabled={rowBusy}
+                    onChange={(value) => updatePlanEdit(plan.id, { buyer: value })}
+                  />
+                  <input
+                    className="plan-inline-input"
+                    type="text"
+                    list="plan-inline-operator-options"
+                    maxLength={200}
+                    disabled={rowBusy}
+                    value={draftValues.operatorName}
+                    onChange={(event) => updatePlanEdit(plan.id, { operatorName: event.target.value })}
+                    placeholder="运营（多人用、分隔）"
+                    aria-label={`${plan.productName}运营`}
+                  />
+                </div> : <div className="inventory-number-cell"><strong>{plan.buyer || "—"}</strong><small>运营 {plan.operatorName || "—"}</small></div>}</td>
+                <td>{isDraftEditable && draftValues ? <div className="plan-inline-stack">
+                  <InlinePlanChoiceInput
+                    value={draftValues.planType}
+                    options={planTypeChoices}
+                    maxLength={100}
+                    placeholder="填写类型"
+                    blankLabel="请选择类型"
+                    ariaLabel={`${plan.productName}类型`}
+                    disabled={rowBusy}
+                    onChange={(value) => updatePlanEdit(plan.id, { planType: value })}
+                  />
+                  <select
+                    className="plan-inline-select"
+                    aria-label={`${plan.productName}部门`}
+                    disabled={rowBusy}
+                    value={draftValues.department}
+                    onChange={(event) => updatePlanEdit(plan.id, { department: event.target.value })}
+                  >
+                    {!draftValues.department && <option value="">请选择部门</option>}
+                    {departmentOptions.map((department) => <option key={department} value={department}>{department}</option>)}
+                  </select>
+                </div> : <div className="inventory-number-cell"><strong>{plan.planType || "—"}</strong><small>{plan.department || "—"}</small></div>}</td>
                 <td><div className="inventory-number-cell"><strong>{formatCount(plan.currentStockQuantity)}</strong><small>销量 {plan.sales30dQuantity === null ? "—" : formatCount(plan.sales30dQuantity)}</small></div></td>
-                <td>{plan.coverageDays === null ? "—" : `${plan.coverageDays.toFixed(1)} 天`}</td>
-                <td>{plan.status === "draft" && canManageInventory ? <input
+                <td>{isDraftEditable && draftValues ? <div className="plan-inline-days"><input
+                  type="number"
+                  min={0}
+                  max={3650}
+                  step={0.1}
+                  disabled={rowBusy}
+                  value={draftValues.expectedConsumptionDays ?? ""}
+                  onChange={(event) => {
+                    const raw = event.target.value.trim();
+                    if (!raw) { updatePlanEdit(plan.id, { expectedConsumptionDays: null }); return; }
+                    const value = event.target.valueAsNumber;
+                    if (Number.isFinite(value)) updatePlanEdit(plan.id, { expectedConsumptionDays: Math.max(0, Math.min(3650, Math.round(value * 10) / 10)) });
+                  }}
+                  placeholder="—"
+                  aria-label={`${plan.productName}预计消耗周期`}
+                /><span>天</span></div> : (plan.coverageDays === null ? "—" : `${plan.coverageDays.toFixed(1)} 天`)}</td>
+                <td>{isDraftEditable && draftValues ? <input
                   className="plan-quantity-input"
                   type="number"
                   min={1}
                   max={10000000}
                   disabled={rowBusy}
-                  value={planQuantities[plan.id] ?? plan.plannedQuantity}
-                  onChange={(event) => setPlanQuantities((current) => ({ ...current, [plan.id]: Math.max(1, Math.trunc(Number(event.target.value) || 1)) }))}
+                  value={draftValues.plannedQuantity}
+                  onChange={(event) => updatePlanEdit(plan.id, { plannedQuantity: Math.max(1, Math.min(10000000, Math.trunc(Number(event.target.value) || 1))) })}
                   aria-label={`${plan.productName}计划数量`}
                 /> : <strong>{formatCount(plan.plannedQuantity)}</strong>}<small className="cell-note">建议 {formatCount(plan.suggestedQuantity)}</small></td>
                 <td><div className="inventory-number-cell"><strong>{plan.orderDate || "—"}</strong><small>到货 {plan.expectedArrivalDate || "—"}</small></div></td>
                 <td><div className="inventory-number-cell"><span className={`status status-${plan.status === "draft" ? "warning" : plan.status === "confirmed" ? "success" : "purple"}`}><Dot tone={plan.status === "draft" ? "orange" : plan.status === "confirmed" ? "green" : "purple"} />{planStatusLabel[plan.status]}</span><small>{plan.requiresInspection ? "需要验货" : "无需验货"}</small>{plan.dingTalkSync.status === "failed" && <small className="plan-sync-error">钉钉同步失败：{plan.dingTalkSync.error || "请稍后重试原备货计划"}</small>}</div></td>
                 <td><div className="plan-row-actions">{canManageInventory ? <>
-                  {plan.status === "draft" && <><button className="row-action primary-row-action" disabled={rowBusy} onClick={() => void updatePlanStatus(plan, "confirmed")}>确认并提交钉钉</button><button className="row-action" disabled={rowBusy} onClick={() => void updatePlanStatus(plan, "cancelled")}>取消</button></>}
+                  {plan.status === "draft" && <><button type="button" className={draftDirty ? "row-action primary-row-action" : "row-action"} disabled={rowBusy || !draftDirty} onClick={() => void saveDraftPlan(plan)}>保存草稿</button><button className="row-action primary-row-action" disabled={rowBusy} onClick={() => void updatePlanStatus(plan, "confirmed")}>确认并提交钉钉</button><button className="row-action" disabled={rowBusy} onClick={() => void updatePlanStatus(plan, "cancelled")}>取消</button></>}
                   {plan.status === "confirmed" && <>{plan.dingTalkSync.status === "synced" ? <><span className="plan-done">✓ 钉钉已提交</span><button className="row-action" title="把历史标记更新为运营管理系统，并回查现有记录" disabled={rowBusy} onClick={() => void syncPlanToDingTalk(plan)}>{planActionId === plan.id ? "更新中…" : "更新钉钉记录"}</button></> : <button className="row-action primary-row-action" title={plan.dingTalkSync.error || "提交到钉钉备货管理表"} disabled={rowBusy || plan.dingTalkSync.status === "syncing"} onClick={() => void syncPlanToDingTalk(plan)}>{planActionId === plan.id || plan.dingTalkSync.status === "syncing" ? "提交中…" : plan.dingTalkSync.status === "failed" ? "重试提交钉钉" : "提交钉钉"}</button>}<button className="row-action" disabled={rowBusy} onClick={() => openProcurementWorkItem(plan)}>生成采购任务</button><button className="row-action" disabled={rowBusy} onClick={() => void updatePlanStatus(plan, "completed")}>完成</button><button className="row-action" disabled={rowBusy} onClick={() => void updatePlanStatus(plan, "cancelled")}>取消</button></>}
                   {plan.status === "completed" && <><span className="plan-done">✓ 已完成</span>{plan.dingTalkSync.status === "synced" && <span className="plan-done">✓ 钉钉已提交</span>}</>}
                   {plan.status === "cancelled" && <span className="soft-text">已取消</span>}
                 </> : <span className="soft-text">只读</span>}</div></td>
               </tr>;
             });
-  }, [planRowsSource, selectablePlanIds, selectedPlanIds, planActionId, batchDraftConfirmLoading,
-      batchDingTalkLoading, canManageInventory, planQuantities, togglePlanSelection,
-      planSelectionMouseDown, planSelectionMouseEnter,
+  }, [planRowsSource, planFieldOptions, selectablePlanIds, selectedPlanIds, planActionId, batchDraftConfirmLoading,
+      batchDingTalkLoading, batchDeleteLoading, canManageInventory, planEdits, togglePlanSelection,
+      planSelectionMouseDown, planSelectionMouseEnter, updatePlanEdit, saveDraftPlan,
       updatePlanStatus, syncPlanToDingTalk, openProcurementWorkItem]);
   const activeRegionKey = usesInventoryAgeAnalysis ? ageRequestKey : usesInboundMonitor ? inboundRequestKey : overviewRequestKey;
   const activeRegions = usesInventoryAgeAnalysis ? ageState : usesInboundMonitor ? inboundState : overviewState;
@@ -1917,23 +2162,27 @@ export default function InventoryView({ customStartDate, customEndDate, currentU
                 </HoverTip>
                 <input ref={planImportInputRef} type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" hidden onChange={(event) => void importReplenishmentPlans(event.target.files?.[0])} />
                 <HoverTip content="上传填写好的备货计划 Excel 批量导入草稿">
-                  <button type="button" className="row-action" disabled={planImporting || batchDraftConfirmLoading || batchDingTalkLoading || groupMessageLoading} onClick={() => planImportInputRef.current?.click()}>{planImporting ? "正在导入…" : "导入备货计划"}</button>
+                  <button type="button" className="row-action" disabled={planImporting || batchDraftConfirmLoading || batchDingTalkLoading || batchDeleteLoading || groupMessageLoading} onClick={() => planImportInputRef.current?.click()}>{planImporting ? "正在导入…" : "导入备货计划"}</button>
                 </HoverTip>
                 <HoverTip content="勾选待确认草稿后，一键确认数量并同步提交至钉钉多维表">
-                  <button type="button" className="primary-button" disabled={selectedDraftPlans.length === 0 || batchDraftConfirmLoading || batchDingTalkLoading || groupMessageLoading || planImporting} onClick={() => void batchConfirmDraftPlans()}>{batchDraftConfirmLoading ? "正在确认并提交…" : `一键确认并提交钉钉（${selectedDraftPlans.length}）`}</button>
+                  <button type="button" className="primary-button" disabled={selectedDraftPlans.length === 0 || batchDraftConfirmLoading || batchDingTalkLoading || batchDeleteLoading || groupMessageLoading || planImporting} onClick={() => void batchConfirmDraftPlans()}>{batchDraftConfirmLoading ? "正在确认并提交…" : `一键确认并提交钉钉（${selectedDraftPlans.length}）`}</button>
                 </HoverTip>
                 <HoverTip content="对勾选的已确认计划批量重试同步至钉钉多维表">
-                  <button type="button" className="primary-button" disabled={selectedConfirmedPlans.length === 0 || batchDraftConfirmLoading || batchDingTalkLoading || groupMessageLoading || planImporting} onClick={() => void batchSyncPlansToDingTalk()}>{batchDingTalkLoading ? "正在批量提交…" : `批量提交钉钉表（${selectedConfirmedPlans.length}）`}</button>
+                  <button type="button" className="primary-button" disabled={selectedConfirmedPlans.length === 0 || batchDraftConfirmLoading || batchDingTalkLoading || batchDeleteLoading || groupMessageLoading || planImporting} onClick={() => void batchSyncPlansToDingTalk()}>{batchDingTalkLoading ? "正在批量提交…" : `批量提交钉钉表（${selectedConfirmedPlans.length}）`}</button>
                 </HoverTip>
                 <HoverTip content={groupSelectionReady ? "按采购与工厂汇总后发送钉钉群消息并 @ 对应采购" : "发送群消息要求全部所选计划均为已确认，且已填写对应采购和供应商"}>
-                  <button type="button" className="primary-button plan-group-send-button" disabled={!groupSelectionReady || groupMessageLoading || batchDraftConfirmLoading || batchDingTalkLoading || planImporting} onClick={() => void previewDingTalkGroupMessage()}>{groupMessageLoading && !groupPreview ? "正在核验钉钉…" : `发送钉钉群（${selectedConfirmedPlans.length}）`}</button>
+                  <button type="button" className="primary-button plan-group-send-button" disabled={!groupSelectionReady || groupMessageLoading || batchDraftConfirmLoading || batchDingTalkLoading || batchDeleteLoading || planImporting} onClick={() => void previewDingTalkGroupMessage()}>{groupMessageLoading && !groupPreview ? "正在核验钉钉…" : `发送钉钉群（${selectedConfirmedPlans.length}）`}</button>
+                </HoverTip>
+                <HoverTip content="批量删除（取消）勾选的草稿或已确认备货计划，移出列表并释放计划在途；不会删除钉钉记录">
+                  <button type="button" className="row-action plan-batch-delete-button" disabled={selectedPlans.length === 0 || batchDeleteLoading || batchDraftConfirmLoading || batchDingTalkLoading || groupMessageLoading || planImporting} onClick={() => void batchDeletePlans()}>{batchDeleteLoading ? "正在删除…" : `批量删除（${selectedPlans.length}）`}</button>
                 </HoverTip>
               </>}
               <button type="button" className="row-action" disabled={overview.plans.length === 0} onClick={() => downloadInventoryCsv(`备货计划_${overview.sync.inventoryAsOf ?? "snapshot"}_第${overview.plansPagination.page}页.csv`, [["计划ID", "货品编号", "货品名称", "品牌", "分类", "供应商", "入库库房", "对应采购", "对应运营", "部门", "备货类型", "现有库存", "近30天销量", "预计消耗周期(天)", "系统建议", "备货数量", "下单日期", "预计到货日", "状态", "是否验货", "备注", "创建时间", "更新时间"], ...overview.plans.map((plan) => [plan.id, plan.productCode, plan.productName, plan.brand, plan.category, plan.supplier, plan.warehouse, plan.buyer, plan.operatorName, plan.department, plan.planType, plan.currentStockQuantity, plan.sales30dQuantity, plan.coverageDays, plan.suggestedQuantity, plan.plannedQuantity, plan.orderDate, plan.expectedArrivalDate, planStatusLabel[plan.status], plan.requiresInspection ? "是" : "否", plan.notes, plan.createdAt, plan.updatedAt])])}>导出当前页 CSV</button>
               <button className="secondary-button" onClick={() => onModuleViewChange("overview")}>返回库存明细</button>
             </div>
           </div>
-          <div className="data-table-wrap data-refresh-region" aria-busy={loading}><table className="data-table replenishment-plan-table"><thead><tr><th className="plan-selection-cell"><input type="checkbox" aria-label="全选本页草稿和已确认备货计划" checked={allSelectablePlansSelected} disabled={selectablePlans.length === 0 || batchDraftConfirmLoading || batchDingTalkLoading} onChange={toggleAllPlanSelections} /></th><th>货品</th><th>品牌 / 供应商</th><th>入库库房</th><th>采购 / 运营</th><th>类型 / 部门</th><th>库存 / 近30天销量</th><th>预计消耗周期</th><th>备货数量</th><th>下单 / 到货</th><th>状态 / 验货</th><th>操作</th></tr></thead><tbody>
+          {canManageInventory && <datalist id="plan-inline-operator-options">{(planFieldOptions?.operators ?? []).map((name) => <option key={name} value={name} />)}</datalist>}
+          <div className="data-table-wrap data-refresh-region" aria-busy={loading}><table className="data-table replenishment-plan-table"><thead><tr><th className="plan-selection-cell"><input type="checkbox" aria-label="全选本页草稿和已确认备货计划" checked={allSelectablePlansSelected} disabled={selectablePlans.length === 0 || batchDraftConfirmLoading || batchDingTalkLoading || batchDeleteLoading} onChange={toggleAllPlanSelections} /></th><th>货品</th><th>品牌 / 供应商</th><th>入库库房</th><th>采购 / 运营</th><th>类型 / 部门</th><th>库存 / 近30天销量</th><th>预计消耗周期</th><th>备货数量</th><th>下单 / 到货</th><th>状态 / 验货</th><th>操作</th></tr></thead><tbody>
             {planRows}
             {overview.plans.length === 0 && <tr><td colSpan={12}><div className="table-state">暂无备货计划。请在“库存总览”中创建备货计划。</div></td></tr>}
           </tbody></table></div>
@@ -2045,8 +2294,37 @@ export default function InventoryView({ customStartDate, customEndDate, currentU
             <label><span>系统建议</span><input readOnly value={formatCount(linkedPlan.suggestedQuantity)} /></label>
             <label><span>备货数量</span><input autoFocus type="number" min={1} max={10000000} step={1}
               readOnly={!canManageInventory || linkedPlan.status !== "draft"} disabled={linkedPlanBusy}
-              value={planQuantities[linkedPlan.id] ?? linkedPlan.plannedQuantity}
-              onChange={event => setPlanQuantities(current => ({ ...current, [linkedPlan.id]: Math.max(1, Math.trunc(Number(event.target.value) || 1)) }))} /></label>
+              value={resolveDraftPlanFields(linkedPlan, planEdits[linkedPlan.id]).plannedQuantity}
+              onChange={event => updatePlanEdit(linkedPlan.id, { plannedQuantity: Math.max(1, Math.min(10000000, Math.trunc(Number(event.target.value) || 1))) })} /></label>
+            <label><span>预计消耗周期(天)</span><input type="number" min={0} max={3650} step={0.1}
+              readOnly={!canManageInventory || linkedPlan.status !== "draft"} disabled={linkedPlanBusy}
+              value={resolveDraftPlanFields(linkedPlan, planEdits[linkedPlan.id]).expectedConsumptionDays ?? ""}
+              onChange={event => {
+                const raw = event.target.value.trim();
+                if (!raw) { updatePlanEdit(linkedPlan.id, { expectedConsumptionDays: null }); return; }
+                const value = event.target.valueAsNumber;
+                if (Number.isFinite(value)) updatePlanEdit(linkedPlan.id, { expectedConsumptionDays: Math.max(0, Math.min(3650, Math.round(value * 10) / 10)) });
+              }} /></label>
+            <label><span>备货类型</span><input maxLength={100}
+              readOnly={!canManageInventory || linkedPlan.status !== "draft"} disabled={linkedPlanBusy}
+              value={resolveDraftPlanFields(linkedPlan, planEdits[linkedPlan.id]).planType}
+              onChange={event => updatePlanEdit(linkedPlan.id, { planType: event.target.value })} /></label>
+            <label><span>部门</span><select
+              disabled={!canManageInventory || linkedPlan.status !== "draft" || linkedPlanBusy}
+              value={resolveDraftPlanFields(linkedPlan, planEdits[linkedPlan.id]).department}
+              onChange={event => updatePlanEdit(linkedPlan.id, { department: event.target.value })}>
+              {!resolveDraftPlanFields(linkedPlan, planEdits[linkedPlan.id]).department && <option value="">请选择部门</option>}
+              {resolveDraftPlanFields(linkedPlan, planEdits[linkedPlan.id]).department && !(REPLENISHMENT_DEPARTMENTS as readonly string[]).includes(resolveDraftPlanFields(linkedPlan, planEdits[linkedPlan.id]).department) && <option value={resolveDraftPlanFields(linkedPlan, planEdits[linkedPlan.id]).department}>{resolveDraftPlanFields(linkedPlan, planEdits[linkedPlan.id]).department}</option>}
+              {REPLENISHMENT_DEPARTMENTS.map((department) => <option key={department} value={department}>{department}</option>)}
+            </select></label>
+            <label><span>对应采购</span><input maxLength={200}
+              readOnly={!canManageInventory || linkedPlan.status !== "draft"} disabled={linkedPlanBusy}
+              value={resolveDraftPlanFields(linkedPlan, planEdits[linkedPlan.id]).buyer}
+              onChange={event => updatePlanEdit(linkedPlan.id, { buyer: event.target.value })} /></label>
+            <label><span>对应运营</span><input maxLength={200}
+              readOnly={!canManageInventory || linkedPlan.status !== "draft"} disabled={linkedPlanBusy}
+              value={resolveDraftPlanFields(linkedPlan, planEdits[linkedPlan.id]).operatorName}
+              onChange={event => updatePlanEdit(linkedPlan.id, { operatorName: event.target.value })} /></label>
             <label className="inventory-work-item-notes"><span>备注</span><textarea readOnly rows={3} value={linkedPlan.notes || ""} /></label>
           </div>
           {linkedPlanError && <p className="error-message" role="alert">{linkedPlanError}</p>}

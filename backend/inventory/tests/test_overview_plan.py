@@ -276,6 +276,98 @@ class ReplenishmentPlanDetailsTests(TestCase):
         self.assertEqual(payload["sales30dQuantity"], 37)
         self.assertEqual(payload["notes"], "优先安排")
 
+    def test_patch_draft_updates_editable_fields_and_blocks_non_draft(self) -> None:
+        InventoryImportScopeHead.objects.filter(dataset="stock").update(status="ready", current_batch_id="batch-1")
+        plan = upsert_plan(
+            {
+                "sourceBatchId": "batch-1",
+                "productCode": "P-EDIT",
+                "productName": "可改草稿货品",
+                "brand": "品牌甲",
+                "category": "净水设备",
+                "supplier": "供应商甲",
+                "warehouse": "广东仓",
+                "buyer": "采购甲",
+                "operatorName": "运营甲",
+                "department": "志高项目组",
+                "planType": "常规",
+                "suggestedQuantity": 10,
+                "plannedQuantity": 12,
+                "coverageDays": 15.0,
+                "reason": "人工创建",
+                "status": "draft",
+            },
+            "operator@example.test",
+        )
+        principal = Principal("operator@example.test", "运营", "operator", None)
+        patch_req = RequestFactory().patch(
+            "/api/inventory/replenishment",
+            data={
+                "id": plan.id,
+                "status": "draft",
+                "plannedQuantity": 35,
+                "expectedConsumptionDays": 42.5,
+                "planType": "促销",
+                "department": "自品牌项目组",
+                "buyer": "采购乙",
+                "operatorName": "运营乙、运营丙",
+            },
+            content_type="application/json",
+        )
+        with (
+            patch("inventory.views._principal", return_value=principal),
+            patch("inventory.views._replay_write", side_effect=lambda _req, _p, cb: cb()),
+        ):
+            payload, status = replenishment(patch_req)
+
+        self.assertEqual(status, 200)
+        item = payload["item"]
+        self.assertEqual(item["plannedQuantity"], 35)
+        self.assertEqual(item["coverageDays"], 42.5)
+        self.assertEqual(item["planType"], "促销")
+        self.assertEqual(item["department"], "自品牌项目组")
+        self.assertEqual(item["buyer"], "采购乙")
+        self.assertEqual(item["operatorName"], "运营乙、运营丙")
+
+        clear_days_req = RequestFactory().patch(
+            "/api/inventory/replenishment",
+            data={"id": plan.id, "status": "confirmed", "expectedConsumptionDays": None},
+            content_type="application/json",
+        )
+        with (
+            patch("inventory.views._principal", return_value=principal),
+            patch("inventory.views._replay_write", side_effect=lambda _req, _p, cb: cb()),
+        ):
+            payload, status = replenishment(clear_days_req)
+
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["item"]["status"], "confirmed")
+        self.assertIsNone(payload["item"]["coverageDays"])
+
+        blocked_req = RequestFactory().patch(
+            "/api/inventory/replenishment",
+            data={"id": plan.id, "status": "cancelled", "buyer": "采购丙"},
+            content_type="application/json",
+        )
+        with (
+            patch("inventory.views._principal", return_value=principal),
+            patch("inventory.views._replay_write", side_effect=lambda _req, _p, cb: cb()),
+        ):
+            response = replenishment(blocked_req)
+        self.assertEqual(response.status_code, 409)
+
+        invalid_days_req = RequestFactory().patch(
+            "/api/inventory/replenishment",
+            data={"id": plan.id, "status": "draft", "expectedConsumptionDays": 12.34},
+            content_type="application/json",
+        )
+        with (
+            patch("inventory.views._principal", return_value=principal),
+            patch("inventory.views._replay_write", side_effect=lambda _req, _p, cb: cb()),
+        ):
+            response = replenishment(invalid_days_req)
+        self.assertEqual(response.status_code, 400)
+
 
 class ReplenishmentFieldOptionsTests(TestCase):
     @staticmethod
