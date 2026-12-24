@@ -19,7 +19,7 @@ import { renderAnalysisFencesToReadableMarkdown } from "@/lib/ai/codex-analysis"
 import { buildAiPageContextPrompt, type AiPageContext } from "@/lib/ai/page-context";
 import AiPiBusinessActions from "./ai-pi-business-actions";
 import AiPiWorkspace, { commandFromDraft, type PiComposerStatus, type WorkspaceHandle, type WorkspacePanel } from "./ai-pi-workspace";
-import { ComposerAttachControls, ComposerOptions, ComposerPopover, Icon, ModelThinkingControl, thinkingLabel, type AiIconName } from "./ai-composer-controls";
+import { ComposerOptions, ComposerPopover, ContextRing, Icon, ModelThinkingControl, thinkingLabel, type AiIconName } from "./ai-composer-controls";
 import { AiConversationComposer, useConversationNav, useConversationSurface } from "./ai-conversation-shell";
 import { bytesToBase64, extractClipboardImages, formatAttachmentSize, hasFileTransfer, isImageFile, prepareImageAttachment } from "./ai-image-attachments";
 import { ComposerSuggestionMenu, detectComposerTrigger, type ComposerSuggestion } from "./ai-composer-mentions";
@@ -1560,87 +1560,39 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
 
   const planModeNeedsSavedPlan = status?.mode === "plan" && !(status.planRevision && status.planRevision > 0);
   const canToggleFullAuto = isNetworkAdmin && !detail?.session.shopSelection && !planModeNeedsSavedPlan;
-  const permissionControl = <ComposerPopover
-    label="权限"
-    value={modeValue}
-    icon={<Icon name={effectivePerm === "full_auto" ? "bolt" : "shield"} />}
-    disabled={!writable || updatingAuth}
-    title={`智能体执行权限：${modeValue}`}
-    align="left"
-    compactLabel
-    active={effectivePerm === "execute" || effectivePerm === "full_auto"}
-    triggerClassName={effectivePerm === "full_auto" ? "is-full-auto" : ""}
-    wide
-  >
-    {close => <>
-      <h4>当前会话执行权限</h4>
-      <ComposerOptions
-        label="执行权限"
-        value={effectivePerm}
-        options={[
-          // Codex sessions are fixed to execute (contract 5.2): no plan mode.
-          ...(isCodexSession ? [] : [{ value: "plan", label: "先计划后执行", hint: "先生成可执行计划，经您确认后再执行", disabled: Boolean(status?.mode && status.transition !== "stable") }]),
-          {
-            value: "execute",
-            label: "授权内自动执行（默认安全档）",
-            hint: planModeNeedsSavedPlan
-              ? "当前处于计划模式且尚未生成可批准计划，请先由智能体保存计划后再批准执行"
-              : "自动执行只读分析、制表与文件步骤；系统单据写入与钉钉动作先生成待确认卡",
-            disabled: Boolean(status?.mode && (status.transition !== "stable" || planModeNeedsSavedPlan)),
-          },
-          ...(isNetworkAdmin ? [{
-            value: "full_auto",
-            label: "全程自动授权（免确认直写 · 本会话持续生效）",
-            hint: detail?.session.shopSelection
-              ? "限定单店铺环境不支持全程自动授权，请使用全店范围会话"
-              : planModeNeedsSavedPlan
-                ? "请先退出计划模式后再开启全程自动授权"
-                : "切换一次本会话持续生效：备货计划、运营工作计划、监控配置、抓数补跑及钉钉协同免确认一步落库；销售/财务/网店/ERP/库存快照等底层事实数据永久只读不可更改",
-            disabled: !canToggleFullAuto || Boolean(status?.mode && status.transition !== "stable"),
-          }] : []),
-        ]}
-        onSelect={value => {
-          const next = value as AgentPermissionChoice;
-          if (next === "full_auto") {
-            setAgentPermPref("execute");
-            if (status && status.mode === "plan" && status.transition === "stable" && status.planRevision && status.planRevision > 0) {
-              void workspaceRef.current?.submit("mode_set", {
-                mode: "execute",
-                planRevision: status.planRevision,
-                modeRevision: status.modeRevision,
-                treeVersion: status.treeVersion,
-                ...(status.scopeSha256 ? { scopeSha256: status.scopeSha256 } : {}),
-              });
-            }
-            void setSessionExecutionAuthorization("full_auto");
-            close();
-            return;
-          }
-          setAgentPermPref(next);
-          if (isSessionFullAuto) {
-            void setSessionExecutionAuthorization("execute");
-          }
-          if (status && next !== status.mode && status.transition === "stable") {
-            if (next === "plan") {
-              void workspaceRef.current?.submit("mode_set", { mode: "plan", modeRevision: status.modeRevision, treeVersion: status.treeVersion });
-            } else if (status.planRevision && status.planRevision > 0) {
-              void workspaceRef.current?.submit("mode_set", {
-                mode: "execute",
-                planRevision: status.planRevision,
-                modeRevision: status.modeRevision,
-                treeVersion: status.treeVersion,
-                ...(status.scopeSha256 ? { scopeSha256: status.scopeSha256 } : {}),
-              });
-            }
-          }
-          close();
-        }}
-      />
-      <div className="ai-composer-pop-foot">
-        <span>{effectivePerm === "full_auto" ? "本会话持续生效 · 新建对话默认回落安全档 · 底层事实数据永久禁改" : "所有模式均受服务端权限校验，默认档写操作须二次确认"}</span>
-      </div>
-    </>}
-  </ComposerPopover>;
+  const selectAgentPermission = (next: AgentPermissionChoice) => {
+    if (next === "full_auto") {
+      setAgentPermPref("execute");
+      if (status && status.mode === "plan" && status.transition === "stable" && status.planRevision && status.planRevision > 0) {
+        void workspaceRef.current?.submit("mode_set", {
+          mode: "execute",
+          planRevision: status.planRevision,
+          modeRevision: status.modeRevision,
+          treeVersion: status.treeVersion,
+          ...(status.scopeSha256 ? { scopeSha256: status.scopeSha256 } : {}),
+        });
+      }
+      void setSessionExecutionAuthorization("full_auto");
+      return;
+    }
+    setAgentPermPref(next);
+    if (isSessionFullAuto) {
+      void setSessionExecutionAuthorization("execute");
+    }
+    if (status && next !== status.mode && status.transition === "stable") {
+      if (next === "plan") {
+        void workspaceRef.current?.submit("mode_set", { mode: "plan", modeRevision: status.modeRevision, treeVersion: status.treeVersion });
+      } else if (status.planRevision && status.planRevision > 0) {
+        void workspaceRef.current?.submit("mode_set", {
+          mode: "execute",
+          planRevision: status.planRevision,
+          modeRevision: status.modeRevision,
+          treeVersion: status.treeVersion,
+          ...(status.scopeSha256 ? { scopeSha256: status.scopeSha256 } : {}),
+        });
+      }
+    }
+  };
 
   const canSelectFile = (file: PiFile) => !!detail && writable && !active && !attachmentEnvironmentChanged
     && ["input", "output", "export"].includes(file.direction) && canReferencePiFile(file, detail);
@@ -1725,30 +1677,70 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
     });
     return true;
   };
-  const historyButton = detail && isCodexSession && !forbidden && (!frozen || detail.session.retired || detail.session.status === "unknown") ?
+  const fileCount = detail?.files.length ?? 0;
+  const canOpenHistory = Boolean(detail && isCodexSession && !forbidden && (!frozen || detail.session.retired || detail.session.status === "unknown"));
+  const historyButton = canOpenHistory ?
     <button type="button" className="ai-workbench-text" aria-haspopup="dialog" onClick={() => setHistoryOpen(true)}>历史文件</button> : null;
-  const headerSlot = detail && !frozen ? (
+  const showHeaderConn = Boolean(syncError || active || !["idle", "succeeded", "completed", "active"].includes(displayStatus));
+  const headerHasItems = Boolean(detail && !frozen && (status?.targetAgentLabel || status?.hasRunningBash || (canOpenHistory && fileCount > 0) || showHeaderConn));
+  const headerSlot = headerHasItems ? (
     <div className="ai-pi-header-inline">
       {status?.targetAgentLabel && <span className="ai-pi-header-target">目标：{status.targetAgentLabel}</span>}
       {status?.hasRunningBash && <button type="button" className="ai-workbench-text" disabled={!writable || busy} onClick={() => { void workspaceRef.current?.submit("abort_bash"); }}>停止 bash</button>}
-      {historyButton}
-      {isCodexSession && <button type="button" className="ai-workbench-text ai-pi-close-env" disabled={!canWrite || !storageReady || busy} onClick={() => { void closeCodexEnvironment(); }}>关闭环境</button>}
-      <button type="button" className="ai-pi-conn-pill" title={`连接状态：${connLabel}，点击刷新同步`} onClick={() => isCodexSession ? reconnect() : workspaceRef.current?.reconnect()}>
-        <i aria-hidden="true" />
-        <span>{connLabel}</span>
-      </button>
+      {canOpenHistory && fileCount > 0 && (
+        <button type="button" className="ai-header-chip" aria-haspopup="dialog" onClick={() => setHistoryOpen(true)}>
+          <Icon name="doc" />
+          <span>文件</span>
+          <span className="ai-header-chip-cnt">{fileCount}</span>
+        </button>
+      )}
+      {showHeaderConn && (
+        <button type="button" className={`ai-pi-conn-pill${syncError ? " is-warn" : ""}`} title={`连接状态：${connLabel}，点击刷新同步`} onClick={() => isCodexSession ? reconnect() : workspaceRef.current?.reconnect()}>
+          <i aria-hidden="true" />
+          <span>{connLabel}</span>
+        </button>
+      )}
     </div>
   ) : undefined;
-  const headerKey = detail && !frozen ? `${sessionId}:${isCodexSession}:${connLabel}:${status?.targetAgentLabel ?? ""}:${status?.hasRunningBash ? 1 : 0}` : "";
+  const headerStatusNote = detail
+    ? `${syncError ? "连接异常" : "● 已连接"} · ${isCodexSession ? "Codex" : "Pi"}${latest?.guidanceVersion ? ` · 规则 v${latest.guidanceVersion}` : ""}`
+    : undefined;
+  const headerKey = detail && !frozen ? `${sessionId}:${isCodexSession}:${fileCount}:${showHeaderConn ? connLabel : "quiet"}:${status?.targetAgentLabel ?? ""}:${status?.hasRunningBash ? 1 : 0}` : "";
+  const headerMenuKey = `${sessionId}:${isCodexSession}:${Boolean(frozen)}:${fileCount}:${canWrite}:${storageReady}:${busy}`;
   const shared = useConversationSurface("agent", { title: detail?.session.title || "新对话", titleBadge: isCodexSession ? "Codex" : undefined, selectedId: sessionId,
     entries: sessions.map(item => ({ id: item.id, title: item.title, badge: item.engine === "codex" ? "Codex" : undefined, updatedAt: item.updatedAt, status: piSessionStateLabel(item) })),
     canNew: canWrite && storageReady && !busy && !pending.some(item => item.kind === "create"), busy,
-    loading, hasMore: hasMoreSessions && listLimit < 100, headerKey, headerSlot,
-    // The real "新建对话" button (AiConversationShell) always creates with
-    // whatever engine is currently picked in newMenu below -- same selector,
-    // same state, as the component's own aside (which is hidden here, see
-    // app/ai-pi-agent.css:126). Locked once a session exists: this engine
-    // picker only ever affects a session that does not exist yet.
+    loading, hasMore: hasMoreSessions && listLimit < 100, headerKey, headerSlot, headerStatusNote, headerMenuKey,
+    headerMenu: (close) => <>
+      {canOpenHistory && (
+        <button type="button" role="menuitem" className="ai-header-menu-item" onClick={() => { close(); setHistoryOpen(true); }}>
+          <Icon name="doc" />
+          <span>历史文件{fileCount > 0 ? ` (${fileCount})` : ""}</span>
+        </button>
+      )}
+      {detail && !frozen && (
+        <button type="button" role="menuitem" className="ai-header-menu-item" onClick={() => { close(); if (isCodexSession) reconnect(); else workspaceRef.current?.reconnect(); }}>
+          <Icon name="refresh" />
+          <span>重新连接环境</span>
+        </button>
+      )}
+      {detail && !frozen && isCodexSession && (
+        <>
+          <div className="ai-header-menu-sep" />
+          <button
+            type="button"
+            role="menuitem"
+            className="ai-header-menu-item is-danger"
+            disabled={!canWrite || !storageReady || busy}
+            onClick={() => { close(); void closeCodexEnvironment(); }}
+          >
+            <Icon name="power" />
+            <span>关闭执行环境</span>
+          </button>
+        </>
+      )}
+    </>,
+    // Rendered inside the header "更多" menu so the sidebar top row stays clean.
     newMenuKey: newSessionEngine,
     newMenu: <SearchableSelect ariaLabel="新任务引擎" className="ai-pi-new-session-engine" value={newSessionEngine} onChange={value => setNewSessionEngine(value === "codex" ? "codex" : "pi")} options={[{ value: "pi", label: "Pi（默认）" }, { value: "codex", label: "Codex（试点）" }]} />,
     onNew: () => { void createSession(newSessionEngine); }, onOpen: openHistory,
@@ -2002,13 +1994,13 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
                 {detail.files.map(renderFile)}
               </section>)}
         </div></div>
-        {isCodexSession && showReturn && (shared || panel === "chat") && <button type="button" className="cx-return" onClick={() => {
+        {isCodexSession && showReturn && (shared || panel === "chat") && <button type="button" className={`cx-return${unseen ? " has-unseen" : ""}`} aria-label="回到底部" title="回到底部" onClick={() => {
           pinned.current = true; setShowReturn(false); setUnseen(false);
           if (scroll.current) {
             scroll.current.scrollTop = scroll.current.scrollHeight;
             lastPinnedTop.current = scroll.current.scrollTop;
           }
-        }}>{unseen ? "有新内容 · " : ""}回到底部 ↓</button>}
+        }}>{unseen ? "新内容 ↓" : "↓"}</button>}
         {isCodexSession && queueEdit && queueEdit.version !== followUp?.version && !frozen && <div className="cx-queue">
           <strong>排队状态已变化，修改尚未提交。</strong>
           <p>{queueEdit.text}</p>
@@ -2050,7 +2042,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
           <AiConversationComposer
             dragActive={dragActive}
             options={activePiTrigger ? <ComposerSuggestionMenu draft={skillMenuOpen ? "/技能" : draft} extraSkills={skills.filter(selectableSkill)} activeIndex={mentionIndex} onSelect={applyPiSuggestion} onDismiss={dismissPiMention} /> : undefined}
-            context={!!(skillRefs.length || fileIds.length || stagedFiles.length) && <div className="ai-composer-tray">
+            context={!!(skillRefs.length || fileIds.length || stagedFiles.length || networkEnabled || imageGenEnabled || browserChoice !== null || effectivePerm === "full_auto" || effectivePerm === "plan") && <div className="ai-composer-tray">
               {(fileIds.some(id => !!filePreviews[id]) || stagedFiles.some(f => !!f.previewUrl)) && (
                 <div className="ai-composer-images" aria-label="本轮已附带图片">
                   {stagedFiles.filter(f => !!f.previewUrl).map(item => (
@@ -2082,8 +2074,23 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
                   })}
                 </div>
               )}
-              {(skillRefs.length > 0 || fileIds.some(id => !filePreviews[id]) || stagedFiles.some(f => !f.previewUrl)) && (
-                <div className="ai-composer-selection" aria-label="本轮已选内容">
+              {(skillRefs.length > 0 || fileIds.some(id => !filePreviews[id]) || stagedFiles.some(f => !f.previewUrl) || networkEnabled || imageGenEnabled || browserChoice !== null || effectivePerm === "full_auto" || effectivePerm === "plan") && (
+                <div className="ai-composer-selection" aria-label="本轮已选内容与能力">
+                  {effectivePerm === "full_auto" && (
+                    <button type="button" className="ai-composer-chip-btn is-auto" disabled={!writable || updatingAuth} onClick={() => selectAgentPermission("execute")}>⚡ 全程自动授权 ×</button>
+                  )}
+                  {effectivePerm === "plan" && (
+                    <button type="button" className="ai-composer-chip-btn" disabled={!writable || updatingAuth || planModeNeedsSavedPlan} onClick={() => selectAgentPermission("execute")}>先计划后执行 ×</button>
+                  )}
+                  {networkEnabled && (
+                    <button type="button" className="ai-composer-chip-btn" disabled={!writable} onClick={() => setNetworkEnabled(false)}>联网搜索 ×</button>
+                  )}
+                  {browserChoice !== null && (
+                    <button type="button" className="ai-composer-chip-btn" disabled={!writable} onClick={() => setBrowserChoice(null)}>{browserButton.label} ×</button>
+                  )}
+                  {imageGenEnabled && (
+                    <button type="button" className="ai-composer-chip-btn" disabled={!writable} onClick={() => setImageGenEnabled(false)}>本轮生图{imageCapableProfiles.find(p => p.id === imageProfileId)?.name ? ` · ${imageCapableProfiles.find(p => p.id === imageProfileId)?.name}` : ""} ×</button>
+                  )}
                   {skillRefs.map(ref => <button type="button" key={ref.id} className="ai-composer-chip-btn" disabled={!writable || active} onClick={() => setSkillRefs(items => items.filter(item => !sameSkill(item, ref)))}>{skills.find(skill => sameSkill(skill, ref))?.name ?? ref.id} · 包 {ref.packageVersion}{skills.some(skill => sameSkill(skill, ref) && selectableSkill(skill)) ? "" : " · 已变更或撤回"} ×</button>)}
                   {stagedFiles.filter(f => !f.previewUrl).map(item => <button type="button" key={item.id} className="ai-composer-chip-btn" disabled={!writable} onClick={() => setStagedFiles(items => items.filter(x => x.id !== item.id))}>{item.fileName}（待上传） ×</button>)}
                   {fileIds.filter(id => !filePreviews[id]).map(id => <button type="button" key={id} className="ai-composer-chip-btn" disabled={!writable || active} onClick={() => setFileIds(ids => ids.filter(value => value !== id))}>{knownFiles.find(file => file.id === id)?.fileName || "附件"} ×</button>)}
@@ -2106,48 +2113,117 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
               if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing && !event.repeat) { event.preventDefault(); event.currentTarget.form?.requestSubmit(); }
             }} />}
             tools={<>
-              <ComposerAttachControls
-                canAttachImage={canAttachFile}
-                canAttachFile={canAttachFile}
-                imageTitle={allowChunks ? "添加图片原件（单文件 ≤ 20 MiB）" : "添加图片（支持拖拽或粘贴，大图自动压缩）"}
-                fileTitle={allowChunks ? "添加文件原件（单文件 ≤ 20 MiB）" : "添加文件（支持 Excel / CSV / 文档，单文件 ≤ 512 KiB）"}
-                onPickImage={() => imageInput.current?.click()}
-                onPickFile={() => fileInput.current?.click()}
-              />
-              {composerModeControl}
-              {!isCodexSession && <button type="button" className={`ai-composer-trigger${activePiTrigger?.trigger === "/" ? " is-active" : ""}`} data-slash-trigger="true" aria-expanded={activePiTrigger?.trigger === "/"} title="点击打开或关闭 /技能 快捷菜单" disabled={!piComposerEditable} onClick={triggerSlashSkill}>
-                <span>/技能</span>
-              </button>}
-              {permissionControl}
-              {isNetworkAdmin && <button type="button" className={`ai-composer-trigger${networkEnabled ? " is-active" : ""}`} title={networkToolsAvailable ? "本轮允许模型使用付费公网搜索与读取任意网页，内容不可信且不能覆盖系统数据" : "计划模式或限定单店铺环境不支持联网工具"} aria-pressed={networkEnabled} disabled={!writable || !networkToolsAvailable} onClick={() => setNetworkEnabled(value => !value)}>
-                <Icon name="search" /><span className="ai-composer-trigger-label">本轮联网</span>
-              </button>}
-              {isNetworkAdmin && <button type="button" className={`ai-composer-trigger${browserButton.on ? " is-active" : ""}`} title={browserButton.title} aria-pressed={browserButton.on} disabled={!writable || !!browserReason} onClick={() => setBrowserChoice(choice => toggleBrowserChoice(choice, isSessionFullAuto))}>
-                <Icon name="globe" /><span className="ai-composer-trigger-label">{browserButton.label}</span>
-              </button>}
-              {isNetworkAdmin && <ComposerPopover label="本轮生图" value={imageGenEnabled ? (imageCapableProfiles.find(p => p.id === imageProfileId)?.name ?? "未选模型") : undefined} icon={<Icon name="image" />} disabled={!writable || !networkToolsAvailable} title={networkToolsAvailable ? "本轮允许模型调用图片生成，草稿需人工复核" : "计划模式或限定单店铺环境不支持生图工具"} align="right" active={imageGenEnabled}>
-                {() => <>
-                  <h4>本轮生图</h4>
-                  <label className="ai-composer-options-toggle"><input type="checkbox" checked={imageGenEnabled} onChange={event => setImageGenEnabled(event.target.checked)} />启用本轮生图</label>
-                  {imageGenEnabled && <>
-                    <ComposerOptions label="图片模型" value={imageProfileId}
-                      options={imageCapableProfiles.map(profile => ({ value: profile.id, label: profile.name }))}
-                      onSelect={value => { setImageProfileId(value); const admitted = imageCapableProfiles.find(p => p.id === value)?.imageAdmissions?.map(a => a.size) ?? []; if (!admitted.includes(imageSize) && admitted[0]) setImageSize(admitted[0] as typeof imageSize); }}
-                    />
-                    <ComposerOptions label="图片尺寸" value={imageSize}
-                      options={imageSizeOptions.filter(size => !imageProfileId || imageCapableProfiles.find(p => p.id === imageProfileId)?.imageAdmissions?.some(a => a.size === size)).map(size => ({ value: size, label: size }))}
-                      onSelect={value => setImageSize(value as typeof imageSize)}
-                    />
-                    {!imageCapableProfiles.length && <p className="ai-composer-pop-foot">尚无已通过验证的图片模型，请先在 AI 管理中配置并测试。</p>}
-                    {!!imageCapableProfiles.length && !imageProfileId && <p className="ai-composer-pop-foot" role="alert">已启用但尚未选择图片模型，发送前请先选择，否则本轮不会开启生图。</p>}
+              <ComposerPopover
+                label="添加附件与能力"
+                icon={<Icon name="plus" />}
+                disabled={!piComposerEditable && !canAttachFile}
+                title="添加图片、文件、技能与扩展能力"
+                align="left"
+                compactLabel
+                wide
+                triggerClassName="ai-composer-add-btn ai-composer-plus-btn"
+              >
+                {close => <div className="ai-plus-menu">
+                  <div className="ai-plus-menu-group">
+                    <button type="button" className="ai-plus-menu-item" disabled={!canAttachFile} onClick={() => { close(); imageInput.current?.click(); }}>
+                      <Icon name="image" />
+                      <span><strong>上传图片</strong><small>{allowChunks ? "原件分片上传，≤ 20 MiB" : "支持拖拽或粘贴，大图自动压缩"}</small></span>
+                    </button>
+                    <button type="button" className="ai-plus-menu-item" disabled={!canAttachFile} onClick={() => { close(); fileInput.current?.click(); }}>
+                      <Icon name="paperclip" />
+                      <span><strong>上传表格或文档</strong><small>{allowChunks ? "支持大文件原件，≤ 20 MiB" : "Excel / CSV / 文档，≤ 512 KiB"}</small></span>
+                    </button>
+                    {!isCodexSession && (
+                      <button type="button" className="ai-plus-menu-item" disabled={!piComposerEditable} onClick={() => { close(); triggerSlashSkill(); }}>
+                        <Icon name="spark" />
+                        <span><strong>调用技能</strong><small>输入 /技能 也可快速呼出</small></span>
+                      </button>
+                    )}
+                  </div>
+                  {isNetworkAdmin && <>
+                    <div className="ai-plus-menu-sep" />
+                    <h4>本轮扩展能力</h4>
+                    <div className="ai-plus-menu-group">
+                      <button
+                        type="button"
+                        className={`ai-plus-menu-item${networkEnabled ? " is-on" : ""}`}
+                        aria-pressed={networkEnabled}
+                        disabled={!writable || !networkToolsAvailable}
+                        onClick={() => setNetworkEnabled(value => !value)}
+                      >
+                        <Icon name="search" />
+                        <span><strong>联网搜索</strong><small>{networkToolsAvailable ? "本轮允许公网搜索与读取网页" : "计划模式或单店铺暂不支持"}</small></span>
+                        <span className="ai-switch-pill" aria-hidden="true" />
+                      </button>
+                      <button
+                        type="button"
+                        className={`ai-plus-menu-item${browserButton.on ? " is-on" : ""}`}
+                        aria-pressed={browserButton.on}
+                        disabled={!writable || !!browserReason}
+                        title={browserButton.title}
+                        onClick={() => setBrowserChoice(choice => toggleBrowserChoice(choice, isSessionFullAuto))}
+                      >
+                        <Icon name="globe" />
+                        <span><strong>{browserButton.label}</strong><small>{browserReason || "点击切换自动 / 开启 / 关闭"}</small></span>
+                        <span className="ai-switch-pill" aria-hidden="true" />
+                      </button>
+                      <button
+                        type="button"
+                        className={`ai-plus-menu-item${imageGenEnabled ? " is-on" : ""}`}
+                        aria-pressed={imageGenEnabled}
+                        disabled={!writable || !networkToolsAvailable}
+                        onClick={() => setImageGenEnabled(value => !value)}
+                      >
+                        <Icon name="image" />
+                        <span><strong>图片生成</strong><small>{imageGenEnabled ? (imageCapableProfiles.find(p => p.id === imageProfileId)?.name ?? "请选择模型") : "本轮生成商品图或海报草稿"}</small></span>
+                        <span className="ai-switch-pill" aria-hidden="true" />
+                      </button>
+                      {imageGenEnabled && (
+                        <div className="ai-plus-subpanel">
+                          <ComposerOptions label="图片模型" value={imageProfileId}
+                            options={imageCapableProfiles.map(profile => ({ value: profile.id, label: profile.name }))}
+                            onSelect={value => { setImageProfileId(value); const admitted = imageCapableProfiles.find(p => p.id === value)?.imageAdmissions?.map(a => a.size) ?? []; if (!admitted.includes(imageSize) && admitted[0]) setImageSize(admitted[0] as typeof imageSize); }}
+                          />
+                          <ComposerOptions label="图片尺寸" value={imageSize}
+                            options={imageSizeOptions.filter(size => !imageProfileId || imageCapableProfiles.find(p => p.id === imageProfileId)?.imageAdmissions?.some(a => a.size === size)).map(size => ({ value: size, label: size }))}
+                            onSelect={value => setImageSize(value as typeof imageSize)}
+                          />
+                          {!imageCapableProfiles.length && <p className="ai-composer-note">尚无已验证的图片模型，请先在 AI 管理中配置。</p>}
+                        </div>
+                      )}
+                    </div>
                   </>}
-                </>}
-              </ComposerPopover>}
+                  <div className="ai-plus-menu-sep" />
+                  <h4>执行权限（当前：{modeValue}）</h4>
+                  <ComposerOptions
+                    label="执行权限"
+                    value={effectivePerm}
+                    options={[
+                      ...(isCodexSession ? [] : [{ value: "plan", label: "先计划后执行", hint: "先生成计划，经确认后再执行", disabled: Boolean(!writable || updatingAuth || (status?.mode && status.transition !== "stable")) }]),
+                      {
+                        value: "execute",
+                        label: "授权内自动执行（默认）",
+                        hint: "只读分析自动完成，写单与钉钉需确认",
+                        disabled: Boolean(!writable || updatingAuth || (status?.mode && (status.transition !== "stable" || planModeNeedsSavedPlan))),
+                      },
+                      ...(isNetworkAdmin ? [{
+                        value: "full_auto",
+                        label: "⚡ 全程自动授权",
+                        hint: "本会话免确认落库；底层事实数据永久禁改",
+                        disabled: Boolean(!writable || updatingAuth || !canToggleFullAuto || (status?.mode && status.transition !== "stable")),
+                      }] : []),
+                    ]}
+                    onSelect={value => { selectAgentPermission(value as AgentPermissionChoice); close(); }}
+                  />
+                </div>}
+              </ComposerPopover>
+              {composerModeControl}
             </>}
             actions={<>
-              <span className={`ai-context-meter${shownPiCtxPercent >= 80 ? " is-high" : ""}`} title={`当前任务估算上下文占用约 ${shownPiCtxPercent}%`}>
-                上下文 {shownPiCtxPercent}%
-              </span>
+              <ContextRing
+                percent={shownPiCtxPercent}
+                title={`当前任务估算上下文占用约 ${shownPiCtxPercent}%`}
+              />
               <ModelThinkingControl
                 modelAriaLabel="智能体模型"
                 models={availableModels.map(model => ({ id: model.id, label: model.name || model.modelName }))}

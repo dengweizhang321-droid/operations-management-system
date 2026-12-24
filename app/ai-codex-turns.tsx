@@ -237,8 +237,8 @@ function workChain(entries: ReturnType<typeof timeline>, pending: boolean): Chai
   });
 }
 
-function Progress({entries, result, Entry, links, pending, stopped, settled, duration, plan, complete, failed}: {
-  entries: ReturnType<typeof timeline>; result: ChainNode[]; Entry: Entry; links: CodexLinks; pending: boolean; stopped: boolean; settled: boolean;
+function Progress({entries, notices = [], result, Entry, links, pending, stopped, settled, duration, plan, complete, failed}: {
+  entries: ReturnType<typeof timeline>; notices?: ReturnType<typeof timeline>; result: ChainNode[]; Entry: Entry; links: CodexLinks; pending: boolean; stopped: boolean; settled: boolean;
   duration: string; plan: PlanStep[]; complete: number; failed: number;
 }) {
   const [manual, setManual] = useState<{phase: string; open: boolean}>();
@@ -249,8 +249,8 @@ function Progress({entries, result, Entry, links, pending, stopped, settled, dur
   const current = plan.findIndex(s => s.status === "in_progress");
   const done = plan.filter(s => s.status === "completed").length;
   const actions = entries.filter(({event}) => event.type !== "task_plan");
-  const state = stopped ? "执行中断" : settled ? "执行结束" : pending ? "执行中" : "同步中";
-  const title = !plan.length ? state + (complete ? " · 已结束 " + complete + " 项操作" : "")
+  const state = stopped ? "执行中断" : settled ? "已执行" : pending ? "执行中" : "同步中";
+  const title = !plan.length ? state + (complete ? ` ${complete} 项操作` : "")
     : settled && done === plan.length ? "已完成 " + done + " 个步骤"
     : pending && current >= 0 ? "执行中 · " + (current+1) + " / " + plan.length
     : state + " · 已完成 " + done + " / " + plan.length + (settled ? " · 其余待确认" : "");
@@ -258,19 +258,31 @@ function Progress({entries, result, Entry, links, pending, stopped, settled, dur
   const work: ChainNode[] = plan.length ? plan.map(({step,status}) => ({label: step,
     state: status === "completed" ? "已完成" : status === "in_progress" && pending ? "进行中" :
       stopped ? "未完成" : settled ? "待确认" : "待执行"})) : workChain(actions, pending);
-  return <section className="cx-progress" aria-label="本轮执行过程">
-    <div className="cx-progress-title" aria-live="polite">{title}{failed > 0 && " · 异常 " + failed + " 项"}{duration}</div>
-    {!!work.length && <ol className="cx-chain" data-plan={plan.length ? "" : undefined} aria-label={plan.length ? "任务计划" : "工作完成链路"}>
-      {[...work, ...result].map(({label,state,note}, i) => <li key={i} data-state={state} aria-current={state === "进行中" ? "step" : undefined}>
-        <span role="img" aria-label={state} title={state}>{chainIcons[state] ?? "○"}</span>
-        <div>{label}{note && <small>（{note}）</small>}</div>
-      </li>)}
-    </ol>}
-    {!!actions.length && <button type="button" aria-expanded={open} onClick={() => setManual({phase, open: !open})}>
-      <span aria-hidden="true">{open ? "▾" : "▸"}</span>
-      <span>思考与执行明细 · {actions.length} 条</span>
-    </button>}
+  const chainEl = work.length ? <ol className="cx-chain" data-plan={plan.length ? "" : undefined} aria-label={plan.length ? "任务计划" : "工作完成链路"}>
+    {[...work, ...result].map(({label,state,note}, i) => <li key={i} data-state={state} aria-current={state === "进行中" ? "step" : undefined}>
+      <span role="img" aria-label={state} title={state}>{chainIcons[state] ?? "○"}</span>
+      <div>{label}{note && <small>（{note}）</small>}</div>
+    </li>)}
+  </ol> : null;
+  const hasExpandable = actions.length > 0 || (!pending && work.length > 0) || notices.length > 0;
+  const dotTone = pending ? "is-running" : (failed > 0 || stopped) ? "is-warn" : "is-ok";
+  return <section className={`cx-progress${open ? " is-open" : ""}${pending ? " is-live" : ""}`} aria-label="本轮执行过程">
+    {hasExpandable ? (
+      <button type="button" className="cx-progress-pill" aria-expanded={open} onClick={() => setManual({phase, open: !open})}>
+        <i className={`cx-progress-dot ${dotTone}`} aria-hidden="true" />
+        <span className="cx-progress-title" aria-live="polite">{title}{failed > 0 && " · 异常 " + failed + " 项"}{duration}</span>
+        {!!actions.length && <span className="cx-progress-meta">思考与执行明细 · {actions.length} 条</span>}
+        <span className="cx-progress-chev" aria-hidden="true">{open ? "▾" : "▸"}</span>
+      </button>
+    ) : (
+      <div className="cx-progress-pill is-static">
+        <i className={`cx-progress-dot ${dotTone}`} aria-hidden="true" />
+        <span className="cx-progress-title" aria-live="polite">{title}{failed > 0 && " · 异常 " + failed + " 项"}{duration}</span>
+      </div>
+    )}
+    {pending && chainEl}
     <div hidden={!open}>
+      {!pending && chainEl}
       {actions.map(({event,end}) => {
           if (event.type === "assistant_message") return <div className="cx-comment" key={event.eventSeq}>
             <AiMarkdown codex={links} content={text(event)}/>
@@ -291,6 +303,9 @@ function Progress({entries, result, Entry, links, pending, stopped, settled, dur
               : <Entry item={item} isCodex/>}
           </details>;
       })}
+      {!!notices.length && <details className="cx-step"><summary>系统事件记录 · {notices.length} 条</summary>
+        {notices.map(({event}) => <div key={event.eventSeq} className="cx-notice-row">#{event.eventSeq} {recordTitles[event.type] || event.type} · <Entry item={event} isCodex/></div>)}
+      </details>}
     </div>
   </section>;
 }
@@ -432,12 +447,15 @@ function TurnView({ session, turn, files = [], actions, caughtUp, Entry, stateLa
     </article>)}
     <TurnFiles actions={actions} files={attached} title="本轮引用"/>
     <article ref={article} className="ai-workbench-message ai-workbench-assistant">
-      <div className="ai-workbench-message-heading"><span className="ai-workbench-brand"><Icon name="spark" /></span><strong>小特 · Codex</strong>
-        {status && <span className="ai-workbench-stage">{pending && <i className="ai-workbench-spinner"/>}{status === "running" && !preview && !firstAction && !replies.length ? "思考中" : succeeded && !caughtUp ? "正在核对交付" : settled && delivery ? outcome : stateLabel(status)}
-          {!firstAction && duration}
-          {turn.capacityRetried && <small> · 已自动腾出环境重试</small>}
-          {operation?.guidanceVersion && <small> · 规则 v{operation.guidanceVersion}</small>}
-        </span>}
+      <div className="ai-workbench-message-heading"><span className="ai-workbench-brand"><Icon name="spark" /></span><strong>小特</strong>
+        {status && (pending || stopped || (succeeded && !caughtUp) || delivery === "file_failed" || delivery === "file_pending" || turn.capacityRetried) && (
+          <span className="ai-workbench-stage">
+            {pending && <i className="ai-workbench-spinner"/>}
+            {status === "running" && !preview && !firstAction && !replies.length ? "思考中" : succeeded && !caughtUp ? "正在核对交付" : settled && delivery ? outcome : stateLabel(status)}
+            {!firstAction && duration}
+            {turn.capacityRetried && <small> · 已自动腾出环境重试</small>}
+          </span>
+        )}
       </div>
       <div className="ai-workbench-message-content">
         {entries.map(({event}) => {
@@ -456,7 +474,7 @@ function TurnView({ session, turn, files = [], actions, caughtUp, Entry, stateLa
             </div>;
           }
           if (event.type === "notice") return <div key={key} className="cx-comment"><Entry item={event} isCodex/></div>;
-          return event === firstAction ? <Progress key="progress" entries={process} result={result} Entry={Entry} links={links}
+          return event === firstAction ? <Progress key="progress" entries={process} notices={notices} result={result} Entry={Entry} links={links}
             pending={pending} settled={settled} stopped={stopped} duration={duration} plan={plan}
             complete={complete} failed={failedSteps} /> : null;
         })}
@@ -493,23 +511,19 @@ function TurnView({ session, turn, files = [], actions, caughtUp, Entry, stateLa
           </div>;
         })}
         <TurnFiles actions={actions} files={outputs} title="本轮生成"/>
-        {caughtUp && !pending && (firstAction || outputs.length > 0) && <div className="cx-outcome">
-          {settled && <strong>{outcome}</strong>}
-          {plan.length > 0 && <span>计划完成 {plan.filter(s => s.status === "completed").length}/{plan.length} 步</span>}
-          {steps.length > 0 && <span>已结束 {complete} 项操作</span>}
-          {failedSteps > 0 && <span>异常 {failedSteps} 项</span>}
+        {caughtUp && !pending && (outputs.length > 0 || stoppedSteps > 0 || unconfirmed > 0) && <div className="cx-outcome">
+          {settled && outputs.length > 0 && <strong>{outcome}</strong>}
           {stoppedSteps > 0 && <span>已停止 {stoppedSteps} 项</span>}
           {unconfirmed > 0 && <span>待确认 {unconfirmed} 项</span>}
           {outputs.length > 0 && <span>可下载 {ready}/{outputs.length} 个文件</span>}
-          {duration && <span>用时 {duration.slice(3)}</span>}
         </div>}
         {stopped && <div className="cx-failed" role="status"><strong>{stateLabel(status)}</strong>{explanation && " · " + explanation} {recovery(status, error)}</div>}
         <div className="cx-footer">
-          {!!notices.length && <details><summary>执行记录 · {notices.length} 条</summary>
+          {!firstAction && !!notices.length && <details><summary>执行记录 · {notices.length} 条</summary>
             {notices.map(({event}) => <div key={event.eventSeq}>#{event.eventSeq} {recordTitles[event.type] || event.type} · <Entry item={event} isCodex/></div>)}
           </details>}
-          {target && <button type="button" className="ai-workbench-text" onClick={() => article.current?.querySelector(`[data-cx-answer="${target.eventSeq}"]`)?.scrollIntoView({block:"start"})}>{final ? "跳至结论" : "本轮回复"}</button>}
-          {!pending && copyText && <button type="button" className="ai-workbench-text" onClick={() => void copyReply(-1, copyText)}>{copied?.key === -1 ? copied.message : "复制 Markdown"}</button>}
+          {!pending && copyText && <button type="button" className="ai-workbench-text" onClick={() => void copyReply(-1, copyText)}><Icon name={copied?.key === -1 ? "check" : "copy"} /><span>{copied?.key === -1 ? copied.message : "复制"}</span></button>}
+          {target && copyText.length >= 1200 && <button type="button" className="ai-workbench-text" onClick={() => article.current?.querySelector(`[data-cx-answer="${target.eventSeq}"]`)?.scrollIntoView({block:"start"})}>{final ? "跳至结论" : "本轮回复"}</button>}
         </div>
       </div>
     </article>

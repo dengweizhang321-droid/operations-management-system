@@ -18,7 +18,10 @@ export type ConversationSurface = {
   archivedCount?: number; showingArchived?: boolean; onToggleArchived?: () => void;
   onArchive?: (id: string, archive: boolean) => Promise<void> | void;
   headerKey?: string; headerSlot?: ReactNode;
-  // Rendered next to the "新建对话" button (e.g. an engine picker for a new
+  headerMenuKey?: string;
+  headerMenu?: (close: () => void) => ReactNode;
+  headerStatusNote?: string;
+  // Rendered inside the header "更多" menu (e.g. an engine picker for a new
   // session); `onNew` keeps its existing single-click meaning for every
   // other surface and caller.
   newMenu?: ReactNode;
@@ -37,7 +40,7 @@ export function useConversationSurface(mode: ConversationMode, surface: Conversa
   const host = useContext(SurfaceContext);
   const latest = useRef(surface); latest.current = surface;
   const signature = JSON.stringify([surface.title, surface.titleBadge ?? "", surface.selectedId, surface.entries, surface.canNew,
-    surface.canDelete, surface.busy, surface.loading, surface.hasMore, !!surface.onDetails, surface.headerKey ?? "", surface.newMenuKey ?? "",
+    surface.canDelete, surface.busy, surface.loading, surface.hasMore, !!surface.onDetails, surface.headerKey ?? "", surface.headerMenuKey ?? "", surface.headerStatusNote ?? "", surface.newMenuKey ?? "",
     surface.archivedCount ?? 0, Boolean(surface.showingArchived)]);
   const publish = host?.publish;
   useEffect(() => { publish?.(mode, signature, () => latest.current); }, [publish, mode, signature]);
@@ -73,13 +76,93 @@ function statusTone(status?: string): "running" | "warn" | "idle" {
   if (status.includes("失败") || status.includes("核实") || status.includes("冻结")) return "warn";
   return "idle";
 }
-const featuresKey = (email: string) => `ai-conversation-features-collapsed:v1:${email}`;
+const featuresKey = (email: string) => `ai-conversation-features-collapsed:v2:${email}`;
 const pinsKey = (email: string) => `ai-conversation-pins:v1:${email}`;
 function readList(key: string): string[] {
   try {
     const value: unknown = JSON.parse(localStorage.getItem(key) || "[]");
     return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string").slice(0, 500) : [];
   } catch { return []; }
+}
+
+function HeaderMoreMenu({ surface }: { surface?: ConversationSurface }) {
+  const [open, setOpen] = useState(false);
+  const rootRef = useRef<HTMLDivElement>(null);
+  const close = useCallback(() => setOpen(false), []);
+  useEffect(() => {
+    if (!open) return;
+    const outside = (event: PointerEvent) => { if (!rootRef.current?.contains(event.target as Node)) setOpen(false); };
+    const escape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      event.stopPropagation();
+      setOpen(false);
+    };
+    document.addEventListener("pointerdown", outside);
+    document.addEventListener("keydown", escape, true);
+    return () => {
+      document.removeEventListener("pointerdown", outside);
+      document.removeEventListener("keydown", escape, true);
+    };
+  }, [open]);
+
+  if (!surface) return null;
+  return (
+    <div className="ai-header-more" ref={rootRef}>
+      <button
+        type="button"
+        className={`ai-workbench-icon${open ? " is-active" : ""}`}
+        aria-label="更多操作"
+        title="更多操作"
+        aria-haspopup="menu"
+        aria-expanded={open}
+        onClick={() => setOpen(v => !v)}
+      >
+        <Icon name="more" />
+      </button>
+      {open && (
+        <div className="ai-header-menu" role="menu" aria-label="会话更多操作">
+          {surface.headerStatusNote && (
+            <>
+              <div className="ai-header-menu-status">{surface.headerStatusNote}</div>
+              <div className="ai-header-menu-sep" />
+            </>
+          )}
+          <button
+            type="button"
+            role="menuitem"
+            className="ai-header-menu-item"
+            disabled={surface.loading}
+            onClick={() => { close(); surface.onRefresh(); }}
+          >
+            <Icon name="refresh" />
+            <span>刷新同步</span>
+          </button>
+          {surface.onDetails && (
+            <button
+              type="button"
+              role="menuitem"
+              className="ai-header-menu-item"
+              onClick={() => { close(); surface.onDetails?.(); }}
+            >
+              <Icon name="info" />
+              <span>对话详情</span>
+            </button>
+          )}
+          {surface.headerMenu?.(close)}
+          {surface.newMenu && (
+            <>
+              <div className="ai-header-menu-sep" />
+              <div className="ai-header-menu-engine">
+                <span>新建任务引擎</span>
+                {surface.newMenu}
+              </div>
+            </>
+          )}
+        </div>
+      )}
+    </div>
+  );
 }
 
 export function AiConversationShell({ mode, onMode, currentUser, onModuleViewChange, children }: {
@@ -91,7 +174,7 @@ export function AiConversationShell({ mode, onMode, currentUser, onModuleViewCha
   const [historyOpen, setHistoryOpen] = useState(false);
   const [sideCollapsed, setSideCollapsed] = useState(false);
   const [narrow, setNarrow] = useState(false);
-  const [featuresCollapsed, setFeaturesCollapsed] = useState(false);
+  const [featuresCollapsed, setFeaturesCollapsed] = useState(true);
   const [pins, setPins] = useState<string[]>([]);
   const [renamingKey, setRenamingKey] = useState<string>("");
   const [renameDraft, setRenameDraft] = useState<string>("");
@@ -137,7 +220,7 @@ export function AiConversationShell({ mode, onMode, currentUser, onModuleViewCha
   }, []);
   useEffect(() => {
     setPins(readList(pinsKey(email)));
-    try { setFeaturesCollapsed(localStorage.getItem(featuresKey(email)) === "1"); } catch { /* Defaults to expanded. */ }
+    try { setFeaturesCollapsed(localStorage.getItem(featuresKey(email)) !== "0"); } catch { /* Defaults to collapsed for clean sidebar. */ }
   }, [email]);
   const togglePin = (id: string) => setPins(current => {
     const next = current.includes(id) ? current.filter(item => item !== id) : [id, ...current].slice(0, 200);
@@ -204,9 +287,8 @@ export function AiConversationShell({ mode, onMode, currentUser, onModuleViewCha
       <aside className="ai-workbench-history ai-claude-sidebar" aria-label="历史对话与扩展工具" hidden={!narrow && sideCollapsed}>
         <div className="ai-sidebar-top-row">
           <button type="button" className="ai-workbench-new ai-claude-new" aria-label="新建对话" disabled={!surface?.canNew} onClick={() => { registered[mode]?.read().onNew(); setHistoryOpen(false); }}>
-            <Icon name="edit" /><span>新建对话</span>
+            <Icon name="plus" /><span>新建对话</span>
           </button>
-          {surface?.newMenu}
           <button type="button" className="ai-workbench-icon" aria-label="显示或收起会话栏" title="收起侧边栏" aria-expanded={sideExpanded} onClick={toggleSide}><Icon name="panel" /></button>
         </div>
         <label className="ai-workbench-search ai-claude-search">
@@ -215,10 +297,16 @@ export function AiConversationShell({ mode, onMode, currentUser, onModuleViewCha
         </label>
         <div className="ai-workbench-history-scroll">
           {!!features.length && <section className="ai-workbench-features" aria-label="扩展工具">
-            <div className="ai-workbench-history-title">
-              <span>扩展工具</span>
-              <button type="button" className="ai-workbench-text" aria-expanded={!featuresCollapsed} onClick={toggleFeatures}>{featuresCollapsed ? "展开" : "收起"}</button>
-            </div>
+            <button
+              type="button"
+              className={`ai-tools-accordion-btn${!featuresCollapsed ? " is-open" : ""}`}
+              aria-expanded={!featuresCollapsed}
+              onClick={toggleFeatures}
+            >
+              <Icon name="grid" />
+              <span>工作区工具与配置</span>
+              <span className="ai-tools-accordion-chev" aria-hidden="true"><Icon name="chevron" /></span>
+            </button>
             {!featuresCollapsed && <div className="ai-workbench-feature-list">
               {regularFeatures.map(item => <button key={item.view} type="button" onClick={() => onModuleViewChange?.(item.view)}>
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={item.path} /></svg>
@@ -247,7 +335,6 @@ export function AiConversationShell({ mode, onMode, currentUser, onModuleViewCha
                     : `归档夹${registered.chat?.read().archivedCount ? ` (${registered.chat?.read().archivedCount})` : ""}`}
                 </button>
               )}
-              <small>{entries.length}</small>
             </span>
           </div>
           <div className="ai-workbench-history-list">{groups.map(group => <section key={group.name} aria-label={group.name}>
@@ -272,7 +359,7 @@ export function AiConversationShell({ mode, onMode, currentUser, onModuleViewCha
                     />
                   </form>
                 ) : (
-                  <button type="button" disabled={owner?.busy} onClick={() => {
+                  <button type="button" title={entry.badge ? `${entry.title || "新对话"} · ${entry.badge}` : (entry.title || "新对话")} disabled={owner?.busy} onClick={() => {
                     if (entry.mode === "agent" && !owner) {
                       try { localStorage.setItem(`ai-pi-v1:${email}:session`, entry.id); } catch { /* ignore */ }
                     } else {
@@ -284,12 +371,7 @@ export function AiConversationShell({ mode, onMode, currentUser, onModuleViewCha
                   }}>
                     <span className="ai-history-row-text">
                       <span className="ai-history-row-title-line">
-                        {tone !== "idle"
-                          ? <i className={`ai-history-status-dot is-${tone}`} aria-hidden="true" />
-                          : entry.mode === "agent"
-                            ? <i className="ai-history-status-dot is-agent" title="智能体任务" aria-hidden="true" />
-                            : null}
-                        {entry.badge && <span className="ai-pi-engine-badge">{entry.badge}</span>}
+                        {tone !== "idle" && <i className={`ai-history-status-dot is-${tone}`} aria-hidden="true" />}
                         <strong>{entry.title || "新对话"}</strong>
                       </span>
                     </span>
@@ -316,13 +398,12 @@ export function AiConversationShell({ mode, onMode, currentUser, onModuleViewCha
         <header className="ai-unified-header">
           <div className="ai-unified-header-left">
             {(sideCollapsed || narrow) && <button type="button" className="ai-workbench-icon" aria-label="显示或收起会话栏" title="展开侧边栏" aria-expanded={sideExpanded} onClick={toggleSide}><Icon name="panel" /></button>}
-            <h2 className="ai-unified-title">{surface?.titleBadge && <span className="ai-pi-engine-badge">{surface.titleBadge}</span>}{surface?.title || "新对话"}</h2>
+            <h2 className="ai-unified-title" title={surface?.title || "新对话"}>{surface?.title || "新对话"}</h2>
             <span className={`ai-unified-mode-badge${mode === "agent" ? " is-agent" : ""}`}>{mode === "chat" ? "对话" : "智能体"}</span>
           </div>
           {surface?.headerSlot && <div className="ai-unified-header-center">{surface.headerSlot}</div>}
           <div className="ai-unified-header-right">
-            <button type="button" className="ai-workbench-icon" aria-label="刷新" title="刷新" disabled={!surface || surface.loading} onClick={() => surface?.onRefresh()}><Icon name="refresh" /></button>
-            {surface?.onDetails && <button type="button" className="ai-workbench-icon" aria-label="对话详情" title="对话详情" onClick={() => surface.onDetails?.()}><Icon name="info" /></button>}
+            <HeaderMoreMenu surface={surface} />
           </div>
         </header>
         <div className="ai-unified-surfaces">

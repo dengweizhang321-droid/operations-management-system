@@ -7,14 +7,18 @@ import { SearchableSelect } from "./ui/searchable-select";
 import { AiConversationComposer, useConversationNav, useConversationSurface } from "./ai-conversation-shell";
 import {
   DEFAULT_CHAT_SETTINGS,
-  ChatPermissionControl,
-  ChatPromptControl,
-  ComposerAttachControls,
+  EXTRA_INSTRUCTIONS_LIMIT,
+  PROMPT_PRESETS,
+  ComposerOptions,
+  ComposerPopover,
+  ContextRing,
   Icon,
   ModelThinkingControl,
+  presetLabel,
   thinkingLabel,
   type AiIconName,
   type ChatComposerSettings,
+  type PromptPreset,
 } from "./ai-composer-controls";
 import { CHAT_IMAGE_MAX_COUNT, extractClipboardImages, formatAttachmentSize, hasFileTransfer, isImageFile, type PendingChatImage } from "./ai-image-attachments";
 import { CHAT_DOCUMENT_MAX_BYTES, CHAT_DOCUMENT_MAX_COUNT, isSupportedChatDocument, type PendingChatDocument } from "./ai-document-attachments";
@@ -429,6 +433,18 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
     loading: props.loading || props.loadingMoreConversations, hasMore: props.hasMoreConversations,
     archivedCount: props.archivedCount, showingArchived: props.showingArchived,
     onToggleArchived: props.onToggleArchived, onArchive: props.onArchive,
+    headerMenuKey: `${isBlank}:${visible.length}`,
+    headerMenu: (close) => (!isBlank ? (
+      <button
+        type="button"
+        role="menuitem"
+        className="ai-header-menu-item"
+        onClick={() => { close(); setFindOpen(open => !open); window.setTimeout(() => findInputRef.current?.focus(), 0); }}
+      >
+        <Icon name="search" />
+        <span>对话内查找 (⌘F)</span>
+      </button>
+    ) : null),
     onNew: newChat, onOpen: props.onOpen, onDelete: props.onDelete, onRename: props.onRename, onSearch: props.onSearch,
     onMore: props.onMore, onRefresh: props.onRefresh,
     onDetails: () => setDetailsOpen(value => { const next = !value; if (next) setCanvasPayload(null); return next; }) });
@@ -549,15 +565,20 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
   );
 
   const hasExtra = shared && !!settings.extraInstructions.trim();
-  const contextStrip = (props.context || hasExtra || images.length > 0 || documents.length > 0) ? (
+  const hasCustomPreset = shared && settings.promptPreset !== "general";
+  const contextStrip = (props.context || hasExtra || hasCustomPreset || images.length > 0 || documents.length > 0) ? (
     <div className="ai-composer-tray">
       {imageTray}
       {documentTray}
-      {hasExtra && <div className="ai-composer-selection">
-        <span className="ai-composer-chip">
-          <span>已附加要求 · 在提示词中查看</span>
+      {(hasExtra || hasCustomPreset) && <div className="ai-composer-selection">
+        {hasCustomPreset && <span className="ai-composer-chip">
+          <span>提示词：{presetLabel(settings.promptPreset)}</span>
+          <button type="button" aria-label="恢复默认提示词" disabled={!composerEditable} onClick={() => onSettings({ promptPreset: "general" })}><Symbol name="close" /></button>
+        </span>}
+        {hasExtra && <span className="ai-composer-chip">
+          <span>已附加要求</span>
           <button type="button" aria-label="移除本对话附加要求" disabled={!composerEditable} onClick={() => onSettings({ extraInstructions: "" })}><Symbol name="close" /></button>
-        </span>
+        </span>}
       </div>}
       {showVisionGuard && (
         <div className="ai-vision-guard-bar" role="status">
@@ -915,42 +936,67 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
             context={contextStrip}
             input={textareaElement}
             tools={<>
-              {props.onAddImages && (
-                <ComposerAttachControls
-                  canAttachImage={canAttach && images.length < CHAT_IMAGE_MAX_COUNT}
-                  canAttachFile={canAttach}
-                  imageTitle={`添加图片（最多 ${CHAT_IMAGE_MAX_COUNT} 张，支持拖拽或粘贴）`}
-                  fileTitle="添加文件（PDF/DOCX/XLSX/CSV/MD ≤ 2 MiB 直接解析，大文件一键转智能体）"
-                  onPickImage={() => imageInputRef.current?.click()}
-                  onPickFile={() => fileInputRef.current?.click()}
-                />
-              )}
+              <ComposerPopover
+                label="添加附件与选项"
+                icon={<Icon name="plus" />}
+                disabled={!composerEditable && !canAttach}
+                title="添加图片、文件、技能与本对话提示词"
+                align="left"
+                compactLabel
+                wide
+                triggerClassName="ai-composer-add-btn ai-composer-plus-btn"
+              >
+                {close => <div className="ai-plus-menu">
+                  <div className="ai-plus-menu-group">
+                    {props.onAddImages && (
+                      <>
+                        <button type="button" className="ai-plus-menu-item" disabled={!canAttach || images.length >= CHAT_IMAGE_MAX_COUNT} onClick={() => { close(); imageInputRef.current?.click(); }}>
+                          <Icon name="image" />
+                          <span><strong>上传图片</strong><small>最多 {CHAT_IMAGE_MAX_COUNT} 张，支持拖拽或粘贴</small></span>
+                        </button>
+                        <button type="button" className="ai-plus-menu-item" disabled={!canAttach} onClick={() => { close(); fileInputRef.current?.click(); }}>
+                          <Icon name="paperclip" />
+                          <span><strong>上传表格或文档</strong><small>PDF / DOCX / XLSX / CSV ≤ 2 MiB 直读</small></span>
+                        </button>
+                      </>
+                    )}
+                    <button type="button" className="ai-plus-menu-item" disabled={!composerEditable} onClick={() => { close(); triggerSlashSkill(); }}>
+                      <Icon name="spark" />
+                      <span><strong>调用技能</strong><small>输入 /技能 也可快速呼出</small></span>
+                    </button>
+                  </div>
+                  <div className="ai-plus-menu-sep" />
+                  <h4>本对话提示词（{presetLabel(settings.promptPreset)}）</h4>
+                  <ComposerOptions
+                    label="回答方式"
+                    value={settings.promptPreset}
+                    options={PROMPT_PRESETS}
+                    onSelect={value => { onSettings({ promptPreset: value as PromptPreset }); close(); }}
+                  />
+                  <label className="ai-composer-field">
+                    <span>附加要求</span>
+                    <textarea
+                      value={settings.extraInstructions}
+                      maxLength={EXTRA_INSTRUCTIONS_LIMIT}
+                      placeholder="例如：金额统一用万元、结论先行…"
+                      disabled={!composerEditable}
+                      onChange={event => onSettings({ extraInstructions: event.target.value })}
+                    />
+                  </label>
+                  <div className="ai-composer-pop-foot">
+                    <span>标准对话为只读查数；多步操作请切换「智能体」</span>
+                  </div>
+                </div>}
+              </ComposerPopover>
               {props.composerModeControl}
-              <button type="button" className={`ai-composer-trigger${activeTrigger?.trigger === "/" ? " is-active" : ""}`} data-slash-trigger="true" aria-expanded={activeTrigger?.trigger === "/"} title="点击打开或关闭 /技能 快捷菜单" disabled={!props.canChat || props.sending || props.busy || props.recoveryBlocked} onClick={triggerSlashSkill}>
-                <span>/技能</span>
-              </button>
-              <ChatPromptControl key={props.activeConversationId} settings={settings} onSettings={onSettings} disabled={!composerEditable} />
-              <ChatPermissionControl />
             </>}
             actions={<>
-              <button
-                type="button"
-                className="ai-workbench-text"
-                title="在当前对话内查找关键词（⌘F / Ctrl+F）"
-                disabled={isBlank}
-                onClick={() => { setFindOpen(open => !open); window.setTimeout(() => findInputRef.current?.focus(), 0); }}
-              >
-                <Symbol name="search" />
-              </button>
-              <button
-                type="button"
-                className={`ai-context-meter ai-context-meter-btn${shownCtxPercent >= 80 ? " is-high" : ""}`}
+              <ContextRing
+                percent={shownCtxPercent}
                 disabled={!props.onCompressContext || !props.activeConversationId || visible.length < 2 || props.busy || activeSend}
-                title={visible.length >= 2 ? `当前估算上下文占用约 ${shownCtxPercent}%；点击压缩为保数字摘要断点以释放窗口` : `当前对话估算上下文占用约 ${shownCtxPercent}%`}
-                onClick={() => { if (window.confirm("将当前活跃对话压缩为“保数字/日期/口径摘要断点”，后续提问轻装继续？（历史记录保留，不会删账本）")) props.onCompressContext?.(); }}
-              >
-                上下文 {shownCtxPercent}%{visible.length >= 2 && props.onCompressContext ? " · 压缩" : ""}
-              </button>
+                title={visible.length >= 2 && props.onCompressContext ? `当前上下文占用约 ${shownCtxPercent}% · 点击压缩历史释放窗口` : `当前对话估算上下文占用约 ${shownCtxPercent}%`}
+                onClick={props.onCompressContext ? () => { if (window.confirm("将当前活跃对话压缩为“保数字/日期/口径摘要断点”，后续提问轻装继续？（历史记录保留，不会删账本）")) props.onCompressContext?.(); } : undefined}
+              />
               <ModelThinkingControl
                 models={props.models.map(model => ({ id: model.id, label: `${model.name}${model.modelType === "vision" ? "" : " · 纯文本"}${model.isDefault ? " · 默认" : ""}` }))}
                 selectedModelId={props.selectedModelId}

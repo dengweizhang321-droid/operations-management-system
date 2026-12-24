@@ -87,7 +87,7 @@ export type AiIconName =
   | "prompt" | "think" | "shield" | "gear" | "star" | "star-filled" | "panel" | "refresh"
   | "info" | "chevron" | "plus" | "image" | "paperclip" | "send" | "stop" | "sliders"
   | "spark" | "bolt" | "search" | "edit" | "trash" | "copy" | "check" | "panel-right"
-  | "bookmark" | "chart" | "box" | "doc" | "close" | "globe";
+  | "bookmark" | "chart" | "box" | "doc" | "close" | "globe" | "more" | "grid" | "power";
 
 export function Icon({ name }: { name: AiIconName }) {
   const paths: Record<AiIconName, string> = {
@@ -121,6 +121,9 @@ export function Icon({ name }: { name: AiIconName }) {
     doc: "M7 3h8l4 4v14H7zM15 3v4h4M10 12h6M10 16h4",
     close: "m6 6 12 12M6 18 18 6",
     globe: "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18ZM3 12h18M12 3c2.5 2.5 3.5 5.5 3.5 9s-1 6.5-3.5 9c-2.5-2.5-3.5-5.5-3.5-9s1-6.5 3.5-9Z",
+    more: "M5 12a1 1 0 1 0 0-.01M12 12a1 1 0 1 0 0-.01M19 12a1 1 0 1 0 0-.01",
+    grid: "M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z",
+    power: "M18.36 6.64a9 9 0 1 1-12.73 0M12 2v10",
   };
   return <svg width="14" height="14" viewBox="0 0 24 24" fill={name === "star-filled" || name === "stop" ? "currentColor" : "none"} stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={paths[name]} /></svg>;
 }
@@ -490,4 +493,61 @@ export function ChatPermissionControl() {
       <div className="ai-composer-pop-foot"><span>所有模式均受当前账号数据范围约束</span></div>
     </>}
   </ComposerPopover>;
+}
+
+/** Quiet micro progress ring for context usage; shows percentage text only when >= 75%. */
+export function ContextRing({
+  percent,
+  title,
+  onClick,
+  disabled,
+}: {
+  percent: number;
+  title?: string;
+  onClick?: () => void;
+  disabled?: boolean;
+}) {
+  const clamped = Math.max(0, Math.min(100, Math.round(percent)));
+  const high = clamped >= 75;
+  const r = 6.5;
+  const c = 2 * Math.PI * r;
+  const dashOffset = c * (1 - clamped / 100);
+  const label = title ?? `上下文占用约 ${clamped}%`;
+  const inner = <>
+    <svg width="16" height="16" viewBox="0 0 18 18" aria-hidden="true">
+      <circle cx="9" cy="9" r={r} fill="none" stroke="currentColor" strokeOpacity="0.2" strokeWidth="2" />
+      <circle
+        cx="9"
+        cy="9"
+        r={r}
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="2"
+        strokeLinecap="round"
+        strokeDasharray={c}
+        strokeDashoffset={dashOffset}
+        transform="rotate(-90 9 9)"
+      />
+    </svg>
+    {high && <span className="ai-ctx-ring-pct">{clamped}%</span>}
+  </>;
+  if (onClick) {
+    return (
+      <button
+        type="button"
+        className={`ai-ctx-ring-btn${high ? " is-high" : ""}`}
+        title={label}
+        aria-label={label}
+        disabled={disabled}
+        onClick={onClick}
+      >
+        {inner}
+      </button>
+    );
+  }
+  return (
+    <span className={`ai-ctx-ring-btn is-static${high ? " is-high" : ""}`} title={label} aria-label={label}>
+      {inner}
+    </span>
+  );
 }
