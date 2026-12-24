@@ -9,6 +9,9 @@ from django.db import IntegrityError, connection, transaction
 from django.db.models import Count, Sum
 from django.utils import timezone
 
+from sales.auth import Principal
+
+from .brands import resolve_brands
 from .classification import inherited_subcategories
 from .errors import MarketApiError
 from .models import (
@@ -19,6 +22,7 @@ from .models import (
     MarketImportBatch,
     MarketImportFingerprint,
     MarketImportScopeHead,
+    MarketMasterAuditLog,
     MarketMasterIdentity,
     MarketPriceSnapshot,
     MarketRankingEntry,
@@ -27,7 +31,7 @@ from .models import (
 )
 from .revisions import assert_write_authority, bump_revision, canonical_json
 from .serialization import batch_payload
-from .source_selection import single_source_sku_rows
+from .source_selection import SUPERSEDED_CATEGORIES, single_source_sku_rows
 
 
 MAX_ROWS = 5_000
@@ -364,7 +368,8 @@ def _available_price_snapshot_id(row: dict[str, object]) -> str:
 
 
 def _entry_model(
-    row: dict[str, object], batch_id: str, generation: str, *, subcategory: str = "", image_url: str = "",
+    row: dict[str, object], batch_id: str, generation: str, *, subcategory: str = "", brand: str = "",
+    image_url: str = "",
 ) -> MarketRankingEntry:
     """subcategory and image_url only fill what the file leaves blank; the source fields stay as imported."""
     return MarketRankingEntry(
@@ -384,7 +389,7 @@ def _entry_model(
         rank=row["rank"],
         sku_code=row["skuCode"],
         product_name=row["productName"],
-        brand=row["brand"],
+        brand=row["brand"] or brand,
         price_cents=row["priceCents"],
         price_low_cents=row["priceLowCents"],
         price_high_cents=row["priceHighCents"],
@@ -497,6 +502,38 @@ def _current_content_hash(
     return _content_hash(rows, scope)
 
 
+def _sku_gmv_total(sku_code: str) -> int:
+    rows = single_source_sku_rows(MarketRankingEntry.objects.filter(sku_code=sku_code))
+    return int(rows.aggregate(total=Sum("gmv_cents"))["total"] or 0)
+
+
+def refresh_superseded_sku_totals(payload: dict[str, object], principal: Principal) -> dict[str, object]:
+    """Recalculate the stored totals of every product of a replaced category; dryRun is the default."""
+    dry_run = payload.get("dryRun", True)
+    if not set(payload) <= {"action", "dryRun"} or not isinstance(dry_run, bool):
+        raise _error("刷新 SKU 累计参数无效")
+    codes = sorted(set(MarketRankingEntry.objects.filter(
+        category__in=SUPERSEDED_CATEGORIES).order_by().values_list("sku_code", flat=True).distinct()))
+    stored = MarketSkuGmvTotal.objects.in_bulk(codes)
+    before = after = changed = 0
+    for sku_code in codes:
+        old = int(stored[sku_code].gmv_total_cents) if sku_code in stored else 0
+        new = _sku_gmv_total(sku_code)
+        before, after = before + old, after + new
+        if new != old:
+            changed += 1
+            if not dry_run:
+                MarketSkuGmvTotal.objects.update_or_create(sku_code=sku_code, defaults={"gmv_total_cents": new})
+    result = {"dryRun": dry_run, "skus": len(codes), "changed": changed, "beforeCents": before, "afterCents": after}
+    if changed and not dry_run:
+        MarketMasterAuditLog.objects.create(
+            actor_email=principal.email.lower(), actor_role=principal.role, action="refresh_superseded_sku_totals",
+            entity_type="market_sku_gmv_totals", entity_id="|".join(SUPERSEDED_CATEGORIES), after_json=result,
+        )
+        bump_revision({"kind": "refresh_sku_totals", "changed": changed})
+    return result
+
+
 def _refresh_derived(
     rows: list[dict[str, object]],
     batch_id: str,
@@ -541,11 +578,7 @@ def _refresh_derived(
     for sku_code in (removed_sku_codes or set()) | {
         str(row["skuCode"]) for row in rows
     }:
-        total = (
-            single_source_sku_rows(MarketRankingEntry.objects.filter(sku_code=sku_code))
-            .aggregate(total=Sum("gmv_cents"))["total"]
-            or 0
-        )
+        total = _sku_gmv_total(sku_code)
         if total:
             MarketSkuGmvTotal.objects.update_or_create(
                 sku_code=sku_code, defaults={"gmv_total_cents": total}
@@ -853,6 +886,11 @@ def import_market_payload(payload: object, actor_email: str) -> dict[str, object
                 (str(row["category"]), str(row["scope"]), str(row["rankingDimension"]), str(row["skuCode"]))
                 for row in rows if not row["subcategory"]
             })
+            brands = resolve_brands({
+                (str(row["category"]), str(row["scope"]), str(row["rankingDimension"]), str(row["skuCode"])):
+                (str(row["productName"]), str(row["operationMode"]))
+                for row in rows if not row["brand"]
+            })
             kept_images: dict[str, str] = {}
             existing_count = 0
             removed_identities: set[tuple[str, str, str, str]] = set()
@@ -911,6 +949,8 @@ def import_market_payload(payload: object, actor_email: str) -> dict[str, object
                     row, batch_id, generation,
                     subcategory=inherited.get(
                         (str(row["category"]), str(row["scope"]), str(row["rankingDimension"]), str(row["skuCode"])), ""),
+                    brand=brands.get(
+                        (str(row["category"]), str(row["scope"]), str(row["rankingDimension"]), str(row["skuCode"])), ("", ""))[0],
                     image_url=kept_images.get(str(row["naturalKey"]), ""),
                 ) for row in rows], batch_size=500
             )

@@ -10,6 +10,7 @@ import { MARKET_MAINTENANCE_HEADER, MARKET_MAINTENANCE_PATH } from "../lib/marke
  * One-off market maintenance through the administrator API. Without --apply it only previews.
  *   backfill --start 2026-09-01 --end 2026-12-31 [--apply]   fill blank subcategories from the SKU's confirmed value
  *   backfill --revert <auditId>                              undo one written page (ids are in the receipt)
+ *   totals [--apply]                                       recalculate stored SKU totals of a replaced category
  *   dedupe --category <三级类目> [--category …] [--apply]     hide repeated pending reviews, keep one per SKU, month and image
  *   dedupe --category <三级类目> --restore <runId>            bring hidden reviews back
  *   prompts [--category …] [--apply]                         add missing subcategories, then save and activate the reviewed prompts
@@ -86,6 +87,8 @@ export async function runMarketReviewMaintenance(argv: readonly string[], reques
     for (let afterId: unknown = 0; afterId !== null;) {
       afterId = (await call({ action: "backfill_ranking_subcategories", startDate: one("--start"), endDate: one("--end"), dryRun, afterId })).nextAfterId;
     }
+  } else if (mode === "totals") {
+    await call({ action: "refresh_superseded_sku_totals", dryRun });
   } else if (mode === "dedupe" && all("--category").length) {
     for (const category of all("--category")) {
       let runId = one("--restore");

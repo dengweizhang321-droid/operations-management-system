@@ -20,6 +20,9 @@ from .models import MarketRankingEntry
 
 ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 YEAR_MONTH_RE = re.compile(r"^\d{4}-\d{2}$")
+# Replaced category -> the categories that list its products now. Its month boards of
+# January to June 2026 repeat products that the daily boards of these two also hold.
+SUPERSEDED_CATEGORIES = {"商用净饮水设备": ("商用净水设备", "商用开水器蒸气奶泡机")}
 
 
 def month_expected_days(year_month: str) -> int:
@@ -96,6 +99,23 @@ def select_monthly_source(
     }
 
 
+def _without_superseded(rows: list[MarketRankingEntry]) -> list[MarketRankingEntry]:
+    """Count a product once per month: its current category wins over the replaced one.
+
+    Only rows added up together are compared, so the replaced category alone is unchanged.
+    """
+    if not any(row.category in SUPERSEDED_CATEGORIES for row in rows):
+        return rows
+    present = {(row.category, row.scope, row.ranking_dimension, row.sku_code, row.period_end[:7]) for row in rows}
+    return [
+        row for row in rows
+        if not any(
+            (category, row.scope, row.ranking_dimension, row.sku_code, row.period_end[:7]) in present
+            for category in SUPERSEDED_CATEGORIES.get(row.category, ())
+        )
+    ]
+
+
 def single_source_rows(
     rows: Sequence[MarketRankingEntry],
     *,
@@ -122,7 +142,7 @@ def single_source_rows(
         for category, scope, dimension, period_end in boards.filter(whole_months).values_list(*columns).distinct()
     }
     if not monthly:
-        return list(rows)
+        return _without_superseded(list(rows))
 
     daily_in_month = Q()
     for month in {key[3] for key in monthly}:
@@ -157,7 +177,7 @@ def single_source_rows(
         if daily_wins is False and is_daily_period(row.period_start, row.period_end):
             continue
         kept.append(row)
-    return kept
+    return _without_superseded(kept)
 
 
 def _month_spans(queryset: QuerySet) -> list[tuple[str, str, str, str, str]]:
@@ -189,6 +209,13 @@ def single_source_sku_rows(queryset: QuerySet) -> QuerySet:
     """
     drop = Q()
     for span in _month_spans(queryset.exclude(period_start=F("period_end"))):
+        current = SUPERSEDED_CATEGORIES.get(span[0])
+        if current and queryset.filter(
+            category__in=current, scope=span[1], ranking_dimension=span[2],
+            period_end__gte=span[3], period_end__lte=span[4],
+        ).exists():
+            drop |= _month_row(span)
+            continue
         daily = _daily_rows_in_span(queryset, span)
         days = daily.order_by().values("period_end").distinct().count()
         if select_monthly_source(days, month_expected_days(span[3][:7]), True)["source"] == "daily_sum":

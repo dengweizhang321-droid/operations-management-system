@@ -10,6 +10,7 @@ export function isMarketMaintenanceRequest(headers: Headers) {
 const domains: Readonly<Record<string, "master" | "annotations" | "trial">> = {
   backfill_ranking_subcategories: "master",
   revert_subcategory_backfill: "master",
+  refresh_superseded_sku_totals: "master",
   hide_duplicate_reviews: "annotations",
   restore_hidden_reviews: "annotations",
   save_subcategory_settings: "master",

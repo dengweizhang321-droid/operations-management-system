@@ -13,6 +13,7 @@ from django.utils import timezone
 
 from sales.auth import Principal
 
+from .brands import fill_missing_brands, match_policy
 from .classification import backfill_ranking_subcategories, revert_subcategory_backfill
 from .errors import MarketApiError
 from .models import (
@@ -42,6 +43,7 @@ from .models import (
 from .query import FORMAL_OFFICIAL_PRICE_TYPES, _price_band, _price_band_versions, item_trend
 from .revisions import bump_revision, canonical_json, iso
 from .serialization import batch_payload
+from .import_service import refresh_superseded_sku_totals
 from .source_selection import single_source_sku_rows
 from .system_kpis import system_kpis
 from .master_query import identity as _master_identity, master_page, page_context
@@ -463,7 +465,7 @@ def brand_seed_workspace(params: dict[str, object]) -> dict[str, object]:
     if q:
         unknown_query = unknown_query.filter(Q(sku_code__icontains=q) | Q(product_name__icontains=q))
     total = unknown_query.count()
-    unknown = [_master_item(row) for row in unknown_query.order_by("-period_end", "id")[(page - 1) * page_size : page * page_size]]
+    unknown = [{**_master_item(row), "matchPolicy": match_policy(row.scope, row.operation_mode)} for row in unknown_query.order_by("-period_end", "id")[(page - 1) * page_size : page * page_size]]
     return {
         "dictionary": {
             "items": seed_items,
@@ -1206,6 +1208,8 @@ def execute_master_command(payload: dict[str, object], principal: Principal) -> 
         return _update_sku_master(payload, principal)
     if action == "backfill_ranking_subcategories":
         return backfill_ranking_subcategories(payload, principal)
+    if action == "refresh_superseded_sku_totals":
+        return refresh_superseded_sku_totals(payload, principal)
     if action == "revert_subcategory_backfill":
         return revert_subcategory_backfill(payload, principal)
     if action == "confirm_brand":
@@ -1267,21 +1271,7 @@ def execute_master_command(payload: dict[str, object], principal: Principal) -> 
         bump_revision({"kind": "brand_seed", "id": saved.id})
         return {"seed": {"id": saved.id, "canonicalBrand": canonical, "seedText": seed}, "appliedRows": 0}
     if action == "match_brand_seeds":
-        category = _text(payload.get("category", ""), "category", 200)
-        changed = 0
-        seeds = list(MarketBrandSeed.objects.filter(status="enabled").order_by("-updated_at"))
-        rows = MarketRankingEntry.objects.filter(brand="")
-        if category:
-            rows = rows.filter(category=category)
-        for row in rows.iterator(chunk_size=500):
-            normalized_title = re.sub(r"\s+", "", row.product_name).casefold()
-            match = next((seed for seed in seeds if seed.normalized_seed and seed.normalized_seed in normalized_title), None)
-            if match:
-                changed += MarketRankingEntry.objects.filter(category=row.category, scope=row.scope, ranking_dimension=row.ranking_dimension, sku_code=row.sku_code).update(brand=match.canonical_brand, updated_at=timezone.now())
-        _audit(principal, "match_market_brand_seeds", "market_ranking_entries", category or "*", {}, {"changed": changed})
-        if changed:
-            bump_revision({"kind": "match_brand_seeds", "category": category, "changed": changed})
-        return {"matched": changed}
+        return fill_missing_brands(payload, principal)
     if action == "refresh_brand_seeds":
         discovered = 0
         for brand in MarketRankingEntry.objects.exclude(brand="").values_list("brand", flat=True).distinct():
