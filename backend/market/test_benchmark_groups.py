@@ -465,3 +465,42 @@ class BenchmarkGroupsTests(TestCase):
         detail = benchmarks.get_benchmark_group(grp.id)["item"]
         self.assertEqual(detail["latestPeriod"], {"start": "2026-12-20", "end": "2026-12-20"})
         self.assertEqual(detail["members"][0]["rank"], 3)
+
+        # Verify GET /api/market/benchmark-groups honors optional asOfDate and rejects invalid dates
+        MarketRankingEntry.objects.create(
+            natural_key="blank-pb-2",
+            source_row_number=1,
+            period_start="2026-12-22",
+            period_end="2026-12-22",
+            category="商用开水器",
+            scope="pop",
+            price_band_filter="",
+            ranking_dimension="SKU",
+            sku_code="SKU-BLANK-PB",
+            rank=1,
+            gmv_cents=400000,
+            last_import_batch_id="b-blank-2",
+        )
+        as_of_url = f"{URL}?groupId={grp.id}&asOfDate=2026-12-20"
+        as_of_resp = self.client.get(
+            as_of_url,
+            headers=signed_headers(as_of_url, method="GET", role="viewer", request_id="bg-asof-1"),
+        )
+        self.assertEqual(as_of_resp.status_code, 200, as_of_resp.content)
+        self.assertEqual(as_of_resp.json()["item"]["latestPeriod"], {"start": "2026-12-20", "end": "2026-12-20"})
+        self.assertEqual(as_of_resp.json()["item"]["members"][0]["rank"], 3)
+
+        sent_asof_url = f"{URL}?action=sentinel&asOfDate=2026-12-20"
+        sent_asof_resp = self.client.get(
+            sent_asof_url,
+            headers=signed_headers(sent_asof_url, method="GET", role="viewer", request_id="bg-asof-sent-1"),
+        )
+        self.assertEqual(sent_asof_resp.status_code, 200, sent_asof_resp.content)
+        self.assertEqual(sent_asof_resp.json()["asOfDate"], "2026-12-20")
+
+        bad_asof_url = f"{URL}?groupId={grp.id}&asOfDate=2026-02-30"
+        bad_asof_resp = self.client.get(
+            bad_asof_url,
+            headers=signed_headers(bad_asof_url, method="GET", role="viewer", request_id="bg-asof-bad-1"),
+        )
+        self.assertEqual(bad_asof_resp.status_code, 400)

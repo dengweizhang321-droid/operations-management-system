@@ -277,3 +277,48 @@ class ErpProductCostHistoryTests(TestCase):
         self.assertEqual(admin_resp.status_code, 201, admin_resp.content)
         self.assertEqual(admin_resp.json()["createdCount"], 1)
         self.assertEqual(get_effective_cost("ZG-AUTO-1", "2026-12-20").unit_cost_cents, 16_200)  # type: ignore[union-attr]
+
+        # GET /api/erp-reference/cost-history (short read path alongside /cost-history/lookup)
+        short_get_url = "/api/erp-reference/cost-history?productCode=ZG-AUTO-1&targetDate=2026-12-20&includeHistory=1"
+        short_get_resp = self.client.get(
+            short_get_url,
+            headers=signed_headers(short_get_url, method="GET", role="viewer", request_id="ch-short-get-1"),
+        )
+        self.assertEqual(short_get_resp.status_code, 200, short_get_resp.content)
+        short_data = short_get_resp.json()
+        self.assertEqual(short_data["matchedCount"], 1)
+        self.assertEqual(short_data["item"]["unitCostCents"], 16_200)
+        self.assertEqual(len(short_data["history"]["ZG-AUTO-1"]), 2)
+
+        # PUT /api/erp-reference/cost-history updates existing version cleanly
+        put_body = json.dumps(
+            {
+                "productCode": "ZG-AUTO-1",
+                "effectiveFrom": "2026-12-20",
+                "unitCostCents": 16_800,
+                "sourceRef": "put-update-20261220",
+            },
+            separators=(",", ":"),
+        ).encode("utf-8")
+        put_resp = self.client.put(
+            "/api/erp-reference/cost-history",
+            data=put_body,
+            content_type="application/json",
+            headers=signed_headers(
+                "/api/erp-reference/cost-history",
+                method="PUT",
+                body=put_body,
+                role="admin",
+                request_id="ch-put-ok",
+            ),
+        )
+        self.assertEqual(put_resp.status_code, 200, put_resp.content)
+        self.assertEqual(put_resp.json()["updatedCount"], 1)
+        self.assertEqual(get_effective_cost("ZG-AUTO-1", "2026-12-20").unit_cost_cents, 16_800)  # type: ignore[union-attr]
+
+        # Verify read_patterns explicitly includes both cost-history and cost-history/lookup
+        from erp_reference import urls as erp_urls
+
+        read_routes = {str(p.pattern) for p in erp_urls.read_patterns}
+        self.assertIn("cost-history", read_routes)
+        self.assertIn("cost-history/lookup", read_routes)

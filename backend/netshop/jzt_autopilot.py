@@ -672,6 +672,30 @@ def run_daily_patrol(
     }
 
 
+JZT_ADMIN_RISK_CONTROL_KEYS = frozenset(
+    {
+        "roiFuseThreshold",
+        "roiFuseWindowDays",
+        "maxTotalDayBudgetCents",
+        "targetMarginBps",
+        "enabled",
+    }
+)
+
+
+def requires_admin_for_jzt_config(payload: Mapping[str, object]) -> bool:
+    """Return True if the JZT config payload modifies risk controls or disables dryRun."""
+    if not isinstance(payload, Mapping):
+        return False
+    if any(key in payload and payload.get(key) is not None for key in JZT_ADMIN_RISK_CONTROL_KEYS):
+        return True
+    if "dryRun" in payload and payload.get("dryRun") is False:
+        return True
+    if "dry_run" in payload and payload.get("dry_run") is False:
+        return True
+    return False
+
+
 def upsert_jzt_config(
     payload: Mapping[str, object],
     actor_email: str,
@@ -706,6 +730,12 @@ def upsert_jzt_config(
         raise NetshopApiError("京准通配置包含未知字段", code="invalid_request", status=400)
     if "fused" in payload:
         raise NetshopApiError("解除熔断必须调用 reset_fuse 由超级管理员执行", code="invalid_request", status=400)
+    if requires_admin_for_jzt_config(payload) and (role != "admin" or scope is not None):
+        raise NetshopApiError(
+            "修改京准通风控参数（enabled、dryRun=False、熔断阈值/窗口、日预算上限或目标毛利率）仅限无数据范围限制的管理员（admin）执行",
+            code="access_denied",
+            status=403,
+        )
 
     now = now or timezone.now()
     reg = _jd_store_registry()
@@ -724,12 +754,22 @@ def upsert_jzt_config(
         if not raw_shops:
             raw_shops = [sname for sname, _sid in active_jzt_promotion_stores()]
 
-    enabled_val = payload.get("enabled", True)
-    if not isinstance(enabled_val, bool):
-        raise NetshopApiError("enabled 必须是布尔值", code="invalid_request", status=400)
-    dry_run_raw = payload.get("dryRun") if "dryRun" in payload else payload.get("dry_run", True)
-    if not isinstance(dry_run_raw, bool):
-        raise NetshopApiError("dryRun 必须是布尔值", code="invalid_request", status=400)
+    has_enabled = "enabled" in payload and payload["enabled"] is not None
+    enabled_val: bool | None = None
+    if has_enabled:
+        if not isinstance(payload["enabled"], bool):
+            raise NetshopApiError("enabled 必须是布尔值", code="invalid_request", status=400)
+        enabled_val = payload["enabled"]
+    has_dry_run = (
+        ("dryRun" in payload and payload["dryRun"] is not None)
+        or ("dry_run" in payload and payload["dry_run"] is not None)
+    )
+    dry_run_raw: bool | None = None
+    if has_dry_run:
+        raw_dr = payload["dryRun"] if ("dryRun" in payload and payload["dryRun"] is not None) else payload.get("dry_run")
+        if not isinstance(raw_dr, bool):
+            raise NetshopApiError("dryRun 必须是布尔值", code="invalid_request", status=400)
+        dry_run_raw = raw_dr
 
     updated_items: list[dict[str, object]] = []
     with transaction.atomic():
@@ -740,7 +780,8 @@ def upsert_jzt_config(
             if not canonical_shop or len(canonical_shop) > 100:
                 raise NetshopApiError("shopName 无效", code="invalid_request", status=400)
             reg_info = reg.get(canonical_shop)
-            if enabled_val and reg_info and str(reg_info.get("promotionStatus") or "") == "not_applicable":
+            default_enabled = enabled_val if enabled_val is not None else (role == "admin")
+            if (enabled_val is True or (enabled_val is None and default_enabled)) and reg_info and str(reg_info.get("promotionStatus") or "") == "not_applicable":
                 raise NetshopApiError(
                     f"店铺 {canonical_shop} 当前未开通或未委托京准通计划（not_applicable），不启用巡检",
                     code="not_applicable",
@@ -758,10 +799,10 @@ def upsert_jzt_config(
                     "account_id": account_id,
                     "dry_run": True,
                     "shadow_started_at": now,
-                    "enabled": enabled_val,
+                    "enabled": default_enabled,
                 },
             )
-            if not dry_run_raw:
+            if dry_run_raw is False:
                 # Enforce 7 distinct ready shadow days before allowing dry_run=False
                 _runs, ready_dates = _qualified_shadow_dates(cfg)
                 elapsed = (
@@ -782,8 +823,10 @@ def upsert_jzt_config(
                     )
             if account_id:
                 cfg.account_id = account_id
-            cfg.enabled = enabled_val
-            cfg.dry_run = dry_run_raw
+            if enabled_val is not None:
+                cfg.enabled = enabled_val
+            if dry_run_raw is not None:
+                cfg.dry_run = dry_run_raw
             if cfg.dry_run and cfg.shadow_started_at is None:
                 cfg.shadow_started_at = now
             if payload.get("roiFuseWindowDays") is not None:

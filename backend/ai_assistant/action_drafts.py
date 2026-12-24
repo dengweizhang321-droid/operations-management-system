@@ -513,9 +513,15 @@ def _authorize_draft_actor(
         authorize_owner(row, principal)
         return
 
-    # Allow another authorized unscoped actor in the same approved DingTalk group
-    # to confirm/reject a DingTalk-sourced draft (e.g. scheduled task created by admin).
-    if row.source_channel != "dingtalk" or getattr(principal, "scope", None) is not None:
+    # Only allow another authorized unscoped actor in the SAME approved DingTalk group
+    # to confirm/reject a DingTalk-sourced draft explicitly bound to that group
+    # (Web calls with empty conversation_type/conversation_id and 1:1 DMs ALWAYS require owner).
+    if (
+        row.source_channel != "dingtalk"
+        or getattr(principal, "scope", None) is not None
+        or conversation_type != "2"
+        or not conversation_id
+    ):
         authorize_owner(row, principal)
         return
     if row.action_kind in UNSCOPED_OPERATOR_OR_ADMIN_KINDS:
@@ -525,24 +531,40 @@ def _authorize_draft_actor(
         if getattr(principal, "role", None) != "admin":
             raise AiError(f"仅无数据范围限制的超级管理员可{action_label}", "forbidden", 403)
 
-    if conversation_type and conversation_type != "2":
-        raise AiError("定时任务或他人发起的群草稿仅允许在原钉钉群内确认或取消", "access_denied", 403)
-    if conversation_id and config_reader is not None:
-        cfg = config_reader()
-        allowed_group_ids = {g["id"] for g in (cfg.get("groups") or []) if isinstance(g, dict) and g.get("id")}
-        if conversation_id not in allowed_group_ids:
-            raise AiError("当前钉钉群未获批准，无法确认或取消草稿", "access_denied", 403)
-    if conversation_id:
-        from . import models as ai_models
+    reader = config_reader or _default_dingtalk_config_reader()
+    cfg = reader()
+    allowed_group_ids = {g["id"] for g in (cfg.get("groups") or []) if isinstance(g, dict) and g.get("id")}
+    if conversation_id not in allowed_group_ids:
+        raise AiError("当前钉钉群未获批准，无法确认或取消草稿", "access_denied", 403)
 
-        sched_run = (
-            ai_models.AiDingTalkScheduleRun.objects.select_related("schedule")
-            .filter(schedule__target_type="group", facts_json__contains=row.id)
-            .order_by("-created_at")
-            .first()
-        )
-        if sched_run is not None and sched_run.schedule.target_id != conversation_id:
+    from . import models as ai_models
+
+    sched_run = (
+        ai_models.AiDingTalkScheduleRun.objects.select_related("schedule")
+        .filter(schedule__target_type="group", facts_json__contains=row.id)
+        .order_by("-created_at")
+        .first()
+    )
+    if sched_run is not None:
+        if sched_run.schedule.target_id != conversation_id:
             raise AiError("该确认码归属其他钉钉群定时任务，禁止跨群确认或取消", "access_denied", 403)
+        return
+
+    try:
+        payload_obj = json.loads(row.payload_json or "{}")
+    except ValueError:
+        payload_obj = {}
+    source_conv_id = (
+        str(payload_obj.get("sourceConversationId") or payload_obj.get("source_conversation_id") or "").strip()
+        if isinstance(payload_obj, dict)
+        else ""
+    )
+    if source_conv_id:
+        if source_conv_id != conversation_id:
+            raise AiError("该确认码归属其他钉钉群，禁止跨群确认或取消", "access_denied", 403)
+        return
+
+    raise AiError("他人发起的非群定时任务草稿仅允许发起人本人确认或取消", "access_denied", 403)
 
 
 def _extract_reconciliation_deliveries(
@@ -724,10 +746,18 @@ def confirm_and_execute(
     if digest({"actionKind": row.action_kind, "title": row.title, "payload": payload}) != row.payload_digest:
         raise AiError("草稿载荷完整性校验失败，请重新生成后再确认", "digest_mismatch", 409)
 
+    updated = AiConfirmedActionDraft.objects.filter(
+        id=row.id,
+        status="draft",
+    ).update(status="confirmed", confirmed_at=now, updated_at=now)
+    if updated != 1:
+        row.refresh_from_db()
+        if row.status == "executed":
+            return {"item": draft_record(row), "replayed": True}
+        raise AiError("草稿正在执行或状态已变更，禁止重复确认", "conflict", 409)
     row.status = "confirmed"
     row.confirmed_at = now
     row.updated_at = now
-    row.save(update_fields=["status", "confirmed_at", "updated_at"])
 
     delivery_attachment = None
     delivery_attachments: list[dict[str, Any]] = []
@@ -784,7 +814,7 @@ def _lookup_by_confirm_code(
     can_lookup_group = (
         getattr(principal, "scope", None) is None
         and getattr(principal, "role", None) in {"operator", "admin"}
-        and conversation_type != "1"
+        and conversation_type == "2"
     )
     if can_lookup_group:
         group_active = (
@@ -861,12 +891,20 @@ def reject_draft(
         conversation_id=conversation_id,
         config_reader=config_reader,
     )
-    if row.status == "executed":
-        raise AiError("已执行的草稿不可拒绝", "conflict", 409)
+    reason = text(body.get("reason", ""), "reason", 300, empty=True)
+    now = timezone.now()
+    updated = AiConfirmedActionDraft.objects.filter(
+        id=row.id,
+        status="draft",
+    ).update(status="rejected", error_message=reason, updated_at=now)
+    if updated != 1:
+        row.refresh_from_db()
+        if row.status == "executed":
+            raise AiError("已执行的草稿不可拒绝", "conflict", 409)
+        raise AiError(f"当前状态 {row.status} 不允许拒绝或取消草稿", "conflict", 409)
     row.status = "rejected"
-    row.error_message = text(body.get("reason", ""), "reason", 300, empty=True)
-    row.updated_at = timezone.now()
-    row.save(update_fields=["status", "error_message", "updated_at"])
+    row.error_message = reason
+    row.updated_at = now
     return {"item": draft_record(row)}
 
 

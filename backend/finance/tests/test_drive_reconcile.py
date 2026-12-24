@@ -907,3 +907,123 @@ class FinanceDriveIngestAndReconcileTests(TestCase):
         # 10,200,000 - 300,000 (kingdee rebate) - 400,000 (return) == 9,500,000 (reported net) -> diff 0
         self.assertEqual(pop_row["diffCents"], 0)
         self.assertEqual(pop_row["status"], "匹配")
+
+    def test_to_cents_yuan_conversion_nan_inf_rejection_and_sheet_xml_escaping(self) -> None:
+        from decimal import Decimal
+        import xml.etree.ElementTree as ET
+        import zipfile
+        from finance.reconcile_service import _to_cents
+
+        # Direct unit checks for int/float/Decimal/str/bool/NaN/Inf
+        self.assertEqual(_to_cents(1000, field_name="shippedYuan"), 100_000)
+        self.assertEqual(_to_cents(123.45, field_name="shippedYuan"), 12_345)
+        self.assertEqual(_to_cents(0.005, field_name="shippedYuan"), 1)
+        self.assertEqual(_to_cents(-12.345, field_name="shippedYuan"), -1235)
+        self.assertEqual(_to_cents(Decimal("99.995"), field_name="shippedYuan"), 10_000)
+        self.assertEqual(_to_cents("1,234.56", field_name="shippedYuan"), 123_456)
+
+        for bad_val in (float("nan"), float("inf"), float("-inf"), Decimal("NaN"), Decimal("Infinity"), True, False):
+            with self.subTest(bad_val=bad_val):
+                with self.assertRaises(FinanceApiError):
+                    _to_cents(bad_val, field_name="shippedYuan")
+
+        # Integration through generate_finance_vs_erp_diff_workbook with yuan fields (int & float)
+        diff_wb = generate_finance_vs_erp_diff_workbook(
+            ["2026-08"],
+            erp_shop_rows=[
+                {
+                    "month": "2026-08",
+                    "platform": "京东",
+                    "shopName": "整数元测试店",
+                    "shippedYuan": 1000,
+                    "exchangeYuan": 50,
+                    "singleReturnYuan": 25,
+                },
+                {
+                    "month": "2026-08",
+                    "platform": "京东",
+                    "shopName": "浮点元测试店",
+                    "shippedYuan": 123.45,
+                    "exchangeYuan": 10.05,
+                    "singleReturnYuan": 3.45,
+                },
+            ],
+        )
+        rows_by_shop = {r["shopName"]: r for r in diff_wb["rows"]}
+        self.assertEqual(rows_by_shop["整数元测试店"]["shippedAmountCents"], 100_000)
+        self.assertEqual(rows_by_shop["整数元测试店"]["exchangeAmountCents"], 5_000)
+        self.assertEqual(rows_by_shop["整数元测试店"]["singleReturnCents"], 2_500)
+        self.assertEqual(rows_by_shop["整数元测试店"]["erpComputedNetCents"], 97_500)
+
+        self.assertEqual(rows_by_shop["浮点元测试店"]["shippedAmountCents"], 12_345)
+        self.assertEqual(rows_by_shop["浮点元测试店"]["exchangeAmountCents"], 1_005)
+        self.assertEqual(rows_by_shop["浮点元测试店"]["singleReturnCents"], 345)
+        self.assertEqual(rows_by_shop["浮点元测试店"]["erpComputedNetCents"], 12_000)
+
+        # NaN/Inf in erp_shop_rows must be rejected
+        for bad_float in (float("nan"), float("inf")):
+            with self.assertRaises(FinanceApiError):
+                generate_finance_vs_erp_diff_workbook(
+                    ["2026-08"],
+                    erp_shop_rows=[
+                        {
+                            "month": "2026-08",
+                            "platform": "京东",
+                            "shopName": "异常浮点店",
+                            "shippedYuan": bad_float,
+                        }
+                    ],
+                )
+
+        # Sheet name containing double quotes must sanitize cleanly and produce valid XML
+        xlsx_bytes = build_xlsx_workbook([('测试"引号"&<表>', [["列1", "列2"], ["值1", 123]])])
+        with zipfile.ZipFile(io.BytesIO(xlsx_bytes)) as zf:
+            wb_xml = zf.read("xl/workbook.xml")
+            ET.fromstring(wb_xml)
+        parsed = _read_xlsx_sheets(xlsx_bytes)
+        self.assertEqual(len(parsed), 1)
+        self.assertNotIn('"', parsed[0]["name"])
+        self.assertEqual(parsed[0]["rows"][1], ["值1", 123])
+
+    def test_selfop_reconcile_maps_english_bill_type_codes_to_seven_chinese_rows(self) -> None:
+        from finance.reconcile_service import BILL_TYPE_CODE_TO_LABEL
+
+        english_codes = [
+            "transport_transfer_small",
+            "transport_transfer_large",
+            "tc_value_added_small",
+            "transport_delivery_large",
+            "transport_spare",
+            "storage_spare",
+            "pickup_delivery",
+        ]
+        # Half with billTypeLabel (real DB shape), half with English billType code only
+        bill_rows = []
+        for idx, code in enumerate(english_codes, 1):
+            row = {
+                "billType": code,
+                "shopName": "京东自营",
+                "bizDate": "2026-08-12",
+                "deductionMonth": "2026-08",
+                "feeId": f"ENG-FEE-{idx}",
+                "originalAmountCents": -1_000 * idx,
+                "discountAmountCents": 100 * idx,
+                "adjustAmountCents": 0,
+                "settleAmountCents": -900 * idx,
+            }
+            if idx % 2 == 1:
+                row["billTypeLabel"] = BILL_TYPE_CODE_TO_LABEL[code]
+            bill_rows.append(row)
+
+        wb = generate_selfop_rebate_reconciliation_workbook(
+            selfop_recon_rows=[],
+            logistics_bill_rows=bill_rows,
+        )
+        # Exactly the 7 standard Chinese rows — no zeroed-out labels and no stray English code rows
+        self.assertEqual([r["billType"] for r in wb["logisticsByType"]], list(SEVEN_LOGISTICS_BILL_TYPES))
+        for idx, rec in enumerate(wb["logisticsByType"], 1):
+            self.assertEqual(rec["count"], 1, rec)
+            self.assertEqual(rec["originalCents"], -1_000 * idx)
+            self.assertEqual(rec["discountCents"], 100 * idx)
+            self.assertEqual(rec["settleCents"], -900 * idx)
+        self.assertEqual(wb["summary"][0]["logisticsSettleCents"], -900 * 28)

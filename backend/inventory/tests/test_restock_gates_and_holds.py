@@ -1159,3 +1159,99 @@ class SummaryAndDispatchConfirmTests(TestCase):
                 "admin@example.test",
             )
         self.assertEqual(ctx.exception.status, 409)
+
+    def test_resolve_selfop_profiles_uses_import_batch_without_touching_scope_head_table(self) -> None:
+        from django.db import connection
+        from inventory.jd_logistics_models import JdLogisticsProductMapping
+        from inventory.models import InventoryStockLine
+
+        older_batch = InventoryImportBatch.objects.create(
+            id="stock-batch-old",
+            dataset="stock",
+            source="test",
+            file_name="old.xlsx",
+            file_size_bytes=100,
+            file_hash="a" * 64,
+            raw_file_hash="b" * 64,
+            content_hash="c" * 64,
+            scope_key="stock-scope",
+            sheet_name="库存",
+            snapshot_date=self.today - timedelta(days=2),
+            status="completed",
+            completed_at=timezone.now() - timedelta(days=2),
+        )
+        newer_batch = InventoryImportBatch.objects.create(
+            id="stock-batch-new",
+            dataset="stock",
+            source="test",
+            file_name="new.xlsx",
+            file_size_bytes=100,
+            file_hash="d" * 64,
+            raw_file_hash="e" * 64,
+            content_hash="f" * 64,
+            scope_key="stock-scope",
+            sheet_name="库存",
+            snapshot_date=self.today,
+            status="completed",
+            completed_at=timezone.now(),
+        )
+        InventoryStockLine.objects.create(
+            batch_id=older_batch.id,
+            row_key="old-r1",
+            source_row_number=1,
+            snapshot_date=self.today - timedelta(days=2),
+            warehouse="广东仓",
+            warehouse_type="owned",
+            product_code="ERP-BATCH-1",
+            product_name="旧批次名称",
+            brand="特睿思",
+            category="净水设备",
+            supplier="旧工厂",
+            available_quantity=5,
+        )
+        InventoryStockLine.objects.create(
+            batch_id=newer_batch.id,
+            row_key="new-r1",
+            source_row_number=1,
+            snapshot_date=self.today,
+            warehouse="广东仓",
+            warehouse_type="owned",
+            product_code="ERP-BATCH-1",
+            product_name="新批次商用净水机",
+            brand="特睿思",
+            category="净水设备",
+            supplier="最新工厂",
+            available_quantity=10,
+        )
+        dept, _ = JdLogisticsDepartment.objects.get_or_create(
+            id="selfop_batch_test",
+            defaults={
+                "name": "志高商用自营",
+                "business_unit_code": "selfop_batch_test",
+                "updated_by": "admin@example.test",
+            },
+        )
+        JdLogisticsProductMapping.objects.create(
+            id="map-batch-1",
+            department=dept,
+            goods_code="10004321",
+            erp_goods_code="ERP-BATCH-1",
+            status="confirmed",
+            updated_by="admin@example.test",
+        )
+
+        scope_head_sqls: list[str] = []
+
+        def forbid_scope_head(execute, sql, params, many, context):
+            if "inventory_import_scope_heads" in sql.lower():
+                scope_head_sqls.append(sql)
+            return execute(sql, params, many, context)
+
+        with connection.execute_wrapper(forbid_scope_head):
+            profiles = selfop_restock_gates.resolve_selfop_sku_master_profiles(["10004321"])
+
+        self.assertEqual(scope_head_sqls, [])
+        self.assertTrue(profiles["10004321"]["erpMapped"])
+        self.assertEqual(profiles["10004321"]["productCode"], "ERP-BATCH-1")
+        self.assertEqual(profiles["10004321"]["supplier"], "最新工厂")
+        self.assertEqual(profiles["10004321"]["productName"], "新批次商用净水机")

@@ -811,13 +811,13 @@ export async function createInventoryGatewayAuthHeaders(
 ): Promise<Headers> {
   const method = input.method.toUpperCase();
   if (
-    !["GET", "POST", "PUT", "PATCH"].includes(method)
+    !["GET", "POST", "PUT", "PATCH", "DELETE"].includes(method)
     || !input.path.startsWith("/api/inventory/")
   ) {
     throw inventoryConfigurationUnavailable();
   }
   const bodySha256 = input.bodySha256?.trim().toLowerCase()
-    ?? (method === "GET" ? EMPTY_SHA256 : "");
+    ?? (method === "GET" || method === "DELETE" ? EMPTY_SHA256 : "");
   if (!/^[a-f0-9]{64}$/.test(bodySha256)) throw inventoryConfigurationUnavailable();
   if (!Number.isSafeInteger(input.timestamp) || input.timestamp <= 0) {
     throw inventoryConfigurationUnavailable();

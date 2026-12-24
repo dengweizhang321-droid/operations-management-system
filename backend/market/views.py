@@ -536,19 +536,26 @@ def benchmark_groups(request: HttpRequest) -> JsonResponse:
             action = (request.GET.get("action") or "").strip()
             raw_group_id = (request.GET.get("groupId") or "").strip()
             export_kind = (request.GET.get("export") or "").strip().lower()
+            as_of_date = (request.GET.get("asOfDate") or "").strip() or None
             if action == "sentinel":
-                payload, revision = _consistent_read(lambda: run_benchmark_anomaly_sentinel())
+                payload, revision = _consistent_read(lambda: run_benchmark_anomaly_sentinel(as_of_date=as_of_date))
                 return _json(payload, revision=revision)
             if raw_group_id:
                 group_id = _parse_group_id(raw_group_id)
                 if export_kind == "xlsx":
-                    payload, revision = _consistent_read(lambda: export_benchmark_group_xlsx(group_id))
+                    payload, revision = _consistent_read(
+                        lambda: export_benchmark_group_xlsx(group_id, as_of_date=as_of_date)
+                    )
                     return _json(payload, revision=revision)
-                payload, revision = _consistent_read(lambda: get_benchmark_group(group_id))
+                payload, revision = _consistent_read(
+                    lambda: get_benchmark_group(group_id, as_of_date=as_of_date)
+                )
                 return _json(payload, revision=revision)
             category = (request.GET.get("category") or "").strip()
             scope = (request.GET.get("scope") or "").strip()
-            payload, revision = _consistent_read(lambda: list_benchmark_groups(category=category, scope=scope))
+            payload, revision = _consistent_read(
+                lambda: list_benchmark_groups(category=category, scope=scope, as_of_date=as_of_date)
+            )
             return _json(payload, revision=revision)
 
         if request.method == "POST" and (request.GET.get("export") or "").strip().lower() == "xlsx":
@@ -556,6 +563,7 @@ def benchmark_groups(request: HttpRequest) -> JsonResponse:
                 raise MarketApiError("写入服务不处理对标组只读导出", code="method_not_allowed", status=405)
             _principal(request, {"viewer", "analyst", "operator", "admin"})
             group_id = _parse_group_id((request.GET.get("groupId") or "").strip())
+            as_of_date = (request.GET.get("asOfDate") or "").strip() or None
             body = _body(request) if request.body else {}
             if set(body) - {"imagesBySku"}:
                 raise MarketApiError("对标组嵌图导出包含未知字段")
@@ -580,6 +588,7 @@ def benchmark_groups(request: HttpRequest) -> JsonResponse:
                 lambda: export_benchmark_group_xlsx(
                     group_id,
                     image_loader=lambda m: decoded_map.get(str(m.get("skuCode") or "")),
+                    as_of_date=as_of_date,
                 )
             )
             return _json(payload, revision=revision)

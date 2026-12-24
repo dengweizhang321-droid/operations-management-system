@@ -117,7 +117,7 @@ class CustomerServiceInsightsTests(TestCase):
         self.assertTrue(recalc["isSlowResponse"])
         self.assertEqual(recalc["agentGroup"], "presale")
 
-        # Substantive robot + substantive human -> contains_robot
+        # Substantive robot + substantive human -> contains_robot; firstResponseSeconds measures human reply (20s), not robot (3s)
         conv2 = _make_conv(
             key="c-mixed",
             messages=[
@@ -128,7 +128,7 @@ class CustomerServiceInsightsTests(TestCase):
         )
         recalc2 = recalculate_conversation_metrics(conv2)
         self.assertEqual(recalc2["robotScope"], "contains_robot")
-        self.assertEqual(recalc2["firstResponseSeconds"], 3.0)
+        self.assertEqual(recalc2["firstResponseSeconds"], 20.0)
         self.assertFalse(recalc2["isSlowResponse"])
 
     def test_default_welcome_patterns_strip_common_greetings_without_custom_config(self) -> None:
@@ -434,3 +434,72 @@ class CustomerServiceInsightsTests(TestCase):
         self.assertTrue(insights["noNewConversations"])
         self.assertEqual(insights["summary"]["sessions"], 0)
         self.assertIn("近 7 天无新导入客服会话，暂不播报历史旧数据", insights["markdown"])
+
+    def test_robot_faq_does_not_mask_slow_human_response_and_governance_bumps_version(self) -> None:
+        from decimal import Decimal
+        from customer_service.metrics_insights import apply_shop_governance_to_conversations
+
+        CustomerServiceShopSetting.objects.create(
+            shop_name="机器人防掩盖测试店",
+            slow_response_secs=30,
+            busy_per_agent_threshold=5,
+            welcome_strip_patterns=[],
+        )
+        CustomerServiceAgentGroup.objects.create(
+            shop_name="机器人防掩盖测试店",
+            agent_name="咚咚小助手",
+            group_type="robot",
+        )
+        CustomerServiceAgentGroup.objects.create(
+            shop_name="机器人防掩盖测试店",
+            agent_name="客服小李",
+            group_type="presale",
+        )
+
+        # (a) Robot 1s FAQ reply + human 90s reply -> MUST report 90s (NOT 1s!) and flag slow
+        conv_mixed = _make_conv(
+            key="robot-1s-human-90s",
+            shop_name="机器人防掩盖测试店",
+            agent="客服小李",
+            response_seconds=1.0,
+            robot_scope="contains_robot",
+            messages=[
+                {"sender": "顾客1", "sentAt": "2026-12-18 10:00:00", "content": "保修几年？"},
+                {"sender": "咚咚小助手", "sentAt": "2026-12-18 10:00:01", "content": "整机质保一年，核心部件三年。"},
+                {"sender": "客服小李", "sentAt": "2026-12-18 10:01:30", "content": "您好，全国联保上门维修。"},
+            ],
+        )
+        recalc_mixed = recalculate_conversation_metrics(conv_mixed)
+        self.assertEqual(recalc_mixed["firstResponseSeconds"], 90.0)
+        self.assertEqual(recalc_mixed["robotScope"], "contains_robot")
+        self.assertTrue(recalc_mixed["isSlowResponse"])
+
+        # Pure-robot conversation with no human reply falls back to robot reply time
+        conv_robot_only = _make_conv(
+            key="pure-robot-4s",
+            shop_name="机器人防掩盖测试店",
+            agent="咚咚小助手",
+            response_seconds=4.0,
+            robot_scope="robot_only",
+            messages=[
+                {"sender": "顾客1", "sentAt": "2026-12-18 10:05:00", "content": "支持开票吗？"},
+                {"sender": "咚咚小助手", "sentAt": "2026-12-18 10:05:04", "content": "支持增值税专票和普票。"},
+            ],
+        )
+        recalc_robot = recalculate_conversation_metrics(conv_robot_only)
+        self.assertEqual(recalc_robot["firstResponseSeconds"], 4.0)
+        self.assertEqual(recalc_robot["robotScope"], "robot_only")
+        self.assertFalse(recalc_robot["isSlowResponse"])
+
+        # (b) apply_shop_governance_to_conversations updates response_seconds and increments conv.version
+        orig_mixed_ver = conv_mixed.version
+        orig_robot_ver = conv_robot_only.version
+        updated = apply_shop_governance_to_conversations("机器人防掩盖测试店")
+        self.assertEqual(updated, 1)
+
+        conv_mixed.refresh_from_db()
+        conv_robot_only.refresh_from_db()
+        self.assertEqual(conv_mixed.response_seconds, Decimal("90.000"))
+        self.assertEqual(conv_mixed.version, orig_mixed_ver + 1)
+        # Unchanged pure-robot conversation keeps its original version
+        self.assertEqual(conv_robot_only.version, orig_robot_ver)

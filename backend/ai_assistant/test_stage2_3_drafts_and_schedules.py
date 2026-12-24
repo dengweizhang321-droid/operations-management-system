@@ -31,9 +31,12 @@ from . import (
     dingtalk_settings,
     dingtalk_transport as platform,
     models as m,
+    pi_full_auto,
+    pi_service,
     system_actions,
     tests as ai_tests,
 )
+from .pi_models import PiOperation, PiSession
 from .policy import AiError, canonical
 from .project_models import AiConfirmedActionDraft
 
@@ -494,6 +497,31 @@ class Stage23DraftsAndHmacDispatchTests(TestCase):
             self.l1_admin,
         )["item"]
 
+        # Bind inv_draft to an approved group scheduled run in grp-test
+        inv_sched = m.AiDingTalkSchedule.objects.create(
+            id="sched-inv-grp-test",
+            owner_email=self.l1_admin.email.lower(),
+            name="09:15 群内备货派单",
+            prompt="执行备货汇总",
+            execution_mode="inventory_replenishment_summary",
+            cadence="daily",
+            hour=9,
+            minute=15,
+            day=1,
+            target_type="group",
+            target_id="grp-test",
+            sender_id="boss1",
+            enabled=True,
+        )
+        m.AiDingTalkScheduleRun.objects.create(
+            id="run-inv-grp-test",
+            schedule=inv_sched,
+            schedule_version=1,
+            scheduled_at=timezone.now(),
+            status="sent",
+            facts_json=canonical({"draftId": inv_draft["id"]}),
+        )
+
         # Scoped operator is rejected at shortcut gate
         scoped_reply, scoped_dlv = dingtalk._handle_confirm_shortcut(
             f"@志高助手 确认 {inv_draft['confirmCode']}",
@@ -538,6 +566,30 @@ class Stage23DraftsAndHmacDispatchTests(TestCase):
             },
             self.l1_admin,
         )["item"]
+
+        fin_sched = m.AiDingTalkSchedule.objects.create(
+            id="sched-fin-grp-test",
+            owner_email=self.l1_admin.email.lower(),
+            name="钉盘财报轮询",
+            prompt="执行财报轮询",
+            execution_mode="finance_drive_poll",
+            cadence="daily",
+            hour=10,
+            minute=0,
+            day=1,
+            target_type="group",
+            target_id="grp-test",
+            sender_id="boss1",
+            enabled=True,
+        )
+        m.AiDingTalkScheduleRun.objects.create(
+            id="run-fin-grp-test",
+            schedule=fin_sched,
+            schedule_version=1,
+            scheduled_at=timezone.now(),
+            status="sent",
+            facts_json=canonical({"createdDraftIds": [fin_draft["id"]]}),
+        )
 
         op_fin_reply, _ = dingtalk._handle_confirm_shortcut(
             f"@志高助手 确认 {fin_draft['confirmCode']}",
@@ -590,6 +642,202 @@ class Stage23DraftsAndHmacDispatchTests(TestCase):
         fin_receipt = json.loads(saved_fin.receipt_json)
         self.assertEqual(fin_receipt["confirmedBy"], boss2.email)
         self.assertEqual(fin_receipt["result"]["reconciliations"][0]["generatedFileId"], boss2_dlv[0]["fileId"])
+
+    def test_p0_4_pi_full_auto_rejects_domain_dispatch_and_manual_draft_kinds(self):
+        sess_res = pi_service.create_session(
+            {"clientRequestId": "req-p04-1", "engine": "codex", "executionAuthorization": "full_auto"},
+            self.l1_admin,
+        )
+        session = PiSession.objects.get(pk=sess_res["session"]["id"])
+        op_fa = PiOperation.objects.create(
+            id="pi-op-p04-fa",
+            session=session,
+            client_request_id="c-p04-fa",
+            request_digest="d-p04",
+            epoch=1,
+            generation=1,
+            seq=1,
+            actor_role="admin",
+            scope_json="null",
+            payload_json=json.dumps({"engine": "codex", "message": "bypass test", "fullAuto": True}),
+        )
+        forbidden_kinds = sorted(action_drafts.DOMAIN_DISPATCH_KINDS) + [
+            "jd_promotion_adjustment_draft",
+            "replenishment_draft",
+        ]
+        for kind in forbidden_kinds:
+            self.assertNotIn(kind, pi_full_auto.FULL_AUTO_ALLOWED_DRAFT_KINDS)
+            with patch("ai_assistant.action_drafts.dispatch_action_payload") as mock_dispatch:
+                with self.assertRaises(AiError) as denied:
+                    pi_full_auto.run_command(
+                        pi_full_auto.DINGTALK_DRAFT_TOOL_NAME,
+                        {"actionKind": kind, "title": f"禁止直通-{kind}", "payload": {}},
+                        op_fa,
+                        self.l1_admin,
+                        f"req-p04-{kind}",
+                    )
+                mock_dispatch.assert_not_called()
+            self.assertEqual(denied.exception.status, 403)
+            self.assertTrue(getattr(denied.exception, "pre_dispatch", False))
+
+    def test_p0_5_atomic_confirm_reject_locks_and_web_and_cross_group_authorization(self):
+        boss2 = self.user("boss2-p05@example.invalid", "admin", None)
+        cfg = {
+            "version": 1,
+            "enabled": True,
+            "profile": "corp:operator",
+            "corpId": "corp",
+            "unifiedAppId": "app",
+            "robotCode": "robot",
+            "robotName": "志高助手",
+            "groups": [
+                {"id": "grp-a", "name": "测试群聊"},
+                {"id": "grp-b", "name": "测试群B"},
+            ],
+            "bindings": [
+                {"senderId": "boss1", "ownerEmail": self.l1_admin.email, "role": "admin", "scope": None},
+                {"senderId": "boss2", "ownerEmail": boss2.email, "role": "admin", "scope": None},
+                {"senderId": "op1", "ownerEmail": self.l2_operator.email, "role": "operator", "scope": None},
+            ],
+        }
+        dingtalk_settings.initialize(cfg)
+        reader = lambda: dingtalk_settings.effective(cfg)
+
+        sha = "7" * 64
+        draft = action_drafts.create_draft(
+            {
+                "actionKind": "replenishment_dispatch_draft",
+                "title": "P0-5 非定时群草稿",
+                "sourceChannel": "dingtalk",
+                "payload": {
+                    "asOfDate": "2026-12-23",
+                    "items": [{"skuCode": "SKU-5", "productCode": "P-5", "plannedQuantity": 5}],
+                    "payloadSha256": sha,
+                    "expectedSha256": sha,
+                    "dryRun": True,
+                },
+            },
+            self.l1_admin,
+        )["item"]
+
+        # 1) Web non-owner call (empty conversation_type/conversation_id) must be blocked via authorize_owner (404)
+        with self.assertRaises(AiError) as web_deny:
+            action_drafts.confirm_and_execute(
+                {"action": "confirm", "id": draft["id"], "expectedDigest": draft["payloadDigest"]},
+                self.l2_operator,
+            )
+        self.assertEqual(web_deny.exception.status, 404)
+        with self.assertRaises(AiError) as web_rej_deny:
+            action_drafts.reject_draft(
+                {"action": "reject", "id": draft["id"], "reason": "越权取消"},
+                boss2,
+            )
+        self.assertEqual(web_rej_deny.exception.status, 404)
+
+        # 2) Non-scheduled dingtalk draft without source_conversation_id cannot be confirmed by another user in group B
+        with self.assertRaises(AiError) as non_sched_deny:
+            action_drafts.confirm_and_execute(
+                {"action": "confirm", "id": draft["id"], "expectedDigest": draft["payloadDigest"]},
+                boss2,
+                config_reader=reader,
+                conversation_type="2",
+                conversation_id="grp-b",
+            )
+        self.assertEqual(non_sched_deny.exception.status, 403)
+
+        # 3) Bind draft to grp-a schedule run -> grp-b confirmation must still be blocked with 403
+        sched_a = m.AiDingTalkSchedule.objects.create(
+            id="sched-p05-grp-a",
+            owner_email=self.l1_admin.email.lower(),
+            name="A群备货",
+            prompt="执行备货汇总",
+            execution_mode="inventory_replenishment_summary",
+            cadence="daily",
+            hour=9,
+            minute=15,
+            day=1,
+            target_type="group",
+            target_id="grp-a",
+            sender_id="boss1",
+            enabled=True,
+        )
+        m.AiDingTalkScheduleRun.objects.create(
+            id="run-p05-grp-a",
+            schedule=sched_a,
+            schedule_version=1,
+            scheduled_at=timezone.now(),
+            status="sent",
+            facts_json=canonical({"draftId": draft["id"]}),
+        )
+        with self.assertRaises(AiError) as cross_grp_deny:
+            action_drafts.confirm_and_execute(
+                {"action": "confirm", "id": draft["id"], "expectedDigest": draft["payloadDigest"]},
+                boss2,
+                config_reader=reader,
+                conversation_type="2",
+                conversation_id="grp-b",
+            )
+        self.assertEqual(cross_grp_deny.exception.status, 403)
+
+        # 4) Concurrent double-confirm & rejecting an in-flight "confirmed" draft must be blocked with 409
+        seen_in_flight_errors: list[int] = []
+
+        def _dispatch_during_in_flight(*args, **kwargs):
+            # While first confirm holds status="confirmed", a second confirm must fail 409
+            with self.assertRaises(AiError) as dup_err:
+                action_drafts.confirm_and_execute(
+                    {"action": "confirm", "id": draft["id"], "expectedDigest": draft["payloadDigest"]},
+                    self.l1_admin,
+                )
+            seen_in_flight_errors.append(dup_err.exception.status)
+            # And reject_draft must NOT overwrite an in-flight confirmed draft
+            with self.assertRaises(AiError) as rej_err:
+                action_drafts.reject_draft(
+                    {"action": "reject", "id": draft["id"], "reason": "并发取消"},
+                    self.l1_admin,
+                )
+            seen_in_flight_errors.append(rej_err.exception.status)
+            return ({"channel": "domain_writer_hmac", "actionKind": "replenishment_dispatch_draft", "result": {"ok": True}}, None)
+
+        with patch("ai_assistant.action_drafts.dispatch_action_payload", side_effect=_dispatch_during_in_flight) as mock_disp:
+            done = action_drafts.confirm_and_execute(
+                {"action": "confirm", "id": draft["id"], "expectedDigest": draft["payloadDigest"]},
+                self.l1_admin,
+            )
+        self.assertEqual(mock_disp.call_count, 1)
+        self.assertEqual(seen_in_flight_errors, [409, 409])
+        self.assertEqual(done["item"]["status"], "executed")
+
+        # 5) Atomic race where row transitions to confirmed between initial check and UPDATE -> 409 conflict
+        race_draft = action_drafts.create_draft(
+            {
+                "actionKind": "replenishment_dispatch_draft",
+                "title": "P0-5 并发竞态草稿",
+                "payload": {
+                    "asOfDate": "2026-12-23",
+                    "items": [{"skuCode": "SKU-6", "productCode": "P-6", "plannedQuantity": 6}],
+                    "payloadSha256": sha,
+                    "expectedSha256": sha,
+                    "dryRun": True,
+                },
+            },
+            self.l1_admin,
+        )["item"]
+        orig_filter = AiConfirmedActionDraft.objects.filter
+
+        def _simulate_lost_race(*args, **kwargs):
+            if kwargs.get("status") == "draft" and kwargs.get("id") == race_draft["id"]:
+                orig_filter(id=race_draft["id"]).update(status="confirmed")
+            return orig_filter(*args, **kwargs)
+
+        with patch.object(AiConfirmedActionDraft.objects, "filter", side_effect=_simulate_lost_race):
+            with self.assertRaises(AiError) as race_err:
+                action_drafts.confirm_and_execute(
+                    {"action": "confirm", "id": race_draft["id"], "expectedDigest": race_draft["payloadDigest"]},
+                    self.l1_admin,
+                )
+        self.assertEqual(race_err.exception.status, 409)
+        self.assertEqual(race_err.exception.code, "conflict")
 
 
 @override_settings(DJANGO_PROCESS_ROLE="development", DJANGO_ENVIRONMENT="test")
@@ -1068,3 +1316,54 @@ class Stage23DeterministicSchedulesTests(TestCase):
         self.assertEqual(m.AiDingTalkScheduleRun.objects.get(pk=q_live["id"]).status, "sent")
         jzt_draft = AiConfirmedActionDraft.objects.get(action_kind="jzt_negative_keyword_draft")
         self.assertIn(f"确认 {jzt_draft.confirm_code}", sender.call_args.args[1])
+
+    def test_p0_8_scan_netshop_exclusions_payload_alignment_and_error_surfacing(self):
+        reader = lambda: dingtalk_settings.effective(self.config)
+        routes = {
+            ("POST", "/api/workflow/ops-checks/jackyun-links"): workflow_autoimport_views.ops_checks_jackyun_links,
+            ("POST", "/api/netshop/exclusions/scan"): netshop_views.exclusions_scan,
+        }
+
+        # 1) Direct system_actions.scan_netshop_exclusions normalizes legacy `date` -> startDate/endDate
+        #    and defaults createActionDrafts=False so netshop_views.exclusions_scan never rejects with 400.
+        with patch("netshop.exclusions._fetch_flagged_sales_lines_orm_dev", return_value=[]), \
+                patch("netshop.exclusions._fetch_flagged_sales_lines_via_http", side_effect=OSError("no-live-http")), \
+                patch("ai_assistant.system_actions.urllib.request.urlopen", side_effect=_route_map(self.rf, routes)) as mock_open:
+            scan_out = system_actions.scan_netshop_exclusions({"date": "2026-12-22"}, self.l1_admin)
+        self.assertTrue(scan_out["ok"])
+        self.assertEqual(scan_out["window"], {"startDate": "2026-12-22", "endDate": "2026-12-22"})
+        sent_body = json.loads(mock_open.call_args.args[0].data.decode("utf-8"))
+        self.assertEqual(sent_body, {"startDate": "2026-12-22", "endDate": "2026-12-22", "createActionDrafts": False})
+        self.assertNotIn("date", sent_body)
+
+        # 2) In ops_jackyun_link_check schedule: passes startDate/endDate/createActionDrafts=False and succeeds cleanly
+        _, q_ok = self._create_and_queue("ops_jackyun_link_check", hour=0, minute=45)
+        sender = Mock(side_effect=_accepted_delivery)
+        with patch("workflow.autoimport_daily_gap.run_jackyun_post_import_link_check", return_value={"date": "2026-12-23", "status": "ok", "shouldNotify": False, "digestHash": "ok", "counts": {}, "digestText": ""}), \
+                patch("netshop.exclusions._fetch_flagged_sales_lines_orm_dev", return_value=[]), \
+                patch("netshop.exclusions._fetch_flagged_sales_lines_via_http", side_effect=OSError("no-live-http")), \
+                patch("ai_assistant.system_actions.urllib.request.urlopen", side_effect=_route_map(self.rf, routes)) as mock_ok_calls:
+            schedules.step(reader, sender)
+        sender.assert_not_called()
+        self.assertEqual(m.AiDingTalkScheduleRun.objects.get(pk=q_ok["id"]).error_code, "schedule_no_alerts")
+        scan_call = next(c.args[0] for c in mock_ok_calls.call_args_list if "/api/netshop/exclusions/scan" in c.args[0].full_url)
+        scan_sent = json.loads(scan_call.data.decode("utf-8"))
+        self.assertIn("startDate", scan_sent)
+        self.assertIn("endDate", scan_sent)
+        self.assertIs(scan_sent["createActionDrafts"], False)
+        self.assertNotIn("date", scan_sent)
+
+        # 3) When scan_netshop_exclusions fails, log warning AND surface warning note in digest + facts_json
+        _, q_err = self._create_and_queue("ops_jackyun_link_check", hour=0, minute=46)
+        sender.reset_mock()
+        with patch("workflow.autoimport_daily_gap.run_jackyun_post_import_link_check", return_value={"date": "2026-12-23", "status": "ok", "shouldNotify": False, "digestHash": "ok", "counts": {}, "digestText": ""}), \
+                patch("ai_assistant.system_actions.scan_netshop_exclusions", side_effect=AiError("网店写入服务连接超时", "netshop_exclusion_scan_failed", 503)), \
+                patch("ai_assistant.system_actions.urllib.request.urlopen", side_effect=_route_map(self.rf, routes)), \
+                self.assertLogs("ai_assistant.dingtalk_schedules", level="WARNING") as captured_logs:
+            schedules.step(reader, sender)
+        self.assertTrue(any("网店写入服务连接超时" in line for line in captured_logs.output))
+        run_err = m.AiDingTalkScheduleRun.objects.get(pk=q_err["id"])
+        self.assertEqual(run_err.status, "sent")
+        self.assertIn("网店写入服务连接超时", json.loads(run_err.facts_json).get("exclusionScanWarning", ""))
+        self.assertIn("网店异常订单自动扫描告警", sender.call_args.args[1])
+        self.assertIn("网店写入服务连接超时", sender.call_args.args[1])

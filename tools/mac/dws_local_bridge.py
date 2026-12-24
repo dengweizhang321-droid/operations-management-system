@@ -38,6 +38,7 @@ MAX_DRIVE_DOWNLOAD_BYTES = 16 * 1024 * 1024
 MAX_DRIVE_UPLOAD_BYTES = 20 * 1024 * 1024
 PARSEABLE_FILE_EXTS = frozenset({"xlsx", "xls", "docx", "pdf", "csv", "tsv", "md", "markdown", "txt", "json", "yaml", "yml"})
 _SAFE_PROFILE_RE = re.compile(r"^[A-Za-z0-9._:@-]{1,200}$")
+CODE_DIGEST = hashlib.sha256(Path(__file__).resolve().read_bytes()).hexdigest()
 
 # Allow importing backend/ai_assistant/document_parser.py without full Django startup.
 _BACKEND_DIR = str(Path(__file__).resolve().parents[2] / "backend")
@@ -1320,6 +1321,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
                     "port": PORT,
                     "dwsFound": dws_found,
                     "pid": os.getpid(),
+                    "codeDigest": CODE_DIGEST,
                     "profileConfigured": bool(_resolve_dws_profile()),
                     "driveEndpoints": ["/drive/list", "/drive/download", "/drive/upload"],
                 },

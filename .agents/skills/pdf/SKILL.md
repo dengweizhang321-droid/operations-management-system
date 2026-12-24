@@ -12,11 +12,12 @@ metadata:
 基于 Anthropic 技能改编，见 NOTICE。交付前参考可用的 deliverable-spec，保留原件，另存成品。下文脚本路径相对本技能目录。
 
 > **运行环境边界（最高优先级，覆盖下方通用说明）**：
-> - **AI 沙箱容器环境未预装** `pypdf`、`pdfplumber`、`pdf2image`、`pypdfium2`、`reportlab`、`pytesseract`、`playwright`、`poppler-utils`（`pdfinfo`/`pdftotext`/`pdftoppm`/`pdfimages`）、`qpdf`、`pdftk` 或 `pdf-lib`。容器内严禁执行 `pip install` / `npm install`。
-> - **容器与纯 Python 标准库环境可用方案**：
->   1. 生成业务 PDF：优先调用系统工具 `generate_business_file`（`format="pdf"`），或输出带 `@media print` A4 分页样式与内联 UTF-8 中文字体声明的自包含离线 HTML 供浏览器打印导出。
->   2. 检查上传文档：对话附件已由系统后端文档解析器预提取文本摘要；纯 Python 环境仅可做基础 PDF 头/页对象扫描或 `Pillow` 图像合成（`scripts/create_validation_image.py`、`scripts/check_bounding_boxes.py`）。无外部渲染/OCR 工具时必须如实说明未执行视觉栅格化或扫描件 OCR，严禁虚报成功。
-> - **仅限已装对应依赖的宿主机环境运行**：`scripts/check_fillable_fields.py`、`scripts/extract_form_field_info.py`、`scripts/fill_fillable_fields.py`、`scripts/fill_pdf_form_with_annotations.py`（依赖 `pypdf`），`scripts/extract_form_structure.py`（依赖 `pdfplumber`），`scripts/convert_pdf_to_images.py`（依赖 `pdf2image` + Poppler），以及下方列出的 `poppler-utils` / `qpdf` / `playwright` 命令。
+> - **`pi-agent` 容器已预装（容器内可直接使用）**：`reportlab`、`Pillow`、`lxml`、`defusedxml`、`openpyxl`、`XlsxWriter`、`python-docx`、`python-pptx`、`pandas` 及 Python 标准库。
+> - **`pi-agent` 容器未预装（仅限宿主机已装对应工具时可用）**：`pypdf`、`pdfplumber`、`pdf2image`、`pypdfium2`、`pytesseract`、`playwright`、`poppler-utils`（`pdfinfo`/`pdftotext`/`pdftoppm`/`pdfimages`）、`qpdf`、`pdftk`、`pdf-lib`、`pandoc`、LibreOffice（`soffice`）、`docx-js`、`pptxgenjs`、`jszip`。容器内严禁执行 `pip install` / `npm install`。
+> - **`pi-agent` 容器内可用方案**：
+>   1. 生成业务 PDF：可直接使用预装的 `reportlab`（Canvas / Platypus）生成 PDF，或调用系统工具 `generate_business_file`（`format="pdf"`），或输出带 `@media print` A4 分页样式与内联 UTF-8 中文字体声明的自包含离线 HTML 供浏览器打印导出。
+>   2. 检查上传文档：对话附件已由系统后端文档解析器预提取文本摘要；容器内可运行依赖 `Pillow` 的 `scripts/create_validation_image.py`、`scripts/check_bounding_boxes.py` 或做基础 PDF 头/页对象扫描。无 `pypdf`/`pdfplumber`/Poppler/OCR 工具时必须如实说明未执行 PDF 文本抽表、视觉栅格化或扫描件 OCR，严禁虚报成功。
+> - **仅限已装对应依赖的宿主机环境运行**：`scripts/check_fillable_fields.py`、`scripts/extract_form_field_info.py`、`scripts/fill_fillable_fields.py`、`scripts/fill_pdf_form_with_annotations.py`（依赖 `pypdf`），`scripts/extract_form_structure.py`（依赖 `pdfplumber`），`scripts/convert_pdf_to_images.py`（依赖 `pdf2image` + Poppler），以及下方列出的 `poppler-utils` / `qpdf` / `pdftk` / `playwright` 命令。
 
 
 # PDF Processing Guide

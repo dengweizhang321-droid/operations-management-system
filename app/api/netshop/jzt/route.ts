@@ -10,13 +10,15 @@ import {
   NETSHOP_JZT_PATROL_PATH,
   NETSHOP_JZT_STATUS_PATH,
 } from "@/lib/django/netshop-service";
-import { safeApiErrorResponse } from "@/lib/http/api-error";
+import { PublicApiError, safeApiErrorResponse } from "@/lib/http/api-error";
 import { readBoundedJsonObject } from "@/lib/http/bounded-json";
 
 type JsonRecord = Record<string, unknown>;
 const MAX_BODY_BYTES = 512 * 1024;
 const READ_ROLES = ["viewer", "analyst", "operator", "admin"] as const;
 const WRITE_ROLES = ["operator", "admin"] as const;
+const ALLOWED_ACTIONS = new Set(["config", "confirm", "patrol"] as const);
+type JztRouteAction = "config" | "confirm" | "patrol";
 
 export async function GET(request: Request) {
   try {
@@ -48,18 +50,48 @@ export async function POST(request: Request) {
       ? {}
       : await readBoundedJsonObject(request, MAX_BODY_BYTES);
 
-    const queryAction = (params.get("action") ?? "").trim().toLowerCase();
-    const bodyAction = typeof rawPayload.action === "string" ? rawPayload.action.trim().toLowerCase() : "";
+    const queryActionRaw = params.get("action");
+    const queryAction = queryActionRaw !== null ? queryActionRaw.trim().toLowerCase() : "";
+    if (queryActionRaw !== null && !ALLOWED_ACTIONS.has(queryAction as JztRouteAction)) {
+      throw new PublicApiError(400, "invalid_request", "京准通操作 action 无效，仅支持 config、confirm 或 patrol。");
+    }
 
-    let targetPath = NETSHOP_JZT_CONFIRM_PATH;
+    let bodyAction = "";
+    if (rawPayload.action !== undefined) {
+      if (typeof rawPayload.action !== "string" || !rawPayload.action.trim()) {
+        throw new PublicApiError(400, "invalid_request", "请求体中的 action 必须是非空字符串。");
+      }
+      bodyAction = rawPayload.action.trim().toLowerCase();
+      if (!queryAction && !ALLOWED_ACTIONS.has(bodyAction as JztRouteAction)) {
+        throw new PublicApiError(400, "invalid_request", "京准通操作 action 无效，仅支持 config、confirm 或 patrol。");
+      }
+      if (queryAction && ALLOWED_ACTIONS.has(bodyAction as JztRouteAction) && bodyAction !== queryAction) {
+        throw new PublicApiError(400, "invalid_request", "查询参数与请求体中的 action 不一致。");
+      }
+    }
+
+    const resolvedAction: JztRouteAction = (queryAction || bodyAction || "confirm") as JztRouteAction;
+    let targetPath: string;
     let payload: JsonRecord = rawPayload;
-    if (queryAction === "patrol" || bodyAction === "patrol") {
+    if (resolvedAction === "patrol") {
       targetPath = NETSHOP_JZT_PATROL_PATH;
       const { action: _action, ...rest } = rawPayload;
       void _action;
       payload = rest;
-    } else if (queryAction === "config") {
+    } else if (resolvedAction === "config") {
       targetPath = NETSHOP_JZT_CONFIG_PATH;
+      if (bodyAction === "config") {
+        const { action: _action, ...rest } = rawPayload;
+        void _action;
+        payload = rest;
+      }
+    } else {
+      targetPath = NETSHOP_JZT_CONFIRM_PATH;
+      if (bodyAction === "confirm") {
+        const { action: _action, ...rest } = rawPayload;
+        void _action;
+        payload = rest;
+      }
     }
 
     const result = await createDjangoNetshopService().request<JsonRecord>(

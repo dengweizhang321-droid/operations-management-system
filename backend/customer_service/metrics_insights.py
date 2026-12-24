@@ -695,7 +695,8 @@ def recalculate_conversation_metrics(
     orig_robot_msgs = 0
 
     first_customer_dt: datetime | None = None
-    first_substantive_reply_dt: datetime | None = None
+    first_agent_reply_dt: datetime | None = None
+    first_robot_reply_dt: datetime | None = None
 
     for msg in messages:
         if not isinstance(msg, dict):
@@ -733,11 +734,19 @@ def recalculate_conversation_metrics(
 
         if (
             first_customer_dt is not None
-            and first_substantive_reply_dt is None
             and sent_dt is not None
             and sent_dt >= first_customer_dt
         ):
-            first_substantive_reply_dt = sent_dt
+            if role == "robot":
+                if first_robot_reply_dt is None:
+                    first_robot_reply_dt = sent_dt
+            else:
+                if first_agent_reply_dt is None:
+                    first_agent_reply_dt = sent_dt
+
+    first_substantive_reply_dt: datetime | None = (
+        first_agent_reply_dt if first_agent_reply_dt is not None else first_robot_reply_dt
+    )
 
     # Recalculate true first-response seconds when messages exist.
     if messages:
@@ -828,7 +837,7 @@ def apply_shop_governance_to_conversations(
             qs = qs.filter(last_import_batch_id=batch_id)
 
         to_update: list[CustomerServiceConversation] = []
-        for conv in qs.order_by("id"):
+        for conv in qs.order_by("id").iterator(chunk_size=200):
             messages = conv.messages if isinstance(conv.messages, list) else []
             has_messages = bool(messages)
             recalc = recalculate_conversation_metrics(
@@ -868,16 +877,26 @@ def apply_shop_governance_to_conversations(
             if resp_changed or scope_changed:
                 conv.response_seconds = new_resp
                 conv.robot_scope = new_rscope
+                conv.version = (conv.version or 0) + 1
                 conv.updated_at = now
                 to_update.append(conv)
+                if len(to_update) >= 200:
+                    CustomerServiceConversation.objects.bulk_update(
+                        to_update,
+                        ["response_seconds", "robot_scope", "version", "updated_at"],
+                        batch_size=200,
+                    )
+                    total_updated += len(to_update)
+                    to_update.clear()
 
         if to_update:
             CustomerServiceConversation.objects.bulk_update(
                 to_update,
-                ["response_seconds", "robot_scope", "updated_at"],
-                batch_size=500,
+                ["response_seconds", "robot_scope", "version", "updated_at"],
+                batch_size=200,
             )
             total_updated += len(to_update)
+            to_update.clear()
 
     return total_updated
 

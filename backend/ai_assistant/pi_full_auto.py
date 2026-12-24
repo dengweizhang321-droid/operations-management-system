@@ -42,6 +42,15 @@ BUSINESS_WRITE_TOOLS = frozenset({
 })
 TOOLS = BUSINESS_WRITE_TOOLS | frozenset({DINGTALK_DRAFT_TOOL_NAME})
 
+_FULL_AUTO_EXCLUDED_DRAFT_KINDS = frozenset(action_drafts.DOMAIN_DISPATCH_KINDS) | frozenset({
+    "jd_promotion_adjustment_draft",
+    "replenishment_draft",
+})
+
+FULL_AUTO_ALLOWED_DRAFT_KINDS = frozenset(
+    kind for kind in action_drafts.ACTION_DRAFT_KINDS if kind not in _FULL_AUTO_EXCLUDED_DRAFT_KINDS
+)
+
 _DINGTALK_FLAT_PAYLOAD_KEYS = (
     "start", "end", "eventId", "taskId", "instanceId", "remark", "location", "with",
     "dueAt", "assignTo", "description", "content", "message", "to", "cc", "subject",
@@ -256,6 +265,12 @@ def run_command(name: str, args: dict[str, Any], operation: PiOperation, princip
     try:
         action_kind, title, summary, raw_payload = _normalize_tool_call(name, args)
         choice(action_kind, list(action_drafts.ACTION_DRAFT_KINDS), "actionKind")
+        if action_kind not in FULL_AUTO_ALLOWED_DRAFT_KINDS:
+            raise AiError(
+                f"领域高风险动作 {action_kind} 必须通过 4 位确认码草稿人工确认执行，不能通过全程自动授权（full_auto）直通执行",
+                "access_denied",
+                403,
+            )
         dws_bridge.require_l1_admin(principal)
         clean_payload = action_drafts._validate_kind_payload(action_kind, raw_payload)
     except AiError as err:

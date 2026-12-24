@@ -315,6 +315,10 @@ class VerifyStackTests(TreeCase):
         self.assertNotIn("TERUISI_DJANGO_INVENTORY_READER_BASE_URL", netshop)
         self.assertEqual(bi["TERUISI_DJANGO_INVENTORY_READER_BASE_URL"], "http://127.0.0.1:8051")
         self.assertEqual(bi["TERUISI_DJANGO_NETSHOP_READER_BASE_URL"], "http://127.0.0.1:8021")
+        inv_reader, _ = self.env_for("inventory.reader")
+        self.assertEqual(inv_reader["TERUISI_DJANGO_NETSHOP_READER_BASE_URL"], "http://127.0.0.1:8021")
+        wf_writer, _ = self.env_for("workflow.writer")
+        self.assertEqual(wf_writer["TERUISI_DJANGO_WORKFLOW_READER_BASE_URL"], "http://127.0.0.1:8061")
 
     def test_ai_services_take_runtime_env_and_only_writer_holds_the_key(self):
         runtime = {"AI_MODEL_ENDPOINT_ORIGIN_ALLOWLIST": "https://example.test", "PI_GATEWAY_URL": "http://g"}
@@ -444,6 +448,45 @@ class AiBrowserTests(TreeCase):
         popen = self.run_ensure(records, alive={100, 4242}, listening=[True, False], health_pid=100, digest="old")
         self.assertEqual(self.signals, [(100, signal.SIGTERM)])
         popen.assert_called_once()
+
+    def test_dws_bridge_restarts_when_code_digest_mismatches(self):
+        self.vs.DWS_BRIDGE_SCRIPT.parent.mkdir(parents=True, exist_ok=True)
+        self.vs.DWS_BRIDGE_SCRIPT.write_text("# dws bridge v1\n", encoding="utf-8")
+        current_digest = self.vs.dws_bridge_code_digest()
+        signals = []
+        running = {200}
+
+        def kill(pid, sig):
+            signals.append((pid, sig))
+            running.discard(pid)
+
+        # Matching codeDigest -> leave running bridge alone
+        records = {"dwsBridge": {"pid": 200, "port": 5792}}
+        with patch.object(self.vs, "pid_alive", side_effect=lambda pid: pid in running), \
+                patch.object(self.vs, "is_port_listening", return_value=True), \
+                patch.object(self.vs, "probe_dws_bridge", return_value=(True, {"pid": 200, "codeDigest": current_digest})), \
+                patch.object(self.vs.subprocess, "Popen") as popen:
+            self.vs.ensure_dws_bridge(records, {"dws_bridge_secret": "w" * 64})
+        popen.assert_not_called()
+        self.assertEqual(signals, [])
+
+        # Mismatched codeDigest -> terminate old process and start fresh bridge
+        running = {200, 5151}
+        proc = FakeProc(pid=5151)
+        with patch.object(self.vs, "pid_alive", side_effect=lambda pid: pid in running), \
+                patch.object(self.vs, "is_port_listening", side_effect=[True, False]), \
+                patch.object(self.vs, "probe_dws_bridge", side_effect=[
+                    (True, {"pid": 200, "codeDigest": "stale-digest"}),
+                    (True, {"pid": 5151, "codeDigest": current_digest, "dwsFound": True}),
+                ]), \
+                patch.object(self.vs, "command_line", return_value=f"python {self.vs.DWS_BRIDGE_SCRIPT}"), \
+                patch.object(self.vs.os, "kill", side_effect=kill), \
+                patch.object(self.vs.subprocess, "Popen", return_value=proc) as popen, \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.vs.ensure_dws_bridge(records, {"dws_bridge_secret": "w" * 64})
+        self.assertEqual(signals, [(200, signal.SIGTERM)])
+        popen.assert_called_once()
+        self.assertEqual(records["dwsBridge"]["pid"], 5151)
 
     def test_a_reused_pid_is_not_signalled(self):
         records = {"aiBrowser": {"pid": 100}}

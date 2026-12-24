@@ -96,6 +96,7 @@ SOURCE_LABELS: dict[str, str] = {
     "purchase_orders": "VC采购订单",
     "reconciliation": "VC自营对账",
     "enterprise_sales": "商智企业购",
+    "vc_product_master": "VC自营商品主数据",
     "daily_gap": "推广缺失日补齐",
     "rolling_window": "客服滚动30天",
     "product_master": "商品主数据",
@@ -689,7 +690,7 @@ def _check_source_batch_imported(
         def _orm() -> bool:
             return JdLogisticsBatch.objects.filter(
                 source_kind=source,
-                status__in=["completed", "duplicate"],
+                status__in=["imported", "completed", "duplicate"],
             ).filter(
                 Q(range_end__gte=data_day, range_start__lte=check_date)
                 | Q(collected_at__gte=day_start_utc, collected_at__lt=day_end_utc)
@@ -720,7 +721,7 @@ def _check_source_batch_imported(
             def _orm() -> bool:
                 return JdLogisticsBatch.objects.filter(
                     source_kind="self_operated",
-                    status__in=["completed", "duplicate"],
+                    status__in=["imported", "completed", "duplicate"],
                 ).filter(
                     Q(range_end__gte=data_day)
                     | Q(collected_at__gte=day_start_utc, collected_at__lt=day_end_utc)
@@ -759,7 +760,7 @@ def _check_source_batch_imported(
             def _orm() -> bool:
                 return JdLogisticsBatch.objects.filter(
                     source_kind=kind,
-                    status__in=["completed", "duplicate"],
+                    status__in=["imported", "completed", "duplicate"],
                 ).filter(
                     Q(range_end__gte=data_day)
                     | Q(collected_at__gte=day_start_utc, collected_at__lt=day_end_utc)
@@ -776,6 +777,33 @@ def _check_source_batch_imported(
                 if isinstance(snap, dict):
                     r_end = str(snap.get("rangeEnd") or "")[:10]
                     if r_end and r_end >= data_day_str:
+                        return True
+                    if _timestamp_in_beijing_day(snap.get("collectedAt"), check_date):
+                        return True
+                return False
+
+            return bool(_call_orm_or_http(_orm, _http)), False
+        if source == "vc_product_master":
+            def _orm() -> bool:
+                return JdLogisticsBatch.objects.filter(
+                    source_kind="self_operated_product_master",
+                    status__in=["imported", "completed", "duplicate"],
+                ).filter(
+                    Q(range_end__gte=data_day)
+                    | Q(collected_at__gte=day_start_utc, collected_at__lt=day_end_utc)
+                ).exists()
+
+            def _http() -> bool:
+                payload = _get_reader_json(
+                    "inventory",
+                    "/api/inventory/jd-self-operated",
+                    {"operation": "product_master", "pageSize": "1"},
+                )
+                data = payload.get("data") or {}
+                snap = data.get("snapshot")
+                if isinstance(snap, dict):
+                    snap_date = str(snap.get("snapshotDate") or snap.get("rangeEnd") or "")[:10]
+                    if snap_date and snap_date >= data_day_str:
                         return True
                     if _timestamp_in_beijing_day(snap.get("collectedAt"), check_date):
                         return True

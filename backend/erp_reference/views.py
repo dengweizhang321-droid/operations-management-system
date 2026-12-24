@@ -423,7 +423,14 @@ def cost_history_lookup(request: HttpRequest) -> JsonResponse:
         return _error(error, "查询货品历史生效成本失败")
 
 
-@require_POST
+@require_http_methods(["GET", "POST", "PUT"])
+def cost_history(request: HttpRequest) -> JsonResponse:
+    if request.method == "GET":
+        return cost_history_lookup(request)
+    return cost_history_upsert(request)
+
+
+@require_http_methods(["POST", "PUT"])
 def cost_history_upsert(request: HttpRequest) -> JsonResponse:
     try:
         if getattr(settings, "DJANGO_PROCESS_ROLE", "development") == "erp_reference_reader":

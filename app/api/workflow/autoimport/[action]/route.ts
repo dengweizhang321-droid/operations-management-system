@@ -1,4 +1,8 @@
-import { authorizationErrorResponse, requireAppPrincipal } from "@/lib/auth/authorization";
+import {
+  authorizationErrorResponse,
+  requireAppPrincipal,
+  requireUnrestrictedDataScope,
+} from "@/lib/auth/authorization";
 import {
   createDjangoWorkflowService,
   DjangoWorkflowServiceResponseError,
@@ -69,6 +73,7 @@ export async function GET(request: Request, context: RouteContext) {
       return Response.json({ error: "此接口不接受查询参数。" }, { status: 400, headers: { "cache-control": "no-store" } });
     }
     const principal = await requireAppPrincipal(READ_ROLES);
+    requireUnrestrictedDataScope(principal, "自动导入试用规则状态");
     await getWorkflowBackendMode();
     return workflowServiceResponse(
       await createDjangoWorkflowService().requestJson<Record<string, unknown>>(
@@ -89,6 +94,7 @@ export async function POST(request: Request, context: RouteContext) {
     const { action } = await context.params;
     const path = resolvePath(action);
     const principal = await requireAppPrincipal(action === "requeue" ? REQUEUE_ONLY_ROLES : WRITE_ROLES);
+    requireUnrestrictedDataScope(principal, "自动导入任务操作");
     await getWorkflowBackendMode();
     const payload = requireWorkflowJsonObject(await request.json().catch(() => null), "自动导入请求必须是有效的 JSON 对象。");
     return workflowServiceResponse(

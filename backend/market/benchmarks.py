@@ -113,7 +113,29 @@ def _price_band_queryset(qs, price_band_filter: str):
     return qs.filter(price_band_filter="")
 
 
-def _latest_two_periods(group: MarketBenchmarkGroup) -> tuple[tuple[str, str] | None, tuple[str, str] | None]:
+def _validate_optional_as_of_date(as_of_date: str | None) -> str | None:
+    if as_of_date is None:
+        return None
+    if not isinstance(as_of_date, str):
+        raise MarketApiError("asOfDate 必须是 YYYY-MM-DD 日期字符串")
+    cleaned = as_of_date.strip()
+    if not cleaned:
+        return None
+    if not _ISO_DATE_RE.fullmatch(cleaned):
+        raise MarketApiError("asOfDate 必须是 YYYY-MM-DD 日期字符串")
+    try:
+        if datetime.strptime(cleaned, "%Y-%m-%d").strftime("%Y-%m-%d") != cleaned:
+            raise ValueError
+    except ValueError as err:
+        raise MarketApiError("asOfDate 必须是有效的 YYYY-MM-DD 日期") from err
+    return cleaned
+
+
+def _latest_two_periods(
+    group: MarketBenchmarkGroup,
+    *,
+    as_of_date: str | None = None,
+) -> tuple[tuple[str, str] | None, tuple[str, str] | None]:
     qs = MarketRankingEntry.objects.filter(
         category=group.category,
         scope=group.scope,
@@ -121,6 +143,8 @@ def _latest_two_periods(group: MarketBenchmarkGroup) -> tuple[tuple[str, str] | 
         period_start=F("period_end"),
     )
     qs = _price_band_queryset(qs, group.price_band_filter)
+    if as_of_date:
+        qs = qs.filter(period_end__lte=as_of_date)
     periods = list(
         qs.values_list("period_start", "period_end")
         .distinct()
@@ -227,9 +251,14 @@ def _serialize_member_with_metrics(
     }
 
 
-def _serialize_group(group: MarketBenchmarkGroup, *, include_metrics: bool = True) -> dict[str, object]:
+def _serialize_group(
+    group: MarketBenchmarkGroup,
+    *,
+    include_metrics: bool = True,
+    as_of_date: str | None = None,
+) -> dict[str, object]:
     members = sorted(group.members.all(), key=lambda m: (0 if m.role == "own" else 1, m.id))
-    curr_period, prev_period = _latest_two_periods(group) if include_metrics else (None, None)
+    curr_period, prev_period = _latest_two_periods(group, as_of_date=as_of_date) if include_metrics else (None, None)
     skus = [m.sku_code for m in members]
     curr_map = _entry_map_for_period(group, curr_period, skus) if include_metrics else {}
     prev_map = _entry_map_for_period(group, prev_period, skus) if include_metrics else {}
@@ -270,7 +299,13 @@ def _serialize_group(group: MarketBenchmarkGroup, *, include_metrics: bool = Tru
     }
 
 
-def list_benchmark_groups(*, category: str = "", scope: str = "") -> dict[str, object]:
+def list_benchmark_groups(
+    *,
+    category: str = "",
+    scope: str = "",
+    as_of_date: str | None = None,
+) -> dict[str, object]:
+    clean_as_of = _validate_optional_as_of_date(as_of_date)
     qs = MarketBenchmarkGroup.objects.prefetch_related("members").all().order_by("category", "name", "id")
     if category:
         qs = qs.filter(category=category)
@@ -278,16 +313,17 @@ def list_benchmark_groups(*, category: str = "", scope: str = "") -> dict[str, o
         qs = qs.filter(scope=scope)
     groups = list(qs[:MAX_GROUPS_LIST])
     return {
-        "items": [_serialize_group(g, include_metrics=True) for g in groups],
+        "items": [_serialize_group(g, include_metrics=True, as_of_date=clean_as_of) for g in groups],
         "total": len(groups),
     }
 
 
-def get_benchmark_group(group_id: int) -> dict[str, object]:
+def get_benchmark_group(group_id: int, *, as_of_date: str | None = None) -> dict[str, object]:
+    clean_as_of = _validate_optional_as_of_date(as_of_date)
     group = MarketBenchmarkGroup.objects.prefetch_related("members").filter(pk=group_id).first()
     if group is None:
         raise MarketApiError("对标组不存在", code="not_found", status=404)
-    return {"item": _serialize_group(group, include_metrics=True)}
+    return {"item": _serialize_group(group, include_metrics=True, as_of_date=clean_as_of)}
 
 
 def _audit(actor_email: str, actor_role: str, action: str, entity_id: str, before: dict, after: dict) -> None:
@@ -652,8 +688,9 @@ def export_benchmark_group_xlsx(
     group_id: int,
     *,
     image_loader: Callable[[dict[str, object]], bytes | None] | None = None,
+    as_of_date: str | None = None,
 ) -> dict[str, object]:
-    detail = get_benchmark_group(group_id)["item"]
+    detail = get_benchmark_group(group_id, as_of_date=as_of_date)["item"]
     assert isinstance(detail, dict)
     image_bytes_by_sku: dict[str, bytes] = {}
     if image_loader is not None:
@@ -745,7 +782,8 @@ def run_benchmark_anomaly_sentinel(
     group_ids: Sequence[int] | None = None,
 ) -> dict[str, object]:
     """10:50 benchmark anomaly sentinel entrypoint (callable by M9 dingtalk_schedules.py)."""
-    today_sh = as_of_date or timezone.now().astimezone(SHANGHAI).date().isoformat()
+    clean_as_of = _validate_optional_as_of_date(as_of_date)
+    today_sh = clean_as_of or timezone.now().astimezone(SHANGHAI).date().isoformat()
     qs = MarketBenchmarkGroup.objects.prefetch_related("members").filter(sentinel_enabled=True).order_by("id")
     if group_ids is not None:
         qs = qs.filter(id__in=list(group_ids))
@@ -753,7 +791,7 @@ def run_benchmark_anomaly_sentinel(
 
     anomalies: list[dict[str, object]] = []
     for group in groups:
-        curr_period, prev_period = _latest_two_periods(group)
+        curr_period, prev_period = _latest_two_periods(group, as_of_date=clean_as_of)
         if curr_period is None or prev_period is None:
             continue
         members = list(group.members.all())

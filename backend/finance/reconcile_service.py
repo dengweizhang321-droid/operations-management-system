@@ -9,7 +9,7 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Sequence
 from datetime import date, timedelta
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import base64
 import hashlib
 import hmac
@@ -45,7 +45,18 @@ SEVEN_LOGISTICS_BILL_TYPES: tuple[str, ...] = (
     "收派服务费",
 )
 
-_INVALID_SHEET_CHARS_RE = re.compile(r"[\[\]:*?/\\]")
+BILL_TYPE_CODE_TO_LABEL: dict[str, str] = {
+    "transport_transfer_small": "运输转运费-中小件",
+    "transport_transfer_large": "运输转运费-大件",
+    "tc_value_added_small": "TC增值-中小件",
+    "transport_delivery_large": "运输费-大件配送",
+    "transport_spare": "运输费-备件",
+    "storage_spare": "仓储服务费-备件",
+    "pickup_delivery": "收派服务费",
+}
+
+_INVALID_SHEET_CHARS_RE = re.compile(r'[\[\]:*?/\\"]')
+_XML_ATTR_ENTITIES = {'"': "&quot;"}
 
 
 def _safe_xml_text(value: object) -> str:
@@ -147,7 +158,7 @@ def build_xlsx_workbook(sheets: Sequence[tuple[str, list[list[Any]]]]) -> bytes:
             "<bookViews><workbookView/></bookViews>"
             "<sheets>"
             + "".join(
-                f'<sheet name="{escape(sheet_name)}" sheetId="{idx}" r:id="rId{idx}"/>'
+                f'<sheet name="{escape(sheet_name, _XML_ATTR_ENTITIES)}" sheetId="{idx}" r:id="rId{idx}"/>'
                 for idx, (sheet_name, _) in enumerate(normalized_sheets, 1)
             )
             + "</sheets></workbook>",
@@ -215,14 +226,26 @@ def _to_cents(value: Any, *, field_name: str = "amount") -> int:
     if isinstance(value, bool):
         raise FinanceApiError(f"{field_name} 不能为布尔值")
     if isinstance(value, int):
-        return value
+        return value * 100
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise FinanceApiError(f"{field_name} 不能为 NaN 或无穷大")
+        return int((Decimal(str(value)) * Decimal(100)).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
     if isinstance(value, Decimal):
-        return int((value * 100).quantize(Decimal("1")))
+        if not value.is_finite():
+            raise FinanceApiError(f"{field_name} 不能为 NaN 或无穷大")
+        return int((value * Decimal(100)).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
     if isinstance(value, str):
         cleaned = value.strip().replace(",", "")
         if not cleaned:
             return 0
-        return int((Decimal(cleaned) * 100).quantize(Decimal("1")))
+        try:
+            dec = Decimal(cleaned)
+        except InvalidOperation as err:
+            raise FinanceApiError(f"{field_name} 金额格式无效: {value!r}") from err
+        if not dec.is_finite():
+            raise FinanceApiError(f"{field_name} 不能为 NaN 或无穷大")
+        return int((dec * Decimal(100)).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
     raise FinanceApiError(f"{field_name} 金额格式无效: {type(value).__name__}")
 
 
@@ -663,19 +686,19 @@ def generate_finance_vs_erp_diff_workbook(
         shipped_cents = (
             int(row["shippedAmountCents"])
             if "shippedAmountCents" in row and row["shippedAmountCents"] is not None
-            else _to_cents(row.get("shippedYuan") or 0, field_name="shippedYuan")
+            else _to_cents(row.get("shippedYuan"), field_name="shippedYuan")
         )
         exchange_cents = (
             int(row["exchangeAmountCents"])
             if "exchangeAmountCents" in row and row["exchangeAmountCents"] is not None
-            else _to_cents(row.get("exchangeYuan") or 0, field_name="exchangeYuan")
+            else _to_cents(row.get("exchangeYuan"), field_name="exchangeYuan")
         )
         if "singleReturnCents" in row and row["singleReturnCents"] is not None:
             single_return_cents = int(row["singleReturnCents"])
         elif "returnAmountCents" in row and row["returnAmountCents"] is not None:
             single_return_cents = abs(int(row["returnAmountCents"]))
         else:
-            single_return_cents = _to_cents(row.get("singleReturnYuan") or 0, field_name="singleReturnYuan")
+            single_return_cents = _to_cents(row.get("singleReturnYuan"), field_name="singleReturnYuan")
         rebate_override = row.get("kingdeeRebateCents")
         item_vals = {
             "erp_shop_name": shop_name,
@@ -761,7 +784,7 @@ def generate_finance_vs_erp_diff_workbook(
         amt = (
             int(rrow["rebateCents"])
             if "rebateCents" in rrow and rrow["rebateCents"] is not None
-            else _to_cents(rrow.get("rebateYuan") or 0, field_name="rebateYuan")
+            else _to_cents(rrow.get("rebateYuan"), field_name="rebateYuan")
         )
         norm_p = canonical_reconcile_platform(raw_p, raw_s)
         raw_tok = _clean_shop_token(raw_s)
@@ -1001,7 +1024,9 @@ def _dedupe_logistics_bills(rows: Sequence[dict[str, Any]]) -> list[dict[str, An
     for idx, row in enumerate(rows):
         fee_id = str(row.get("feeId") or row.get("fee_id") or "").strip()
         bill_no = str(row.get("billNo") or row.get("bill_no") or "").strip()
-        bill_type = str(row.get("billType") or row.get("bill_type") or "").strip()
+        raw_code = str(row.get("billType") or row.get("bill_type") or "").strip()
+        raw_label = str(row.get("billTypeLabel") or row.get("bill_type_label") or "").strip()
+        bill_type = raw_label or BILL_TYPE_CODE_TO_LABEL.get(raw_code) or raw_code
         biz_no = str(row.get("bizNo") or row.get("biz_no") or "").strip()
         waybill_no = str(row.get("waybillNo") or row.get("waybill_no") or "").strip()
         doc_no = str(row.get("docNo") or row.get("doc_no") or "").strip()
@@ -1157,7 +1182,7 @@ def generate_selfop_rebate_reconciliation_workbook(
         amt_cents = (
             int(row["amountCents"])
             if "amountCents" in row and row["amountCents"] is not None
-            else _to_cents(row.get("amount") or 0, field_name="amount")
+            else _to_cents(row.get("amount"), field_name="amount")
         )
         tc_excluded = is_tc_freight_doc(row)
         rebate_eligible = _is_rebate_eligible_doc(row)
@@ -1240,7 +1265,9 @@ def generate_selfop_rebate_reconciliation_workbook(
     ]
 
     for bill in deduped_bills:
-        btype = str(bill.get("billType") or bill.get("bill_type") or "其他物流单").strip() or "其他物流单"
+        raw_code = str(bill.get("billType") or bill.get("bill_type") or "").strip()
+        raw_label = str(bill.get("billTypeLabel") or bill.get("bill_type_label") or "").strip()
+        btype = raw_label or BILL_TYPE_CODE_TO_LABEL.get(raw_code) or raw_code or "其他物流单"
         shop_name = str(bill.get("shopName") or bill.get("shop") or "京东自营").strip() or "京东自营"
         biz_date = str(bill.get("bizDate") or bill.get("biz_date") or "").strip()[:10]
         deduct_month = str(bill.get("deductionMonth") or bill.get("deduction_month") or "").strip()
@@ -1250,10 +1277,10 @@ def generate_selfop_rebate_reconciliation_workbook(
         if allowed_months is not None and deduct_month not in allowed_months:
             continue
 
-        orig_c = int(bill["originalAmountCents"]) if bill.get("originalAmountCents") is not None else _to_cents(bill.get("originalAmount") or 0)
-        disc_c = int(bill["discountAmountCents"]) if bill.get("discountAmountCents") is not None else _to_cents(bill.get("discountAmount") or 0)
-        adj_c = int(bill["adjustAmountCents"]) if bill.get("adjustAmountCents") is not None else _to_cents(bill.get("adjustAmount") or 0)
-        settle_c = int(bill["settleAmountCents"]) if bill.get("settleAmountCents") is not None else _to_cents(bill.get("settleAmount") or 0)
+        orig_c = int(bill["originalAmountCents"]) if bill.get("originalAmountCents") is not None else _to_cents(bill.get("originalAmount"), field_name="originalAmount")
+        disc_c = int(bill["discountAmountCents"]) if bill.get("discountAmountCents") is not None else _to_cents(bill.get("discountAmount"), field_name="discountAmount")
+        adj_c = int(bill["adjustAmountCents"]) if bill.get("adjustAmountCents") is not None else _to_cents(bill.get("adjustAmount"), field_name="adjustAmount")
+        settle_c = int(bill["settleAmountCents"]) if bill.get("settleAmountCents") is not None else _to_cents(bill.get("settleAmount"), field_name="settleAmount")
 
         t_bucket = logistics_by_type.setdefault(
             btype,

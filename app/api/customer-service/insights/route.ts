@@ -1,6 +1,7 @@
 import {
   authorizationErrorResponse,
   requireAppPrincipal,
+  requireUnrestrictedDataScope,
 } from "@/lib/auth/authorization";
 import {
   createDjangoCustomerService,
@@ -15,6 +16,7 @@ const READ_ROLES = ["viewer", "analyst", "operator", "admin"] as const;
 export async function GET(request: Request) {
   try {
     const principal = await requireAppPrincipal(READ_ROLES);
+    requireUnrestrictedDataScope(principal, "客服洞察与慢响应周报");
     await getCustomerServiceBackendMode();
     const rawQuery = new URL(request.url).searchParams.toString();
     const result = await createDjangoCustomerService().requestJson<JsonRecord>(

@@ -93,13 +93,14 @@ def _first_monday(d: date | None) -> date | None:
     return d if d.weekday() == 0 else d + timedelta(days=7 - d.weekday())
 
 
-def _completed_batch_exists() -> Exists:
-    return Exists(
-        NetshopImportBatch.objects.filter(
-            id=OuterRef("last_import_batch_id"),
-            status="completed",
-        ).exclude(id__startswith="excl-batch:")
+def _completed_batch_exists(*, include_excl: bool = True) -> Exists:
+    qs = NetshopImportBatch.objects.filter(
+        id=OuterRef("last_import_batch_id"),
+        status="completed",
     )
+    if not include_excl:
+        qs = qs.exclude(id__startswith="excl-batch:")
+    return Exists(qs)
 
 
 def _product_source_for_platform(platform: str) -> tuple[str, str]:
@@ -119,7 +120,11 @@ def resolve_report_shops(
     if shop and shop.strip():
         requested = [shop.strip(), *[s for s in requested if s != shop.strip()]]
 
-    qs = NetshopRow.objects.filter(_completed_batch_exists()).exclude(shop_name="")
+    qs = (
+        NetshopRow.objects.filter(_completed_batch_exists(include_excl=False))
+        .exclude(shop_name="")
+        .exclude(source_row_key__startswith="EXCL|")
+    )
     if platform:
         qs = qs.filter(platform=platform.strip())
     if requested:
@@ -139,10 +144,10 @@ def resolve_report_shops(
 
 def latest_full_week_end(shop_names: list[str] | None = None) -> date | None:
     qs = NetshopRow.objects.filter(
-        _completed_batch_exists(),
+        _completed_batch_exists(include_excl=False),
         dataset__in=["sku_daily", "spu_daily", "trade_overview"],
         business_date__isnull=False,
-    )
+    ).exclude(source_row_key__startswith="EXCL|")
     if shop_names:
         qs = qs.filter(shop_name__in=shop_names)
     latest = qs.aggregate(m=Max("business_date"))["m"]
@@ -185,7 +190,10 @@ def _load_daily_facts(
             business_date__gte=start_s,
             business_date__lte=end_s,
         ).filter(completed)
-        if plat == "京东" and not prod_qs.exists():
+        real_prod_qs = prod_qs.exclude(
+            source_row_key__startswith="EXCL|"
+        ).exclude(last_import_batch_id__startswith="excl-batch:")
+        if plat == "京东" and not real_prod_qs.exists():
             prod_qs = NetshopRow.objects.filter(
                 platform=plat,
                 shop_name=shop_name,
@@ -194,6 +202,13 @@ def _load_daily_facts(
                 business_date__gte=start_s,
                 business_date__lte=end_s,
             ).filter(completed)
+            real_prod_qs = prod_qs.exclude(
+                source_row_key__startswith="EXCL|"
+            ).exclude(last_import_batch_id__startswith="excl-batch:")
+
+        for bdate_str in real_prod_qs.values_list("business_date", flat=True).distinct():
+            if bdate_str:
+                covered_pairs.add((shop_name, bdate_str))
 
         for row in prod_qs.values("business_date").annotate(
             uv=Sum("visitors"),
@@ -205,7 +220,6 @@ def _load_daily_facts(
             bdate_str = row["business_date"]
             if not bdate_str:
                 continue
-            covered_pairs.add((shop_name, bdate_str))
             d = date.fromisoformat(bdate_str)
             bucket = daily[d]
             bucket["visitors"] += float(row["uv"] or 0)
@@ -296,7 +310,13 @@ def _load_top_products(
             .filter(completed)
             .exclude(**{id_col: ""})
         )
-        covered_days = qs.values("business_date").distinct().count()
+        covered_days = (
+            qs.exclude(source_row_key__startswith="EXCL|")
+            .exclude(last_import_batch_id__startswith="excl-batch:")
+            .values("business_date")
+            .distinct()
+            .count()
+        )
         has_missing = covered_days < 7
         for row in (
             qs.values(id_col)
@@ -455,10 +475,12 @@ def collect_weekly_report_data(
 
     earliest_str = (
         NetshopRow.objects.filter(
-            _completed_batch_exists(),
+            _completed_batch_exists(include_excl=False),
             shop_name__in=shop_names,
             business_date__isnull=False,
-        ).aggregate(m=Min("business_date"))["m"]
+        )
+        .exclude(source_row_key__startswith="EXCL|")
+        .aggregate(m=Min("business_date"))["m"]
     )
     earliest = date.fromisoformat(str(earliest_str)[:10]) if earliest_str else end_date - timedelta(days=6)
     first_mon = _first_monday(earliest) or (end_date - timedelta(days=6))

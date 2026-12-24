@@ -12,9 +12,8 @@ metadata:
 基于 Anthropic 技能改编，见 NOTICE。交付前参考可用的 deliverable-spec，保留原件，另存成品。下文脚本路径相对本技能目录。
 
 > **运行环境边界（最高优先级，覆盖下方英文原作中的“已预装”表述）**：
-> - **AI 沙箱容器环境未预装** `docx`（npm `docx-js`）、`python-docx`、`lxml`、`pandoc`、LibreOffice（`soffice`）或 `pdftoppm`（Poppler）。容器内严禁执行 `npm install` / `pip install` 修改环境。
-> - **容器与纯 Python 标准库环境直接可用**：通过系统工具 `generate_business_file` 生成 `.docx`，或使用 Python 标准库 `zipfile` + `xml.etree.ElementTree`（若已装 `defusedxml` 则涵盖 `scripts/merge_runs.py`、`scripts/comment.py`）解包读写 OOXML `word/document.xml` 后重新打包，回读 XML 核对段落、表格、中文和图片。无视觉渲染器时如实注明“仅完成 OOXML 结构核验，未执行 PDF/图片视觉渲染”，严禁虚报成功。
-> - **仅限已装对应依赖的宿主机环境可用**：`docx-js`（Node.js）、`python-docx`、`scripts/office/validate.py`（依赖 `lxml`）、`scripts/office/soffice.py` 与 `scripts/accept_changes.py`（依赖 LibreOffice `soffice`）、`pandoc`、`pdftoppm`。
+> - **`pi-agent` 容器已预装（容器内可直接使用）**：`python-docx`、`lxml`、`defusedxml`、`Pillow`、`openpyxl`、`XlsxWriter`、`python-pptx`、`reportlab`、`pandas` 及 Python 标准库（`zipfile`、`xml.etree.ElementTree`）。容器内可直接使用 `python-docx` 创建/编辑 `.docx`，也可运行 `scripts/merge_runs.py`、`scripts/comment.py`、`scripts/office/validate.py`（依赖 `lxml` / `defusedxml`），或调用系统工具 `generate_business_file`。
+> - **`pi-agent` 容器未预装（仅限宿主机已装对应工具时可用）**：`docx`（npm `docx-js`）、`pandoc`、LibreOffice（`soffice`，对应 `scripts/office/soffice.py` 与 `scripts/accept_changes.py`）、`pdftoppm` / `pdftotext`（Poppler）、`qpdf`、`pypdf`、`pdfplumber`、`pptxgenjs`、`jszip`。容器内严禁执行 `npm install` / `pip install` 修改环境；无 LibreOffice/Poppler 时如实注明“仅完成 `python-docx` / OOXML / `validate.py` 结构核验，未执行 PDF/图片视觉渲染”，严禁虚报成功。
 
 
 # DOCX creation, editing, and analysis
@@ -23,11 +22,11 @@ If you are about to make a new document and this session offers Claude's own doc
 
 A `.docx` is a ZIP archive of XML files. Choose your approach by task:
 
-| Task | Container / Pure Python Approach | Host-Only Approach (when dependencies exist) |
+| Task | Container (`pi-agent`) Approach | Host-Only Approach (when extra tools exist) |
 |---|---|---|
-| **Create** a new document | Call `generate_business_file` or build minimal OOXML ZIP (`[Content_Types].xml`, `_rels/.rels`, `word/document.xml`) with Python `zipfile` | Write a `docx` (npm) or `python-docx` script on host |
-| **Edit** an existing document | `zipfile` unpack → edit `word/document.xml` → `zipfile` repack | unpack → `merge_runs.py` / edit XML → `validate.py` |
-| **Read** content | Python `zipfile` + `xml.etree.ElementTree` over `word/document.xml` (`w:t` / `w:tbl`) | `pandoc -t markdown file.docx` on host |
+| **Create** a new document | Use preinstalled `python-docx`, call `generate_business_file`, or build OOXML ZIP with `zipfile` + `lxml` | Write a `docx` (npm `docx-js`) script on host |
+| **Edit** an existing document | Edit with `python-docx`, or `zipfile` unpack → `merge_runs.py` / `comment.py` / edit `word/document.xml` → repack → `validate.py` | `accept_changes.py` / `.doc` conversion via LibreOffice `soffice` |
+| **Read** content | Preinstalled `python-docx` or `zipfile` + `lxml`/`xml.etree.ElementTree` over `word/document.xml` | `pandoc -t markdown file.docx` on host |
 
 > Script paths below are relative to this skill's directory.
 
@@ -37,7 +36,7 @@ When a document runs over the page limit the user asked for, cut words. Don't sh
 
 ## Creating with docx-js — gotchas (Host-Only; NOT preinstalled in AI container)
 
-`docx` (npm) is **NOT preinstalled in AI sandbox containers** (inside containers use `generate_business_file` or pure Python `zipfile` + OOXML XML; never run `npm install` in containers). On a host environment where `docx` is already installed, these are the footguns:
+`docx` (npm `docx-js`) is **NOT preinstalled in `pi-agent` containers** (inside containers use preinstalled `python-docx`, `generate_business_file`, or `zipfile` + `lxml`; never run `npm install` in containers). On a host environment where `docx` is already installed, these are the footguns:
 
 - **Page size defaults to A4.** For US Letter set `page: { size: { width: 12240, height: 15840 } }` (DXA; 1440 = 1″).
 - **Landscape:** pass portrait dimensions and `orientation: PageOrientation.LANDSCAPE` — docx-js swaps width/height internally.
@@ -54,7 +53,7 @@ When a document runs over the page limit the user asked for, cut words. Don't sh
 
 ## Verify the output
 
-In AI containers (without LibreOffice or Poppler), verify via Python `zipfile` + `xml.etree.ElementTree` (well-formed XML, `[Content_Types].xml`, `.rels` targets exist, text/table rows match) and state clearly that PDF visual rendering was not executed.
+In `pi-agent` containers (where `python-docx`, `lxml`, `defusedxml` are preinstalled, but LibreOffice and Poppler are not), verify via `python scripts/office/validate.py output.docx` plus `python-docx` / `zipfile` XML readback (well-formed XML, `[Content_Types].xml`, `.rels` targets exist, text/table rows match) and state clearly that PDF visual rendering was not executed.
 
 On a host machine where LibreOffice and Poppler are installed, render and inspect visually:
 
@@ -108,7 +107,7 @@ python scripts/comment.py contract.docx "This cap is too low" -o annotated.docx
 
 The script writes `comments.xml`, `commentsExtended.xml`, `commentsIds.xml`, `commentsExtensible.xml`, the relationships, and the content-type overrides. Comment IDs are auto-assigned. It then prints the `<w:commentRangeStart>`/`<w:commentRangeEnd>`/`<w:commentReference>` snippet to add to `word/document.xml` so the comment anchors to specific text — until you place those markers, the comment exists but is not visible.
 
-## Host-Only Optional Dependencies (NOT preinstalled in AI container)
+## Container Preinstalled vs. Host-Only Dependencies
 
-- Pure Python container baseline: Python stdlib (`zipfile`, `xml.etree.ElementTree`); `defusedxml` for `merge_runs.py` / `comment.py`.
-- Host-only optional tools: `docx` (npm) · `python-docx` · `lxml` (`validate.py`) · `pandoc` · LibreOffice (`soffice.py`, `accept_changes.py`) · `pdftoppm` (Poppler).
+- **`pi-agent` container preinstalled**: `python-docx`, `lxml` (`validate.py`), `defusedxml` (`merge_runs.py`, `comment.py`), `Pillow`, `openpyxl`, `XlsxWriter`, `python-pptx`, `reportlab`, `pandas`, and Python stdlib (`zipfile`, `xml.etree.ElementTree`).
+- **Host-only optional tools (NOT in `pi-agent` container)**: `docx` (npm `docx-js`) · `pandoc` · LibreOffice (`soffice`, `soffice.py`, `accept_changes.py`) · `pdftoppm` / `pdftotext` (Poppler) · `qpdf` · `pypdf` · `pdfplumber` · `pptxgenjs` · `jszip`.

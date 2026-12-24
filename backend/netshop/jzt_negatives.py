@@ -57,7 +57,12 @@ def _cs_reader_base_url() -> str:
     return raw
 
 
-def _signed_cs_get_headers(path: str, query: str) -> dict[str, str] | None:
+def _signed_cs_headers(
+    method: str,
+    path: str,
+    query: str = "",
+    body: bytes = b"",
+) -> dict[str, str] | None:
     secret = os.getenv("TERUISI_DJANGO_INTERNAL_SECRET", "")
     if len(secret.encode("utf-8")) < 32:
         return None
@@ -79,10 +84,10 @@ def _signed_cs_get_headers(path: str, query: str) -> dict[str, str] | None:
     )
     stamp = str(int(time.time()))
     req_id = f"ns-jzt-cs-{uuid.uuid4().hex[:16]}"
-    body_sha = hashlib.sha256(b"").hexdigest()
-    canonical = "\n".join(["v1", stamp, req_id, "GET", path, query, body_sha, envelope])
+    body_sha = hashlib.sha256(body).hexdigest()
+    canonical = "\n".join(["v1", stamp, req_id, method.upper(), path, query, body_sha, envelope])
     sig = hmac.new(secret.encode("utf-8"), canonical.encode("utf-8"), hashlib.sha256).hexdigest()
-    return {
+    headers = {
         "Accept": "application/json",
         "X-Teruisi-Timestamp": stamp,
         "X-Teruisi-Request-Id": req_id,
@@ -90,6 +95,13 @@ def _signed_cs_get_headers(path: str, query: str) -> dict[str, str] | None:
         "X-Teruisi-Principal": envelope,
         "X-Teruisi-Signature": f"v1={sig}",
     }
+    if method.upper() == "POST":
+        headers["Content-Type"] = "application/json; charset=utf-8"
+    return headers
+
+
+def _signed_cs_get_headers(path: str, query: str) -> dict[str, str] | None:
+    return _signed_cs_headers("GET", path, query=query)
 
 
 def _ingest_cs_text_fragment(val: object, cs_terms: set[str], cs_texts: list[str]) -> None:
@@ -103,6 +115,19 @@ def _ingest_cs_text_fragment(val: object, cs_terms: set[str], cs_texts: list[str
             cs_terms.add(tok)
 
 
+def _ingest_cs_messages(msgs: object, cs_texts: list[str]) -> None:
+    if not isinstance(msgs, list):
+        return
+    for msg in msgs[:50]:
+        if isinstance(msg, dict):
+            sender = str(msg.get("sender") or msg.get("role") or "").lower()
+            content = _norm(msg.get("text") or msg.get("content") or msg.get("message"))
+            if content and sender not in {"agent", "assistant", "robot", "system"}:
+                cs_texts.append(content.lower())
+        elif isinstance(msg, str) and msg.strip():
+            cs_texts.append(msg.strip().lower())
+
+
 def _fetch_cs_texts_via_http(
     shop_name: str, start_date: str, end_date: str
 ) -> tuple[set[str], list[str], bool]:
@@ -111,7 +136,8 @@ def _fetch_cs_texts_via_http(
     cs_texts: list[str] = []
     try:
         base_url = _cs_reader_base_url()
-    except ValueError:
+    except ValueError as exc:
+        logger.warning("jzt_negatives invalid customer_service reader base URL: %s", exc)
         return cs_terms, cs_texts, False
 
     reached = False
@@ -144,23 +170,32 @@ def _fetch_cs_texts_via_http(
             for item in parsed1.get("unconvertedByProblemType") or []:
                 if isinstance(item, dict):
                     _ingest_cs_text_fragment(item.get("problemType"), cs_terms, cs_texts)
+            for topic in parsed1.get("topUnconvertedTopics") or []:
+                if isinstance(topic, dict):
+                    _ingest_cs_text_fragment(topic.get("topic"), cs_terms, cs_texts)
             for conv in parsed1.get("slowTopConversations") or []:
                 if isinstance(conv, dict):
                     _ingest_cs_text_fragment(conv.get("productName"), cs_terms, cs_texts)
                     _ingest_cs_text_fragment(conv.get("summaryText") or conv.get("summary"), cs_terms, cs_texts)
-    except (OSError, ValueError, urllib.error.URLError):
-        pass
+    except (OSError, ValueError, urllib.error.URLError) as exc:
+        logger.warning(
+            "jzt_negatives failed to fetch customer_service insights for shop=%s: %s",
+            shop_name,
+            exc,
+        )
 
-    # 2) /api/customer-service/conversations (recent conversation summaries/messages)
+    # 2) /api/customer-service/conversations (valid query params: shopName, startDate, endDate, pageSize, includeOptions)
     conv_path = "/api/customer-service/conversations"
     conv_q = urllib.parse.urlencode(
         {
-            "shop": shop_name,
+            "shopName": shop_name,
             "startDate": start_date,
             "endDate": end_date,
             "pageSize": "100",
+            "includeOptions": "false",
         }
     )
+    snapshot_ids: list[int] = []
     h2 = _signed_cs_get_headers(conv_path, conv_q)
     if h2:
         try:
@@ -173,18 +208,56 @@ def _fetch_cs_texts_via_http(
                 for item in items:
                     if not isinstance(item, dict):
                         continue
-                    for k in ("productName", "consultationType", "summaryText", "summary"):
+                    for k in ("productName", "consultationType", "problemType", "serviceIssues", "summaryText", "summary"):
                         _ingest_cs_text_fragment(item.get(k), cs_terms, cs_texts)
                     msgs = item.get("messages")
-                    if isinstance(msgs, list):
-                        for msg in msgs[:50]:
-                            if isinstance(msg, dict):
-                                sender = str(msg.get("sender") or msg.get("role") or "").lower()
-                                content = _norm(msg.get("text") or msg.get("content") or msg.get("message"))
-                                if content and sender not in {"agent", "assistant", "robot", "system"}:
-                                    cs_texts.append(content.lower())
-        except (OSError, ValueError, urllib.error.URLError):
-            pass
+                    if isinstance(msgs, list) and msgs:
+                        _ingest_cs_messages(msgs, cs_texts)
+                    else:
+                        conv_id = item.get("id")
+                        msg_total = item.get("messageTotalCount")
+                        if (
+                            isinstance(conv_id, int)
+                            and not isinstance(conv_id, bool)
+                            and conv_id > 0
+                            and isinstance(msg_total, int)
+                            and msg_total > 0
+                            and len(snapshot_ids) < 20
+                        ):
+                            snapshot_ids.append(conv_id)
+        except (OSError, ValueError, urllib.error.URLError) as exc:
+            logger.warning(
+                "jzt_negatives failed to fetch customer_service conversations for shop=%s: %s",
+                shop_name,
+                exc,
+            )
+
+    # 3) /api/customer-service/snapshots (bounded <=20 IDs) to load actual customer message text
+    if snapshot_ids:
+        snap_path = "/api/customer-service/snapshots"
+        snap_body = json.dumps({"ids": snapshot_ids[:20]}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        h3 = _signed_cs_headers("POST", snap_path, body=snap_body)
+        if h3:
+            try:
+                req3 = urllib.request.Request(
+                    f"{base_url}{snap_path}",
+                    data=snap_body,
+                    headers=h3,
+                    method="POST",
+                )
+                with urllib.request.urlopen(req3, timeout=6) as resp3:
+                    parsed3 = json.loads(resp3.read(2 * 1024 * 1024).decode("utf-8") or "{}")
+                snap_items = parsed3.get("items") if isinstance(parsed3, dict) else None
+                if isinstance(snap_items, list):
+                    for sitem in snap_items:
+                        if isinstance(sitem, dict):
+                            _ingest_cs_messages(sitem.get("messages"), cs_texts)
+            except (OSError, ValueError, urllib.error.URLError) as exc:
+                logger.warning(
+                    "jzt_negatives failed to fetch customer_service snapshots for shop=%s: %s",
+                    shop_name,
+                    exc,
+                )
 
     return cs_terms, cs_texts, reached
 

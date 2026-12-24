@@ -1,10 +1,13 @@
 """Administrator-defined Shanghai schedules; no missed-slot replay or ambiguous resend."""
 import base64
 import json
+import logging
 import os
 import re
 from datetime import datetime, time as dt_time, timedelta, timezone as utc
 from zoneinfo import ZoneInfo
+
+logger = logging.getLogger(__name__)
 
 from django.conf import settings
 from django.utils import timezone
@@ -495,25 +498,34 @@ def _run_deterministic_schedule(row, run, principal, channel_guard):
             principal,
         )
         channel_guard()
+        yesterday = (local_date - timedelta(days=1)).isoformat()
         excl_drafts: list[dict] = []
+        excl_scan_error: str | None = None
         try:
             scan_res = system_actions.scan_netshop_exclusions(
-                {"date": (local_date - timedelta(days=1)).isoformat()},
+                {"startDate": yesterday, "endDate": yesterday, "createActionDrafts": False},
                 principal,
             )
             excl_drafts = _collect_exclusion_drafts_from_scan(scan_res, local_date - timedelta(days=1), principal)
-        except Exception:
+        except Exception as exc:
+            excl_scan_error = (str(exc).strip() or type(exc).__name__)[:200]
+            logger.warning(
+                "ops_jackyun_link_check netshop exclusion scan failed for %s: %s",
+                yesterday,
+                excl_scan_error,
+            )
             excl_drafts = []
         facts = {
             "mode": mode,
             "date": res.get("date"),
             "status": res.get("status"),
-            "shouldNotify": bool(res.get("shouldNotify")) or bool(excl_drafts),
+            "shouldNotify": bool(res.get("shouldNotify")) or bool(excl_drafts) or bool(excl_scan_error),
             "digestHash": res.get("digestHash"),
             "counts": res.get("counts"),
             "createdDraftIds": [d["id"] for d in excl_drafts],
+            **({"exclusionScanWarning": excl_scan_error} if excl_scan_error else {}),
         }
-        if not res.get("shouldNotify") and not excl_drafts:
+        if not res.get("shouldNotify") and not excl_drafts and not excl_scan_error:
             return "schedule_no_alerts", facts, "", None, {}
         msg_parts: list[str] = []
         if res.get("shouldNotify") and res.get("digestText"):
@@ -521,9 +533,13 @@ def _run_deterministic_schedule(row, run, principal, channel_guard):
         if excl_drafts:
             if msg_parts:
                 msg_parts.append("")
-            msg_parts.append(f"【网店异常订单自动扫描 · {(local_date - timedelta(days=1)).isoformat()}】发现待确认剔除草稿 {len(excl_drafts)} 份")
+            msg_parts.append(f"【网店异常订单自动扫描 · {yesterday}】发现待确认剔除草稿 {len(excl_drafts)} 份")
             for d in excl_drafts:
                 msg_parts.extend(_format_draft_confirm_block(d))
+        if excl_scan_error:
+            if msg_parts:
+                msg_parts.append("")
+            msg_parts.append(f"【网店异常订单自动扫描告警 · {yesterday}】扫描异常：{excl_scan_error}（请人工复核网店写入服务或稍后重试）")
         extra = {}
         if res.get("shouldNotify"):
             commit_body = {"date": local_date.isoformat(), "dryRun": False, "commitDigest": True}

@@ -18,6 +18,7 @@ const READ_ROLES = ["viewer", "analyst", "operator", "admin"] as const;
 export async function GET(request: Request) {
   try {
     const principal = await requireAppPrincipal(READ_ROLES);
+    requireUnrestrictedDataScope(principal, "客服排除账号读取");
     await getCustomerServiceBackendMode();
     const rawQuery = new URL(request.url).searchParams.toString();
     const result = await createDjangoCustomerService().requestJson<JsonRecord>(

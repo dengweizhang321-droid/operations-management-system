@@ -703,3 +703,110 @@ class WeeklyReportWorkbookTests(TestCase):
             )
         self.assertEqual(resp.status_code, 502, resp.content)
         self.assertEqual(resp.json()["code"], "drive_upload_failed")
+
+    def test_weekly_report_includes_confirmed_excl_deductions_without_faking_day_coverage(self) -> None:
+        from django.utils import timezone
+        from netshop import exclusions
+        from netshop.models import NetshopWriteAuthority
+
+        NetshopWriteAuthority.objects.filter(id=1).update(
+            status="postgres",
+            authority_epoch=uuid4(),
+            cutover_id="wr-excl-test",
+            migration_verify_run_id="wr-excl-test",
+            activated_at=timezone.now(),
+        )
+        # Seed a real promotion row on Week 2 Monday (2026-12-07) so EXCL| rebuilds NetshopPromotionShopDaily
+        _make_batch("b-jd-promo", "jd_promotion", "ad", "京东", "志高商用设备旗舰店")
+        NetshopRow.objects.create(
+            source_row_key="b-jd-promo:志高商用设备旗舰店:2026-12-07:SKU-1",
+            source_row_hash="rh-promo-w2-d0",
+            first_import_batch_id="b-jd-promo",
+            last_import_batch_id="b-jd-promo",
+            source_row_number=1,
+            source="jd_promotion",
+            dataset="ad",
+            platform="京东",
+            shop_name="志高商用设备旗舰店",
+            business_date="2026-12-07",
+            sku_id="SKU-1",
+            spu_id="SKU-1",
+            product_code="SKU-1",
+            product_name="商用净水机",
+            spend_cents=12_000,
+            impressions=1200,
+            clicks=60,
+            net_orders=5,
+            net_transaction_amount_cents=60_000,
+            metrics_json={"spendCents": 12_000, "impressions": 1200, "clicks": 60, "netOrders": 5, "netTransactionAmountCents": 60_000},
+            raw_json={},
+            created_at="2026-12-21 10:00:00",
+            updated_at="2026-12-21 10:00:00",
+        )
+        _bump_netshop_revision("wr-excl-seed-promo")
+
+        # 1) Confirmed EXCL| on Week 2 Monday (2026-12-07): deduct 200元 sales, 10 UV, 1 buyer, 20元 ad spend!
+        exclusions.apply_exclusion_confirmed(
+            {
+                "platform": "京东",
+                "shopName": "志高商用设备旗舰店",
+                "businessDate": "2026-12-07",
+                "codeType": "sku",
+                "code": "SKU-1",
+                "salesDeductCents": 20_000,  # 200元
+                "qtyDeduct": 1,
+                "uvDeduct": 10,
+                "buyersDeduct": 1,
+                "adSpendDeductCents": 2_000,  # 20元
+                "triggerSource": "jackyun_flag",
+                "draftId": "wr-excl-w2",
+            },
+            actor_email="admin@example.test",
+        )
+
+        # 2) Confirmed EXCL| on Week 3 Saturday (2026-12-19) where NO real daily data exists!
+        exclusions.apply_exclusion_confirmed(
+            {
+                "platform": "京东",
+                "shopName": "志高商用设备旗舰店",
+                "businessDate": "2026-12-19",
+                "codeType": "sku",
+                "code": "SKU-1",
+                "salesDeductCents": 10_000,
+                "qtyDeduct": 1,
+                "triggerSource": "brush_warehouse",
+                "warehouse": "刷刷仓",
+                "draftId": "wr-excl-w3-missing-day",
+            },
+            actor_email="admin@example.test",
+        )
+
+        data = wr.collect_weekly_report_data("志高商用设备旗舰店", end=date(2026, 12, 20))
+        by_mon = {row["monday"]: row for row in data["weeklyRows"]}
+
+        # Week 2 originally: sales = 7 * 1200 = 8400, visitors = 700, buyers = 42, ad_spend = 7 * 120 = 840
+        # After confirmed EXCL| (-200 sales, -10 UV, -1 buyer, -20 ad_spend):
+        w2 = by_mon[self.w2_mon]
+        self.assertTrue(w2["dataComplete"])
+        self.assertAlmostEqual(w2["sales"], 8200.0, places=2)
+        self.assertEqual(w2["visitors"], 690)
+        self.assertEqual(w2["buyers"], 41)
+        self.assertAlmostEqual(w2["ad_spend"], 820.0, places=2)
+        self.assertAlmostEqual(w2["ad_ratio"], 820.0 / 8200.0, places=6)
+
+        # Week 3 originally had ONLY 5 real days (Mon..Fri); EXCL| on Saturday (2026-12-19) MUST NOT fake coverage!
+        w3 = by_mon[self.w3_mon]
+        self.assertFalse(w3["dataComplete"])
+        self.assertEqual(w3["coveredPairs"], 5)
+        self.assertEqual(w3["missingDaysCount"], 2)
+        self.assertIsNone(w3["conv"])
+
+        # Top products for Week 2 also reflects the -200 sales deduction (8400 - 200 = 8200)
+        top_w2 = wr._load_top_products([("志高商用设备旗舰店", "京东")], self.w2_mon, self.w2_mon + timedelta(days=6))
+        self.assertEqual(len(top_w2), 1)
+        self.assertAlmostEqual(top_w2[0]["sales"], 8200.0, places=2)
+        self.assertEqual(top_w2[0]["visitors"], 690)
+
+        # Top products for Week 3 still sees has_missing=True (5 real days < 7) -> conv stays None!
+        top_w3 = wr._load_top_products([("志高商用设备旗舰店", "京东")], self.w3_mon, self.w3_mon + timedelta(days=6))
+        self.assertIsNone(top_w3[0]["conv"])

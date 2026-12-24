@@ -944,3 +944,146 @@ class SplitRoleCrossDomainHttpReaderTests(TestCase):
 
         self.assertEqual(autoimport_daily_gap._call_orm_or_http(_fail_orm, _ok_http), "from_http")
         self.assertEqual(called["http"], 1)
+
+    def test_vc_product_master_and_jd_logistics_imported_status_detected_in_orm_and_http(self):
+        from inventory.jd_logistics_models import JdLogisticsBatch, JdLogisticsDepartment
+
+        check_day = date(2026, 12, 23)
+        data_day = date(2026, 12, 22)
+        now = _beijing(2026, 12, 23, 12, 30)
+
+        self.assertIn("vc_product_master", autoimport_daily_gap.SOURCE_LABELS)
+
+        rules = [
+            {
+                "ruleKey": "jd-self-operated-daily",
+                "chain": "jd_self_operated",
+                "accountKey": "jd-self-operated-masitu",
+                "browserGroup": "jd",
+                "sources": [
+                    "supply_chain_inventory",
+                    "purchase_orders",
+                    "reconciliation",
+                    "vc_product_master",
+                ],
+                "schedule": {"kind": "daily", "at": "08:40"},
+                "retry": {"intervalMinutes": 60, "until": "23:00", "maxAttempts": 6},
+                "enabled": True,
+                "trial": False,
+            },
+            {
+                "ruleKey": "jd-logistics-daily",
+                "chain": "jd_logistics",
+                "accountKey": "jd-yiyong-director",
+                "browserGroup": "jd",
+                "sources": ["flow"],
+                "schedule": {"kind": "daily", "at": "08:50"},
+                "retry": {"intervalMinutes": 60, "until": "23:00", "maxAttempts": 6},
+                "enabled": True,
+                "trial": False,
+            },
+        ]
+
+        dept = JdLogisticsDepartment.objects.create(
+            id="selfop_masitu",
+            name="马思图自营供应商",
+            business_unit_code="selfop_masitu",
+            updated_by="test@example.test",
+        )
+        for idx, sk in enumerate(
+            (
+                "self_operated",
+                "self_operated_po",
+                "self_operated_recon",
+                "self_operated_product_master",
+                "flow",
+            ),
+            1,
+        ):
+            JdLogisticsBatch.objects.create(
+                id=f"jdl-imp-{idx}",
+                department=dept,
+                source_kind=sk,
+                range_start=data_day,
+                range_end=data_day,
+                raw_file_hash=f"{idx:064x}",
+                content_hash=f"{idx + 100:064x}",
+                file_name=f"{sk}.xlsx",
+                row_count=10,
+                status="imported",
+                scope_revision=idx,
+                origin="manual",
+                identity_evidence={},
+                collected_at=now,
+                source_as_of=data_day.isoformat(),
+                actor="test@example.test",
+            )
+
+        with _isolated_rules_and_states(rules):
+            # ORM mode: all 5 sources with status="imported" (including vc_product_master) must be ok!
+            orm_res = autoimport_daily_gap.run_daily_gap_reconcile(
+                check_day, now=now, dry_run=True
+            )
+            self.assertEqual(orm_res["status"], "ok_no_gap", orm_res)
+            self.assertEqual(orm_res["counts"]["ok"], 5)
+            self.assertEqual(orm_res["counts"]["missing"], 0)
+
+            # Split-role HTTP mode: vc_product_master calls operation=product_master and reads snapshotDate
+            class _FakeResp:
+                def __init__(self, payload: dict):
+                    self._raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_args):
+                    return False
+
+                def read(self, _limit=None):
+                    return self._raw
+
+            seen_ops: list[str] = []
+
+            def _fake_urlopen(req, timeout=15):
+                url = req.full_url
+                if "operation=product_master" in url:
+                    seen_ops.append("product_master")
+                    return _FakeResp({
+                        "success": True,
+                        "data": {
+                            "hasData": True,
+                            "snapshot": {"snapshotDate": "2026-12-23", "rowCount": 42},
+                        },
+                    })
+                if "operation=batches" in url and "/api/inventory/jd-self-operated" in url:
+                    seen_ops.append("selfop_batches")
+                    return _FakeResp({
+                        "success": True,
+                        "data": {"items": [{"status": "imported", "rangeEnd": "2026-12-22"}]},
+                    })
+                if "operation=purchase_orders" in url or "operation=reconciliation" in url:
+                    seen_ops.append("po_or_recon")
+                    return _FakeResp({
+                        "success": True,
+                        "data": {"snapshot": {"rangeEnd": "2026-12-22"}},
+                    })
+                if "/api/inventory/jd-logistics" in url:
+                    seen_ops.append("jd_logistics")
+                    return _FakeResp({
+                        "success": True,
+                        "data": {"items": [{"status": "imported", "rangeStart": "2026-12-22", "rangeEnd": "2026-12-22"}]},
+                    })
+                raise AssertionError(f"Unexpected URL: {url}")
+
+            with (
+                override_settings(DJANGO_PROCESS_ROLE="workflow_writer"),
+                patch.dict(os.environ, {"TERUISI_DJANGO_INTERNAL_SECRET": TEST_SECRET}),
+                patch("urllib.request.urlopen", side_effect=_fake_urlopen),
+            ):
+                http_res = autoimport_daily_gap.run_daily_gap_reconcile(
+                    check_day, now=now, dry_run=True
+                )
+                self.assertEqual(http_res["status"], "ok_no_gap", http_res)
+                self.assertEqual(http_res["counts"]["ok"], 5)
+                self.assertEqual(http_res["counts"]["missing"], 0)
+                self.assertIn("product_master", seen_ops)

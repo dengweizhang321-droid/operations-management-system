@@ -517,8 +517,15 @@ def run_ops_jackyun_link_check(payload: dict[str, Any], principal) -> dict[str, 
 
 def scan_netshop_exclusions(payload: dict[str, Any], principal) -> dict[str, Any]:
     require_unscoped_operator_or_admin(principal, "扫描网店异常订单剔除草稿")
-    allowed = {"date", "businessDate", "lookbackDays", "shopName", "platform", "dryRun"}
-    body = {k: v for k, v in (payload or {}).items() if k in allowed}
+    raw = dict(payload or {})
+    allowed = {"startDate", "endDate", "lookbackDays", "platform", "shopName", "createActionDrafts"}
+    body: dict[str, Any] = {k: v for k, v in raw.items() if k in allowed}
+    legacy_date = str(raw.get("date") or raw.get("businessDate") or "").strip()
+    if legacy_date:
+        body.setdefault("startDate", legacy_date)
+        body.setdefault("endDate", legacy_date)
+    if "createActionDrafts" not in body:
+        body["createActionDrafts"] = False
     return _signed_post_json(
         _netshop_writer_base(),
         "/api/netshop/exclusions/scan",

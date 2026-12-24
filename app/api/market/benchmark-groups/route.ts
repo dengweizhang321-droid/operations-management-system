@@ -163,6 +163,31 @@ async function loadEmbeddableR2ImagesForGroup(
   return imagesBySku;
 }
 
+function normalizeReaderBaseUrl(value: string): URL | null {
+  if (!value.trim()) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(value);
+  } catch {
+    return null;
+  }
+  const hostname = parsed.hostname.toLowerCase();
+  const loopback = hostname === "localhost" || hostname === "127.0.0.1"
+    || hostname === "::1" || hostname === "[::1]";
+  if (
+    !/^https?:$/.test(parsed.protocol)
+    || (parsed.protocol === "http:" && !loopback)
+    || parsed.username
+    || parsed.password
+    || parsed.search
+    || parsed.hash
+    || (parsed.pathname !== "" && parsed.pathname !== "/")
+  ) {
+    return null;
+  }
+  return parsed;
+}
+
 async function requestReaderBenchmarkExportWithImages(
   principal: AppPrincipal,
   query: URLSearchParams,
@@ -171,6 +196,10 @@ async function requestReaderBenchmarkExportWithImages(
   internalSecret: string,
   signal?: AbortSignal,
 ): Promise<{ data: JsonRecord; revision: string }> {
+  const validatedBase = normalizeReaderBaseUrl(readerBaseUrl);
+  if (!validatedBase) {
+    throw new PublicApiError(503, "service_unavailable", "对标组嵌图导出服务地址配置无效");
+  }
   const rawQuery = query.toString();
   const body = encoder.encode(JSON.stringify({ imagesBySku }));
   const bodySha256 = await salesGatewayBodySha256(body);
@@ -185,11 +214,11 @@ async function requestReaderBenchmarkExportWithImages(
     requestId: crypto.randomUUID(),
   });
   headers.set("content-type", "application/json; charset=utf-8");
-  const target = new URL(MARKET_BENCHMARK_GROUPS_PATH, readerBaseUrl);
+  const target = new URL(MARKET_BENCHMARK_GROUPS_PATH, validatedBase);
   target.search = rawQuery;
   const { response, data } = await fetchBoundedJson({
     url: target.toString(),
-    init: { method: "POST", headers, body, cache: "no-store" },
+    init: { method: "POST", headers, body, cache: "no-store", redirect: "manual" },
     timeoutMs: 30_000,
     maxBytes: 16 * 1024 * 1024,
     signal,
@@ -213,25 +242,34 @@ export async function GET(request: Request) {
       const workerEnv = await resolveWorkerExportEnv();
       let exportData: JsonRecord | null = null;
       let revision = "";
-      if (workerEnv.bucket && workerEnv.readerBaseUrl && workerEnv.internalSecret.length >= 32) {
-        const imagesBySku = await loadEmbeddableR2ImagesForGroup(
-          principal,
-          groupId,
-          workerEnv.bucket,
-          workerEnv.images,
-          request.signal,
-        );
-        if (Object.keys(imagesBySku).length > 0) {
-          const posted = await requestReaderBenchmarkExportWithImages(
+      if (workerEnv.bucket && normalizeReaderBaseUrl(workerEnv.readerBaseUrl) && workerEnv.internalSecret.length >= 32) {
+        try {
+          const imagesBySku = await loadEmbeddableR2ImagesForGroup(
             principal,
-            params,
-            imagesBySku,
-            workerEnv.readerBaseUrl,
-            workerEnv.internalSecret,
+            groupId,
+            workerEnv.bucket,
+            workerEnv.images,
             request.signal,
           );
-          exportData = posted.data;
-          revision = posted.revision;
+          if (Object.keys(imagesBySku).length > 0) {
+            const posted = await requestReaderBenchmarkExportWithImages(
+              principal,
+              params,
+              imagesBySku,
+              workerEnv.readerBaseUrl,
+              workerEnv.internalSecret,
+              request.signal,
+            );
+            exportData = posted.data;
+            revision = posted.revision;
+          }
+        } catch {
+          if (request.signal.aborted) {
+            throw new PublicApiError(503, "service_unavailable", "对标组导出请求已取消");
+          }
+          // Fall back gracefully to unembedded GET export if image-embedded POST fails
+          exportData = null;
+          revision = "";
         }
       }
       if (!exportData) {

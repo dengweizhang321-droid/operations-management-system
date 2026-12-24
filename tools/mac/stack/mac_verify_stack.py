@@ -440,6 +440,8 @@ def build_service_env(service: tuple, ctx: dict, application_name: str | None = 
             env[stack_layout.CONFIG_ENV] = os.environ[stack_layout.CONFIG_ENV]
     dws_bridge_secret = ctx.get("dws_bridge_secret", "")
     dev_vars = ctx.get("dev_vars") or {}
+    if process_role == "inventory_reader":
+        env["TERUISI_DJANGO_NETSHOP_READER_BASE_URL"] = "http://127.0.0.1:8021"
     if process_role == "inventory_writer":
         # 仅库存写服务开放钉钉备货表同步与备货群消息；其他服务仍保持外部发送关闭。
         env["TERUISI_DWS_NODE_PATH"] = str(NODE_BIN)
@@ -493,6 +495,7 @@ def build_service_env(service: tuple, ctx: dict, application_name: str | None = 
         env["TERUISI_DJANGO_MARKET_READER_BASE_URL"] = "http://127.0.0.1:8031"
         env["TERUISI_DJANGO_PRODUCTS_READER_BASE_URL"] = "http://127.0.0.1:8041"
         env["TERUISI_DJANGO_INVENTORY_READER_BASE_URL"] = "http://127.0.0.1:8051"
+        env["TERUISI_DJANGO_WORKFLOW_READER_BASE_URL"] = "http://127.0.0.1:8061"
         env["TERUISI_DJANGO_CUSTOMER_SERVICE_READER_BASE_URL"] = "http://127.0.0.1:8071"
         env["TERUISI_DJANGO_ERP_REFERENCE_READER_BASE_URL"] = "http://127.0.0.1:8091"
     if process_role in {"netshop_reader", "bi_reader"}:
@@ -632,10 +635,14 @@ def probe_dws_bridge() -> tuple[bool, dict]:
         return resp.status == 200 and data.get("ok") is True, data
 
 
+def dws_bridge_code_digest() -> str:
+    return hashlib.sha256(DWS_BRIDGE_SCRIPT.read_bytes()).hexdigest()
+
+
 def stop_dws_bridge(records: dict) -> None:
     rec = records.pop("dwsBridge", None)
     pid = int((rec or {}).get("pid") or 0)
-    if pid > 1 and pid_alive(pid):
+    if pid > 1 and pid_alive(pid) and str(DWS_BRIDGE_SCRIPT.name) in command_line(pid):
         try:
             os.kill(pid, signal.SIGTERM)
         except OSError:
@@ -653,11 +660,12 @@ def ensure_dws_bridge(records: dict, ctx: dict) -> None:
     if rec_pid > 1 and pid_alive(rec_pid) and is_port_listening(DWS_BRIDGE_PORT):
         try:
             ok, data = probe_dws_bridge()
-            if ok and int(data.get("pid") or 0) == rec_pid:
+            if ok and int(data.get("pid") or 0) == rec_pid and data.get("codeDigest") == dws_bridge_code_digest():
                 return
         except Exception:
             pass
     stop_dws_bridge(records)
+    save_pids(records)
     if is_port_listening(DWS_BRIDGE_PORT):
         print(f"Warning: port {DWS_BRIDGE_PORT} already in use by external DWS bridge process", flush=True)
         return

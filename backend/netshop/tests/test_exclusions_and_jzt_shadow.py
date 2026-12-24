@@ -280,20 +280,68 @@ class NetshopExclusionsAndParityTests(TestCase):
         self.assertEqual(insights["sections"].get("invalidShopDates", []), [])
         self.assertEqual(insights["sections"]["summary"]["spend"]["value"], 7_500)
 
-        # 5) Revert restores exact original totals & aggregate parity without touching original batches!
-        revert_res = exclusions.revert_exclusion(result["exclusionIds"][0], actor_email=self.principal.email)
+        # 5) Revert restores exact original totals & aggregate parity without touching original batches
+        #    and WITHOUT issuing DELETE on netshop_import_batches (PG17 teruisi_netshop_writer ACL)!
+        batch_delete_sqls: list[str] = []
+
+        def guard_batch_delete(execute, sql, params, many, context):
+            lowered = " ".join(sql.lower().split())
+            if lowered.startswith("delete") and "netshop_import_batches" in lowered:
+                batch_delete_sqls.append(sql)
+            return execute(sql, params, many, context)
+
+        with connection.execute_wrapper(guard_batch_delete):
+            revert_res = exclusions.revert_exclusion(result["exclusionIds"][0], actor_email=self.principal.email)
+        self.assertEqual(batch_delete_sqls, [])
         self.assertEqual(revert_res["status"], "reverted")
         self.assertEqual(NetshopExclusion.objects.get(id=result["exclusionIds"][0]).status, "reverted")
         self.assertFalse(NetshopRow.objects.filter(source_row_key__startswith="EXCL|").exists())
-        self.assertFalse(
-            NetshopImportBatch.objects.filter(id__startswith="excl-batch:京东:志高商用设备旗舰店:2026-09-01").exists()
+        reverted_batches = list(
+            NetshopImportBatch.objects.filter(id__startswith="excl-batch:京东:志高商用设备旗舰店:2026-09-01")
         )
+        self.assertEqual(len(reverted_batches), 2)
+        for rb in reverted_batches:
+            self.assertEqual(rb.status, "reverted")
+            self.assertEqual(rb.row_count, 0)
+            self.assertEqual(rb.inserted_count, 0)
+            self.assertIsNone(rb.completed_at)
         insights_reverted = read_promotion_insights(self.principal, params)
         self.assertTrue(
             insights_reverted["sections"]["attribution"]["sourceMatrix"][0]["aggregateReconciled"],
             insights_reverted["sections"],
         )
         self.assertEqual(insights_reverted["sections"]["summary"]["spend"]["value"], 10_000)
+
+        # 6) Re-applying an exclusion on the same (platform, shop, date) cleanly sets status="completed"
+        #    via update_or_create without any DELETE or unique-key collision.
+        with connection.execute_wrapper(guard_batch_delete):
+            reapplied = exclusions.apply_exclusion_confirmed(
+                {
+                    "platform": "京东",
+                    "shopName": "志高商用设备旗舰店",
+                    "businessDate": "2026-09-01",
+                    "codeType": "sku",
+                    "code": "SKU-100",
+                    "salesDeductCents": 8_000,
+                    "qtyDeduct": 1,
+                    "adSpendDeductCents": 1_500,
+                    "triggerSource": "jackyun_flag",
+                    "draftId": "draft-excl-reapply",
+                },
+                actor_email=self.principal.email,
+            )
+        self.assertEqual(batch_delete_sqls, [])
+        self.assertEqual(reapplied["status"], "applied")
+        completed_again = list(
+            NetshopImportBatch.objects.filter(
+                id__startswith="excl-batch:京东:志高商用设备旗舰店:2026-09-01",
+                status="completed",
+            )
+        )
+        self.assertEqual(len(completed_again), 2)
+        for cb in completed_again:
+            self.assertGreaterEqual(cb.row_count, 1)
+            self.assertIsNotNone(cb.completed_at)
 
     def test_cross_trigger_exclusion_replaces_without_double_deduction(self) -> None:
         self._seed_sku_and_promo_day()
@@ -384,6 +432,78 @@ class NetshopExclusionsAndParityTests(TestCase):
         self.assertEqual(list_resp.status_code, 200, list_resp.content)
         self.assertTrue(list_resp.has_header("X-Netshop-Data-Revision"))
         self.assertEqual(list_resp.json()["count"], 1)
+
+    @patch.dict("os.environ", {"TERUISI_DJANGO_INTERNAL_SECRET": TEST_SECRET})
+    def test_scoped_user_exclusions_list_never_leaks_cross_platform_rows(self) -> None:
+        NetshopExclusion.objects.create(
+            platform="京东",
+            shop_name="志高商用设备旗舰店",
+            business_date="2026-09-02",
+            code_type="sku",
+            code="SKU-JD-1",
+            sales_deduct_cents=10_000,
+            trigger_source="jackyun_flag",
+            status="applied",
+            created_by=self.principal.email,
+        )
+        NetshopExclusion.objects.create(
+            platform="天猫",
+            shop_name="天猫-志高亿玖专卖店",
+            business_date="2026-09-02",
+            code_type="spu",
+            code="SPU-TM-1",
+            sales_deduct_cents=20_000,
+            trigger_source="brush_warehouse",
+            status="applied",
+            created_by=self.principal.email,
+        )
+        _bump_netshop_revision("scoped-excl-list")
+
+        jd_scope = {"platforms": ["京东"], "warehouses": [], "channels": []}
+        # Calling GET /api/netshop/exclusions WITHOUT ?platform= must ONLY return 京东 rows!
+        scoped_resp = self.client.get(
+            "/api/netshop/exclusions",
+            headers=signed_headers(
+                "/api/netshop/exclusions",
+                method="GET",
+                role="viewer",
+                scope=jd_scope,
+                request_id="excl-scoped-list-1",
+            ),
+        )
+        self.assertEqual(scoped_resp.status_code, 200, scoped_resp.content)
+        scoped_items = scoped_resp.json()["items"]
+        self.assertEqual(len(scoped_items), 1)
+        self.assertEqual({item["platform"] for item in scoped_items}, {"京东"})
+        self.assertEqual(scoped_items[0]["code"], "SKU-JD-1")
+
+        # Explicitly asking for 天猫 returns 403
+        tm_url = f"/api/netshop/exclusions?{urlencode({'platform': '天猫'})}"
+        tm_resp = self.client.get(
+            tm_url,
+            headers=signed_headers(
+                tm_url,
+                method="GET",
+                role="viewer",
+                scope=jd_scope,
+                request_id="excl-scoped-list-2",
+            ),
+        )
+        self.assertEqual(tm_resp.status_code, 403, tm_resp.content)
+
+        # Unscoped admin calling without ?platform= still sees both 京东 and 天猫
+        admin_resp = self.client.get(
+            "/api/netshop/exclusions",
+            headers=signed_headers(
+                "/api/netshop/exclusions",
+                method="GET",
+                role="admin",
+                scope=None,
+                request_id="excl-admin-list-all",
+            ),
+        )
+        self.assertEqual(admin_resp.status_code, 200, admin_resp.content)
+        self.assertEqual({item["platform"] for item in admin_resp.json()["items"]}, {"京东", "天猫"})
 
 
 class JztShadowMaturityEconomicsNegativesTests(TestCase):
@@ -1148,6 +1268,87 @@ class JztShadowMaturityEconomicsNegativesTests(TestCase):
         self.assertTrue(confirm_res["ok"])
 
     @patch.dict("os.environ", {"TERUISI_DJANGO_INTERNAL_SECRET": TEST_SECRET})
+    def test_jzt_negatives_cs_http_uses_shopName_snapshots_and_logs_warning_on_failure(self) -> None:
+        seen_requests: list[tuple[str, str, bytes | None]] = []
+
+        class FakeResp:
+            def __init__(self, body_obj: dict):
+                self._raw = json.dumps(body_obj, ensure_ascii=False).encode("utf-8")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, _n=None):
+                return self._raw
+
+        def fake_urlopen(req, timeout=6):
+            seen_requests.append((req.get_method(), req.full_url, req.data))
+            if "/api/customer-service/insights" in req.full_url:
+                return FakeResp({"unconvertedTopProblems": []})
+            if "/api/customer-service/conversations" in req.full_url:
+                return FakeResp(
+                    {
+                        "items": [
+                            {
+                                "id": 42,
+                                "productName": "商用净水机",
+                                "consultationType": "安装咨询",
+                                "messages": [],
+                                "messageTotalCount": 2,
+                            }
+                        ]
+                    }
+                )
+            if "/api/customer-service/snapshots" in req.full_url:
+                return FakeResp(
+                    {
+                        "items": [
+                            {
+                                "id": 42,
+                                "messages": [
+                                    {"sender": "customer", "content": "请问需要预留四分进水口吗"},
+                                    {"sender": "agent", "content": "是的亲"},
+                                ],
+                            }
+                        ]
+                    }
+                )
+            return FakeResp({})
+
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            cs_terms, cs_texts, reached = jzt_negatives._fetch_cs_texts_via_http(
+                self.shop, "2026-09-01", "2026-09-25"
+            )
+
+        self.assertTrue(reached)
+        conv_calls = [url for method, url, _data in seen_requests if "/api/customer-service/conversations" in url]
+        self.assertEqual(len(conv_calls), 1)
+        self.assertIn("shopName=", conv_calls[0])
+        self.assertNotIn("shop=", conv_calls[0])
+        self.assertIn("includeOptions=false", conv_calls[0])
+        snap_calls = [(method, url, data) for method, url, data in seen_requests if "/api/customer-service/snapshots" in url]
+        self.assertEqual(len(snap_calls), 1)
+        self.assertEqual(snap_calls[0][0], "POST")
+        self.assertEqual(json.loads(snap_calls[0][2].decode("utf-8")), {"ids": [42]})
+        self.assertIn("商用净水机", cs_terms)
+        self.assertTrue(any("四分进水口" in t for t in cs_texts), cs_texts)
+
+        # HTTP / network failure MUST log a warning instead of silent pass!
+        with (
+            patch("urllib.request.urlopen", side_effect=OSError("connection refused")),
+            self.assertLogs("netshop.jzt_negatives", level="WARNING") as cm,
+        ):
+            _t, _tx, reached_fail = jzt_negatives._fetch_cs_texts_via_http(
+                self.shop, "2026-09-01", "2026-09-25"
+            )
+        self.assertFalse(reached_fail)
+        self.assertTrue(any("conversations" in msg for msg in cm.output), cm.output)
+        self.assertTrue(any("insights" in msg for msg in cm.output), cm.output)
+
+    @patch.dict("os.environ", {"TERUISI_DJANGO_INTERNAL_SECRET": TEST_SECRET})
     def test_jzt_config_endpoint_shop_prefix_normalization_and_patrol_auto_bootstrap(self) -> None:
         NetshopWriteAuthority.objects.filter(id=1).update(
             status="postgres",
@@ -1201,6 +1402,99 @@ class JztShadowMaturityEconomicsNegativesTests(TestCase):
         for r in boot_patrol["runs"]:
             self.assertEqual(r["status"], "shadow_logged")
             self.assertTrue(r["dryRun"])
+
+    @patch.dict("os.environ", {"TERUISI_DJANGO_INTERNAL_SECRET": TEST_SECRET})
+    def test_jzt_config_risk_controls_forbidden_for_operator_and_allowed_for_admin(self) -> None:
+        NetshopWriteAuthority.objects.filter(id=1).update(
+            status="postgres",
+            authority_epoch=uuid.UUID("11111111-1111-4111-8111-111111111111"),
+            cutover_id="jzt-cfg-rbac-test",
+            migration_verify_run_id="jzt-cfg-rbac-test",
+            activated_at=timezone.now(),
+        )
+        self.config.enabled = False
+        self.config.dry_run = True
+        self.config.save(update_fields=["enabled", "dry_run"])
+
+        # Operator MUST get 403 for any risk-control modification!
+        forbidden_payloads = [
+            {"shopName": self.shop, "roiFuseThreshold": 0.1},
+            {"shopName": self.shop, "roiFuseWindowDays": 30},
+            {"shopName": self.shop, "maxTotalDayBudgetCents": 9_999_999},
+            {"shopName": self.shop, "dryRun": False},
+            {"shopName": self.shop, "enabled": True},
+            {"shopName": self.shop, "targetMarginBps": 500},
+        ]
+        for idx, body_obj in enumerate(forbidden_payloads, 1):
+            raw = body_bytes(body_obj)
+            resp = self.client.post(
+                "/api/netshop/jzt/config",
+                data=raw,
+                content_type="application/json; charset=utf-8",
+                headers=signed_headers(
+                    "/api/netshop/jzt/config",
+                    method="POST",
+                    role="operator",
+                    scope=None,
+                    body=raw,
+                    request_id=f"jzt-op-forbid-{idx}",
+                ),
+            )
+            self.assertEqual(resp.status_code, 403, f"payload={body_obj}: {resp.content}")
+            self.assertEqual(resp.json()["code"], "access_denied")
+            with self.assertRaises(NetshopApiError) as ctx:
+                jzt_autopilot.upsert_jzt_config(body_obj, "op@example.test", role="operator", scope=None)
+            self.assertEqual(ctx.exception.status, 403)
+
+        # Operator can safely keep/re-enable dryRun=True without flipping enabled!
+        safe_raw = body_bytes({"shopName": self.shop, "dryRun": True})
+        safe_resp = self.client.post(
+            "/api/netshop/jzt/config",
+            data=safe_raw,
+            content_type="application/json; charset=utf-8",
+            headers=signed_headers(
+                "/api/netshop/jzt/config",
+                method="POST",
+                role="operator",
+                scope=None,
+                body=safe_raw,
+                request_id="jzt-op-safe-dryrun",
+            ),
+        )
+        self.assertEqual(safe_resp.status_code, 200, safe_resp.content)
+        self.config.refresh_from_db()
+        self.assertFalse(self.config.enabled)
+        self.assertTrue(self.config.dry_run)
+
+        # Unscoped admin CAN update risk controls cleanly
+        admin_raw = body_bytes(
+            {
+                "shopName": self.shop,
+                "enabled": True,
+                "roiFuseThreshold": 1.8,
+                "maxTotalDayBudgetCents": 150_000,
+                "targetMarginBps": 2800,
+            }
+        )
+        admin_resp = self.client.post(
+            "/api/netshop/jzt/config",
+            data=admin_raw,
+            content_type="application/json; charset=utf-8",
+            headers=signed_headers(
+                "/api/netshop/jzt/config",
+                method="POST",
+                role="admin",
+                scope=None,
+                body=admin_raw,
+                request_id="jzt-admin-ok",
+            ),
+        )
+        self.assertEqual(admin_resp.status_code, 200, admin_resp.content)
+        self.config.refresh_from_db()
+        self.assertTrue(self.config.enabled)
+        self.assertEqual(self.config.roi_fuse_threshold, Decimal("1.80"))
+        self.assertEqual(self.config.max_total_day_budget_cents, 150_000)
+        self.assertEqual(self.config.target_margin_bps, 2800)
 
 
 class NetshopExclusionIsolationAndScanTests(TestCase):
@@ -1646,3 +1940,110 @@ class NetshopExclusionIsolationAndScanTests(TestCase):
         self.assertEqual(codes, {"10006601", "10006602"})
         self.assertTrue(any(":8001/api/ai/dataset-records" in u for u in seen_urls))
         self.assertTrue(any(":8112/api/ai/action-drafts" in u for u in seen_urls))
+
+    @override_settings(
+        DJANGO_PROCESS_ROLE="netshop_writer",
+        NETSHOP_WRITE_AUTHORITY_EPOCH="11111111-1111-4111-8111-111111111111",
+        NETSHOP_WRITE_CUTOVER_ID="netshop-excl-iso-test",
+    )
+    @patch.dict("os.environ", {"TERUISI_DJANGO_INTERNAL_SECRET": TEST_SECRET})
+    def test_scan_merges_same_day_same_sku_brush_warehouse_and_jackyun_flag_without_overwrite(self) -> None:
+        minted_payloads: list[dict] = []
+
+        class FakeScanResp:
+            def __init__(self, obj: dict):
+                self._raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, _n=None):
+                return self._raw
+
+        def fake_urlopen(req, timeout=15):
+            if ":8001/api/ai/dataset-records" in req.full_url:
+                return FakeScanResp(
+                    {
+                        "rows": [
+                            {
+                                "id": 101,
+                                "order_no": "JY-BOTH-BRUSH",
+                                "online_order_no": "JY-BOTH-BRUSH",
+                                "platform": "京东",
+                                "shop_name": "志高商用设备旗舰店",
+                                "channel": "京东-志高商用设备旗舰店",
+                                "warehouse": "刷刷仓",
+                                "business_type": "销售出库",
+                                "is_business_row": False,
+                                "business_date": "2026-09-21",
+                                "allocated_amount_cents": 10_000,  # 100元
+                                "quantity": 1,
+                                "online_spec_code": "10008888",
+                                "product_code": "ERP-8888",
+                            },
+                            {
+                                "id": 102,
+                                "order_no": "JY-BOTH-FLAG",
+                                "online_order_no": "JY-BOTH-FLAG",
+                                "platform": "京东",
+                                "shop_name": "志高商用设备旗舰店",
+                                "channel": "京东-志高商用设备旗舰店",
+                                "warehouse": "广东仓",
+                                "business_type": "刷单",
+                                "is_business_row": True,
+                                "business_date": "2026-09-21",
+                                "allocated_amount_cents": 20_000,  # 200元
+                                "quantity": 2,
+                                "online_spec_code": "10008888",
+                                "product_code": "ERP-8888",
+                            },
+                        ],
+                        "hasMore": False,
+                        "nextCursor": None,
+                    }
+                )
+            if ":8112/api/ai/action-drafts" in req.full_url:
+                body_obj = json.loads(req.data.decode("utf-8"))
+                minted_payloads.append(body_obj)
+                return FakeScanResp({"item": {"id": "dr-both", "confirmCode": "C8P3", "status": "draft"}})
+            return FakeScanResp({})
+
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            res = exclusions.scan_exclusion_candidates(
+                {
+                    "startDate": "2026-09-21",
+                    "endDate": "2026-09-21",
+                    "createActionDrafts": True,
+                    "sourceChannel": "dingtalk",
+                },
+                self.principal,
+            )
+
+        # Must merge into ONE combined candidate deducting 300元 (30,000 cents) & qty 3!
+        self.assertEqual(res["candidateCount"], 1)
+        cand = res["candidates"][0]
+        self.assertEqual(cand["code"], "10008888")
+        self.assertEqual(cand["sales_deduct_cents"], 30_000)
+        self.assertEqual(cand["qty_deduct"], 3)
+        self.assertEqual(cand["trigger_source"], "jackyun_flag")
+        self.assertEqual(cand["matchedTriggers"], ["brush_warehouse", "jackyun_flag"])
+        self.assertEqual(set(cand["source_order_refs"]), {"JY-BOTH-BRUSH", "JY-BOTH-FLAG"})
+        self.assertIn("brush_warehouse", cand["note"])
+        self.assertIn("jackyun_flag", cand["note"])
+
+        # Verify sourceChannel="dingtalk" was forwarded to /api/ai/action-drafts!
+        self.assertEqual(len(minted_payloads), 1)
+        self.assertEqual(minted_payloads[0]["sourceChannel"], "dingtalk")
+
+        # Confirming the combined draft persists the full 300元 deduction without overwrite!
+        applied = exclusions.apply_exclusion_confirmed(
+            res["drafts"][0]["payload"],
+            actor_email=self.principal.email,
+        )
+        self.assertEqual(len(applied["exclusionIds"]), 1)
+        row = NetshopRow.objects.get(source_row_key__startswith="EXCL|", dataset="sku_daily", business_date="2026-09-21")
+        self.assertEqual(row.transaction_amount_cents, -30_000)
+        self.assertEqual(row.transaction_quantity, -3)

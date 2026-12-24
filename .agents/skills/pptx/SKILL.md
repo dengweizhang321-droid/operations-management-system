@@ -12,9 +12,8 @@ metadata:
 基于 Anthropic 技能改编，见 NOTICE。交付前参考可用的 deliverable-spec，保留原件，另存成品。下文脚本路径相对本技能目录。
 
 > **运行环境边界（最高优先级，覆盖下方英文原作中的“已预装”表述）**：
-> - **AI 沙箱容器环境未预装** `pptxgenjs`、`jszip`、`react-icons`/`react`/`sharp`、`python-pptx`、`lxml`、LibreOffice（`soffice`）或 `pdftoppm`（Poppler）。容器内严禁执行 `npm install` / `pip install`。
-> - **容器与纯 Python 标准库环境直接可用**：使用 Python 标准库 `zipfile` + `xml.etree.ElementTree`（或 `defusedxml`，对应 `scripts/add_slide.py`、`scripts/clean.py`）解包修改或构建 `.pptx` OOXML（`ppt/slides/slideN.xml`），或交付离线自包含 16:9 演示 HTML；无视觉渲染器时如实注明“仅完成 OOXML 结构核验，未执行幻灯片转图视觉渲染”。
-> - **仅限已装对应依赖的宿主机环境可用**：`pptxgenjs` 与 `scripts/apply_theme.js`（依赖 `jszip`）、`scripts/slide_text.py`（依赖 `python-pptx`）、`scripts/office/validate.py`（依赖 `lxml`）、`scripts/office/soffice.py` 与 `scripts/thumbnail.py`（依赖 LibreOffice `soffice` + Poppler `pdftoppm`）。
+> - **`pi-agent` 容器已预装（容器内可直接使用）**：`python-pptx`、`lxml`、`defusedxml`、`Pillow`、`openpyxl`、`XlsxWriter`、`python-docx`、`reportlab`、`pandas` 及 Python 标准库（`zipfile`、`xml.etree.ElementTree`）。容器内可直接使用 `python-pptx` 创建/修改 `.pptx`，也可直接运行 `scripts/slide_text.py`（依赖 `python-pptx`）、`scripts/add_slide.py`、`scripts/clean.py`（依赖 `defusedxml`）、`scripts/office/validate.py`（依赖 `lxml`），或交付离线自包含 16:9 演示 HTML。
+> - **`pi-agent` 容器未预装（仅限宿主机已装对应工具时可用）**：`pptxgenjs`、`jszip`（对应 `scripts/apply_theme.js`）、`react-icons`/`react`/`sharp`、LibreOffice（`soffice`，对应 `scripts/office/soffice.py`）、`pdftoppm` / `pdftotext`（Poppler，对应 `scripts/thumbnail.py`）、`qpdf`、`pandoc`、`pypdf`、`pdfplumber`、`docx-js`。容器内严禁执行 `npm install` / `pip install`；无 LibreOffice/Poppler 时如实注明“仅完成 `slide_text.py` 内容回读与 `validate.py` 结构核验，未执行幻灯片转图视觉渲染”。
 
 
 # PPTX creation, editing, and analysis
@@ -23,11 +22,11 @@ If this session offers a dedicated slide-deck artifact type or a separate slides
 
 A `.pptx` is a ZIP archive of XML files. Choose your approach by task:
 
-| Task | Approach |
-|---|---|
-| **Create** a new deck | Write a `pptxgenjs` script — see gotchas below — and build it as a [structured deck](#structured-decks) unless the user asks for a quick throwaway |
-| **Edit** an existing deck, or build from a template | unpack → edit `ppt/slides/slideN.xml` → zip |
-| **Read** content | `python scripts/slide_text.py deck.pptx` (one block per slide under `<!-- Slide number: N -->` markers); visual grid: `python scripts/thumbnail.py deck.pptx` |
+| Task | Container (`pi-agent`) Approach | Host-Only Approach (when extra tools exist) |
+|---|---|---|
+| **Create** a new deck | Use preinstalled `python-pptx` (plus `Pillow` / `lxml`) or deliver offline 16:9 HTML | Write a `pptxgenjs` + `apply_theme.js` (`jszip`) script as a [structured deck](#structured-decks) |
+| **Edit** an existing deck, or build from a template | `zipfile` unpack → `add_slide.py` / `clean.py` / edit `ppt/slides/slideN.xml` (with `defusedxml` / `lxml`) → repack → `validate.py` | `.ppt` conversion via LibreOffice `soffice.py` |
+| **Read** content | `python scripts/slide_text.py deck.pptx` (`python-pptx` is preinstalled) | Visual grid: `python scripts/thumbnail.py deck.pptx` (needs LibreOffice + `pdftoppm`) |
 
 ## Scripts
 
@@ -45,7 +44,7 @@ Paths are relative to this skill's directory. Everything else is plain Python, `
 
 ## Creating with pptxgenjs — gotchas (Host-Only; NOT preinstalled in AI container)
 
-`pptxgenjs` is **NOT preinstalled in AI sandbox containers** (inside containers use pure Python `zipfile` + OOXML XML or self-contained presentation HTML; never run `npm install` in containers). On a host environment where `pptxgenjs` is already installed, these are the footguns:
+`pptxgenjs` and `jszip` are **NOT preinstalled in `pi-agent` containers** (inside containers use preinstalled `python-pptx`, `zipfile` + `defusedxml`/`lxml`, or self-contained presentation HTML; never run `npm install` in containers). On a host environment where `pptxgenjs` is already installed, these are the footguns:
 
 - **Set `pres.layout` before adding slides.** The default canvas is `LAYOUT_16x9` = **10" × 5.625"**, not 13.3" wide. Coordinates past the edge are written, not clamped — the shape just isn't on the slide. (`LAYOUT_WIDE` is 13.3" × 7.5".)
 - **Hex colors: never `#`, never 8 digits.** `color: "FF0000"`. Both `"#FF0000"` and alpha baked into the hex (`"00000020"`) **corrupt the file**. For translucency: `transparency: 0-100` on fills and images, `opacity: 0.0-1.0` on shadows — each is silently ignored on the other.
@@ -280,7 +279,7 @@ ls -1 "$PWD"/slide-*.jpg
 
 **After fixes, rerun all four commands above** — the PDF must be regenerated from the edited `.pptx` before `pdftoppm` can reflect your changes.
 
-## Host-Only Optional Dependencies (NOT preinstalled in AI container)
+## Container Preinstalled vs. Host-Only Dependencies
 
-- Pure Python container baseline: Python stdlib (`zipfile`, `xml.etree.ElementTree`), plus `defusedxml` / `Pillow` where present (`add_slide.py`, `clean.py`).
-- Host-only optional tools: `pptxgenjs` & `jszip` (`apply_theme.js`) · `python-pptx` (`slide_text.py`) · `lxml` (`validate.py`) · LibreOffice (`soffice.py`) · `pdftoppm` (`thumbnail.py`).
+- **`pi-agent` container preinstalled**: `python-pptx` (`slide_text.py`), `lxml` (`validate.py`), `defusedxml` (`add_slide.py`, `clean.py`), `Pillow`, `openpyxl`, `XlsxWriter`, `python-docx`, `reportlab`, `pandas`, and Python stdlib (`zipfile`, `xml.etree.ElementTree`).
+- **Host-only optional tools (NOT in `pi-agent` container)**: `pptxgenjs` & `jszip` (`apply_theme.js`) · `react-icons`/`react`/`sharp` · LibreOffice (`soffice`, `soffice.py`) · `pdftoppm` / `pdftotext` (`thumbnail.py`, Poppler) · `qpdf` · `pandoc` · `pypdf` · `pdfplumber` · `docx-js`.

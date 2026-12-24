@@ -223,8 +223,13 @@ def detect_exclusion_candidates(orders: Sequence[Mapping[str, object]]) -> dict[
     """Scan order records and propose exclusion candidates ONLY from jackyun_flag or brush_warehouse.
 
     AOV / order-amount spikes are explicitly ignored / rejected and counted in `skippedAovSpikes`.
+    Multiple orders for the same `(platform, shop_name, business_date, code_type, code)` — including
+    when both `brush_warehouse` and `jackyun_flag` match on the same day — are aggregated into a
+    single combined candidate so `apply_exclusion_confirmed` never overwrites one trigger with another.
     """
-    candidates: list[dict[str, object]] = []
+    merged_by_key: dict[tuple[str, str, str, str, str], dict[str, object]] = {}
+    triggers_by_key: dict[tuple[str, str, str, str, str], list[str]] = {}
+    notes_by_key: dict[tuple[str, str, str, str, str], list[str]] = {}
     skipped_aov = 0
     for order in orders:
         if not isinstance(order, Mapping):
@@ -237,12 +242,68 @@ def detect_exclusion_candidates(orders: Sequence[Mapping[str, object]]) -> dict[
             if _contains_forbidden_aov_trigger(order) or order.get("aovSpike") or order.get("isAovSpike"):
                 skipped_aov += 1
             continue
-        trigger_source = "jackyun_flag" if has_jackyun else "brush_warehouse"
+        order_triggers: list[str] = []
+        raw_matched = order.get("matchedTriggers")
+        if isinstance(raw_matched, (list, tuple)):
+            for t in raw_matched:
+                ts = str(t or "").strip()
+                if ts in AUTO_TRIGGER_SOURCES and ts not in order_triggers:
+                    order_triggers.append(ts)
+        if has_jackyun and "jackyun_flag" not in order_triggers:
+            order_triggers.append("jackyun_flag")
+        if has_brush_wh and "brush_warehouse" not in order_triggers:
+            order_triggers.append("brush_warehouse")
+        trigger_source = "jackyun_flag" if "jackyun_flag" in order_triggers else "brush_warehouse"
         candidate_input = {
             **dict(order),
             "triggerSource": trigger_source,
         }
-        candidates.append(normalize_exclusion_item(candidate_input, auto_mode=True))
+        norm = normalize_exclusion_item(candidate_input, auto_mode=True)
+        key = (
+            str(norm["platform"]),
+            str(norm["shop_name"]),
+            str(norm["business_date"]),
+            str(norm["code_type"]),
+            str(norm["code"]),
+        )
+        if key not in merged_by_key:
+            merged_by_key[key] = norm
+            triggers_by_key[key] = list(order_triggers)
+            notes_by_key[key] = [str(norm["note"])] if norm["note"] else []
+        else:
+            existing = merged_by_key[key]
+            existing["sales_deduct_cents"] = int(existing["sales_deduct_cents"]) + int(norm["sales_deduct_cents"])
+            existing["qty_deduct"] = int(existing["qty_deduct"]) + int(norm["qty_deduct"])
+            existing["uv_deduct"] = int(existing["uv_deduct"]) + int(norm["uv_deduct"])
+            existing["buyers_deduct"] = int(existing["buyers_deduct"]) + int(norm["buyers_deduct"])
+            existing["ad_spend_deduct_cents"] = int(existing["ad_spend_deduct_cents"]) + int(norm["ad_spend_deduct_cents"])
+            if norm["spu_uv_deduct"] is not None:
+                existing["spu_uv_deduct"] = int(existing["spu_uv_deduct"] or 0) + int(norm["spu_uv_deduct"])
+            if norm["spu_buyers_deduct"] is not None:
+                existing["spu_buyers_deduct"] = int(existing["spu_buyers_deduct"] or 0) + int(norm["spu_buyers_deduct"])
+            refs: list[str] = list(existing["source_order_refs"])  # type: ignore[arg-type]
+            for ref in norm["source_order_refs"]:  # type: ignore[attr-defined]
+                if ref not in refs and len(refs) < 200:
+                    refs.append(ref)
+            existing["source_order_refs"] = refs
+            for t in order_triggers:
+                if t not in triggers_by_key[key]:
+                    triggers_by_key[key].append(t)
+            if norm["note"] and norm["note"] not in notes_by_key[key]:
+                notes_by_key[key].append(str(norm["note"]))
+
+    candidates: list[dict[str, object]] = []
+    for key, cand in merged_by_key.items():
+        matched_triggers = sorted(triggers_by_key[key])
+        cand["trigger_source"] = "jackyun_flag" if "jackyun_flag" in matched_triggers else "brush_warehouse"
+        cand["matchedTriggers"] = matched_triggers
+        combined_note = "；".join(notes_by_key[key])
+        if len(matched_triggers) > 1 and "[triggers:" not in combined_note:
+            trig_tag = f"[triggers:{','.join(matched_triggers)}]"
+            combined_note = f"{combined_note} {trig_tag}".strip()
+        cand["note"] = combined_note[:1000]
+        candidates.append(cand)
+
     return {
         "candidates": candidates,
         "skippedAovSpikes": skipped_aov,
@@ -519,13 +580,20 @@ def _resync_excl_scope(platform: str, shop_name: str, business_date: str, *, act
         else:
             batch_id_map[sd_key] = f"{batch_prefix}:{sd_key[1]}"
 
-    # Delete obsolete synthetic EXCL| batches for this scope/date (never touch original batches!).
+    # Mark obsolete synthetic EXCL| batches as reverted for this scope/date
+    # (never touch original batches, and never DELETE NetshopImportBatch because
+    # teruisi_netshop_writer only has SELECT/INSERT/UPDATE on netshop_import_batches).
     keep_batch_ids = set(batch_id_map.values())
     NetshopImportBatch.objects.filter(
         platform=platform,
         shop_name=shop_name,
         id__startswith=batch_prefix,
-    ).exclude(id__in=keep_batch_ids).delete()
+    ).exclude(id__in=keep_batch_ids).update(
+        status="reverted",
+        row_count=0,
+        inserted_count=0,
+        completed_at=None,
+    )
 
     created_batches: list[str] = []
     product_daily_touched = False
@@ -882,12 +950,15 @@ def revert_exclusion(
 def list_exclusions(
     *,
     platform: str | None = None,
+    platforms: Sequence[str] | None = None,
     shop_name: str | None = None,
     business_date: str | None = None,
     status: str | None = None,
     limit: int = 100,
 ) -> dict[str, object]:
     qs = NetshopExclusion.objects.all().order_by("-business_date", "-id")
+    if platforms is not None:
+        qs = qs.filter(platform__in=list(platforms))
     if platform:
         qs = qs.filter(platform=platform)
     if shop_name:
@@ -1187,10 +1258,15 @@ def _fetch_flagged_sales_lines_orm_dev(*, start_date: str, end_date: str) -> lis
 def _mint_action_drafts_for_exclusions(
     draft_specs: Sequence[Mapping[str, object]],
     principal: Principal,
+    *,
+    source_channel: str = "web",
 ) -> list[dict[str, object]]:
     """Mint 4-digit confirmation code drafts via ai.writer:8112 (or savepoint ORM in development)."""
     if not draft_specs:
         return []
+    channel = str(source_channel or "web").strip().lower()
+    if channel not in {"web", "dingtalk"}:
+        raise NetshopApiError("sourceChannel 必须是 web 或 dingtalk", code="invalid_request", status=400)
     role = getattr(settings, "DJANGO_PROCESS_ROLE", "development")
     minted: list[dict[str, object]] = []
     ai_base_env = os.getenv("TERUISI_DJANGO_AI_WRITER_BASE_URL", "").strip()
@@ -1210,6 +1286,7 @@ def _mint_action_drafts_for_exclusions(
                         "title": spec["title"],
                         "summary": spec["summary"],
                         "payload": spec["payload"],
+                        "sourceChannel": channel,
                     },
                     principal,
                 )
@@ -1236,6 +1313,7 @@ def _mint_action_drafts_for_exclusions(
                             "title": spec["title"],
                             "summary": spec["summary"],
                             "payload": spec["payload"],
+                            "sourceChannel": channel,
                         },
                         principal,
                     )
@@ -1260,6 +1338,7 @@ def scan_exclusion_candidates(
         "shopName",
         "orders",
         "createActionDrafts",
+        "sourceChannel",
     }
     if set(body) - allowed_keys:
         raise NetshopApiError("异常单扫描请求包含未知字段", code="invalid_request", status=400)
@@ -1282,6 +1361,9 @@ def scan_exclusion_candidates(
         raise NetshopApiError("platform 必须是 京东 或 天猫", code="invalid_request", status=400)
     filter_shop = str(body.get("shopName") or "").strip()
     create_drafts = bool(body.get("createActionDrafts", True))
+    source_channel = str(body.get("sourceChannel") or "web").strip().lower()
+    if source_channel not in {"web", "dingtalk"}:
+        raise NetshopApiError("sourceChannel 必须是 web 或 dingtalk", code="invalid_request", status=400)
 
     if "orders" in body and body["orders"] is not None:
         raw_orders = body["orders"]
@@ -1336,7 +1418,7 @@ def scan_exclusion_candidates(
                     source_mode = "single_db_orm_fallback"
 
         scanned_line_count = len(raw_lines)
-        aggregated: dict[tuple[str, str, str, str, str, str], dict[str, object]] = {}
+        aggregated: dict[tuple[str, str, str, str, str], dict[str, object]] = {}
         for line in raw_lines:
             outlet = _canonical_netshop_outlet(
                 str(line.get("platform") or ""),
@@ -1372,8 +1454,7 @@ def scan_exclusion_candidates(
             has_flag = biz_type in JACKYUN_SPECIAL_FLAGS
             if not is_brush_wh and not has_flag:
                 continue
-            trig = "jackyun_flag" if has_flag else "brush_warehouse"
-            agg_key = (plat, shop, bdate, code_type, code, trig)
+            agg_key = (plat, shop, bdate, code_type, code)
             bucket = aggregated.setdefault(
                 agg_key,
                 {
@@ -1384,20 +1465,48 @@ def scan_exclusion_candidates(
                     "code": code,
                     "salesDeductCents": 0,
                     "qtyDeduct": 0,
-                    "warehouse": wh if is_brush_wh else "",
-                    "jackyunFlag": biz_type if has_flag else "",
-                    "is_business_row": bool(line.get("is_business_row", True)),
+                    "warehouse": "",
+                    "jackyunFlag": "",
+                    "is_business_row": True,
                     "sourceOrderRefs": [],
-                    "note": f"自动扫描：{wh or biz_type}",
+                    "matchedTriggers": [],
+                    "_reasons": [],
                 },
             )
             bucket["salesDeductCents"] = int(bucket["salesDeductCents"]) + max(0, amt)
             bucket["qtyDeduct"] = int(bucket["qtyDeduct"]) + max(0, qty)
+            if is_brush_wh:
+                if wh in BRUSH_WAREHOUSES and not bucket["warehouse"]:
+                    bucket["warehouse"] = wh
+                if line.get("is_business_row") is False:
+                    bucket["is_business_row"] = False
+                if "brush_warehouse" not in bucket["matchedTriggers"]:  # type: ignore[operator]
+                    bucket["matchedTriggers"].append("brush_warehouse")  # type: ignore[attr-defined]
+                reason_lbl = wh or "brush_warehouse"
+                if reason_lbl not in bucket["_reasons"]:  # type: ignore[operator]
+                    bucket["_reasons"].append(reason_lbl)  # type: ignore[attr-defined]
+            if has_flag:
+                if not bucket["jackyunFlag"]:
+                    bucket["jackyunFlag"] = biz_type
+                if "jackyun_flag" not in bucket["matchedTriggers"]:  # type: ignore[operator]
+                    bucket["matchedTriggers"].append("jackyun_flag")  # type: ignore[attr-defined]
+                if biz_type not in bucket["_reasons"]:  # type: ignore[operator]
+                    bucket["_reasons"].append(biz_type)  # type: ignore[attr-defined]
             order_ref = str(line.get("online_order_no") or line.get("order_no") or "").strip()
             if order_ref and order_ref not in bucket["sourceOrderRefs"]:  # type: ignore[operator]
                 bucket["sourceOrderRefs"].append(order_ref)  # type: ignore[attr-defined]
 
-        detection = detect_exclusion_candidates(list(aggregated.values()))
+        merged_orders: list[dict[str, object]] = []
+        for bucket in aggregated.values():
+            triggers = sorted(bucket["matchedTriggers"])  # type: ignore[arg-type]
+            reasons = list(bucket.pop("_reasons"))  # type: ignore[arg-type]
+            bucket["matchedTriggers"] = triggers
+            reason_text = "、".join(reasons)
+            trig_suffix = f" [triggers:{','.join(triggers)}]" if len(triggers) > 1 else ""
+            bucket["note"] = f"自动扫描：{reason_text}{trig_suffix}"
+            merged_orders.append(bucket)
+
+        detection = detect_exclusion_candidates(merged_orders)
 
     # Filter out candidates already applied in NetshopExclusion
     fresh_candidates: list[dict[str, object]] = []
@@ -1454,7 +1563,9 @@ def scan_exclusion_candidates(
             }
         )
     action_drafts_minted = (
-        _mint_action_drafts_for_exclusions(drafts, principal) if create_drafts else []
+        _mint_action_drafts_for_exclusions(drafts, principal, source_channel=source_channel)
+        if create_drafts
+        else []
     )
     return {
         "ok": True,

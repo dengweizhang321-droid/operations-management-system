@@ -29,7 +29,7 @@ from . import bulk_hold
 from .dingtalk_sync import NAME_SPLIT_RE
 from .jd_logistics import SELF_OPERATED_KIND
 from .jd_logistics_models import JdLogisticsBatch, JdLogisticsFact, JdLogisticsProductMapping
-from .models import GuangdongMonitorItem, InventoryImportScopeHead, InventoryStockLine, ReplenishmentPlanItem
+from .models import GuangdongMonitorItem, InventoryImportBatch, InventoryStockLine, ReplenishmentPlanItem
 
 
 logger = logging.getLogger(__name__)
@@ -441,11 +441,16 @@ def resolve_selfop_sku_master_profiles(skus: list[str]) -> dict[str, dict[str, A
 
     stock_by_code: dict[str, InventoryStockLine] = {}
     if erp_codes:
-        head = InventoryImportScopeHead.objects.filter(dataset="stock", status="ready").first()
-        if head and head.current_batch_id:
+        latest_stock_batch_id = (
+            InventoryImportBatch.objects.filter(dataset="stock", status="completed")
+            .order_by("-snapshot_date", "-completed_at")
+            .values_list("id", flat=True)
+            .first()
+        )
+        if latest_stock_batch_id:
             for sline in (
                 InventoryStockLine.objects.filter(
-                    batch_id=head.current_batch_id,
+                    batch_id=latest_stock_batch_id,
                     product_code__in=erp_codes,
                 )
                 .order_by("-available_quantity", "id")

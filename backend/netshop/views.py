@@ -889,6 +889,7 @@ def exclusions(request: HttpRequest) -> JsonResponse:
         platforms = _platforms(principal, [raw_platform] if raw_platform else [])
         if raw_platform and raw_platform not in platforms:
             raise NetshopApiError("当前账号无权读取该平台剔除记录", code="access_denied", status=403)
+        effective_platforms = platforms if (platforms or principal.scope is not None) else list(SUPPORTED_PLATFORMS)
         shop_name = (request.GET.get("shopName") or "").strip() or None
         business_date = (request.GET.get("businessDate") or "").strip() or None
         status = (request.GET.get("status") or "").strip() or None
@@ -896,6 +897,7 @@ def exclusions(request: HttpRequest) -> JsonResponse:
         payload, revision = _consistent_read(
             lambda: list_exclusions(
                 platform=raw_platform or None,
+                platforms=effective_platforms,
                 shop_name=shop_name,
                 business_date=business_date,
                 status=status,
@@ -984,12 +986,18 @@ def jzt_status(request: HttpRequest) -> JsonResponse:
 
 @require_POST
 def jzt_config(request: HttpRequest) -> JsonResponse:
-    from .jzt_autopilot import upsert_jzt_config
+    from .jzt_autopilot import requires_admin_for_jzt_config, upsert_jzt_config
 
     try:
         principal = _principal(request, {"operator", "admin"})
         _require_unscoped(principal)
         payload = _body(request) if request.body else {}
+        if requires_admin_for_jzt_config(payload) and principal.role != "admin":
+            raise NetshopApiError(
+                "修改京准通风控参数（enabled、dryRun=False、熔断阈值/窗口、日预算上限或目标毛利率）仅限无数据范围限制的管理员（admin）执行",
+                code="access_denied",
+                status=403,
+            )
 
         def execute() -> tuple[dict[str, object], int]:
             return (

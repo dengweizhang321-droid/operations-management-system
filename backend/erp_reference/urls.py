@@ -7,6 +7,7 @@ from . import views
 read_patterns = [
     path("imports", views.imports, name="erp-imports"),
     path("consumers/query", views.consumer_query, name="erp-consumer-query"),
+    path("cost-history", views.cost_history_lookup, name="erp-cost-history"),
     path("cost-history/lookup", views.cost_history_lookup, name="erp-cost-history-lookup"),
 ]
 write_patterns = [
@@ -23,4 +24,8 @@ if settings.DJANGO_PROCESS_ROLE == "erp_reference_reader":
 elif settings.DJANGO_PROCESS_ROLE == "erp_reference_writer":
     urlpatterns.extend(write_patterns)
 elif settings.DJANGO_PROCESS_ROLE == "development":
-    urlpatterns.extend(read_patterns + write_patterns)
+    urlpatterns.extend(
+        [p for p in read_patterns if p.name != "erp-cost-history"]
+        + [p for p in write_patterns if p.name != "erp-cost-history-upsert"]
+        + [path("cost-history", views.cost_history, name="erp-cost-history")]
+    )
