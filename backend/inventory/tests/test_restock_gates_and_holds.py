@@ -351,6 +351,45 @@ class BulkHoldAndAgeLockTests(TestCase):
         self.assertEqual(res2["newlyLockedCount"], 0)
         self.assertEqual(res2["alreadyLockedCount"], 1)
 
+    def test_age_lock_releases_itself_and_respects_manual_release(self) -> None:
+        def evaluate(*rows: tuple[str, int, int | None]) -> dict[str, object]:
+            snapshot = [
+                {
+                    "skuCode": code, "productCode": code, "warehouse": "广东仓",
+                    "warehouseType": "own_warehouse", "availableQuantity": available, "inventoryAgeDays": age,
+                }
+                for code, available, age in rows
+            ]
+            with patch("inventory.bulk_hold.collect_age_snapshot_rows", return_value=snapshot):
+                return bulk_hold.evaluate_age_locks_and_warnings(auto_lock=True)
+
+        def active(code: str) -> bool:
+            return InventoryBulkHold.objects.filter(sku_code=code, active=True).exists()
+
+        self.assertEqual(evaluate(("A", 5, 200), ("B", 5, 200), ("C", 5, 200), ("D", 5, 200))["newlyLockedCount"], 4)
+        # A: age is back in range; B: sold out; C: age unknown; D: missing from the snapshot.
+        result = evaluate(("A", 5, 20), ("B", 0, 200), ("C", 5, None))
+        self.assertEqual(result["autoReleasedCount"], 2)
+        self.assertEqual([active(code) for code in "ABCD"], [False, False, True, True])
+        # One old lot is enough to keep the lock.
+        evaluate(("C", 5, 20), ("C", 1, 190))
+        self.assertTrue(active("C"))
+
+        # A manual release survives the next daily check, until the age has recovered once.
+        hold = InventoryBulkHold.objects.get(sku_code="D", active=True)
+        bulk_hold.release_holds(hold_ids=[hold.id], actor_email="op@example.test")
+        self.assertEqual(evaluate(("D", 5, 201))["manualReleaseExemptCount"], 1)
+        self.assertFalse(active("D"))
+        evaluate(("D", 5, 10))
+        self.assertEqual(evaluate(("D", 5, 181))["newlyLockedCount"], 1)
+
+        # Manual holds are never released automatically.
+        bulk_hold.add_holds(
+            warehouse_type="own_warehouse", shop_name="", items=["M"], actor_email="op@example.test"
+        )
+        evaluate(("M", 5, 10))
+        self.assertTrue(active("M"))
+
     def test_age_rows_omitting_warehouse_type_infers_selfop_from_warehouse_name(self) -> None:
         res = bulk_hold.evaluate_age_locks_and_warnings(
             age_rows=[
@@ -543,6 +582,122 @@ class SummaryAndDispatchConfirmTests(TestCase):
         self.assertEqual(len(group_gw.sends), 1)
         self.assertIn("@user-梁家明", group_gw.sends[0]["message"])
         self.assertEqual(ReplenishmentGroupDelivery.objects.filter(status="delivered").count(), 1)
+
+    def _dispatch_row(self, stock: int) -> dict[str, object]:
+        return {
+            "skuCode": "P-REPEAT",
+            "productCode": "P-REPEAT",
+            "productName": "重复下单货品",
+            "supplier": "百轮",
+            "buyer": "梁家明",
+            "availableQuantity": stock,
+            "inTransitQuantity": 0,
+            "outbound7dQuantity": 7,
+            "outbound14dQuantity": 14,
+            "outbound28dQuantity": 28,
+            "outbound30dQuantity": 30,
+        }
+
+    def _summary(self, day: date, rows: list[dict[str, object]]) -> dict[str, object]:
+        return plans.build_0915_replenishment_summary(as_of_date=day, selfop_rows=rows, age_rows=[])
+
+    def _confirm(self, summary: dict[str, object], day: date) -> dict[str, object]:
+        return plans.commit_confirmed_dispatch_plans(
+            {
+                "asOfDate": day.isoformat(),
+                "items": summary["items"],
+                "payloadSha256": summary["payloadSha256"],
+                "dryRun": True,
+            },
+            "admin@example.test",
+        )
+
+    def _confirmed_total(self, code: str) -> int:
+        return sum(
+            ReplenishmentPlanItem.objects.filter(product_code=code, status="confirmed").values_list(
+                "planned_quantity", flat=True
+            )
+        )
+
+    def test_confirmed_plan_is_not_ordered_again(self) -> None:
+        _seed_three_snapshots(own_day=self.today, tmall_day=self.today, jd_day=self.today)
+        first = self._summary(self.today, [self._dispatch_row(10)])
+        ordered = int(first["totals"]["totalPlannedQuantity"])
+        self.assertGreater(ordered, 0)
+        self._confirm(first, self.today)
+
+        # Confirming the same draft again (a retry after a timeout) reuses its plan.
+        self._confirm(first, self.today)
+        self.assertEqual(self._confirmed_total("P-REPEAT"), ordered)
+
+        # The next summary counts the unarrived plan as supply: nothing left to order.
+        again = self._summary(self.today, [self._dispatch_row(10)])
+        self.assertEqual(again["items"], [])
+        self.assertEqual(again["totals"]["coveredByOpenPlanCount"], 1)
+        self.assertIn("无需再补", again["summaryText"])
+
+        # When the gap has grown, only the difference is ordered.
+        grown = self._summary(self.today, [self._dispatch_row(7)])
+        self.assertEqual(int(grown["totals"]["totalPlannedQuantity"]), 3)
+        self._confirm(grown, self.today)
+        self.assertEqual(self._confirmed_total("P-REPEAT"), ordered + 3)
+
+        # An older draft built before those plans existed is refused as a whole.
+        stale = self._summary(self.today, [self._dispatch_row(10)])
+        stale["items"] = [{**first["items"][0], "plannedQuantity": 5}]
+        stale["payloadSha256"] = "f" * 64
+        with self.assertRaises(InventoryApiError) as ctx:
+            self._confirm(stale, self.today)
+        self.assertEqual(ctx.exception.status, 409)
+        self.assertEqual(self._confirmed_total("P-REPEAT"), ordered + 3)
+
+    def test_cancelled_plan_can_be_confirmed_again_the_same_day(self) -> None:
+        _seed_three_snapshots(own_day=self.today, tmall_day=self.today, jd_day=self.today)
+        first = self._summary(self.today, [self._dispatch_row(10)])
+        self._confirm(first, self.today)
+        ReplenishmentPlanItem.objects.filter(product_code="P-REPEAT").update(status="cancelled")
+        again = self._summary(self.today, [self._dispatch_row(10)])
+        self.assertEqual(again["payloadSha256"], first["payloadSha256"])
+        self._confirm(again, self.today)
+        self.assertEqual(self._confirmed_total("P-REPEAT"), int(first["totals"]["totalPlannedQuantity"]))
+
+    def test_plan_older_than_thirty_days_is_reported_not_deducted(self) -> None:
+        _seed_three_snapshots(own_day=self.today, tmall_day=self.today, jd_day=self.today)
+        first = self._summary(self.today, [self._dispatch_row(10)])
+        self._confirm(first, self.today)
+        ReplenishmentPlanItem.objects.filter(product_code="P-REPEAT").update(
+            order_date=self.today - timedelta(days=31)
+        )
+        later = self._summary(self.today, [self._dispatch_row(10)])
+        self.assertEqual(later["totals"]["totalPlannedQuantity"], first["totals"]["totalPlannedQuantity"])
+        self.assertEqual(later["totals"]["overduePlanCount"], 1)
+        self.assertIn("超过 30 天", later["summaryText"])
+        ReplenishmentPlanItem.objects.filter(product_code="P-REPEAT").update(
+            expected_arrival_date=self.today + timedelta(days=5)
+        )
+        self.assertEqual(self._summary(self.today, [self._dispatch_row(10)])["items"], [])
+
+    def test_two_jd_skus_of_one_product_share_one_plan(self) -> None:
+        _seed_three_snapshots(own_day=self.today, tmall_day=self.today, jd_day=self.today)
+        rows = [
+            {**self._dispatch_row(10), "skuCode": "100001"},
+            {**self._dispatch_row(10), "skuCode": "100002"},
+        ]
+        first = self._summary(self.today, rows)
+        self.assertEqual(len(first["items"]), 2)
+        total = int(first["totals"]["totalPlannedQuantity"])
+        result = self._confirm(first, self.today)
+        self.assertEqual(result["committedCount"], 1)
+        self.assertEqual(self._confirmed_total("P-REPEAT"), total)
+        # The shared plan is deducted once, not once per SKU.
+        half = int(first["items"][0]["plannedQuantity"])
+        ReplenishmentPlanItem.objects.filter(product_code="P-REPEAT").update(planned_quantity=half)
+        second = self._summary(self.today, rows)
+        self.assertEqual(int(second["totals"]["totalPlannedQuantity"]), total - half)
+        duplicate = {**first, "items": [first["items"][0], first["items"][0]], "payloadSha256": "e" * 64}
+        with self.assertRaises(InventoryApiError) as ctx:
+            self._confirm(duplicate, self.today)
+        self.assertEqual(ctx.exception.status, 422)
 
     @patch.dict("os.environ", {"TERUISI_DJANGO_INTERNAL_SECRET": TEST_SECRET})
     def test_hmac_endpoints_for_bulk_holds_summary_and_dispatch_confirm(self) -> None:

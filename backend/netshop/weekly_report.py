@@ -24,7 +24,7 @@ import zipfile
 from django.conf import settings
 from django.core.management.base import CommandError
 from django.db import ProgrammingError
-from django.db.models import Exists, Max, Min, OuterRef, Sum
+from django.db.models import Exists, Max, Min, OuterRef, Q, Sum
 
 from workflow.weekly_report_image import upload_file_to_drive
 
@@ -103,6 +103,12 @@ def _completed_batch_exists(*, include_excl: bool = True) -> Exists:
     return Exists(qs)
 
 
+_JD_VISITOR_NOTE = (
+    "京东店铺访客与成交人数取商智交易概况的全店去重人数；缺交易概况的日子访客与转化率置空，"
+    "成交人数改用商品明细相加。单品表仍为单个商品自己的访客"
+)
+
+
 def _product_source_for_platform(platform: str) -> tuple[str, str]:
     if platform == "天猫":
         return "tmall_product_daily", "spu_daily"
@@ -158,10 +164,49 @@ def latest_full_week_end(shop_names: list[str] | None = None) -> date | None:
     return last_date - timedelta(days=(last_date.weekday() + 1) % 7)
 
 
+def _load_jd_shop_people(shop_name: str, start_s: str, end_s: str) -> dict[str, tuple[float, float]]:
+    """Return {business_date: (visitors, buyers)} de-duplicated per JD shop-day.
+
+    Adding up SKU visitors counts one person once per SKU viewed, so the trade overview is the only
+    shop-level source. Confirmed exclusions are stored as negative SKU rows and are applied on top.
+    """
+    scope = NetshopRow.objects.filter(
+        platform="京东",
+        shop_name=shop_name,
+        business_date__gte=start_s,
+        business_date__lte=end_s,
+    ).filter(_completed_batch_exists())
+
+    def by_day(rows) -> dict[str, tuple[float, float]]:
+        return {
+            row["business_date"]: (float(row["uv"] or 0), float(row["buyers"] or 0))
+            for row in rows.values("business_date").annotate(
+                uv=Sum("visitors"), buyers=Sum("transaction_customers")
+            )
+            if row["business_date"]
+        }
+
+    people = by_day(
+        scope.filter(
+            source="jd_shop_overview", dataset="trade_overview", visitors__isnull=False
+        ).exclude(source_row_key__startswith="EXCL|")
+    )
+    excluded = by_day(
+        scope.filter(source="jd_sku_daily", dataset="sku_daily", source_row_key__startswith="EXCL|")
+    )
+    for day in people.keys() & excluded.keys():
+        people[day] = (people[day][0] + excluded[day][0], people[day][1] + excluded[day][1])
+    return people
+
+
 def _load_daily_facts(
     shop_platforms: list[tuple[str, str]], start: date, end: date
-) -> tuple[dict[date, dict[str, float]], set[tuple[str, str]]]:
-    """Load day-level netshop product + promotion metrics across selected shops."""
+) -> tuple[dict[date, dict[str, float]], set[tuple[str, str]], set[tuple[str, str]]]:
+    """Load day-level netshop product + promotion metrics across selected shops.
+
+    Returns the daily facts, the shop-days with product data, and those among them whose visitors
+    are unknown because JD's trade overview is missing.
+    """
     daily: dict[date, dict[str, float]] = defaultdict(
         lambda: {
             "visitors": 0.0,
@@ -177,6 +222,7 @@ def _load_daily_facts(
         }
     )
     covered_pairs: set[tuple[str, str]] = set()
+    missing_visitor_pairs: set[tuple[str, str]] = set()
     start_s, end_s = start.isoformat(), end.isoformat()
     completed = _completed_batch_exists()
 
@@ -205,10 +251,24 @@ def _load_daily_facts(
             real_prod_qs = prod_qs.exclude(
                 source_row_key__startswith="EXCL|"
             ).exclude(last_import_batch_id__startswith="excl-batch:")
+            # Both datasets describe the same sales, so a day must not add them together.
+            prod_qs = prod_qs.exclude(
+                Q(dataset="spu_daily")
+                & ~Q(source_row_key__startswith="EXCL|")
+                & Q(
+                    business_date__in=list(
+                        real_prod_qs.filter(dataset="trade_overview")
+                        .values_list("business_date", flat=True)
+                        .distinct()
+                    )
+                )
+            )
 
-        for bdate_str in real_prod_qs.values_list("business_date", flat=True).distinct():
-            if bdate_str:
-                covered_pairs.add((shop_name, bdate_str))
+        shop_days = {d for d in real_prod_qs.values_list("business_date", flat=True).distinct() if d}
+        covered_pairs.update((shop_name, d) for d in shop_days)
+        overview = _load_jd_shop_people(shop_name, start_s, end_s) if plat == "京东" else {}
+        if plat == "京东":
+            missing_visitor_pairs.update((shop_name, d) for d in shop_days if d not in overview)
 
         for row in prod_qs.values("business_date").annotate(
             uv=Sum("visitors"),
@@ -222,8 +282,15 @@ def _load_daily_facts(
                 continue
             d = date.fromisoformat(bdate_str)
             bucket = daily[d]
-            bucket["visitors"] += float(row["uv"] or 0)
-            bucket["buyers"] += float(row["buyers"] or 0)
+            if plat != "京东":
+                bucket["visitors"] += float(row["uv"] or 0)
+                bucket["buyers"] += float(row["buyers"] or 0)
+            elif bdate_str in overview:
+                visitors, buyers = overview[bdate_str]
+                bucket["visitors"] += visitors
+                bucket["buyers"] += buyers
+            else:
+                bucket["buyers"] += float(row["buyers"] or 0)
             bucket["orders"] += float(row["orders"] or 0)
             bucket["qty"] += float(row["qty"] or 0)
             bucket["sales"] += float(row["amt"] or 0) / 100.0
@@ -285,7 +352,7 @@ def _load_daily_facts(
                 bucket["ad_orders"] += float(row["orders"] or 0)
                 bucket["ad_order_amount"] += float(row["amt"] or 0) / 100.0
 
-    return daily, covered_pairs
+    return daily, covered_pairs, missing_visitor_pairs
 
 
 def _load_top_products(
@@ -492,7 +559,7 @@ def collect_weekly_report_data(
 
     # Also load 1 extra prior week and year-ago week if present for WoW/YoY comparability
     fetch_start = min(data_start - timedelta(days=7), mondays[0] - timedelta(days=364))
-    daily, covered_pairs = _load_daily_facts(shop_platforms, fetch_start, end_date)
+    daily, covered_pairs, missing_visitor_pairs = _load_daily_facts(shop_platforms, fetch_start, end_date)
 
     weekly_rows: list[dict[str, object]] = []
     by_monday: dict[date, dict[str, object]] = {}
@@ -506,6 +573,13 @@ def collect_weekly_report_data(
         )
         missing_pairs = max(0, expected_pairs - actual_pairs)
         data_complete = missing_pairs == 0 and expected_pairs > 0
+        visitor_gaps = sum(
+            1 for s in shop_names for d in days_list if (s, d.isoformat()) in missing_visitor_pairs
+        )
+        visitors_unknown = mixed_jd_tmall or visitor_gaps > 0
+        note = "完整可比" if data_complete else f"不可比(缺{missing_pairs}店日)"
+        if visitor_gaps and not mixed_jd_tmall:
+            note += f"；访客不可比(缺{visitor_gaps}店日交易概况)"
 
         agg = defaultdict(float)
         for d in days_list:
@@ -522,7 +596,8 @@ def collect_weekly_report_data(
         ad_order_amt = round(agg["ad_order_amount"], 2)
 
         # Enforce口径: blank conversion rate when missing days OR mixed JD+Tmall
-        conv = None if (not data_complete or mixed_jd_tmall) else _div(buyers, visitors)
+        # or when a JD shop-day has no de-duplicated visitor count.
+        conv = None if (not data_complete or visitors_unknown) else _div(buyers, visitors)
         aov = _div(sales, buyers)
         ad_ratio = _div(ad_spend, sales)
 
@@ -536,8 +611,9 @@ def collect_weekly_report_data(
             "missingDaysCount": missing_pairs,
             "dataComplete": data_complete,
             "comparable": data_complete,
-            "comparableNote": "完整可比" if data_complete else f"不可比(缺{missing_pairs}店日)",
-            "visitors": None if mixed_jd_tmall else int(round(visitors)),
+            "comparableNote": note,
+            "visitorGapDays": visitor_gaps,
+            "visitors": None if visitors_unknown else int(round(visitors)),
             "buyers": int(round(buyers)),
             "orders": int(round(agg["orders"])),
             "qty": int(round(agg["qty"])),
@@ -583,17 +659,20 @@ def collect_weekly_report_data(
             d_str = d.isoformat()
             covered_day = sum(1 for s in shop_names if (s, d_str) in covered_pairs)
             day_complete = covered_day == len(shop_names)
+            visitors_known = not any((s, d_str) in missing_visitor_pairs for s in shop_names)
             vals = daily.get(d, {})
             sales = round(vals.get("sales", 0.0), 2)
             buyers = vals.get("buyers", 0.0)
             visitors = vals.get("visitors", 0.0)
             ad_spend = round(vals.get("ad_spend", 0.0), 2)
-            conv = None if (mixed_jd_tmall or not day_complete) else _div(buyers, visitors)
+            conv = (
+                None if (mixed_jd_tmall or not day_complete or not visitors_known) else _div(buyers, visitors)
+            )
             daily_rows.append(
                 {
                     "weekday": WEEKDAYS_ZH[d.weekday()],
                     "date": d_str,
-                    "visitors": None if mixed_jd_tmall else int(round(visitors)),
+                    "visitors": None if (mixed_jd_tmall or not visitors_known) else int(round(visitors)),
                     "buyers": int(round(buyers)),
                     "orders": int(round(vals.get("orders", 0.0))),
                     "qty": int(round(vals.get("qty", 0.0))),
@@ -603,6 +682,11 @@ def collect_weekly_report_data(
                     "ad_spend": ad_spend,
                     "ad_ratio": round(_div(ad_spend, sales), 6) if sales else None,
                     "dayComplete": day_complete,
+                    "dayNote": (
+                        "缺天(转化率置空)"
+                        if not day_complete
+                        else ("完整" if visitors_known or mixed_jd_tmall else "缺交易概况(访客与转化率置空)")
+                    ),
                 }
             )
 
@@ -762,7 +846,7 @@ def _build_with_openpyxl(data: dict[str, object]):
             (row["conv"], "0.00%"),
             (row["ad_spend"], "#,##0.00"),
             (row["ad_ratio"], "0.00%"),
-            ("完整" if row["dayComplete"] else "缺天(转化率置空)", None),
+            (row["dayNote"], None),
         ]
         for ci, (val, fmt) in enumerate(vals, 1):
             put(ws_day, idx, ci, val, fmt, fill=warn_fill)
@@ -850,6 +934,7 @@ def _build_with_openpyxl(data: dict[str, object]):
         ("报表范围", data["scopeLabel"]),
         ("数据截至", data["endDate"]),
         ("混合平台规则", "京东与天猫同时汇总时，访客口径不同，访客数与转化率强制置空（不可合计）"),
+        ("京东访客口径", _JD_VISITOR_NOTE),
         ("缺天可比规则", "任意周若存在缺失天，标记为不可比，环比/同比/转化率均强制置空"),
         ("公式注入防护", "所有文本单元格均经 safe_cell 转义处理（= + - @ \\t \\r 前置单引号）"),
     ]
@@ -1047,7 +1132,7 @@ def _build_pure_ooxml_bytes(data: dict[str, object]) -> bytes:
                 (r["weekday"], st_txt), (r["date"], st_txt), (r["visitors"], st_int), (r["buyers"], st_int),
                 (r["orders"], st_int), (r["qty"], st_int), (r["sales"], st_dec), (r["aov"], st_dec),
                 (r["conv"], st_pct), (r["ad_spend"], st_dec), (r["ad_ratio"], st_pct),
-                ("完整" if ok else "缺天(转化率置空)", st_txt),
+                (r["dayNote"], st_txt),
             ]
         )
 
@@ -1094,6 +1179,7 @@ def _build_pure_ooxml_bytes(data: dict[str, object]) -> bytes:
         [("报表范围", S_TITLE), (data["scopeLabel"], S_TXT)],
         [("数据截至", S_TITLE), (data["endDate"], S_TXT)],
         [("混合平台规则", S_TITLE), ("京东与天猫同时汇总时，访客口径不同，访客数与转化率强制置空（不可合计）", S_TXT)],
+        [("京东访客口径", S_TITLE), (_JD_VISITOR_NOTE, S_TXT)],
         [("缺天可比规则", S_TITLE), ("任意周若存在缺失天，标记为不可比，环比/同比/转化率均强制置空", S_TXT)],
         [("公式注入防护", S_TITLE), ("所有文本单元格均经 safe_cell 转义处理（= + - @ \\t \\r 前置单引号）", S_TXT)],
     ]

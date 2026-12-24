@@ -526,6 +526,9 @@ class InventoryBulkHold(models.Model):
     created_by = models.CharField(max_length=320, default="")
     created_at = models.DateTimeField(default=timezone.now)
     released_at = models.DateTimeField(null=True, blank=True)
+    # Set when a person releases an age lock: keeps the daily check from locking the SKU again
+    # until its stock age has dropped back to the threshold once.
+    relock_exempt = models.BooleanField(default=False)
 
     class Meta:
         db_table = "inventory_bulk_holds"

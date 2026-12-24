@@ -334,7 +334,8 @@ def release_holds(
         for row in rows:
             row.active = False
             row.released_at = now
-            row.save(update_fields=["active", "released_at"])
+            row.relock_exempt = row.hold_reason == "age_gt_180_lock"
+            row.save(update_fields=["active", "released_at", "relock_exempt"])
             released_ids.append(int(row.id))
         if released_ids:
             bump_revision({"kind": "bulk_hold_release", "count": len(released_ids), "actor": actor_email[:120]})
@@ -438,24 +439,25 @@ def evaluate_age_locks_and_warnings(
     warehouse_type_default: str = "own_warehouse",
     shop_name: str = "",
 ) -> dict[str, object]:
-    """Enforce >180d age locks (`age_gt_180_lock`) and emit 151-180d zero-sales warnings."""
+    """Enforce >180d age locks (`age_gt_180_lock`) and emit 151-180d zero-sales warnings.
+
+    With the full system snapshot (`age_rows is None`) an age lock is also released once every
+    observed row of that SKU is back within the threshold or sold out. SKUs missing from the
+    snapshot, or with stock of unknown age, stay locked. A lock that a person released is not
+    applied again until the SKU has dropped back within the threshold once.
+    """
     rows = collect_age_snapshot_rows() if age_rows is None else age_rows
     default_wh_type = _clean_warehouse_type(warehouse_type_default)
     default_shop = _clean_shop_name(shop_name)
 
     gt_180_candidates: dict[tuple[str, str, str], dict[str, Any]] = {}
+    observed_keys: set[tuple[str, str, str]] = set()
+    unknown_age_keys: set[tuple[str, str, str]] = set()
     early_warnings: list[dict[str, Any]] = []
 
     for row in rows:
         available = int(row.get("availableQuantity") or 0)
         age_days = row.get("inventoryAgeDays")
-        if available <= 0 or age_days is None:
-            continue
-        if isinstance(age_days, bool) or not isinstance(age_days, int):
-            try:
-                age_days = int(age_days)
-            except (TypeError, ValueError):
-                continue
         sku_code = str(row.get("skuCode") or row.get("productCode") or "").strip()
         if not sku_code or len(sku_code) > 160:
             continue
@@ -469,13 +471,24 @@ def evaluate_age_locks_and_warnings(
         else:
             wh_type = default_wh_type
         row_shop = _clean_shop_name(row.get("shopName") if row.get("shopName") is not None else default_shop)
+        key = (wh_type, row_shop, sku_code)
+        observed_keys.add(key)
+        if available <= 0:
+            continue
+        if age_days is not None and (isinstance(age_days, bool) or not isinstance(age_days, int)):
+            try:
+                age_days = int(age_days)
+            except (TypeError, ValueError):
+                age_days = None
+        if age_days is None:
+            unknown_age_keys.add(key)
+            continue
         sales_30d = row.get("sales30dQuantity")
         sales_7d = row.get("sales7dQuantity")
         stock_value_cents = int(row.get("stockValueCents") or 0)
         product_name = str(row.get("productName") or product_code).strip()
 
         if age_days > AGE_LOCK_THRESHOLD_DAYS:
-            key = (wh_type, row_shop, sku_code)
             existing_entry = gt_180_candidates.get(key)
             if existing_entry is None or age_days > int(existing_entry["inventoryAgeDays"]):
                 gt_180_candidates[key] = {
@@ -528,20 +541,45 @@ def evaluate_age_locks_and_warnings(
         )
     )
 
+    # Caller-supplied rows may be a partial list, so only the system snapshot can clear a lock.
+    cleared_keys = (
+        observed_keys - set(gt_180_candidates) - unknown_age_keys if age_rows is None else set()
+    )
+
     newly_locked: list[dict[str, object]] = []
+    auto_released: list[dict[str, object]] = []
     already_locked_count = 0
-    if auto_lock and gt_180_candidates:
+    exempt_count = 0
+    if auto_lock and (gt_180_candidates or cleared_keys):
         now = timezone.now()
         with transaction.atomic():
             lock_active_authority()
-            existing_active = {
-                (row.warehouse_type, row.shop_name, row.sku_code)
-                for row in InventoryBulkHold.objects.select_for_update().filter(active=True)
-            }
+            existing_active: set[tuple[str, str, str]] = set()
+            exempt_keys: set[tuple[str, str, str]] = set()
+            for row in InventoryBulkHold.objects.select_for_update().filter(
+                Q(active=True) | Q(relock_exempt=True)
+            ):
+                key = (row.warehouse_type, row.shop_name, row.sku_code)
+                if key in cleared_keys and not row.active:
+                    row.relock_exempt = False
+                    row.save(update_fields=["relock_exempt"])
+                elif key in cleared_keys and row.hold_reason == "age_gt_180_lock":
+                    row.active = False
+                    row.released_at = now
+                    row.note = f"{row.note}｜库龄已降回 {AGE_LOCK_THRESHOLD_DAYS} 天以内或已售完，自动解除"[-1000:]
+                    row.save(update_fields=["active", "released_at", "note"])
+                    auto_released.append(serialize_hold(row))
+                elif row.active:
+                    existing_active.add(key)
+                else:
+                    exempt_keys.add(key)
             for key in sorted(gt_180_candidates):
                 cand = gt_180_candidates[key]
                 if key in existing_active:
                     already_locked_count += 1
+                    continue
+                if key in exempt_keys:
+                    exempt_count += 1
                     continue
                 note = (
                     f"库龄 {cand['inventoryAgeDays']} 天超过 180 天自动停补锁定"
@@ -564,8 +602,14 @@ def evaluate_age_locks_and_warnings(
                     existing_active.add(key)
                 except IntegrityError:
                     already_locked_count += 1
-            if newly_locked:
-                bump_revision({"kind": "bulk_hold_age_gt_180_lock", "count": len(newly_locked)})
+            if newly_locked or auto_released:
+                bump_revision(
+                    {
+                        "kind": "bulk_hold_age_gt_180_lock",
+                        "count": len(newly_locked),
+                        "released": len(auto_released),
+                    }
+                )
 
     return {
         "ok": True,
@@ -574,6 +618,9 @@ def evaluate_age_locks_and_warnings(
         "newlyLockedCount": len(newly_locked),
         "alreadyLockedCount": already_locked_count,
         "newlyLocked": newly_locked,
+        "autoReleasedCount": len(auto_released),
+        "autoReleased": auto_released,
+        "manualReleaseExemptCount": exempt_count,
         "earlyWarningCount": len(early_warnings),
         "earlyWarnings": early_warnings,
     }

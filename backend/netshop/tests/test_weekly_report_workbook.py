@@ -121,6 +121,23 @@ class WeeklyReportWorkbookTests(TestCase):
         self.w2_mon = date(2026, 12, 7)
         self.w3_mon = date(2026, 12, 14)
 
+        # Shop-level visitors come from the trade overview, not from adding up SKU visitors.
+        _make_batch("b-jd-ov", "jd_shop_overview", "trade_overview", "京东", "志高商用设备旗舰店")
+        for monday, days, buyers in ((self.w1_mon, 7, 4), (self.w2_mon, 7, 6), (self.w3_mon, 5, 5)):
+            for i in range(days):
+                _add_product_row(
+                    batch_id="b-jd-ov",
+                    source="jd_shop_overview",
+                    dataset="trade_overview",
+                    platform="京东",
+                    shop="志高商用设备旗舰店",
+                    bdate=monday + timedelta(days=i),
+                    prod_id="",
+                    visitors=100,
+                    buyers=buyers,
+                    sales_cents=999_999,
+                )
+
         for i in range(7):
             d1 = self.w1_mon + timedelta(days=i)
             _add_product_row(
@@ -245,6 +262,44 @@ class WeeklyReportWorkbookTests(TestCase):
             prod_xml = zf.read("xl/worksheets/sheet4.xml").decode("utf-8")
             self.assertIn("'=HYPERLINK(", prod_xml)
             self.assertNotIn(">\"=HYPERLINK", prod_xml)
+
+    def test_jd_visitors_are_deduplicated_and_blank_without_trade_overview(self) -> None:
+        # The same 100 visitors also viewed a second SKU every day of week 2.
+        for i in range(7):
+            _add_product_row(
+                batch_id="b-jd",
+                source="jd_sku_daily",
+                dataset="sku_daily",
+                platform="京东",
+                shop="志高商用设备旗舰店",
+                bdate=self.w2_mon + timedelta(days=i),
+                prod_id="SKU-2",
+                visitors=100,
+                buyers=2,
+                sales_cents=30_000,
+            )
+        NetshopRow.objects.filter(
+            dataset="trade_overview", business_date=self.w1_mon.isoformat()
+        ).delete()
+        _bump_netshop_revision("drop-overview-day")
+        data = wr.collect_weekly_report_data("志高商用设备旗舰店", end=date(2026, 12, 13))
+        w1, w2 = data["weeklyRows"]
+
+        self.assertEqual((w2["visitors"], w2["buyers"]), (700, 42))
+        self.assertEqual(w2["sales"], 10_500.0)
+        self.assertAlmostEqual(w2["conv"], 0.06, places=6)
+
+        # One day without an overview: visitors and conversion are blank, sales stay comparable.
+        self.assertIsNone(w1["visitors"])
+        self.assertIsNone(w1["conv"])
+        self.assertEqual(w1["buyers"], 28)
+        self.assertTrue(w1["comparable"])
+        self.assertIn("缺1店日交易概况", w1["comparableNote"])
+        self.assertIsNone(w2["visitors_wow"])
+        self.assertIsNotNone(w2["sales_wow"])
+        self.assertEqual(data["dailyRows"][0]["dayNote"], "缺交易概况(访客与转化率置空)")
+        self.assertIsNone(data["dailyRows"][0]["visitors"])
+        self.assertEqual(data["dailyRows"][1]["visitors"], 100)
 
     def test_mixed_jd_tmall_blanks_conversion_rate(self) -> None:
         # Populate complete 7 days for Tmall on Week 2 as well
@@ -539,6 +594,8 @@ class WeeklyReportWorkbookTests(TestCase):
 
         self.assertEqual(len(data["weeklyRows"]), 1)
         self.assertEqual(data["weeklyRows"][0]["sales"], 3500.0)
+        self.assertEqual(data["weeklyRows"][0]["visitors"], 350)
+        self.assertAlmostEqual(data["weeklyRows"][0]["conv"], 0.1, places=6)
         self.assertEqual(len(seen_requests), 1)
         url, method, headers = seen_requests[0]
         self.assertEqual(method, "GET")

@@ -567,8 +567,15 @@ def evaluate_selfop_restock(
     *,
     held_skus: set[str] | None = None,
     shop_name: str | None = None,
+    open_plan_quantities: dict[tuple[str, str], int] | None = None,
 ) -> dict[str, Any]:
-    """Apply genuine shortage gap, 4-gate caps, 14d zero-sales lock, bulk holds & stop-inbound gap alerts."""
+    """Apply genuine shortage gap, 4-gate caps, 14d zero-sales lock, bulk holds & stop-inbound gap alerts.
+
+    ``open_plan_quantities`` maps (warehouse, ERP productCode) to confirmed plans that have not
+    arrived yet. They count as supply exactly once per product, even when several JD SKUs share it.
+    """
+    open_totals = dict(open_plan_quantities or {})
+    open_remaining = dict(open_totals)
     if held_skus is None:
         active_held = bulk_hold.active_hold_skus("jd_self_operated", shop_name=shop_name)
     else:
@@ -649,6 +656,10 @@ def evaluate_selfop_restock(
 
         is_held = sku_code in active_held or (bool(product_code) and product_code in active_held)
         stop_inbound = _is_stop_inbound(row)
+        warehouse = str(row.get("warehouse") or "京东自营仓")
+        plan_key = (warehouse, product_code)
+        open_total = max(0, int(open_totals.get(plan_key, 0))) if product_code else 0
+        covered_by_plan = 0
 
         if is_held:
             final_cap = 0
@@ -696,10 +707,19 @@ def evaluate_selfop_restock(
             decision = "zero_cap"
             decision_label = "上限已满不备"
         else:
-            final_cap = int(gates["cap"])
-            planned_qty = min(max(0, requested_qty), final_cap)
-            decision = "capped" if planned_qty < requested_qty else "full"
-            decision_label = "截减" if decision == "capped" else "全额"
+            # Confirmed-but-not-arrived plans are supply: they reduce both the gap and the gate cap.
+            covered_by_plan = min(requested_qty, max(0, open_remaining.get(plan_key, 0))) if product_code else 0
+            if covered_by_plan:
+                open_remaining[plan_key] -= covered_by_plan
+            remaining_request = requested_qty - covered_by_plan
+            final_cap = max(0, int(gates["rawCap"]) - covered_by_plan)
+            planned_qty = min(remaining_request, final_cap)
+            if covered_by_plan and planned_qty <= 0:
+                decision = "covered_by_open_plan"
+                decision_label = "已有未到货计划覆盖"
+            else:
+                decision = "capped" if planned_qty < remaining_request else "full"
+                decision_label = "截减" if decision == "capped" else "全额"
 
         evaluated.append(
             {
@@ -715,7 +735,7 @@ def evaluate_selfop_restock(
                 "buyer": str(row.get("buyer") or ""),
                 "operatorName": str(row.get("operatorName") or ""),
                 "department": str(row.get("department") or ""),
-                "warehouse": str(row.get("warehouse") or "京东自营仓"),
+                "warehouse": warehouse,
                 "availableQuantity": stock,
                 "inTransitQuantity": in_transit,
                 "outbound7dQuantity": int(outbound_7d) if outbound_7d is not None else None,
@@ -725,6 +745,8 @@ def evaluate_selfop_restock(
                 "missingWindows": missing_windows,
                 "gapQuantity": computed_gap,
                 "requestedQuantity": requested_qty,
+                "openPlanQuantity": open_total,
+                "openPlanDeductedQuantity": covered_by_plan,
                 "capQuantity": final_cap,
                 "suggestedQuantity": planned_qty,
                 "plannedQuantity": planned_qty,
@@ -745,6 +767,7 @@ def evaluate_selfop_restock(
             "replenishableSkus": sum(1 for item in evaluated if item["plannedQuantity"] > 0),
             "heldSkus": sum(1 for item in evaluated if item["inBulkHold"]),
             "stopInboundSkus": sum(1 for item in evaluated if item["stopInbound"]),
+            "coveredByOpenPlanSkus": sum(1 for item in evaluated if item["decision"] == "covered_by_open_plan"),
             "recent14dZeroSalesSkus": sum(1 for item in evaluated if item["decision"] == "recent_14d_zero_sales"),
             "stopInboundWithGapCount": len(stop_inbound_with_gap),
             "totalPlannedQuantity": sum(int(item["plannedQuantity"]) for item in evaluated),

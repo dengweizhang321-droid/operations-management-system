@@ -590,7 +590,7 @@ REQUIRED_INVENTORY_COLUMNS = {
     "inventory_bulk_holds": {
         "id", "warehouse_type", "shop_name", "sku_code", "product_code",
         "hold_reason", "note", "active", "created_by", "created_at",
-        "released_at",
+        "released_at", "relock_exempt",
     },
 }
 REQUIRED_INVENTORY_WRITER_COLUMNS = {
