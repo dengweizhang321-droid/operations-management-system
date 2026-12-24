@@ -1082,10 +1082,22 @@ def _build_industry_report(
     return report
 
 
+def _report_title(filters: dict[str, object]) -> str:
+    categories = list(filters["categories"])
+    profile = COMMERCIAL_DIRECT_DRINKING_PROFILE
+    if categories == [profile["category"]] and set(filters["subcategories"]) == set(profile["coreSubcategories"]):
+        return "京东商用直饮机行业汇报"
+    if not categories:
+        return "京东市场行业汇报（全部类目）"
+    if len(categories) <= 2:
+        return f"京东{'、'.join(categories)}行业汇报"
+    return f"京东市场行业汇报（{len(categories)} 个类目）"
+
+
 def _empty_industry_report(filters: dict[str, object]) -> dict[str, object]:
     return {
         "definition": {
-            "title": "京东商用直饮机行业汇报",
+            "title": _report_title(filters),
             "metricScope": "当前 TOP 榜单覆盖市场",
             "profile": {
                 **COMMERCIAL_DIRECT_DRINKING_PROFILE,

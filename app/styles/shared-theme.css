@@ -22,7 +22,7 @@
 }
 .market-section-nav > button > span { color: var(--color-text-secondary); background: var(--color-brand-soft); }
 .market-section-nav > button.active > span { color: var(--color-brand-tint); background: var(--color-brand-hover); }
-.market-section-nav > button small, .market-section-nav > button em { color: var(--color-text-muted); }
+.market-section-nav > button small { color: var(--color-text-muted); }
 .primary-button { background: var(--color-brand); border-color: var(--color-brand); box-shadow: none; }
 .primary-button:hover { background: var(--color-brand-hover); }
 .secondary-button, .filter-button { color: var(--color-text-secondary); border-color: var(--line); }

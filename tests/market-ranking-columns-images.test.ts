@@ -264,7 +264,7 @@ test("ranking table renames sales, adds the order columns and keeps the empty-ro
   assert.match(table, /item\.conversionEstimated && <small>估算<\/small>/);
   assert.match(table, /item\.orderCount === null \? "-" : count\(item\.orderCount\)/);
   const trend = view.slice(view.indexOf("function TrendDrawer"), view.indexOf("function CompareWorkspace"));
-  assert.match(trend, /<th>月份<\/th><th>预估销售额<\/th>/);
+  assert.match(trend, /<th>日期<\/th><th>预估销售额<\/th>/);
 });
 
 function candidatePager(total: number) {
