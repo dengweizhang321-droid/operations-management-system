@@ -13,6 +13,8 @@ from collections.abc import Iterable, Mapping, Sequence
 from datetime import date
 from typing import Any
 
+from django.db.models import F, Q
+
 from .comparability import Board, board, check_period_comparability
 from .models import MarketRankingEntry
 
@@ -92,6 +94,70 @@ def select_monthly_source(
         "expectedDays": expected_month_days,
         "disclosure": "当月既无完整日榜也无月榜快照，不可推算或补零全月市场规模。",
     }
+
+
+def single_source_rows(
+    rows: Sequence[MarketRankingEntry],
+    *,
+    start_date: str | None = None,
+    end_date: str | None = None,
+) -> list[MarketRankingEntry]:
+    """Keep either the daily rows or the whole-month row of each board and month, never both.
+
+    Coverage is read from the whole board, not from ``rows``: a brand or search
+    filter must not make a complete daily month look incomplete. A range that cuts
+    through a month never adds the whole-month row to that range's daily rows.
+    """
+    months = {row.period_end[:7] for row in rows}
+    if not months:
+        return list(rows)
+    month_ends = {month: f"{month}-{month_expected_days(month):02d}" for month in months}
+    whole_months = Q()
+    for month, last_day in month_ends.items():
+        whole_months |= Q(period_start=f"{month}-01", period_end=last_day)
+    boards = MarketRankingEntry.objects.filter(category__in={row.category for row in rows}).order_by()
+    columns = ("category", "scope", "ranking_dimension", "period_end")
+    monthly = {
+        (category, scope, dimension, period_end[:7])
+        for category, scope, dimension, period_end in boards.filter(whole_months).values_list(*columns).distinct()
+    }
+    if not monthly:
+        return list(rows)
+
+    daily_in_month = Q()
+    for month in {key[3] for key in monthly}:
+        daily_in_month |= Q(period_end__gte=f"{month}-01", period_end__lte=month_ends[month])
+    days: dict[tuple[str, str, str, str], int] = {}
+    daily = boards.filter(daily_in_month, period_start=F("period_end"))
+    if start_date:
+        daily = daily.filter(period_end__gte=start_date)
+    if end_date:
+        daily = daily.filter(period_end__lte=end_date)
+    for category, scope, dimension, period_end in daily.values_list(*columns).distinct():
+        key = (category, scope, dimension, period_end[:7])
+        days[key] = days.get(key, 0) + 1
+
+    use_daily: dict[tuple[str, str, str, str], bool] = {}
+    for key in monthly:
+        month, present = key[3], days.get(key, 0)
+        whole_month_in_range = (not start_date or start_date <= f"{month}-01") and (
+            not end_date or end_date >= month_ends[month]
+        )
+        use_daily[key] = (
+            select_monthly_source(present, month_expected_days(month), True)["source"] == "daily_sum"
+            if whole_month_in_range
+            else present > 0
+        )
+
+    kept = []
+    for row in rows:
+        daily_wins = use_daily.get((row.category, row.scope, row.ranking_dimension, row.period_end[:7]))
+        if daily_wins is True and is_monthly_period(row.period_start, row.period_end):
+            continue
+        if daily_wins is False and is_daily_period(row.period_start, row.period_end):
+            continue
+        kept.append(row)
+    return kept
 
 
 def resolve_category_month_source(

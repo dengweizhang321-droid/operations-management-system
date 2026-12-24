@@ -45,6 +45,7 @@ from .own_sales import own_daily_amounts, owned_codes
 from .revisions import iso
 from .ranking_query import ranking_page
 from .serialization import batch_payload
+from .source_selection import single_source_rows
 
 
 MAX_ANALYTICS_ROWS = 250_000
@@ -1261,7 +1262,10 @@ def overview(
         by_id = MarketRankingEntry.objects.filter(id__in=ranking_details).defer("raw_json").in_bulk()
         rows = [by_id[item["id"]] for item in page_rows]
     else:
-        rows = _preferred_rows(filters)
+        # The report adds rows up, so a month may come from daily boards or the month board, not both.
+        rows = single_source_rows(
+            _preferred_rows(filters), start_date=filters["startDate"], end_date=filters["endDate"]
+        )
     snapshots = _snapshot_map(rows)
     versions = _price_band_versions()
     effective_gmv, own_row_ids, real_gmv_ids = _own_sales_metrics_detail(rows)
