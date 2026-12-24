@@ -486,14 +486,23 @@ class JdSkuErpLookupPermissionTests(TestCase):
             last_import_batch_id=ns_batch.id,
         )
 
-        # Verify migration 0007 granted the exact column privileges directly to teruisi_netshop_reader
+        # Verify migration 0007 + 0008 allow teruisi_netshop_reader to pass
+        # both column-privilege checks AND RLS on sales_data_revisions (only 'erp' visible, not 'sales').
+        SalesDataRevision.objects.update_or_create(
+            domain="sales", defaults={"revision": 9, "source_digest": "c" * 64}
+        )
         with transaction.atomic():
             with connection.cursor() as cur:
                 cur.execute("SELECT 1 FROM pg_roles WHERE rolname = 'teruisi_netshop_reader'")
                 if cur.fetchone() is not None:
+                    cur.execute("ALTER TABLE public.sales_data_revisions ENABLE ROW LEVEL SECURITY")
                     cur.execute("SET LOCAL ROLE teruisi_netshop_reader")
                     validate_jd_sku_erp_lookup_read(cur)
+                    cur.execute("SELECT domain FROM public.sales_data_revisions ORDER BY domain")
+                    visible_domains = [row[0] for row in cur.fetchall()]
+                    self.assertEqual(visible_domains, ["erp"])
                     cur.execute("RESET ROLE")
+                    cur.execute("ALTER TABLE public.sales_data_revisions DISABLE ROW LEVEL SECURITY")
 
         role = "teruisi_netshop_reader_acl_test"
         with transaction.atomic():
