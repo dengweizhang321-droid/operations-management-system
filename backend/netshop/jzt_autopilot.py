@@ -10,8 +10,10 @@ from decimal import Decimal
 from pathlib import Path
 
 from django.conf import settings
-from django.db import transaction
-from django.db.models import Max
+from django.db import connection, transaction
+from django.db.models import Count, Max, Sum
+from django.db.models.fields.json import KeyTextTransform
+from django.db.models.functions import Coalesce
 from django.utils import timezone
 
 from . import jzt_economics, jzt_maturity, jzt_negatives
@@ -472,7 +474,7 @@ def _discover_negative_candidates_from_reports(
     """
     cutoff = jzt_maturity.matured_cutoff(as_of, days=7)
     date_from = cutoff - timedelta(days=max(7, window_days) - 1)
-    rows = (
+    base_qs = (
         NetshopRow.objects.filter(
             source="jd_promotion",
             dataset="ad",
@@ -480,14 +482,62 @@ def _discover_negative_candidates_from_reports(
             shop_name=shop_name,
             business_date__gte=date_from.isoformat(),
             business_date__lte=cutoff.isoformat(),
+            clicks__gt=0,
         )
         .exclude(source_row_key__startswith=_EXCL_PREFIX)
-        .values_list("business_date", "clicks", "spend_cents", "net_orders", "raw_json")
     )
     agg: dict[tuple[str, str], dict[str, object]] = defaultdict(
         lambda: {"clicks": 0, "spendCents": 0, "orders": 0, "days": set()}
     )
-    for bdate, clicks, spend_cents, orders, raw_json in rows:
+    if connection.vendor == "postgresql":
+        grouped_terms = (
+            base_qs.annotate(
+                _term=KeyTextTransform("搜索词", "raw_json"),
+                _plan=Coalesce(
+                    KeyTextTransform("计划ID", "raw_json"),
+                    KeyTextTransform("planId", "raw_json"),
+                ),
+            )
+            .exclude(_term__isnull=True)
+            .exclude(_term__in=["", "-", "—"])
+            .values("_plan", "_term")
+            .annotate(
+                total_clicks=Sum("clicks"),
+                total_spend=Sum("spend_cents"),
+                total_orders=Sum("net_orders"),
+                day_count=Count("business_date", distinct=True),
+            )
+            .filter(total_orders=0, total_clicks__gte=min_clicks, day_count__gte=4)
+        )
+        by_campaign: dict[str, list[dict[str, object]]] = defaultdict(list)
+        for item in grouped_terms:
+            term = str(item.get("_term") or "").strip()
+            if not term or term in {"-", "—"}:
+                continue
+            plan_id = str(item.get("_plan") or "default").strip() or "default"
+            by_campaign[plan_id].append(
+                {
+                    "word": term,
+                    "match": "exact",
+                    "clicks": int(item.get("total_clicks") or 0),
+                    "costCents": int(item.get("total_spend") or 0),
+                    "orders": 0,
+                    "window": f"{date_from.isoformat()}~{cutoff.isoformat()}",
+                }
+            )
+        return [
+            {
+                "campaign_id": cid,
+                "adgroup_id": "",
+                "words": sorted(words, key=lambda w: (-int(w["clicks"]), str(w["word"])))[:30],
+                "reason": f"成熟窗口内点击 ≥ {min_clicks} 且成交 0 单",
+            }
+            for cid, words in sorted(by_campaign.items())
+        ]
+
+    for bdate, clicks, spend_cents, orders, raw_json in base_qs.values_list(
+        "business_date", "clicks", "spend_cents", "net_orders", "raw_json"
+    ):
         raw = raw_json if isinstance(raw_json, dict) else {}
         term = str(raw.get("搜索词") or "").strip()
         if not term or term in {"-", "—"}:

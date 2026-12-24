@@ -838,6 +838,13 @@ class SplitRoleCrossDomainHttpReaderTests(TestCase):
                     "success": True,
                     "data": {"items": [{"status": "completed", "rangeStart": "2026-12-22", "rangeEnd": "2026-12-22"}]},
                 })
+            if url.endswith("/api/netshop/consumers/query"):
+                req_body = json.loads(req.data.decode("utf-8"))
+                self.assertEqual(req_body.get("operation"), "link_check_summary")
+                return _FakeResp({
+                    "operation": "link_check_summary",
+                    "data": {"mappedRows": [], "netshopRows": [], "truncated": False},
+                })
             if url.endswith("/api/ai/dataset-records"):
                 ds = body["dataset"]
                 q = body["query"]
@@ -904,6 +911,7 @@ class SplitRoleCrossDomainHttpReaderTests(TestCase):
 
         urls = [u for _, u, _ in seen_requests]
         self.assertTrue(any(u.startswith("http://127.0.0.1:8001/api/sales/consumers/query") for u in urls))
+        self.assertTrue(any(u.startswith("http://127.0.0.1:8021/api/netshop/consumers/query") for u in urls))
         self.assertTrue(any(u.startswith("http://127.0.0.1:8021/api/ai/dataset-records") for u in urls))
         self.assertTrue(any(u.startswith("http://127.0.0.1:8031/api/ai/dataset-records") for u in urls))
         self.assertTrue(any(u.startswith("http://127.0.0.1:8051/api/inventory/jd-logistics") for u in urls))

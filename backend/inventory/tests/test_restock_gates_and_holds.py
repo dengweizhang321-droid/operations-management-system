@@ -1255,3 +1255,35 @@ class SummaryAndDispatchConfirmTests(TestCase):
         self.assertEqual(profiles["10004321"]["productCode"], "ERP-BATCH-1")
         self.assertEqual(profiles["10004321"]["supplier"], "最新工厂")
         self.assertEqual(profiles["10004321"]["productName"], "新批次商用净水机")
+
+    def test_nullable_guangdong_overrides_do_not_crash_master_profile_resolution(self) -> None:
+        from inventory.jd_logistics_models import JdLogisticsProductMapping
+        from inventory.models import GuangdongMonitorItem
+
+        dept, _ = JdLogisticsDepartment.objects.get_or_create(
+            id="selfop_null_override",
+            defaults={
+                "name": "志高商用自营",
+                "business_unit_code": "selfop_null_override",
+                "updated_by": "admin@example.test",
+            },
+        )
+        JdLogisticsProductMapping.objects.create(
+            id="map-null-1",
+            department=dept,
+            goods_code="10005555",
+            erp_goods_code="ERP-NULL-OVR",
+            status="confirmed",
+            updated_by="admin@example.test",
+        )
+        GuangdongMonitorItem.objects.create(
+            product_code="ERP-NULL-OVR",
+            active=True,
+            buyer_override=None,
+            operator_name_override=None,
+            updated_by="admin@example.test",
+        )
+        profiles = selfop_restock_gates.resolve_selfop_sku_master_profiles(["10005555"])
+        self.assertTrue(profiles["10005555"]["erpMapped"])
+        self.assertEqual(profiles["10005555"]["operatorName"], "")
+        self.assertEqual(profiles["10005555"]["buyer"], "")

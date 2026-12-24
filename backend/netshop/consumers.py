@@ -19,6 +19,7 @@ OPERATIONS = frozenset(
         "product_master_lookup",
         "market_projection_page",
         "market_projection_revision",
+        "link_check_summary",
     }
 )
 
@@ -468,6 +469,82 @@ def _market_projection_page(
     }
 
 
+def _link_check_summary(principal: Principal, request: dict[str, object]) -> dict[str, object]:
+    """Return bounded SQL-DISTINCT netshop master mappings and window active rows for 00:45 link check."""
+    if principal.role not in {"operator", "admin"} or principal.scope is not None:
+        raise NetshopApiError("仅无数据范围限制的运营或管理员可执行断链核查聚合", status=403, code="access_denied")
+    start_date = str(request["startDate"])
+    end_date = str(request["endDate"])
+    max_rows = 50_000
+
+    master_sources = ["jackyun_shop_goods", "jd_product_master", "tmall_product_master"]
+    ns_master_batches = list(
+        NetshopImportBatch.objects.filter(source__in=master_sources, status="completed")
+        .exclude(id__startswith="excl-batch:")
+        .order_by("-completed_at", "-created_at", "-id")
+        .values("id", "source", "dataset", "shop_name")[:2000]
+    )
+    latest_master_by_scope: dict[tuple[str, str, str], str] = {}
+    for b in ns_master_batches:
+        scope = (str(b.get("source") or ""), str(b.get("dataset") or ""), str(b.get("shop_name") or ""))
+        if scope not in latest_master_by_scope and b.get("id"):
+            latest_master_by_scope[scope] = str(b["id"])
+    latest_master_ids = sorted(set(latest_master_by_scope.values()))
+
+    mapped_qs = (
+        NetshopRow.objects.filter(source__in=master_sources)
+        .exclude(product_code="")
+        .exclude(source_row_key__startswith="EXCL|")
+        .exclude(last_import_batch_id__startswith="excl-batch:")
+    )
+    if latest_master_ids:
+        mapped_qs = mapped_qs.filter(last_import_batch_id__in=latest_master_ids)
+    mapped_raw = list(
+        mapped_qs.values("platform", "shop_name", "warehouse_type", "sku_id", "spu_id", "product_code")
+        .distinct()[: max_rows + 1]
+    )
+    truncated = len(mapped_raw) > max_rows
+    mapped_rows = mapped_raw[:max_rows]
+
+    target_sources = [
+        "jd_sku_daily",
+        "jd_promotion",
+        "jd_product_master",
+        "tmall_product_daily",
+        "tmall_promotion",
+        "tmall_product_master",
+        "jackyun_shop_goods",
+    ]
+    completed_batches = NetshopImportBatch.objects.filter(
+        id=OuterRef("last_import_batch_id"),
+        source__in=target_sources,
+        status="completed",
+    ).exclude(id__startswith="excl-batch:")
+    window_qs = (
+        NetshopRow.objects.filter(source__in=target_sources)
+        .filter(
+            Q(business_date__gte=start_date, business_date__lte=end_date)
+            | Q(business_date__isnull=True, snapshot_date__gte=start_date, snapshot_date__lte=end_date)
+            | Q(business_date="", snapshot_date__gte=start_date, snapshot_date__lte=end_date)
+        )
+        .exclude(source_row_key__startswith="EXCL|")
+        .exclude(last_import_batch_id__startswith="excl-batch:")
+        .filter(Exists(completed_batches))
+    )
+    window_raw = list(
+        window_qs.values("source", "platform", "shop_name", "product_code", "sku_id", "spu_id")
+        .distinct()[: max_rows + 1]
+    )
+    if len(window_raw) > max_rows:
+        truncated = True
+    netshop_rows = window_raw[:max_rows]
+    return {
+        "mappedRows": mapped_rows,
+        "netshopRows": netshop_rows,
+        "truncated": truncated,
+    }
+
+
 def execute_consumer_query(principal: Principal, request: dict[str, object]) -> dict[str, object]:
     operation = str(request["operation"])
     if operation == "row_search":
@@ -484,6 +561,8 @@ def execute_consumer_query(principal: Principal, request: dict[str, object]) -> 
         return {"revision": revision_value()}
     if operation == "market_projection_page":
         return _market_projection_page(principal, request)
+    if operation == "link_check_summary":
+        return _link_check_summary(principal, request)
     return _brand_options(principal, request)
 
 
@@ -499,10 +578,27 @@ def validate_consumer_request(payload: object) -> dict[str, object]:
         expected = {"operation", "lookupCodes", "spuIds", "limit"}
     elif operation == "brand_options":
         expected = {"operation", "query", "limit"}
+    elif operation == "link_check_summary":
+        expected = {"operation", "startDate", "endDate"}
     else:
         expected = {"operation", "query", "offset", "limit"}
     if set(payload) != expected:
         raise NetshopApiError("网店消费查询字段与契约不一致")
+    if operation == "link_check_summary":
+        from datetime import date as _date
+
+        start_s = payload.get("startDate")
+        end_s = payload.get("endDate")
+        if not isinstance(start_s, str) or not isinstance(end_s, str):
+            raise NetshopApiError("网店断链核查日期范围无效")
+        try:
+            s_d = _date.fromisoformat(start_s)
+            e_d = _date.fromisoformat(end_s)
+        except ValueError as err:
+            raise NetshopApiError("网店断链核查日期格式无效") from err
+        if s_d > e_d or (e_d - s_d).days > 120:
+            raise NetshopApiError("网店断链核查日期跨度无效")
+        return {"operation": operation, "startDate": start_s, "endDate": end_s}
     if operation == "market_projection_revision":
         return {"operation": operation}
     if operation == "market_projection_page":

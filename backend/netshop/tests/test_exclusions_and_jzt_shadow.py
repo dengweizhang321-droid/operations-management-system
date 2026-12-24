@@ -2047,3 +2047,67 @@ class NetshopExclusionIsolationAndScanTests(TestCase):
         row = NetshopRow.objects.get(source_row_key__startswith="EXCL|", dataset="sku_daily", business_date="2026-09-21")
         self.assertEqual(row.transaction_amount_cents, -30_000)
         self.assertEqual(row.transaction_quantity, -3)
+
+    def test_netshop_consumer_link_check_summary_and_jzt_maturity_skips_redundant_r_infinity(self) -> None:
+        from netshop import consumers, jzt_maturity
+
+        # Seed a master batch + active window batch + an EXCL| row
+        b_master = NetshopImportBatch.objects.create(
+            id="nb-lc-master",
+            source="jd_product_master",
+            dataset="product_master",
+            platform="京东",
+            shop_name=self.shop,
+            file_name="m.xlsx",
+            file_size_bytes=10,
+            file_hash="a" * 64,
+            raw_file_hash="b" * 64,
+            content_hash="c" * 64,
+            scope_key="lc-master",
+            status="completed",
+            snapshot_date="2026-09-21",
+        )
+        NetshopRow.objects.create(
+            source="jd_product_master",
+            dataset="product_master",
+            platform="京东",
+            shop_name=self.shop,
+            source_row_key="pm-1",
+            source_row_number=1,
+            last_import_batch_id=b_master.id,
+            sku_id="10009991",
+            spu_id="SPU-9991",
+            product_code="ERP-9991",
+            snapshot_date="2026-09-21",
+        )
+        NetshopRow.objects.create(
+            source="jd_product_master",
+            dataset="product_master",
+            platform="京东",
+            shop_name=self.shop,
+            source_row_key="EXCL|fake",
+            source_row_number=2,
+            last_import_batch_id="excl-batch:fake",
+            sku_id="10009992",
+            spu_id="SPU-9992",
+            product_code="ERP-EXCL",
+            snapshot_date="2026-09-21",
+        )
+        req = consumers.validate_consumer_request(
+            {"operation": "link_check_summary", "startDate": "2026-09-20", "endDate": "2026-09-22"}
+        )
+        res = consumers.execute_consumer_query(self.principal, req)
+        self.assertFalse(res["truncated"])
+        self.assertEqual(len(res["mappedRows"]), 1)
+        self.assertEqual(res["mappedRows"][0]["product_code"], "ERP-9991")
+        self.assertTrue(all(r["product_code"] != "ERP-EXCL" for r in res["netshopRows"]))
+
+        # When date_to <= matured_cutoff(as_of), window_maturity_summary MUST NOT call r_infinity at all!
+        as_of = date(2026, 10, 15)
+        cutoff = jzt_maturity.matured_cutoff(as_of)
+        with patch.object(jzt_maturity, "r_infinity", side_effect=AssertionError("should not scan r_infinity")) as m_rinf:
+            summary = jzt_maturity.window_maturity_summary(
+                self.shop, cutoff - timedelta(days=13), cutoff, as_of=as_of
+            )
+        m_rinf.assert_not_called()
+        self.assertIsNone(summary["rInfinity"])

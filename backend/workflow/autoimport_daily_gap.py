@@ -394,6 +394,24 @@ def _query_dataset_records_all(
     return out
 
 
+def _post_netshop_consumer(payload: dict[str, Any]) -> dict[str, Any]:
+    base_url = _reader_base("netshop")
+    path = "/api/netshop/consumers/query"
+    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    headers = _signed_internal_headers("POST", path, "", body)
+    req = urllib.request.Request(f"{base_url}{path}", data=body, headers=headers, method="POST")
+    with urllib.request.urlopen(req, timeout=25) as resp:
+        raw = json.loads(resp.read(16 * 1024 * 1024).decode("utf-8"))
+    if not isinstance(raw, dict):
+        raise RuntimeError("网店聚合接口返回格式无效")
+    data = raw.get("data") if isinstance(raw.get("data"), dict) else raw
+    if not isinstance(data, dict):
+        raise RuntimeError("网店聚合接口返回缺少 data 对象")
+    if data.get("truncated") is True:
+        raise RuntimeError(f"网店聚合接口 {payload.get('operation')} 结果超界截断，已失败关闭")
+    return data
+
+
 def _post_sales_consumer(payload: dict[str, Any]) -> dict[str, Any]:
     base_url = _reader_base("sales")
     path = "/api/sales/consumers/query"
@@ -1941,126 +1959,16 @@ def _load_link_check_inputs_http(target_day: date, window_start: date) -> dict[s
         }
     )
 
-    # 4. NetshopRow: scalar columns ONLY (NO raw_json!), scoped to latest completed batches
-    master_sources = ["jackyun_shop_goods", "jd_product_master", "tmall_product_master"]
-    ns_master_batches = [
-        b
-        for b in _query_dataset_records_all(
-            "netshop",
-            "rows_netshop_import_batches",
-            columns=["id", "source", "dataset", "shop_name", "completed_at", "created_at"],
-            filters=[
-                {"field": "source", "op": "in", "value": master_sources},
-                {"field": "status", "op": "eq", "value": "completed"},
-            ],
-            max_pages=100,
-        )
-        if not str(b.get("id") or "").startswith("excl-batch:")
-    ]
-    ns_master_batches.sort(
-        key=lambda b: (str(b.get("completed_at") or ""), str(b.get("created_at") or ""), str(b.get("id") or "")),
-        reverse=True,
+    # 4. NetshopRow: bounded SQL-DISTINCT summary via netshop.reader:8021 /api/netshop/consumers/query
+    ns_summary = _post_netshop_consumer(
+        {
+            "operation": "link_check_summary",
+            "startDate": window_start_str,
+            "endDate": target_day_str,
+        }
     )
-    latest_master_by_scope: dict[tuple[str, str, str], str] = {}
-    for b in ns_master_batches:
-        scope = (str(b.get("source") or ""), str(b.get("dataset") or ""), str(b.get("shop_name") or ""))
-        if scope not in latest_master_by_scope and b.get("id"):
-            latest_master_by_scope[scope] = str(b["id"])
-    latest_master_ids = sorted(set(latest_master_by_scope.values()))[:50]
-
-    mapped_filters: list[dict[str, Any]] = [
-        {"field": "source", "op": "in", "value": master_sources},
-    ]
-    if latest_master_ids:
-        mapped_filters.append({"field": "last_import_batch_id", "op": "in", "value": latest_master_ids})
-    mapped_rows = [
-        r
-        for r in _query_dataset_records_all(
-            "netshop",
-            "rows_netshop_rows",
-            columns=[
-                "source_row_key",
-                "last_import_batch_id",
-                "platform",
-                "shop_name",
-                "warehouse_type",
-                "sku_id",
-                "spu_id",
-                "product_code",
-            ],
-            filters=mapped_filters,
-            max_pages=400,
-        )
-        if str(r.get("product_code") or "").strip()
-        and not str(r.get("source_row_key") or "").startswith("EXCL|")
-        and not str(r.get("last_import_batch_id") or "").startswith("excl-batch:")
-    ][:50_000]
-
-    target_sources = [
-        "jd_sku_daily",
-        "jd_promotion",
-        "jd_product_master",
-        "tmall_product_daily",
-        "tmall_promotion",
-        "tmall_product_master",
-        "jackyun_shop_goods",
-    ]
-    ns_window_batches = {
-        str(b["id"])
-        for b in _query_dataset_records_all(
-            "netshop",
-            "rows_netshop_import_batches",
-            columns=["id"],
-            filters=[
-                {"field": "source", "op": "in", "value": target_sources},
-                {"field": "status", "op": "eq", "value": "completed"},
-            ],
-            max_pages=150,
-        )
-        if b.get("id") and not str(b["id"]).startswith("excl-batch:")
-    }
-    netshop_cols = [
-        "source_row_key",
-        "last_import_batch_id",
-        "source",
-        "platform",
-        "shop_name",
-        "product_code",
-        "sku_id",
-        "spu_id",
-    ]
-    raw_netshop_rows = [
-        *_query_dataset_records_all(
-            "netshop",
-            "rows_netshop_rows",
-            columns=netshop_cols,
-            filters=[
-                {"field": "business_date", "op": "gte", "value": window_start_str},
-                {"field": "business_date", "op": "lte", "value": target_day_str},
-                {"field": "source", "op": "in", "value": target_sources},
-            ],
-            max_pages=400,
-        ),
-        *_query_dataset_records_all(
-            "netshop",
-            "rows_netshop_rows",
-            columns=netshop_cols,
-            filters=[
-                {"field": "business_date", "op": "isnull", "value": True},
-                {"field": "snapshot_date", "op": "gte", "value": window_start_str},
-                {"field": "snapshot_date", "op": "lte", "value": target_day_str},
-                {"field": "source", "op": "in", "value": target_sources},
-            ],
-            max_pages=200,
-        ),
-    ]
-    netshop_rows = [
-        r
-        for r in raw_netshop_rows
-        if not str(r.get("source_row_key") or "").startswith("EXCL|")
-        and not str(r.get("last_import_batch_id") or "").startswith("excl-batch:")
-        and (not ns_window_batches or str(r.get("last_import_batch_id") or "") in ns_window_batches)
-    ][:50_000]
+    mapped_rows = list(ns_summary.get("mappedRows") or [])
+    netshop_rows = list(ns_summary.get("netshopRows") or [])
 
     return {
         "master_codes": master_codes,

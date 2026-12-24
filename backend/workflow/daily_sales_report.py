@@ -1681,19 +1681,79 @@ def _fmt_ad(shop: dict[str, object], key: str, *, pct: bool = False, roi: bool =
     return _fmt_money(float(val), 2)
 
 
+_MAX_PNG_CSS_HEIGHT = 7_600
+
+
+def _compact_block_groups(groups: list[dict[str, object]], max_detail_rows: int) -> list[dict[str, object]]:
+    """Fold long-tail category rows into a single rollup row while keeping exact totals."""
+    if len(groups) <= 1:
+        return list(groups)
+    detail = groups[:-1]
+    total_row = groups[-1]
+    if max_detail_rows <= 0:
+        return [total_row]
+    if len(detail) <= max_detail_rows:
+        return list(groups)
+    keep = max(1, max_detail_rows - 1)
+    head = list(detail[:keep])
+    tail = detail[keep:]
+    o_mtd_qty = sum(int(r.get("mtd_qty") or 0) for r in tail)
+    o_mtd_amt = round(sum(float(r.get("mtd_amount") or 0.0) for r in tail), 2)
+    o_day_qty = sum(int(r.get("day_qty") or 0) for r in tail)
+    o_day_amt = round(sum(float(r.get("day_amount") or 0.0) for r in tail), 2)
+    # Derive exact margin rate for the folded tail from total minus head where possible
+    tail_gross_profit = 0.0
+    has_margin = False
+    for r in tail:
+        mr = r.get("mtd_margin_rate")
+        if mr is not None:
+            has_margin = True
+            tail_gross_profit += float(r.get("mtd_amount") or 0.0) * float(mr)
+    other_row = {
+        "key": "__other__",
+        "name": f"其他品类（{len(tail)}项）",
+        "mtd_qty": o_mtd_qty,
+        "mtd_amount": o_mtd_amt,
+        "mtd_margin_rate": _round_opt(_ratio(tail_gross_profit, o_mtd_amt), 6) if has_margin and o_mtd_amt else None,
+        "day_qty": o_day_qty,
+        "day_amount": o_day_amt,
+        "day_unit_price": _round_opt(_ratio(o_day_amt, o_day_qty), 2),
+    }
+    return [*head, other_row, total_row]
+
+
 def render_html(data: dict[str, object]) -> tuple[str, int, int]:
     """Render 18-column HTML report document ready for 2x DPI PNG capture."""
     px_per_unit = 78
     total_units = sum(w for _t, w in COLUMNS)
     width = int(round(total_units * px_per_unit))
 
-    blocks = list(data["shops"]) + [data["total"]]
-    n_rows = sum(len(blk["groups"]) for blk in blocks)
-    n_gaps = max(0, len(blocks) - 1)
+    raw_blocks = list(data["shops"]) + [data["total"]]
     readiness = data.get("readiness") or {}
     missing_labels = readiness.get("missingLabels") or []
     banner_h = 36 if missing_labels else 0
-    height = max(260, 64 + banner_h + 52 + n_rows * 29 + n_gaps * 10 + 60)
+
+    def _calc_height(blks: list[dict[str, object]]) -> int:
+        n_r = sum(len(blk["groups"]) for blk in blks)
+        n_g = max(0, len(blks) - 1)
+        return max(260, 64 + banner_h + 52 + n_r * 29 + n_g * 10 + 60)
+
+    blocks = raw_blocks
+    height = _calc_height(blocks)
+    if height > _MAX_PNG_CSS_HEIGHT:
+        for cap in (12, 8, 5, 3, 1, 0):
+            candidate = [
+                {**blk, "groups": _compact_block_groups(list(blk["groups"]), cap)}
+                for blk in raw_blocks
+            ]
+            cand_h = _calc_height(candidate)
+            blocks = candidate
+            height = cand_h
+            if height <= _MAX_PNG_CSS_HEIGHT:
+                break
+    # Final defensive clamp if shop count itself is unusually huge
+    if height > 15_000:
+        height = 15_000
 
     col_styles = "\n".join(
         f"col:nth-child({idx + 1}){{width:{w * px_per_unit:.1f}px}}"
@@ -1707,7 +1767,7 @@ def render_html(data: dict[str, object]) -> tuple[str, int, int]:
 
     body_sections: list[str] = []
     for bi, shop in enumerate(blocks):
-        is_total_shop = shop is data["total"]
+        is_total_shop = bi == len(blocks) - 1
         gs = shop["groups"]
         rowspan = len(gs)
         face_shop = (

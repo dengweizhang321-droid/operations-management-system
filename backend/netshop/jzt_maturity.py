@@ -6,9 +6,15 @@ from collections.abc import Mapping
 from datetime import date, timedelta
 from decimal import Decimal
 
+from django.db import connection
+from django.db.models import Sum
+from django.db.models.fields.json import KeyTextTransform
+from django.db.models.functions import Coalesce
 from django.utils import timezone
 
 from .models import NetshopRow
+
+_UNSET = object()
 
 
 EARLY_DAYS = 1
@@ -125,33 +131,60 @@ def r_infinity(
     as_of = as_of or timezone.localdate()
     n = normalize_maturity_days(maturity_days)
     cutoff = matured_cutoff(as_of, n)
+    # Bound scan to the last MAX_MATURED_DAYS window (compute_r_infinity never uses older days).
+    window_start = cutoff - timedelta(days=MAX_MATURED_DAYS - 1)
     col = _METRIC_COL[metric]
 
-    rows = (
-        NetshopRow.objects.filter(
-            source="jd_promotion",
-            dataset="ad",
-            platform=platform,
-            shop_name=shop_name,
-            business_date__lte=cutoff.isoformat(),
-        )
-        .exclude(source_row_key__startswith=_EXCL_PREFIX)
-        .values_list("business_date", col, "raw_json")
-    )
+    base_qs = NetshopRow.objects.filter(
+        source="jd_promotion",
+        dataset="ad",
+        platform=platform,
+        shop_name=shop_name,
+        business_date__gte=window_start.isoformat(),
+        business_date__lte=cutoff.isoformat(),
+    ).exclude(source_row_key__startswith=_EXCL_PREFIX)
+
     early_by_day: dict[date, Decimal] = defaultdict(Decimal)
     mature_by_day: dict[date, Decimal] = defaultdict(Decimal)
     all_matured_dates: set[date] = set()
-    for bdate_str, val, raw_json in rows:
-        if not bdate_str:
-            continue
-        bdate = date.fromisoformat(bdate_str)
-        all_matured_dates.add(bdate)
-        cal_days = _caliber_days_from_raw(raw_json)
-        amount = Decimal(str(val or 0))
-        if cal_days == EARLY_DAYS:
-            early_by_day[bdate] += amount
-        elif cal_days is not None and cal_days >= MIN_MATURITY_DAYS:
-            mature_by_day[bdate] += amount
+
+    if connection.vendor == "postgresql":
+        cal_expr = Coalesce(
+            KeyTextTransform("clickOrOrderDay", "raw_json"),
+            KeyTextTransform("归因周期", "raw_json"),
+            KeyTextTransform("转化周期", "raw_json"),
+            KeyTextTransform("口径天数", "raw_json"),
+        )
+        grouped_rows = (
+            base_qs.annotate(_cal=cal_expr)
+            .values("business_date", "_cal")
+            .annotate(_total=Sum(col))
+        )
+        for item in grouped_rows:
+            bdate_str = item.get("business_date")
+            if not bdate_str:
+                continue
+            bdate = date.fromisoformat(bdate_str)
+            all_matured_dates.add(bdate)
+            cal_raw = item.get("_cal")
+            cal_days = _caliber_days_from_raw({"clickOrOrderDay": cal_raw}) if cal_raw is not None else None
+            amount = Decimal(str(item.get("_total") or 0))
+            if cal_days == EARLY_DAYS:
+                early_by_day[bdate] += amount
+            elif cal_days is not None and cal_days >= MIN_MATURITY_DAYS:
+                mature_by_day[bdate] += amount
+    else:
+        for bdate_str, val, raw_json in base_qs.values_list("business_date", col, "raw_json"):
+            if not bdate_str:
+                continue
+            bdate = date.fromisoformat(bdate_str)
+            all_matured_dates.add(bdate)
+            cal_days = _caliber_days_from_raw(raw_json)
+            amount = Decimal(str(val or 0))
+            if cal_days == EARLY_DAYS:
+                early_by_day[bdate] += amount
+            elif cal_days is not None and cal_days >= MIN_MATURITY_DAYS:
+                mature_by_day[bdate] += amount
 
     if not early_by_day or not mature_by_day:
         return {
@@ -185,49 +218,59 @@ def mature_daily(
     as_of: date | None = None,
     maturity_days: int = DEFAULT_MATURITY_DAYS,
     platform: str = "京东",
-    r_inf_amount: float | None = None,
-    r_inf_orders: float | None = None,
+    r_inf_amount: float | None | object = _UNSET,
+    r_inf_orders: float | None | object = _UNSET,
 ) -> list[dict[str, object]]:
     """Aggregate jd_promotion rows into matured vs immature daily SKU buckets."""
     as_of = as_of or timezone.localdate()
     n = normalize_maturity_days(maturity_days)
     cutoff = matured_cutoff(as_of, n)
-    if r_inf_amount is None:
-        r_inf_amount = r_infinity(
-            shop_name, as_of=as_of, metric="amount", maturity_days=n, platform=platform
-        ).get("value")  # type: ignore[assignment]
-    if r_inf_orders is None:
-        r_inf_orders = r_infinity(
-            shop_name, as_of=as_of, metric="orders", maturity_days=n, platform=platform
-        ).get("value")  # type: ignore[assignment]
+    has_immature = date_to > cutoff
+    if r_inf_amount is _UNSET:
+        r_inf_amount = (
+            r_infinity(shop_name, as_of=as_of, metric="amount", maturity_days=n, platform=platform).get("value")
+            if has_immature
+            else None
+        )
+    if r_inf_orders is _UNSET:
+        r_inf_orders = (
+            r_infinity(shop_name, as_of=as_of, metric="orders", maturity_days=n, platform=platform).get("value")
+            if has_immature
+            else None
+        )
 
-    qs = NetshopRow.objects.filter(
-        source="jd_promotion",
-        dataset="ad",
-        platform=platform,
-        shop_name=shop_name,
-        business_date__gte=date_from.isoformat(),
-        business_date__lte=date_to.isoformat(),
-    ).values_list(
-        "business_date",
-        "sku_id",
-        "spend_cents",
-        "net_transaction_amount_cents",
-        "net_orders",
-        "clicks",
+    qs = (
+        NetshopRow.objects.filter(
+            source="jd_promotion",
+            dataset="ad",
+            platform=platform,
+            shop_name=shop_name,
+            business_date__gte=date_from.isoformat(),
+            business_date__lte=date_to.isoformat(),
+        )
+        .exclude(business_date="")
+        .exclude(business_date__isnull=True)
+        .values("business_date", "sku_id")
+        .annotate(
+            spend=Sum("spend_cents"),
+            amount=Sum("net_transaction_amount_cents"),
+            orders=Sum("net_orders"),
+            clicks=Sum("clicks"),
+        )
     )
 
-    grouped: dict[tuple[str, str], dict[str, int]] = defaultdict(
-        lambda: {"spend": 0, "amount": 0, "orders": 0, "clicks": 0}
-    )
-    for bdate_str, sku_id, spend_cents, amount_cents, orders, clicks in qs:
+    grouped: dict[tuple[str, str], dict[str, int]] = {}
+    for row in qs:
+        bdate_str = str(row.get("business_date") or "")
         if not bdate_str:
             continue
-        bucket = grouped[(bdate_str, str(sku_id or ""))]
-        bucket["spend"] += int(spend_cents or 0)
-        bucket["amount"] += int(amount_cents or 0)
-        bucket["orders"] += int(orders or 0)
-        bucket["clicks"] += int(clicks or 0)
+        key = (bdate_str, str(row.get("sku_id") or ""))
+        grouped[key] = {
+            "spend": int(row.get("spend") or 0),
+            "amount": int(row.get("amount") or 0),
+            "orders": int(row.get("orders") or 0),
+            "clicks": int(row.get("clicks") or 0),
+        }
 
     out: list[dict[str, object]] = []
     for (bdate_str, sku_id), agg in sorted(grouped.items()):
@@ -277,7 +320,11 @@ def window_maturity_summary(
     as_of = as_of or timezone.localdate()
     n = normalize_maturity_days(maturity_days)
     cutoff = matured_cutoff(as_of, n)
-    r_inf = r_infinity(shop_name, as_of=as_of, metric="amount", maturity_days=n, platform=platform)
+    r_inf = (
+        r_infinity(shop_name, as_of=as_of, metric="amount", maturity_days=n, platform=platform)
+        if date_to > cutoff
+        else {"value": None}
+    )
     rows = mature_daily(
         shop_name,
         date_from,
@@ -285,7 +332,8 @@ def window_maturity_summary(
         as_of=as_of,
         maturity_days=n,
         platform=platform,
-        r_inf_amount=r_inf.get("value"),  # type: ignore[arg-type]
+        r_inf_amount=r_inf.get("value"),
+        r_inf_orders=None,
     )
 
     matured_days_set = {r["date"] for r in rows if r["isMatured"]}

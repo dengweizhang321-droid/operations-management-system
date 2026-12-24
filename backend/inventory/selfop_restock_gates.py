@@ -533,39 +533,21 @@ def resolve_selfop_sku_master_profiles(skus: list[str]) -> dict[str, dict[str, A
         gd = gd_by_code.get(erp_code)
         hist_plan = plan_by_code.get(erp_code)
 
-        supplier = (
-            (sline.supplier.strip() if sline and sline.supplier.strip() else "")
-            or (master.supplier.strip() if master and master.supplier.strip() else "")
-            or (hist_plan.supplier.strip() if hist_plan and hist_plan.supplier.strip() else "")
-        )
+        def _txt(obj: Any, attr: str) -> str:
+            val = getattr(obj, attr, None) if obj is not None else None
+            return val.strip() if isinstance(val, str) else ""
+
+        supplier = _txt(sline, "supplier") or _txt(master, "supplier") or _txt(hist_plan, "supplier")
         buyer = (
-            (_single_buyer(gd.buyer_override) if gd and gd.buyer_override else "")
-            or (_single_buyer(hist_plan.buyer) if hist_plan and hist_plan.buyer else "")
+            (_single_buyer(_txt(gd, "buyer_override")) if _txt(gd, "buyer_override") else "")
+            or (_single_buyer(_txt(hist_plan, "buyer")) if _txt(hist_plan, "buyer") else "")
             or (supplier_unique_buyer.get(supplier, "") if supplier else "")
         )
-        operator_name = (
-            (gd.operator_name_override.strip() if gd and gd.operator_name_override.strip() else "")
-            or (hist_plan.operator_name.strip() if hist_plan and hist_plan.operator_name.strip() else "")
-        )
-        department = (
-            (hist_plan.department.strip() if hist_plan and hist_plan.department.strip() else "")
-            or (supplier_unique_dept.get(supplier, "") if supplier else "")
-        )
-        product_name = (
-            (master.product_name.strip() if master and master.product_name.strip() else "")
-            or (sline.product_name.strip() if sline and sline.product_name.strip() else "")
-            or (hist_plan.product_name.strip() if hist_plan and hist_plan.product_name.strip() else "")
-        )
-        brand = (
-            (master.brand.strip() if master and master.brand.strip() else "")
-            or (sline.brand.strip() if sline and sline.brand.strip() else "")
-            or (hist_plan.brand.strip() if hist_plan and hist_plan.brand.strip() else "")
-        )
-        category = (
-            (master.category.strip() if master and master.category.strip() else "")
-            or (sline.category.strip() if sline and sline.category.strip() else "")
-            or (hist_plan.category.strip() if hist_plan and hist_plan.category.strip() else "")
-        )
+        operator_name = _txt(gd, "operator_name_override") or _txt(hist_plan, "operator_name")
+        department = _txt(hist_plan, "department") or (supplier_unique_dept.get(supplier, "") if supplier else "")
+        product_name = _txt(master, "product_name") or _txt(sline, "product_name") or _txt(hist_plan, "product_name")
+        brand = _txt(master, "brand") or _txt(sline, "brand") or _txt(hist_plan, "brand")
+        category = _txt(master, "category") or _txt(sline, "category") or _txt(hist_plan, "category")
         profiles[sku] = {
             "erpMapped": True,
             "productCode": erp_code,

@@ -665,3 +665,70 @@ class DailySalesReportTests(TestCase):
         ):
             with self.assertRaises(RuntimeError):
                 dsr._fetch_sales_report_consumer_http(self.day1, self.day1)
+
+    def test_render_html_compacts_long_tail_categories_within_safe_png_height(self) -> None:
+        # 25 shops x 30 categories = 750+ rows would exceed 16384px without folding
+        shops = []
+        for s_idx in range(25):
+            groups = []
+            for c_idx in range(30):
+                groups.append(
+                    {
+                        "key": f"cat-{c_idx}",
+                        "name": f"品类{c_idx}",
+                        "mtd_qty": 10,
+                        "mtd_amount": float(1000 - c_idx * 10),
+                        "mtd_margin_rate": 0.35,
+                        "day_qty": 1,
+                        "day_amount": 100.0,
+                        "day_unit_price": 100.0,
+                    }
+                )
+            groups.append(
+                {
+                    "key": "total",
+                    "name": "合计",
+                    "mtd_qty": 300,
+                    "mtd_amount": sum(g["mtd_amount"] for g in groups),
+                    "mtd_margin_rate": 0.35,
+                    "day_qty": 30,
+                    "day_amount": 3000.0,
+                    "day_unit_price": 100.0,
+                }
+            )
+            shops.append(
+                {
+                    "shop": f"测试店铺{s_idx}",
+                    "platform": "京东",
+                    "manager": "张三",
+                    "target": 100000.0,
+                    "promo_ratio_target": 0.1,
+                    "groups": groups,
+                    "progress": 0.5,
+                    "ad_day": 100.0,
+                    "ad_mtd": 1000.0,
+                    "ad_order_mtd": 5000.0,
+                    "ad_ratio": 0.05,
+                    "ad_roi": 5.0,
+                    "visitors": 100,
+                    "buyers": 10,
+                    "visitor_conversion_rate": 0.1,
+                    "missing_days": [],
+                    "trend": [100.0, 200.0],
+                    "flags": {"ad_source": "jzt"},
+                }
+            )
+        total_block = {**shops[0], "shop": "汇总", "platform": "", "manager": ""}
+        doc, width, height = dsr.render_html(
+            {
+                "date": "2026-12-23",
+                "time_progress": 0.74,
+                "shops": shops,
+                "total": total_block,
+                "readiness": {"missingLabels": []},
+            }
+        )
+        self.assertGreater(width, 0)
+        self.assertLessEqual(height, 7600)
+        self.assertIn("其他品类（", doc)
+        self.assertIn("汇总", doc)
