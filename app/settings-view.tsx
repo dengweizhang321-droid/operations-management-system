@@ -131,6 +131,19 @@ export function canEditOperatingSettings(
   return user?.role === "admin";
 }
 
+/** 后端只接受可编辑的设置项；updatedAt、updatedBy 只用于显示，不能随保存提交。 */
+export function operatingSettingsPayload(settings: OperatingSettings) {
+  return {
+    targetDays: settings.targetDays,
+    criticalDays: settings.criticalDays,
+    slowDays: settings.slowDays,
+    stagnantDays: settings.stagnantDays,
+    autoReplenishment: settings.autoReplenishment,
+    inventoryAlert: settings.inventoryAlert,
+    allowNegativeInventory: settings.allowNegativeInventory,
+  };
+}
+
 export function canEditDingTalkSettings(
   user: Pick<SettingsCurrentUser, "role"> | null,
 ): boolean {
@@ -346,7 +359,7 @@ export default function SettingsView({
       const response = await fetch("/api/settings", {
         method: "PUT",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify(settings),
+        body: JSON.stringify(operatingSettingsPayload(settings)),
         signal: controller.signal,
       });
       const payload: unknown = await response.json().catch(() => null);

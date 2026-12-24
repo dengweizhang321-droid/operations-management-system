@@ -7,6 +7,7 @@ import {
   canEditDingTalkSettings,
   nextMarketSettingsPane,
   nextSettingsTab,
+  operatingSettingsPayload,
   marketStatusMatchesCurrentRequest,
   shouldLoadMarketSettingsStatus,
 } from "../app/settings-view";
@@ -72,6 +73,22 @@ test("only administrators can edit operating settings", async () => {
   assert.match(settings, /disabled=\{!canEdit \|\| saving \|\| settingsState === "loading"\}/);
   assert.match(settings, /当前为只读模式/);
   assert.match(settings, /仅管理员可修改并保存系统设置/);
+});
+
+test("saving operating settings sends exactly the fields the backend accepts", async () => {
+  const payload = operatingSettingsPayload({
+    targetDays: 30, criticalDays: 7, slowDays: 45, stagnantDays: 90,
+    autoReplenishment: true, inventoryAlert: true, allowNegativeInventory: false,
+    updatedAt: "2026-12-24T00:00:00+00:00", updatedBy: "admin@example.test",
+  });
+  const backend = await source("../backend/inventory/settings_service.py");
+  const accepted = backend.slice(backend.indexOf("FIELDS = {"), backend.indexOf("def settings_payload"));
+  const acceptedKeys = [...accepted.matchAll(/^ {4}"(\w+)":/gm)].map((match) => match[1]);
+  assert.deepEqual(Object.keys(payload).sort(), acceptedKeys.sort());
+  assert.equal(payload.autoReplenishment, true);
+
+  const settings = await source("../app/settings-view.tsx");
+  assert.match(settings, /body: JSON\.stringify\(operatingSettingsPayload\(settings\)\)/);
 });
 
 test("market settings code is lazy and each internal pane mounts only its own work", async () => {
