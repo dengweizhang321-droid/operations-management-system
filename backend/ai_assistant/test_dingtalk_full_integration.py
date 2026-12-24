@@ -5,10 +5,12 @@ import base64
 from datetime import timedelta
 import json
 from unittest.mock import Mock, patch
+from urllib.parse import parse_qs, urlsplit
 
 from django.test import TestCase, override_settings
 from django.utils import timezone
 from sales.auth import Principal
+from workflow import automation_run_query
 
 from . import (
     action_drafts,
@@ -108,6 +110,50 @@ class DingTalkFullIntegrationTests(TestCase):
         with self.assertRaises(AiError) as ctx:
             dws_bridge.execute_confirmed_write("chat.dm", {}, "a" * 64, self.l1_admin)
         self.assertEqual(ctx.exception.status, 403)
+
+    def test_autoimport_recent_runs_use_the_reader_contract(self):
+        def run(run_id: str, day: str, status: str) -> dict:
+            return {
+                "logicalRunId": run_id, "chainKey": "jd_products", "planDate": day, "ruleKey": "jd-products-a",
+                "overallStatus": status, "finalOutcome": "", "lastErrorClass": None, "lastFinishedAt": None,
+            }
+
+        seen: list[str] = []
+        rows = [run("r-new", "2026-12-24", "finished"), run("r-old", "2026-12-20", "failed")]
+
+        class Response:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                return False
+
+            def read(self, _size=None):
+                return json.dumps({"items": rows}).encode("utf-8")
+
+        def urlopen(request, timeout=None):
+            seen.append(request.full_url)
+            return Response()
+
+        with (
+            patch("ai_assistant.system_actions._signed_internal_headers", return_value={}),
+            patch("ai_assistant.system_actions.urllib.request.urlopen", side_effect=urlopen),
+        ):
+            recent = system_actions._fetch_recent_automation_runs(self.l1_admin, rule_key="jd-products-a")
+            self.assertEqual(recent[0]["ruleKey"], "jd-products-a")
+            self.assertEqual(recent[0]["businessDate"], "2026-12-24")
+            query = parse_qs(urlsplit(seen[0]).query)
+            self.assertEqual(query, {"page": ["1"], "pageSize": ["15"], "ruleKey": ["jd-products-a"]})
+            options = automation_run_query.parse_run_list_options(
+                {"ruleKey": query["ruleKey"][0]}, page=int(query["page"][0]), page_size=int(query["pageSize"][0])
+            )
+            self.assertEqual(options.rule_key, "jd-products-a")
+            # The rule already succeeded on its latest day: the older failure is not queued again.
+            with self.assertRaises(AiError) as ctx:
+                system_actions.trigger_autoimport({"ruleKey": "jd-products-a"}, self.l1_admin)
+            self.assertEqual(ctx.exception.status, 400)
+        with patch("ai_assistant.system_actions.urllib.request.urlopen", side_effect=OSError("down")):
+            self.assertIsNone(system_actions._fetch_recent_automation_runs(self.l1_admin))
 
     # --- Stage B: Red-Team 3-Tier RBAC Isolation ---
     def test_red_team_l2_and_l3_cannot_access_dws_system_actions_or_admin_drafts(self):

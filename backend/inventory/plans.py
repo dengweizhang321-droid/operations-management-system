@@ -29,7 +29,7 @@ from .models import (
     InventoryStockLine,
     ReplenishmentPlanItem,
 )
-from .revisions import bump_revision
+from .revisions import bump_revision, revision_value
 from .replenishment_health import lock_stock_scope, start_cycle
 from .tmall_warehouse_models import TmallWarehouseBatch
 from .write_requests import lock_active_authority
@@ -212,10 +212,13 @@ def plan_field_options() -> dict[str, object]:
         if name:
             type_counts[name] = type_counts.get(name, 0) + total
     plan_types = list(PLAN_TYPE_PRESETS) + [name for name in _ranked_history(type_counts) if name not in PLAN_TYPE_PRESETS]
-    head = InventoryImportScopeHead.objects.filter(dataset="stock", status="ready").first()
+    # The reader role has no grant on inventory_import_scope_heads; use the completed batch instead.
+    from .query import _latest_batch
+
+    latest = _latest_batch("stock")
     warehouses: list[str] = []
-    if head is not None and head.current_batch_id:
-        names = InventoryStockLine.objects.filter(batch_id=head.current_batch_id).values_list("warehouse", flat=True).distinct()
+    if latest is not None:
+        names = InventoryStockLine.objects.filter(batch_id=latest.id).values_list("warehouse", flat=True).distinct()
         warehouses = sorted({(name or "").strip() for name in names if (name or "").strip()})
     return {
         "warehouses": warehouses[:WAREHOUSE_OPTION_LIMIT],
@@ -479,6 +482,35 @@ def _canonical_digest(payload: object) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
+OPEN_PLAN_WINDOW_DAYS = selfop_restock_gates.DEFAULT_REPLENISHMENT_CYCLE_DAYS
+
+
+def confirmed_plan_quantities(
+    product_codes: list[str],
+    as_of: date,
+) -> tuple[dict[tuple[str, str], int], dict[tuple[str, str], int]]:
+    """Split confirmed plans into (still arriving, overdue) quantities by (warehouse, product).
+
+    Nothing marks a plan as arrived automatically, so a plan only counts as supply until the later
+    of its expected arrival date and 30 days after ordering. After that it is reported as overdue
+    instead of suppressing replenishment forever.
+    """
+    open_quantities: dict[tuple[str, str], int] = {}
+    overdue_quantities: dict[tuple[str, str], int] = {}
+    codes = sorted({code for code in product_codes if code})
+    for plan in ReplenishmentPlanItem.objects.filter(status="confirmed", product_code__in=codes).only(
+        "warehouse", "product_code", "planned_quantity", "order_date", "expected_arrival_date", "created_at",
+    ):
+        ordered = plan.order_date or plan.created_at.astimezone(SHANGHAI_TZ).date()
+        window_end = ordered + timedelta(days=OPEN_PLAN_WINDOW_DAYS)
+        if plan.expected_arrival_date is not None:
+            window_end = max(window_end, plan.expected_arrival_date)
+        target = open_quantities if as_of <= window_end else overdue_quantities
+        key = (plan.warehouse, plan.product_code)
+        target[key] = target.get(key, 0) + int(plan.planned_quantity)
+    return open_quantities, overdue_quantities
+
+
 def _dispatch_block_reasons(item: dict[str, object]) -> list[str]:
     reasons: list[str] = []
     product_code = str(item.get("productCode") or "").strip()
@@ -612,7 +644,11 @@ def build_0915_replenishment_summary(
                         row_copy[field] = prof[field]
             inputs.append(row_copy)
 
-    restock = selfop_restock_gates.evaluate_selfop_restock(inputs)
+    open_plans, overdue_plans = confirmed_plan_quantities(
+        [str(row.get("productCode") or row.get("skuCode") or row.get("goodsCode") or "").strip() for row in inputs],
+        date.fromisoformat(str(freshness["asOfDate"])),
+    )
+    restock = selfop_restock_gates.evaluate_selfop_restock(inputs, open_plan_quantities=open_plans)
 
     dispatch_items: list[dict[str, object]] = []
     unmapped_or_missing_buyer: list[dict[str, object]] = []
@@ -660,6 +696,9 @@ def build_0915_replenishment_summary(
             "inTransitQuantity": item["inTransitQuantity"],
             "sales30dQuantity": sales_30d,
             "requestedQuantity": item["requestedQuantity"],
+            "openPlanQuantity": item["openPlanQuantity"],
+            "openPlanDeductedQuantity": item["openPlanDeductedQuantity"],
+            "overduePlanQuantity": overdue_plans.get((item["warehouse"], item["productCode"]), 0),
             "capQuantity": item["capQuantity"],
             "suggestedQuantity": item["suggestedQuantity"],
             "plannedQuantity": planned_qty,
@@ -684,6 +723,15 @@ def build_0915_replenishment_summary(
         if exceeds_200:
             anomalies.append(row_out)
 
+    plan_deducted_qty = sum(int(item["openPlanDeductedQuantity"]) for item in restock["items"])
+    covered_sku_count = int(restock["summary"]["coveredByOpenPlanSkus"])
+    overdue_plan_products = {
+        (item["warehouse"], item["productCode"])
+        for item in restock["items"]
+        if int(item["requestedQuantity"]) > 0 and overdue_plans.get((item["warehouse"], item["productCode"]))
+    }
+    overdue_plan_qty = sum(overdue_plans[key] for key in overdue_plan_products)
+
     age_warnings = list(age_result["earlyWarnings"])
     stop_inbound_gaps = list(restock["stopInboundWithGap"])
     total_qty = sum(int(item["plannedQuantity"]) for item in dispatch_items)
@@ -705,6 +753,17 @@ def build_0915_replenishment_summary(
         f"超 30 日销量 200% 异常 {len(anomalies)} 项；>180 天新锁仓 {age_result['newlyLockedCount']} 项；"
         f"151–180 天零动销临线预警 {len(age_warnings)} 项；停止入仓仍有缺口 {len(stop_inbound_gaps)} 项。",
     ]
+    if age_result["autoReleasedCount"]:
+        summary_lines.append(f"库龄已降回 180 天以内，自动解除停补 {age_result['autoReleasedCount']} 项。")
+    if plan_deducted_qty:
+        summary_lines.append(
+            f"已扣减已确认、未到货的备货计划 {plan_deducted_qty} 件，其中 {covered_sku_count} 个 SKU 无需再补。"
+        )
+    if overdue_plan_products:
+        summary_lines.append(
+            f"另有 {len(overdue_plan_products)} 个货品的已确认计划超过 {OPEN_PLAN_WINDOW_DAYS} 天仍未标记完成"
+            f"（共 {overdue_plan_qty} 件），本次没有扣减，确认前请核对是否已到货。"
+        )
     if unmapped_or_missing_buyer:
         summary_lines.append(
             f"另有 {len(unmapped_or_missing_buyer)} 个 SKU（拟补 {blocked_qty} 件）未映射吉客云编码或缺少明确采购员/工厂，"
@@ -723,6 +782,7 @@ def build_0915_replenishment_summary(
         "anomalies": anomalies,
         "ageLocksApplied": int(age_result["newlyLockedCount"]),
         "ageAlreadyLockedCount": int(age_result["alreadyLockedCount"]),
+        "ageLocksReleased": int(age_result["autoReleasedCount"]),
         "ageWarnings": age_warnings,
         "stopInboundWithGap": stop_inbound_gaps,
         "totals": {
@@ -733,6 +793,10 @@ def build_0915_replenishment_summary(
             "anomalyCount": len(anomalies),
             "ageWarningCount": len(age_warnings),
             "stopInboundGapCount": len(stop_inbound_gaps),
+            "openPlanDeductedQuantity": plan_deducted_qty,
+            "coveredByOpenPlanCount": covered_sku_count,
+            "overduePlanCount": len(overdue_plan_products),
+            "overduePlanQuantity": overdue_plan_qty,
         },
         "summaryText": "\n".join(summary_lines),
         "payloadSha256": payload_sha256,
@@ -752,6 +816,31 @@ def _parse_optional_iso_date(value: object, label: str) -> date | None:
     if parsed.isoformat() != value:
         raise InventoryApiError(f"{label} 日期格式无效")
     return parsed
+
+
+def _merge_dispatch_items(items: list[dict[str, object]]) -> list[dict[str, object]]:
+    """Merge JD SKUs that share one ERP product and warehouse into a single plan row."""
+    merged: dict[tuple[str, str], dict[str, object]] = {}
+    for item in items:
+        key = (str(item["warehouse"]), str(item["productCode"]))
+        base = merged.get(key)
+        if base is None:
+            merged[key] = dict(item)
+            continue
+        for field in ("supplier", "buyer"):
+            if base[field] != item[field]:
+                raise InventoryApiError(
+                    f"{key[1]} 在同一次派单里出现不同的采购或工厂，请先统一后再确认",
+                    code="invalid_request",
+                    status=422,
+                )
+        for field in ("plannedQuantity", "suggestedQuantity", "currentStockQuantity"):
+            base[field] = int(base[field]) + int(item[field])  # type: ignore[call-overload]
+        sales = [value for value in (base["sales30dQuantity"], item["sales30dQuantity"]) if value is not None]
+        base["sales30dQuantity"] = sum(int(value) for value in sales) if sales else None  # type: ignore[call-overload]
+        base["openPlanQuantity"] = max(int(base["openPlanQuantity"]), int(item["openPlanQuantity"]))  # type: ignore[call-overload]
+        base["coverageDays"] = None
+    return list(merged.values())
 
 
 def commit_confirmed_dispatch_plans(
@@ -801,7 +890,11 @@ def commit_confirmed_dispatch_plans(
                 status=409,
             )
 
-    source_batch_id = str(payload.get("sourceBatchId") or f"dispatch-{(as_of or _shanghai_today()).isoformat()}").strip()[:128]
+    # One draft keeps one batch id, so confirming the same draft again finds its own plans.
+    draft_digest = str(payload_sha or expected_sha or _canonical_digest(raw_items or raw_plan_ids))[:32]
+    source_batch_id = str(
+        payload.get("sourceBatchId") or f"dispatch-{(as_of or _shanghai_today()).isoformat()}-{draft_digest}"
+    ).strip()[:128]
     held_selfop = bulk_hold.active_hold_skus("jd_self_operated")
     held_own = bulk_hold.active_hold_skus("own_warehouse")
     all_held = held_selfop | held_own
@@ -818,6 +911,7 @@ def commit_confirmed_dispatch_plans(
                 cleaned_ids.append(item.strip())
 
     validated_items: list[dict[str, object]] = []
+    seen_skus: set[tuple[str, str, str, str]] = set()
     if raw_items is not None:
         if not isinstance(raw_items, list) or not raw_items:
             raise InventoryApiError("items 必须是非空备货明细数组")
@@ -853,6 +947,13 @@ def commit_confirmed_dispatch_plans(
             if isinstance(planned_qty, bool) or not isinstance(planned_qty, int) or planned_qty < 1:
                 raise InventoryApiError(f"第 {idx} 条 plannedQuantity 必须是正整数")
             warehouse = _validate_dispatch_warehouse(raw.get("warehouse"), label=f"第 {idx} 条")
+            sku_key = (warehouse, product_code, sku_code, str(raw.get("shopName") or "").strip())
+            if sku_key in seen_skus:
+                raise InventoryApiError(f"第 {idx} 条 {sku_code} 在本次派单里重复", code="invalid_request", status=422)
+            seen_skus.add(sku_key)
+            open_plan_qty = raw.get("openPlanQuantity", 0)
+            if isinstance(open_plan_qty, bool) or not isinstance(open_plan_qty, int) or open_plan_qty < 0:
+                raise InventoryApiError(f"第 {idx} 条 openPlanQuantity 必须是非负整数")
             supplier = str(raw.get("supplier") or "").strip()
             buyer = str(raw.get("buyer") or "").strip()
             operator_name = str(raw.get("operatorName") or "").strip()
@@ -884,12 +985,15 @@ def commit_confirmed_dispatch_plans(
                     "sales30dQuantity": int(raw["sales30dQuantity"]) if raw.get("sales30dQuantity") is not None else None,
                     "suggestedQuantity": int(raw.get("suggestedQuantity") if raw.get("suggestedQuantity") is not None else planned_qty),
                     "plannedQuantity": planned_qty,
+                    "openPlanQuantity": open_plan_qty,
                     "coverageDays": raw.get("coverageDays"),
                     "reason": str(raw.get("reason") or "09:15 汇总确认派单"),
                     "notes": str(raw.get("notes") or ""),
                     "status": "confirmed",
                 }
             )
+
+        validated_items = _merge_dispatch_items(validated_items)
 
     committed_plans: list[ReplenishmentPlanItem] = []
     with transaction.atomic():
@@ -934,22 +1038,41 @@ def commit_confirmed_dispatch_plans(
                     plan.save()
                 committed_plans.append(plan)
 
+        if validated_items:
+            # Every inventory write bumps the revision row before it commits, so holding it keeps the
+            # open plans read below unchanged until this dispatch commits. Other writers lock plan
+            # rows before the revision row; keep that order here to avoid a deadlock.
+            list(
+                ReplenishmentPlanItem.objects.select_for_update()
+                .filter(source_batch_id=source_batch_id)
+                .order_by("id")
+                .values_list("id", flat=True)
+            )
+            revision_value(for_update=True)
+        open_plans, _overdue = confirmed_plan_quantities(
+            [str(item["productCode"]) for item in validated_items],
+            as_of or _shanghai_today(),
+        )
         for item_data in validated_items:
             warehouse = str(item_data["warehouse"])
             product_code = str(item_data["productCode"])
             planned_qty = int(item_data["plannedQuantity"])  # type: ignore[arg-type]
             existing = (
-                ReplenishmentPlanItem.objects.select_for_update()
-                .filter(
-                    source_batch_id=source_batch_id,
-                    warehouse=warehouse,
-                    product_code=product_code,
-                    status="confirmed",
-                )
+                ReplenishmentPlanItem.objects
+                .filter(source_batch_id=source_batch_id, warehouse=warehouse, product_code=product_code)
+                .exclude(status__in=("draft", "cancelled"))
                 .order_by("-created_at")
                 .first()
             )
-            if existing is not None and existing.planned_quantity == planned_qty:
+            if existing is not None:
+                # Same draft confirmed again (for example after a timeout): reuse its plan.
+                if existing.status != "confirmed" or existing.planned_quantity != planned_qty:
+                    raise InventoryApiError(
+                        f"{product_code} 在同一批次里已确认过 {existing.planned_quantity} 件，"
+                        "与本次内容不一致，为避免重复下单已停止；请重新生成备货汇总后再确认",
+                        code="conflict",
+                        status=409,
+                    )
                 _validate_dispatch_buyer_and_supplier(
                     product_code=existing.product_code,
                     buyer=existing.buyer,
@@ -958,6 +1081,14 @@ def commit_confirmed_dispatch_plans(
                 )
                 committed_plans.append(existing)
                 continue
+            open_qty = open_plans.get((warehouse, product_code), 0)
+            if open_qty != int(item_data["openPlanQuantity"]):  # type: ignore[call-overload]
+                raise InventoryApiError(
+                    f"{product_code} 在{warehouse}有 {open_qty} 件已确认、未到货的备货计划，"
+                    "与生成草稿时不一致，为避免重复下单已停止；请重新生成备货汇总后再确认",
+                    code="conflict",
+                    status=409,
+                )
             plan = _upsert_plan_locked(item_data, actor_email)
             committed_plans.append(plan)
 

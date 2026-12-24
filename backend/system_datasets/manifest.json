@@ -18254,6 +18254,11 @@
           "type": "DateTimeField",
           "column": "released_at",
           "unit": null
+        },
+        "relock_exempt": {
+          "type": "BooleanField",
+          "column": "relock_exempt",
+          "unit": null
         }
       },
       "excludedFields": {},

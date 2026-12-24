@@ -14,6 +14,7 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
 import os
 from pathlib import Path
 import time
@@ -28,6 +29,8 @@ from django.utils import timezone
 
 from . import configuration, knowledge_rag, models as m, space
 from .policy import AiError, canonical, current_principal, identifier, text, uid
+
+logger = logging.getLogger(__name__)
 
 
 def _require_l1_admin(principal) -> None:
@@ -195,29 +198,33 @@ def _signed_internal_headers(method: str, path: str, query: str, body_bytes: byt
     }
 
 
-def _fetch_recent_automation_runs(principal) -> list[dict[str, Any]]:
+def _fetch_recent_automation_runs(principal, *, rule_key: str = "") -> list[dict[str, Any]] | None:
+    """Return the 15 most recent runs, or None when the workflow reader could not be read."""
     path = "/api/workflow/automation-runs"
-    query = "limit=15"
+    query = urlencode({"page": "1", "pageSize": "15", **({"ruleKey": rule_key} if rule_key else {})})
     try:
         headers = _signed_internal_headers("GET", path, query, b"", principal)
         req = urllib.request.Request(f"{_workflow_reader_base()}{path}?{query}", headers=headers, method="GET")
         with urllib.request.urlopen(req, timeout=5) as resp:
             data = json.loads(resp.read(512 * 1024).decode("utf-8"))
-        items = data.get("items") or data.get("runs") or []
+        items = data.get("items") or []
         out = []
         for item in items[:15]:
             if isinstance(item, dict):
                 out.append({
-                    "logicalRunId": item.get("logicalRunId") or item.get("logical_run_id"),
-                    "chainKey": item.get("chainKey") or item.get("chain_key"),
-                    "businessDate": item.get("businessDate") or item.get("business_date"),
-                    "overallStatus": item.get("overallStatus") or item.get("overall_status"),
-                    "ruleKey": (item.get("planSummary") or {}).get("ruleKey") if isinstance(item.get("planSummary"), dict) else None,
-                    "finalOutcome": (item.get("planSummary") or {}).get("finalOutcome") if isinstance(item.get("planSummary"), dict) else None,
+                    "logicalRunId": item.get("logicalRunId"),
+                    "chainKey": item.get("chainKey"),
+                    "businessDate": item.get("planDate"),
+                    "overallStatus": item.get("overallStatus"),
+                    "ruleKey": item.get("ruleKey"),
+                    "finalOutcome": item.get("finalOutcome"),
+                    "lastErrorClass": item.get("lastErrorClass"),
+                    "lastFinishedAt": item.get("lastFinishedAt"),
                 })
         return out
-    except Exception:
-        return []
+    except Exception as err:
+        logger.warning("读取自动导入最近运行失败：%s", err)
+        return None
 
 
 def read_autoimport_status(principal) -> dict[str, Any]:
@@ -248,7 +255,8 @@ def read_autoimport_status(principal) -> dict[str, Any]:
         except Exception:
             pass
 
-    recent_runs = _fetch_recent_automation_runs(principal)
+    fetched_runs = _fetch_recent_automation_runs(principal)
+    recent_runs = fetched_runs or []
     requeueable = [
         r for r in recent_runs
         if r.get("overallStatus") in {"needs_human", "failed"}
@@ -259,6 +267,7 @@ def read_autoimport_status(principal) -> dict[str, Any]:
         "rulesCount": len(rules_summary),
         "rules": rules_summary,
         "recentRuns": recent_runs,
+        "recentRunsAvailable": fetched_runs is not None,
         "requeueableRuns": requeueable,
     }
 
@@ -268,11 +277,15 @@ def trigger_autoimport(payload: dict[str, Any], principal) -> dict[str, Any]:
     logical_run_id = str(payload.get("logicalRunId") or "").strip()
     rule_key = text(str(payload.get("ruleKey") or ""), "ruleKey", 120, empty=True)
     if not logical_run_id and rule_key:
-        recent = _fetch_recent_automation_runs(principal)
+        recent = _fetch_recent_automation_runs(principal, rule_key=rule_key)
+        if recent is None:
+            raise AiError("自动导入运行记录暂时读取失败，请稍后重试", "service_unavailable", 503)
+        # Only the rule's latest day counts: a later good run means the older failure needs no rerun.
+        latest_day = max((str(r.get("businessDate") or "") for r in recent), default="")
         matched = next(
             (
                 r for r in recent
-                if r.get("ruleKey") == rule_key and (
+                if r.get("ruleKey") == rule_key and str(r.get("businessDate") or "") == latest_day and (
                     r.get("overallStatus") in {"needs_human", "failed"}
                     or (r.get("overallStatus") == "finished" and r.get("finalOutcome") == "partial")
                 )

@@ -272,18 +272,39 @@ def _health(
     return "healthy", "库存健康", "库存覆盖处于目标区间"
 
 
+def _sales_match(items: list[dict[str, object]]) -> tuple[int, int, float]:
+    """Return (matched, checkable, rate) for the warehouse/product sales mapping.
+
+    Only rows that could match say anything about the mapping: rows with a sales match, and rows
+    with stock whose product sold somewhere in the last 30 days. Empty rows and products nobody
+    bought are not mapping failures. No checkable row at all counts as 0%, so the gate stays closed.
+    """
+    matched = sum(item["sales30d"] is not None for item in items)
+    unmatched = sum(
+        item["sales30d"] is None
+        and int(item["availableQuantity"]) > 0
+        and int(item.get("productSales30d") or 0) > 0
+        for item in items
+    )
+    checkable = matched + unmatched
+    return matched, checkable, matched / checkable if checkable else 0
+
+
 def _quality(items: list[dict[str, object]], inventory_stale: bool, auto_replenishment: bool) -> dict[str, object]:
     total = len(items)
-    matched = sum(item["sales30d"] is not None for item in items)
-    match_rate = matched / total if total else 0
+    matched, checkable, match_rate = _sales_match(items)
     issues: list[dict[str, object]] = []
     if total and match_rate < MIN_SALES_MATCH_RATE:
         issues.append(
             {
                 "code": "LOW_SALES_MAPPING_COVERAGE",
                 "severity": "blocking",
-                "affectedCount": total - matched,
-                "message": f"只有 {match_rate * 100:.1f}% 的库存行匹配到同货品、同仓库销量，低于 60% 门槛",
+                "affectedCount": checkable - matched if checkable else total,
+                "message": (
+                    f"有库存且近 30 天有销量的库存行，只有 {match_rate * 100:.1f}% 匹配到同货品、同仓库销量，低于 60% 门槛"
+                    if checkable
+                    else "没有任何库存行匹配到近 30 天销量，请检查货品编码、仓库名称或销售数据"
+                ),
             }
         )
     if inventory_stale:
@@ -716,7 +737,7 @@ def _metrics(
         "knownStockValueCents": known_value,
         "stockValueComplete": positive <= 0 or covered >= positive,
         "costCoverageRate": covered / positive if positive > 0 else 1,
-        "salesDemandMatchRate": sum(item["sales30d"] is not None for item in items) / len(items) if items else 0,
+        "salesDemandMatchRate": _sales_match(items)[2],
         "averageCoverageDays": None if suppressed or total_daily <= 0 else demand_available / total_daily,
         "urgentCount": health["no_stock"] + health["urgent"],
         "replenishCount": health["warning"],
@@ -861,10 +882,16 @@ def inventory_overview(principal: Principal, options: dict[str, object]) -> dict
     )
     suppressed = bool(quality["recommendationsSuppressed"])
     if suppressed:
+        blocking = {issue["code"] for issue in quality["issues"] if issue["severity"] == "blocking"}
+        suppressed_reason = (
+            "系统设置已关闭自动补货建议"
+            if blocking == {"AUTO_REPLENISHMENT_DISABLED"}
+            else "库存数据质量门禁未通过，已暂停输出精确补货量；请先修复仓库/货品映射或数据单位"
+        )
         for item in filtered:
             if item["suggestedQuantity"] is not None:
                 item["suggestedQuantity"] = None
-                item["reason"] = "库存数据质量门禁未通过，已暂停输出精确补货量；请先修复仓库/货品映射或数据单位"
+                item["reason"] = suppressed_reason
     recommendations = [] if suppressed else sorted(
         [dict(item) for item in filtered if int(item["suggestedQuantity"] or 0) > 0],
         key=lambda item: (-int(item["suggestedQuantity"] or 0), str(item["productCode"]), str(item["warehouse"])),

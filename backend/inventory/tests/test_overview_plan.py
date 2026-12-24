@@ -5,7 +5,9 @@ import json
 import uuid
 from unittest.mock import patch
 
+from django.db import connection
 from django.test import RequestFactory, SimpleTestCase, TestCase
+from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 
 from inventory.models import InventoryImportBatch, InventoryStockLine, InventoryImportScopeHead, InventoryWriteAuthority, ReplenishmentPlanItem
@@ -17,6 +19,8 @@ from inventory.query import (
     _health_distribution_items,
     _mapping_samples,
     _metrics,
+    _quality,
+    _sales_match,
     _sales_period,
 )
 from inventory.warehouse_mapping import classify_warehouse
@@ -369,6 +373,25 @@ class ReplenishmentPlanDetailsTests(TestCase):
         self.assertEqual(response.status_code, 400)
 
 
+class SalesMatchGateTests(SimpleTestCase):
+    @staticmethod
+    def item(available: int, sales: int | None, product_sales: int | None) -> dict[str, object]:
+        return {
+            "availableQuantity": available, "sales30d": sales, "productSales30d": product_sales,
+            "knownStockValueCents": 0,
+        }
+
+    def test_only_rows_that_could_match_are_counted(self) -> None:
+        idle = [self.item(0, None, None)] * 50 + [self.item(5, None, None)] * 50 + [self.item(0, None, 9)] * 50
+        self.assertEqual(_sales_match([*idle, *[self.item(5, 3, 3)] * 8, *[self.item(5, None, 3)] * 2]), (8, 10, 0.8))
+        self.assertEqual(_sales_match(idle), (0, 0, 0))
+
+    def test_broken_mapping_still_blocks(self) -> None:
+        quality = _quality([self.item(5, 3, 3)] * 5 + [self.item(5, None, 3)] * 5, False, True)
+        self.assertIn("LOW_SALES_MAPPING_COVERAGE", [issue["code"] for issue in quality["issues"]])
+        self.assertTrue(quality["recommendationsSuppressed"])
+
+
 class ReplenishmentFieldOptionsTests(TestCase):
     @staticmethod
     def add_plan(code: str, warehouse: str, *, buyer: str = "", operator: str = "", plan_type: str = "", status: str = "draft") -> None:
@@ -399,8 +422,10 @@ class ReplenishmentFieldOptionsTests(TestCase):
         InventoryImportBatch.objects.create(id="fo-stock", dataset="stock", source="test", file_name="t.xlsx", file_size_bytes=1, file_hash="a" * 64, raw_file_hash="b" * 64, content_hash="c" * 64, scope_key="test", sheet_name="t", snapshot_date=date(2026, 9, 1), status="completed", completed_at=timezone.now())
         for index, warehouse in enumerate(["乙仓", "甲仓", "甲仓"]):
             InventoryStockLine.objects.create(batch_id="fo-stock", row_key=f"r{index}", source_row_number=1, snapshot_date=date(2026, 9, 1), warehouse=warehouse, product_code=f"P{index}", available_quantity=1)
-        InventoryImportScopeHead.objects.filter(dataset="stock").update(status="ready", current_batch_id="fo-stock")
-        self.assertEqual(plan_field_options()["warehouses"], ["乙仓", "甲仓"])
+        # The reader role cannot read inventory_import_scope_heads, so the options must not touch it.
+        with CaptureQueriesContext(connection) as queries:
+            self.assertEqual(plan_field_options()["warehouses"], ["乙仓", "甲仓"])
+        self.assertFalse([q for q in queries if "inventory_import_scope_heads" in q["sql"]])
         self.assertFalse(plan_field_options()["warehousesTruncated"])
         with patch("inventory.plans.WAREHOUSE_OPTION_LIMIT", 1):
             limited = plan_field_options()

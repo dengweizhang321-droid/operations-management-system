@@ -9,6 +9,7 @@ import hashlib
 import hmac
 import html
 import json
+import logging
 import os
 from pathlib import Path
 import time as pytime
@@ -36,6 +37,8 @@ from .weekly_report_image import (
     render_html_to_png_bytes,
 )
 
+
+logger = logging.getLogger(__name__)
 
 BEIJING = ZoneInfo("Asia/Shanghai")
 DEFAULT_DEADLINE_TIME = time(12, 30)
@@ -301,9 +304,11 @@ def _fetch_sales_report_consumer_http(start_day: date, report_day: date) -> dict
     return data
 
 
-def _fetch_finance_erp_targets_http(year: int, month: int) -> list[dict[str, Any]]:
+def _fetch_finance_erp_targets_http(year: int, month: int) -> list[dict[str, Any]] | None:
+    """Return this month's ERP shop targets, or None when the finance reader could not be read."""
     path = "/api/finance/erp-targets"
-    query = urllib.parse.urlencode({"year": str(year), "month": f"{month:02d}"})
+    period_key = f"{year:04d}-{month:02d}"
+    query = urllib.parse.urlencode({"year": f"{year:04d}", "month": period_key})
     headers = _signed_internal_headers("GET", path, query, b"")
     req = urllib.request.Request(
         f"{_finance_reader_base()}{path}?{query}",
@@ -313,10 +318,18 @@ def _fetch_finance_erp_targets_http(year: int, month: int) -> list[dict[str, Any
     try:
         with urllib.request.urlopen(req, timeout=10) as resp:
             payload = json.loads(resp.read(2 * 1024 * 1024).decode("utf-8"))
-        items = payload.get("items") or []
-        return [item for item in items if isinstance(item, dict)] if isinstance(items, list) else []
-    except (OSError, ValueError, urllib.error.URLError):
-        return []
+        items = payload.get("items")
+        if not isinstance(items, list):
+            raise ValueError("ERP 目标接口返回无效数据")
+    except (OSError, ValueError, urllib.error.URLError) as error:
+        logger.warning("日报读取 ERP 店铺目标失败（%s）：%s", period_key, error)
+        return None
+    # The endpoint also returns the yearly targets; only the monthly ones belong in this report.
+    return [
+        item
+        for item in items
+        if isinstance(item, dict) and item.get("periodType") == "month" and item.get("periodKey") == period_key
+    ]
 
 
 def _netshop_shop_candidates(shop: str, platform: str = "") -> list[str]:
@@ -835,7 +848,7 @@ def _discover_shops_http(
             shop_platform[shop] = plat if plat and plat != "未分类" else shop_platform.get(shop, "")
 
     year_i, month_i = (int(p) for p in period_key.split("-", 1))
-    for row in _fetch_finance_erp_targets_http(year_i, month_i):
+    for row in _fetch_finance_erp_targets_http(year_i, month_i) or []:
         shop = str(row.get("shopName") or row.get("shop_name") or "").strip()
         plat = str(row.get("platform") or "").strip()
         if shop and shop not in shop_platform:
@@ -947,7 +960,11 @@ def _load_targets_http(period_key: str, shop_platforms: list[tuple[str, str]]) -
             entry["target_cents"] = int(row["sales_target_cents"])
 
     year_i, month_i = (int(p) for p in period_key.split("-", 1))
-    for row in _fetch_finance_erp_targets_http(year_i, month_i):
+    erp_targets = _fetch_finance_erp_targets_http(year_i, month_i)
+    if erp_targets is None:
+        for entry in out.values():
+            entry["erp_target_unavailable"] = True
+    for row in erp_targets or []:
         raw_shop = str(row.get("shopName") or row.get("shop_name") or "").strip()
         canon = cand_to_canonical.get(raw_shop)
         val = row.get("salesTargetCents") if "salesTargetCents" in row else row.get("sales_target_cents")
@@ -1127,6 +1144,14 @@ def _load_visitor_conversion(
         return _load_visitor_conversion_http(shop_platforms, month_start, report_date)
 
 
+# JD shop visitors are the de-duplicated UV of the trade overview; adding up SKU visitors counts
+# one person once per SKU viewed. Confirmed exclusions are stored as negative SKU rows and still apply.
+_VISITOR_SOURCES = {
+    "天猫": ("tmall_product_daily", "spu_daily"),
+    "京东": ("jd_shop_overview", "trade_overview"),
+}
+
+
 def _load_visitor_conversion_orm(
     shop_platforms: list[tuple[str, str]], month_start: date, report_date: date
 ) -> dict[str, dict[str, object]]:
@@ -1140,8 +1165,7 @@ def _load_visitor_conversion_orm(
     for shop, platform in shop_platforms:
         is_tmall = "天猫" in (platform or "")
         candidates = _netshop_shop_candidates(shop, platform)
-        source = "tmall_product_daily" if is_tmall else "jd_sku_daily"
-        dataset = "spu_daily" if is_tmall else "sku_daily"
+        source, dataset = _VISITOR_SOURCES["天猫" if is_tmall else "京东"]
         qs = NetshopRow.objects.filter(
             shop_name__in=candidates,
             source=source,
@@ -1149,33 +1173,36 @@ def _load_visitor_conversion_orm(
             business_date__gte=ms,
             business_date__lte=rd,
         ).filter(Exists(completed))
-        if not is_tmall and not qs.exclude(source_row_key__startswith="EXCL|").exists():
-            # Fallback to jd_sku_daily (spu_daily) or jd_shop_overview (trade_overview)
-            qs = NetshopRow.objects.filter(
-                shop_name__in=candidates,
-                source__in=["jd_sku_daily", "jd_shop_overview"],
-                dataset__in=["spu_daily", "trade_overview"],
-                business_date__gte=ms,
-                business_date__lte=rd,
-            ).filter(Exists(completed))
-
-        covered_dates = set(
-            qs.exclude(source_row_key__startswith="EXCL|")
-            .filter(Exists(non_excl_completed))
-            .values_list("business_date", flat=True)
-            .distinct()
-        )
-        agg = qs.aggregate(visitors=Sum("visitors"), buyers=Sum("transaction_customers"))
-        visitors = int(agg["visitors"] or 0)
-        buyers = int(agg["buyers"] or 0)
+        real_qs = qs.exclude(source_row_key__startswith="EXCL|").filter(Exists(non_excl_completed))
+        if not is_tmall:
+            real_qs = real_qs.filter(visitors__isnull=False)
+        covered_dates = set(real_qs.values_list("business_date", flat=True).distinct())
+        if is_tmall:
+            counted = [qs]
+        else:
+            counted = [
+                real_qs,
+                NetshopRow.objects.filter(
+                    shop_name__in=candidates,
+                    source="jd_sku_daily",
+                    dataset="sku_daily",
+                    source_row_key__startswith="EXCL|",
+                    business_date__in=covered_dates,
+                ).filter(Exists(completed)),
+            ]
+        visitors = buyers = 0
+        for part in counted:
+            agg = part.aggregate(visitors=Sum("visitors"), buyers=Sum("transaction_customers"))
+            visitors += int(agg["visitors"] or 0)
+            buyers += int(agg["buyers"] or 0)
         missing_days = max(0, expected_days - len(covered_dates))
         has_missing_days = missing_days > 0
         conv_rate: float | None = None
         if not has_missing_days and visitors > 0:
             conv_rate = _ratio(buyers, visitors)
         out[shop] = {
-            "visitors": visitors,
-            "buyers": buyers,
+            "visitors": visitors if covered_dates else None,
+            "buyers": buyers if covered_dates else None,
             "covered_days": len(covered_dates),
             "expected_days": expected_days,
             "missing_days": missing_days,
@@ -1225,38 +1252,31 @@ def _load_visitor_conversion_http(
     for shop, platform in shop_platforms:
         is_tmall = "天猫" in (platform or "")
         candidates = set(_netshop_shop_candidates(shop, platform))
-        primary_src = "tmall_product_daily" if is_tmall else "jd_sku_daily"
-        primary_ds = "spu_daily" if is_tmall else "sku_daily"
-        matched = [
+        source, dataset = _VISITOR_SOURCES["天猫" if is_tmall else "京东"]
+        shop_rows = [
             r
             for r in rows
             if str(r.get("last_import_batch_id") or "") in completed_ids
             and str(r.get("shop_name") or "").strip() in candidates
-            and r.get("source") == primary_src
-            and r.get("dataset") == primary_ds
         ]
+        matched = [r for r in shop_rows if r.get("source") == source and r.get("dataset") == dataset]
         real_matched = [
             r
             for r in matched
             if not str(r.get("source_row_key") or "").startswith("EXCL|")
             and str(r.get("last_import_batch_id") or "") in non_excl_completed_ids
+            and (is_tmall or r.get("visitors") is not None)
         ]
-        if not is_tmall and not real_matched:
-            matched = [
-                r
-                for r in rows
-                if str(r.get("last_import_batch_id") or "") in completed_ids
-                and str(r.get("shop_name") or "").strip() in candidates
-                and r.get("source") in {"jd_sku_daily", "jd_shop_overview"}
-                and r.get("dataset") in {"spu_daily", "trade_overview"}
-            ]
-            real_matched = [
-                r
-                for r in matched
-                if not str(r.get("source_row_key") or "").startswith("EXCL|")
-                and str(r.get("last_import_batch_id") or "") in non_excl_completed_ids
-            ]
         covered_dates = {str(r["business_date"]) for r in real_matched if r.get("business_date")}
+        if not is_tmall:
+            matched = real_matched + [
+                r
+                for r in shop_rows
+                if r.get("source") == "jd_sku_daily"
+                and r.get("dataset") == "sku_daily"
+                and str(r.get("source_row_key") or "").startswith("EXCL|")
+                and str(r.get("business_date") or "") in covered_dates
+            ]
         visitors = sum(int(r.get("visitors") or 0) for r in matched)
         buyers = sum(int(r.get("transaction_customers") or 0) for r in matched)
         missing_days = max(0, expected_days - len(covered_dates))
@@ -1265,8 +1285,8 @@ def _load_visitor_conversion_http(
         if not has_missing_days and visitors > 0:
             conv_rate = _ratio(buyers, visitors)
         out[shop] = {
-            "visitors": visitors,
-            "buyers": buyers,
+            "visitors": visitors if covered_dates else None,
+            "buyers": buyers if covered_dates else None,
             "covered_days": len(covered_dates),
             "expected_days": expected_days,
             "missing_days": missing_days,
@@ -1585,8 +1605,8 @@ def build(
 
     platforms_present = {p for _s, p in shop_platforms if p}
     any_missing_days = any(bool(visitors_by_shop[s]["has_missing_days"]) for s in shops)
-    total_visitors = sum(int(visitors_by_shop[s]["visitors"]) for s in shops)
-    total_buyers = sum(int(visitors_by_shop[s]["buyers"]) for s in shops)
+    total_visitors = sum(int(visitors_by_shop[s]["visitors"] or 0) for s in shops)
+    total_buyers = sum(int(visitors_by_shop[s]["buyers"] or 0) for s in shops)
     total_conv_rate = compute_conversion_rate(
         buyers=total_buyers,
         visitors=total_visitors,
@@ -1616,7 +1636,11 @@ def build(
             _ratio(total_ad_mtd_yuan, total_mtd_amount if total_mtd_amount > 0 else None), 6
         ),
         "ad_roi": _round_opt(_ratio(total_ad_order_yuan, total_ad_mtd_yuan), 4),
-        "visitors": None if mixed_jd_tmall else total_visitors,
+        "visitors": (
+            None
+            if mixed_jd_tmall or all(visitors_by_shop[s]["visitors"] is None for s in shops)
+            else total_visitors
+        ),
         "buyers": total_buyers,
         "visitor_conversion_rate": total_conv_rate,
         "trend": [round(v, 2) for v in total_trend],
@@ -1625,6 +1649,7 @@ def build(
             "target_missing": not has_target,
             "mixed_jd_tmall": mixed_jd_tmall,
             "missing_days": any_missing_days,
+            "erp_target_unavailable": any(bool(t.get("erp_target_unavailable")) for t in targets.values()),
             "conversion_blank_reason": (
                 "mixed_jd_tmall"
                 if mixed_jd_tmall
@@ -1731,7 +1756,12 @@ def render_html(data: dict[str, object]) -> tuple[str, int, int]:
     raw_blocks = list(data["shops"]) + [data["total"]]
     readiness = data.get("readiness") or {}
     missing_labels = readiness.get("missingLabels") or []
-    banner_h = 36 if missing_labels else 0
+    notices = []
+    if missing_labels:
+        notices.append(f"数据未完整提示：缺失模块【{'、'.join(str(m) for m in missing_labels)}】")
+    if (data["total"].get("flags") or {}).get("erp_target_unavailable"):
+        notices.append("ERP 店铺目标读取失败，月度目标与完成进度可能不准")
+    banner_h = 36 if notices else 0
 
     def _calc_height(blks: list[dict[str, object]]) -> int:
         n_r = sum(len(blk["groups"]) for blk in blks)
@@ -1868,12 +1898,8 @@ def render_html(data: dict[str, object]) -> tuple[str, int, int]:
         body_sections.append("".join(rows_html))
 
     missing_banner = ""
-    if missing_labels:
-        missing_banner = (
-            '<div class="missing-banner">'
-            f'数据未完整提示：缺失模块【{html.escape("、".join(str(m) for m in missing_labels))}】'
-            "</div>"
-        )
+    if notices:
+        missing_banner = f'<div class="missing-banner">{html.escape("；".join(notices))}</div>'
 
     total_conv = data["total"].get("visitor_conversion_rate")
     conv_reason = (data["total"].get("flags") or {}).get("conversion_blank_reason")

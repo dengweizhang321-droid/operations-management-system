@@ -2128,7 +2128,7 @@ export default function InventoryView({ customStartDate, customEndDate, currentU
             <SectionHeader title="优先补货建议" note="已扣减库存、报表在途和备货计划" />
             <div className="replenishment-opportunity-list">
               {recommendations.slice(0, 5).map((item, index) => <div key={item.key}><span className={`opportunity-rank ${index < 3 ? `top-${index + 1}` : ""}`}>{index + 1}</span><div><strong title={item.productName}>{item.productName}</strong><small>{item.warehouse} · 可售 {item.coverageDays?.toFixed(1) ?? "—"} 天</small></div><em>+{formatCount(item.suggestedQuantity ?? 0)}</em></div>)}
-              {recommendations.length === 0 && <div className="inventory-mini-empty">{overview.quality.recommendationsSuppressed ? "先修复数据质量或仓库映射，再生成补货建议" : "当前没有需要补货的货品"}</div>}
+              {recommendations.length === 0 && <div className="inventory-mini-empty">{!overview.controls.autoReplenishmentEnabled ? "系统设置已关闭自动补货建议" : overview.quality.recommendationsSuppressed ? "先修复数据质量或仓库映射，再生成补货建议" : "当前没有需要补货的货品"}</div>}
             </div>
             <button className="inventory-plan-link" onClick={() => onModuleViewChange("plan")}>查看备货计划 <span>→</span></button>
           </article>
