@@ -654,6 +654,7 @@ class Stage23DraftsAndHmacDispatchTests(TestCase):
             session=session,
             client_request_id="c-p04-fa",
             request_digest="a" * 64,
+            status="succeeded",
             epoch=1,
             generation=1,
             seq=1,
@@ -661,7 +662,6 @@ class Stage23DraftsAndHmacDispatchTests(TestCase):
             scope_json="null",
             payload_json=json.dumps({"engine": "codex", "message": "bypass test", "fullAuto": True}),
         )
-        PiSession.objects.filter(pk=session.pk).update(active_operation=op_fa)
         forbidden_kinds = sorted(action_drafts.DOMAIN_DISPATCH_KINDS) + [
             "jd_promotion_adjustment_draft",
             "replenishment_draft",

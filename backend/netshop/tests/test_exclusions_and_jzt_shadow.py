@@ -1288,7 +1288,7 @@ class JztShadowMaturityEconomicsNegativesTests(TestCase):
             seen_requests.append((req.get_method(), req.full_url, req.data))
             if "/api/customer-service/insights" in req.full_url:
                 return FakeResp({"unconvertedTopProblems": []})
-            if "/api/customer-service/conversations" in req.full_url:
+            if "/api/customer-service/conversations?" in req.full_url:
                 return FakeResp(
                     {
                         "items": [
