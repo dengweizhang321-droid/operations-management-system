@@ -581,8 +581,10 @@ export function assertJdMarketNativeDownloadRequest(
 ) {
   const expectedScope = options.scope ?? "pop";
   const expectedInterval = options.interval ?? "DAY";
-  const expectedStartDate = options.startDate ?? date;
-  const expectedEndDate = options.endDate ?? date;
+  // A month download names the month itself ("2026-11"), not its first and last day (seen live 2026-12-24).
+  const requestDate = (value: string) => expectedInterval === "MONTH" ? value.slice(0, 7) : value;
+  const expectedStartDate = requestDate(options.startDate ?? date);
+  const expectedEndDate = requestDate(options.endDate ?? date);
   const url = new URL(request.url, targetUrl);
   if (request.method !== "POST" || url.protocol !== "https:" || url.hostname !== "szgateway.jd.com"
     || url.pathname !== "/api/lowcode/industryTop/indProductRank/downloadProductRank.ajax") {
@@ -591,9 +593,7 @@ export function assertJdMarketNativeDownloadRequest(
   const payload = nativeDownloadPayload(request);
   const scalar = (key: string) => flattenedStrings(payload[key]);
   const exact = (key: string, expected: string) => scalar(key).length === 1 && scalar(key)[0] === expected;
-  const dateTypeOk = expectedInterval === "MONTH"
-    ? (exact("dateType", "month") || exact("dateType", "custom"))
-    : exact("dateType", "custom");
+  const dateTypeOk = exact("dateType", expectedInterval === "MONTH" ? "month" : "custom");
   if (!exact("skuSpuType", "sku") || !exact("rankTab", "hot")
     || !exact("startDate", expectedStartDate) || !exact("endDate", expectedEndDate)
     || !exact("saleOrdCate3", target.thirdIndId)
@@ -1044,6 +1044,83 @@ async function waitForRankingMonthEcho(frame: Frame, startDate: string, endDate:
   );
 }
 
+/** Hovering the 月 tab opens its calendar; clicking it would apply the current month instead.
+ * Right after the menu opens the pointer can land on the neighbouring 天 tab, so the month cells decide. */
+export async function openRankingMonthPanel(frame: Frame) {
+  const echo = frame.locator(".jmt-combo-date-picker-echo-wrap").filter({ visible: true });
+  if (await echo.count() !== 1) throw new Error("无法唯一识别京东新版行业榜单当前时间入口");
+  const monthTab = frame.locator('[data-event-content="当前时间_月"]').filter({ visible: true });
+  if (await monthTab.count() === 0) {
+    await echo.click();
+    await frame.waitForTimeout(500);
+  }
+  if (await monthTab.count() !== 1) throw new Error("无法唯一识别京东新版行业榜单按月时间入口");
+  const monthCells = frame.locator('td[data-event-content^="当前时间月_"]').filter({ visible: true });
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    await monthTab.hover({ timeout: 3_000 });
+    for (let wait = 0; wait < 10; wait += 1) {
+      if (await monthCells.count() > 0) return;
+      await frame.waitForTimeout(100);
+    }
+    await echo.hover({ timeout: 3_000 });
+  }
+  throw new Error("京东新版行业榜单按月日历未打开");
+}
+
+export async function selectRankingMonth(frame: Frame, startDate: string, endDate: string) {
+  const monthPrefix = startDate.slice(0, 7);
+  await openRankingMonthPanel(frame);
+
+  const cellSelector = `td[data-event-content="当前时间月_${monthPrefix}"]`;
+  const popup = frame.locator(".jmt-date-picker-dropdown-wrapper").filter({ visible: true });
+  if (await popup.count() !== 1) throw new Error("京东新版按月日期面板不唯一");
+  const yearNavDeadline = Date.now() + 15_000;
+  while (await frame.locator(cellSelector).filter({ visible: true }).count() === 0) {
+    if (Date.now() >= yearNavDeadline) throw new Error(`京东新版行业榜单按月日历年份切换超时：目标 ${monthPrefix}`);
+    const headers = await popup.locator(".jmt-date-picker-header-date-content").allTextContents();
+    const shown = headers.join(" / ");
+    const direction = jdCalendarYearStep(headers, monthPrefix);
+    if (direction === "visible") break;
+    if (direction === "unknown") throw new Error("京东新版行业榜单按月日历年份无法识别");
+    const nav = popup
+      .locator(`.jmt-date-picker-header-${direction}-year-icon, .jmt-date-picker-header-super-${direction}-icon`)
+      .filter({ visible: true })
+      .filter({ hasNot: frame.locator("[disabled]") });
+    const enabled: Locator[] = [];
+    for (let i = 0; i < await nav.count(); i += 1) {
+      if (!(await nav.nth(i).getAttribute("class") ?? "").includes("btn-disabled")) enabled.push(nav.nth(i));
+    }
+    if (enabled.length !== 1) throw new Error(`京东新版行业榜单按月日历年份切换按钮不唯一：目标 ${monthPrefix}`);
+    await enabled[0]!.click();
+    const changeDeadline = Date.now() + 2_000;
+    while (Date.now() < changeDeadline && (await popup.locator(".jmt-date-picker-header-date-content").allTextContents()).join(" / ") === shown) {
+      await frame.waitForTimeout(50);
+    }
+    await frame.waitForTimeout(150);
+  }
+
+  const monthCell = frame.locator(cellSelector).filter({ visible: true });
+  if (await monthCell.count() !== 1) {
+    throw new Error(`京东新版行业榜单月份 ${monthPrefix} 的可选单元格不唯一或不存在`);
+  }
+  if (jdCalendarDateDispatchDecision(await monthCell.getAttribute("class")) === "blocked_disabled") {
+    throw new Error(`京东新版行业榜单月份 ${monthPrefix} 尚未开放`);
+  }
+  await monthCell.dispatchEvent("click");
+  await frame.waitForTimeout(300);
+  const confirm = frame.locator('[data-event-name="confirm"][data-event-content="true"]').filter({ visible: true });
+  const confirmCount = await confirm.count();
+  if (confirmCount > 1) throw new Error("京东新版行业榜单按月确认按钮不唯一");
+  if (confirmCount === 1) await confirm.click();
+  if (await popup.count() > 0) {
+    await frame.getByRole("heading", { name: "行业榜单", exact: true }).hover().catch(() => undefined);
+    const closeDeadline = Date.now() + 5_000;
+    while (await popup.count() > 0 && Date.now() < closeDeadline) await frame.waitForTimeout(100);
+    if (await popup.count() > 0) throw new Error("京东新版按月日期浮层尚未关闭");
+  }
+  await waitForRankingMonthEcho(frame, startDate, endDate);
+}
+
 export async function downloadMonthlyWholeBoardWorkbook(
   page: Page,
   identity: Awaited<ReturnType<typeof selectRankingIdentity>>,
@@ -1056,66 +1133,7 @@ export async function downloadMonthlyWholeBoardWorkbook(
     throw new Error("京东新版行业榜单月榜下载只允许完整自然月分块");
   }
   const monthPrefix = chunk.startDate.slice(0, 7);
-  const echo = identity.frame.locator(".jmt-combo-date-picker-echo-wrap").filter({ visible: true });
-  if (await echo.count() !== 1) throw new Error("无法唯一识别京东新版行业榜单当前时间入口");
-  const monthSelector = '[data-event-content="当前时间_按月"]';
-  if (await identity.frame.locator(monthSelector).filter({ visible: true }).count() === 0) {
-    await echo.click();
-    await identity.frame.waitForTimeout(200);
-  }
-  const monthTab = identity.frame.locator(monthSelector).filter({ visible: true });
-  if (await monthTab.count() !== 1) throw new Error("无法唯一识别京东新版行业榜单按月时间入口");
-  await monthTab.click();
-  await identity.frame.waitForTimeout(300);
-
-  const cellSelector = `td[data-event-content="当前时间按月_${monthPrefix}"]`;
-  const popup = identity.frame.locator(".jmt-date-picker-dropdown-wrapper").filter({ visible: true });
-  if (await popup.count() !== 1) throw new Error("京东新版按月日期面板不唯一");
-  const yearNavDeadline = Date.now() + 15_000;
-  while (await identity.frame.locator(cellSelector).filter({ visible: true }).count() === 0) {
-    if (Date.now() >= yearNavDeadline) throw new Error(`京东新版行业榜单按月日历年份切换超时：目标 ${monthPrefix}`);
-    const headers = await popup.locator(".jmt-date-picker-header-date-content").allTextContents();
-    const shown = headers.join(" / ");
-    const direction = jdCalendarYearStep(headers, monthPrefix);
-    if (direction === "visible") break;
-    if (direction === "unknown") throw new Error("京东新版行业榜单按月日历年份无法识别");
-    const nav = popup
-      .locator(`.jmt-date-picker-header-${direction}-year-icon, .jmt-date-picker-header-super-${direction}-icon`)
-      .filter({ visible: true })
-      .filter({ hasNot: identity.frame.locator("[disabled]") });
-    const enabled: Locator[] = [];
-    for (let i = 0; i < await nav.count(); i += 1) {
-      if (!(await nav.nth(i).getAttribute("class") ?? "").includes("btn-disabled")) enabled.push(nav.nth(i));
-    }
-    if (enabled.length !== 1) throw new Error(`京东新版行业榜单按月日历年份切换按钮不唯一：目标 ${monthPrefix}`);
-    await enabled[0]!.click();
-    const changeDeadline = Date.now() + 2_000;
-    while (Date.now() < changeDeadline && (await popup.locator(".jmt-date-picker-header-date-content").allTextContents()).join(" / ") === shown) {
-      await identity.frame.waitForTimeout(50);
-    }
-    await identity.frame.waitForTimeout(150);
-  }
-
-  const monthCell = identity.frame.locator(cellSelector).filter({ visible: true });
-  if (await monthCell.count() !== 1) {
-    throw new Error(`京东新版行业榜单月份 ${monthPrefix} 的可选单元格不唯一或不存在`);
-  }
-  if (jdCalendarDateDispatchDecision(await monthCell.getAttribute("class")) === "blocked_disabled") {
-    throw new Error(`京东新版行业榜单月份 ${monthPrefix} 尚未开放`);
-  }
-  await monthCell.dispatchEvent("click");
-  await identity.frame.waitForTimeout(300);
-  const confirm = identity.frame.locator('[data-event-name="confirm"][data-event-content="true"]').filter({ visible: true });
-  const confirmCount = await confirm.count();
-  if (confirmCount > 1) throw new Error("京东新版行业榜单按月确认按钮不唯一");
-  if (confirmCount === 1) await confirm.click();
-  if (await popup.count() > 0) {
-    await identity.frame.getByRole("heading", { name: "行业榜单", exact: true }).hover().catch(() => undefined);
-    const closeDeadline = Date.now() + 5_000;
-    while (await popup.count() > 0 && Date.now() < closeDeadline) await identity.frame.waitForTimeout(100);
-    if (await popup.count() > 0) throw new Error("京东新版按月日期浮层尚未关闭");
-  }
-  await waitForRankingMonthEcho(identity.frame, chunk.startDate, chunk.endDate);
+  await selectRankingMonth(identity.frame, chunk.startDate, chunk.endDate);
 
   await identity.query.click();
   await identity.frame.waitForTimeout(500);

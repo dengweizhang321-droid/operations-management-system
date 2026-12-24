@@ -190,7 +190,7 @@ test("JD market self scope lookback is capped to selfMaxLookbackDays (30d) while
   assert.throws(() => validateJdMarketDailyConfig({ ...config, selfMaxLookbackDays: 400 }), /配置无效/);
 });
 
-test("JD market cross-year monthly picker step, month echo verification, and scope control active check", () => {
+test("JD market cross-year monthly picker step, month echo verification, and scope option check", async () => {
   // Cross-year: on 2027-01-02, previousCalendarMonthWindow returns 2026-12-01..2026-12-31.
   const win = previousCalendarMonthWindow(new Date("2027-01-02T10:30:00+08:00"), [2, 3, 4, 5]);
   assert.deepEqual(win, {
@@ -228,8 +228,8 @@ test("JD market cross-year monthly picker step, month echo verification, and sco
   const monthlySelfPayload = {
     skuSpuType: "sku",
     rankTab: "hot",
-    startDate: "2026-12-01",
-    endDate: "2026-12-31",
+    startDate: "2026-12",
+    endDate: "2026-12",
     saleOrdCate3: ["44811"],
     popBusiness: "self",
     channel: "all",
@@ -251,6 +251,19 @@ test("JD market cross-year monthly picker step, month echo verification, and sco
       { scope: "self", startDate: "2026-12-01", endDate: "2026-12-31", interval: "MONTH" },
     ),
   );
+  for (const bad of [
+    { startDate: "2026-11", endDate: "2026-11" }, { startDate: "2026-12-01", endDate: "2026-12-31" },
+    { endDate: "2027-01" }, { dateType: "custom" }, { interval: "DAY" }, { popBusiness: "pop" },
+  ]) {
+    assert.throws(() => assertJdMarketNativeDownloadRequest({
+      contentType: "application/json;charset=UTF-8", method: "POST", postData: JSON.stringify({ ...monthlySelfPayload, ...bad }),
+      url: "https://szgateway.jd.com/api/lowcode/industryTop/indProductRank/downloadProductRank.ajax", capturedAt: 1,
+    }, target, "2026-12-01", { scope: "self", startDate: "2026-12-01", endDate: "2026-12-31", interval: "MONTH" }));
+  }
+  // The names below are the live page's own; guessed ones broke the monthly step before its first run.
+  const source = await readFile(new URL("../tools/jd-market-ranking-daily.ts", import.meta.url), "utf8");
+  assert.ok(source.includes('[data-event-content="当前时间_月"]') && source.includes("当前时间月_${monthPrefix}"));
+  assert.ok(!source.includes("按月_") && !source.includes("当前时间_按月"));
 });
 
 test("Mac autoimport jd-market-runner plans pop + 30d-bounded self daily gaps and day 2..5 monthly whole-board coverage", async () => {
