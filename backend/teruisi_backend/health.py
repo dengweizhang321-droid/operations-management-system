@@ -1511,10 +1511,15 @@ def _validate_netshop_schema(cursor, *, writer: bool) -> None:
     _validate_netshop_presence_cache(cursor)
     if connection.vendor == "postgresql" and not writer:
         from netshop.analysis_permissions import validate_actor_read
+        from netshop.jd_sku_erp_lookup_permissions import validate_jd_sku_erp_lookup_read
         try:
             validate_actor_read(cursor)
         except ValueError as error:
             raise ReadinessError("netshop_analysis_identity_privilege_missing") from error
+        try:
+            validate_jd_sku_erp_lookup_read(cursor)
+        except ValueError as error:
+            raise ReadinessError("netshop_jd_sku_erp_lookup_privilege_missing") from error
     tables = set(connection.introspection.table_names(cursor))
     expected = REQUIRED_NETSHOP_WRITER_COLUMNS if writer else REQUIRED_NETSHOP_COLUMNS
     for table, expected_columns in expected.items():

@@ -346,3 +346,177 @@ class JdSkuErpLookupShopScopeTests(TestCase):
         from netshop.views import _platforms
         principal = Principal("admin@example.test", "Synthetic", "admin", None)
         self.assertEqual(_platforms(principal, ["京东"]), ["京东"])
+
+
+class JdSkuErpLookupPermissionTests(TestCase):
+    def tearDown(self):
+        NetshopDataRevision.objects.filter(domain="netshop").update(
+            revision=F("revision") + 1,
+            source_digest=hashlib.sha256(self.id().encode()).hexdigest(),
+        )
+        SalesDataRevision.objects.filter(domain="erp").update(
+            revision=F("revision") + 1,
+            source_digest=hashlib.sha256((self.id() + "erp").encode()).hexdigest(),
+        )
+
+    def test_migration_0007_grants_match_runtime_permission_helper(self):
+        import importlib
+        from netshop import jd_sku_erp_lookup_permissions as perms
+
+        mig = importlib.import_module("netshop.migrations.0007_jd_sku_erp_lookup_reader_grants")
+        self.assertEqual(mig.ROLE, "teruisi_netshop_reader")
+        self.assertEqual(mig.GRANTS, perms._TABLES)
+
+    def test_validate_jd_sku_erp_lookup_read_checks_every_column(self):
+        from netshop.jd_sku_erp_lookup_permissions import _TABLES, validate_jd_sku_erp_lookup_read
+
+        total_cols = sum(len(cols) for _, cols in _TABLES)
+
+        class FakeCursor:
+            def __init__(self, fail_on: int | None = None):
+                self.calls = 0
+                self.fail_on = fail_on
+
+            def execute(self, sql, params):
+                self.calls += 1
+
+            def fetchone(self):
+                return (False,) if self.fail_on == self.calls else (True,)
+
+        ok_cur = FakeCursor()
+        validate_jd_sku_erp_lookup_read(ok_cur)
+        self.assertEqual(ok_cur.calls, total_cols)
+
+        bad_cur = FakeCursor(fail_on=total_cols)
+        with self.assertRaises(ValueError):
+            validate_jd_sku_erp_lookup_read(bad_cur)
+
+    def test_pg_least_privilege_netshop_reader_executes_goods_and_combo_lookup(self):
+        from django.db import connection, transaction
+
+        if connection.vendor != "postgresql":
+            self.skipTest("PostgreSQL-only least-privilege role verification")
+
+        from netshop.jd_sku_erp_lookup_permissions import (
+            grant_jd_sku_erp_lookup_read,
+            validate_jd_sku_erp_lookup_read,
+        )
+
+        NetshopDataRevision.objects.update_or_create(
+            domain="netshop", defaults={"revision": 1, "source_digest": "a" * 64}
+        )
+        SalesDataRevision.objects.update_or_create(
+            domain="erp", defaults={"revision": 2, "source_digest": "b" * 64}
+        )
+        erp_batch = ErpReferenceImportBatch.objects.create(
+            id="erp-acl-batch-1",
+            source_key="goods",
+            source_label="货品档案",
+            file_name="goods.xlsx",
+            file_size_bytes=128,
+            file_hash="1" * 64,
+            raw_file_hash="2" * 64,
+            content_hash="3" * 64,
+            scope_key="goods",
+            sheet_name="Sheet1",
+            status="completed",
+            row_count=1,
+            actor_email="secret@example.test",
+        )
+        ErpProductMaster.objects.create(
+            product_code="ERP-ACL-001",
+            product_name="最小权限测试货品",
+            specification="30L",
+            barcode="690000000001",
+            source_row_number=1,
+            last_import_batch_id=erp_batch.id,
+            created_at="2026-12-24T00:00:00Z",
+            updated_at="2026-12-24T00:00:00Z",
+        )
+        ErpComboItem.objects.create(
+            parent_code="ERP-ACL-COMBO",
+            parent_name="最小权限组合装",
+            child_code="ERP-ACL-001",
+            child_name="最小权限测试货品",
+            child_quantity_milli=2000,
+            source_row_number=1,
+            last_import_batch_id=erp_batch.id,
+        )
+        ns_batch = NetshopImportBatch.objects.create(
+            id="ns-acl-batch-1",
+            source="jd_product_master",
+            dataset="product_master",
+            platform="京东",
+            shop_name="京东旗舰店",
+            snapshot_date="2026-12-24",
+            file_name="master.xlsx",
+            file_size_bytes=128,
+            file_hash="4" * 64,
+            raw_file_hash="5" * 64,
+            content_hash="6" * 64,
+            scope_key="jd:master",
+            sheet_name="Sheet1",
+            status="completed",
+            row_count=2,
+        )
+        NetshopRow.objects.create(
+            source="jd_product_master",
+            dataset="product_master",
+            platform="京东",
+            shop_name="京东旗舰店",
+            snapshot_date="2026-12-24",
+            source_row_key="acl-test-row-1",
+            sku_id="88001001",
+            product_code="ERP-ACL-001",
+            raw_json={"SKU商家编码": "ERP-ACL-001"},
+            source_row_number=1,
+            last_import_batch_id=ns_batch.id,
+        )
+        NetshopRow.objects.create(
+            source="jd_product_master",
+            dataset="product_master",
+            platform="京东",
+            shop_name="京东旗舰店",
+            snapshot_date="2026-12-24",
+            source_row_key="acl-test-row-2",
+            sku_id="88001002",
+            product_code="ERP-ACL-COMBO",
+            raw_json={"SKU商家编码": "ERP-ACL-COMBO"},
+            source_row_number=2,
+            last_import_batch_id=ns_batch.id,
+        )
+
+        # Verify migration 0007 granted the exact column privileges directly to teruisi_netshop_reader
+        with transaction.atomic():
+            with connection.cursor() as cur:
+                cur.execute("SELECT 1 FROM pg_roles WHERE rolname = 'teruisi_netshop_reader'")
+                if cur.fetchone() is not None:
+                    cur.execute("SET LOCAL ROLE teruisi_netshop_reader")
+                    validate_jd_sku_erp_lookup_read(cur)
+                    cur.execute("RESET ROLE")
+
+        role = "teruisi_netshop_reader_acl_test"
+        with transaction.atomic():
+            with connection.cursor() as cur:
+                cur.execute(f"DROP ROLE IF EXISTS {role}")
+                cur.execute(f"CREATE ROLE {role} NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE")
+                cur.execute(f"GRANT USAGE ON SCHEMA public TO {role}")
+                cur.execute(
+                    f"GRANT SELECT ON netshop_data_revisions, netshop_import_batches, netshop_rows TO {role}"
+                )
+                grant_jd_sku_erp_lookup_read(cur, role=role)
+                cur.execute(f"SET LOCAL ROLE {role}")
+                validate_jd_sku_erp_lookup_read(cur)
+
+            payload = read_jd_sku_erp_lookup(validate_lookup_query(["88001001", "88001002"], None))
+            by_sku = {row["skuId"]: row for row in payload["results"]}
+            self.assertEqual(by_sku["88001001"]["status"], "goods")
+            self.assertEqual(by_sku["88001001"]["erpProductCode"], "ERP-ACL-001")
+            self.assertEqual(by_sku["88001002"]["status"], "combo")
+            self.assertEqual(by_sku["88001002"]["children"][0]["quantity"], 2.0)
+
+            with connection.cursor() as cur:
+                cur.execute("RESET ROLE")
+                cur.execute(f"REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA public FROM {role}")
+                cur.execute(f"REVOKE USAGE ON SCHEMA public FROM {role}")
+                cur.execute(f"DROP ROLE {role}")

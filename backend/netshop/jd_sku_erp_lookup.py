@@ -79,7 +79,11 @@ def _merchant_code(raw_json: object) -> str | None:
 
 
 def _erp_batch_payload(batch_id: str) -> dict[str, object] | None:
-    batch = ErpReferenceImportBatch.objects.filter(id=batch_id).first()
+    batch = (
+        ErpReferenceImportBatch.objects.only("id", "completed_at", "created_at")
+        .filter(id=batch_id)
+        .first()
+    )
     if batch is None:
         return None
     return {
@@ -90,7 +94,13 @@ def _erp_batch_payload(batch_id: str) -> dict[str, object] | None:
 
 
 def _goods_result(product_code: str) -> tuple[dict[str, object], ErpProductMaster] | None:
-    goods = ErpProductMaster.objects.filter(product_code=product_code).first()
+    goods = (
+        ErpProductMaster.objects.only(
+            "product_code", "product_name", "specification", "barcode", "last_import_batch_id"
+        )
+        .filter(product_code=product_code)
+        .first()
+    )
     if goods is None:
         return None
     return {
@@ -105,7 +115,19 @@ def _goods_result(product_code: str) -> tuple[dict[str, object], ErpProductMaste
 
 
 def _combo_result(parent_code: str) -> dict[str, object] | None:
-    children = list(ErpComboItem.objects.filter(parent_code=parent_code).order_by("child_code"))
+    children = list(
+        ErpComboItem.objects.only(
+            "id",
+            "parent_code",
+            "parent_name",
+            "child_code",
+            "child_name",
+            "child_quantity_milli",
+            "last_import_batch_id",
+        )
+        .filter(parent_code=parent_code)
+        .order_by("child_code")
+    )
     if not children:
         return None
     return {

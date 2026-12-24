@@ -4,7 +4,7 @@ from sales.models import SalesDataRevision
 
 
 def revision_value(*, for_update: bool = False) -> str:
-    query = SalesDataRevision.objects
+    query = SalesDataRevision.objects.only("domain", "revision", "source_digest")
     if for_update:
         query = query.select_for_update()
     row = query.get(domain="erp")
