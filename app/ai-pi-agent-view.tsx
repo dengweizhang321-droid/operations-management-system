@@ -1742,7 +1742,10 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
     </>,
     // Rendered inside the header "更多" menu so the sidebar top row stays clean.
     newMenuKey: newSessionEngine,
-    newMenu: <SearchableSelect ariaLabel="新任务引擎" className="ai-pi-new-session-engine" value={newSessionEngine} onChange={value => setNewSessionEngine(value === "codex" ? "codex" : "pi")} options={[{ value: "pi", label: "Pi（默认）" }, { value: "codex", label: "Codex（试点）" }]} />,
+    newMenu: <div className="ai-engine-segmented" role="group" aria-label="新任务引擎">
+      <button type="button" aria-pressed={newSessionEngine === "pi"} onClick={() => setNewSessionEngine("pi")}>Pi（默认）</button>
+      <button type="button" aria-pressed={newSessionEngine === "codex"} onClick={() => setNewSessionEngine("codex")}>Codex</button>
+    </div>,
     onNew: () => { void createSession(newSessionEngine); }, onOpen: openHistory,
     onRename: renameSession, onSearch: q => setServerSearch(q),
     onMore: () => setListLimit(value => Math.min(100, value + 30)), onRefresh: () => setRevision(value => value + 1),
@@ -1986,7 +1989,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
           {latest?.status === "succeeded" && !frozen && <div className="ai-pi-completed" role="status"><strong>任务已完成</strong><button type="button" className="ai-workbench-text" disabled={finalAnswerSeq === undefined} onClick={() => lastAnswer.current?.scrollIntoView({ block: "start" })}>{finalAnswerSeq === undefined ? eventsCaughtUp ? "本轮未返回正文" : "正在恢复结果…" : "跳至结论"}</button>{completedFiles.map(file => <PiFileDownload key={file.id} file={file}/>)}</div>}
           {!!visibleProcess.length && <details className="ai-workbench-execution"><summary>执行步骤 ({visibleProcess.length})</summary><ol className="ai-pi-events">{visibleProcess.map(item => <li key={item.eventSeq}><strong>#{item.eventSeq} {({ status: "状态", tool_start: "工具开始", tool_end: "工具完成", error: "执行异常", file_ready: "文件就绪", usage: "用量", notice: "提示", reasoning_summary: "思考摘要", subagent: "子代理" } as Record<string, string>)[item.type] || item.type}</strong><PiProcessEntry item={item} isCodex={isCodexSession} /></li>)}</ol></details>}
           </>}
-          {!!detail?.files.length && (isCodexSession
+          {!!detail?.files.length && (!shared || !isCodexSession) && (isCodexSession
             ? <details className="ai-pi-files"><summary>选择本轮附件 · 最近 {detail.files.length} 个文件</summary>
                 {detail.files.map(renderFile)}
               </details>
