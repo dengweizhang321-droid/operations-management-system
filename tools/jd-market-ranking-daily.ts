@@ -756,37 +756,45 @@ export async function dismissRankingNotice(page: Page, waitMs = 5_000) {
   await notice.waitFor({ state: "hidden", timeout: 5_000 });
 }
 
-export function isJdMarketScopeControlActive(input: {
-  classes: readonly string[];
-  ariaSelected: readonly (string | null)[];
-  ariaChecked: readonly (string | null)[];
-  checkedInputs?: number;
-}): boolean {
-  if ((input.checkedInputs ?? 0) > 0) return true;
-  if (input.ariaSelected.some((v) => v === "true") || input.ariaChecked.some((v) => v === "true")) return true;
-  return input.classes.some((cls) =>
-    cls
-      .split(/\s+/)
-      .filter(Boolean)
-      .some((token) => /(?:^|[-_])(?:active|checked|selected)(?:$|[-_])/i.test(token) && !/disabled/i.test(token)),
-  );
+/** The page offers this account no such 经营模式: the option is missing or greyed out. Not a page fault. */
+export class JdMarketScopeUnavailableError extends Error {
+  constructor(label: string) { super(`京东新版行业榜单的经营模式下拉没有可选的“${label}”`); }
 }
 
-async function readScopeControlActiveState(control: Locator) {
-  const chain = control.locator("xpath=ancestor-or-self::*[position()<=4]");
-  const count = await chain.count();
-  const classes: string[] = [];
-  const ariaSelected: Array<string | null> = [];
-  const ariaChecked: Array<string | null> = [];
-  for (let i = 0; i < count; i += 1) {
-    const node = chain.nth(i);
-    classes.push(String(await node.getAttribute("class").catch(() => "") ?? ""));
-    ariaSelected.push(await node.getAttribute("aria-selected").catch(() => null));
-    ariaChecked.push(await node.getAttribute("aria-checked").catch(() => null));
+export function jdMarketScopeOptionDecision(options: readonly { label: string; className: string }[], label: string) {
+  const matches = options.filter((option) => option.label.trim() === label);
+  if (matches.length > 1) throw new Error("京东新版行业榜单经营模式选项不唯一");
+  const available = matches.length === 1
+    && !matches[0]!.className.split(/\s+/).includes("jmt-dropdown-option-disabled");
+  return available ? "select" as const : "unavailable" as const;
+}
+
+/** 经营模式 is a dropdown that already shows POP (seen on the live page 2026-12-24), not a row of buttons.
+ * The native download request is still checked for the scope afterwards (`popBusiness`). */
+export async function selectRankingScope(surface: Locator, frame: Frame, scope: JdMarketScope) {
+  const label = scope === "self" ? "自营" : "POP";
+  const field = surface.locator(".jmt--form-item").filter({ visible: true })
+    .filter({ has: frame.getByText("经营模式", { exact: true }) });
+  const control = field.locator('.jmt-selector[data-component-name="Selector"][data-event-name="open"]').filter({ visible: true });
+  if (await control.count() !== 1) throw new Error("京东新版行业榜单经营模式下拉不唯一");
+  if ((await control.innerText()).trim() === label) return;
+  const options = frame.locator('.jmt-dropdown-option[data-component-name="Selector-DropdownOption"]').filter({ visible: true });
+  await clickDropdownControl(control);
+  await options.first().waitFor({ state: "visible", timeout: 5_000 });
+  const shown: { label: string; className: string }[] = [];
+  for (let index = 0; index < await options.count(); index += 1) {
+    const option = options.nth(index);
+    shown.push({ label: await option.innerText(), className: String(await option.getAttribute("class") ?? "") });
   }
-  const wrapper = count >= 2 ? chain.nth(1) : control;
-  const checkedInputs = await wrapper.locator('input[type="radio"]:checked').count().catch(() => 0);
-  return { classes, ariaSelected, ariaChecked, checkedInputs };
+  if (jdMarketScopeOptionDecision(shown, label) === "unavailable") {
+    // An open list would cover the controls the next category needs.
+    // `control` no longer matches here: an opened selector changes its data-event-name.
+    await field.locator('.jmt-selector[data-component-name="Selector"]').filter({ visible: true }).click({ timeout: 3_000, force: true });
+    await options.first().waitFor({ state: "hidden", timeout: 5_000 });
+    throw new JdMarketScopeUnavailableError(label);
+  }
+  await clickUniqueCategoryOption(options.filter({ has: frame.getByText(label, { exact: true }) }), label);
+  await waitForSelectorText(control, frame, label, true);
 }
 
 export async function selectRankingIdentity(page: Page, target: JdMarketDailyCategoryConfig, scope: JdMarketScope = "pop") {
@@ -813,23 +821,7 @@ export async function selectRankingIdentity(page: Page, target: JdMarketDailyCat
   await dimensionControl.click();
   await frame.waitForTimeout(1_000);
   if (await dimensionControl.getAttribute("aria-selected") !== "true" || !(await categoryControl.innerText()).includes(categoryLabel)) throw new Error("京东商品榜单 SKU 或类目选择未精确生效");
-  const scopeLabel = scope === "self" ? "自营" : "POP";
-  const scopeControl = surface.getByText(scopeLabel, { exact: true }).filter({ visible: true });
-  if (await scopeControl.count() !== 1) {
-    throw new Error(`京东新版行业榜单无法唯一识别${scopeLabel}经营模式控件`);
-  }
-  await withSingleJdMarketFilterSelectionRetry(
-    async () => {
-      await scopeControl.click();
-      await frame.waitForTimeout(300);
-    },
-    async () => {
-      const state = await readScopeControlActiveState(scopeControl);
-      if (!isJdMarketScopeControlActive(state)) {
-        throw new Error(`京东商品榜单经营模式 ${scopeLabel} 选择未精确生效`);
-      }
-    },
-  );
+  await selectRankingScope(surface, frame, scope);
   const hotRanking = surface.getByText("热销排名", { exact: true }).filter({ visible: true });
   await hotRanking.waitFor({ state: "visible", timeout: 30_000 });
   if (await hotRanking.count() !== 1) throw new Error("京东新版行业榜单无法唯一识别热销排名");

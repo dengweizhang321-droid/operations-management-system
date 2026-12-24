@@ -7,7 +7,7 @@ import {
   configuredScopes,
   effectiveStartDateForScope,
   isJdMarketRankingPageUrl,
-  isJdMarketScopeControlActive,
+  jdMarketScopeOptionDecision,
   isVerifiedJdMonthEcho,
   jdCalendarYearStep,
   jdMarketDropdownClickMode,
@@ -212,18 +212,16 @@ test("JD market cross-year monthly picker step, month echo verification, and sco
   assert.equal(isVerifiedJdMonthEcho("2027-01", "2026-12-01", "2026-12-31"), false);
   assert.equal(isVerifiedJdMonthEcho("当前：2026-12-01 10:30:00", "2026-12-01", "2026-12-31"), false);
 
-  assert.equal(
-    isJdMarketScopeControlActive({ classes: ["jmt-radio-button-wrapper jmt-radio-button-wrapper-checked"], ariaSelected: [null], ariaChecked: [null] }),
-    true,
-  );
-  assert.equal(
-    isJdMarketScopeControlActive({ classes: ["jmt-radio-button-wrapper"], ariaSelected: ["true"], ariaChecked: [null] }),
-    true,
-  );
-  assert.equal(
-    isJdMarketScopeControlActive({ classes: ["jmt-radio-button-wrapper"], ariaSelected: ["false"], ariaChecked: [null], checkedInputs: 0 }),
-    false,
-  );
+  // 经营模式 options exactly as the live page showed them on 2026-12-24: 全部 greyed out, POP checked, no 自营.
+  const liveOptions = [
+    { label: "全部", className: "jmt-dropdown-option jmtv2 jmt-base-select-disabled jmt-dropdown-option-disabled" },
+    { label: "POP", className: "jmt-dropdown-option jmtv2 jmt-dropdown-option-checked" },
+  ];
+  assert.equal(jdMarketScopeOptionDecision(liveOptions, "POP"), "select");
+  assert.equal(jdMarketScopeOptionDecision(liveOptions, "自营"), "unavailable");
+  assert.equal(jdMarketScopeOptionDecision(liveOptions, "全部"), "unavailable");
+  assert.equal(jdMarketScopeOptionDecision([...liveOptions, { label: "自营", className: "jmt-dropdown-option" }], "自营"), "select");
+  assert.throws(() => jdMarketScopeOptionDecision([...liveOptions, liveOptions[1]!], "POP"), /不唯一/);
 
   // Native download request validation for self scope + MONTH interval
   const target = { secondIndId: "44744", thirdIndId: "44811" };

@@ -20,6 +20,8 @@ import {
   jdMarketAutoimportSourcesHeader,
   parseJdMarketAutoimportTaskHeaders,
   runJdMarketAutoimportTask,
+  runOneCategory,
+  extraScopeErrorClass,
   sessionNeedsHuman,
   type CategoryOutcome,
   type JdMarketAutoimportTask,
@@ -28,7 +30,7 @@ import {
   type ReportSourceEvent,
   type RunnerSession,
 } from "../tools/autoimport/jd-market-runner";
-import type { JdMarketDailyConfig } from "../tools/jd-market-ranking-daily";
+import { JdMarketScopeUnavailableError, type JdMarketDailyConfig } from "../tools/jd-market-ranking-daily";
 
 const realConfig = JSON.parse(
   await readFile(new URL("../config/jd-market-ranking-daily.json", import.meta.url), "utf8"),
@@ -361,4 +363,63 @@ test("the image window opens before the category is chosen", async () => {
   const body = runner.slice(runner.indexOf("async function runOneCategory"));
   assert.equal(body.match(/const since = Date\.now\(\);/g)?.length, 1);
   assert.ok(body.indexOf("const since = Date.now();") < body.indexOf("await selectRankingIdentity("));
+});
+
+// 2026-12-24: the new 自营 step failed on every category and took POP down with it.
+async function runScopes(missing: { pop: string[]; self: string[] }, select: (scope: string) => unknown) {
+  const category = realConfig.categories[0]!;
+  const tried: string[] = [];
+  const result = await runOneCategory({} as never, {
+    source: expectedSourceOrder[0]!, category, missingDates: [...missing.pop, ...missing.self],
+    scopeWorks: (["pop", "self"] as const).map((scope) => ({ scope, startDate: "2026-12-01", missingDates: missing[scope] })),
+  }, {
+    store: store(), config: realConfig, baseUrl: "http://127.0.0.1:3000", runDirectory: "/nonexistent", work: [], endDate: "2026-12-23",
+    heartbeat: async () => {}, log: () => {}, identify: (async () => {}) as never,
+    select: (async (_page: unknown, _category: unknown, scope: string) => { tried.push(scope); return select(scope); }) as never,
+    request: async (input) => Response.json({ missingDates: missing[new URL(String(input)).searchParams.get("scope") as "pop" | "self"] }),
+  }, undefined);
+  return { ...result, tried };
+}
+
+test("京东市场榜单自动导入：账号没有自营选项时跳过自营，不影响该类目", async () => {
+  const result = await runScopes({ pop: [], self: ["2026-12-23"] }, () => { throw new JdMarketScopeUnavailableError("自营"); });
+  assert.deepEqual(result.tried, ["self"]);
+  assert.equal(result.outcome.status, "imported");
+  assert.equal(result.outcome.stage, "no_gap");
+  assert.equal(result.outcome.errorClass, undefined);
+  assert.match(result.outcome.notes?.[0] ?? "", /自营/);
+  assert.equal(result.haltReason, undefined);
+});
+
+test("京东市场榜单自动导入：自营真实出错只留提醒，类目不算失败", async () => {
+  const result = await runScopes({ pop: [], self: ["2026-12-23"] }, () => { throw new Error("京东新版行业榜单经营模式下拉不唯一"); });
+  assert.equal(result.outcome.status, "imported");
+  assert.equal(result.outcome.errorClass, extraScopeErrorClass);
+});
+
+test("京东市场榜单自动导入：POP 出错时类目仍算失败，并留下具体原因", async () => {
+  const result = await runScopes({ pop: ["2026-12-23"], self: ["2026-12-23"] }, (scope) => {
+    throw scope === "pop" ? new Error("京东商品榜单筛选未生效：POP") : new JdMarketScopeUnavailableError("自营");
+  });
+  assert.deepEqual(result.tried, ["pop", "self"]);
+  assert.equal(result.outcome.status, "failed");
+  assert.equal(result.outcome.errorClass, "JD_MARKET_PAGE_CONTRACT_CHANGED");
+  assert.match(result.outcome.notes?.[0] ?? "", /^select_category_pop: .*POP/);
+});
+
+test("京东市场榜单自动导入：自营遇到登录问题仍需人工", async () => {
+  const result = await runScopes({ pop: [], self: ["2026-12-23"] }, () => { throw new Error("页面要求安全验证"); });
+  assert.equal(result.haltReason?.kind, "human");
+  assert.equal(result.outcome.status, "failed");
+});
+
+test("京东市场榜单自动导入：具体原因随结果返回，才能进辅助服务日志", async () => {
+  const h = harness();
+  const missing = new Map<string, string[]>(expectedSourceOrder.map((source) => [source, ["2026-12-01"]]));
+  const result = await runJdMarketAutoimportTask(task(), {
+    root: process.cwd(), now: new Date("2026-12-04T03:00:00+08:00"), store: store(), config: realConfig,
+    request: requestWithCoverage(missing, realConfig), report: h.report, heartbeat: h.heartbeat,
+    session: fakeSession(() => ({ status: "failed", stage: "select_category_pop", errorClass: "X", rowCount: 0, notes: ["select_category_pop: 原因"] })),
+  });
+  assert.deepEqual((result as { notes?: Record<string, string[]> }).notes?.[expectedSourceOrder[0]!], ["select_category_pop: 原因"]);
 });

@@ -21,6 +21,7 @@ import {
   installRequestCapture,
   inspectSignedChunk,
   isJdMarketRankingPageUrl,
+  JdMarketScopeUnavailableError,
   jdMarketRankingPageUrl,
   loadJdMarketDailyConfig,
   normalizeBaseUrl,
@@ -165,12 +166,14 @@ export type CategoryWork = {
   missingDates: string[];
   scopeWorks?: CategoryScopeWork[];
 };
-export type CategoryOutcome = { status: "imported" | "failed"; stage: string; errorClass?: string; rawFileSha256?: string; rowCount: number; batchId?: string; images?: DayImages[] };
+export type CategoryOutcome = { status: "imported" | "failed"; stage: string; errorClass?: string; rawFileSha256?: string; rowCount: number; batchId?: string; images?: DayImages[]; notes?: string[] };
 /** Main images written for one imported day. Informational: it never changes the source's own status. */
 export type DayImages = { date: string; ok: boolean; warning?: string; result?: JdRankingDayImageResult };
 
 /** Shown as the source's error code while the source itself stays imported. */
 export const lowImageErrorClass = "JD_MARKET_IMAGES_LOW";
+/** Only 自营 failed: POP is complete, so the source stays imported and the next daily run tries 自营 again. */
+export const extraScopeErrorClass = "JD_MARKET_SELF_SCOPE_FAILED";
 const LOW_IMAGE_RATIO = 0.8;
 
 export function imagesLow(images: readonly DayImages[] = []) {
@@ -228,7 +231,7 @@ export function errorCode(error: unknown) {
   if (/尚未开放/.test(message)) return "JD_MARKET_DATE_NOT_OPEN";
   if (/暂无数据/.test(message)) return "JD_MARKET_NO_DATA";
   if (/超时|timeout/i.test(message)) return "JD_MARKET_DOWNLOAD_TIMEOUT";
-  if (/不唯一|契约已变化|身份不一致/.test(message)) return "JD_MARKET_PAGE_CONTRACT_CHANGED";
+  if (/不唯一|无法唯一识别|契约已变化|身份不一致|未精确生效|筛选未生效/.test(message)) return "JD_MARKET_PAGE_CONTRACT_CHANGED";
   return "JD_MARKET_AUTOIMPORT_FAILED";
 }
 
@@ -285,6 +288,9 @@ export type RunnerSession = (input: {
   heartbeat: Heartbeat;
   applyImages?: typeof applyRankingDayImages;
   download?: RunnerDownload;
+  /** Test seams for the two calls that need the live page. */
+  identify?: typeof assertStoreIdentity;
+  select?: typeof selectRankingIdentity;
   log: (source: string, stage: string, errorClass: string, message: string) => void;
 }) => Promise<{
   outcomesBySource: Map<string, CategoryOutcome>;
@@ -459,7 +465,7 @@ async function runJdMarketAutoimportTaskUnguarded(task: JdMarketAutoimportTask, 
     if (!outcome) continue;
     await options.report({
       kind: "source", logicalRunId: task.logicalRunId, attemptId: task.attemptId, source: item.source,
-      status: outcome.status === "imported" ? (item.missingDates.length === 0 ? "duplicate" : "imported") : "failed",
+      status: outcome.status === "imported" ? (outcome.stage === "no_gap" ? "duplicate" : "imported") : "failed",
       stage: outcome.stage, ...(outcome.errorClass ? { errorClass: outcome.errorClass }
         : outcome.status === "imported" && imagesLow(outcome.images) ? { errorClass: lowImageErrorClass } : {}),
       ...(outcome.rawFileSha256 ? { rawFileSha256: outcome.rawFileSha256 } : {}), rowCount: outcome.rowCount,
@@ -472,17 +478,23 @@ async function runJdMarketAutoimportTaskUnguarded(task: JdMarketAutoimportTask, 
 
   if (haltReason?.kind === "human") {
     await options.report({ kind: "final", logicalRunId: task.logicalRunId, attemptId: task.attemptId, outcome: "needs_human", errorClass: haltReason.errorClass });
-    return { outcome: "needs_human" as const, errorClass: haltReason.errorClass, importedSources, failedSources };
+    return { outcome: "needs_human" as const, errorClass: haltReason.errorClass, importedSources, failedSources, ...failureNotes(outcomesBySource) };
   }
   if (haltReason?.kind === "browser") {
     await options.report({ kind: "final", logicalRunId: task.logicalRunId, attemptId: task.attemptId, outcome: "failed", errorClass: haltReason.errorClass });
-    return { outcome: "failed" as const, errorClass: haltReason.errorClass, importedSources, failedSources };
+    return { outcome: "failed" as const, errorClass: haltReason.errorClass, importedSources, failedSources, ...failureNotes(outcomesBySource) };
   }
   const outcome: FinalOutcome = failedSources.length === 0 ? "finished" : importedSources.length > 0 ? "finished" : "failed";
   await options.report({ kind: "final", logicalRunId: task.logicalRunId, attemptId: task.attemptId, outcome,
     ...(failedSources.length > 0 ? { errorClass: "JD_MARKET_AUTOIMPORT_FAILED" } : {}) });
   const images = Object.fromEntries([...outcomesBySource].filter(([, value]) => value.images?.length).map(([source, value]) => [source, value.images]));
-  return { outcome, importedSources, failedSources, images };
+  return { outcome, importedSources, failedSources, images, ...failureNotes(outcomesBySource) };
+}
+
+/** The scheduler logs the returned result. The worker thread's own console output never reaches that log. */
+function failureNotes(outcomesBySource: ReadonlyMap<string, CategoryOutcome>) {
+  const notes = Object.fromEntries([...outcomesBySource].filter(([, value]) => value.notes?.length).map(([source, value]) => [source, value.notes!.slice(0, 5)]));
+  return Object.keys(notes).length > 0 ? { notes } : {};
 }
 
 /** Real implementation of `RunnerSession`: launches the store's dedicated
@@ -571,7 +583,7 @@ async function dayImages(
  * only -- kept separate so the control flow for a single category (identity
  * select failure vs. per-date failure vs. the final coverage recheck) stays
  * readable. */
-async function runOneCategory(
+export async function runOneCategory(
   page: Page,
   item: CategoryWork,
   input: Parameters<RunnerSession>[0],
@@ -589,6 +601,9 @@ async function runOneCategory(
   let rowCount = 0;
   let categoryFailureCode: string | undefined;
   let haltReason = priorHalt;
+  let extraScopeFailed = false;
+  const unavailableScopes = new Set<JdMarketScope>();
+  const notes: string[] = [];
   const images: DayImages[] = [];
 
   for (const sw of scopeWorks) {
@@ -599,8 +614,10 @@ async function runOneCategory(
     // The page keeps the previous category's date, so choosing a category can already load the wanted day.
     const since = Date.now();
     try {
-      await assertStoreIdentity(page, store);
-      identity = await selectRankingIdentity(page, item.category, sw.scope);
+      await (input.identify ?? assertStoreIdentity)(page, store);
+      identity = input.select
+        ? await input.select(page, item.category, sw.scope)
+        : await selectRankingIdentity(page, item.category, sw.scope);
     } catch (error) {
       if (error instanceof AttemptNotCurrent) throw error;
       const detectedHalt = sessionNeedsHuman(error)
@@ -609,8 +626,16 @@ async function runOneCategory(
           ? { kind: "browser" as const, errorClass: errorCode(error) }
           : undefined;
       const code = detectedHalt?.errorClass ?? errorCode(error);
+      const stage = `select_category_${sw.scope}`;
+      notes.push(`${stage}: ${errorMessage(error)}`);
+      if (!detectedHalt && sw.scope !== config.scope) {
+        if (error instanceof JdMarketScopeUnavailableError) unavailableScopes.add(sw.scope);
+        else extraScopeFailed = true;
+        input.log(item.source, stage, error instanceof JdMarketScopeUnavailableError ? "JD_MARKET_SCOPE_UNAVAILABLE" : code, errorMessage(error));
+        continue;
+      }
       categoryFailureCode = code;
-      lastStage = `select_category_${sw.scope}`;
+      lastStage = stage;
       input.log(item.source, lastStage, code, errorMessage(error));
       if (detectedHalt) {
         haltReason = detectedHalt;
@@ -633,7 +658,7 @@ async function runOneCategory(
           ? chunk.startDate
           : `${sw.scope}:${chunk.startDate}`;
       try {
-        await assertStoreIdentity(page, store);
+        await (input.identify ?? assertStoreIdentity)(page, store);
         const { filePath, bytes } = await (input.download ?? downloadRankingWorkbook)(
           page,
           identity,
@@ -663,6 +688,7 @@ async function runOneCategory(
         await identity.frame.waitForTimeout(config.requestDelayMs);
       } catch (error) {
         if (error instanceof AttemptNotCurrent) throw error;
+        notes.push(`${stageLabel}: ${errorMessage(error)}`);
         if (sessionNeedsHuman(error)) {
           haltReason = { kind: "human", errorClass: "JD_MARKET_LOGIN_MANUAL_ACTION" };
           categoryFailureCode = haltReason.errorClass;
@@ -676,6 +702,11 @@ async function runOneCategory(
           lastStage = stageLabel;
           input.log(item.source, stageLabel, categoryFailureCode, errorMessage(error));
           break;
+        }
+        if (sw.scope !== config.scope) {
+          extraScopeFailed = true;
+          input.log(item.source, stageLabel, errorCode(error), errorMessage(error));
+          continue;
         }
         categoryFailureCode = errorCode(error);
         lastStage = stageLabel;
@@ -694,6 +725,7 @@ async function runOneCategory(
         rowCount,
         batchId: lastBatchId,
         images,
+        notes,
       },
       haltReason,
     };
@@ -702,9 +734,12 @@ async function runOneCategory(
   let gapRemaining = false;
   try {
     for (const sw of scopeWorks) {
+      if (unavailableScopes.has(sw.scope)) continue;
+      const extra = sw.scope !== config.scope;
       if (sw.missingDates.length > 0) {
         const recheck = await readCoverage(baseUrl, config, item.category, sw.startDate, endDate, input.request, sw.scope);
         if (recheck.missingDates.length > 0) {
+          if (extra) { extraScopeFailed = true; continue; }
           gapRemaining = true;
           break;
         }
@@ -712,6 +747,7 @@ async function runOneCategory(
       if (sw.monthlyChunk && monthWindow) {
         const monthlyRecheck = await readMonthlyWholeBoardCoverage(baseUrl, config, item.category, monthWindow, sw.scope, input.request);
         if (!monthlyRecheck.present) {
+          if (extra) { extraScopeFailed = true; continue; }
           gapRemaining = true;
           break;
         }
@@ -730,8 +766,16 @@ async function runOneCategory(
         rowCount,
         batchId: lastBatchId,
         images,
+        notes,
       },
     };
   }
-  return { outcome: { status: "imported", stage: lastStage, rawFileSha256: lastRawFileSha256, rowCount, batchId: lastBatchId, images } };
+  // Only an unavailable scope was missing: nothing was due, so nothing was imported.
+  const stage = lastBatchId || extraScopeFailed ? lastStage : "no_gap";
+  return {
+    outcome: {
+      status: "imported", stage, ...(extraScopeFailed ? { errorClass: extraScopeErrorClass } : {}),
+      rawFileSha256: lastRawFileSha256, rowCount, batchId: lastBatchId, images, notes,
+    },
+  };
 }
