@@ -41,6 +41,27 @@ CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
 CHANNEL_CATEGORIES = {"tmall": "cainiao", "jd": "jd"}
 RISK_LABELS = {"no_stock": "无库存可用", "urgent": "紧急补货", "warning": "补货预警", "stale": "低周转", "unknown": "积压风险", "healthy": "库存健康"}
 RISK_PRIORITY = ("no_stock", "stale", "urgent", "warning")
+SHORTAGE_RISKS = frozenset({"no_stock", "urgent", "warning"})
+STATUS_TAG_ORDER = ("no_stock", "urgent", "followup", "warning", "stale", "unknown", "healthy")
+STATUS_TAG_LABELS = {
+    "no_stock": "缺",
+    "urgent": "紧急",
+    "followup": "跟进",
+    "warning": "预警",
+    "stale": "低周转",
+    "unknown": "积压",
+    "healthy": "",
+}
+STATUS_TAG_FULL_LABELS = {
+    "no_stock": "无库存可用",
+    "urgent": "紧急补货",
+    "followup": "已备货跟进（缺货）",
+    "warning": "补货预警",
+    "stale": "低周转",
+    "unknown": "积压风险",
+    "healthy": "库存健康",
+}
+VALID_RISK_FILTERS = set(RISK_LABELS) | {"followup"}
 
 
 def version():
@@ -643,6 +664,7 @@ def _uncached_project_items(principal, watched):
             "leadDaysOverride": watched_row.lead_days_override, "bufferDaysOverride": watched_row.buffer_days_override,
             "cycleSource": "型号设置" if has_cycle_override else "供应商设置" if cycle else "待设置",
             "replenishmentQuantity": int(plan.planned_quantity) if plan else None,
+            "replenishmentPlanStatus": plan.status if plan else None,
             "latestReplenishmentOrderDate": plan.order_date.isoformat() if plan and plan.order_date else None,
             "operatorName": operator_name, "operatorNameOverride": operator_override,
             "planOperatorName": plan_operator,
@@ -715,6 +737,38 @@ def overview_risks(principal, codes):
     return result
 
 
+def _is_item_replenished(row):
+    if row.get("riskSource") == "备货跟进":
+        return True
+    if row.get("riskSource") == "型号设置":
+        return False
+    plan_status = row.get("replenishmentPlanStatus")
+    remaining = row.get("replenishmentRemainingQuantity")
+    if (
+        plan_status in ("draft", "confirmed")
+        and isinstance(remaining, (int, float))
+        and not isinstance(remaining, bool)
+        and remaining > 0
+    ):
+        return True
+    return False
+
+
+def _apply_status_tags(rows):
+    for row in rows:
+        replenished = _is_item_replenished(row)
+        available = row.get("availableQuantity")
+        is_short = (
+            (available is not None and available <= 0)
+            or row.get("autoRisk") in SHORTAGE_RISKS
+            or row.get("risk") in SHORTAGE_RISKS
+        )
+        tag_code = "followup" if (replenished and is_short) else row["risk"]
+        row["replenished"] = replenished
+        row["statusTagCode"] = tag_code
+        row["statusTag"] = STATUS_TAG_LABELS[tag_code]
+
+
 def monitor(principal, options, *, export=False):
     from .read_cache import snapshot
     source_snapshot = snapshot()
@@ -743,7 +797,17 @@ def monitor(principal, options, *, export=False):
         if selected_suppliers and row["supplier"] not in selected_suppliers:
             return False
         return True
-    filtered = [row for row in items if matches_scope(row)]
+    filtered = [dict(row) for row in items if matches_scope(row)]
+    remaining_candidates = [
+        row for row in filtered
+        if row.get("riskSource") not in ("备货跟进", "型号设置")
+        and row.get("replenishmentPlanStatus") in ("draft", "confirmed")
+        and row.get("replenishmentQuantity")
+        and row.get("risk") in SHORTAGE_RISKS
+    ]
+    if remaining_candidates:
+        add_remaining_quantities(remaining_candidates, latest)
+    _apply_status_tags(filtered)
     supplement_applied_count = sum(
         1 for row in filtered
         if selected_brands and row["brand"] not in selected_brands and row["category"] in supplement_categories
@@ -756,11 +820,30 @@ def monitor(principal, options, *, export=False):
         quantity_total = sum(max(0, row["availableQuantity"] or 0) for row in group)
         value = sum(row["knownStockValueCents"] for row in group)
         distribution.append({"risk": risk, "label": label, "itemCount": len(group), "quantity": quantity_total, "knownStockValueCents": value, "itemRate": len(group) / len(filtered) if filtered else 0, "quantityRate": quantity_total / total_quantity if total_quantity else 0, "valueRate": value / total_value if total_value else 0})
-    if options.get("risk"): filtered = [row for row in filtered if row["risk"] == options["risk"]]
-    filtered.sort(key=lambda row: (list(RISK_LABELS).index(row["risk"]), -row["knownStockValueCents"], row["productCode"]))
+    tag_distribution = []
+    for code in STATUS_TAG_ORDER:
+        group = [row for row in filtered if row["statusTagCode"] == code]
+        tag_distribution.append({
+            "code": code,
+            "tag": STATUS_TAG_LABELS[code],
+            "label": STATUS_TAG_FULL_LABELS[code],
+            "itemCount": len(group),
+            "itemRate": len(group) / len(filtered) if filtered else 0,
+        })
+    selected_tag = options.get("tag")
+    selected_risk = options.get("risk")
+    if selected_tag:
+        filtered = [row for row in filtered if row["statusTagCode"] == selected_tag]
+    elif selected_risk == "followup":
+        filtered = [row for row in filtered if row["statusTagCode"] == "followup"]
+    elif selected_risk:
+        filtered = [row for row in filtered if row["risk"] == selected_risk]
+    filtered.sort(key=lambda row: (STATUS_TAG_ORDER.index(row["statusTagCode"]), -row["knownStockValueCents"], row["productCode"]))
     page, size = options.get("page", 1), options.get("pageSize", 50)
     displayed = filtered if export else filtered[(page - 1) * size:page * size]
-    add_remaining_quantities(displayed, latest)
+    remaining_pending = [row for row in displayed if "replenishmentRemainingQuantity" not in row]
+    if remaining_pending:
+        add_remaining_quantities(remaining_pending, latest)
     disclosures = [
         "仅人工清单内启用型号，仓库精确限定广东仓。",
         "销售周转=当前可用库存÷广东仓近30日平均正向出库；在途不抵减预警。",
@@ -782,7 +865,7 @@ def monitor(principal, options, *, export=False):
     result = {"version": before, "sourceSnapshot": _digest(source_snapshot), "hasInventory": latest is not None,
         "sync": {"inventoryAsOf": latest.snapshot_date.isoformat() if latest else None, "inventoryAgeAsOf": age_latest.snapshot_date.isoformat() if age_latest else None, "salesThrough": sales.get("asOfDate"), "latestInventoryBatchId": latest.id if latest else None, "inventoryStale": stale},
         "selfOperated": self_operated,
-        "filters": facets, "categoryRules": {**category_rules, "appliedCount": supplement_applied_count}, "distribution": distribution, "watchCount": len(watched),
+        "filters": facets, "categoryRules": {**category_rules, "appliedCount": supplement_applied_count}, "distribution": distribution, "tagDistribution": tag_distribution, "watchCount": len(watched),
         "metrics": {"itemCount": len(filtered), "availableQuantity": sum(row["availableQuantity"] or 0 for row in filtered), "inTransitQuantity": sum(row["inTransitQuantity"] or 0 for row in filtered), "knownStockValueCents": sum(row["knownStockValueCents"] for row in filtered), "missingCostCount": sum(row["costMissing"] for row in filtered), "missingStockCount": sum(row["availableQuantity"] is None for row in filtered)},
         "pagination": {"page": page, "pageSize": size, "total": len(filtered), "totalPages": math.ceil(len(filtered) / size)},
         "items": displayed,

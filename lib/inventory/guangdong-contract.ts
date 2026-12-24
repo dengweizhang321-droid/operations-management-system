@@ -2,6 +2,14 @@ export type GuangdongWatchRow = { productCode: string; active: boolean; notes: s
 export type GuangdongWatchInputRow = { productCode?: string; productName?: string; productInput?: string; active: boolean; notes: string };
 export type GuangdongIdentity = { productCode: string; productName: string; specification: string; brand: string; category: string; supplier: string; supplierSource: string };
 export type GuangdongRisk = "no_stock" | "urgent" | "warning" | "stale" | "unknown" | "healthy";
+export type GuangdongStatusTagCode = "no_stock" | "urgent" | "followup" | "warning" | "stale" | "unknown" | "healthy";
+export type GuangdongTagDistributionItem = {
+  code: GuangdongStatusTagCode;
+  tag: string;
+  label: string;
+  itemCount: number;
+  itemRate: number;
+};
 export type GuangdongCategoryRulesSummary = {
   supplementCategories: string[];
   appliedCount: number;
@@ -36,7 +44,7 @@ export type GuangdongItem = GuangdongIdentity & {
   leadDays: number | null; bufferDays: number; supplierLeadDays: number | null; supplierBufferDays: number;
   leadDaysOverride: number | null; bufferDaysOverride: number | null;
   cycleSource: "型号设置" | "供应商设置" | "待设置"; inventoryStale: boolean;
-  replenishmentQuantity: number | null; latestReplenishmentOrderDate: string | null;
+  replenishmentQuantity: number | null; replenishmentPlanStatus?: string | null; latestReplenishmentOrderDate: string | null;
   replenishmentStockIncreaseQuantity: number | null; replenishmentRemainingQuantity: number | null;
   replenishmentRemainingReason: string;
   operatorName: string; operatorNameOverride: string | null; planOperatorName: string; operatorNameSource: "型号设置" | "最新备货计划" | "待设置";
@@ -44,6 +52,7 @@ export type GuangdongItem = GuangdongIdentity & {
   turnoverDays: number | null; latestOrderDate: string | null; risk: GuangdongRisk; riskLabel: string; riskReasons: string[];
   autoRisk: GuangdongRisk; autoRiskLabel: string; autoRiskReasons: string[];
   riskOverride: GuangdongRisk | null; riskReasonOverride: string | null; riskSource: "型号设置" | "系统判定" | "备货跟进";
+  statusTag?: string; statusTagCode?: GuangdongStatusTagCode; replenished?: boolean;
 };
 export type GuangdongSelfOperated = {
   businessDate: string | null; mappingDate: string | null;
@@ -61,6 +70,7 @@ export type GuangdongMonitor = {
   categoryRules?: GuangdongCategoryRulesSummary;
   metrics: { itemCount: number; availableQuantity: number; inTransitQuantity: number; knownStockValueCents: number; missingCostCount: number; missingStockCount: number };
   distribution: Array<{ risk: GuangdongRisk; label: string; itemCount: number; quantity: number; knownStockValueCents: number; itemRate: number; quantityRate: number; valueRate: number }>;
+  tagDistribution?: GuangdongTagDistributionItem[];
   pagination: { page: number; pageSize: number; total: number; totalPages: number }; items: GuangdongItem[]; disclosures: string[];
 };
 export type GuangdongPreview = {

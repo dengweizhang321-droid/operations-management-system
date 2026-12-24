@@ -329,3 +329,23 @@ class SchedulePilotTests(TestCase):
         run.refresh_from_db()
         self.assertEqual((run.status, run.error_code, run.data_status, run.analysis_status, run.delivery_status),
                          ("denied", "schedule_no_alerts", "succeeded", "not_required", "not_required"))
+
+    def test_replenished_items_are_excluded_from_daily_guangdong_alerts(self):
+        fresh, data = sample(count=5)
+        # P0: no_stock, not replenished -> MUST alert
+        data["items"][0].update(risk="no_stock", autoRisk="no_stock", availableQuantity=0, replenished=False, statusTagCode="no_stock")
+        # P1: urgent, active plan with remaining > 0 -> MUST exclude
+        data["items"][1].update(risk="urgent", autoRisk="urgent", replenishmentPlanStatus="confirmed", replenishmentRemainingQuantity=25, replenished=True, statusTagCode="followup")
+        # P2: no_stock, remaining > 0 even without replenished flag -> MUST exclude
+        data["items"][2].update(risk="no_stock", autoRisk="no_stock", replenishmentPlanStatus="draft", replenishmentRemainingQuantity=10)
+        # P3: urgent, old plan fully received (remaining <= 0) -> MUST alert
+        data["items"][3].update(risk="urgent", autoRisk="urgent", replenishmentPlanStatus="confirmed", replenishmentRemainingQuantity=0, replenished=False, statusTagCode="urgent")
+        # P4: healthy via 备货跟进 -> MUST exclude
+        data["items"][4].update(risk="healthy", autoRisk="no_stock", riskSource="备货跟进", replenished=True, statusTagCode="followup")
+        for group in data["distribution"]:
+            group["itemCount"] = sum(row["risk"] == group["risk"] for row in data["items"])
+        with patch.object(monitor.transport, "catalog", return_value=[{"name": "get_data_freshness"}, {"name": "get_inventory_page_data"}]), \
+                patch.object(monitor.transport, "execute_tool", side_effect=bridge(fresh, data)):
+            facts = monitor.collect(Principal("fixture@example.invalid", "Fixture", "analyst", None), "run-repl", fresh["currentBusinessDate"], Mock())
+        alert_codes = [row["productCode"] for row in monitor.alerts(facts)]
+        self.assertEqual(alert_codes, ["P0", "P3"])

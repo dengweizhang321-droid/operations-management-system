@@ -512,3 +512,73 @@ class GuangdongTests(TestCase):
         viewer = Principal(email="viewer@example.invalid", display_name="Test", role="viewer", scope=None)
         with patch("inventory.views.verify_principal", return_value=viewer):
             self.assertEqual(views.category_rules(factory.patch(base, data=body, content_type="application/json")).status_code, 403)
+
+    def test_status_tags_exact_priority_order_and_followup_filtering(self):
+        codes = ["S-NO", "S-URG", "S-FLW-WAIT", "S-FLW-REM", "S-WARN", "S-STALE", "S-OVER", "S-HLTH"]
+        for idx, code in enumerate(codes, 10):
+            ErpProductMaster.objects.create(
+                product_code=code, product_name="排序测试" + code, specification="标准",
+                supplier="供应商甲", source_row_number=idx, last_import_batch_id="test",
+                created_at="", updated_at="",
+            )
+        self.save_rows([{"productCode": code} for code in codes])
+        GuangdongSupplierCycle.objects.create(supplier="供应商甲", lead_days=10, buffer_days=7, updated_by="test")
+        batch = InventoryImportBatch.objects.create(
+            id="gd-order-stock", dataset="stock", source="test", file_name="order.xlsx",
+            file_size_bytes=1, file_hash="1" * 64, raw_file_hash="2" * 64, content_hash="3" * 64,
+            scope_key="order", sheet_name="test", snapshot_date=self.today,
+            status="completed", completed_at=timezone.now(),
+        )
+        stock_setup = [
+            ("S-NO", 0, 0),          # no_stock -> 缺
+            ("S-URG", 80, 80),       # turnover 8d <= 10d -> 紧急
+            ("S-FLW-WAIT", 0, 0),    # waiting_for_stock + auto no_stock -> 跟进
+            ("S-FLW-REM", 50, 50),   # turnover 5d <= 10d + confirmed plan remaining > 0 -> 跟进
+            ("S-WARN", 130, 130),    # turnover 13d in (10, 17) -> 预警
+            ("S-STALE", 2000, 2000), # turnover 200d > 180d -> 低周转
+            ("S-OVER", 60, 60),      # 0 sales in 30d -> unknown -> 积压
+            ("S-HLTH", 300, 300),    # turnover 30d -> 健康
+        ]
+        for idx, (code, avail, on_hand) in enumerate(stock_setup, 1):
+            InventoryStockLine.objects.create(
+                batch_id=batch.id, row_key=f"ord-{code}", source_row_number=idx,
+                snapshot_date=self.today, warehouse="广东仓", product_code=code,
+                available_quantity=avail, on_hand_quantity=on_hand, unit_cost_cents=1000,
+            )
+        # Active waiting_for_stock plan on S-FLW-WAIT
+        ReplenishmentPlanItem.objects.create(
+            id="plan-wait", source_batch_id=batch.id, product_code="S-FLW-WAIT",
+            product_name="排序测试S-FLW-WAIT", warehouse="广东仓", status="confirmed",
+            order_date=self.today, suggested_quantity=50, planned_quantity=50,
+            guangdong_health={"active": True, "batchId": batch.id, "snapshotDate": self.today.isoformat(), "quantity": 0},
+        )
+        # Confirmed plan with remaining > 0 on S-FLW-REM (even after guangdong_health released)
+        ReplenishmentPlanItem.objects.create(
+            id="plan-rem", source_batch_id=batch.id, product_code="S-FLW-REM",
+            product_name="排序测试S-FLW-REM", warehouse="广东仓", status="confirmed",
+            order_date=self.today, suggested_quantity=100, planned_quantity=100,
+            guangdong_health={"active": False, "batchId": batch.id, "snapshotDate": self.today.isoformat(), "quantity": 50},
+        )
+        sales_rows = [
+            {"productCode": code, "warehouseKey": gd._warehouse_key("广东仓"), "sales7dQuantity": 70, "sales15dQuantity": 150, "sales30dQuantity": 300}
+            for code in codes if code != "S-OVER"
+        ]
+        sales_rows.append({"productCode": "S-OVER", "warehouseKey": gd._warehouse_key("广东仓"), "sales7dQuantity": 0, "sales15dQuantity": 0, "sales30dQuantity": 0})
+        sales_payload = {"asOfDate": self.today.isoformat(), "dataStartDate": (self.today - timedelta(days=120)).isoformat(), "truncated": False, "rows": sales_rows}
+        with patch.object(gd, "_sales_query", return_value=sales_payload):
+            result = gd.monitor(self.principal, {})
+            only_followup = gd.monitor(self.principal, {"tag": "followup"})
+        ordered = [(row["productCode"], row["statusTagCode"], row["statusTag"], row["replenished"]) for row in result["items"]]
+        self.assertEqual(ordered, [
+            ("S-NO", "no_stock", "缺", False),
+            ("S-URG", "urgent", "紧急", False),
+            ("S-FLW-REM", "followup", "跟进", True),
+            ("S-FLW-WAIT", "followup", "跟进", True),
+            ("S-WARN", "warning", "预警", False),
+            ("S-STALE", "stale", "低周转", False),
+            ("S-OVER", "unknown", "积压", False),
+            ("S-HLTH", "healthy", "", False),
+        ])
+        self.assertEqual([row["productCode"] for row in only_followup["items"]], ["S-FLW-REM", "S-FLW-WAIT"])
+        tag_counts = {row["code"]: row["itemCount"] for row in result["tagDistribution"]}
+        self.assertEqual(tag_counts, {"no_stock": 1, "urgent": 1, "followup": 2, "warning": 1, "stale": 1, "unknown": 1, "healthy": 1})

@@ -21,12 +21,13 @@ def _read(loader):
 
 
 def _options(request, export=False):
-    _unknown(request, {"section", "q", "brand", "category", "supplier", "risk", "page", "pageSize"} | ({"version", "kind"} if export else set()), "广东入仓监控")
+    _unknown(request, {"section", "q", "brand", "category", "supplier", "risk", "tag", "page", "pageSize"} | ({"version", "kind"} if export else set()), "广东入仓监控")
     query = _one(request, "q") or ""
     risk = _one(request, "risk") or ""
-    if len(query) > 100 or risk and risk not in service.RISK_LABELS:
+    tag = _one(request, "tag") or ""
+    if len(query) > 100 or (risk and risk not in service.VALID_RISK_FILTERS) or (tag and tag not in service.STATUS_TAG_ORDER):
         raise InventoryApiError("搜索或风险条件无效")
-    return {"query": query, "risk": risk, "brands": _selections(request, "brand", 20), "categories": _selections(request, "category", 20), "suppliers": _selections(request, "supplier", 20), "page": _positive(_one(request, "page"), 1, "page", 10000), "pageSize": _positive(_one(request, "pageSize"), 50, "pageSize", 100), "version": _one(request, "version") if export else None}
+    return {"query": query, "risk": risk, "tag": tag, "brands": _selections(request, "brand", 20), "categories": _selections(request, "category", 20), "suppliers": _selections(request, "supplier", 20), "page": _positive(_one(request, "page"), 1, "page", 10000), "pageSize": _positive(_one(request, "pageSize"), 50, "pageSize", 100), "version": _one(request, "version") if export else None}
 
 
 @require_GET
