@@ -473,6 +473,7 @@ def build_service_env(service: tuple, ctx: dict, application_name: str | None = 
         env["TERUISI_DJANGO_WORKFLOW_READER_BASE_URL"] = "http://127.0.0.1:8061"
         env["TERUISI_DJANGO_CUSTOMER_SERVICE_READER_BASE_URL"] = "http://127.0.0.1:8071"
         env["TERUISI_DJANGO_ERP_REFERENCE_READER_BASE_URL"] = "http://127.0.0.1:8091"
+        env["TERUISI_DJANGO_AI_WRITER_BASE_URL"] = "http://127.0.0.1:8112"
         dws_profile = _valid_dingtalk_profile(PG_ROOT / "dingtalk-ask.json")
         if dws_profile:
             env["TERUISI_DWS_PROFILE"] = dws_profile

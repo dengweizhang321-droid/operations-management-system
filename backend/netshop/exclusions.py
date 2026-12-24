@@ -16,6 +16,7 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
 import os
 import re
 import time
@@ -1215,7 +1216,11 @@ def _mint_action_drafts_for_exclusions(
                 if isinstance(res.get("item"), dict):
                     minted.append(res["item"])
             return minted
-        except Exception:
+        except Exception as exc:
+            logging.getLogger(__name__).warning(
+                "netshop exclusions failed to mint action drafts via ai.writer: %s",
+                exc,
+            )
             if role in {"netshop_reader", "netshop_writer"}:
                 return []
 

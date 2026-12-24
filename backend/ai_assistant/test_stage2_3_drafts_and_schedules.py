@@ -747,7 +747,7 @@ class Stage23DeterministicSchedulesTests(TestCase):
         _, queued = self._create_and_queue("ops_daily_gap_reconcile", hour=12, minute=30)
         tampered_cfg = {**self.config, "robotName": "错误机器人"}
         sender = Mock(side_effect=_accepted_delivery)
-        schedules.step(lambda: dingtalk_settings.effective(tampered_cfg), sender)
+        schedules.step(lambda: tampered_cfg, sender)
         sender.assert_not_called()
         self.assertEqual(m.AiDingTalkScheduleRun.objects.get(pk=queued["id"]).status, "denied")
 
