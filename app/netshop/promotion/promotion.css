@@ -24,7 +24,9 @@
 .promotion-comparisons [data-direction=up] { color:var(--color-metric-up); }
 .promotion-comparisons [data-direction=down] { color:var(--color-metric-down); }
 .promotion-date-selector { position:relative; }
+.promotion-filter.promotion-date-selector.date-selector { display:grid; height:auto; min-width:220px; padding:0; border:0; border-radius:0; background:transparent; align-items:stretch; gap:5px; }
 .promotion-date-selector .stat-period-picker { z-index:40; }
+.promotion-date-selector.date-selector > .stat-period-picker { top:calc(100% + 6px); left:0; right:auto; }
 .promotion-context-line { color:var(--color-text-muted,#66756b); font-size:var(--font-size-label,13px); overflow-wrap:anywhere; }
 .promotion-columns { display:grid; grid-template-columns:minmax(0,2.2fr) minmax(300px,1fr); gap:20px; align-items:start; }
 .promotion-main,.promotion-aside { display:grid; min-width:0; gap:18px; }

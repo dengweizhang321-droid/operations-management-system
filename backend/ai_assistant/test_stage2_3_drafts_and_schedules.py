@@ -598,6 +598,8 @@ class Stage23DraftsAndHmacDispatchTests(TestCase):
             session=group_session,
         )
         self.assertIn("执行未完成", op_fin_reply)
+        from ai_assistant.dingtalk_format import _pick_headline_icon
+        self.assertEqual(_pick_headline_icon(op_fin_reply), "⚠️ ")
         self.assertEqual(AiConfirmedActionDraft.objects.get(pk=fin_draft["id"]).status, "draft")
 
         fake_xlsx_bytes = b"PK\x03\x04fake-reconciliation-workbook-bytes"
