@@ -8,7 +8,7 @@ from unittest.mock import patch
 from django.test import TestCase, override_settings
 from django.utils import timezone
 
-from . import action_drafts, action_outcomes, dingtalk_settings, models as m, pi_full_auto, pi_service, policy, tests
+from . import action_drafts, action_outcomes, dingtalk_settings, models as m, pi_full_auto, pi_service, policy, system_actions, tests
 from .pi_models import PiOperation, PiSession
 from .policy import AiError
 from .project_models import AiConfirmedActionDraft
@@ -31,6 +31,23 @@ class ActionOutcomeTests(TestCase):
         return action_drafts.confirm_and_execute(
             {"action": "confirm", "id": item["id"], "expectedDigest": item["payloadDigest"]}, self.admin,
         )
+
+    def test_sync_goes_on_after_an_unknown_plan_and_reports_each(self):
+        calls = []
+
+        def write(method, base, path, principal, *, payload, **kwargs):
+            calls.append(payload["id"])
+            if payload["id"] == "p2":
+                raise action_outcomes.mark_unknown(AiError("限流", "inventory_dingtalk_sync_failed", 502))
+            return {"ok": True}
+
+        with patch.object(system_actions, "_signed_request_json", write):
+            result = system_actions.execute_inventory_plan_action(
+                {"subAction": "sync_plan_to_dingtalk", "planIds": ["p1", "p2", "p3"]}, self.admin)
+        self.assertEqual(calls, ["p1", "p2", "p3"])
+        self.assertEqual(result["syncedCount"], 2)
+        self.assertEqual([(f["planId"], f["outcome"]) for f in result["failures"]], [("p2", "unknown")])
+        self.assertIn("结果不确定 1 条", action_outcomes.result_summary({"result": result}))
 
     def test_system_switch_is_saved_inside_the_write_gate(self):
         dingtalk_settings.initialize({

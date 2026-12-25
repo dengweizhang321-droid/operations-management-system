@@ -797,24 +797,37 @@ def _sub_request_id(base_req_id: str | None, suffix: str) -> str:
     return uid("ai-fa")
 
 
-def _each_plan(plan_ids: list[str], call) -> list[dict[str, Any]]:
-    """Run one write per plan and return the refusals; raises when nothing can be claimed."""
+def _each_plan(plan_ids: list[str], call, *, keep_going: bool = False) -> list[dict[str, Any]]:
+    """Run one write per plan and return what did not succeed; raises when nothing did.
+
+    keep_going is for writes that are safe to repeat (DingTalk sync finds its own row by the
+    plan marker): an unknown result then does not stop the remaining plans.
+    """
     failures: list[dict[str, Any]] = []
-    refused: AiError | None = None
+    last: AiError | None = None
     for index, plan_id in enumerate(plan_ids):
         try:
             call(index, plan_id)
         except AiError as error:
-            if is_unknown(error):
+            unknown = is_unknown(error)
+            if unknown and not keep_going:
                 done = index - len(failures)
                 raise mark_unknown(AiError(
                     f"第 {index + 1}/{len(plan_ids)} 条结果不确定（此前成功 {done} 条，其后未执行）：{error}",
                     error.code, error.status,
                 )) from error
-            refused = error
-            failures.append({"planId": plan_id, "ok": False, "error": str(error)})
-    if refused is not None and len(failures) == len(plan_ids):
-        raise refused
+            last = error
+            failures.append({
+                "planId": plan_id, "ok": False, "outcome": "unknown" if unknown else "failed", "error": str(error),
+            })
+    if last is not None and len(failures) == len(plan_ids):
+        unsure = sum(1 for item in failures if item["outcome"] == "unknown")
+        if keep_going and unsure:
+            raise mark_unknown(AiError(
+                f"{len(plan_ids)} 条都没有确认成功（失败 {len(plan_ids) - unsure} 条，不确定 {unsure} 条）：{last}",
+                last.code, last.status,
+            )) from last
+        raise last
     return failures
 
 
@@ -1024,7 +1037,7 @@ def execute_inventory_plan_action(
             )
             results.append({"planId": pid, "result": res})
 
-        failures = _each_plan(plan_ids, sync_plan)
+        failures = _each_plan(plan_ids, sync_plan, keep_going=True)
         return {
             "ok": not failures,
             "subAction": sub_action,

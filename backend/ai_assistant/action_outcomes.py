@@ -273,7 +273,11 @@ def result_summary(receipt: object) -> str:
     if "syncedCount" in result:
         lines.append(f"已同步钉钉 {result.get('syncedCount')} 条")
     if _count(result.get("failures")):
-        lines.append(f"失败 {_count(result['failures'])} 条：" + _failure_text(result["failures"], {}))
+        items = [item for item in result["failures"] if isinstance(item, dict)]
+        for label, wanted in (("失败", False), ("结果不确定", True)):
+            group = [item for item in items if (item.get("outcome") == "unknown") is wanted]
+            if group:
+                lines.append(f"{label} {len(group)} 条：" + _failure_text(group, {}))
     if result.get("targetGroupName") and isinstance(result.get("result"), dict):
         lines.append(_group_text({**result["result"], "targetGroupName": result["targetGroupName"]}))
     if result.get("taskId"):
