@@ -358,6 +358,33 @@ class ArrivalFlowTests(TestCase):
         record = PlanArrivalOverride.objects.get(plan_id="B")
         self.assertEqual((record.received_quantity, record.cancelled_quantity, record.reason), (10, 0, ""))
 
+    def test_a_closed_plan_keeps_its_count_when_history_changes(self):
+        for change in ("snapshot_replaced", "sales_reimported"):
+            with self.subTest(change=change), transaction.atomic():
+                self.plan("p", -12, 10)
+                self.plan("q", -11, 10)
+                for offset, quantity in ((-12, 0), (-11, 0), (-10, 0), (-9, 7)):
+                    self.publish(offset, quantity)
+                self.ship(-1, 1, code="OTHER")
+                arrivals.recalculate(OPERATOR, start=True)
+                update_plan("p", "completed", None)
+                if change == "snapshot_replaced":
+                    # 当天快照被白天手工重导覆盖，两段并成一段。
+                    replaced = InventoryImportBatch.objects.filter(snapshot_date=self.at(-9)).latest("completed_at")
+                    replaced.totals_json = {**replaced.totals_json,
+                                            "sourceExportedAt": f"{self.at(-9).isoformat()}T09:27:00+08:00"}
+                    replaced.save(update_fields=["totals_json"])
+                    self.publish(-8, 7)
+                    expected = (0, 10)
+                else:
+                    self.ship(-11, 3)  # 补来的历史发货让认到的变成 10 件
+                    expected = (3, 7)
+                arrivals.recalculate(OPERATOR)
+                self.assertEqual((self.figures("p"), self.figures("q")), ((7, 0), expected))
+                self.assertEqual(sum(PlanArrivalAllocation.objects.values_list("quantity", flat=True)),
+                                 sum(InventoryArrivalSegment.objects.values_list("received_quantity", flat=True)))
+                transaction.set_rollback(True)
+
     def test_completing_without_a_calculation_records_nothing_made_up(self):
         self.plan("early", -30, 5)
         self.publish(-10, 0)

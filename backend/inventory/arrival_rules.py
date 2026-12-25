@@ -60,6 +60,8 @@ class Plan:
     planned: int
     override: Override | None = None
     grace_until: date = date.max  # 过了这天还没到齐的排到后面
+    closed_received: int = 0  # 结束时记下的已到数：最多拿这么多
+    closed_recognized: int = 0  # 结束时库存里认到的件数：没拿够就先拿
     closed_through: date | None = None  # 已完成、已取消的：结束时算到哪天
 
 
@@ -137,7 +139,7 @@ def _capacity(plan: Plan, segment: Segment, manual: int, estimated: int) -> tupl
     之后认到的货不再给它。
     """
     if plan.status != "confirmed" and (
-        plan.closed_through is None or segment.end - timedelta(days=1) > plan.closed_through
+        plan.closed_through is None or segment.start > plan.closed_through
     ):
         return 0, "estimated"
     outstanding = plan.planned - manual - estimated
@@ -152,7 +154,7 @@ def _capacity(plan: Plan, segment: Segment, manual: int, estimated: int) -> tupl
 
 def _allocate_once(
     plans: Sequence[Plan], segments: Sequence[Segment], starts: Mapping[str, date | None],
-    first_in_line: frozenset[str],
+    first_in_line: frozenset[str], closed_first: frozenset[str] = frozenset(),
 ) -> tuple[list[Allocation], list[int]]:
     left_by_segment = [segment.received if segment.status == "ok" else 0 for segment in segments]
     allocations: list[Allocation] = []
@@ -166,38 +168,42 @@ def _allocate_once(
             continue
         day = segment.end - timedelta(days=1)
         waiting: list[tuple[Plan, int, str]] = []
+        limit: dict[str, int] = {}
         for plan in plans:
             start = starts[plan.id]
             if start is None or segment.start < start:
                 continue
             cap, source = _capacity(plan, segment, manual[plan.id], estimated[plan.id])
+            if plan.status != "confirmed":
+                limit[plan.id] = max(0, plan.closed_received - manual[plan.id] - estimated[plan.id])
             if cap > 0:
                 waiting.append((plan, cap, source))
         # 不止一条在等、货又不够分：分给谁都是推断。
         uncertain = len(waiting) > 1 and left < sum(cap for _plan, cap, _source in waiting)
         served: set[str] = set()
 
-        def give(plan: Plan, cap: int, source: str, basis: str) -> None:
+        def give(plan: Plan, cap: int, source: str, basis: str) -> int:
             nonlocal left
             served.add(plan.id)
-            quantity = min(cap, left)
+            quantity = min(cap, left, limit.get(plan.id, left))
             if quantity <= 0:
-                return
+                return 0
             left -= quantity
             (manual if source == "manual" else estimated)[plan.id] += quantity
             allocations.append(Allocation(
                 plan.id, index, source, quantity,
                 "manual" if source == "manual" else basis, uncertain and source != "manual",
             ))
+            return quantity
 
         for plan, cap, source in waiting:
-            if source == "manual" and plan.id in first_in_line:
-                give(plan, cap, source, "manual")
+            if plan.id in closed_first or (source == "manual" and plan.id in first_in_line):
+                give(plan, cap, source, "manual" if source == "manual" else "order")
         rest = [item for item in waiting if item[0].id not in served]
         matches = [item for item in rest if abs(left - item[1]) <= match_tolerance(item[1])]
         if left > 0 and len(matches) == 1:
-            give(*matches[0], "matched")
-            if left <= match_tolerance(matches[0][1]):
+            # 对得上的那条一件没拿（已结束、数量拿满）时，照常往下分。
+            if give(*matches[0], "matched") and left <= match_tolerance(matches[0][1]):
                 left_by_segment[index] = left
                 continue
         for overdue in (False, True):
@@ -230,7 +236,17 @@ def allocate(
         plan.id for plan in ordered
         if plan.override is not None and matched.get(plan.id, 0) < int(plan.override.received or 0)
     )
-    return _allocate_once(ordered, segments, starts, short) if short else (allocations, left)
+    if short:
+        allocations, left = _allocate_once(ordered, segments, starts, short)
+    # 历史数据或分段变了，已结束的计划没拿够当时认到的件数：让它们在算过的段里先拿，再算一次。
+    taken: dict[str, int] = {}
+    for item in allocations:
+        taken[item.plan_id] = taken.get(item.plan_id, 0) + item.quantity
+    behind = frozenset(
+        plan.id for plan in ordered
+        if plan.status != "confirmed" and taken.get(plan.id, 0) < plan.closed_recognized
+    )
+    return _allocate_once(ordered, segments, starts, short, behind) if behind else (allocations, left)
 
 
 def received_total(status: str, override: Override | None, estimated: int) -> int | None:

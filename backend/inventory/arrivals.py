@@ -121,13 +121,17 @@ def _rule_plan(
     plan: ReplenishmentPlanItem, override: PlanArrivalOverride | None, baseline: PlanArrivalBaseline,
 ) -> rules.Plan:
     manual, closed_through = _rule_override(override), None
+    closed_received = closed_recognized = 0
     if override is not None and override.kind == "close":
         closed_through = override.through_date
+        closed_received = int(override.received_quantity or 0)
+        closed_recognized = int(override.recognized_quantity or 0)
         if override.manual_quantity is not None:
             manual = rules.Override("set", int(override.manual_quantity), override.manual_through_date)
     return rules.Plan(
         plan.id, plan.status, effective_order_date(plan), plan.created_at,
-        max(0, int(plan.planned_quantity)), manual, baseline.grace_until, closed_through,
+        max(0, int(plan.planned_quantity)), manual, baseline.grace_until,
+        closed_received, closed_recognized, closed_through,
     )
 
 
