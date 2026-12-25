@@ -13,7 +13,9 @@ from django.db.models import F
 from django.test import SimpleTestCase, TestCase
 from django.utils import timezone
 
+from netshop import shop_followup_facts as netshop_facts
 from netshop.models import NetshopDataRevision, NetshopImportBatch, NetshopRow
+from sales import shop_followup_facts as sales_facts
 from sales.models import SalesImportBatch
 from sales.tests.factories import TEST_SECRET, make_line, signed_headers
 from workflow import shop_followup_config, shop_followup_page, shop_followup_reads, shop_followup_rules as rules
@@ -535,6 +537,44 @@ class InventoryReadTests(SimpleTestCase):
         with patch.object(shop_followup_reads, "_signed_get", fake):
             self.assertEqual(shop_followup_reads.inventory(None, 0)["version"], "1")
         self.assertEqual(calls, [1, 2, 1, 2])
+
+@patch.dict("os.environ", {"TERUISI_DJANGO_INTERNAL_SECRET": TEST_SECRET})
+class ZeroSalesTests(TestCase):
+    """没成交记 0；对不上、店名填错仍按缺数。"""
+
+    def test_a_jd_day_without_orders_is_zero_only_when_product_data_agrees(self):
+        _batch("overview", "jd_shop_overview", "trade_overview", "店")
+        _batch("sku", "jd_sku_daily", "sku_daily", "店")
+        for day in ("2026-08-17", "2026-08-18", "2026-08-19"):
+            _row(f"o{day}", "overview", "jd_shop_overview", "trade_overview", "店", business_date=day,
+                 metrics_json={"visitors": 30, "transactionAmountCents": None, "transactionCustomers": None})
+        _row("none", "sku", "jd_sku_daily", "sku_daily", "店", business_date="2026-08-17", sku_id="1",
+             transaction_amount_cents=0)
+        _row("sold", "sku", "jd_sku_daily", "sku_daily", "店", business_date="2026-08-18", sku_id="1",
+             transaction_amount_cents=9000)
+        days = {row["date"]: row for row in netshop_facts._overview("店", "2026-08-17", "2026-08-19")}
+        self.assertEqual((days["2026-08-17"]["amountCents"], days["2026-08-17"]["buyers"]), (0, 0))
+        self.assertIsNone(days["2026-08-18"]["amountCents"])  # 商品有成交、概况没有：对不上。
+        self.assertIsNone(days["2026-08-19"]["amountCents"])  # 商品日数据还没到。
+
+    def test_a_shop_day_without_shipments_is_zero_and_a_wrong_name_is_not(self):
+        SalesImportBatch.objects.create(
+            id="batch-1", source="test", file_name="s.xlsx", file_size_bytes=1, file_hash="f" * 64,
+            sheet_name="s", status="completed", created_at="2026-08-20T02:00:00+00:00",
+            completed_at="2026-08-20T02:00:00+00:00")
+        make_line(1, "a", shop_name="店甲", channel="京东-店甲", ship_time="2026-08-18 10:00:00").save()
+        make_line(2, "b", shop_name="店乙", channel="京东-店乙", ship_time="2026-08-19 10:00:00").save()
+        facts = sales_facts.read_facts("京东", "店甲", "京东-店甲", date(2026, 8, 19), 3)
+        self.assertTrue(facts["shopFound"])
+        self.assertEqual([(row["date"], row["positiveCents"]) for row in facts["current"]],
+                         [("2026-08-18", 10_000), ("2026-08-19", 0)])  # 8-17 全公司都没有数据，仍算缺。
+        self.assertEqual(facts["current"][1]["completedAt"], "2026-08-20T02:00:00+00:00")
+
+        wrong = sales_facts.read_facts("京东", "店甲（旧名）", "京东-店甲", date(2026, 8, 19), 3)
+        self.assertEqual((wrong["shopFound"], wrong["current"]), (False, []))
+        result = rules.window("sales_yoy", rules.sales_series({"netshop": None, "sales": wrong}), date(2026, 8, 19), 20)
+        self.assertEqual((result["state"], result["missing"]), ("missing", ["吉客云里没找到这家店"]))
+
 
 class PageTextTests(SimpleTestCase):
     def test_missing_and_calendar_rows(self):

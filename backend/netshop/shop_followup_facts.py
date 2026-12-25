@@ -2,7 +2,8 @@
 
 全店成交、访客、成交人数取商智交易概况并扣减已确认的 ``EXCL|`` 冲销；商品只列近 30 天
 有成交的 SKU，商家编码、挂牌价和上下架状态取最新京东商品主数据快照。缺的日期不补零，
-每天附批次与完成时间，由调用方判断是否齐全。读前读后数据版本一致才返回。
+每天附批次与完成时间，由调用方判断是否齐全；当天确实没成交（京东给空值，且同一天商品日数据
+已导入、成交合计为空或 0）的记 0。读前读后数据版本一致才返回。
 """
 from __future__ import annotations
 
@@ -72,7 +73,25 @@ def _overview(shop_name: str, start: str, end: str) -> list[dict]:
         for field, key in (("amountCents", "amount"), ("visitors", "uv"), ("buyers", "buyer")):
             if day[field] is not None:
                 day[field] += int(offset[key] or 0)
+    _fill_days_without_orders(days, scope)
     return [days[key] for key in sorted(days)]
+
+
+def _fill_days_without_orders(days: dict, scope: dict) -> None:
+    """没成交时交易概况有访客、没有金额和成交人数；和商品日数据对得上才记 0。
+
+    对不上仍按缺数处理，免得京东改了列名被当成没生意。
+    """
+    empty = [day for day in days.values()
+             if day["amountCents"] is None and day["buyers"] is None and day["visitors"] is not None]
+    if not empty:
+        return
+    sold = dict(_completed(NetshopRow.objects.filter(source="jd_sku_daily", dataset="sku_daily", **scope))
+                .filter(business_date__in=[day["date"] for day in empty]).exclude(source_row_key__startswith=EXCL)
+                .values_list("business_date").annotate(amount=Sum("transaction_amount_cents")))
+    for day in empty:
+        if day["date"] in sold and not sold[day["date"]]:
+            day.update(amountCents=0, buyers=0, noOrders=True)
 
 
 def _skus(shop_name: str, as_of: date) -> tuple[list[dict], list[str], str | None]:

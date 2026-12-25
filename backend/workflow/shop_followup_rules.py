@@ -50,6 +50,7 @@ def sales_series(facts: dict) -> dict:
         "jd": None if netshop is None else series(netshop.get("overview"), "amountCents"),
         "erp": None if sales is None else series(sales.get("current"), "positiveCents"),
         "erpPrevious": None if sales is None else series(sales.get("previousYear"), "positiveCents"),
+        "erpShopMissing": sales is not None and sales.get("shopFound") is False,
     }
 
 
@@ -79,6 +80,8 @@ def window(kind: str, data: dict, day: date, drop_percent: int) -> dict:
         # 先换末日，再往前数满 7 天，闰年不会多一天或少一天。
         previous_days = _days(same_day_last_year(day), 7)
     base = {"state": "missing", "dataDate": day.isoformat(), "met": False}
+    if kind == "sales_yoy" and data.get("erpShopMissing"):
+        return {**base, "missing": ["吉客云里没找到这家店"]}
     if current_source is None or previous_source is None:
         return {**base, "missing": [f"{label}读取失败"]}
     missing = [item for item in current_days if item not in current_source]

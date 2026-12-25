@@ -2,7 +2,9 @@
 
 正向发货额 = 分摊金额为正的行合计，按发货日（``business_date``），排除刷刷仓；今年与去年
 都取本来源。去年窗口以同月同日的末日往前数。大单只给发货日、货品名和金额，不给订单号。
-这是同比判断专用口径，见 ``docs/规范/业务口径.md``。读前读后数据版本一致才返回。
+这是同比判断专用口径，见 ``docs/规范/业务口径.md``。全公司当天有发货数据、只是这家店没有的记 0；
+全公司都没有才算缺。店名和渠道从来没出现过时返回 ``shopFound: false``，不能当成没卖货。
+读前读后数据版本一致才返回。
 """
 from __future__ import annotations
 
@@ -30,9 +32,8 @@ def _revision() -> str:
     return str(row or 0)
 
 
-def _by_day(rows, start: date, end: date) -> list[dict]:
-    window = rows.filter(business_date__gte=start, business_date__lte=end)
-    amounts = window.values("business_date").annotate(amount=Sum("allocated_amount_cents")).order_by("business_date")
+def _latest_batches(window) -> dict[date, tuple[str, str]]:
+    """``{发货日: (批次, 完成时间)}``，取当天最晚完成的那一批。"""
     batch_days = list(window.values_list("business_date", "last_import_batch_id").distinct())
     completed = dict(SalesImportBatch.objects.filter(
         id__in=sorted({batch_id for _day, batch_id in batch_days})).values_list("id", "completed_at"))
@@ -41,11 +42,21 @@ def _by_day(rows, start: date, end: date) -> list[dict]:
         value = completed.get(batch_id) or ""
         if day not in latest or value > latest[day][1]:
             latest[day] = (batch_id, value)
-    return [
-        {"date": item["business_date"].isoformat(), "positiveCents": int(item["amount"]),
-         "batchId": latest[item["business_date"]][0], "completedAt": latest[item["business_date"]][1] or None}
-        for item in amounts
-    ]
+    return latest
+
+
+def _by_day(rows, start: date, end: date) -> list[dict]:
+    window = rows.filter(business_date__gte=start, business_date__lte=end)
+    amounts = dict(window.values_list("business_date").annotate(amount=Sum("allocated_amount_cents")))
+    own = _latest_batches(window)
+    company = _latest_batches(SalesOrderLine.objects.filter(
+        is_business_row=True, business_date__gte=start, business_date__lte=end))
+    result = []
+    for day in sorted(company):
+        batch_id, completed_at = own.get(day) or company[day]
+        result.append({"date": day.isoformat(), "positiveCents": int(amounts.get(day) or 0),
+                       "batchId": batch_id, "completedAt": completed_at or None})
+    return result
 
 
 def _top_orders(rows, start: date, end: date, top: int) -> list[dict]:
@@ -62,15 +73,17 @@ def read_facts(platform: str, shop_name: str, channel: str, as_of: date, top: in
         allocated_amount_cents__gt=0,
     )
     previous_end = _last_year(as_of)
+    found = SalesOrderLine.objects.filter(
+        is_business_row=True, platform=platform, shop_name=shop_name, channel=channel).exists()
     for _attempt in range(2):
         before = _revision()
         cutoff = SalesOrderLine.objects.filter(is_business_row=True).aggregate(value=Max("business_date"))["value"]
         result = {
             "schemaVersion": SCHEMA_VERSION, "platform": platform, "shopName": shop_name,
-            "asOf": as_of.isoformat(), "revision": before,
+            "asOf": as_of.isoformat(), "revision": before, "shopFound": found,
             "dataCutoffDate": cutoff.isoformat() if cutoff else None,
-            "current": _by_day(rows, as_of - timedelta(days=DAYS - 1), as_of),
-            "previousYear": _by_day(rows, previous_end - timedelta(days=DAYS - 1), previous_end),
+            "current": _by_day(rows, as_of - timedelta(days=DAYS - 1), as_of) if found else [],
+            "previousYear": _by_day(rows, previous_end - timedelta(days=DAYS - 1), previous_end) if found else [],
             "topOrders": _top_orders(rows, as_of - timedelta(days=6), as_of, top),
             "topOrdersPreviousYear": _top_orders(rows, previous_end - timedelta(days=6), previous_end, top),
         }
