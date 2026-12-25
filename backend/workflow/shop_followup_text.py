@@ -5,7 +5,6 @@ from datetime import date
 
 from .shop_followup_rules import money, short_name
 
-SUMMARY_SLOT = "{{小结}}"
 CLOSED_LABELS = {"sales_mom": "比前 7 天少卖的问题", "sales_yoy": "同比问题", "stock_out": "缺货问题"}
 RESEND = "上次消息可能没送到，再说一次。"
 
@@ -50,6 +49,42 @@ def cause_lines(causes: list, with_products: bool) -> list[str]:
                 line += f"；{cause['note']}"
             lines.append(line)
     return lines
+
+
+SUMMARY_ADVICE = {"visitors": "先看流量入口", "conversion": "先看详情页和价格", "promotion": "先看推广计划"}
+
+
+def _change_size(cause: dict) -> int:
+    """“降 24%”里的 24；持平或对比期为 0 时记 0，不参与排序。"""
+    words = cause["changeText"].split()
+    return int(words[1].rstrip("%")) if len(words) == 2 else 0
+
+
+def summary_text(kind: str, causes: list) -> str:
+    """按变化幅度写一两句；只提有数据的项目，数字和上面的明细一致。"""
+    known = [cause for cause in causes if cause["id"] in SUMMARY_ADVICE and cause["state"] == "ok"]
+    lead = "和前 7 天比，" if kind == "sales_yoy" else ""
+    if not known:
+        return "访客、转化率和推广花费都缺数，请看明细。"
+    changed = sorted((cause for cause in known if cause["trend"] in ("up", "down") and _change_size(cause)),
+                     key=_change_size, reverse=True)
+    if not changed:
+        labels = "、".join(cause["label"] for cause in known)
+        return f"{lead}{labels}{'都' if len(known) > 1 else ''}没有明显变化，请看商品明细。"
+    listed = changed[:2]
+    falling = [cause for cause in changed if cause["trend"] == "down"]
+    if falling and not any(cause["trend"] == "down" for cause in listed):
+        listed = [changed[0], falling[0]]  # 下降的那项不能因为排第三就不提。
+    parts, advised = [], False
+    for index, cause in enumerate(listed):
+        head = "变化最大的是" if index == 0 else "其次是" if cause is changed[1] else "下降的还有"
+        part = f"{head}{cause['label']}，{cause['changeText']}"
+        if cause["trend"] == "down" and not advised:
+            part, advised = f"{part}，{SUMMARY_ADVICE[cause['id']]}", True
+        parts.append(part)
+    if not advised:
+        parts.append("没有下降的项，请看商品明细")
+    return f"{lead}{'；'.join(parts)}。"
 
 
 def stock_title(evidence: dict, object_key: str, name: str) -> str:

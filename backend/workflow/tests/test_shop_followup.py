@@ -13,12 +13,11 @@ from django.db.models import F
 from django.test import SimpleTestCase, TestCase
 from django.utils import timezone
 
-from ai_assistant.shop_followup import render_summary
 from netshop.models import NetshopDataRevision, NetshopImportBatch, NetshopRow
 from sales.models import SalesImportBatch
 from sales.tests.factories import TEST_SECRET, make_line, signed_headers
 from workflow import shop_followup_config, shop_followup_page, shop_followup_reads, shop_followup_rules as rules
-from workflow import shop_followup_service as service
+from workflow import shop_followup_service as service, shop_followup_text as text
 from workflow.management.commands.shop_followup_backtest import load_series, replay
 from workflow.models import (
     ShopFollowupCheck,
@@ -164,21 +163,22 @@ class RuleTests(SimpleTestCase):
                      if item["id"] == "products")
         self.assertEqual([line.split("，")[0] for line in cause["lines"]], ["商品11 少 8,000 元"])
 
-    def test_model_sentences_must_match_direction_and_carry_no_number(self):
-        narration = {"digest": "d", "facts": [
-            {"factId": "visitors", "label": "访客", "trend": "down", "state": "ok"},
-            {"factId": "promotion", "label": "推广花费", "trend": "flat", "state": "ok"}]}
+    def test_summary_follows_the_size_of_each_change(self):
+        def cause(identifier, label, change, state="ok"):
+            trend = "down" if change.startswith("降") else "up" if change.startswith("升") else "flat"
+            return {"id": identifier, "label": label, "state": state, "trend": trend, "changeText": change}
 
-        def reply(first, second="推广花费和上周差不多", trend="down"):
-            return json.dumps({"digest": "d", "points": [
-                {"factId": "visitors", "trend": trend, "text": first},
-                {"factId": "promotion", "trend": "flat", "text": second}]}, ensure_ascii=False)
-
-        self.assertEqual(render_summary(narration, reply("访客比上周少，先看流量入口。")),
-                         "访客比上周少，先看流量入口。推广花费和上周差不多。")
-        for bad in (reply("访客少了21%"), reply("访客少了两成"), reply("访客比上周多"), reply("访客下降导致成交下滑"),
-                    reply("访客少", "推广花费降了"), reply("访客少", trend="up"), "不是 JSON"):
-            self.assertEqual(render_summary(narration, bad), "")
+        causes = [cause("visitors", "访客", "降 7%"), cause("conversion", "转化率", "降 2%") | {"trend": "flat"},
+                  cause("promotion", "推广花费", "降 24%")]
+        self.assertEqual(text.summary_text("sales_mom", causes),
+                         "变化最大的是推广花费，降 24%，先看推广计划；其次是访客，降 7%。")
+        rising = [cause("visitors", "访客", "升 30%"), cause("conversion", "转化率", "降 8%"),
+                  cause("promotion", "推广花费", "升 20%")]
+        self.assertEqual(text.summary_text("sales_yoy", rising),
+                         "和前 7 天比，变化最大的是访客，升 30%；下降的还有转化率，降 8%，先看详情页和价格。")
+        no_promotion = [cause("visitors", "访客", "持平"), cause("conversion", "转化率", "持平"),
+                        cause("promotion", "推广花费", "", state="missing")]
+        self.assertEqual(text.summary_text("sales_mom", no_promotion), "访客、转化率都没有明显变化，请看商品明细。")
 
 
 class FlowTests(TestCase):
@@ -198,10 +198,10 @@ class FlowTests(TestCase):
         _run, first = self.run_check(start, jd=falling)
         self.assertEqual(first["noticeCount"], 1)
         self.assertIn("比前 7 天少卖", first["text"])
-        self.assertIn("{{小结}}", first["text"])
+        self.assertIn("小结：变化最大的是访客，降 25%，先看流量入口", first["text"])
+        self.assertNotIn("AI", first["text"])
         self.assertIn("约占本店近 30 天销售额 30%", first["text"])
         self.assertIn("另有 1 个已有备货计划", first["text"])
-        self.assertFalse(any(ch.isdigit() for item in first["narration"]["facts"] for ch in json.dumps(item, ensure_ascii=False)))
         issue = ShopFollowupIssue.objects.get()
         self.assertIsNotNone(issue.notified_at)
         self.assertEqual(self.run_check(start, hour=18, jd=falling)[1]["noticeCount"], 0)
@@ -335,7 +335,7 @@ class FlowTests(TestCase):
         start = date(2026, 8, 20)
         _run, first = self.run_check(start, available=0)
         self.assertIn("无库存可用", first["text"])
-        self.assertNotIn("{{小结}}", first["text"])
+        self.assertNotIn("小结", first["text"])
         self.assertEqual(list(ShopFollowupIssue.objects.values_list("object_key", flat=True)), ["A"])
         self.run_check(start + timedelta(days=1), available=40)
         self.assertEqual(ShopFollowupIssue.objects.get().status, "open")
@@ -479,27 +479,6 @@ class FlowTests(TestCase):
         self.assertEqual(ShopFollowupIssue.objects.count(), 1)
 
 
-class SummaryDirectionTests(SimpleTestCase):
-    """反审列出的绕过写法，一句都不能放行。"""
-
-    def test_free_wording_is_replaced_by_the_template(self):
-        def summary(visitors, promotion, first, second):
-            narration = {"digest": "d", "facts": [
-                {"factId": "visitors", "label": "访客", "trend": visitors, "state": "ok"},
-                {"factId": "promotion", "label": "推广花费", "trend": promotion, "state": "ok"}]}
-            return render_summary(narration, json.dumps({"digest": "d", "points": [
-                {"factId": "visitors", "trend": visitors, "text": first},
-                {"factId": "promotion", "trend": promotion, "text": second}]}, ensure_ascii=False))
-
-        good = {"down": "推广花费下降了", "up": "推广花费上升了", "flat": "推广花费基本持平"}
-        for trend, sentence in (("down", "访客明显增加，流量不错"), ("down", "访客翻倍了"), ("up", "访客下滑得厉害"),
-                                ("flat", "访客明显下滑"), ("down", "访客少了一半"), ("down", "访客少，拖累了成交"),
-                                ("down", "访客比上周少，其实涨了不少"), ("flat", "访客基本持平，先看流量入口")):
-            self.assertEqual(summary(trend, "up", sentence, good["up"]), "", sentence)
-        self.assertEqual(summary("down", "up", "推广花费下降了", "访客上升了"), "")
-        self.assertEqual(summary("down", "up", "访客下降了，先看流量入口", good["up"]),
-                         "访客下降了，先看流量入口。推广花费上升了。")
-
 class InventoryReadTests(SimpleTestCase):
     def test_conflict_between_pages_restarts_the_whole_round(self):
         calls = []
@@ -550,7 +529,7 @@ class ApiTests(TestCase):
         self.assertEqual(first.status_code, 200, first.content)
         self.assertEqual(replay_response.json(), first.json())
         self.assertEqual(ShopFollowupNotice.objects.count(), 1)
-        settled = self.post("/api/workflow/shop-followup/settle", {"runId": "run-1", "outcome": "sent", "summary": None}, "settle-1")
+        settled = self.post("/api/workflow/shop-followup/settle", {"runId": "run-1", "outcome": "sent"}, "settle-1")
         self.assertEqual(settled.json(), {"sent": 1})
 
         url = "/api/workflow/shop-followup?view=open"

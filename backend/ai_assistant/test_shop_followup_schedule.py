@@ -1,10 +1,9 @@
-"""``shop_followup`` 定时模式端到端：调度 → 签名调检查接口 → 模型小结 → 发送 → 回执。
+"""``shop_followup`` 定时模式端到端：调度 → 签名调检查接口 → 发送 → 回执。
 
-跨模块取数和模型供应商是假的，其余（签名、接口、运营事务表、调度状态机）都走真实代码。
+跨模块取数是假的，其余（签名、接口、运营事务表、调度状态机）都走真实代码。
 """
 from __future__ import annotations
 
-import re
 from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -30,15 +29,6 @@ def _facts(_shops, as_of, _top, _principal):
     return {STORE: make_facts(check_date, jd=lambda day: 700_000 if (check_date - day).days <= 7 else 1_000_000)}
 
 
-def _model_reply(*args, **_kwargs):
-    digest = re.search(r'digest\W+([0-9a-f]{16})', str(args)).group(1)
-    reply = ('{"digest":"' + digest + '","points":['
-             '{"factId":"visitors","trend":"down","text":"访客比上周少，先看流量入口"},'
-             '{"factId":"promotion","trend":"flat","text":"推广花费和上周差不多"}]}')
-    return {"text": reply, "calls": [], "frame": {"role": "assistant", "content": reply}, "usage": {},
-            "truncated": False}
-
-
 @override_settings(DJANGO_PROCESS_ROLE="development", DJANGO_ENVIRONMENT="test")
 class ShopFollowupScheduleTests(TestCase):
     user = stage.Stage23DeterministicSchedulesTests.user
@@ -60,38 +50,32 @@ class ShopFollowupScheduleTests(TestCase):
         schedules.step(self.reader, sender)
         return m.AiDingTalkScheduleRun.objects.get(pk=queued["id"])
 
-    def test_new_issue_gets_model_sentences_and_is_settled_then_stays_quiet(self):
+    def test_new_issue_is_sent_without_a_model_and_is_settled_then_stays_quiet(self):
         sender = Mock(side_effect=stage._accepted_delivery)
-        with patch.object(provider, "turn", side_effect=_model_reply):
+        with patch.object(provider, "turn", side_effect=AssertionError("不调用模型")):
             run = self.run_once(sender)
         self.assertEqual((run.status, run.error_code), ("sent", ""), run.stage_details_json)
         content = sender.call_args.args[1]
-        self.assertIn("小结（AI 写）：访客比上周少，先看流量入口。", content)
-        self.assertNotIn("{{", content)
-        self.assertEqual(run.analysis_status, "succeeded")
+        self.assertIn("小结：变化最大的是访客，降 30%，先看流量入口。", content)
+        self.assertNotIn("AI 写", content)
+        self.assertEqual(run.analysis_status, "not_required")
         self.assertEqual(ShopFollowupNotice.objects.get().status, "sent")
         issue = ShopFollowupIssue.objects.get()
         self.assertIsNotNone(issue.notified_at)
-        self.assertEqual(issue.first_evidence["summary"], "访客比上周少，先看流量入口。推广花费和上周差不多。")
+        self.assertEqual(issue.first_evidence["summary"], "变化最大的是访客，降 30%，先看流量入口。")
 
         sender.reset_mock()
-        with patch.object(provider, "turn", side_effect=AssertionError("没有新问题不调用模型")):
-            quiet = self.run_once(sender)
+        quiet = self.run_once(sender)
         self.assertEqual(quiet.error_code, "schedule_no_alerts")
         sender.assert_not_called()
 
-    def test_model_failure_uses_template_and_failed_delivery_is_sent_again(self):
-        with patch.object(provider, "turn", side_effect=RuntimeError("model down")):
-            failed = self.run_once(Mock(side_effect=RuntimeError("send failed")))
-            self.assertEqual(failed.status, "failed", failed.stage_details_json)
-            self.assertEqual(ShopFollowupNotice.objects.get().status, "prepared")
-            self.assertIsNone(ShopFollowupIssue.objects.get().notified_at)
-            sender = Mock(side_effect=stage._accepted_delivery)
-            again = self.run_once(sender)
+    def test_failed_delivery_is_sent_again(self):
+        failed = self.run_once(Mock(side_effect=RuntimeError("send failed")))
+        self.assertEqual(failed.status, "failed", failed.stage_details_json)
+        self.assertEqual(ShopFollowupNotice.objects.get().status, "prepared")
+        self.assertIsNone(ShopFollowupIssue.objects.get().notified_at)
+        again = self.run_once(Mock(side_effect=stage._accepted_delivery))
         self.assertEqual(again.status, "sent", again.stage_details_json)
-        self.assertIn("小结：变化比较大的是", sender.call_args.args[1])
-        self.assertEqual(again.analysis_status, "not_required")
-        self.assertIn("ai_unavailable_template", again.stage_details_json)
         self.assertEqual(list(ShopFollowupNotice.objects.order_by("attempt").values_list("status", flat=True)),
                          ["not_sent", "sent"])
 

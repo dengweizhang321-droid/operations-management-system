@@ -254,7 +254,7 @@ export default function ShopFollowupView({ currentUser }: { currentUser: Current
                                   <div><h4>已经查到什么</h4><ul>{issue.checked.map((line) => <li key={line}>{line}</li>)}</ul></div>
                                   <div><h4>没查清什么</h4><ul className="followup-unknown">{issue.unknown.map((line) => <li key={line}>{line}</li>)}</ul></div>
                                 </div>
-                                {issue.summary && <p className="followup-box"><strong>小结（AI 写）：</strong>{issue.summary}</p>}
+                                {issue.summary && <p className="followup-box"><strong>小结：</strong>{issue.summary}</p>}
                                 {issue.ignoreReason && <p className="followup-box">忽略原因：{issue.ignoreReason}</p>}
                                 <p className="followup-box"><strong>首次</strong>（{issue.firstDate}）：{issue.first}　<strong>最新</strong>（{issue.latestValueDate}）：{issue.latestValue}</p>
                                 <h4>经过</h4>

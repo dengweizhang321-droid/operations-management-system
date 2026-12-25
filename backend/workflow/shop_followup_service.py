@@ -6,8 +6,6 @@
 """
 from __future__ import annotations
 
-import hashlib
-import json
 import logging
 from datetime import date, datetime, timedelta
 
@@ -24,7 +22,7 @@ logger = logging.getLogger(__name__)
 SHANGHAI = rules.SHANGHAI
 KIND_LABELS = {"sales_mom": "环比", "sales_yoy": "同比", "stock_out": "缺货"}
 CLOSED_STATUSES = ("recovered", "corrected", "out_of_scope")
-MESSAGE_BUDGET = 2500  # 钉钉单条上限 2800，给 AI 小结留位置。
+MESSAGE_BUDGET = 2500  # 钉钉单条上限 2800，留一点余量。
 TIMELINE_LIMIT = 60
 
 
@@ -63,7 +61,8 @@ def _sales_summary(result: dict, skipped: list, revision: str | None) -> dict:
 
 
 def _sales_evidence(issue_kind: str, result: dict, facts: dict, data_date: date, earlier_prices: dict) -> dict:
-    return {**result, "causes": rules.build_causes(issue_kind, facts, data_date, earlier_prices)}
+    causes = rules.build_causes(issue_kind, facts, data_date, earlier_prices)
+    return {**result, "causes": causes, "summary": text.summary_text(issue_kind, causes)}
 
 
 def _recheck_correction(issue: ShopFollowupIssue, data: dict, today: dict, drop: int, check_date: date) -> bool:
@@ -370,7 +369,7 @@ def _render(shop: dict, result: dict, candidates: list, scheduled: datetime, bud
         firsts = sum(item["purpose"] == "first" for item in chosen)
         if firsts:
             lines += ["", f"发现 {firsts} 个新问题"]
-        number, slot = 0, False
+        number, summarized = 0, False
         for item in chosen:
             if item["purpose"] == "first":
                 number += 1
@@ -381,9 +380,10 @@ def _render(shop: dict, result: dict, candidates: list, scheduled: datetime, bud
             if item["repeat"]:
                 block.insert(0, text.RESEND)
             lines += ["", *block]
-            if not slot and item["purpose"] == "first" and item["issue"].kind != "stock_out":
-                lines.append(text.SUMMARY_SLOT)
-                slot = True
+            # 一条消息只放一段小结，跟在第一个销售问题下面。
+            if not summarized and item["purpose"] == "first" and item["issue"].kind != "stock_out":
+                lines.append(f"小结：{item['issue'].evidence['summary']}")
+                summarized = True
         if len(chosen) < len(candidates):
             lines += ["", f"还有 {len(candidates) - len(chosen)} 条没放下，下次检查时发。"]
         return "\n".join([*lines, *footer])
@@ -396,31 +396,6 @@ def _render(shop: dict, result: dict, candidates: list, scheduled: datetime, bud
         chosen.pop()
         message = build(chosen, False)
     return message, chosen
-
-
-def _narration(chosen: list) -> tuple[dict | None, str]:
-    """Facts without any number for the model, plus the template sentence used when it is unusable."""
-    facts: dict[str, dict] = {}
-    for item in chosen:
-        issue = item["issue"]
-        if item["purpose"] != "first" or issue.kind == "stock_out":
-            continue
-        for cause in issue.evidence.get("causes") or []:
-            if cause["state"] == "ok" and cause["id"] != "orders" and cause["id"] not in facts:
-                facts[cause["id"]] = {"factId": cause["id"], "label": cause["label"], "trend": cause["trend"],
-                                      "state": cause["state"]}
-    if not any(item["purpose"] == "first" and item["issue"].kind != "stock_out" for item in chosen):
-        return None, ""
-    words = {"up": "上升", "down": "下降"}
-    changed = [f"{facts[key]['label']}{words[facts[key]['trend']]}" for key in ("visitors", "conversion", "promotion")
-               if key in facts and facts[key]["trend"] in words]
-    fallback = (f"变化比较大的是：{'、'.join(changed)}。请先看这几项。" if changed
-                else "访客、转化、推广都没有明显变化，请看下面的商品。")
-    if not facts:
-        return None, "访客、转化、推广缺数，请看下面的明细。"
-    ordered = list(facts.values())
-    digest = hashlib.sha256(json.dumps(ordered, ensure_ascii=False, sort_keys=True).encode()).hexdigest()[:16]
-    return {"digest": digest, "facts": ordered}, fallback
 
 
 def _stamp(notice: ShopFollowupNotice) -> None:
@@ -470,12 +445,8 @@ def reconcile(deliveries: list) -> None:
         status="unknown")
 
 
-def settle(run_id: str, summary: dict | None = None) -> dict:
+def settle(run_id: str) -> dict:
     notices = list(ShopFollowupNotice.objects.select_for_update().filter(run_id=run_id, status="prepared"))
-    if summary and any(str(notice.issue_id) == summary["issueId"] for notice in notices):
-        issue = ShopFollowupIssue.objects.select_for_update().get(id=summary["issueId"])
-        issue.first_evidence = {**issue.first_evidence, "summary": summary["text"]}
-        issue.save(update_fields=["first_evidence"])
     for notice in notices:
         _stamp(notice)
     return {"sent": len(notices)}
@@ -492,7 +463,7 @@ def check(run_id: str, scheduled: datetime, deliveries: list, sources: dict) -> 
         _lock(shop["storeKey"])
     reconcile(deliveries)
 
-    messages, stores, narration, fallback, summary_issue = [], [], None, "", None
+    messages, stores = [], []
     budget = MESSAGE_BUDGET // max(1, len(config["shops"]))
     count = 0
     failures = []
@@ -512,14 +483,6 @@ def check(run_id: str, scheduled: datetime, deliveries: list, sources: dict) -> 
                        "complete": all(result[kind].get("state") != "missing" for kind in KIND_LABELS)})
         if not candidates:
             continue
-        shop_narration, shop_fallback = _narration(chosen)
-        if text.SUMMARY_SLOT in message:
-            if fallback:  # 一条消息只放一段小结。
-                message = message.replace(f"\n{text.SUMMARY_SLOT}", "")
-            else:
-                narration, fallback = shop_narration, shop_fallback
-                summary_issue = next(str(item["issue"].id) for item in chosen
-                                     if item["purpose"] == "first" and item["issue"].kind != "stock_out")
         for item in chosen:
             ShopFollowupNotice.objects.create(
                 item_key=item["key"], attempt=item["attempt"], run_id=run_id, issue=item["issue"],
@@ -528,8 +491,7 @@ def check(run_id: str, scheduled: datetime, deliveries: list, sources: dict) -> 
         messages.append(message)
     if failures and len(failures) == len(config["shops"]):
         raise failures[0]
-    return {"noticeCount": count, "text": "\n\n".join(messages), "fallbackSummary": fallback,
-            "narration": narration, "summaryIssueId": summary_issue, "stores": stores}
+    return {"noticeCount": count, "text": "\n\n".join(messages), "stores": stores}
 
 
 # ---- 页面 ----
