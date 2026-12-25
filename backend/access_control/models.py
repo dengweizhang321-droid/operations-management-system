@@ -43,6 +43,22 @@ class AppUser(models.Model):
         ]
 
 
+class StaffProfile(models.Model):
+    """Page and cost grants of a store-bound account; ignored for every other account."""
+
+    user = models.OneToOneField(
+        AppUser, primary_key=True, on_delete=models.CASCADE, related_name="staff_profile",
+    )
+    job_label = models.CharField(max_length=20, blank=True, default="")
+    pages = models.JSONField(default=list)
+    can_view_cost = models.BooleanField(default=False)
+    updated_at = models.DateTimeField()
+    updated_by = models.CharField(max_length=320)
+
+    class Meta:
+        db_table = "access_control_staff_profiles"
+
+
 class PermissionAuditEvent(models.Model):
     sequence = models.BigAutoField(primary_key=True)
     event_id = models.UUIDField(default=uuid.uuid4, unique=True, editable=False)

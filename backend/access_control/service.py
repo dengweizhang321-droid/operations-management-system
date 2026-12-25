@@ -13,7 +13,9 @@ from .models import (
     AccessRole,
     AppUser,
     PermissionAuditEvent,
+    StaffProfile,
 )
+from .page_catalog import JOB_LABELS, STORE_PAGES
 from .policy import (
     HEX_64_RE,
     ROLE_CATALOG,
@@ -26,10 +28,13 @@ from .policy import (
     scope_covers,
     sha256_json,
 )
+from .store_scope import StoreScopeError, resolve_store
 
 
 BOOTSTRAP_ADMIN_EMAIL = "dengweizhang321@gmail.com"
 ZERO_DIGEST = "0" * 64
+PROFILE_FIELDS = ("jobLabel", "pages", "canViewCost")
+EMPTY_SCOPE = {"warehouses": [], "channels": [], "platforms": []}
 
 
 class AccessControlError(Exception):
@@ -55,7 +60,75 @@ def user_state(user: AppUser) -> dict[str, Any]:
         "version": user.version,
         "createdAt": user.created_at.astimezone(datetime_timezone.utc).isoformat(),
         "updatedAt": user.updated_at.astimezone(datetime_timezone.utc).isoformat(),
+        # Only store-bound accounts carry grants; other records stay as before.
+        **(_profile_state(user) if _is_store_scope(scope) else {}),
     }
+
+
+def _is_store_scope(scope: dict[str, list[str]] | None) -> bool:
+    return scope is not None and "stores" in scope
+
+
+def _profile_state(user: AppUser) -> dict[str, Any]:
+    profile = StaffProfile.objects.filter(user_id=user.email).first()
+    if profile is None:
+        return {"jobLabel": "", "pages": [], "canViewCost": False}
+    return {
+        "jobLabel": profile.job_label,
+        "pages": [page for page in STORE_PAGES if page in profile.pages],
+        "canViewCost": profile.can_view_cost is True,
+    }
+
+
+def _requested_profile(payload: dict[str, Any]) -> dict[str, Any]:
+    """Validated grant fields that the request actually carries."""
+    result: dict[str, Any] = {}
+    if "jobLabel" in payload:
+        if payload["jobLabel"] not in ("", *JOB_LABELS):
+            raise AccessControlError("岗位只能是店长、推广、客服或留空")
+        result["jobLabel"] = payload["jobLabel"]
+    if "pages" in payload:
+        pages = payload["pages"]
+        if not isinstance(pages, list) or any(page not in STORE_PAGES for page in pages):
+            raise AccessControlError("页面编号不在可授权的页面目录里")
+        result["pages"] = [page for page in STORE_PAGES if page in pages]
+    if "canViewCost" in payload:
+        if not isinstance(payload["canViewCost"], bool):
+            raise AccessControlError("成本权限只能是开或关")
+        result["canViewCost"] = payload["canViewCost"]
+    return result
+
+
+def _check_store_binding(values: dict[str, Any], already_bound: list[str]) -> None:
+    scope = values["scope"]
+    if not _is_store_scope(scope):
+        if values["profile"]:
+            raise AccessControlError("岗位、页面和成本权限只用于绑定了店铺的账号")
+        return
+    if values["role"] != "viewer":
+        raise AccessControlError("绑定店铺的账号只能是查看者")
+    try:
+        # Stores bound earlier stay, so an account whose store was since disabled can still be edited.
+        for store_key in scope["stores"]:
+            if store_key not in already_bound:
+                resolve_store(store_key)
+    except StoreScopeError as error:
+        raise AccessControlError(str(error)) from error
+
+
+def _save_profile(email: str, values: dict[str, Any], before: dict[str, Any], *, actor_email: str, now: Any) -> None:
+    if _is_store_scope(values["scope"]):
+        grants = {key: before.get(key, default) for key, default in (("jobLabel", ""), ("pages", []), ("canViewCost", False))}
+        grants.update(values["profile"])
+    elif _is_store_scope(before.get("scope")):
+        # Unbound: a later binding starts again from nothing.
+        grants = {"jobLabel": "", "pages": [], "canViewCost": False}
+    else:
+        return
+    StaffProfile.objects.update_or_create(user_id=email, defaults={
+        "job_label": grants["jobLabel"], "pages": grants["pages"],
+        "can_view_cost": grants["canViewCost"], "updated_at": now, "updated_by": actor_email,
+    })
 
 
 def role_state(role: AccessRole) -> dict[str, Any]:
@@ -183,7 +256,7 @@ def list_audits(*, page: int, page_size: int, target_email: str = "", action: st
 
 
 def _validated_mutation(payload: dict[str, Any], *, creating: bool) -> dict[str, Any]:
-    allowed = {"email", "displayName", "role", "status", "scope", "expectedVersion", "reason"}
+    allowed = {"email", "displayName", "role", "status", "scope", "expectedVersion", "reason", *PROFILE_FIELDS}
     if set(payload) - allowed:
         raise AccessControlError("用户权限请求包含未知字段")
     try:
@@ -194,6 +267,7 @@ def _validated_mutation(payload: dict[str, Any], *, creating: bool) -> dict[str,
             "status": payload.get("status") if isinstance(payload.get("status"), str) else "",
             "scope": normalize_scope(payload.get("scope")),
             "reason": payload.get("reason", "").strip() if isinstance(payload.get("reason", ""), str) else "",
+            "profile": _requested_profile(payload),
         }
     except PolicyError as error:
         raise AccessControlError(str(error)) from error
@@ -225,6 +299,7 @@ def _assert_admin_invariant(target_email: str, role: str, status: str, scope: ob
 
 def create_user(payload: dict[str, Any], *, actor_email: str, actor_role: str, request_id: str) -> dict[str, Any]:
     values = _validated_mutation(payload, creating=True)
+    _check_store_binding(values, [])
     with transaction.atomic():
         AccessControlDataRevision.objects.select_for_update().get(domain="access-control")
         if AppUser.objects.filter(email=values["email"]).exists():
@@ -234,6 +309,7 @@ def create_user(payload: dict[str, Any], *, actor_email: str, actor_role: str, r
             email=values["email"], display_name=values["display_name"], role_id=values["role"],
             status=values["status"], scope=values["scope"], created_at=now, updated_at=now,
         )
+        _save_profile(user.email, values, {}, actor_email=actor_email, now=now)
         after = user_state(user)
         PermissionAuditEvent.objects.create(
             request_id=request_id, actor_email=actor_email, actor_role=actor_role,
@@ -254,15 +330,21 @@ def update_user(target_email: str, payload: dict[str, Any], *, actor_email: str,
             raise AccessControlError("用户不存在", code="not_found", status=404)
         if user.version != values["expected_version"]:
             raise AccessControlError("用户权限已被其他管理员修改，请刷新后重试", code="version_conflict", status=409)
+        before = user_state(user)
+        # The existing management page knows only the three older dimensions and sends
+        # them empty for a store account. Keep the binding instead of dropping it.
+        if _is_store_scope(before["scope"]) and values["scope"] == EMPTY_SCOPE:
+            values["scope"] = before["scope"]
+        _check_store_binding(values, before["scope"]["stores"] if _is_store_scope(before["scope"]) else [])
         _assert_admin_invariant(user.email, values["role"], values["status"], values["scope"])
         if (
             user.display_name == values["display_name"]
             and user.role_id == values["role"]
             and user.status == values["status"]
             and user.scope == values["scope"]
+            and all(before.get(key) == value for key, value in values["profile"].items())
         ):
             raise AccessControlError("用户权限没有变化")
-        before = user_state(user)
         user.display_name = values["display_name"]
         user.role_id = values["role"]
         user.status = values["status"]
@@ -270,6 +352,7 @@ def update_user(target_email: str, payload: dict[str, Any], *, actor_email: str,
         user.version += 1
         user.updated_at = timezone.now()
         user.save()
+        _save_profile(user.email, values, before, actor_email=actor_email, now=user.updated_at)
         after = user_state(user)
         PermissionAuditEvent.objects.create(
             request_id=request_id, actor_email=actor_email, actor_role=actor_role,

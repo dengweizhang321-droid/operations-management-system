@@ -18646,6 +18646,11 @@
   ],
   "excludedModels": [
     {
+      "model": "access_control.StaffProfile",
+      "coveredBy": null,
+      "reason": "员工账号的页面与成本权限仅经权限管理接口读取"
+    },
+    {
       "model": "inventory.JdLogisticsDelivery",
       "coveredBy": null,
       "reason": "京东缺货通知投递账本仅经管理员精确ID回查，禁止通过通用AI数据集暴露"

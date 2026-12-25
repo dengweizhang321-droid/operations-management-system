@@ -68,6 +68,9 @@ REQUIRED_ACCESS_CONTROL_COLUMNS = {
         "before_digest", "after_digest", "reason", "occurred_at",
     },
     "access_control_data_revisions": {"domain", "revision", "source_digest"},
+    "access_control_staff_profiles": {
+        "user_id", "job_label", "pages", "can_view_cost", "updated_at", "updated_by",
+    },
 }
 REQUIRED_ACCESS_CONTROL_WRITER_COLUMNS = {
     **REQUIRED_ACCESS_CONTROL_COLUMNS,
@@ -106,6 +109,7 @@ ACCESS_CONTROL_WRITER_TABLE_PRIVILEGES = {
     "access_control_data_revisions": ("SELECT", "UPDATE"),
     "access_control_write_authority": ("SELECT",),
     "access_control_write_request_receipts": ("SELECT", "INSERT", "UPDATE"),
+    "access_control_staff_profiles": ("SELECT", "INSERT", "UPDATE"),
 }
 ACCESS_CONTROL_WRITER_AUTO_ID_TABLES = ("access_control_permission_audits",)
 

@@ -42,6 +42,8 @@ ROLE_CATALOG: dict[str, dict[str, object]] = {
 ROLE_CODES = frozenset(ROLE_CATALOG)
 USER_STATUSES = frozenset({"active", "disabled"})
 SCOPE_KEYS = ("warehouses", "channels", "platforms")
+STORE_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+MAX_STORES = 50
 EMAIL_RE = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
 HEX_64_RE = re.compile(r"^[0-9a-f]{64}$")
 
@@ -71,6 +73,8 @@ def normalize_display_name(value: object) -> str:
 def normalize_scope(value: object) -> dict[str, list[str]] | None:
     if value is None:
         return None
+    if isinstance(value, dict) and "stores" in value:
+        return _normalize_store_scope(value)
     if not isinstance(value, dict) or set(value) != set(SCOPE_KEYS):
         raise PolicyError("数据范围必须完整声明仓库、渠道和平台")
     result: dict[str, list[str]] = {}
@@ -93,11 +97,30 @@ def normalize_scope(value: object) -> dict[str, list[str]] | None:
     return result
 
 
+def _normalize_store_scope(value: dict[str, Any]) -> dict[str, list[str]]:
+    """A store account names its stores and nothing else."""
+    if set(value) != {*SCOPE_KEYS, "stores"}:
+        raise PolicyError("店铺账号的数据范围字段无效")
+    if any(value[key] != [] for key in SCOPE_KEYS):
+        raise PolicyError("绑定店铺后，仓库、渠道和平台必须留空")
+    stores = value["stores"]
+    if not isinstance(stores, list) or not 1 <= len(stores) <= MAX_STORES:
+        raise PolicyError("店铺账号至少绑定 1 家店")
+    if any(not isinstance(item, str) or not STORE_KEY_RE.fullmatch(item) for item in stores):
+        raise PolicyError("店铺编号格式无效")
+    return {**{key: [] for key in SCOPE_KEYS}, "stores": sorted(set(stores))}
+
+
 def scope_covers(current: dict[str, list[str]] | None, snapshot: dict[str, list[str]] | None) -> bool:
     if current is None:
         return True
     if snapshot is None:
         return False
+    if "stores" in current or "stores" in snapshot:
+        return (
+            "stores" in current and "stores" in snapshot
+            and set(snapshot["stores"]).issubset(current["stores"])
+        )
     return all(set(snapshot[key]).issubset(current[key]) for key in SCOPE_KEYS)
 
 
