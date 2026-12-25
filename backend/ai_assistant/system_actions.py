@@ -438,9 +438,8 @@ def apply_system_config_update(payload: dict[str, Any], principal) -> dict[str, 
             if not sched:
                 raise AiError("指定的钉钉定时任务不存在", "not_found", 404)
             sched.enabled = enabled
-            sched.updated_by = principal.email.lower()
             sched.updated_at = timezone.now()
-            sched.save(update_fields=["enabled", "updated_by", "updated_at"])
+            sched.save(update_fields=["enabled", "updated_at"])
         return {"ok": True, "target": target, "scheduleId": sched_id, "name": sched.name, "enabled": enabled}
 
     if target == "default_model":

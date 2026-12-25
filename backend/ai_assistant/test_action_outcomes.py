@@ -67,6 +67,17 @@ class ActionOutcomeTests(TestCase):
         self.assertEqual(result["item"]["status"], "executed")
         self.assertEqual(depths, [1])
 
+    def test_schedule_switch_is_saved(self):
+        m.AiDingTalkSchedule.objects.create(
+            id="sched-1", name="日报", prompt="p", cadence="daily", hour=9, minute=15,
+            target_type="group", target_id="g1", sender_id="s1", owner_email=self.admin.email, enabled=True,
+        )
+        item = self.draft("system_config_update_draft",
+                          {"target": "dingtalk_schedule", "scheduleId": "sched-1", "enabled": False})
+        result = self.confirm(item)
+        self.assertEqual(result["item"]["status"], "executed")
+        self.assertFalse(m.AiDingTalkSchedule.objects.get(id="sched-1").enabled)
+
     def _interrupted(self, action_kind, payload):
         item = self.draft(action_kind, payload)
         AiConfirmedActionDraft.objects.filter(id=item["id"]).update(
