@@ -350,7 +350,7 @@ function doubtText(arrival: PlanArrival, segments: PlanArrivalSegment[]): string
   // 跨过人工日期的段起点在那天之前，不能按“之后到的”筛掉。
   const daysWith = (doubt: PlanArrivalDoubt) => segments.filter(segment => segment.doubts.includes(doubt)).map(day).join("、");
   const reasons = arrival.doubts.map(doubt => {
-    if (doubt === "rebound") return `${daysWith(doubt)} 增加的库存之前有过对不上的减少、数量接近，可能是盘点调整或借出归还`;
+    if (doubt === "rebound") return `${daysWith(doubt)} 那次增加之前，库存有过对不上的减少、数量接近，增加的部分可能是盘点调整或借出归还`;
     if (doubt === "uncounted") return `${daysWith(doubt)} 到的货可能属于之前没核算过就完成的那条`;
     if (doubt === "crosses") return `${daysWith(doubt)} 那段缺快照、跨过了人工确认的日期，分不清是哪天到的`;
     if (arrival.maybeMoreQuantity > 0) {
