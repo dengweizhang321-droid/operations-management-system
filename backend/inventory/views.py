@@ -531,19 +531,23 @@ def replenishment(request: HttpRequest) -> JsonResponse:
                 days = round(float(days), 1)
             draft_fields["expectedConsumptionDays"] = days
         def patch() -> tuple[dict[str, object], int]:
-            if body["status"] in {"completed", "cancelled"}:
-                from .arrivals import refresh_before_closing
-
-                refresh_before_closing(principal, str(body["id"]))
             plan = update_plan(
                 str(body["id"]), str(body["status"]), quantity, draft_fields or None,
                 actor_email=principal.email)
             if plan is None:
                 raise InventoryApiError("备货计划不存在", code="not_found", status=404)
             return {"ok": True, "item": plan_payload(plan)}, 200
-        if "expected" in body:
-            return _replay_write(request, principal, lambda: with_unchanged_plan(str(body["id"]), body["expected"], patch))
-        return _replay_write(request, principal, patch)
+        def write() -> tuple[dict[str, object], int]:
+            # 结束前的到货重算要在改状态的事务之外：算不成不拦操作，也不占着库存锁。
+            if body["status"] in {"completed", "cancelled"}:
+                from .arrivals import refresh_before_closing
+
+                refresh_before_closing(principal, str(body["id"]))
+            if "expected" in body:
+                return with_unchanged_plan(str(body["id"]), body["expected"], patch)
+            return patch()
+
+        return _replay_write(request, principal, write)
     except Exception as error:
         return _error(error, "备货计划处理失败")
 

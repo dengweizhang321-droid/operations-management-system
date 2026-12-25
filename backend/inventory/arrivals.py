@@ -540,7 +540,13 @@ def refresh_before_closing(principal: Principal, plan_id: str) -> None:
     plan = ReplenishmentPlanItem.objects.filter(id=plan_id, status="confirmed").first()
     if plan is None or not is_tracked(plan.warehouse):
         return
-    if describe([plan])[plan.id]["calcStatus"] in {"stale", "failed"} or _source_changed(plan.product_code):
+    try:
+        needed = (describe([plan])[plan.id]["calcStatus"] in {"stale", "failed"}
+                  or _source_changed(plan.product_code))
+    except Exception:
+        logger.exception("Arrival freshness check before closing failed")
+        return
+    if needed:
         _recalculate_after_action(principal, plan)
 
 

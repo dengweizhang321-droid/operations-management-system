@@ -1,4 +1,5 @@
 """到货核销：快照规则、公式、分摊、结单和接口。"""
+from contextlib import nullcontext
 from dataclasses import replace
 from datetime import date, datetime, timedelta
 import hashlib
@@ -6,7 +7,7 @@ import json
 import uuid
 from unittest.mock import patch
 
-from django.db import transaction
+from django.db import connection, transaction
 from django.test import SimpleTestCase, TestCase
 from django.utils import timezone
 
@@ -706,6 +707,61 @@ class ArrivalFlowTests(TestCase):
                 HTTP_X_TERUISI_CONTENT_SHA256=hashlib.sha256(body.encode()).hexdigest())
         self.assertEqual(response.status_code, 200)
         self.assertEqual(PlanArrivalOverride.objects.get(plan_id="B").received_quantity, 3)
+
+    def complete_checked(self, planned=3):
+        """钉钉和网页确认卡结束计划时带“核对时的样子”。"""
+        body = json.dumps({"id": "B", "status": "completed",
+                           "expected": {"status": "confirmed", "plannedQuantity": planned}})
+        with patch("inventory.views.verify_principal", return_value=OPERATOR):
+            return self.client.patch(
+                "/api/inventory/replenishment", body, content_type="application/json",
+                HTTP_X_TERUISI_REQUEST_ID=str(uuid.uuid4()),
+                HTTP_X_TERUISI_CONTENT_SHA256=hashlib.sha256(body.encode()).hexdigest())
+
+    def needs_calculating(self):
+        self.plan("A", -10, 5)
+        self.publish(-10, 0)
+        self.ship(-1, 1, code="OTHER")
+        self.publish(-9, 0)
+        arrivals.recalculate(OPERATOR, start=True)
+        self.plan("B", -10, 3)
+        self.publish(-8, 8)
+
+    def test_closing_a_checked_plan_calculates_outside_the_locked_write(self):
+        self.needs_calculating()
+        fetch, depth, inside = arrivals._fetch_outflows, len(connection.savepoint_ids), []
+
+        def spy(*args, **kwargs):
+            inside.append(len(connection.savepoint_ids) > depth)
+            return fetch(*args, **kwargs)
+
+        with patch("inventory.arrivals._fetch_outflows", side_effect=spy):
+            self.assertEqual(self.complete_checked().status_code, 200)
+        # 重算时还没进结束计划的事务，也就没占着库存锁。
+        record = PlanArrivalOverride.objects.get(plan_id="B", active=True)
+        self.assertEqual((inside, record.received_quantity, record.reason), ([False], 3, ""))
+
+    def test_a_database_error_while_calculating_does_not_block_closing(self):
+        self.needs_calculating()
+        depth = len(connection.savepoint_ids)
+
+        def broken(*_args, **_kwargs):
+            # 事务外出错时线上是自动提交，不会带坏后面的语句，这里用保存点模拟；在事务里出错就让它带坏。
+            guard = transaction.atomic() if len(connection.savepoint_ids) == depth else nullcontext()
+            with guard, connection.cursor() as cursor:
+                cursor.execute("SELECT * FROM no_such_table")
+
+        with patch("inventory.arrivals._fetch_outflows", side_effect=broken):
+            response = self.complete_checked()
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(ReplenishmentPlanItem.objects.get(id="B").status, "completed")
+        self.assertEqual(PlanArrivalOverride.objects.get(plan_id="B", active=True).reason, "当时待更新")
+
+    def test_calculating_first_does_not_let_a_changed_plan_through(self):
+        self.needs_calculating()
+        self.assertEqual(self.complete_checked(planned=2).status_code, 409)
+        self.assertEqual(ReplenishmentPlanItem.objects.get(id="B").status, "confirmed")
+        self.assertFalse(PlanArrivalOverride.objects.filter(plan_id="B").exists())
 
     def test_the_overdue_filter_is_never_served_from_the_cache(self):
         with patch("inventory.regions.cached_base", return_value={"plans": []}) as cache, \
