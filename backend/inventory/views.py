@@ -31,6 +31,7 @@ from .plans import (
     plan_summary,
     query_plans,
     update_plan,
+    with_unchanged_plan,
     upsert_plan,
 )
 from .query import inventory_age_analysis, inventory_inbound_monitor, inventory_overview, replenishment_plan_sources
@@ -40,6 +41,7 @@ from .regions import region_option, regional_read
 from .settings_service import read_settings, update_settings
 from .warehouse_mapping_service import mapping_payload, update_mapping
 from .uploads import CHUNK_SIZE_BYTES, MAX_FILE_SIZE_BYTES, execute_upload_action, read_chunk, receive_chunk
+from .models import InventoryWriteRequestReceipt
 from .write_requests import claim_write_request, complete_write_request, fail_write_request
 
 
@@ -68,6 +70,9 @@ def _error(error: Exception, fallback: str, *, import_shape: bool = False) -> Js
     if import_shape:
         return _json({"ok": False, "status": "rejected", "message": fallback, "code": "internal_error"}, 500)
     return _json({"error": fallback, "code": "internal_error"}, 500)
+
+
+AI_WRITE_REQUEST_ID_RE = re.compile(r"ai-(?:act|draft)-[A-Za-z0-9._:-]{1,120}")
 
 
 def _principal(request: HttpRequest, roles: set[str], *, require_unrestricted: bool = True) -> Principal:
@@ -473,7 +478,9 @@ def replenishment(request: HttpRequest) -> JsonResponse:
                 if not manual and overview_data["quality"]["recommendationsSuppressed"]:
                     raise InventoryApiError("库存数据质量门禁未通过，已暂停创建精确补货计划", code="conflict", status=409)
                 if overview_data["sync"]["inventoryStale"] and body.get("acknowledgeStale") is not True:
-                    raise InventoryApiError("库存快照已过期，请先同步或明确确认继续", code="conflict", status=409)
+                    raise InventoryApiError(
+                        f"库存快照已过期（快照日期 {overview_data['sync'].get('inventoryAsOf') or '未知'}），"
+                        "请先同步或明确确认继续", code="conflict", status=409)
                 if not overview_data["items"]:
                     raise InventoryApiError("当前库存快照中未找到该货品与仓库", code="not_found", status=404)
                 item = overview_data["items"][0]; suggested = item["suggestedQuantity"]
@@ -494,7 +501,7 @@ def replenishment(request: HttpRequest) -> JsonResponse:
             return _replay_write(request, principal, create)
         patch_allowed = {
             "id", "status", "plannedQuantity",
-            "expectedConsumptionDays", "planType", "department", "buyer", "operatorName",
+            "expectedConsumptionDays", "planType", "department", "buyer", "operatorName", "expected",
         }
         if set(body) - patch_allowed or not isinstance(body.get("id"), str) or body.get("status") not in {"draft", "confirmed", "completed", "cancelled"}:
             raise InventoryApiError("更新备货计划请求无效")
@@ -534,6 +541,8 @@ def replenishment(request: HttpRequest) -> JsonResponse:
             if plan is None:
                 raise InventoryApiError("备货计划不存在", code="not_found", status=404)
             return {"ok": True, "item": plan_payload(plan)}, 200
+        if "expected" in body:
+            return _replay_write(request, principal, lambda: with_unchanged_plan(str(body["id"]), body["expected"], patch))
         return _replay_write(request, principal, patch)
     except Exception as error:
         return _error(error, "备货计划处理失败")
@@ -568,7 +577,9 @@ def replenishment_import(request: HttpRequest) -> JsonResponse:
             if not sources["latestBatchId"]:
                 raise InventoryApiError("当前没有可用于创建备货计划的库存快照", code="conflict", status=409)
             if sources["inventoryStale"] and not acknowledge_stale:
-                raise InventoryApiError("库存快照已过期，请先同步或明确确认继续", code="conflict", status=409)
+                raise InventoryApiError(
+                    f"库存快照已过期（快照日期 {sources.get('inventoryAsOf') or '未知'}），请先同步或明确确认继续",
+                    code="conflict", status=409)
             by_key = sources["itemsByKey"]
             if not isinstance(by_key, dict):
                 raise InventoryApiError("当前库存快照无法生成备货计划", code="service_unavailable", status=503)
@@ -888,6 +899,28 @@ def replenishment_summary_view(request: HttpRequest) -> JsonResponse:
         )
     except Exception as error:
         return _error(error, "09:15 备货汇总计算失败")
+
+
+@require_GET
+def replenishment_write_receipt(request: HttpRequest) -> JsonResponse:
+    """What this writer recorded for AI-confirmed writes; reads only, never re-runs one."""
+    try:
+        _principal(request, {"operator", "admin"})
+        _unknown(request, {"requestId"}, "写请求回执查询")
+        request_ids = request.GET.getlist("requestId")
+        if not 1 <= len(request_ids) <= 50 or not all(AI_WRITE_REQUEST_ID_RE.fullmatch(value) for value in request_ids):
+            raise InventoryApiError("写请求标识无效")
+        rows = InventoryWriteRequestReceipt.objects.filter(request_id__in=request_ids)
+        return _json({"receipts": {
+            row.request_id: {
+                "status": row.status,
+                "responseStatus": row.response_status,
+                "response": row.response_payload if row.status == "completed" else None,
+            }
+            for row in rows
+        }})
+    except Exception as error:
+        return _error(error, "写请求回执查询失败")
 
 
 @require_POST

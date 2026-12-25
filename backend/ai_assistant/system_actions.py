@@ -28,7 +28,8 @@ from django.conf import settings
 from django.utils import timezone
 
 from . import configuration, knowledge_rag, models as m, space
-from .policy import AiError, canonical, current_principal, identifier, text, uid
+from .action_outcomes import is_unknown, mark_unknown
+from .policy import AiError, canonical, current_principal, identifier, mutation, text, uid
 
 logger = logging.getLogger(__name__)
 
@@ -121,7 +122,7 @@ def _signed_get_json(
     except AiError:
         raise
     except urllib.error.HTTPError as err:
-        detail = err.read(2048).decode("utf-8", errors="replace")[:300]
+        detail = _error_reply(err)[0]
         status = 502 if err.code >= 500 else err.code
         raise AiError(f"{service_label}调用失败（HTTP {err.code}）：{detail}", error_code, status) from err
     except Exception as err:
@@ -152,16 +153,27 @@ def _signed_post_json(
             raw = resp.read(16 * 1024 * 1024).decode("utf-8")
             parsed = json.loads(raw) if raw else {}
             if not isinstance(parsed, dict):
-                raise AiError(f"{service_label}返回了非对象响应", error_code, 502)
+                raise mark_unknown(AiError(f"{service_label}返回了非对象响应", error_code, 502))
             return parsed
     except AiError:
         raise
     except urllib.error.HTTPError as err:
-        detail = err.read(2048).decode("utf-8", errors="replace")[:300]
+        detail = _error_reply(err)[0]
         status = 502 if err.code >= 500 else err.code
-        raise AiError(f"{service_label}调用失败（HTTP {err.code}）：{detail}", error_code, status) from err
+        error = AiError(f"{service_label}调用失败（HTTP {err.code}）：{detail}", error_code, status)
+        raise (mark_unknown(error) if err.code >= 500 else error) from err
     except Exception as err:
-        raise AiError(f"无法连接本机{service_label}：{err}", f"{error_code}_unavailable", 503) from err
+        raise _no_reply(err, service_label, error_code, write=True) from err
+
+
+def _no_reply(err: Exception, service_label: str, error_code: str, *, write: bool) -> AiError:
+    """A write that got no reply may still have run; only a refused connection proves it did not."""
+    code = f"{error_code}_unavailable"
+    if isinstance(err, urllib.error.URLError) and isinstance(err.reason, ConnectionRefusedError):
+        return AiError(f"无法连接本机{service_label}（请求未发出）：{err}", code, 503)
+    if not write:
+        return AiError(f"无法连接本机{service_label}：{err}", code, 503)
+    return mark_unknown(AiError(f"本机{service_label}没有正常回应：{err}", code, 503))
 
 
 def _signed_internal_headers(method: str, path: str, query: str, body_bytes: bytes, principal, request_id: str | None = None) -> dict[str, str]:
@@ -315,10 +327,11 @@ def trigger_autoimport(payload: dict[str, Any], principal) -> dict[str, Any]:
             reply = json.loads(resp.read(512 * 1024).decode("utf-8"))
         return {"ok": True, "logicalRunId": logical_run_id, "ruleKey": rule_key or None, "requeueResult": reply}
     except urllib.error.HTTPError as err:
-        detail = err.read(2048).decode("utf-8", errors="replace")[:300]
-        raise AiError(f"重新排队自动导入任务失败（HTTP {err.code}）：{detail}", "autoimport_trigger_failed", 502) from err
+        detail = _error_reply(err)[0]
+        error = AiError(f"重新排队自动导入任务失败（HTTP {err.code}）：{detail}", "autoimport_trigger_failed", 502)
+        raise (mark_unknown(error) if err.code >= 500 else error) from err
     except Exception as err:
-        raise AiError(f"无法连接本机 workflow 写入服务：{err}", "autoimport_trigger_unavailable", 503) from err
+        raise _no_reply(err, "workflow 写入服务", "autoimport_trigger", write=True) from err
 
 
 def run_space_image_generation(payload: dict[str, Any], principal) -> dict[str, Any]:
@@ -405,31 +418,34 @@ def apply_system_config_update(payload: dict[str, Any], principal) -> dict[str, 
     target = str(payload.get("target") or "").strip()
     if target == "dingtalk_colleagues":
         enabled = bool(payload.get("allowAllColleagues"))
-        row = m.AiDingTalkSettings.objects.filter(pk=1).first()
-        if not row:
-            raise AiError("钉钉设置尚未初始化", "not_configured", 409)
-        row.allow_all_colleagues = enabled
-        row.version += 1
-        row.updated_by = principal.email.lower()
-        row.updated_at = timezone.now()
-        row.save(update_fields=["allow_all_colleagues", "version", "updated_by", "updated_at"])
+        # Confirms run outside a transaction; PostgreSQL only accepts these rows inside mutation().
+        with mutation(principal):
+            row = m.AiDingTalkSettings.objects.select_for_update().filter(pk=1).first()
+            if not row:
+                raise AiError("钉钉设置尚未初始化", "not_configured", 409)
+            row.allow_all_colleagues = enabled
+            row.version += 1
+            row.updated_by = principal.email.lower()
+            row.updated_at = timezone.now()
+            row.save(update_fields=["allow_all_colleagues", "version", "updated_by", "updated_at"])
         return {"ok": True, "target": target, "allowAllColleagues": enabled, "version": row.version}
 
     if target == "dingtalk_schedule":
         sched_id = identifier(str(payload.get("scheduleId") or ""), "scheduleId")
         enabled = bool(payload.get("enabled"))
-        sched = m.AiDingTalkSchedule.objects.filter(id=sched_id).first()
-        if not sched:
-            raise AiError("指定的钉钉定时任务不存在", "not_found", 404)
-        sched.enabled = enabled
-        sched.updated_by = principal.email.lower()
-        sched.updated_at = timezone.now()
-        sched.save(update_fields=["enabled", "updated_by", "updated_at"])
+        with mutation(principal):
+            sched = m.AiDingTalkSchedule.objects.select_for_update().filter(id=sched_id).first()
+            if not sched:
+                raise AiError("指定的钉钉定时任务不存在", "not_found", 404)
+            sched.enabled = enabled
+            sched.updated_at = timezone.now()
+            sched.save(update_fields=["enabled", "updated_at"])
         return {"ok": True, "target": target, "scheduleId": sched_id, "name": sched.name, "enabled": enabled}
 
     if target == "default_model":
         model_id = identifier(str(payload.get("modelId") or ""), "modelId")
-        updated = configuration.set_default_model({"id": model_id}, principal)
+        with mutation(principal):
+            updated = configuration.set_default_model({"id": model_id}, principal)
         return {"ok": True, "target": target, "defaultModel": updated.get("name"), "modelId": model_id}
 
     if target in ("replenishment_plan_note", "subdivision_mapping_note"):
@@ -686,7 +702,7 @@ def dispatch_confirmed_domain_action(
             body,
             principal,
             request_id=req_id,
-            timeout=45,
+            timeout=120,
             error_code="inventory_dispatch_failed",
             service_label="库存写入服务",
         )
@@ -725,6 +741,19 @@ def dispatch_confirmed_domain_action(
 
     raise AiError(f"不支持的跨领域确认动作：{action_kind}", "invalid_request", 400)
 
+def _error_reply(err) -> tuple[str, str]:
+    """The service's own sentence and error code. Its JSON is never shown to a person."""
+    raw = err.read(16_384).decode("utf-8", errors="replace").strip()
+    try:
+        body = json.loads(raw)
+    except ValueError:
+        return ("服务没有给出可读的原因" if raw.startswith(("{", "[")) else raw[:300]), ""
+    if not isinstance(body, dict):
+        return "服务没有给出可读的原因", ""
+    found = body.get("error") or body.get("message")
+    return (found[:300] if isinstance(found, str) else "服务没有给出可读的原因"), str(body.get("code") or "")
+
+
 def _signed_request_json(
     method: str,
     base_url: str,
@@ -738,6 +767,7 @@ def _signed_request_json(
     error_code: str = "domain_action_failed",
     service_label: str = "领域服务",
 ) -> dict[str, Any]:
+    writes = method.upper() != "GET"
     body_bytes = canonical(payload).encode("utf-8") if payload is not None else b""
     headers = _signed_internal_headers(method, path, query, body_bytes, principal, request_id=request_id)
     full_url = f"{base_url}{path}?{query}" if query else f"{base_url}{path}"
@@ -752,23 +782,19 @@ def _signed_request_json(
             raw = resp.read(4 * 1024 * 1024).decode("utf-8")
             parsed = json.loads(raw) if raw else {}
             if not isinstance(parsed, dict):
-                raise AiError(f"{service_label}返回了非对象响应", error_code, 502)
+                error = AiError(f"{service_label}返回了非对象响应", error_code, 502)
+                raise mark_unknown(error) if writes else error
             return parsed
     except AiError:
         raise
     except urllib.error.HTTPError as err:
-        raw_err = err.read(4096).decode("utf-8", errors="replace")
-        detail = raw_err[:300]
-        try:
-            err_obj = json.loads(raw_err)
-            if isinstance(err_obj, dict) and err_obj.get("error"):
-                detail = str(err_obj["error"])[:300]
-        except ValueError:
-            pass
+        detail, writer_code = _error_reply(err)
         status = 502 if err.code >= 500 else err.code
-        raise AiError(f"{service_label}调用失败（HTTP {err.code}）：{detail}", error_code, status) from err
+        error = AiError(f"{service_label}调用失败（HTTP {err.code}）：{detail}", error_code, status)
+        error.writer_code = writer_code
+        raise (mark_unknown(error) if writes and err.code >= 500 else error) from err
     except Exception as err:
-        raise AiError(f"无法连接本机{service_label}：{err}", f"{error_code}_unavailable", 503) from err
+        raise _no_reply(err, service_label, error_code, write=writes) from err
 
 
 def _sub_request_id(base_req_id: str | None, suffix: str) -> str:
@@ -777,11 +803,135 @@ def _sub_request_id(base_req_id: str | None, suffix: str) -> str:
     return uid("ai-fa")
 
 
+def _name_failures(failures: list[dict[str, Any]], pins: dict[str, Any]) -> None:
+    """A plan id tells the person nothing; use the code and name the card showed."""
+    for item in failures:
+        name = pins.get("names", {}).get(item.get("planId"))
+        if name:
+            item["name"] = name
+
+
+def _each_plan(plan_ids: list[str], call, *, keep_going: bool = False) -> list[dict[str, Any]]:
+    """Run one write per plan and return what did not succeed; raises when nothing did.
+
+    keep_going is for writes that are safe to repeat (DingTalk sync finds its own row by the
+    plan marker): an unknown result then does not stop the remaining plans.
+    """
+    failures: list[dict[str, Any]] = []
+    last: AiError | None = None
+    for index, plan_id in enumerate(plan_ids):
+        try:
+            call(index, plan_id)
+        except AiError as error:
+            unknown = is_unknown(error)
+            if unknown and not keep_going:
+                done = index - len(failures)
+                raise mark_unknown(AiError(
+                    f"第 {index + 1}/{len(plan_ids)} 条结果不确定（此前成功 {done} 条，其后未执行）：{error}",
+                    error.code, error.status,
+                )) from error
+            last = error
+            failures.append({
+                "planId": plan_id, "ok": False, "outcome": "unknown" if unknown else "failed", "error": str(error),
+            })
+    if last is not None and len(failures) == len(plan_ids):
+        unsure = sum(1 for item in failures if item["outcome"] == "unknown")
+        if keep_going and unsure:
+            raise mark_unknown(AiError(
+                f"{len(plan_ids)} 条都没有确认成功（失败 {len(plan_ids) - unsure} 条，不确定 {unsure} 条）：{last}",
+                last.code, last.status,
+            )) from last
+        raise last
+    return failures
+
+
+def _inspection(value: object, default: bool) -> bool:
+    if value is None:
+        return default
+    if not isinstance(value, bool):
+        raise AiError("requiresInspection 必须是布尔值", "invalid_request", 400)
+    return value
+
+
+def batch_plan_rows(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    """The exact rows a batch creation writes; the DingTalk summary is written from them too."""
+    raw_items = payload.get("items")
+    if not isinstance(raw_items, list) or not 1 <= len(raw_items) <= 200:
+        raise AiError("批量新建备货计划必须提供 1–200 条 items 明细", "invalid_request", 400)
+    default_warehouse = text(str(payload.get("warehouse") or ""), "warehouse", 100, empty=True)
+    default_buyer = text(str(payload.get("buyer") or ""), "buyer", 200, empty=True)
+    default_operator = text(str(payload.get("operatorName") or ""), "operatorName", 200, empty=True)
+    default_department = text(str(payload.get("department") or ""), "department", 200, empty=True)
+    default_plan_type = text(str(payload.get("planType") or "常规"), "planType", 100, empty=True)
+    default_order_date = str(payload.get("orderDate") or "").strip() or None
+    default_arrival_date = str(payload.get("expectedArrivalDate") or "").strip() or None
+    default_status = str(payload.get("status") or "confirmed").strip()
+    if default_status not in {"draft", "confirmed"}:
+        raise AiError("备货计划状态只能是 draft 或 confirmed", "invalid_request", 400)
+    default_inspection = _inspection(payload.get("requiresInspection"), False)
+    default_notes = text(str(payload.get("notes") or ""), "notes", 1000, empty=True)
+
+    rows: list[dict[str, Any]] = []
+    for idx, item in enumerate(raw_items, start=1):
+        if not isinstance(item, dict):
+            raise AiError(f"第 {idx} 条备货明细格式无效", "invalid_request", 400)
+        code = text(str(item.get("productCode") or ""), f"items[{idx}].productCode", 100)
+        wh = text(str(item.get("warehouse") or default_warehouse), f"items[{idx}].warehouse", 100)
+        qty = item.get("plannedQuantity")
+        if isinstance(qty, bool) or not isinstance(qty, int) or not 1 <= qty <= 10_000_000:
+            raise AiError(f"第 {idx} 条（{code}）计划数量必须是 1–10,000,000 的整数", "invalid_request", 400)
+        row_status = str(item.get("status") or default_status).strip()
+        if row_status not in {"draft", "confirmed"}:
+            raise AiError(f"第 {idx} 条状态必须是 draft 或 confirmed", "invalid_request", 400)
+        days = item.get("expectedConsumptionDays")
+        rows.append({
+            "productCode": code,
+            "warehouse": wh,
+            "plannedQuantity": qty,
+            "buyer": text(str(item.get("buyer") if item.get("buyer") is not None else default_buyer), "buyer", 200, empty=True),
+            "operatorName": text(str(item.get("operatorName") if item.get("operatorName") is not None else default_operator), "operatorName", 200, empty=True),
+            "department": text(str(item.get("department") if item.get("department") is not None else default_department), "department", 200, empty=True),
+            "planType": text(str(item.get("planType") if item.get("planType") is not None else default_plan_type), "planType", 100, empty=True),
+            "orderDate": str(item.get("orderDate") or default_order_date or "").strip() or None,
+            "expectedArrivalDate": str(item.get("expectedArrivalDate") or default_arrival_date or "").strip() or None,
+            "expectedConsumptionDays": days if days is not None else payload.get("expectedConsumptionDays"),
+            "status": row_status,
+            "requiresInspection": _inspection(item.get("requiresInspection"), default_inspection),
+            "notes": text(str(item.get("notes") if item.get("notes") is not None else default_notes), "notes", 1000, empty=True),
+        })
+    return rows
+
+
+def single_plan_body(payload: dict[str, Any]) -> dict[str, Any]:
+    """The exact request a single creation sends."""
+    warehouse = text(str(payload.get("warehouse") or ""), "warehouse", 100)
+    product_code = text(str(payload.get("productCode") or ""), "productCode", 100)
+    qty = payload.get("plannedQuantity")
+    if isinstance(qty, bool) or not isinstance(qty, int) or not 1 <= qty <= 10_000_000:
+        raise AiError("plannedQuantity 必须是 1–10,000,000 的整数", "invalid_request", 400)
+    status = str(payload.get("status") or "confirmed")
+    if status not in {"draft", "confirmed"}:
+        raise AiError("新建备货计划状态只能是 draft 或 confirmed", "invalid_request", 400)
+    body: dict[str, Any] = {
+        "key": f"{warehouse}\x1f{product_code}",
+        "plannedQuantity": qty,
+        "manual": True,
+        "acknowledgeStale": payload.get("acknowledgeStale") is True,
+        "status": status,
+        "requiresInspection": _inspection(payload.get("requiresInspection"), False),
+    }
+    for key in ("buyer", "operatorName", "department", "planType", "orderDate", "expectedArrivalDate", "expectedConsumptionDays", "notes"):
+        if payload.get(key) is not None and payload.get(key) != "":
+            body[key] = payload[key]
+    return body
+
+
 def execute_inventory_plan_action(
     payload: dict[str, Any],
     principal,
     *,
     request_id: str | None = None,
+    pins: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Execute non-underlying-fact inventory planning & Guangdong monitor config actions via inventory writer (8052).
 
@@ -789,55 +939,26 @@ def execute_inventory_plan_action(
     """
     _require_l1_admin(principal)
     sub_action = str(payload.get("subAction") or "").strip()
+    # ``pins``: what a confirmation read just before this write. The write only lands on that state.
+    pins = pins or {}
+
+    def pinned(changed_code: str, *args, **kwargs) -> dict[str, Any]:
+        """``changed_code`` is how this writer says the state moved; other refusals keep their reason."""
+        try:
+            return _signed_request_json(*args, **kwargs)
+        except AiError as error:
+            if pins and getattr(error, "writer_code", "") == changed_code:
+                # One item of a batch: the others may well have run.
+                raise AiError("内容刚被改过，请重新下指令。这一项没有执行。", "conflict", 409) from error
+            raise
 
     if sub_action == "batch_create_plans":
-        raw_items = payload.get("items")
-        if not isinstance(raw_items, list) or not 1 <= len(raw_items) <= 200:
-            raise AiError("批量新建备货计划必须提供 1–200 条 items 明细", "invalid_request", 400)
-        default_warehouse = text(str(payload.get("warehouse") or ""), "warehouse", 100, empty=True)
-        default_buyer = text(str(payload.get("buyer") or ""), "buyer", 200, empty=True)
-        default_operator = text(str(payload.get("operatorName") or ""), "operatorName", 200, empty=True)
-        default_department = text(str(payload.get("department") or ""), "department", 200, empty=True)
-        default_plan_type = text(str(payload.get("planType") or "常规"), "planType", 100, empty=True)
-        default_order_date = str(payload.get("orderDate") or "").strip() or None
-        default_arrival_date = str(payload.get("expectedArrivalDate") or "").strip() or None
-        default_status = str(payload.get("status") or "confirmed").strip()
-        if default_status not in {"draft", "confirmed"}:
-            raise AiError("备货计划状态只能是 draft 或 confirmed", "invalid_request", 400)
-        default_inspection = bool(payload.get("requiresInspection", False))
-        default_notes = text(str(payload.get("notes") or ""), "notes", 1000, empty=True)
-        acknowledge_stale = bool(payload.get("acknowledgeStale", True))
-
-        rows: list[dict[str, Any]] = []
-        total_qty = 0
-        for idx, item in enumerate(raw_items, start=1):
-            if not isinstance(item, dict):
-                raise AiError(f"第 {idx} 条备货明细格式无效", "invalid_request", 400)
-            code = text(str(item.get("productCode") or ""), f"items[{idx}].productCode", 100)
-            wh = text(str(item.get("warehouse") or default_warehouse), f"items[{idx}].warehouse", 100)
-            qty = item.get("plannedQuantity")
-            if isinstance(qty, bool) or not isinstance(qty, int) or not 1 <= qty <= 10_000_000:
-                raise AiError(f"第 {idx} 条（{code}）计划数量必须是 1–10,000,000 的整数", "invalid_request", 400)
-            row_status = str(item.get("status") or default_status).strip()
-            if row_status not in {"draft", "confirmed"}:
-                raise AiError(f"第 {idx} 条状态必须是 draft 或 confirmed", "invalid_request", 400)
-            row: dict[str, Any] = {
-                "productCode": code,
-                "warehouse": wh,
-                "plannedQuantity": qty,
-                "buyer": text(str(item.get("buyer") if item.get("buyer") is not None else default_buyer), "buyer", 200, empty=True),
-                "operatorName": text(str(item.get("operatorName") if item.get("operatorName") is not None else default_operator), "operatorName", 200, empty=True),
-                "department": text(str(item.get("department") if item.get("department") is not None else default_department), "department", 200, empty=True),
-                "planType": text(str(item.get("planType") if item.get("planType") is not None else default_plan_type), "planType", 100, empty=True),
-                "orderDate": str(item.get("orderDate") or default_order_date or "").strip() or None,
-                "expectedArrivalDate": str(item.get("expectedArrivalDate") or default_arrival_date or "").strip() or None,
-                "expectedConsumptionDays": item.get("expectedConsumptionDays"),
-                "status": row_status,
-                "requiresInspection": bool(item.get("requiresInspection", default_inspection)),
-                "notes": text(str(item.get("notes") if item.get("notes") is not None else default_notes), "notes", 1000, empty=True),
-            }
-            rows.append(row)
-            total_qty += qty
+        rows = batch_plan_rows(payload)
+        total_qty = sum(row["plannedQuantity"] for row in rows)
+        default_warehouse = str(payload.get("warehouse") or "").strip()
+        default_buyer = str(payload.get("buyer") or "").strip()
+        # Stale stock stops the plan unless the user asked to go on with it.
+        acknowledge_stale = payload.get("acknowledgeStale") is True
 
         file_sha = hashlib.sha256(canonical(rows).encode("utf-8")).hexdigest()
         res = _signed_request_json(
@@ -847,7 +968,7 @@ def execute_inventory_plan_action(
             principal,
             payload={"rows": rows, "acknowledgeStale": acknowledge_stale, "fileSha256": file_sha},
             request_id=_sub_request_id(request_id, "inv-batch"),
-            timeout=25,
+            timeout=60,
             error_code="inventory_plan_batch_failed",
             service_label="库存写入服务",
         )
@@ -882,22 +1003,7 @@ def execute_inventory_plan_action(
         }
 
     if sub_action == "create_single_plan":
-        warehouse = text(str(payload.get("warehouse") or ""), "warehouse", 100)
-        product_code = text(str(payload.get("productCode") or ""), "productCode", 100)
-        qty = payload.get("plannedQuantity")
-        if isinstance(qty, bool) or not isinstance(qty, int) or not 1 <= qty <= 10_000_000:
-            raise AiError("plannedQuantity 必须是 1–10,000,000 的整数", "invalid_request", 400)
-        body: dict[str, Any] = {
-            "key": f"{warehouse}\x1f{product_code}",
-            "plannedQuantity": qty,
-            "manual": True,
-            "acknowledgeStale": bool(payload.get("acknowledgeStale", True)),
-            "status": str(payload.get("status") or "confirmed"),
-            "requiresInspection": bool(payload.get("requiresInspection", False)),
-        }
-        for key in ("buyer", "operatorName", "department", "planType", "orderDate", "expectedArrivalDate", "expectedConsumptionDays", "notes"):
-            if payload.get(key) is not None and payload.get(key) != "":
-                body[key] = payload[key]
+        body = single_plan_body(payload)
         res = _signed_request_json(
             "POST",
             _inventory_writer_base(),
@@ -929,11 +1035,15 @@ def execute_inventory_plan_action(
         else:
             raise AiError("请提供 planId 或 1–50 个 planIds", "invalid_request", 400)
         updated: list[dict[str, Any]] = []
-        for idx, pid in enumerate(plan_ids):
+
+        def patch_plan(idx: int, pid: str) -> None:
             patch_body: dict[str, Any] = {"id": pid, "status": status}
             if payload.get("plannedQuantity") is not None and len(plan_ids) == 1:
                 patch_body["plannedQuantity"] = payload["plannedQuantity"]
-            res = _signed_request_json(
+            if pid in pins.get("plans", {}):
+                patch_body["expected"] = pins["plans"][pid]
+            res = pinned(
+                "plan_changed",
                 "PATCH",
                 _inventory_writer_base(),
                 "/api/inventory/replenishment",
@@ -945,12 +1055,16 @@ def execute_inventory_plan_action(
             )
             if isinstance(res.get("item"), dict):
                 updated.append(res["item"])
+
+        failures = _each_plan(plan_ids, patch_plan)
+        _name_failures(failures, pins)
         return {
-            "ok": True,
+            "ok": not failures,
             "subAction": sub_action,
             "updatedCount": len(updated),
             "status": status,
             "planIds": [str(it.get("id")) for it in updated if it.get("id")],
+            "failures": failures,
             "objectUrl": "/?module=inventory&view=plan",
         }
 
@@ -962,8 +1076,9 @@ def execute_inventory_plan_action(
             plan_ids = [text(str(x), "planId", 128) for x in payload["planIds"]]
         else:
             raise AiError("同步钉钉备货计划请提供 planId 或 1–20 个 planIds", "invalid_request", 400)
-        results = []
-        for idx, pid in enumerate(plan_ids):
+        results: list[dict[str, Any]] = []
+
+        def sync_plan(idx: int, pid: str) -> None:
             res = _signed_request_json(
                 "POST",
                 _inventory_writer_base(),
@@ -971,11 +1086,21 @@ def execute_inventory_plan_action(
                 principal,
                 payload={"id": pid},
                 request_id=_sub_request_id(request_id, f"inv-dt-{idx}"),
+                timeout=120,
                 error_code="inventory_dingtalk_sync_failed",
                 service_label="库存写入服务",
             )
             results.append({"planId": pid, "result": res})
-        return {"ok": True, "subAction": sub_action, "syncedCount": len(results), "results": results}
+
+        failures = _each_plan(plan_ids, sync_plan, keep_going=True)
+        _name_failures(failures, pins)
+        return {
+            "ok": not failures,
+            "subAction": sub_action,
+            "syncedCount": len(results),
+            "results": results,
+            "failures": failures,
+        }
 
     if sub_action == "notify_replenishment_group":
         raw_ids = payload.get("planIds")
@@ -997,6 +1122,13 @@ def execute_inventory_plan_action(
         token = str(preview_res.get("previewToken") or "").strip()
         if not token:
             raise AiError("备货群消息预览未返回 previewToken，无法发送", "inventory_group_preview_failed", 502)
+        for pid, approved in pins.get("plans", {}).items():
+            current = _signed_get_json(
+                _inventory_reader_base(), "/api/inventory/replenishment", urlencode({"id": pid}), principal,
+                timeout=8, error_code="inventory_plan_read_failed", service_label="库存读取服务",
+            ).get("item") or {}
+            if any(current.get(key) != value for key, value in approved.items()):
+                raise AiError("内容刚被改过，请重新下指令。本次没有执行。", "conflict", 409)
         send_res = _signed_request_json(
             "POST",
             _inventory_writer_base(),
@@ -1004,6 +1136,7 @@ def execute_inventory_plan_action(
             principal,
             payload={"action": "send", "planIds": plan_ids, "targetGroupName": group_name, "robotName": robot_name, "previewToken": token},
             request_id=_sub_request_id(request_id, "inv-grp-send"),
+            timeout=120,
             error_code="inventory_group_send_failed",
             service_label="库存写入服务",
         )
@@ -1020,7 +1153,7 @@ def execute_inventory_plan_action(
         )
         body = {
             "action": "item",
-            "version": watch.get("version"),
+            "version": pins.get("version", watch.get("version")),
             "productCode": text(str(payload.get("productCode") or ""), "productCode", 200),
             "leadDays": payload.get("leadDays"),
             "bufferDays": payload.get("bufferDays"),
@@ -1030,7 +1163,8 @@ def execute_inventory_plan_action(
             "riskReason": text(str(payload.get("riskReason") or ""), "riskReason", 1000, empty=True),
             "source": "AI全程授权维护",
         }
-        res = _signed_request_json(
+        res = pinned(
+            "version_conflict",
             "PATCH",
             _inventory_writer_base(),
             "/api/inventory/guangdong-monitor/items",
@@ -1053,13 +1187,14 @@ def execute_inventory_plan_action(
         )
         body = {
             "action": "supplier",
-            "version": watch.get("version"),
+            "version": pins.get("version", watch.get("version")),
             "supplier": text(str(payload.get("supplier") or ""), "supplier", 512),
             "leadDays": payload.get("leadDays"),
             "bufferDays": payload.get("bufferDays", 7),
             "source": "AI全程授权维护",
         }
-        res = _signed_request_json(
+        res = pinned(
+            "version_conflict",
             "PATCH",
             _inventory_writer_base(),
             "/api/inventory/guangdong-monitor/suppliers",
@@ -1082,11 +1217,12 @@ def execute_inventory_plan_action(
         )
         body = {
             "action": "category_rules",
-            "version": cur.get("version"),
+            "version": pins.get("version", cur.get("version")),
             "supplementCategories": payload.get("supplementCategories") or [],
             "source": "AI全程授权维护",
         }
-        res = _signed_request_json(
+        res = pinned(
+            "version_conflict",
             "PATCH",
             _inventory_writer_base(),
             "/api/inventory/guangdong-monitor/category-rules",
@@ -1113,7 +1249,8 @@ def execute_inventory_plan_action(
         )
         if not preview.get("valid"):
             raise AiError("广东仓监控清单预校验未通过，请检查货品编码与格式", "invalid_request", 400)
-        res = _signed_request_json(
+        res = pinned(
+            "version_conflict",
             "POST",
             _inventory_writer_base(),
             "/api/inventory/guangdong-monitor/import",
@@ -1121,7 +1258,7 @@ def execute_inventory_plan_action(
             payload={
                 "action": "import",
                 "rows": raw_rows,
-                "version": preview.get("version"),
+                "version": pins.get("version", preview.get("version")),
                 "contentHash": preview.get("contentHash"),
                 "source": "AI全程授权维护",
             },

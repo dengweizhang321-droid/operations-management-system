@@ -51,6 +51,7 @@ write_patterns = [
     path("replenishment/summary", views.replenishment_summary_view, name="inventory-replenishment-summary-write"),
     path("replenishment/arrivals", arrival_views.endpoint, name="inventory-replenishment-arrivals-write"),
     path("replenishment/dispatch-confirm", views.replenishment_dispatch_confirm, name="inventory-replenishment-dispatch-confirm"),
+    path("replenishment/write-receipt", views.replenishment_write_receipt, name="inventory-replenishment-write-receipt"),
     path("replenishment/import", views.replenishment_import, name="inventory-replenishment-import"),
     path("replenishment/dingtalk", views.replenishment_dingtalk, name="inventory-replenishment-dingtalk"),
     path("replenishment/dingtalk/group", views.replenishment_dingtalk_group, name="inventory-replenishment-dingtalk-group"),

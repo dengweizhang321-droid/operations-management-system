@@ -240,6 +240,21 @@ def get_plan(plan_id: str) -> ReplenishmentPlanItem | None:
     return ReplenishmentPlanItem.objects.filter(id=plan_id).first()
 
 
+def with_unchanged_plan(plan_id: str, expected: object, write):
+    """Run a write only while the plan is still what the caller last read, holding its lock."""
+    if not isinstance(expected, dict) or set(expected) != {"status", "plannedQuantity"}:
+        raise InventoryApiError("更新备货计划请求无效")
+    with transaction.atomic():
+        lock_active_authority()
+        if ReplenishmentPlanItem.objects.filter(id=plan_id, warehouse="广东仓").exists():
+            lock_stock_scope()
+        plan = ReplenishmentPlanItem.objects.select_for_update().filter(id=plan_id).first()
+        if plan is None or {"status": plan.status, "plannedQuantity": int(plan.planned_quantity)} != expected:
+            # Its own code: callers must not confuse this with other 409s of the same write.
+            raise InventoryApiError("备货计划刚被改过", code="plan_changed", status=409)
+        return write()
+
+
 def _upsert_plan_locked(data: dict[str, object], actor_email: str) -> ReplenishmentPlanItem:
     requested_status = str(data.get("status") or "draft")
     if requested_status not in {"draft", "confirmed"}:
@@ -912,7 +927,7 @@ def commit_confirmed_dispatch_plans(
         raise InventoryApiError("备货汇总摘要 SHA-256 不匹配，已拒绝提交", code="digest_mismatch", status=409)
 
     if not skip_freshness:
-        freshness = verify_three_warehouse_snapshots_fresh(as_of)
+        freshness = verify_three_warehouse_snapshots_fresh()  # against today, not the date the caller names
         if not freshness["fresh"]:
             stale = ", ".join(str(name) for name in freshness["staleWarehouses"])
             raise InventoryApiError(
@@ -1200,11 +1215,25 @@ def commit_confirmed_dispatch_plans(
             gateway=sync_gateway,
         )
 
+    # The buyer looks each plan up in the DingTalk sheet: announce only those that got there.
+    unsynced_ids = [str(item.get("planId")) for item in sync_results if item.get("ok") is False]
+    notify_ids = [plan_id for plan_id in committed_ids if plan_id not in unsynced_ids]
     group_result: dict[str, object] | None = None
-    if notify_group and committed_ids:
+    if notify_group and committed_ids and not notify_ids:
+        group_result = {
+            "ok": False,
+            "status": "failed",
+            "error": "钉钉表全部同步失败，群通知没有发出",
+            "planIds": [],
+            "planCount": 0,
+            "targetGroupName": target_group,
+            "robotName": robot_name,
+            "buyerNames": [],
+        }
+    elif notify_group and notify_ids:
         chunks = [
-            committed_ids[offset : offset + MAX_PLAN_COUNT]
-            for offset in range(0, len(committed_ids), MAX_PLAN_COUNT)
+            notify_ids[offset : offset + MAX_PLAN_COUNT]
+            for offset in range(0, len(notify_ids), MAX_PLAN_COUNT)
         ]
         if len(chunks) == 1:
             group_result = dispatch_buyer_notification(
@@ -1236,8 +1265,8 @@ def commit_confirmed_dispatch_plans(
                 "dryRun": False,
                 "chunked": True,
                 "chunkCount": total_chunks,
-                "planIds": committed_ids,
-                "planCount": len(committed_ids),
+                "planIds": notify_ids,
+                "planCount": len(notify_ids),
                 "targetGroupName": target_group,
                 "robotName": robot_name,
                 "buyerNames": sorted(
@@ -1253,6 +1282,9 @@ def commit_confirmed_dispatch_plans(
                 ),
                 "chunks": chunk_results,
             }
+    if group_result is not None and unsynced_ids:
+        group_result["unnotifiedPlanIds"] = unsynced_ids
+        group_result["unnotifiedNote"] = f"{len(unsynced_ids)} 条计划钉钉表同步失败，没有列入群通知"
 
     return {
         "ok": True,
