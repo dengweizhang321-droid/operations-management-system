@@ -10,12 +10,14 @@ from django.utils import timezone
 
 from inventory import arrival_rules as rules
 from inventory import arrivals
+from inventory import plan_evidence
 from inventory.errors import InventoryApiError
 from inventory.import_service import _stored_content, import_inventory_payload
-from inventory.models import (InventoryArrivalSegment, InventoryArrivalState, InventoryImportBatch,
-                              InventoryStockLine, InventoryWriteAuthority, PlanArrivalAllocation,
-                              PlanArrivalOverride, ReplenishmentPlanItem)
-from inventory.plans import update_plan
+from inventory.models import (GuangdongSupplierCycle, InventoryArrivalSegment, InventoryArrivalState,
+                              InventoryImportBatch, InventoryStockLine, InventoryWriteAuthority,
+                              PlanArrivalAllocation, PlanArrivalBaseline, PlanArrivalOverride,
+                              ReplenishmentPlanItem)
+from inventory.plans import update_plan, upsert_plan
 from inventory.revisions import revision_value
 from inventory.tests.test_imports import stock_payload, stock_row
 from inventory.warehouse_mapping import classify_warehouse
@@ -240,6 +242,47 @@ class ArrivalFlowTests(TestCase):
         batch.save(update_fields=["totals_json", "content_hash"])
         self.assertEqual(self.publish(-9, 5, stockInQuantity=2)["status"], "imported")
         self.assertEqual(_stored_content(batch), (rows_count, batch.content_hash))
+
+    def draft(self, actor, **values):
+        data = {"sourceBatchId": "test", "warehouse": "广东仓", "productCode": "P", "productName": "Test",
+                "supplier": "甲厂", "suggestedQuantity": 5, "plannedQuantity": 5, "reason": "补货",
+                "orderDate": self.at(-10).isoformat(), **values}
+        return upsert_plan(data, actor)
+
+    def test_who_created_edited_confirmed_and_cancelled_a_plan_is_kept(self):
+        self.publish(-10, 0)
+        GuangdongSupplierCycle.objects.create(supplier="甲厂", lead_days=60, updated_by="x")
+        plan = self.draft("first@example.invalid")
+        self.assertEqual(self.draft("second@example.invalid", plannedQuantity=8).id, plan.id)
+        self.draft("second@example.invalid", plannedQuantity=8)
+        update_plan(plan.id, "confirmed", None, actor_email="boss@example.invalid")
+        update_plan(plan.id, "cancelled", None, actor_email="buyer@example.invalid")
+        plan.refresh_from_db()
+        self.assertEqual(plan.created_by, "first@example.invalid")
+        entries = plan_evidence.timeline(plan.id)
+        self.assertEqual([(item["action"], item["actor"]) for item in entries], [
+            ("cancelled", "buyer@example.invalid"), ("confirmed", "boss@example.invalid"),
+            ("edited", "second@example.invalid"), ("created", "first@example.invalid")])
+        self.assertEqual(entries[2]["detail"]["plannedQuantity"], [5, 8])
+        self.assertIsNone(entries[0]["receivedQuantity"])
+        baseline = PlanArrivalBaseline.objects.get(plan_id=plan.id)
+        self.assertEqual((baseline.lead_days, baseline.lead_source, baseline.due_date, baseline.due_source,
+                          baseline.grace_until),
+                         (60, "supplier", self.at(50), "cycle", self.at(80)))
+
+    def test_cancel_records_what_had_arrived_and_the_due_date_never_moves(self):
+        self.publish(-10, 0)
+        self.publish(-9, 4)
+        self.ship(-1, 1, code="OTHER")
+        plan = self.draft("a@example.invalid", supplier="乙厂", plannedQuantity=10, status="confirmed")
+        baseline = PlanArrivalBaseline.objects.get(plan_id=plan.id)
+        self.assertEqual((baseline.lead_days, baseline.due_date, baseline.grace_until),
+                         (None, None, self.at(50)))
+        GuangdongSupplierCycle.objects.create(supplier="乙厂", lead_days=30, updated_by="x")
+        arrivals.recalculate(OPERATOR, start=True)
+        self.assertEqual(PlanArrivalBaseline.objects.get(plan_id=plan.id).grace_until, self.at(50))
+        update_plan(plan.id, "cancelled", None, actor_email="b@example.invalid")
+        self.assertEqual(plan_evidence.timeline(plan.id)[0]["receivedQuantity"], 4)
 
     def test_endpoint_checks_role_and_fields(self):
         self.plan("A", -10, 10)

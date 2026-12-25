@@ -524,7 +524,9 @@ def replenishment(request: HttpRequest) -> JsonResponse:
                 days = round(float(days), 1)
             draft_fields["expectedConsumptionDays"] = days
         def patch() -> tuple[dict[str, object], int]:
-            plan = update_plan(str(body["id"]), str(body["status"]), quantity, draft_fields or None)
+            plan = update_plan(
+                str(body["id"]), str(body["status"]), quantity, draft_fields or None,
+                actor_email=principal.email)
             if plan is None:
                 raise InventoryApiError("备货计划不存在", code="not_found", status=404)
             return {"ok": True, "item": plan_payload(plan)}, 200

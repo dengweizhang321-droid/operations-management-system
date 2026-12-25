@@ -29,6 +29,7 @@ from .models import (
     InventoryStockLine,
     ReplenishmentPlanItem,
 )
+from .plan_evidence import changes, ensure_baseline, field_values, record_event
 from .revisions import bump_revision, revision_value
 from .replenishment_health import lock_stock_scope, start_cycle
 from .tmall_warehouse_models import TmallWarehouseBatch
@@ -269,6 +270,8 @@ def _upsert_plan_locked(data: dict[str, object], actor_email: str) -> Replenishm
         "notes": str(data.get("notes") or ""),
         "created_by": actor_email[:320],
     }
+    from .arrivals import is_tracked
+
     try:
         plan = (
             ReplenishmentPlanItem.objects.select_for_update().filter(**lookup).first()
@@ -283,12 +286,26 @@ def _upsert_plan_locked(data: dict[str, object], actor_email: str) -> Replenishm
             )
             start_cycle(plan)
             plan.save(update_fields=["guangdong_health"])
+            plan.refresh_from_db()
+            record_event(
+                plan.id, "created", actor_email, to_status=plan.status, planned_after=plan.planned_quantity)
         else:
             previous_quantity = plan.planned_quantity
+            before = field_values(plan)
+            # 建单人只记第一次；之后是谁改的看留痕。
+            defaults.pop("created_by")
             for field, value in defaults.items():
                 setattr(plan, field, value)
             start_cycle(plan, previous_quantity)
             plan.save()
+            plan.refresh_from_db()
+            changed = changes(before, field_values(plan))
+            if changed:
+                record_event(
+                    plan.id, "edited", actor_email, from_status=plan.status, to_status=plan.status,
+                    planned_before=previous_quantity, planned_after=plan.planned_quantity, detail=changed)
+        if plan.status == "confirmed" and is_tracked(plan.warehouse):
+            ensure_baseline([plan])
         return plan
     except IntegrityError as error:
         raise InventoryApiError("备货草稿已被其他请求更新", code="conflict", status=409) from error
@@ -334,6 +351,8 @@ def update_plan(
     status: str,
     planned_quantity: int | None,
     draft_fields: dict[str, object] | None = None,
+    *,
+    actor_email: str = "",
 ) -> ReplenishmentPlanItem | None:
     if status not in STATUSES:
         raise InventoryApiError("备货计划状态无效")
@@ -345,12 +364,26 @@ def update_plan(
         plan = ReplenishmentPlanItem.objects.select_for_update().filter(id=plan_id).first()
         if plan is None:
             return None
-        if status == "completed" and plan.status == "confirmed":
-            from .arrivals import is_tracked, record_button_close
+        from .arrivals import is_tracked, received_now, record_button_close
 
-            if is_tracked(plan.warehouse):
-                record_button_close(plan)
+        previous_status, previous_quantity = plan.status, plan.planned_quantity
+        before = field_values(plan)
+        # 取消后分摊会被重算清掉，已到数要在改状态之前记下。
+        received = (
+            received_now(plan)
+            if previous_status == "confirmed" and status in {"completed", "cancelled"} else None
+        )
+        if status == "completed" and previous_status == "confirmed" and is_tracked(plan.warehouse):
+            record_button_close(plan)
         _apply_plan_update_locked(plan, status, planned_quantity, fields)
+        changed = changes(before, field_values(plan))
+        if status != previous_status or changed:
+            record_event(
+                plan.id, "edited" if status == previous_status else status, actor_email,
+                from_status=previous_status, to_status=status, planned_before=previous_quantity,
+                planned_after=plan.planned_quantity, received_quantity=received, detail=changed)
+        if status == "confirmed" and previous_status != "confirmed" and is_tracked(plan.warehouse):
+            ensure_baseline([plan])
         return plan
 
 

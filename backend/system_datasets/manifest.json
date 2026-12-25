@@ -18406,6 +18406,16 @@
           "column": "quantity",
           "unit": null
         },
+        "basis": {
+          "type": "CharField",
+          "column": "basis",
+          "unit": null
+        },
+        "uncertain": {
+          "type": "BooleanField",
+          "column": "uncertain",
+          "unit": null
+        },
         "computed_at": {
           "type": "DateTimeField",
           "column": "computed_at",
@@ -18571,6 +18581,142 @@
       "excludedFields": {},
       "keys": [
         "id"
+      ],
+      "owner": null,
+      "roles": [
+        "admin"
+      ],
+      "scopePolicy": "unscoped_only"
+    },
+    {
+      "id": "rows_replenishment_plan_events",
+      "domain": "inventory",
+      "model": "PlanEvent",
+      "table": "replenishment_plan_events",
+      "title": "replenishment_plan_events",
+      "fields": {
+        "id": {
+          "type": "BigAutoField",
+          "column": "id",
+          "unit": null
+        },
+        "plan_id": {
+          "type": "CharField",
+          "column": "plan_id",
+          "unit": null
+        },
+        "action": {
+          "type": "CharField",
+          "column": "action",
+          "unit": null
+        },
+        "actor": {
+          "type": "CharField",
+          "column": "actor",
+          "unit": null
+        },
+        "from_status": {
+          "type": "CharField",
+          "column": "from_status",
+          "unit": null
+        },
+        "to_status": {
+          "type": "CharField",
+          "column": "to_status",
+          "unit": null
+        },
+        "planned_before": {
+          "type": "BigIntegerField",
+          "column": "planned_before",
+          "unit": null
+        },
+        "planned_after": {
+          "type": "BigIntegerField",
+          "column": "planned_after",
+          "unit": null
+        },
+        "received_quantity": {
+          "type": "BigIntegerField",
+          "column": "received_quantity",
+          "unit": null
+        },
+        "reason": {
+          "type": "CharField",
+          "column": "reason",
+          "unit": null
+        },
+        "detail": {
+          "type": "JSONField",
+          "column": "detail",
+          "unit": null
+        },
+        "created_at": {
+          "type": "DateTimeField",
+          "column": "created_at",
+          "unit": null
+        }
+      },
+      "excludedFields": {},
+      "keys": [
+        "id"
+      ],
+      "owner": null,
+      "roles": [
+        "admin"
+      ],
+      "scopePolicy": "unscoped_only"
+    },
+    {
+      "id": "rows_replenishment_plan_baselines",
+      "domain": "inventory",
+      "model": "PlanArrivalBaseline",
+      "table": "replenishment_plan_baselines",
+      "title": "replenishment_plan_baselines",
+      "fields": {
+        "plan_id": {
+          "type": "CharField",
+          "column": "plan_id",
+          "unit": null
+        },
+        "lead_days": {
+          "type": "PositiveSmallIntegerField",
+          "column": "lead_days",
+          "unit": null
+        },
+        "lead_source": {
+          "type": "CharField",
+          "column": "lead_source",
+          "unit": null
+        },
+        "lead_set_at": {
+          "type": "DateTimeField",
+          "column": "lead_set_at",
+          "unit": null
+        },
+        "due_date": {
+          "type": "DateField",
+          "column": "due_date",
+          "unit": null
+        },
+        "due_source": {
+          "type": "CharField",
+          "column": "due_source",
+          "unit": null
+        },
+        "grace_until": {
+          "type": "DateField",
+          "column": "grace_until",
+          "unit": null
+        },
+        "recorded_at": {
+          "type": "DateTimeField",
+          "column": "recorded_at",
+          "unit": null
+        }
+      },
+      "excludedFields": {},
+      "keys": [
+        "plan_id"
       ],
       "owner": null,
       "roles": [

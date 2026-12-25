@@ -531,6 +531,11 @@ def describe(plans: list[ReplenishmentPlanItem]) -> dict[str, dict[str, object]]
     return result
 
 
+def received_now(plan: ReplenishmentPlanItem) -> int | None:
+    """这一刻的已到数；没核算过或不核算的计划返回空。"""
+    return describe([plan])[plan.id]["receivedQuantity"]
+
+
 def _require_plan(plan_id: str) -> ReplenishmentPlanItem:
     plan = ReplenishmentPlanItem.objects.filter(id=plan_id).first()
     if plan is None:

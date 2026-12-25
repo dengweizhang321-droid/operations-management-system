@@ -599,7 +599,7 @@ REQUIRED_INVENTORY_COLUMNS = {
     },
     "replenishment_plan_arrival_allocations": {
         "id", "plan_id", "product_code", "source", "source_key", "arrival_date", "quantity",
-        "computed_at",
+        "basis", "uncertain", "computed_at",
     },
     "replenishment_plan_arrival_overrides": {
         "id", "plan_id", "kind", "active", "received_quantity", "through_date",
@@ -609,6 +609,17 @@ REQUIRED_INVENTORY_COLUMNS = {
     "inventory_arrival_states": {
         "id", "warehouse", "product_code", "status", "rule_version", "plans_digest",
         "covered_through", "sales_as_of", "error_code", "computed_at",
+    },
+    "replenishment_plan_events": {
+        "id", "plan_id", "action", "actor", "from_status", "to_status", "planned_before",
+        "planned_after", "received_quantity", "reason", "detail", "created_at",
+    },
+    "replenishment_plan_baselines": {
+        "plan_id", "lead_days", "lead_source", "lead_set_at", "due_date", "due_source",
+        "grace_until", "recorded_at",
+    },
+    "inventory_replenishment_group_deliveries": {
+        "id", "plan_ids", "target_group_name", "status", "claimed_by", "created_at", "delivered_at",
     },
 }
 REQUIRED_INVENTORY_WRITER_COLUMNS = {
@@ -704,6 +715,8 @@ INVENTORY_WRITER_TABLE_PRIVILEGES = {
     "replenishment_plan_arrival_allocations": ("SELECT", "INSERT", "UPDATE", "DELETE"),
     "replenishment_plan_arrival_overrides": ("SELECT", "INSERT", "UPDATE"),
     "inventory_arrival_states": ("SELECT", "INSERT", "UPDATE"),
+    "replenishment_plan_events": ("SELECT", "INSERT"),
+    "replenishment_plan_baselines": ("SELECT", "INSERT"),
 }
 INVENTORY_WRITER_AUTO_ID_TABLES = (
     "inventory_tmall_warehouse_facts",
@@ -712,6 +725,7 @@ INVENTORY_WRITER_AUTO_ID_TABLES = (
     "inventory_bulk_holds",
     "inventory_arrival_segments", "replenishment_plan_arrival_allocations",
     "replenishment_plan_arrival_overrides", "inventory_arrival_states",
+    "replenishment_plan_events",
 )
 REQUIRED_WORKFLOW_COLUMNS = {
     "workflow_data_revisions": {"domain", "revision", "source_digest"},

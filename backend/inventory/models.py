@@ -606,6 +606,9 @@ class PlanArrivalAllocation(models.Model):
     source_key = models.CharField(max_length=128)
     arrival_date = models.DateField()
     quantity = models.BigIntegerField()
+    # only 当时只有它在等 / matched 件数对得上 / order 按下单先后 / overdue 过门槛后才轮到 / manual 人工
+    basis = models.CharField(max_length=16, blank=True, default="")
+    uncertain = models.BooleanField(default=False)
     computed_at = models.DateTimeField(default=timezone.now)
 
     class Meta:
@@ -676,3 +679,44 @@ class InventoryArrivalState(models.Model):
         constraints = [
             models.UniqueConstraint(fields=["warehouse", "product_code"], name="inv_arrival_state_uq"),
         ]
+
+
+class PlanEvent(models.Model):
+    """备货计划的操作记录。只增不改。"""
+
+    id = models.BigAutoField(primary_key=True)
+    plan_id = models.CharField(max_length=128, db_index=True)
+    action = models.CharField(max_length=24)
+    actor = models.CharField(max_length=320, blank=True, default="")
+    from_status = models.CharField(max_length=32, blank=True, default="")
+    to_status = models.CharField(max_length=32, blank=True, default="")
+    planned_before = models.BigIntegerField(null=True, blank=True)
+    planned_after = models.BigIntegerField(null=True, blank=True)
+    received_quantity = models.BigIntegerField(null=True, blank=True)
+    reason = models.CharField(max_length=500, blank=True, default="")
+    detail = models.JSONField(default=dict)
+    created_at = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        db_table = "replenishment_plan_events"
+        constraints = [models.CheckConstraint(
+            condition=models.Q(action__in=[
+                "created", "edited", "confirmed", "completed", "cancelled", "dingtalk_synced"]),
+            name="inv_plan_event_action_ck",
+        )]
+
+
+class PlanArrivalBaseline(models.Model):
+    """计划确认或首次核算时定下的应到日和门槛。只增不改。"""
+
+    plan_id = models.CharField(max_length=128, primary_key=True)
+    lead_days = models.PositiveSmallIntegerField(null=True, blank=True)
+    lead_source = models.CharField(max_length=16, blank=True, default="")
+    lead_set_at = models.DateTimeField(null=True, blank=True)
+    due_date = models.DateField(null=True, blank=True)
+    due_source = models.CharField(max_length=16, blank=True, default="")
+    grace_until = models.DateField()
+    recorded_at = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        db_table = "replenishment_plan_baselines"
