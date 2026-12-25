@@ -134,16 +134,55 @@ def _bad(message: str) -> AiError:
 _MARKUP = str.maketrans("<>[]*#`~@", "＜＞［］＊＃｀～＠")
 
 
+# Default-ignorable characters and blank fillers: they are in the text but draw nothing.
+_INVISIBLE = re.compile(
+    "[\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u202a-\u202e\u2060-\u206f\u2800"
+    "\u3164\ufe00-\ufe0f\ufeff\uffa0\ufff0-\ufff8\U0001bca0-\U0001bca3\U0001d159\U0001d173-\U0001d17a"
+    "\U000e0000-\U000e0fff]"
+)
+# Combining marks that belong to no script: besides ordinary accents they strike through, underline or enclose.
+_OVERLAY_BLOCKS = ((0x0300, 0x036F), (0x0483, 0x0489), (0x1AB0, 0x1AFF), (0x1DC0, 0x1DFF), (0x20D0, 0x20FF),
+                   (0xFE20, 0xFE2F))
+_ACCENTS = frozenset(range(0x0300, 0x030D)) | {0x030F, 0x0311, 0x031B, 0x0323, 0x0327, 0x0328}
+
+
+def _visible(value: str) -> str:
+    """Keep what a reader sees: letters with their normal marks, punctuation and whole emoji."""
+    kept: list[str] = []
+    base, marks = "", 0
+    for index, char in enumerate(value):
+        category, code = unicodedata.category(char), ord(char)
+        previous = kept[-1] if kept else ""
+        if char == "\ufe0f":  # asks for the emoji form of the character before it
+            if previous and (unicodedata.category(previous) == "So" or previous.isdigit()):
+                kept.append(char)
+        elif char == "\u200d":  # joins emoji into one
+            if (previous and (previous == "\ufe0f" or unicodedata.category(previous) in {"So", "Sk"})
+                    and unicodedata.category(value[index + 1:index + 2] or " ") == "So"):
+                kept.append(char)
+        elif char != "\n" and (category in {"Cc", "Cf", "Cs"} or _INVISIBLE.match(char)):
+            continue
+        elif category.startswith("M"):
+            accented = code in _ACCENTS and base.isalpha() and (ord(base) < 0x0530 or 0x1E00 <= ord(base) < 0x2000)
+            keycap = code == 0x20E3 and base.isdigit()
+            if (accented or keycap or not any(low <= code <= high for low, high in _OVERLAY_BLOCKS)) and marks < 3:
+                kept.append(char)
+                marks += 1
+        else:
+            kept.append(char)
+            base, marks = char, 0
+    return "".join(kept)
+
+
 def _clean(value: str) -> str:
     """Make outside text harmless in the summary while keeping all of it visible.
 
     It cannot add a line, hide characters, style itself or become a link.
     """
-    lines = "".join(
+    lines = _visible("".join(
         "\n" if char in "\r\n\u0085\u2028\u2029" else " " if char == "\t" else char
         for char in value.replace("\r\n", "\n")
-        if char in "\r\n\t\u0085\u2028\u2029" or unicodedata.category(char) not in {"Cc", "Cf"}
-    )
+    ))
     shown = lines.replace("\n", " ⏎ ").translate(_MARKUP).replace("://", "：//")
     return re.sub(r"(?i)\bwww\.", "www．", shown)
 

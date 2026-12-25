@@ -10,7 +10,7 @@ from unittest.mock import patch
 from urllib.parse import parse_qs
 import uuid
 
-from django.test import TestCase, override_settings
+from django.test import SimpleTestCase, TestCase, override_settings
 from django.utils import timezone
 
 from inventory import guangdong, settings_service
@@ -390,6 +390,24 @@ class AuxiliaryActionTests(BusinessDraftCase):
                               "data": {"active": False, "expectedVersion": 1}}, "周检", "启用：否")
         row = WorkflowTaskTemplate.objects.get(id=template["id"])
         self.assertEqual((row.active, row.category, row.name), (False, "工作计划", "周检"))
+
+
+class VisibleTextTests(SimpleTestCase):
+    def test_characters_that_draw_nothing_or_cross_text_out_are_dropped(self):
+        for hidden in ("\u3164", "\u115f", "\u1160", "\uffa0", "\u2800", "\u034f", "\u200b", "\u200d", "\ufe0f",
+                       "\u180e", "\u2064", "\U000e0041", "\u0332", "\u0336", "\u0337", "\u0338", "\u0489",
+                       "\u20d2", "\u20e0"):
+            self.assertEqual(business_actions._clean(f"不{hidden}发货 a{hidden}b"), "不发货 ab", ascii(hidden))
+        self.assertEqual(business_actions._clean("5\u0301件" + "a" + "\u0301" * 9), "5件a\u0301\u0301\u0301")
+
+    def test_ordinary_text_and_emoji_stay_as_they_are(self):
+        for text in (
+            "广东仓，补货 100 件（急）。“好”？！……—￥%",
+            "Order No. 12-3 é e\u0301 Vie\u0302\u0323t c\u0327a",
+            "か\u3099 ไท\u0e22 ที\u0e48 हिन\u094dदी",
+            "👍🏽 ❤\ufe0f 👨\u200d👩\u200d👧 🏳\ufe0f\u200d🌈 1\ufe0f\u20e3 🇨🇳 ✅",
+        ):
+            self.assertEqual(business_actions._clean(text), text, ascii(text))
 
 
 class ChangedSinceDraftTests(BusinessDraftCase):
