@@ -222,7 +222,7 @@ def _shipment_gaps(sales: dict | None, data_date: date) -> list[str]:
         return ["吉客云里没找到这家店"]
     cutoff = sales.get("dataCutoffDate") or ""
     if cutoff <= (data_date - timedelta(days=2)).isoformat():
-        return [f"吉客云发货数据只到 {cutoff or '无'}"]
+        return [f"吉客云发货数据只到 {cutoff}" if cutoff else "还没有吉客云发货数据"]
     if not sales["products"]:
         return ["吉客云近 30 天没有这家店的发货，请核对店名"]
     return []
@@ -253,7 +253,7 @@ def stock_window(facts: dict, check_date: date, data_date: date, tracked: set[st
         covered = netshop.get("skuDays") or []
         latest = max(covered, default="")
         if not netshop.get("skus") or latest <= (data_date - timedelta(days=2)).isoformat():
-            missing.append(f"京东商品成交数据只到 {latest or '无'}")
+            missing.append(f"京东商品成交数据只到 {latest}" if latest else "还没有京东商品成交数据")
         elif not netshop.get("masterSnapshotDate"):
             missing.append("缺京东商品主数据，无法对应货品编码")
     if missing:

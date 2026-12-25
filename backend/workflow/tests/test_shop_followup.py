@@ -919,6 +919,17 @@ def tmall_facts(day: date, available=0, **kwargs) -> dict:
     return facts
 
 
+class NoDataYetTextTests(SimpleTestCase):
+    def test_a_shop_with_no_product_data_at_all_reads_as_a_sentence(self):
+        day = date(2026, 8, 20)
+        facts = make_facts(day)
+        facts["netshop"] |= {"skus": [], "skuDays": []}
+        self.assertEqual(rules.stock_window(facts, day, date(2026, 8, 19), set())["missing"], ["还没有京东商品成交数据"])
+        tmall = {**tmall_facts(day), "platform": "天猫"}
+        tmall["sales"]["dataCutoffDate"] = None
+        self.assertEqual(rules.stock_window(tmall, day, date(2026, 8, 19), set())["missing"], ["还没有吉客云发货数据"])
+
+
 class TmallServiceLinkTests(SimpleTestCase):
     def test_make_up_links_are_told_from_ordinary_titles(self):
         for name in ("补差价链接", "补差价专拍", "运费补差", "邮费专拍", "补运费 补邮费", "差价专用链接", "安装差价",
