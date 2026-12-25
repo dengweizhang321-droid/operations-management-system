@@ -572,7 +572,7 @@ def _merge_targets(data: dict[str, Any], item: dict[str, Any]) -> list[str]:
     if len(merged) > 20:
         raise _bad("一个项目最多 20 个目标店铺")
     kept = [_shop(row) for identity, row in merged.items() if identity not in touched]
-    lines.append(f"  其余店铺保留不动：{'、'.join(kept) if kept else '无'}（这里不能移除店铺，要移除请到页面操作）")
+    lines.append(f"  其余店铺保留不动：{'、'.join(kept) if kept else '无'}（目前只能新增店铺，这里和页面都不能移除）")
     data["targets"] = list(merged.values())
     return lines
 

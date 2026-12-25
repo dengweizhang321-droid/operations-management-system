@@ -371,7 +371,7 @@ class WorkflowActionTests(BusinessDraftCase):
         project = self.project()
         self.run_action(WF, {"subAction": "update_launch_project", "projectId": project["id"],
                              "data": {"targets": [{"platform": "拼多多", "shopName": "拼店"}]}},
-                        "新增店铺 拼多多/拼店", "京东/京东店", "天猫/天猫店", "不能移除店铺")
+                        "新增店铺 拼多多/拼店", "京东/京东店", "天猫/天猫店", "这里和页面都不能移除")
         targets = {(t["platform"], t["listingSku"]) for t in new_products.get_project(project["id"])["targets"]}
         self.assertEqual(targets, {("京东", "JD-1"), ("天猫", ""), ("拼多多", "")})
 
