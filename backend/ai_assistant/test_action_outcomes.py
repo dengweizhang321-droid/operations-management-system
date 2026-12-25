@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 from datetime import timedelta
+import json
 from unittest.mock import patch
 
 from django.test import TestCase, override_settings
 from django.utils import timezone
 
-from . import action_drafts, action_outcomes, dingtalk_settings, models as m, policy, tests
+from . import action_drafts, action_outcomes, dingtalk_settings, models as m, pi_full_auto, pi_service, policy, tests
+from .pi_models import PiOperation, PiSession
 from .policy import AiError
 from .project_models import AiConfirmedActionDraft
 
@@ -71,3 +73,40 @@ class ActionOutcomeTests(TestCase):
         self.assertEqual(action_outcomes.close_stale_confirmed(), 1)
         states = dict(AiConfirmedActionDraft.objects.values_list("id", "status"))
         self.assertEqual((states[item["id"]], states[fresh["id"]]), ("failed", "confirmed"))
+
+
+@override_settings(DJANGO_PROCESS_ROLE="development", DJANGO_ENVIRONMENT="test")
+class FullAutoOutcomeTests(TestCase):
+    user = tests.AiDomainTests.user
+
+    def setUp(self):
+        tests.AiDomainTests.setUp(self)
+        self.admin = self.user("boss@example.invalid", "admin", None)
+        created = pi_service.create_session(
+            {"clientRequestId": "req-fa", "engine": "codex", "executionAuthorization": "full_auto"}, self.admin,
+        )
+        self.session = PiSession.objects.get(pk=created["session"]["id"])
+        self.seq = 0
+
+    def operation(self):
+        self.seq += 1
+        PiOperation.objects.filter(session=self.session).update(status="succeeded")
+        return PiOperation.objects.create(
+            id=f"pi-op-{self.seq}", session=self.session, client_request_id=f"c-{self.seq}",
+            request_digest=f"d{self.seq}", epoch=1, generation=1, seq=self.seq, actor_role="admin", scope_json="null",
+            payload_json=json.dumps({"engine": "codex", "message": "建备货", "fullAuto": True}),
+        )
+
+    def run_tool(self, operation, *, title="备货", request_id="r1", **args):
+        return pi_full_auto.run_command("execute_inventory_plan_action", {
+            "subAction": "batch_create_plans", "title": title, "warehouse": "广东仓",
+            "items": [{"productCode": "A", "plannedQuantity": 5}], **args,
+        }, operation, self.admin, request_id)
+
+    def test_failing_chat_event_does_not_leave_the_draft_unfinished(self):
+        receipt = ({"channel": "inventory_writer_hmac", "result": {"importedCount": 1}}, None)
+        with patch.object(action_drafts, "dispatch_action_payload", return_value=receipt), \
+                patch.object(pi_service, "event", side_effect=RuntimeError("boom")):
+            result = self.run_tool(self.operation())
+        self.assertTrue(result["ok"])
+        self.assertEqual(AiConfirmedActionDraft.objects.get(id=result["draftId"]).status, "executed")

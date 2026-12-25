@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from datetime import timedelta
 import json
+import logging
 from typing import Any
 
 from django.db.models import Q
@@ -28,6 +29,8 @@ from .chat import audit
 from .pi_models import PiOperation, PiSession, PiWorkspace
 from .policy import AiError, canonical, choice, current_principal, digest, mutation, text, uid
 from .project_models import AiConfirmedActionDraft
+
+logger = logging.getLogger(__name__)
 
 EXECUTION_AUTHORIZATION_MODES = ("execute", "full_auto")
 
@@ -460,6 +463,8 @@ def run_command(name: str, args: dict[str, Any], operation: PiOperation, princip
     }
     receipt_summary = _extract_receipt_summary(action_kind, clean_payload, receipt_with_meta)
     elapsed_ms = int((timezone.now() - started).total_seconds() * 1000)
+    # The write has happened: record that first, so a failing audit or chat event
+    # cannot leave the draft looking unfinished.
     with mutation(principal):
         done_at = timezone.now()
         AiConfirmedActionDraft.objects.filter(id=draft_id).update(
@@ -468,34 +473,38 @@ def run_command(name: str, args: dict[str, Any], operation: PiOperation, princip
             executed_at=done_at,
             updated_at=done_at,
         )
-        audit(
-            principal,
-            operation.id,
-            name,
-            "succeeded",
-            arguments={"actionKind": action_kind, "subAction": clean_payload.get("subAction"), "mode": "full_auto"},
-            result={"draftId": draft_id, **receipt_summary},
-            provider_call_id=request_id,
-            duration=elapsed_ms,
-            surface="pi_business",
-        )
-        session = PiSession.objects.select_for_update().get(pk=operation.session_id)
-        service.event(
-            session,
-            "auto_action_executed",
-            {
-                "draftId": draft_id,
-                "actionKind": action_kind,
-                "subAction": clean_payload.get("subAction") or action_kind,
-                "title": title,
-                "summary": summary,
-                "payloadDigest": payload_digest[:12],
-                "objectUrl": receipt_summary.get("objectUrl", ""),
-                "receiptSummary": receipt_summary,
-                "executedAt": done_at.isoformat(),
-            },
-            operation,
-        )
+    try:
+        with mutation(principal):
+            audit(
+                principal,
+                operation.id,
+                name,
+                "succeeded",
+                arguments={"actionKind": action_kind, "subAction": clean_payload.get("subAction"), "mode": "full_auto"},
+                result={"draftId": draft_id, **receipt_summary},
+                provider_call_id=request_id,
+                duration=elapsed_ms,
+                surface="pi_business",
+            )
+            session = PiSession.objects.select_for_update().get(pk=operation.session_id)
+            service.event(
+                session,
+                "auto_action_executed",
+                {
+                    "draftId": draft_id,
+                    "actionKind": action_kind,
+                    "subAction": clean_payload.get("subAction") or action_kind,
+                    "title": title,
+                    "summary": summary,
+                    "payloadDigest": payload_digest[:12],
+                    "objectUrl": receipt_summary.get("objectUrl", ""),
+                    "receiptSummary": receipt_summary,
+                    "executedAt": done_at.isoformat(),
+                },
+                operation,
+            )
+    except Exception as error:
+        logger.error("full_auto_record_failed draft=%s error=%s", draft_id, type(error).__name__)
 
     return {
         "ok": True,
