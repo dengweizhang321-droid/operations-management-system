@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
 import { fetchBoundedJson } from "@/lib/ai/bounded-fetch";
-import { ACTION_CONFIRM_TIMEOUT_MS, confirmFailureText } from "@/lib/ai/draft-confirm";
+import { ACTION_CONFIRM_TIMEOUT_MS, confirmFailureText, confirmPartialText } from "@/lib/ai/draft-confirm";
 import { AiBrowserActionCard, AiBrowserActionResult, BROWSER_ACTION_KIND, BROWSER_CONTINUE_HINT, BROWSER_CONTINUE_WAITING, browserCardPhase, browserConfirmOutcome, cleanLine, readBrowserAction, type BrowserContinueHandler, type BrowserOutcome } from "./ai-browser-action-card";
 import { AiDraftSummary } from "./ai-draft-summary";
 
@@ -183,8 +183,10 @@ export function AiPendingDraftsBar({ enabled, continueRef }: { enabled: boolean;
     } catch {
       /* Timed out or disconnected after sending: the action may still be running. */
     }
-    if (status !== null && status >= 200 && status < 300) setNotice(`已确认并执行：「${draft.title}」`);
-    else setError(`「${draft.title}」：${confirmFailureText(status, data, draft.confirmCode)}`);
+    const succeeded = status !== null && status >= 200 && status < 300;
+    const partial = succeeded ? confirmPartialText(data) : "";
+    if (succeeded && !partial) setNotice(`已确认并执行：「${draft.title}」`);
+    else setError(`「${draft.title}」：${partial || confirmFailureText(status, data, draft.confirmCode)}`);
     await refresh();
     setBusyId("");
   };

@@ -282,6 +282,8 @@ def _plan_lines(plan_ids: list[str], principal, pins: dict[str, Any] | None) -> 
         if pins is not None:
             pins.setdefault("plans", {})[plan_id] = {
                 "status": plan.get("status"), "plannedQuantity": plan.get("plannedQuantity")}
+            pins.setdefault("names", {})[plan_id] = (
+                f"{plan.get('productCode') or plan_id} {str(plan.get('productName') or '')[:24]}".strip())
         lines.append(
             f"  {_show(plan.get('productCode'))} {_show(str(plan.get('productName') or '')[:24])}"
             f"｜{_show(plan.get('warehouse'))}｜{_show(plan.get('plannedQuantity'))} 件｜现状态 {_show(plan.get('status'))}"

@@ -639,8 +639,9 @@ class ChangedSinceDraftTests(BusinessDraftCase):
         result = self.run_action(INV, {"subAction": "update_plan_status", "planIds": ["open", "done"],
                                        "status": "cancelled"})
         self.assertEqual(result["result"]["updatedCount"], 1)
-        self.assertEqual([(item["planId"], "不能将completed状态" in item["error"])
-                          for item in result["result"]["failures"]], [("done", True)])
+        self.assertEqual([(item["planId"], item["name"], "不能将completed状态" in item["error"])
+                          for item in result["result"]["failures"]], [("done", "P p", True)])
+        self.assertIn("P p：", business_actions.action_outcomes.result_summary(result))
 
     def test_a_draft_from_before_the_upgrade_is_refused(self):
         def old(kind, payload):

@@ -803,6 +803,14 @@ def _sub_request_id(base_req_id: str | None, suffix: str) -> str:
     return uid("ai-fa")
 
 
+def _name_failures(failures: list[dict[str, Any]], pins: dict[str, Any]) -> None:
+    """A plan id tells the person nothing; use the code and name the card showed."""
+    for item in failures:
+        name = pins.get("names", {}).get(item.get("planId"))
+        if name:
+            item["name"] = name
+
+
 def _each_plan(plan_ids: list[str], call, *, keep_going: bool = False) -> list[dict[str, Any]]:
     """Run one write per plan and return what did not succeed; raises when nothing did.
 
@@ -1048,6 +1056,7 @@ def execute_inventory_plan_action(
                 updated.append(res["item"])
 
         failures = _each_plan(plan_ids, patch_plan)
+        _name_failures(failures, pins)
         return {
             "ok": not failures,
             "subAction": sub_action,
@@ -1083,6 +1092,7 @@ def execute_inventory_plan_action(
             results.append({"planId": pid, "result": res})
 
         failures = _each_plan(plan_ids, sync_plan, keep_going=True)
+        _name_failures(failures, pins)
         return {
             "ok": not failures,
             "subAction": sub_action,

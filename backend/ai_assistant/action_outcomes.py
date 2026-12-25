@@ -290,7 +290,7 @@ def _count(value: object) -> int:
 
 def _failure_text(failures: list[dict[str, Any]], labels: dict[str, str]) -> str:
     shown = [
-        f"{labels.get(str(item.get('planId')), str(item.get('planId')))}：{str(item.get('error') or '未知原因')[:120]}"
+        f"{item.get('name') or labels.get(str(item.get('planId')), str(item.get('planId')))}：{str(item.get('error') or '未知原因')[:120]}"
         for item in failures[:5]
     ]
     more = f"；另有 {len(failures) - 5} 条" if len(failures) > 5 else ""

@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useState } from "react";
 import { fetchBoundedJson } from "@/lib/ai/bounded-fetch";
-import { ACTION_CONFIRM_TIMEOUT_MS, confirmFailureText } from "@/lib/ai/draft-confirm";
+import { ACTION_CONFIRM_TIMEOUT_MS, confirmFailureText, confirmPartialText } from "@/lib/ai/draft-confirm";
 import { AiDraftSummary } from "./ai-draft-summary";
 
 type ProjectFile = {
@@ -290,8 +290,10 @@ export default function AiProjectsPanel({
     try {
       await loadAll();
     } finally {
-      if (status !== null && status >= 200 && status < 300) setNotice(`已确认并生成审计回执：「${draft.title}」。`);
-      else setError(`「${draft.title}」：${confirmFailureText(status, data, (draft as { confirmCode?: string }).confirmCode)}`);
+      const succeeded = status !== null && status >= 200 && status < 300;
+      const partial = succeeded ? confirmPartialText(data) : "";
+      if (succeeded && !partial) setNotice(`已确认并生成审计回执：「${draft.title}」。`);
+      else setError(`「${draft.title}」：${partial || confirmFailureText(status, data, (draft as { confirmCode?: string }).confirmCode)}`);
       setBusy(false);
     }
   };
@@ -326,7 +328,7 @@ export default function AiProjectsPanel({
 
   return (
     <div style={{ display: "grid", gap: 16, marginBottom: 16 }}>
-      {error && <div role="alert" className="report-error">{error}</div>}
+      {error && <div role="alert" className="report-error" style={{ whiteSpace: "pre-wrap" }}>{error}</div>}
       {notice && <div role="status" className="report-note">{notice}</div>}
 
       {showProjects && (
