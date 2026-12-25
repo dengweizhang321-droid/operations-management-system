@@ -2,8 +2,9 @@
 
 Adds one table and its grants; no existing row or column changes.
 
-Rolling back the code: first disable every store-bound account and give it the
-unrestricted scope (older code cannot read a ``stores`` scope), then run
+Rolling back the code: first disable every store-bound account and, in the same
+save, put ``已停用`` in its platforms. Older code cannot read a ``stores`` scope,
+and that one matches no platform even if the account is enabled again. Then run
 ``REVOKE ALL ON access_control_staff_profiles FROM teruisi_access_control_reader,
 teruisi_access_control_writer`` before publishing the older commit, because its
 readiness check rejects grants on tables it does not know. The table itself can
