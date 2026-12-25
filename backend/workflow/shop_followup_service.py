@@ -319,7 +319,8 @@ def _candidates(shop: dict, result: dict, met: set, config: dict, check_date: da
         if not attempt:
             return
         if issue and issue.kind == "stock_out":
-            merge = (purpose, issue.object_key)  # 同一货品几家店都要说时只写一次。
+            # 同一货品几家店都要说时只写一次。两个平台的金额口径不同，分开写。
+            merge = (purpose, issue.object_key, shop["platform"])
         due[group].append(_item(
             shop, purpose, key, attempt, check_date, issue, merge=merge,
             rank=_rank(purpose, issue) if rank is None else rank,
@@ -458,7 +459,9 @@ def _message(entries: list, items: list, chosen: list, level: str, scheduled: da
     multi = len(entries) > 1
     firsts = sum(item["purpose"] == "first" for item in chosen)
     if multi:
-        lines = [f"【问题跟进】{len(entries)} 家京东店", stamp + (f"。发现 {firsts} 个新问题" if firsts else "")]
+        platforms = {entry["shop"]["platform"] for entry in entries}
+        kind = f"{platforms.pop()}店" if len(platforms) == 1 else "店"
+        lines = [f"【问题跟进】{len(entries)} 家{kind}", stamp + (f"。发现 {firsts} 个新问题" if firsts else "")]
     else:
         lines = [f"【问题跟进】{entries[0]['shop']['shopName']}", stamp]
         if firsts:
@@ -732,7 +735,7 @@ def overview(store_key: str, view: str, page: int, page_size: int) -> dict:
         "today": None if not check_row else {
             "complete": check_row.complete,
             **page_view.today_view(check_row.run_date, check_row.data_date, check_row.checked_at, check_row.result,
-                                   set(active.values_list("kind", flat=True)), today)},
+                                   set(active.values_list("kind", flat=True)), today, check_row.platform)},
         "issues": [serialize(issue, latest_first.get(issue.id)) for issue in issues],
         "openCount": active.count(),
         "pagination": {"page": page, "pageSize": page_size, "total": total,

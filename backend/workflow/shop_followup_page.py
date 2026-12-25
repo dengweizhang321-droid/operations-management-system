@@ -71,9 +71,11 @@ def _stock_row(stock: dict, calendar_day: bool) -> tuple[str, dict]:
     if stock.get("state") != "done":
         return "；".join(stock.get("missing") or []) + "，没有判断", _tag("缺数", "warning")
     coverage = stock["coverage"]
-    line = (f"只查监控清单内的 {coverage.get('matchedSkuCount', 0)} 个 SKU，"
-            f"约占本店近 30 天销售额 {round(coverage['bp'] / 100)}%")
-    if coverage["days"] < 30:
+    shipped = coverage.get("basis") == "shipment"  # 天猫按吉客云发过的货品算。
+    unit, base = ("货品", "发货额") if shipped else (" SKU", "销售额")
+    line = (f"只查监控清单内的 {coverage.get('matchedSkuCount', 0)} 个{unit}，"
+            f"约占本店近 30 天{base} {round(coverage['bp'] / 100)}%")
+    if not shipped and coverage["days"] < 30:
         line += f"（商品数据只有 {coverage['days']} 天）"
     counts = {key: sum(item["verdict"] == key for item in stock["products"].values())
               for key in ("no_stock", "urgent", "planned")}
@@ -105,7 +107,7 @@ def _stock_row(stock: dict, calendar_day: bool) -> tuple[str, dict]:
 
 
 def today_view(run_date: date, data_date: date, checked_at: datetime, result: dict, open_kinds: set,
-               today: date) -> dict:
+               today: date, platform: str = "京东") -> dict:
     rows = []
     for kind in rules.SALES_KINDS:
         line, tag = _sales_row(kind, result.get(kind) or {}, kind in open_kinds)
@@ -118,7 +120,8 @@ def today_view(run_date: date, data_date: date, checked_at: datetime, result: di
 
     mom = result.get("sales_mom") or {}
     if mom.get("state") == "missing" and mom.get("latestDate"):
-        parts = [f"数据到 {text.day(mom['latestDate'])}（交易概况）"]
+        source = "商品支付数据" if platform == rules.TMALL else "交易概况"
+        parts = [f"数据到 {text.day(mom['latestDate'])}（{source}）"]
     else:
         parts = [f"数据到 {text.day(data_date)}"]
     if stock.get("dataDate"):
@@ -152,10 +155,11 @@ def _stock_title(issue, verdict: str | None) -> tuple[str, str]:
     return title, "备货计划是草稿" if status == "draft" else "没有备货计划"
 
 
-def _sales_detail(kind: str, evidence: dict) -> tuple[list, list, list]:
+def _sales_detail(kind: str, evidence: dict, platform: str) -> tuple[list, list, list]:
     found = [f"近 7 天{AMOUNT_LABEL[kind]} {rules.money(evidence.get('current'))}，"
              f"{BASE_LABEL[kind]} {rules.money(evidence.get('previous'))}，{change(evidence.get('dropBp'))}"]
-    found.append("按发货额计算：吉客云正向发货额，没扣退款" if kind == "sales_yoy" else "按京东交易概况计算")
+    found.append("按发货额计算：吉客云正向发货额，没扣退款" if kind == "sales_yoy"
+                 else f"按{rules.OVERVIEW_LABELS[platform]}计算")
     checked, unknown, price_only_current = [], [], False
     for cause in evidence.get("causes") or []:
         if cause["state"] != "ok":
@@ -214,7 +218,7 @@ def issue_view(issue, notice_status: str | None, today: date) -> dict:
         found, checked, unknown = _stock_detail(issue.evidence)
     else:
         title, sub = f"{COMPARE[issue.kind]}少卖", ""
-        found, checked, unknown = _sales_detail(issue.kind, issue.evidence)
+        found, checked, unknown = _sales_detail(issue.kind, issue.evidence, issue.platform)
     notice = "sent" if issue.notified_at else (notice_status or "pending")
     label, tone = NOTICE[notice]
     ignored = issue.status == "ignored"

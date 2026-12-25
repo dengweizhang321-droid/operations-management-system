@@ -835,6 +835,115 @@ class FourShopTests(TestCase):
         self.assertEqual(ShopFollowupNotice.objects.filter(purpose="missing").count(), 4)
 
 
+TMALL_SHOP = "tmall-yiyong"
+TMALL_NAME = "天猫-志高亿用专卖店"
+
+
+def with_tmall(*keys: str):
+    """把配置里默认关着的天猫店打开，只留 ``keys``。"""
+    read = shop_followup_config._read
+
+    def fake(name):
+        value = read(name)
+        if name == "shop-followup.json":
+            value["shops"] = [{**item, "enabled": True} for item in value["shops"] if item["storeKey"] in keys]
+        return value
+
+    return patch("workflow.shop_followup_config._read", fake)
+
+
+def tmall_facts(day: date, available=0, **kwargs) -> dict:
+    facts = make_facts(day, **kwargs)
+    netshop = facts["netshop"]
+    netshop["overviewLabel"] = "天猫商品支付合计"
+    netshop["skus"] = [
+        {"skuId": spu, "productName": name, "merchantCode": None, "priceCents": 218_000, "productStatus": None,
+         "isService": service_link, "amount30Cents": 100_000, "amountCurrentCents": 10_000,
+         "amountPreviousCents": before}
+        for spu, name, service_link, before in (("1", "商用开水器", False, 50_000), ("2", "补差价链接", True, 90_000))]
+    facts["sales"] |= {
+        "shopFound": True, "dataCutoffDate": (day - timedelta(days=1)).isoformat(),
+        "products": [{"productCode": "A", "productName": "开水器 A", "positiveCents30": 100_000},
+                     {"productCode": "Z", "productName": "清单外", "positiveCents30": 900_000}],
+    }
+    facts["inventory"]["items"][0]["availableQuantity"] = available
+    return facts
+
+
+class TmallFlowTests(TestCase):
+    DAY = date(2026, 8, 20)
+
+    def run_check(self, sources, hour=13, day=None):
+        day, run_id = day or self.DAY, f"run-{uuid4()}"
+        result = service.check(run_id, datetime(day.year, day.month, day.day, hour, tzinfo=service.SHANGHAI), [],
+                               sources)
+        service.settle(run_id)
+        return result
+
+    def test_message_and_page_use_tmall_sources_and_never_say_jd(self):
+        with with_tmall(TMALL_SHOP):
+            sent = self.run_check({TMALL_SHOP: tmall_facts(self.DAY, jd=falling, erp=lambda _d: 700_000)})["text"]
+            page = service.overview("", "open", 1, 20)
+        self.assertTrue(sent.startswith(f"【问题跟进】{TMALL_NAME}\n"), sent)
+        for part in ("（天猫商品支付合计）", "· 商品访客：", "（按商品相加，有重复）", "· 购买率（估）：",
+                     "；按商品相加算的，只看涨跌", "近 30 天发货 1,000 元", "占这家店近 30 天发货额 10%", "商用开水器 少 400 元"):
+            self.assertIn(part, sent)
+        for part in ("京东", "客单价", "补差", "库存没查", "广东仓可用 0，挂牌价"):
+            self.assertNotIn(part, sent)
+        shown = json.dumps(page, ensure_ascii=False)
+        self.assertNotIn("京东", shown)
+        self.assertIn("按天猫商品支付合计计算", shown)
+        self.assertIn("个货品，约占本店近 30 天发货额 10%", shown)
+        stock = ShopFollowupIssue.objects.get(kind="stock_out")
+        self.assertEqual((stock.object_key, stock.platform, stock.evidence["basis"]), ("A", "天猫", "shipment"))
+        self.assertNotIn("skuCount", stock.evidence)
+
+    def test_short_wording_still_says_the_counts_are_added_up(self):
+        with with_tmall(TMALL_SHOP):
+            self.run_check({TMALL_SHOP: tmall_facts(self.DAY, jd=falling)})
+        issue = ShopFollowupIssue.objects.get(kind="sales_mom")
+        self.assertIn("和前 7 天比（访客、购买率按商品相加）：商品访客", text.first_short(issue)[1])
+
+    def test_missing_day_and_unread_shipments_are_not_zero(self):
+        facts = tmall_facts(self.DAY, jd=falling)
+        facts["netshop"]["overview"].pop(-3)
+        result = rules.window("sales_mom", rules.sales_series({**facts, "platform": "天猫"}), date(2026, 8, 19), 20)
+        self.assertEqual(result["state"], "missing")
+        self.assertTrue(result["missing"][0].startswith("天猫商品支付合计缺 "), result["missing"])
+        self.assertEqual(
+            rules.window("sales_mom", rules.sales_series({"netshop": None, "platform": "天猫"}), self.DAY, 20)["missing"],
+            ["天猫商品支付合计读取失败"])
+
+        def stock(change):
+            facts = {**tmall_facts(self.DAY), "platform": "天猫"}
+            change(facts)
+            return rules.stock_window(facts, self.DAY, date(2026, 8, 19), set())
+
+        self.assertEqual(stock(lambda f: f.update(sales=None))["missing"], ["吉客云发货数据没读到"])
+        self.assertEqual(stock(lambda f: f["sales"].pop("products"))["missing"], ["吉客云发货数据没读到"])
+        self.assertEqual(stock(lambda f: f["sales"].update(shopFound=False))["missing"], ["吉客云里没找到这家店"])
+        self.assertEqual(stock(lambda f: f["sales"].update(dataCutoffDate="2026-08-17"))["missing"],
+                         ["吉客云发货数据只到 2026-08-17"])
+        self.assertEqual(stock(lambda f: f["sales"].update(products=[]))["missing"],
+                         ["吉客云近 30 天没有这家店的发货，请核对店名"])
+        # 缺货只看发货货品，网店商品数据读不到不影响。
+        self.assertEqual(stock(lambda f: f.update(netshop=None))["state"], "done")
+
+    def test_platforms_share_one_message_but_keep_their_own_stock_lines(self):
+        keys = (STORE, TMALL_SHOP, "tmall-lili")
+        jd = make_facts(self.DAY, available=0)
+        sources = {STORE: jd, TMALL_SHOP: tmall_facts(self.DAY), "tmall-lili": tmall_facts(self.DAY)}
+        with with_tmall(*keys):
+            sent = self.run_check(sources)["text"]
+        self.assertTrue(sent.startswith("【问题跟进】3 家店\n"), sent)
+        self.assertEqual(sent.count("A 切片机 A 无库存可用"), 2, sent)  # 京东一条，两家天猫合一条。
+        self.assertIn("2 家合计近 30 天发货 2,000 元", sent)
+        self.assertIn("涉及 1 个 SKU，近 30 天成交 2,000 元", sent)
+        self.assertIn("涉及：天猫亿用、天猫丽力", sent)
+        jd_part = sent.split(TMALL_NAME)[0]
+        self.assertNotIn("发货额", jd_part.split("A 切片机 A")[0])
+
+
 class ShopDifferenceTextTests(SimpleTestCase):
     def test_a_shop_without_promotion_data_never_says_it_did_not_arrive(self):
         facts = {**make_facts(date(2026, 8, 20), jd=falling), "hasPromotion": False}

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from datetime import date
 
-from .shop_followup_rules import NOT_COVERED_LINE, change_text, money, short_name, trend
+from .shop_followup_rules import NOT_COVERED_LINE, OVERVIEW_LABELS, change_text, money, short_name, trend
 
 CLOSED_LABELS = {"sales_mom": "比前 7 天少卖的问题", "sales_yoy": "同比问题", "stock_out": "缺货问题"}
 RESEND = "上次消息可能没送到，再说一次。"
@@ -18,10 +18,10 @@ def percent(drop_bp: int) -> str:
     return f"{round(drop_bp / 100)}%"
 
 
-def sales_amounts(kind: str, evidence: dict) -> str:
+def sales_amounts(kind: str, evidence: dict, platform: str = "京东") -> str:
     if kind == "sales_mom":
         return (f"近 7 天成交 {money(evidence['current'])}，前 7 天 {money(evidence['previous'])}"
-                "（京东交易概况）")
+                f"（{OVERVIEW_LABELS[platform]}）")
     return (f"近 7 天发货 {money(evidence['current'])}，去年同期 {money(evidence['previous'])}"
             "（按发货额计算：吉客云正向发货额，没扣退款）")
 
@@ -41,12 +41,14 @@ def cause_lines(causes: list, with_products: bool) -> list[str]:
             else:
                 lines.append(f"· 少卖最多的商品有 {len(cause['lines'])} 个，明细略")
         else:
-            label = "访客（按天相加）" if cause["id"] == "visitors" else cause["label"]
+            label = "访客（按天相加）" if cause["label"] == "访客" else cause["label"]
             line = f"· {label}：{cause['currentText']}，前 7 天 {cause['previousText']}"
             if cause["changeText"]:
                 line += f"，{cause['changeText']}"
             if cause["id"] == "conversion" and cause["note"]:
                 line += f"；{cause['note']}"
+            elif cause["label"] == "商品访客":
+                line += f"（{cause['note']}）"
             lines.append(line)
     return lines
 
@@ -64,7 +66,7 @@ def _change_size(cause: dict) -> int:
 def _price(causes: list) -> dict | None:
     """客单价不单独列一项归因，成交额和成交人数在转化率那项里。"""
     raw = next((cause.get("raw") for cause in causes if cause["id"] == "conversion" and cause["state"] == "ok"), None)
-    if not raw or not raw.get("buyers") or not raw.get("previousBuyers"):
+    if not raw or "amountCents" not in raw or not raw.get("buyers") or not raw.get("previousBuyers"):
         return None
     current, previous = raw["amountCents"] // raw["buyers"], raw["previousAmountCents"] // raw["previousBuyers"]
     return {"id": "price", "label": "客单价", "state": "ok", "trend": trend(current, previous),
@@ -134,6 +136,8 @@ def stock_sales_line(evidences: list[dict]) -> str:
     amounts = [item.get("amount30Cents") for item in evidences]
     total = None if None in amounts else sum(amounts)
     prefix = f"{len(evidences)} 家合计" if len(evidences) > 1 else ""
+    if evidences[0].get("basis") == "shipment":  # 天猫按吉客云发货，没有 SKU。
+        return f"{prefix}近 30 天发货 {money(total)}"
     return f"{prefix}涉及 {skus} 个 SKU，近 30 天成交 {money(total)}"
 
 
@@ -162,7 +166,7 @@ def first_block(issue, with_products: bool) -> list[str]:
     if issue.kind == "stock_out":
         return [stock_title(evidence, issue.object_key, issue.object_name), *stock_lines(evidence)]
     compare = "比前 7 天" if issue.kind == "sales_mom" else "比去年同期"
-    lines = [f"{compare}少卖 {percent(evidence['dropBp'])}", sales_amounts(issue.kind, evidence),
+    lines = [f"{compare}少卖 {percent(evidence['dropBp'])}", sales_amounts(issue.kind, evidence, issue.platform),
              *cause_lines(evidence.get("causes") or [], with_products)]
     if issue.kind == "sales_yoy":
         lines.append("访客、转化和推广没有去年的数据，上面是和前 7 天比。")
@@ -189,7 +193,8 @@ def _short_causes(causes: list) -> str:
     price = _price(causes)
     if price and price["trend"] == "down":
         parts.append(f"客单价{price['changeText']}")
-    return f"和前 7 天比：{'，'.join(parts)}。{fallen}"
+    summed = "（访客、购买率按商品相加）" if any(cause["label"] == "商品访客" for cause in causes) else ""
+    return f"和前 7 天比{summed}：{'，'.join(parts)}。{fallen}"
 
 
 def first_short(issue) -> list[str]:
@@ -209,7 +214,7 @@ def first_short(issue) -> list[str]:
                 detail += f"，生产要 {evidence['leadDays']} 天"
         return [f"{stock_title(evidence, issue.object_key, issue.object_name)}：{detail}"]
     compare = "比前 7 天" if issue.kind == "sales_mom" else "比去年同期"
-    amounts = sales_amounts(issue.kind, evidence)
+    amounts = sales_amounts(issue.kind, evidence, issue.platform)
     if issue.kind == "sales_yoy":
         amounts = amounts.split("（")[0] + "（按发货额）"
     return [f"{compare}少卖 {percent(evidence['dropBp'])}：{amounts}", _short_causes(evidence.get("causes") or [])]
@@ -220,7 +225,8 @@ def remind_block(issue, age: int) -> list[str]:
     if issue.kind == "stock_out":
         return [f"缺货问题已经第 {age} 天，还没恢复：{stock_title(evidence, issue.object_key, issue.object_name)}",
                 *stock_lines(evidence), "这是最后一次提醒，之后只在页面显示。"]
-    return [f"{CLOSED_LABELS[issue.kind]}已经第 {age} 天，还没恢复。{sales_amounts(issue.kind, evidence)}，"
+    amounts = sales_amounts(issue.kind, evidence, issue.platform)
+    return [f"{CLOSED_LABELS[issue.kind]}已经第 {age} 天，还没恢复。{amounts}，"
             f"少 {percent(evidence['dropBp'])}。这是最后一次提醒，之后只在页面显示。"]
 
 
@@ -251,7 +257,9 @@ def missing_block(missing: dict, checked: list[str], found_today: bool) -> list[
 
 
 def brief_shop(name: str) -> str:
-    """“志高商用厨电旗舰店” → “厨电”。"""
+    """“志高商用厨电旗舰店” → “厨电”，“天猫-志高亿用专卖店” → “天猫亿用”。"""
+    if name.startswith("天猫-"):
+        return "天猫" + name.removeprefix("天猫-").removeprefix("志高").removesuffix("专卖店")
     return name.removeprefix("志高").removeprefix("商用").removesuffix("旗舰店") or name
 
 
@@ -283,8 +291,11 @@ def coverage_line(stock: dict) -> str:
     if stock.get("state") == "not_covered":
         return f"{NOT_COVERED_LINE}。"
     coverage = stock["coverage"]
-    text = f"缺货只查了监控清单里的货品，约占本店近 30 天销售额 {round(coverage['bp'] / 100)}%"
-    if coverage["days"] < 30:
-        text += f"（商品数据只有 {coverage['days']} 天）"
+    if coverage.get("basis") == "shipment":
+        text = f"这次只查了广东仓监控里的货品，占这家店近 30 天发货额 {round(coverage['bp'] / 100)}%"
+    else:
+        text = f"缺货只查了监控清单里的货品，约占本店近 30 天销售额 {round(coverage['bp'] / 100)}%"
+        if coverage["days"] < 30:
+            text += f"（商品数据只有 {coverage['days']} 天）"
     planned = sum(product["verdict"] == "planned" for product in stock["products"].values())
     return text + "。" + (f"另有 {planned} 个已有备货计划，不重复提醒。" if planned else "")
