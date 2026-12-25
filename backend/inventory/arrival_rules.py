@@ -12,7 +12,7 @@ from zoneinfo import ZoneInfo
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 EXPORT_HOUR_LIMIT = 6  # 只有当天 00:00（含）到 06:00（不含）导出的快照才当分段点
-ROW_RATIO_PERCENT = 80  # 广东仓行数不得少于前一份可用快照的这个比例
+ROW_RATIO_PERCENT = 80  # 广东仓行数少于前一份可用快照的这个比例，视为可能残缺
 MATCH_FROM = 20  # 未到数达到这个件数才允许“几乎相等”
 MATCH_PERCENT = 2
 
@@ -83,15 +83,22 @@ def exported_in_window(batch: Batch) -> bool:
 
 
 def usable_snapshots(batches: Iterable[Batch], guangdong_row_counts: Mapping[str, int]) -> list[Usable]:
-    """batches 是每个快照日最新完成的那个批次。不可用的日期按缺天处理。"""
+    """batches 是每个快照日最新完成的那个批次。不可用的日期按缺天处理。
+
+    行数比前一份可用快照少两成以上的先不用（多半是残缺文件）。但和最近一份按时导出的快照
+    行数相差两成以内时，说明连续两份都是这个水平，按新水平接受，否则行数一降就永远不可用。
+    """
     result: list[Usable] = []
-    previous_rows = 0
+    accepted = latest = 0  # 最近一份可用快照、最近一份按时导出快照的广东仓行数
     for batch in sorted(batches, key=lambda item: item.snapshot_date):
         rows = int(guangdong_row_counts.get(batch.id, 0))
-        if not exported_in_window(batch) or rows <= 0 or rows * 100 < previous_rows * ROW_RATIO_PERCENT:
+        if not exported_in_window(batch) or rows <= 0:
             continue
-        previous_rows = rows
-        result.append(Usable(batch.snapshot_date, batch.id))
+        level_again = latest and min(rows, latest) * 100 >= max(rows, latest) * ROW_RATIO_PERCENT
+        latest = rows
+        if rows * 100 >= accepted * ROW_RATIO_PERCENT or level_again:
+            accepted = rows
+            result.append(Usable(batch.snapshot_date, batch.id))
     return result
 
 

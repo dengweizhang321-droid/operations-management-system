@@ -51,6 +51,16 @@ class ArrivalRulesTests(SimpleTestCase):
         counts = {"b0": 100, "b1": 100, "b2": 79, "b3": 80, "b4": 100, "b5": 0}
         self.assertEqual([item.day for item in rules.usable_snapshots(batches, counts)], [day(0), day(3)])
 
+    def test_a_new_row_count_level_is_accepted_the_second_time(self):
+        def days(*rows):
+            batches = [batch(offset) for offset in range(len(rows))]
+            counts = {f"b{offset}": value for offset, value in enumerate(rows)}
+            return [(item.day - D).days for item in rules.usable_snapshots(batches, counts)]
+
+        self.assertEqual(days(1000, 780, 780, 780), [0, 2, 3])  # 行数真的降了
+        self.assertEqual(days(1000, 1300, 1000, 1000), [0, 1, 3])  # 偶然多了一天
+        self.assertEqual(days(1000, 100, 500, 1000), [0, 3])  # 两份残缺但水平不同
+
     def test_segments_add_outbound_back_and_wait_for_sales(self):
         segments = rules.build_segments(
             usable(0, 1, 3, 4, 5), day(0), {"b0": 10, "b1": 3, "b3": 9, "b4": 0, "b5": 7},
