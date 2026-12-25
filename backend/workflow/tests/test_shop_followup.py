@@ -366,6 +366,18 @@ class FlowTests(TestCase):
         self.assertIn("缺 8 月 20 日库存快照", evening["text"])
         self.assertEqual(ShopFollowupIssue.objects.count(), 0)
 
+    def test_evening_missing_message_does_not_deny_the_noon_finding(self):
+        start = date(2026, 8, 20)
+        source = make_facts(start, available=0)
+        source["sales"] = None
+        for hour in (13, 18):
+            run_id = f"run-{uuid4()}"
+            result = service.check(run_id, datetime(start.year, start.month, start.day, hour, tzinfo=service.SHANGHAI),
+                                   [], {STORE: source})
+            service.settle(run_id)
+        self.assertIn("环比、缺货已查。", result["text"])
+        self.assertNotIn("没有新问题", result["text"])
+
     def test_yoy_reports_once_then_weekly(self):
         start = date(2026, 8, 20)
         low = lambda _day: 700_000

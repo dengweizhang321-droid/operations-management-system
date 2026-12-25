@@ -336,8 +336,11 @@ def _candidates(shop: dict, result: dict, met: set, config: dict, check_date: da
         missing["日期表"] = result["calendarWarnings"]
     if final and missing:
         checked = [label for label in KIND_LABELS.values() if label not in missing]
+        # 13:00 已经报过新问题的，这里不能说“没有新问题”。
+        found_today = due["first"] or ShopFollowupIssue.objects.filter(
+            store_key=store_key, first_found_date=check_date).exists()
         add("other", "missing", f"missing:{store_key}:{check_date.isoformat()}", None,
-            lines=text.missing_block(missing, checked, len(due["first"])))
+            lines=text.missing_block(missing, checked, bool(found_today)))
     return [*due["first"], *due["other"]]
 
 

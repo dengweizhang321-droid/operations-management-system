@@ -116,11 +116,11 @@ def weekly_block(issue, age: int) -> list[str]:
     return [f"同比问题还在：近 7 天发货{change}，已经第 {age} 天。"]
 
 
-def missing_block(missing: dict, checked: list[str], new_count: int) -> list[str]:
+def missing_block(missing: dict, checked: list[str], found_today: bool) -> list[str]:
     lines = ["有数据没到，今天有项目没判断：" if set(missing) - {"日期表"} else "日期表需要补填："]
     lines += [f"· {label}：{'；'.join(reasons)}" for label, reasons in missing.items()]
     if checked:
-        lines.append(f"{'、'.join(checked)}已查" + ("，没有新问题。" if not new_count else "。"))
+        lines.append(f"{'、'.join(checked)}已查" + ("。" if found_today else "，没有新问题。"))
     return lines
 
 
