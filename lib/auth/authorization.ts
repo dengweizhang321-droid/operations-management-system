@@ -45,7 +45,8 @@ export type AppPrincipal = {
 export type AppPrincipalRequirement = {
   /**
    * How a route opens itself to store-bound accounts. A route that sets it must
-   * also limit what it reads to the account's stores; without it they get 403.
+   * also limit what it reads to `resolvePrincipalStores(principal.scope.stores)`;
+   * `scope.stores` itself still lists stores disabled since. Without it they get 403.
    */
   storeScoped?: { page: PageId };
 };

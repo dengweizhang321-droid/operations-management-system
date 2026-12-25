@@ -157,8 +157,10 @@ def verify_principal(request: HttpRequest, *, store_page: str | None = None) -> 
     """Verify the signed identity.
 
     ``store_page`` is how an endpoint opens itself to store-bound accounts; such an
-    endpoint must also limit its own queries to ``principal.store_keys``. Without
-    it every store-bound account is refused.
+    endpoint must also limit its own queries to the stores returned by
+    ``resolve_principal_stores(principal.store_keys)``. ``store_keys`` itself is
+    the binding and still lists stores disabled since. Without ``store_page`` every
+    store-bound account is refused.
     """
     secret, staff = _signing_secret(request)
     principal_b64 = _required_header(request, "X-Teruisi-Principal")
