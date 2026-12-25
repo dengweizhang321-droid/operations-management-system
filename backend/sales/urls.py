@@ -1,7 +1,7 @@
 from django.conf import settings
 from django.urls import path
 
-from . import shop_followup_facts, views, write_views
+from . import views, write_views
 from .analysis_continuation import continuation
 
 
@@ -15,7 +15,6 @@ analytics_patterns = [
     path("category-analysis/subdivisions", views.category_subdivisions, name="sales-category-subdivisions"),
     path("product-subdivisions", views.product_subdivisions, name="sales-product-subdivisions"),
     path("consumers/query", views.consumer_query, name="sales-consumer-query"),
-    path("shop-followup-facts", shop_followup_facts.view, name="sales-shop-followup-facts"),
 ]
 
 reader_import_patterns = [
