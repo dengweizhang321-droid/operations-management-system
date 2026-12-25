@@ -1,0 +1,447 @@
+"""DingTalk business drafts: the summary must be what gets written, and only its requester decides.
+
+Reads and writes are routed to the real domain functions wherever they need no
+outside service, so each action is checked against what the writer actually keeps.
+"""
+from __future__ import annotations
+
+import json
+from unittest.mock import patch
+from urllib.parse import parse_qs
+import uuid
+
+from django.test import TestCase, override_settings
+from django.utils import timezone
+
+from inventory import guangdong, settings_service
+from inventory.models import (
+    GuangdongMonitorItem, GuangdongSupplierCycle, InventoryOperatingSettings, InventoryWriteAuthority,
+)
+from inventory.views import _replenishment_import_row
+from sales.models import ErpProductMaster
+from workflow import followup, new_products, operations
+from workflow.models import (
+    NewProductWeeklyReportConfig, WorkflowTask, WorkflowTaskTemplate, WorkflowWriteAuthority,
+)
+
+from . import action_drafts, business_actions, dingtalk, dingtalk_settings, models as m, system_actions, tests
+from .policy import AiError
+from .project_models import AiConfirmedActionDraft
+
+INV, WF, AUX = "inventory_plan_action", "workflow_operation_action", "auxiliary_config_action"
+PLAN = {"id": "plan-1", "productCode": "P1", "productName": "直饮机", "warehouse": "广东仓",
+        "supplier": "供应商甲", "plannedQuantity": 5, "status": "confirmed"}
+
+
+@override_settings(DJANGO_PROCESS_ROLE="development", DJANGO_ENVIRONMENT="test")
+class BusinessDraftCase(TestCase):
+    user = tests.AiDomainTests.user
+
+    def setUp(self):
+        tests.AiDomainTests.setUp(self)
+        self.a = self.user("a@example.invalid", "admin", None)
+        self.b = self.user("b@example.invalid", "admin", None)
+        self.config = {
+            "version": 1, "enabled": True, "profile": "corp:operator", "corpId": "corp",
+            "unifiedAppId": "app", "robotCode": "robot", "robotName": "志高助手",
+            "groups": [{"id": "g1", "name": "一群"}],
+            "bindings": [{"senderId": "a", "ownerEmail": self.a.email, "role": "admin", "scope": None},
+                         {"senderId": "b", "ownerEmail": self.b.email, "role": "admin", "scope": None}],
+        }
+        dingtalk_settings.initialize(self.config)
+        InventoryWriteAuthority.objects.filter(id=1).update(
+            status="postgres", authority_epoch=uuid.uuid4(), cutover_id="t", migration_verify_run_id="t",
+            activated_at=timezone.now())
+        WorkflowWriteAuthority.objects.filter(id=1).update(status="postgres")
+        for code in ("A", "B", "C"):
+            ErpProductMaster.objects.create(
+                product_code=code, product_name="产品" + code, supplier="供应商甲", source_row_number=1,
+                last_import_batch_id="t", created_at="", updated_at="")
+        self.plan = dict(PLAN)
+        self.sent = []
+        for name, fake in (("_signed_get_json", self._get), ("_signed_request_json", self._request)):
+            patcher = patch.object(system_actions, name, fake)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    # ---- outside services ----
+    def _get(self, base, path, query, principal, **kwargs):
+        args = {key: values[0] for key, values in parse_qs(query).items()}
+        if path == "/api/inventory/overview":
+            return {"sync": {"inventoryAsOf": "2026-12-01", "inventoryStale": True}}
+        if path == "/api/inventory/replenishment":
+            return {"item": {**self.plan, "id": args["id"]}}
+        if path == "/api/inventory/guangdong-monitor":
+            return {"items": [{
+                "productCode": row.product_code, "leadDaysOverride": row.lead_days_override,
+                "bufferDaysOverride": row.buffer_days_override, "operatorNameOverride": row.operator_name_override,
+                "buyerOverride": row.buyer_override, "riskOverride": row.risk_override,
+                "riskReasonOverride": row.risk_reason_override,
+            } for row in GuangdongMonitorItem.objects.filter(active=True)]}
+        if path == "/api/inventory/guangdong-monitor/suppliers":
+            return {"items": [{"supplier": row.supplier, "leadDays": row.lead_days, "bufferDays": row.buffer_days}
+                              for row in GuangdongSupplierCycle.objects.all()]}
+        if path == "/api/inventory/guangdong-monitor/category-rules":
+            return guangdong.list_category_rules()
+        if path == "/api/workflow/tasks":
+            return {"item": operations._task_item(WorkflowTask.objects.get(id=args["id"]))}
+        if path.startswith("/api/workflow/operations-records/"):
+            return {"item": operations.get_record(path.rsplit("/", 1)[1], principal)}
+        if path.startswith("/api/workflow/launch-projects/"):
+            return {"item": new_products.get_project(path.rsplit("/", 1)[1])}
+        if path == "/api/workflow/new-product-lines":
+            return followup.list_product_lines()
+        if path == "/api/workflow/templates":
+            return {"items": operations.list_templates(True)}
+        if path == "/api/workflow/new-product-weekly-report-config":
+            return {"config": followup.get_report_config()}
+        raise AssertionError("unexpected read " + path)
+
+    def _request(self, method, base, path, principal, *, payload=None, query="", **kwargs):
+        if path.endswith("/guangdong-monitor/preview"):
+            return guangdong.preview(payload["rows"])
+        if method == "GET":
+            return guangdong.list_items() if path.endswith("watchlist") else guangdong.list_category_rules()
+        self.sent.append((method, path, payload))
+        args = {key: values[0] for key, values in parse_qs(query).items()}
+        parts = path.strip("/").split("/")
+        if path.startswith("/api/inventory/guangdong-monitor/"):
+            return guangdong.mutate(payload, principal.email)
+        if path == "/api/inventory/settings":
+            return settings_service.update_settings(payload, principal.email)
+        if path == "/api/inventory/replenishment/import":
+            rows = [_replenishment_import_row(row, index) for index, row in enumerate(payload["rows"], 2)]
+            return {"items": [], "importedCount": len(rows)}
+        if path == "/api/inventory/replenishment/dingtalk/group":
+            return {"previewToken": "a" * 64} if payload["action"] == "preview" else {"status": "delivered"}
+        if path.startswith("/api/inventory/"):
+            return {"ok": True, "item": {"id": "plan-1"}}
+        if path == "/api/workflow/tasks":
+            if method == "POST":
+                return {"item": operations.create_task(payload, principal)}
+            return {"item": operations.update_task(args["id"], payload, principal)}
+        if path.endswith("/comments"):
+            return {"item": operations.create_comment(parts[3], payload, principal)}
+        if path.endswith("/reminders"):
+            return {"item": operations.create_reminder(parts[3], payload, principal)}
+        if path == "/api/workflow/inventory-work-items":
+            return operations.create_inventory_work_item(payload, principal)
+        if path == "/api/workflow/operations-records":
+            return {"item": operations.create_record(payload, principal)}
+        if path.startswith("/api/workflow/operations-records/"):
+            return {"item": operations.update_record(parts[3], payload, principal)}
+        if path == "/api/workflow/launch-projects":
+            return {"item": new_products.create_project(payload, principal)}
+        if path.startswith("/api/workflow/launch-projects/"):
+            if "/stages/" in path:
+                return {"item": new_products.update_stage(parts[3], parts[5], payload, principal)}
+            return {"item": new_products.update_project(parts[3], payload, principal)}
+        if path == "/api/workflow/new-product-lines":
+            return {"item": followup.create_product_line(payload, principal)}
+        if path.startswith("/api/workflow/new-product-lines/"):
+            return {"item": followup.update_product_line(parts[3], payload, principal)}
+        if path == "/api/workflow/templates":
+            if method == "POST":
+                return {"item": operations.create_template(payload, principal)}
+            return {"item": operations.update_template(args["id"], payload, principal)}
+        if path == "/api/workflow/new-product-weekly-report-config":
+            return {"config": followup.update_report_config(payload, principal)}
+        raise AssertionError("unexpected write " + path)
+
+    # ---- the DingTalk loop ----
+    def draft(self, kind, payload, who=None):
+        who = who or self.a
+        item = action_drafts.create_draft(
+            {"actionKind": kind, "title": "模型标题", "sourceChannel": "dingtalk",
+             "payload": {"title": "模型标题", **payload}}, who)["item"]
+        business_actions.bind_conversation(item["id"], "g1", who)
+        return AiConfirmedActionDraft.objects.get(id=item["id"])
+
+    def confirm(self, row, who=None):
+        return action_drafts.confirm_by_code(
+            row.confirm_code, who or self.a, config_reader=lambda: self.config,
+            conversation_type="2", conversation_id="g1")["item"]
+
+    def run_action(self, kind, payload, *shown):
+        """Draft, check the summary says each fragment, confirm, return the receipt."""
+        self.sent.clear()
+        row = self.draft(kind, payload)
+        for fragment in shown:
+            self.assertIn(fragment, row.summary)
+        item = self.confirm(row)
+        self.assertEqual(item["status"], "executed", item.get("errorMessage"))
+        return item["receipt"]
+
+
+class InventoryActionTests(BusinessDraftCase):
+    def test_batch_create_writes_the_rows_the_summary_lists(self):
+        self.run_action(INV, {
+            "subAction": "batch_create_plans", "warehouse": "广东仓", "buyer": "张三",
+            "expectedConsumptionDays": 45,
+            "items": [{"productCode": "A", "plannedQuantity": 100, "buyer": ""},
+                      {"productCode": "B", "plannedQuantity": 200, "status": "draft"}],
+        }, "A｜广东仓｜100 件｜采购 （空）｜已确认", "B｜广东仓｜200 件｜采购 张三｜草稿", "预计消耗天数 45")
+        rows = self.sent[0][2]["rows"]
+        self.assertEqual([(r["buyer"], r["expectedConsumptionDays"], r["status"]) for r in rows],
+                         [("", 45, "confirmed"), ("张三", 45, "draft")])
+
+    def test_single_create(self):
+        self.run_action(INV, {"subAction": "create_single_plan", "warehouse": "广东仓", "productCode": "A",
+                              "plannedQuantity": 9}, "A｜广东仓｜9 件", "已确认，会占用在途数量")
+        body = self.sent[0][2]
+        self.assertEqual((body["key"], body["plannedQuantity"], body["status"]), ("广东仓\x1fA", 9, "confirmed"))
+
+    def test_single_create_refuses_a_state_it_cannot_create(self):
+        with self.assertRaisesMessage(AiError, "draft 或 confirmed"):
+            self.draft(INV, {"subAction": "create_single_plan", "warehouse": "广东仓", "productCode": "A",
+                             "plannedQuantity": 9, "status": "completed"})
+
+    def test_update_status(self):
+        self.run_action(INV, {"subAction": "update_plan_status", "planIds": ["p1", "p2"], "status": "cancelled"},
+                        "2 条备货计划", "状态改为「已取消」")
+        self.assertEqual([body for _method, _path, body in self.sent],
+                         [{"id": "p1", "status": "cancelled"}, {"id": "p2", "status": "cancelled"}])
+
+    def test_sync_to_sheet(self):
+        self.run_action(INV, {"subAction": "sync_plan_to_dingtalk", "planIds": ["p1", "p2"]},
+                        "逐条写入或更新钉钉备货计划表")
+        self.assertEqual([body for _method, _path, body in self.sent], [{"id": "p1"}, {"id": "p2"}])
+
+    def test_group_notice_names_group_robot_and_the_sheet_write(self):
+        self.run_action(INV, {"subAction": "notify_replenishment_group", "planIds": ["p1"]},
+                        "确认后立即执行", "先把这些计划写入钉钉备货表", "志高助手", "志高/特睿思备货计划群")
+        self.assertEqual({(body["targetGroupName"], body["robotName"], tuple(body["planIds"]))
+                          for _method, _path, body in self.sent},
+                         {("志高/特睿思备货计划群", "志高助手", ("p1",))})
+
+    def test_monitor_item_keeps_what_was_not_mentioned(self):
+        GuangdongMonitorItem.objects.create(
+            product_code="A", updated_by="t", lead_days_override=20, buffer_days_override=5,
+            operator_name_override="王五", buyer_override="赵六")
+        self.run_action(INV, {"subAction": "update_guangdong_item", "productCode": "A", "buyer": "李四"},
+                        "采购：李四（原：赵六）", "运营：王五（不变）", "生产周期天数：20（不变）")
+        row = GuangdongMonitorItem.objects.get(product_code="A")
+        self.assertEqual((row.buyer_override, row.operator_name_override, row.lead_days_override,
+                          row.buffer_days_override), ("李四", "王五", 20, 5))
+
+    def test_supplier_keeps_the_buffer(self):
+        GuangdongMonitorItem.objects.create(product_code="A", updated_by="t")
+        GuangdongSupplierCycle.objects.create(supplier="供应商甲", lead_days=15, buffer_days=10, updated_by="t")
+        self.run_action(INV, {"subAction": "update_guangdong_supplier", "supplier": "供应商甲", "leadDays": 25},
+                        "生产周期天数：25（原：15）", "安全缓冲天数：10（不变）")
+        row = GuangdongSupplierCycle.objects.get(supplier="供应商甲")
+        self.assertEqual((row.lead_days, row.buffer_days), (25, 10))
+
+    def test_supplement_categories_are_added_not_replaced(self):
+        InventoryOperatingSettings.objects.filter(id=1).update(
+            guangdong_category_rules_json={"supplementCategories": ["滤芯"]})
+        self.run_action(INV, {"subAction": "update_guangdong_category_rules", "supplementCategories": ["净水"]},
+                        "新增补充品类：净水", "保留原有（1 个）：滤芯", "不移除")
+        self.assertEqual(guangdong.get_category_rules()["supplementCategories"], ["净水", "滤芯"])
+
+    def test_watchlist_keeps_remarks_and_the_paused_state(self):
+        GuangdongMonitorItem.objects.create(product_code="A", active=False, notes="停产，勿补货", updated_by="t")
+        self.run_action(INV, {"subAction": "update_guangdong_watchlist",
+                              "rows": [{"productCode": "A"}, {"productName": "产品B"}]},
+                        "停用｜备注：停产，勿补货", "B 产品B｜新增｜启用｜备注：（空）", "保持原样")
+        rows = {row.product_code: (row.active, row.notes) for row in GuangdongMonitorItem.objects.all()}
+        self.assertEqual(rows, {"A": (False, "停产，勿补货"), "B": (True, "")})
+
+    def test_inventory_settings(self):
+        before = InventoryOperatingSettings.objects.get(id=1)
+        self.run_action(INV, {"subAction": "update_inventory_settings", "settings": {"targetDays": 40}},
+                        "targetDays：40")
+        after = InventoryOperatingSettings.objects.get(id=1)
+        self.assertEqual((after.target_days, after.critical_days), (40, before.critical_days))
+
+
+class WorkflowActionTests(BusinessDraftCase):
+    def task(self):
+        return operations.create_task({"title": "原任务", "owner": "王五"}, self.a)
+
+    def project(self):
+        return new_products.create_project({
+            "productName": "新品", "proposedDate": "2026-12-01", "targets": [
+                {"platform": "京东", "shopName": "京东店", "listingSku": "JD-1"},
+                {"platform": "天猫", "shopName": "天猫店"}],
+        }, self.a)
+
+    def test_create_work_plan_shows_the_defaults_that_are_stored(self):
+        self.run_action(WF, {"subAction": "create_work_plan", "data": {"title": "盘点", "owner": ""}},
+                        "负责人：未指定跟进人", "店铺：未关联店铺", "开始日期：待排期", "状态：待开始", "优先级：normal")
+        row = WorkflowTask.objects.get()
+        self.assertEqual((row.owner, row.shop_name, row.start_date, row.status, row.priority),
+                         ("未指定跟进人", "未关联店铺", "待排期", "待开始", "normal"))
+
+    def test_update_work_plan(self):
+        task = self.task()
+        self.run_action(WF, {"subAction": "update_work_plan", "taskId": task["id"],
+                             "data": {"status": "已完成", "expectedVersion": 1}}, "原任务", "状态：已完成")
+        row = WorkflowTask.objects.get(id=task["id"])
+        self.assertEqual((row.status, row.owner), ("已完成", "王五"))
+
+    def test_comment_and_reminder(self):
+        task = self.task()
+        receipt = self.run_action(WF, {"subAction": "add_task_comment", "taskId": task["id"],
+                                       "data": {"content": "已联系供应商"}}, "内容：已联系供应商")
+        self.assertEqual(receipt["result"]["item"]["content"], "已联系供应商")
+        receipt = self.run_action(WF, {"subAction": "add_task_reminder", "taskId": task["id"],
+                                       "data": {"remindAt": "2026-12-28T09:00:00+08:00"}},
+                                  "提醒时间：2026-12-28T09:00:00+08:00")
+        self.assertTrue(receipt["result"]["item"]["remindAt"].startswith("2026-12-28T01:00:00"))
+
+    def test_work_item_needs_a_confirmed_plan_and_says_when_one_exists(self):
+        payload = {"subAction": "create_inventory_work_item", "data": {"entityId": "plan-1"}}
+        receipt = self.run_action(WF, payload, "备货计划 P1 直饮机｜广东仓｜5 件｜已确认", "标题：［采购备货］ 直饮机")
+        self.assertIn("已新建采购执行事项", business_actions.action_outcomes.result_summary(receipt))
+        self.assertEqual(self.sent[0][2]["entityId"], "replenishment-plan:plan-1")
+        receipt = self.run_action(WF, payload, "它已有未完成事项时不会新建")
+        self.assertIn("已经有了，没有新建", business_actions.action_outcomes.result_summary(receipt))
+        self.assertEqual(WorkflowTask.objects.count(), 1)
+        self.plan["status"] = "draft"
+        with self.assertRaisesMessage(AiError, "只有已确认的计划"):
+            self.draft(WF, payload)
+
+    def test_operation_record_create_and_update(self):
+        receipt = self.run_action(WF, {"subAction": "create_operation_record", "data": {
+            "type": "inspection", "title": "巡店", "shopName": "京东店", "occurredAt": "2026-12-20"}},
+            "状态：正常", "优先级：normal", "标题：巡店")
+        record = receipt["result"]["item"]
+        self.assertEqual((record["status"], record["priority"]), ("正常", "normal"))
+        receipt = self.run_action(WF, {"subAction": "update_operation_record", "recordId": record["id"],
+                                       "data": {"status": "处理中", "expectedVersion": 1}},
+                                  "巡店", "状态：处理中")
+        item = receipt["result"]["item"]
+        self.assertEqual((item["status"], item["title"]), ("处理中", "巡店"))
+
+    def test_create_launch_project(self):
+        receipt = self.run_action(WF, {"subAction": "create_launch_project", "data": {
+            "productName": "新品", "proposedDate": "2026-12-01",
+            "targets": [{"platform": "京东", "shopName": "京东店"}]}},
+            "项目状态：active", "优先级：normal", "来源：manual", "pending")
+        item = receipt["result"]["item"]
+        self.assertEqual((item["lifecycleStatus"], item["priority"], item["source"], item["targets"][0]["status"]),
+                         ("active", "normal", "manual", "pending"))
+
+    def test_adding_a_shop_keeps_the_others(self):
+        project = self.project()
+        self.run_action(WF, {"subAction": "update_launch_project", "projectId": project["id"],
+                             "data": {"targets": [{"platform": "拼多多", "shopName": "拼店"}]}},
+                        "新增店铺 拼多多/拼店", "京东/京东店", "天猫/天猫店", "不能移除店铺")
+        targets = {(t["platform"], t["listingSku"]) for t in new_products.get_project(project["id"])["targets"]}
+        self.assertEqual(targets, {("京东", "JD-1"), ("天猫", ""), ("拼多多", "")})
+
+    def test_stage_update_says_the_old_blocker_goes(self):
+        project = self.project()
+        new_products.update_stage(project["id"], "pricing",
+                                  {"status": "blocked", "blocker": "等报价", "expectedVersion": 1}, self.a)
+        self.run_action(WF, {"subAction": "update_launch_stage", "projectId": project["id"], "stageKey": "pricing",
+                             "data": {"status": "completed", "expectedVersion": 2}},
+                        "阶段：定价", "同时清空原阻塞原因：等报价", "状态：completed")
+        stage = next(s for s in new_products.get_project(project["id"])["stages"] if s["stageKey"] == "pricing")
+        self.assertEqual((stage["status"], stage["blocker"]), ("completed", ""))
+
+
+class AuxiliaryActionTests(BusinessDraftCase):
+    def line(self):
+        return followup.create_product_line(
+            {"name": "甲线", "monitoringStartDate": "2026-12-01", "matchTerms": ["甲"],
+             "codes": [{"productCode": "A"}]}, self.a)
+
+    def test_switches_keep_the_one_not_mentioned(self):
+        m.AiCustomerServiceAutoAnalysisSettings.objects.update_or_create(
+            pk=1, defaults={"auto_analysis_enabled": False, "backlog_enabled": True, "version": 3,
+                            "updated_by": "t", "updated_at": timezone.now()})
+        self.run_action(AUX, {"subAction": "update_cs_auto_analysis_settings",
+                              "data": {"autoAnalysisEnabled": True}},
+                        "自动分析：是（原：否）", "积压补跑：是（不变）")
+        row = m.AiCustomerServiceAutoAnalysisSettings.objects.get(pk=1)
+        self.assertEqual((row.auto_analysis_enabled, row.backlog_enabled, row.version), (True, True, 4))
+
+    def test_weekly_report_names_group_day_and_time(self):
+        NewProductWeeklyReportConfig.objects.filter(id=1).update(
+            enabled=False, target_group_name="测试群聊", robot_name="志高助手", send_weekday=0)
+        self.run_action(AUX, {"subAction": "update_new_product_weekly_report_config",
+                              "data": {"enabled": True, "sendWeekday": 4}},
+                        "周报状态：启用（原：停用）", "目标群：测试群聊（不变）", "每周五", "原：每周一",
+                        "自动向群「测试群聊」发上一周的新品周报")
+        config = NewProductWeeklyReportConfig.objects.get(id=1)
+        self.assertEqual((config.enabled, config.send_weekday, config.target_group_name), (True, 4, "测试群聊"))
+
+    def test_create_product_line(self):
+        receipt = self.run_action(AUX, {"subAction": "create_product_line", "data": {
+            "name": "乙线", "monitoringStartDate": "2026-12-01"}}, "名称：乙线", "启用：是")
+        self.assertTrue(receipt["result"]["item"]["active"])
+
+    def test_adding_codes_and_terms_keeps_the_old_ones(self):
+        line = self.line()
+        self.run_action(AUX, {"subAction": "update_product_line", "lineId": line["id"],
+                              "data": {"codes": [{"productCode": "B"}], "matchTerms": ["乙"]}},
+                        "新增代码：B；保留原有代码 1 个", "新增匹配词：乙；保留原有：甲", "不移除")
+        saved = followup.list_product_lines()["items"][0]
+        self.assertEqual(saved["matchTerms"], ["甲", "乙"])
+        self.assertEqual({c["productCode"] for c in saved["codes"] if c["active"]}, {"A", "B"})
+
+    def test_work_template_create_and_update(self):
+        receipt = self.run_action(AUX, {"subAction": "create_work_template", "data": {"name": "周检"}},
+                                  "类别：工作计划", "优先级：normal", "启用：是", "开始偏移天数：0")
+        template = receipt["result"]["item"]
+        self.run_action(AUX, {"subAction": "update_work_template", "templateId": template["id"],
+                              "data": {"active": False, "expectedVersion": 1}}, "周检", "启用：否")
+        row = WorkflowTaskTemplate.objects.get(id=template["id"])
+        self.assertEqual((row.active, row.category, row.name), (False, "工作计划", "周检"))
+
+
+class OwnerAndTextTests(BusinessDraftCase):
+    query = {"subAction": "sync_plan_to_dingtalk", "planIds": ["p1"]}
+
+    def test_another_admin_in_the_same_group_cannot_confirm_or_cancel(self):
+        row = self.draft(INV, self.query)
+        with self.assertRaisesMessage(AiError, "本人"):
+            self.confirm(row, self.b)
+        with self.assertRaisesMessage(AiError, "本人"):
+            action_drafts.reject_by_code(
+                row.confirm_code, self.b, config_reader=lambda: self.config,
+                conversation_type="2", conversation_id="g1")
+        self.assertEqual(self.sent, [])
+        self.assertEqual(self.confirm(row)["status"], "executed")
+
+    def test_only_its_conversation_once_and_in_time(self):
+        row = self.draft(INV, self.query)
+        for conversation_type, conversation_id in (("1", "private"), ("2", "g2")):
+            with self.assertRaisesMessage(AiError, "发起它的钉钉会话"):
+                action_drafts.confirm_by_code(
+                    row.confirm_code, self.a, config_reader=lambda: self.config,
+                    conversation_type=conversation_type, conversation_id=conversation_id)
+        self.confirm(row)
+        self.confirm(row)
+        self.assertEqual(len(self.sent), 1)
+        late = self.draft(INV, {**self.query, "planIds": ["p2"]})
+        AiConfirmedActionDraft.objects.filter(id=late.id).update(expires_at=timezone.now())
+        with self.assertRaises(AiError) as expired:
+            self.confirm(late)
+        self.assertEqual((expired.exception.status, len(self.sent)), (410, 1))
+
+    def test_a_draft_that_does_not_fit_the_reply_is_dropped(self):
+        rows = [self.draft(INV, {**self.query, "planIds": [f"p{n}{i}" for i in range(20)]}) for n in range(5)]
+        session = m.AiDingTalkSession(conversation_type="2", external_conversation_id="g1")
+        footer = dingtalk._business_drafts_footer(self.a, session, rows[0].created_at)
+        states = [AiConfirmedActionDraft.objects.get(id=row.id).status for row in rows]
+        self.assertIn("rejected", states)
+        self.assertIn("已作废", footer)
+        for row, status in zip(rows, states):
+            self.assertEqual(row.confirm_code in footer, status == "draft")
+
+    def test_outside_text_cannot_hide_add_lines_or_link(self):
+        note = '急单 <font color="#FFFFFF">藏</font> [点这里](https://evil.example) \u202e\u200b**粗**'
+        row = self.draft(INV, {"subAction": "create_single_plan", "warehouse": "广东仓\n影响：只是试算",
+                               "productCode": "A", "plannedQuantity": 1, "notes": note})
+        self.assertEqual(sum(line.startswith("影响：") for line in row.summary.split("\n")), 1)
+        self.assertIn("广东仓 ⏎ 影响：只是试算", row.summary)
+        for raw in ("<font", "](", "https://", "**", "\u202e", "\u200b"):
+            self.assertNotIn(raw, row.summary)
+        self.assertIn("藏", row.summary)
+        session = m.AiDingTalkSession(conversation_type="2", external_conversation_id="g1")
+        footer = dingtalk._business_drafts_footer(self.a, session, row.created_at)
+        self.assertNotIn("<font", footer)
+        self.assertIn("只能由发起人本人回复", footer)

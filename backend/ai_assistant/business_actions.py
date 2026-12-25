@@ -116,6 +116,7 @@ _LABELS = {
     "remindAt": "提醒时间", "autoAnalysisEnabled": "自动分析", "backlogEnabled": "积压补跑",
     "lifecycleStatus": "项目状态", "source": "来源", "active": "启用",
     "startOffsetDays": "开始偏移天数", "dueOffsetDays": "截止偏移天数",
+    "entityId": "业务标识", "entityType": "对象类型", "label": "对象名称",
 }
 _STAGES = {"modeling": "建模", "pricing": "定价", "image": "图片", "video": "视频", "listing": "上架",
            "stocking": "备货", "review": "复盘"}
