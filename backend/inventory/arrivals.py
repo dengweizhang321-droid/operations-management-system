@@ -1023,7 +1023,8 @@ def _fix_allocations(
         before = _rule_plan(plan, previous, baselines[plan.id]).override
         entries = rules.restate(inputs, _stored_segments(code, start), usable, entries, plan.id, before)
     _sync_allocations(code, entries, live, start, timezone.now())
-    return _ledger_json(rules.freeze(_stored_segments(code), _stored_entries(code), live))
+    # 只定下算过的计划。刚确认还没算过的不能进名单，否则这些段里早到的货永远轮不到它。
+    return _ledger_json(rules.freeze(_stored_segments(code), _stored_entries(code), live & set(state.plan_ids)))
 
 
 def _count_override(plan: ReplenishmentPlanItem) -> None:

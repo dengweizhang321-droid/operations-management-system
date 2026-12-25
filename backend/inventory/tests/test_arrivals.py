@@ -731,6 +731,17 @@ class ArrivalFlowTests(TestCase):
         self.assertEqual(self.figures("a"), (0, 10))
         self.assertEqual(sum(PlanArrivalAllocation.objects.values_list("quantity", flat=True)), 9)
 
+    def test_a_plan_not_yet_calculated_still_gets_what_already_arrived(self):
+        self.plan("A", -12, 10)
+        self.publish(-12, 0)
+        self.publish(-10, 30)
+        self.ship(-1, 1, code="OTHER")
+        arrivals.recalculate(OPERATOR, start=True)
+        self.plan("B", -11, 20)  # 刚确认，还没重算就有人改了 A
+        arrivals.set_received(OPERATOR, "A", 9, self.at(-1), "少到 1 件", 10)
+        arrivals.recalculate(OPERATOR)
+        self.assertEqual((self.figures("A"), self.figures("B")), ((9, 1), (20, 0)))
+
     def test_endpoint_checks_role_and_fields(self):
         self.plan("A", -10, 10)
         path = "/api/inventory/replenishment/arrivals"
