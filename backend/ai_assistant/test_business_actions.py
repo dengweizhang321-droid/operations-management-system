@@ -392,6 +392,56 @@ class AuxiliaryActionTests(BusinessDraftCase):
         self.assertEqual((row.active, row.category, row.name), (False, "工作计划", "周检"))
 
 
+class ChangedSinceDraftTests(BusinessDraftCase):
+    def blocked(self, row, *shown):
+        with self.assertRaisesMessage(AiError, "内容刚被改过，请重新下指令") as caught:
+            self.confirm(row)
+        for fragment in shown:
+            self.assertIn(fragment, str(caught.exception))
+        self.assertEqual(self.sent, [])
+        self.assertEqual(AiConfirmedActionDraft.objects.get(id=row.id).status, "rejected")
+
+    def test_a_field_carried_back_was_edited_on_the_page(self):
+        GuangdongMonitorItem.objects.create(product_code="A", operator_name_override="王五", updated_by="t")
+        row = self.draft(INV, {"subAction": "update_guangdong_item", "productCode": "A", "buyer": "李四"})
+        GuangdongMonitorItem.objects.update(operator_name_override="张三")
+        self.blocked(row, "草稿时：运营：王五（不变）", "现在：运营：张三（不变）")
+
+    def test_supplier_category_and_watchlist_values(self):
+        GuangdongMonitorItem.objects.create(product_code="A", notes="旧备注", updated_by="t")
+        GuangdongSupplierCycle.objects.create(supplier="供应商甲", lead_days=15, buffer_days=10, updated_by="t")
+        InventoryOperatingSettings.objects.filter(id=1).update(
+            guangdong_category_rules_json={"supplementCategories": ["滤芯"]})
+        supplier = self.draft(INV, {"subAction": "update_guangdong_supplier", "supplier": "供应商甲", "leadDays": 25})
+        categories = self.draft(INV, {"subAction": "update_guangdong_category_rules",
+                                      "supplementCategories": ["净水"]})
+        watchlist = self.draft(INV, {"subAction": "update_guangdong_watchlist",
+                                     "rows": [{"productCode": "A", "active": False}]})
+        GuangdongSupplierCycle.objects.update(buffer_days=12)
+        InventoryOperatingSettings.objects.filter(id=1).update(
+            guangdong_category_rules_json={"supplementCategories": ["滤芯", "龙头"]})
+        GuangdongMonitorItem.objects.update(notes="页面上刚写的")
+        self.blocked(supplier, "安全缓冲天数：12")
+        self.blocked(categories, "龙头")
+        self.blocked(watchlist, "页面上刚写的")
+
+    def test_a_version_moved_where_the_summary_only_counts(self):
+        line = followup.create_product_line(
+            {"name": "甲线", "monitoringStartDate": "2026-12-01", "codes": [{"productCode": "A"}]}, self.a)
+        row = self.draft(AUX, {"subAction": "update_product_line", "lineId": line["id"],
+                               "data": {"codes": [{"productCode": "B"}]}})
+        followup.update_product_line(line["id"], {"expectedVersion": 1, "codes": [{"productCode": "C"}]}, self.a)
+        self.blocked(row, "现在：当前版本号：2", "产品代码：少了 A，多了 C")
+
+    def test_an_unreadable_value_keeps_the_draft(self):
+        row = self.draft(INV, {"subAction": "sync_plan_to_dingtalk", "planIds": ["p1"]})
+        with patch.object(system_actions, "_signed_get_json",
+                          side_effect=AiError("超时", "business_target_read_failed", 503)):
+            with self.assertRaisesMessage(AiError, "暂时读不到现值"):
+                self.confirm(row)
+        self.assertEqual(self.confirm(row)["status"], "executed")
+
+
 class OwnerAndTextTests(BusinessDraftCase):
     query = {"subAction": "sync_plan_to_dingtalk", "planIds": ["p1"]}
 

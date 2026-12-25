@@ -545,7 +545,9 @@ def create_draft(body: dict[str, Any], principal, *, stock_warning: str | None =
     requested = body["payload"]
     if action_kind in business_actions.BUSINESS_KINDS and source_channel == "dingtalk":
         # The chat confirms from the summary alone: the server writes it, not the model.
-        title, summary, requested = business_actions.describe(action_kind, requested, principal)
+        title, summary, described = business_actions.describe(action_kind, requested, principal)
+        # What it was written from, so that confirming can tell whether anything moved.
+        requested = {**described, "basis": {"request": requested, "summary": summary}}
     clean_payload = _validate_kind_payload(action_kind, requested)
     if source_channel == "web":
         # DingTalk business drafts get the same line when bound to their conversation.
@@ -881,6 +883,15 @@ def confirm_and_execute(
     payload = json.loads(row.payload_json or "{}")
     if digest({"actionKind": row.action_kind, "title": row.title, "payload": payload}) != row.payload_digest:
         raise AiError("草稿载荷完整性校验失败，请重新生成后再确认", "digest_mismatch", 409)
+
+    if row.action_kind in business_actions.BUSINESS_KINDS:
+        changed = business_actions.changes_since_draft(row.action_kind, payload, principal)
+        if changed:
+            message = f"内容刚被改过，请重新下指令。本次没有执行。\n{changed}"
+            with mutation(principal):
+                AiConfirmedActionDraft.objects.filter(id=row.id, status="draft").update(
+                    status="rejected", error_message=message, updated_at=now)
+            raise AiError(message, "conflict", 409)
 
     with mutation(principal):
         updated = AiConfirmedActionDraft.objects.filter(

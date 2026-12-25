@@ -4,9 +4,12 @@ The person confirms in chat from the summary alone, so this module writes it fro
 the payload that will run (never from model text): unlisted fields are refused,
 targets are looked up by id, and anything too long is refused instead of cut.
 A draft is bound to the DingTalk conversation that asked for it.
+Confirming reads everything again first: if it no longer gives the same summary
+and payload, nothing runs.
 """
 from __future__ import annotations
 
+import copy
 import json
 import re
 from typing import Any
@@ -117,6 +120,7 @@ _LABELS = {
     "lifecycleStatus": "项目状态", "source": "来源", "active": "启用",
     "startOffsetDays": "开始偏移天数", "dueOffsetDays": "截止偏移天数",
     "entityId": "业务标识", "entityType": "对象类型", "label": "对象名称",
+    "codes": "产品代码", "matchTerms": "匹配词", "targets": "目标店铺",
 }
 _STAGES = {"modeling": "建模", "pricing": "定价", "image": "图片", "video": "视频", "listing": "上架",
            "stocking": "备货", "review": "复盘"}
@@ -750,7 +754,7 @@ def describe(action_kind: str, payload: object, principal) -> tuple[str, str, di
     if action not in _KIND_ACTIONS.get(action_kind, ()):
         raise _bad(f"不支持的动作：{action or '（空）'}")
     clean = {
-        key: value for key, value in payload.items()
+        key: copy.deepcopy(value) for key, value in payload.items()
         if key not in {"title", "summary", "subAction", "sourceConversationId"} and value is not None
     }
     unknown = sorted(set(clean) - _ALLOWED[action])
@@ -767,6 +771,56 @@ def describe(action_kind: str, payload: object, principal) -> tuple[str, str, di
     if len(summary) > MAX_SUMMARY:
         raise _bad("内容太长，钉钉里放不下完整摘要；请分批下达或到网页操作")
     return _TITLES[action], summary, {"subAction": action, **clean}
+
+
+def _difference(before: dict[str, Any], after: dict[str, Any]) -> list[str]:
+    """What moved in the values to be written, for a change the summary only counts."""
+    old, new = ({**payload, **(payload.get("data") or {})} for payload in (before, after))
+    lines = []
+    for key in sorted(set(old) | set(new)):
+        was, now = old.get(key), new.get(key)
+        if key == "data" or canonical(was) == canonical(now):
+            continue
+        label = _LABELS.get(key) or _clean(key)
+        if isinstance(was, list) and isinstance(now, list):
+            gone, added = (
+                "、".join(str(item.get("productCode") or canonical(item)) if isinstance(item, dict) else str(item)
+                         for item in one if item not in other)
+                for one, other in ((was, now), (now, was))
+            )
+            lines.append(f"{label}：少了 {_show(gone)}，多了 {_show(added)}")
+        else:
+            lines.append(f"{label}：{_show(was)} → {_show(now)}")
+    return lines
+
+
+def changes_since_draft(action_kind: str, payload: dict[str, Any], principal) -> str:
+    """Read everything again just before running; empty means the approved draft still holds.
+
+    Writers that replace whole records would otherwise put the draft-time values back.
+    Call it outside the write lock: it reads other services.
+    """
+    basis = payload.get("basis")
+    if not isinstance(basis, dict):
+        return ""
+    try:
+        _title, summary, current = describe(action_kind, basis["request"], principal)
+    except AiError as error:
+        if error.status not in {400, 409}:
+            raise AiError(f"暂时读不到现值，本次没有执行，请稍后再回复确认：{error}", error.code, error.status) from error
+        return str(error)
+    approved = {key: value for key, value in payload.items() if key not in {"basis", "sourceConversationId"}}
+    before, after = basis["summary"].split("\n"), summary.split("\n")
+    # Line order follows key order, which storing the request does not keep.
+    if sorted(before) == sorted(after) and canonical(current) == canonical(approved):
+        return ""
+    lines = ([f"草稿时：{line.strip()}" for line in before if line not in after]
+             + [f"现在：{line.strip()}" for line in after if line not in before])
+    # A list the summary only counts (product codes) is spelled out.
+    lines += [line for line in _difference(approved, current) if "少了" in line or not lines]
+    lines = lines or ["要写入的内容和草稿时不一样"]
+    shown = "\n".join(lines[:20])[:1200]
+    return shown + ("\n（还有更多变化，请重新查询）" if len(lines) > 20 else "")
 
 
 def bind_conversation(draft_id: str, conversation_id: str, principal) -> None:

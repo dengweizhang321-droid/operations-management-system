@@ -68,7 +68,7 @@ def action_family(payload: dict[str, Any]) -> str:
 def content_digest(action_kind: str, payload: dict[str, Any]) -> str:
     """Identity of what would be written: wording, confirmation flags and plan remarks do not count."""
     content = {key: value for key, value in payload.items()
-               if key not in {"sourceConversationId", "acknowledgeStale", "skipFreshnessCheck"}}
+               if key not in {"sourceConversationId", "acknowledgeStale", "skipFreshnessCheck", "basis"}}
     if content.get("subAction") in _PLAN_CREATIONS:
         content.pop("notes", None)
         if isinstance(content.get("items"), list):
