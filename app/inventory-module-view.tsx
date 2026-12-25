@@ -1033,6 +1033,7 @@ export default function InventoryView({ customStartDate, customEndDate, currentU
     if (filters.planStatus === "overdue") void refreshActiveInventoryTab();
   }, [filters.planStatus, refreshActiveInventoryTab]);
   const planArrivals = usePlanArrivals(activeTab === "plan" ? overview?.plans : undefined, {
+    canManage: canManageInventory,
     onChanged: refreshOverduePlans,
     onError: (message) => window.alert(`到货计算没有完成：${message}`),
   });

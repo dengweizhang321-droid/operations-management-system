@@ -62,12 +62,13 @@ export type PlanArrivals = {
   summary: PlanArrivalSummary | null;
   progress: { done: number; total: number } | null;
   reload: () => void;
-  calculate: (scope: "all" | "changed") => Promise<void>;
+  /** quiet：页面自己发起的，失败不弹窗。 */
+  calculate: (scope: "all" | "changed", quiet?: boolean) => Promise<void>;
 };
 
 export function usePlanArrivals(
   plans: ReplenishmentPlanItem[] | undefined,
-  { onChanged, onError }: { onChanged: () => void; onError: (message: string) => void },
+  { canManage, onChanged, onError }: { canManage: boolean; onChanged: () => void; onError: (message: string) => void },
 ): PlanArrivals {
   const [loaded, setLoaded] = useState<Loaded>({ source: undefined, values: new Map(), failed: false });
   const [summary, setSummary] = useState<PlanArrivalSummary | null>(null);
@@ -75,6 +76,7 @@ export function usePlanArrivals(
   const [progress, setProgress] = useState<{ done: number; total: number } | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
   const running = useRef(false);
+  const autoTried = useRef("");
   const mounted = useRef(true);
   const callbacks = useRef({ onChanged, onError });
 
@@ -131,7 +133,7 @@ export function usePlanArrivals(
     setReloadKey(value => value + 1);
   }, []);
 
-  const calculate = useCallback(async (scope: "all" | "changed") => {
+  const calculate = useCallback(async (scope: "all" | "changed", quiet = false) => {
     if (running.current) return;
     running.current = true;
     try {
@@ -148,7 +150,7 @@ export function usePlanArrivals(
         setProgress({ done: value.calculatedCount, total: value.productCount });
       } while (cursor);
     } catch (error) {
-      if (mounted.current) callbacks.current.onError(messageOf(error));
+      if (mounted.current && !quiet) callbacks.current.onError(messageOf(error));
     } finally {
       running.current = false;
       if (mounted.current) {
@@ -158,6 +160,17 @@ export function usePlanArrivals(
       }
     }
   }, []);
+
+  // 打开页面发现有待重算的计划时补算一次。算完还是那几条（失败了）就不再自动试。
+  useEffect(() => {
+    if (!canManage || !plans || loaded.source !== plans || loaded.failed || running.current) return;
+    const stale = plans
+      .filter(plan => loaded.values.get(plan.id)?.arrival.calcStatus === "stale")
+      .map(plan => `${plan.id}|${signature(plan)}`).sort().join(",");
+    if (stale === autoTried.current) return;
+    autoTried.current = stale;
+    if (stale) void calculate("changed", true);
+  }, [calculate, canManage, loaded, plans]);
 
   const get = useCallback((plan: ReplenishmentPlanItem) => {
     const entry = loaded.values.get(plan.id);
