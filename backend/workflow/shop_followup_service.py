@@ -48,6 +48,9 @@ def _close(issue: ShopFollowupIssue, status: str, reason: str, check_date: date)
     issue.suppressing = False
     issue.next_check_date = None
     if issue.status != "open":
+        # 忽略原因和操作人保留；结束时间记情况解除这天，已结案列表按它算 14 天。
+        issue.closed_at = timezone.now()
+        issue.evidence = {**issue.evidence, "closedOn": check_date.isoformat()}
         _log(issue, "closed", f"已忽略的问题情况解除：{reason}")
         return
     issue.status, issue.close_reason, issue.closed_at, issue.closed_by = status, reason, timezone.now(), "系统"

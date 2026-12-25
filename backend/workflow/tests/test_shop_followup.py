@@ -11,6 +11,7 @@ from uuid import uuid4
 
 from django.db.models import F
 from django.test import SimpleTestCase, TestCase
+from django.utils import timezone
 
 from ai_assistant.shop_followup import render_summary
 from netshop.models import NetshopDataRevision, NetshopImportBatch, NetshopRow
@@ -386,6 +387,17 @@ class FlowTests(TestCase):
             service.settle(run_id)
         self.assertIn("环比、缺货已查。", result["text"])
         self.assertNotIn("没有新问题", result["text"])
+
+    def test_ignored_issue_that_clears_later_shows_in_recently_closed(self):
+        start = date(2026, 8, 20)
+        self.run_check(start, available=0)
+        issue = ShopFollowupIssue.objects.get()
+        service.ignore(issue.id, issue.version, "等下一批", "ops@example.test")
+        ShopFollowupIssue.objects.update(closed_at=timezone.now() - timedelta(days=20))
+        self.run_check(start + timedelta(days=1))
+        self.run_check(start + timedelta(days=2))
+        closed = service.overview(STORE, "closed", 1, 20)["issues"]
+        self.assertEqual([(item["status"], item["ignoreReason"]) for item in closed], [("ignored", "等下一批")])
 
     def test_yoy_reports_once_then_weekly(self):
         start = date(2026, 8, 20)
