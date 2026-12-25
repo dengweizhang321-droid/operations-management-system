@@ -924,7 +924,7 @@ def bind_conversation(draft_id: str, conversation_id: str, principal) -> None:
                     if action_outcomes.row_content_digest(other) == content]
         others.filter(id__in=replaced).update(status="rejected", error_message="已被内容相同的新草稿取代")
         row.summary = action_outcomes.with_warning(row.summary, action_outcomes.repeat_warning(
-            row.owner_email, row.action_kind, payload, exclude_id=row.id))
+            row.owner_email, row.action_kind, payload, exclude_id=row.id), limit=None)
         row.save(update_fields=["payload_json", "payload_digest", "summary", "updated_at"])
 
 

@@ -556,7 +556,8 @@ def create_draft(body: dict[str, Any], principal, *, stock_warning: str | None =
     if source_channel == "web":
         # DingTalk business drafts get the same line when bound to their conversation.
         summary = action_outcomes.with_warning(
-            summary, action_outcomes.repeat_warning(principal.email.lower(), action_kind, clean_payload))
+            summary, action_outcomes.repeat_warning(principal.email.lower(), action_kind, clean_payload),
+            limit=None if action_kind in business_actions.BUSINESS_KINDS else 2000)
     warning = stale_stock_warning(action_kind, clean_payload, principal) if stock_warning is None else stock_warning
     if warning:
         # The person confirming must see it first. A system summary is never cut.

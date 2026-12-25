@@ -110,7 +110,7 @@ def repeat_warning(owner_email: str, action_kind: str, payload: dict[str, Any], 
     return f"⚠️ 内容相同的操作在 {when} {state}，请先核对；确认会再执行一次。"
 
 
-def with_warning(summary: str, warning: str) -> str:
+def with_warning(summary: str, warning: str, *, limit: int | None = 2000) -> str:
     """Add a warning under any that already lead the summary."""
     if not warning:
         return summary
@@ -118,7 +118,7 @@ def with_warning(summary: str, warning: str) -> str:
     at = 0
     while at < len(lines) and lines[at].startswith("⚠️"):
         at += 1
-    return "\n".join([*lines[:at], warning, *lines[at:]])[:2000]
+    return "\n".join([*lines[:at], warning, *lines[at:]])[:limit]
 
 
 def stored_outcome(row) -> str:

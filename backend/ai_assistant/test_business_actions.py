@@ -437,6 +437,15 @@ class WebCardTests(BusinessDraftCase):
         with self.assertRaisesMessage(AiError, "内容刚被改过"):
             self.confirm_on_page(status)
 
+    def test_a_repeated_long_card_is_not_cut(self):
+        items = [{"productCode": f"CODE-{n:04d}", "plannedQuantity": n} for n in range(1, 201)]
+        body = {"subAction": "batch_create_plans", "warehouse": "广东仓", "items": items}
+        self.assertEqual(self.confirm_on_page(self.card(INV, body))["status"], "executed")
+        again = self.card(INV, body).summary
+        self.assertIn("内容相同的操作", again.split("\n")[0])
+        self.assertIn("CODE-0200｜广东仓｜200 件", again)
+        self.assertIn("\n影响：", again)
+
     def test_a_card_cannot_be_made_for_fields_it_cannot_show(self):
         with self.assertRaisesMessage(AiError, "不支持字段"):
             self.card(INV, {"subAction": "update_plan_status", "planId": "p1", "status": "cancelled", "extra": 1})
