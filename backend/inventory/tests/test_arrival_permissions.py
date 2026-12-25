@@ -45,6 +45,16 @@ class ArrivalDatasetManifestTests(SimpleTestCase):
                 set(specs[table]["fields"]) | set(specs[table]["excludedFields"]),
                 {field.attname for field in model._meta.concrete_fields}, table)
 
+    def test_columns_the_reader_needs_are_granted_without_being_exposed(self):
+        # 中央授权会先收回再按清单发：读接口要用的列没登记，重跑后汇总和就绪检查都会失败。
+        specs = {item["table"]: item for item in MANIFEST["datasets"] if item["domain"] == "inventory"}
+        for table, needed in (("inventory_arrival_states", {"source_token"}),
+                              (GROUP_DELIVERY_TABLE, set(GROUP_DELIVERY_READ_COLUMNS))):
+            spec = specs[table]
+            internal = spec.get("paginationOnlyFields", {})
+            self.assertLessEqual(needed, set(spec["fields"]) | set(internal), table)
+            self.assertFalse(set(internal) & set(spec["fields"]), table)
+
 
 @unittest.skipUnless(connection.vendor == "postgresql", "需要 PostgreSQL 和真实角色")
 class ArrivalRoleTests(TestCase):
@@ -108,8 +118,6 @@ class ArrivalReaderEndpointTests(TestCase):
         with connection.cursor() as cursor:
             # 库存状态表千万不能补整表权限，否则又测不出按列授权的问题。
             grant_columns(cursor, "inventory")
-            # 线上是部署脚本先授权、迁移 0024 后补群通知的列；清单里没有 plan_ids，这里照同样的顺序补。
-            cursor.execute(f"GRANT SELECT ({','.join(GROUP_DELIVERY_READ_COLUMNS)}) ON {GROUP_DELIVERY_TABLE} TO {READER}")
             for table in {*health.REQUIRED_INVENTORY_COLUMNS, "sales_data_revisions"}:
                 if table not in {*ARRIVAL_TABLES, GROUP_DELIVERY_TABLE}:
                     cursor.execute(f'GRANT SELECT ON "{table}" TO {READER}')

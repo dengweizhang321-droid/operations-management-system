@@ -14632,6 +14632,13 @@
         "plan_ids": "未纳入通用 AI 字段白名单的原始载荷/内部状态；保留状态与摘要字段",
         "provider_receipt": "凭据、执行栅栏或内部存储定位信息不对 AI 暴露"
       },
+      "paginationOnlyFields": {
+        "plan_ids": {
+          "name": "plan_ids",
+          "column": "plan_ids",
+          "type": "JSONField"
+        }
+      },
       "keys": [
         "id"
       ],
@@ -18617,6 +18624,13 @@
       },
       "excludedFields": {
         "source_token": "凭据、执行栅栏或内部存储定位信息不对 AI 暴露"
+      },
+      "paginationOnlyFields": {
+        "source_token": {
+          "name": "source_token",
+          "column": "source_token",
+          "type": "CharField"
+        }
       },
       "keys": [
         "id"
