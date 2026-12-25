@@ -29,7 +29,7 @@ from django.utils import timezone
 
 from . import configuration, knowledge_rag, models as m, space
 from .action_outcomes import is_unknown, mark_unknown
-from .policy import AiError, canonical, current_principal, identifier, text, uid
+from .policy import AiError, canonical, current_principal, identifier, mutation, text, uid
 
 logger = logging.getLogger(__name__)
 
@@ -418,31 +418,35 @@ def apply_system_config_update(payload: dict[str, Any], principal) -> dict[str, 
     target = str(payload.get("target") or "").strip()
     if target == "dingtalk_colleagues":
         enabled = bool(payload.get("allowAllColleagues"))
-        row = m.AiDingTalkSettings.objects.filter(pk=1).first()
-        if not row:
-            raise AiError("钉钉设置尚未初始化", "not_configured", 409)
-        row.allow_all_colleagues = enabled
-        row.version += 1
-        row.updated_by = principal.email.lower()
-        row.updated_at = timezone.now()
-        row.save(update_fields=["allow_all_colleagues", "version", "updated_by", "updated_at"])
+        # Confirms run outside a transaction; PostgreSQL only accepts these rows inside mutation().
+        with mutation(principal):
+            row = m.AiDingTalkSettings.objects.select_for_update().filter(pk=1).first()
+            if not row:
+                raise AiError("钉钉设置尚未初始化", "not_configured", 409)
+            row.allow_all_colleagues = enabled
+            row.version += 1
+            row.updated_by = principal.email.lower()
+            row.updated_at = timezone.now()
+            row.save(update_fields=["allow_all_colleagues", "version", "updated_by", "updated_at"])
         return {"ok": True, "target": target, "allowAllColleagues": enabled, "version": row.version}
 
     if target == "dingtalk_schedule":
         sched_id = identifier(str(payload.get("scheduleId") or ""), "scheduleId")
         enabled = bool(payload.get("enabled"))
-        sched = m.AiDingTalkSchedule.objects.filter(id=sched_id).first()
-        if not sched:
-            raise AiError("指定的钉钉定时任务不存在", "not_found", 404)
-        sched.enabled = enabled
-        sched.updated_by = principal.email.lower()
-        sched.updated_at = timezone.now()
-        sched.save(update_fields=["enabled", "updated_by", "updated_at"])
+        with mutation(principal):
+            sched = m.AiDingTalkSchedule.objects.select_for_update().filter(id=sched_id).first()
+            if not sched:
+                raise AiError("指定的钉钉定时任务不存在", "not_found", 404)
+            sched.enabled = enabled
+            sched.updated_by = principal.email.lower()
+            sched.updated_at = timezone.now()
+            sched.save(update_fields=["enabled", "updated_by", "updated_at"])
         return {"ok": True, "target": target, "scheduleId": sched_id, "name": sched.name, "enabled": enabled}
 
     if target == "default_model":
         model_id = identifier(str(payload.get("modelId") or ""), "modelId")
-        updated = configuration.set_default_model({"id": model_id}, principal)
+        with mutation(principal):
+            updated = configuration.set_default_model({"id": model_id}, principal)
         return {"ok": True, "target": target, "defaultModel": updated.get("name"), "modelId": model_id}
 
     if target in ("replenishment_plan_note", "subdivision_mapping_note"):
