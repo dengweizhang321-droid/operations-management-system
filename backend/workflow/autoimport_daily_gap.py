@@ -1249,11 +1249,15 @@ def _daily_check_text(
         return shown if len(names) <= DAILY_TEXT_MAX_NAMES else f"{shown}等 {len(names)} 项"
 
     expected = ok_count + len(missing)
+    # Missing permission does not fix itself, so it is named apart from data that is just late.
+    no_permission = [i for i in not_published if i.get("noPermission")]
+    waiting = [i for i in not_published if not i.get("noPermission")]
     text = f"【每日数据检查】{target_day.month} 月 {target_day.day} 日 {beijing_now:%H:%M}。"
     if incomplete:
         text += f"今天的检查没能完成：{incomplete}。"
     else:
-        text += f"昨天的数据应到 {expected} 项，已到 {ok_count} 项，"
+        text += f"昨天的数据应到 {expected} 项，已到 {ok_count} 项"
+        text += "，" if missing or not not_published else "。"
     if missing:
         text += f"{'其余规则里' if incomplete else ''}缺 {len(missing)} 项：{_names(missing)}。"
         # Only a retry the queue really holds is announced, with its real time.
@@ -1264,12 +1268,14 @@ def _daily_check_text(
         else:
             for at in times:
                 text += f"系统 {at} 会再取一次：{_names([i for i in retrying if i['retryAt'] == at])}。"
-    elif not incomplete:
+    elif not incomplete and not not_published:
         text += "没有缺的。"
+    if no_permission:
+        text += f"有 {len(no_permission)} 项没有权限，需要处理：{_names(no_permission)}。"
     if corrected:
         text += "之前报缺的数据已经补齐。"
-    if not_published:
-        text += f"另有 {len(not_published)} 项平台还没出数或暂时取不到：{_names(not_published)}。"
+    if waiting:
+        text += f"另有 {len(waiting)} 项平台还没出数或暂时取不到：{_names(waiting)}。"
     if trial_paused:
         text += f"另有 {len(trial_paused)} 项今天停试：{_names(trial_paused)}。"
     if not_applicable_count:
@@ -1569,6 +1575,7 @@ def run_daily_gap_reconcile(
                     "source": src_str,
                     "verdict": "source_not_published",
                     "errorClass": err_cls or evidence_src,
+                    "noPermission": evidence_src == "no_permission" or "NO_PERMISSION" in err_cls,
                     "reason": f"来源未出数或受限（{evidence_src or err_cls}）",
                 })
                 continue
