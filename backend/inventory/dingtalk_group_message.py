@@ -4,6 +4,7 @@ from collections import defaultdict
 from collections.abc import Iterable
 import hashlib
 import json
+import logging
 import re
 
 from django.db import transaction
@@ -16,6 +17,7 @@ from .revisions import bump_revision
 from .write_requests import lock_active_authority
 
 
+logger = logging.getLogger(__name__)
 PLAN_ID_RE = re.compile(r"[A-Za-z0-9._:-]{1,128}")
 MAX_PLAN_COUNT = 50
 APPROVED_GROUP_NAME = "志高/特睿思备货计划群"
@@ -474,14 +476,32 @@ def dispatch_buyer_notification(
         if chunk_suffix:
             result["chunkSuffix"] = chunk_suffix
         return result
-    active_gateway = gateway or DingTalkGroupGateway()
-    preview = build_group_preview(
-        plan_ids, group_name, resolved_robot_name, gateway=active_gateway, chunk_suffix=chunk_suffix,
-    )
-    if not sync_already_done:
-        for plan_id in preview["planIds"]:
-            sync_replenishment_plan(str(plan_id), actor_email)
-    delivered = _deliver_preview(preview, actor_email, active_gateway)
+    stage = "failed"
+    try:
+        active_gateway = gateway or DingTalkGroupGateway()
+        preview = build_group_preview(
+            plan_ids, group_name, resolved_robot_name, gateway=active_gateway, chunk_suffix=chunk_suffix,
+        )
+        if not sync_already_done:
+            for plan_id in preview["planIds"]:
+                sync_replenishment_plan(str(plan_id), actor_email)
+        stage = "uncertain"
+        delivered = _deliver_preview(preview, actor_email, active_gateway)
+    except Exception as error:
+        if not sync_already_done:
+            raise
+        # The caller has already committed the plans: report the notice, do not undo the answer.
+        logger.warning("buyer_notification_failed stage=%s error=%s", stage, type(error).__name__)
+        delivered = {
+            "ok": False,
+            "status": stage,
+            "error": str(error) if isinstance(error, InventoryApiError) else "钉钉群通知失败",
+            "planIds": plan_ids,
+            "planCount": len(plans),
+            "targetGroupName": group_name,
+            "robotName": resolved_robot_name,
+            "buyerNames": buyers,
+        }
     if chunk_suffix:
         delivered["chunkSuffix"] = chunk_suffix
     return delivered

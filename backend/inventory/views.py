@@ -40,6 +40,7 @@ from .regions import region_option, regional_read
 from .settings_service import read_settings, update_settings
 from .warehouse_mapping_service import mapping_payload, update_mapping
 from .uploads import CHUNK_SIZE_BYTES, MAX_FILE_SIZE_BYTES, execute_upload_action, read_chunk, receive_chunk
+from .models import InventoryWriteRequestReceipt
 from .write_requests import claim_write_request, complete_write_request, fail_write_request
 
 
@@ -68,6 +69,9 @@ def _error(error: Exception, fallback: str, *, import_shape: bool = False) -> Js
     if import_shape:
         return _json({"ok": False, "status": "rejected", "message": fallback, "code": "internal_error"}, 500)
     return _json({"error": fallback, "code": "internal_error"}, 500)
+
+
+AI_WRITE_REQUEST_ID_RE = re.compile(r"ai-(?:act|draft)-[A-Za-z0-9._:-]{1,120}")
 
 
 def _principal(request: HttpRequest, roles: set[str], *, require_unrestricted: bool = True) -> Principal:
@@ -882,6 +886,28 @@ def replenishment_summary_view(request: HttpRequest) -> JsonResponse:
         )
     except Exception as error:
         return _error(error, "09:15 备货汇总计算失败")
+
+
+@require_GET
+def replenishment_write_receipt(request: HttpRequest) -> JsonResponse:
+    """What this writer recorded for AI-confirmed writes; reads only, never re-runs one."""
+    try:
+        _principal(request, {"operator", "admin"})
+        _unknown(request, {"requestId"}, "写请求回执查询")
+        request_ids = request.GET.getlist("requestId")
+        if not 1 <= len(request_ids) <= 50 or not all(AI_WRITE_REQUEST_ID_RE.fullmatch(value) for value in request_ids):
+            raise InventoryApiError("写请求标识无效")
+        rows = InventoryWriteRequestReceipt.objects.filter(request_id__in=request_ids)
+        return _json({"receipts": {
+            row.request_id: {
+                "status": row.status,
+                "responseStatus": row.response_status,
+                "response": row.response_payload if row.status == "completed" else None,
+            }
+            for row in rows
+        }})
+    except Exception as error:
+        return _error(error, "写请求回执查询失败")
 
 
 @require_POST

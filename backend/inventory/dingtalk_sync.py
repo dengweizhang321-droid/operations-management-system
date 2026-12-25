@@ -658,11 +658,15 @@ def sync_replenishment_plans(
 ) -> list[dict[str, object]]:
     results: list[dict[str, object]] = []
     for plan_id in plan_ids:
-        receipt = sync_replenishment_plan(
-            plan_id,
-            actor_email,
-            gateway=gateway,
-            dry_run=dry_run,
-        )
+        try:
+            receipt = sync_replenishment_plan(
+                plan_id,
+                actor_email,
+                gateway=gateway,
+                dry_run=dry_run,
+            )
+        except InventoryApiError as error:
+            # Recorded on the plan already; the caller reports it and the rest still sync.
+            receipt = {"ok": False, "outcome": "failed", "error": str(error)}
         results.append({"planId": plan_id, **receipt})
     return results
