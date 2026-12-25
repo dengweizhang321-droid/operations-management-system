@@ -226,14 +226,13 @@ export function AiPendingDraftsBar({ enabled, continueRef }: { enabled: boolean;
 
   const shown = drafts.filter(d => d.actionKind !== BROWSER_ACTION_KIND
     || busyId === d.id || browserCardPhase(d.expiresAt, now) !== "gone");
-  const hasBrowserCard = shown.some(d => d.actionKind === BROWSER_ACTION_KIND);
 
   if (!enabled || (shown.length === 0 && !notice && !error && outcomes.length === 0)) return null;
 
   return (
     <section
       aria-label="待确认钉钉与业务动作"
-      className={hasBrowserCard || outcomes.length ? "ai-drafts-bar has-browser" : undefined}
+      className="ai-drafts-bar"
       style={{
         margin: "8px 16px 0",
         padding: "10px 14px",
