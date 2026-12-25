@@ -349,3 +349,80 @@ class SchedulePilotTests(TestCase):
             facts = monitor.collect(Principal("fixture@example.invalid", "Fixture", "analyst", None), "run-repl", fresh["currentBusinessDate"], Mock())
         alert_codes = [row["productCode"] for row in monitor.alerts(facts)]
         self.assertEqual(alert_codes, ["P0", "P3"])
+        self.assertEqual([row["productCode"] for row in facts["data"]["items"]], ["P0", "P3"])
+        self.assertEqual((facts["detailReturned"], facts["detailTotal"], facts["detailComplete"]), (5, 5, True))
+        self.assertEqual(facts["alertCount"], 2)
+        self.assertEqual(facts["alertCounts"], {"no_stock": 1, "urgent": 1, "warning": 0})
+        for row in facts["data"]["items"]:
+            self.assertNotIn("replenishmentQuantity", row)
+            self.assertNotIn("latestReplenishmentOrderDate", row)
+            self.assertNotIn("replenished", row)
+
+    def test_large_watch_list_slims_facts_and_verify_detects_non_alert_drift(self):
+        fresh, data = sample(count=120)
+        for index, row in enumerate(data["items"]):
+            row["productName"] = f"志高商用设备标准型号名称-{index:03d}"
+            row["specification"] = f"规格参数-{index:03d}"
+            row["riskReason"] = "系统综合近三十日正向出库与生产周期自动核算结果"
+            row["replenishmentQuantity"] = 100
+            row["latestReplenishmentOrderDate"] = fresh["currentBusinessDate"]
+            if index < 6:
+                row["risk"] = "no_stock" if index < 2 else "urgent"
+                row["autoRisk"] = row["risk"]
+                row["replenished"] = False
+            elif index < 10:
+                row["risk"] = "urgent"
+                row["autoRisk"] = "urgent"
+                row["replenishmentPlanStatus"] = "confirmed"
+                row["replenishmentRemainingQuantity"] = 20
+                row["replenished"] = True
+            else:
+                row["risk"] = "healthy"
+                row["autoRisk"] = "healthy"
+        for group in data["distribution"]:
+            group["itemCount"] = sum(row["risk"] == group["risk"] for row in data["items"])
+        with patch.object(monitor.transport, "catalog", return_value=[{"name": "get_data_freshness"}, {"name": "get_inventory_page_data"}]), \
+                patch.object(monitor.transport, "execute_tool", side_effect=bridge(fresh, data)):
+            facts = monitor.collect(Principal("fixture@example.invalid", "Fixture", "analyst", None), "run-large", fresh["currentBusinessDate"], Mock())
+            self.assertEqual((facts["detailReturned"], facts["detailTotal"], facts["detailComplete"]), (120, 120, True))
+            self.assertEqual(facts["alertCount"], 6)
+            self.assertEqual(len(facts["data"]["items"]), 6)
+            self.assertLess(len(canonical(facts).encode("utf-8")), 10000)
+            self.assertEqual(facts, monitor.collect(Principal("fixture@example.invalid", "Fixture", "analyst", None), "run-large", fresh["currentBusinessDate"], Mock(), verify=True))
+            # Mutate a healthy row on the last page; verify=True must still catch drift.
+            data["items"][-1]["availableQuantity"] = 999
+            drifted = monitor.collect(Principal("fixture@example.invalid", "Fixture", "analyst", None), "run-large", fresh["currentBusinessDate"], Mock(), verify=True)
+            self.assertNotEqual(drifted, facts)
+            self.assertNotEqual(drifted["sourceItemsDigest"], facts["sourceItemsDigest"])
+
+    def test_facts_byte_and_escaped_size_bounds_fail_closed(self):
+        fresh_exact, data_exact = sample(count=80)
+        for row in data_exact["items"]:
+            row["productName"] = ""
+            row["specification"] = ""
+        with patch.object(monitor.transport, "catalog", return_value=[{"name": "get_data_freshness"}, {"name": "get_inventory_page_data"}]), \
+                patch.object(monitor.transport, "execute_tool", side_effect=bridge(fresh_exact, data_exact)):
+            baseline = monitor.collect(Principal("fixture@example.invalid", "Fixture", "analyst", None), "run-exact", fresh_exact["currentBusinessDate"], Mock())
+            remaining_bytes = monitor.MAX_FACTS_BYTES - len(canonical(baseline).encode("utf-8"))
+            emoji_needed, ascii_remainder = divmod(remaining_bytes, 4)
+            for row in data_exact["items"]:
+                length = min(500, emoji_needed)
+                row["productName"] = "\U0001f600" * length
+                emoji_needed -= length
+            self.assertEqual(emoji_needed, 0)
+            data_exact["items"][0]["specification"] = "a" * ascii_remainder
+            exact_facts = monitor.collect(Principal("fixture@example.invalid", "Fixture", "analyst", None), "run-exact", fresh_exact["currentBusinessDate"], Mock())
+            self.assertEqual(len(canonical(exact_facts).encode("utf-8")), monitor.MAX_FACTS_BYTES)
+            data_exact["items"][-1]["specification"] = "x"
+            with self.assertRaises(AiError) as rejected:
+                monitor.collect(Principal("fixture@example.invalid", "Fixture", "analyst", None), "run-exact", fresh_exact["currentBusinessDate"], Mock())
+        self.assertEqual(rejected.exception.code, "schedule_data_invalid")
+
+        fresh_lt, data_lt = sample(count=90)
+        for row in data_lt["items"]:
+            row["productName"] = "<" * 420
+        with patch.object(monitor.transport, "catalog", return_value=[{"name": "get_data_freshness"}, {"name": "get_inventory_page_data"}]), \
+                patch.object(monitor.transport, "execute_tool", side_effect=bridge(fresh_lt, data_lt)):
+            with self.assertRaises(AiError) as rejected_lt:
+                monitor.collect(Principal("fixture@example.invalid", "Fixture", "analyst", None), "run-lt", fresh_lt["currentBusinessDate"], Mock())
+        self.assertEqual(rejected_lt.exception.code, "schedule_data_invalid")

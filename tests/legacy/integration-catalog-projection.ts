@@ -48,6 +48,21 @@ export function preIntegrationCatalog(entries: readonly AiToolEntry[]): AiToolEn
           inputSchema: { ...entry.inputSchema, properties: { ...entry.inputSchema.properties,
             workflowKey: { ...workflowKey, enum: ["jackyun", "tmall", "jd", "jd_market", "jd_promotion", "jd_promotion_cut_meat"] } } } };
       }
+      if (entry.name === "get_inventory_page_data") {
+        const risk = entry.inputSchema.properties.risk as { enum: readonly string[]; type: string };
+        assert.deepEqual([...risk.enum], ["no_stock", "urgent", "warning", "stale", "unknown", "healthy", "followup"],
+          "Only the reviewed 6 -> 7 guangdong risk followup widening may be projected");
+        return {
+          ...entry,
+          inputSchema: {
+            ...entry.inputSchema,
+            properties: {
+              ...entry.inputSchema.properties,
+              risk: { ...risk, enum: ["no_stock", "urgent", "warning", "stale", "unknown", "healthy"] },
+            },
+          },
+        };
+      }
       if (entry.name !== "describe_system_datasets") return entry;
       assert.equal(entry.execution.maxCallsPerRequest, 24,
         "Only the reviewed 4 -> 24 dataset discovery limit may be projected");

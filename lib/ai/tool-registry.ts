@@ -1799,7 +1799,7 @@ export const aiToolRegistry = [
       properties: {
         view: { type: "string", enum: ["age", "inbound", "guangdong", "tmall_warehouse", "jd_logistics"] },
         operation: { type: "string", maxLength: 32, description: "tmall_warehouse(monitor/options/batches) 或 jd_logistics(overview/inventory_monitor/flows/transfers/mappings/products/options/batches) 子操作。" },
-        risk: { type: "string", enum: ["no_stock", "urgent", "warning", "stale", "unknown", "healthy"] },
+        risk: { type: "string", enum: ["no_stock", "urgent", "warning", "stale", "unknown", "healthy", "followup"] },
         q: { type: "string", maxLength: 100 },
         owner: { type: "string", maxLength: 160, description: "tmall_warehouse 货主筛选。" },
         warehouse: { type: "string", maxLength: 200, description: "tmall_warehouse 精确仓库筛选。" },

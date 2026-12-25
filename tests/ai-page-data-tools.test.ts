@@ -85,6 +85,46 @@ test("广东AI工具固定reader、真实签名、20行上限和数据scope拒�
   assert.equal(calls, 2);
 });
 
+test("guangdong monitor page tool accepts followup risk and bounds item text length", async (t) => {
+  const environment = testEnvironment as Record<string, unknown>;
+  const previous = { ...environment };
+  const config = {
+    TERUISI_DJANGO_INVENTORY_MODE: "django",
+    TERUISI_DJANGO_INVENTORY_READER_BASE_URL: "http://127.0.0.1:22451",
+    TERUISI_DJANGO_INVENTORY_WRITER_BASE_URL: "http://127.0.0.1:22452",
+    TERUISI_DJANGO_INTERNAL_SECRET: "isolated-guangdong-ai-secret-01234567890123456789",
+  };
+  Object.assign(environment, config);
+  t.after(() => { for (const key of Object.keys(config)) delete environment[key]; Object.assign(environment, previous); });
+  t.mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
+    const url = new URL(String(input));
+    assert.equal(url.searchParams.get("risk"), "followup");
+    return Response.json({
+      sourceSnapshot: "b".repeat(64),
+      sync: { inventoryAsOf: "2026-12-25", salesThrough: "2026-12-24", inventoryAgeAsOf: "2026-12-25", inventoryStale: false, latestInventoryBatchId: "b1" },
+      metrics: { itemCount: 20, availableQuantity: 0, inTransitQuantity: 0, knownStockValueCents: 0, missingCostCount: 0, missingStockCount: 0 },
+      distribution: [],
+      pagination: { page: 1, pageSize: 20, total: 20, totalPages: 1 },
+      items: Array.from({ length: 20 }, (_, i) => ({
+        productCode: `P${i}`,
+        productName: "名".repeat(250),
+        riskReason: "因".repeat(300),
+        riskReasonOverride: "改".repeat(300),
+        replenishmentRemainingReason: "备".repeat(300),
+        statusTagCode: "followup",
+        replenished: true,
+      })),
+    }, { headers: { "x-inventory-data-revision": "1:abcdef123456" } });
+  });
+  const result = await getInventoryGuangdongPageData({ limit: 20, risk: "followup" }, { principal: unrestrictedAnalyst });
+  assert.equal(result.items.length, 20);
+  assert.equal(String(result.items[0].productName).length, 120);
+  assert.equal(String(result.items[0].riskReason).length, 120);
+  assert.equal(String(result.items[0].riskReasonOverride).length, 120);
+  assert.equal(String(result.items[0].replenishmentRemainingReason).length, 120);
+  assert.ok(JSON.stringify(result).length < 40_000);
+});
+
 test("default AI finance adapters sign the real principal and never touch D1", async (t) => {
   const environment = testEnvironment as Record<string, unknown>;
   const previous = { ...environment };

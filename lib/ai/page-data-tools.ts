@@ -102,7 +102,7 @@ export async function getInventoryGuangdongPageData(args: unknown, context: Page
     metrics: pickScalars(result.metrics, ["itemCount", "availableQuantity", "inTransitQuantity", "knownStockValueCents", "missingCostCount", "missingStockCount"]),
     distribution: boundedRecords(result.distribution, 6, ["risk", "label", "itemCount", "quantity", "knownStockValueCents", "itemRate", "quantityRate", "valueRate"]),
     pagination: projectPagination(result.pagination),
-    items: boundedRecords(result.items, pageInput.pageSize, ["productCode", "productName", "specification", "supplier", "operatorName", "buyer", "warehouse", "availableQuantity", "inTransitQuantity", "outbound7dQuantity", "outbound15dQuantity", "outbound30dQuantity", "turnoverDays", "inventoryAgeDays", "tmallStockQuantity", "tmallOutbound7dQuantity", "tmallOutbound15dQuantity", "tmallOutbound30dQuantity", "jdStockQuantity", "jdOutbound7dQuantity", "jdOutbound15dQuantity", "jdOutbound30dQuantity", "selfOperatedStockQuantity", "selfOperatedInTransitQuantity", "selfOperatedOutbound7dQuantity", "selfOperatedOutbound14dQuantity", "selfOperatedOutbound30dQuantity", "allStockQuantity", "allInTransitQuantity", "allOutbound7dQuantity", "allOutbound15dQuantity", "allOutbound30dQuantity", "leadDays", "bufferDays", "latestOrderDate", "replenishmentQuantity", "replenishmentPlanStatus", "latestReplenishmentOrderDate", "replenishmentStockIncreaseQuantity", "replenishmentRemainingQuantity", "replenishmentRemainingReason", "risk", "riskLabel", "riskReason", "autoRisk", "autoRiskLabel", "riskSource", "riskOverride", "riskReasonOverride", "statusTag", "statusTagCode", "replenished"]),
+    items: boundedRecords(result.items, pageInput.pageSize, ["productCode", "productName", "specification", "supplier", "operatorName", "buyer", "warehouse", "availableQuantity", "inTransitQuantity", "outbound7dQuantity", "outbound15dQuantity", "outbound30dQuantity", "turnoverDays", "inventoryAgeDays", "tmallStockQuantity", "tmallOutbound7dQuantity", "tmallOutbound15dQuantity", "tmallOutbound30dQuantity", "jdStockQuantity", "jdOutbound7dQuantity", "jdOutbound15dQuantity", "jdOutbound30dQuantity", "selfOperatedStockQuantity", "selfOperatedInTransitQuantity", "selfOperatedOutbound7dQuantity", "selfOperatedOutbound14dQuantity", "selfOperatedOutbound30dQuantity", "allStockQuantity", "allInTransitQuantity", "allOutbound7dQuantity", "allOutbound15dQuantity", "allOutbound30dQuantity", "leadDays", "bufferDays", "latestOrderDate", "replenishmentQuantity", "replenishmentPlanStatus", "latestReplenishmentOrderDate", "replenishmentStockIncreaseQuantity", "replenishmentRemainingQuantity", "replenishmentRemainingReason", "risk", "riskLabel", "riskReason", "autoRisk", "autoRiskLabel", "riskSource", "riskOverride", "riskReasonOverride", "statusTag", "statusTagCode", "replenished"], 120),
     categoryRules: result.categoryRules && typeof result.categoryRules === "object"
       ? {
           supplementCategories: boundedStrings((result.categoryRules as Record<string, unknown>).supplementCategories, 100),
@@ -892,19 +892,19 @@ function pagination(input: Record<string, unknown>) {
   };
 }
 
-function safeScalar(value: unknown): string | number | boolean | null | undefined {
+function safeScalar(value: unknown, maxTextChars = MAX_TEXT_RESULT_CHARS): string | number | boolean | null | undefined {
   if (value === null) return null;
-  if (typeof value === "string") return Array.from(value).slice(0, MAX_TEXT_RESULT_CHARS).join("");
+  if (typeof value === "string") return Array.from(value).slice(0, maxTextChars).join("");
   if (typeof value === "number") return Number.isFinite(value) ? value : null;
   if (typeof value === "boolean") return value;
   return undefined;
 }
 
-function pickScalars(value: unknown, keys: readonly string[]) {
+function pickScalars(value: unknown, keys: readonly string[], maxTextChars = MAX_TEXT_RESULT_CHARS) {
   const source = resultObject(value);
   const projected: Record<string, string | number | boolean | null> = {};
   keys.forEach((key) => {
-    const scalar = safeScalar(source[key]);
+    const scalar = safeScalar(source[key], maxTextChars);
     if (scalar !== undefined) projected[key] = scalar;
   });
   return projected;
@@ -918,9 +918,9 @@ function boundedStrings(value: unknown, maximum: number) {
   });
 }
 
-function boundedRecords(value: unknown, maximum: number, keys: readonly string[]) {
+function boundedRecords(value: unknown, maximum: number, keys: readonly string[], maxTextChars = MAX_TEXT_RESULT_CHARS) {
   if (!Array.isArray(value)) return [];
-  return value.slice(0, maximum).map((item) => pickScalars(item, keys));
+  return value.slice(0, maximum).map((item) => pickScalars(item, keys, maxTextChars));
 }
 
 function projectNewProductProject(value: unknown) {

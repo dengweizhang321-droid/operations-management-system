@@ -93,9 +93,10 @@ class ScheduleStorageBoundsTests(TestCase):
         self.assertEqual(sizes[3], 10000)
 
     def test_fact_character_limit_includes_serialization_before_digest_and_pg_write(self):
-        fresh, data = monitor_fixture.sample(count=60)
+        fresh, data = monitor_fixture.sample(count=80)
         # 20-row pages, each text field <= the central adapter's 500 character
-        # scalar cap. Use four-byte Unicode, not an impossible giant field.
+        # scalar cap. Fill with four-byte Unicode up to the exact 160000-byte
+        # PostgreSQL CHECK boundary (including factsDigest).
         for row in data["items"]:
             row["productName"] = ""
             row["specification"] = ""
@@ -107,24 +108,24 @@ class ScheduleStorageBoundsTests(TestCase):
             return monitor_fixture.bridge(fresh, data)(payload["name"], payload["arguments"])
         with patch("ai_assistant.transport.edge", side_effect=edge):
             baseline = monitor.collect(ADMIN, "measure", fresh["currentBusinessDate"], Mock())
-            del baseline["factsDigest"]
-            remaining = 40000 - len(canonical(baseline))
-            self.assertGreater(remaining, 0)
+            remaining_bytes = monitor.MAX_FACTS_BYTES - len(canonical(baseline).encode("utf-8"))
+            self.assertGreater(remaining_bytes, 0)
+            emoji_needed = remaining_bytes // 4
+            ascii_remainder = remaining_bytes % 4
             for row in data["items"]:
-                length = min(500, remaining)
+                length = min(500, emoji_needed)
                 row["productName"] = "\U0001f600" * length
-                remaining -= length
-            self.assertEqual(remaining, 0)
+                emoji_needed -= length
+            self.assertEqual(emoji_needed, 0)
+            data["items"][0]["specification"] = "a" * ascii_remainder
             facts = monitor.collect(ADMIN, "measure", fresh["currentBusinessDate"], Mock())
-            undigested = {key: value for key, value in facts.items() if key != "factsDigest"}
-            self.assertEqual(len(canonical(undigested)), 40000)
-            self.assertEqual(len(canonical(facts)), 40081)
+            self.assertEqual(len(canonical(facts).encode("utf-8")), monitor.MAX_FACTS_BYTES)
             run = self.prepare(executionMode="guangdong_monitor")
             # The fact write precedes rendering. A genuine validation error then
             # exercises the failure stages without inventing a long AiError code.
             with patch.object(schedules.chat, "answer", return_value={"reply": "{}"}):
                 schedules.step(lambda: dingtalk_settings.effective(self.config), Mock())
-            self.assertEqual(self.assert_stored_bounds(run)[1], len(canonical(facts).encode()))
+            self.assertEqual(self.assert_stored_bounds(run)[1], monitor.MAX_FACTS_BYTES)
             self.assertEqual(run.error_code, "schedule_analysis_invalid")
             data["items"][-1]["specification"] = "x"
             with self.assertRaises(AiError) as rejected:
