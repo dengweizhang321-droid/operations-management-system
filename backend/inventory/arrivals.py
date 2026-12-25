@@ -13,7 +13,7 @@ import json
 import logging
 
 from django.db import transaction
-from django.db.models import Count, Max
+from django.db.models import Count, Max, Q
 from django.utils import timezone
 
 from sales.auth import Principal
@@ -65,6 +65,14 @@ def plan_queryset(*statuses: str):
     return ReplenishmentPlanItem.objects.filter(warehouse__in=names, status__in=statuses)
 
 
+def participant_queryset():
+    """参与分摊的计划：已确认、已完成，以及取消时已经算过到货的。"""
+    counted = PlanArrivalOverride.objects.filter(
+        active=True, kind="close", next_status="cancelled", through_date__isnull=False
+    ).values("plan_id")
+    return plan_queryset(*TRACKED_STATUSES, "cancelled").filter(~Q(status="cancelled") | Q(id__in=counted))
+
+
 def shanghai_today() -> date:
     return timezone.now().astimezone(rules.SHANGHAI).date()
 
@@ -95,7 +103,7 @@ def plans_digest(
 
 def _digests(codes: list[str]) -> dict[str, str]:
     grouped: dict[str, list[ReplenishmentPlanItem]] = defaultdict(list)
-    for plan in plan_queryset(*TRACKED_STATUSES).filter(product_code__in=codes):
+    for plan in participant_queryset().filter(product_code__in=codes):
         grouped[plan.product_code].append(plan)
     ids = [plan.id for plans in grouped.values() for plan in plans]
     overrides, baselines = active_overrides(ids), plan_evidence.baselines(ids)
@@ -103,7 +111,7 @@ def _digests(codes: list[str]) -> dict[str, str]:
 
 
 def _rule_override(override: PlanArrivalOverride | None) -> rules.Override | None:
-    if override is None or override.kind not in {"set", "close"}:
+    if override is None or override.kind != "set":
         return None
     value = override.received_quantity
     return rules.Override(override.kind, int(value) if value is not None else None, override.through_date)
@@ -112,9 +120,14 @@ def _rule_override(override: PlanArrivalOverride | None) -> rules.Override | Non
 def _rule_plan(
     plan: ReplenishmentPlanItem, override: PlanArrivalOverride | None, baseline: PlanArrivalBaseline,
 ) -> rules.Plan:
+    manual, closed_through = _rule_override(override), None
+    if override is not None and override.kind == "close":
+        closed_through = override.through_date
+        if override.manual_quantity is not None:
+            manual = rules.Override("set", int(override.manual_quantity), override.manual_through_date)
     return rules.Plan(
         plan.id, plan.status, effective_order_date(plan), plan.created_at,
-        max(0, int(plan.planned_quantity)), _rule_override(override), baseline.grace_until,
+        max(0, int(plan.planned_quantity)), manual, baseline.grace_until, closed_through,
     )
 
 
@@ -218,7 +231,7 @@ def _load_context(principal: Principal, codes: list[str], extra_dates: tuple[dat
     usable = load_usable()
     if not usable:
         return Context(token, [], {}, None, None)
-    orders = [effective_order_date(plan) for plan in plan_queryset(*TRACKED_STATUSES).filter(product_code__in=codes)]
+    orders = [effective_order_date(plan) for plan in participant_queryset().filter(product_code__in=codes)]
     starts = [start for start in (rules.plan_start(usable, day) for day in [*orders, *extra_dates]) if start]
     end = usable[-1].day
     begin = min([*starts, end - timedelta(days=1)])
@@ -233,21 +246,21 @@ def _load_context(principal: Principal, codes: list[str], extra_dates: tuple[dat
 def _range_start(
     plans: list[rules.Plan], usable: list[rules.Usable], anchor_dates: tuple[date, ...]
 ) -> date | None:
-    """从已确认计划最早的起点开始；已结单计划的人工数落在范围内时，把范围提前到它的起点。"""
+    """从已确认计划最早的起点开始；已结束计划算过的段落在范围内时，把范围提前到它的起点。"""
     dates = [plan.order_date for plan in plans if plan.status == "confirmed"] + list(anchor_dates)
     starts = [start for start in (rules.plan_start(usable, day) for day in dates) if start]
     if not starts:
         return None
     start = min(starts)
     closed = [
-        (rules.plan_start(usable, plan.order_date), plan.override.through_date)
-        for plan in plans if plan.status == "completed" and plan.override is not None
+        (rules.plan_start(usable, plan.order_date), plan.closed_through)
+        for plan in plans if plan.status != "confirmed" and plan.closed_through is not None
     ]
     moved = True
     while moved:
         moved = False
         for own_start, through in closed:
-            if own_start and own_start < start and (through is None or through >= start):
+            if own_start and own_start < start and through >= start:
                 start, moved = own_start, True
     return start
 
@@ -282,7 +295,7 @@ def _recalculate_product(context: Context, code: str, anchor_dates: tuple[date, 
         )
         state = InventoryArrivalState.objects.select_for_update().get(warehouse=WAREHOUSE, product_code=code)
         # 拿到状态行的锁之后再读计划、人工记录和库存。
-        plans = list(plan_queryset(*TRACKED_STATUSES).filter(product_code=code))
+        plans = list(participant_queryset().filter(product_code=code))
         overrides = active_overrides([plan.id for plan in plans])
         stock: dict[str, int] = defaultdict(int)
         for batch_id, quantity in InventoryStockLine.objects.filter(
@@ -348,6 +361,7 @@ def _recalculate_product(context: Context, code: str, anchor_dates: tuple[date, 
         )
         state.rule_version = RULE_VERSION
         state.plans_digest = plans_digest(plans, overrides, baselines)
+        state.plan_ids = sorted(plan.id for plan in plans)
         state.covered_through = max(covered) if covered else None
         state.sales_as_of = context.sales_as_of
         state.error_code = ""
@@ -441,10 +455,12 @@ def _recalculate_after_action(principal: Principal, plan: ReplenishmentPlanItem)
 
 
 def _override_payload(item: PlanArrivalOverride) -> dict[str, object]:
+    # 结束记录的 through_date 是分摊截止点，不是到货日期；对外只给人填的那个日期。
+    through = item.manual_through_date if item.kind == "close" else item.through_date
     return {
         "kind": item.kind,
         "receivedQuantity": int(item.received_quantity) if item.received_quantity is not None else None,
-        "throughDate": item.through_date.isoformat() if item.through_date else None,
+        "throughDate": through.isoformat() if through else None,
         "actor": item.actor,
         "reason": item.reason,
         "createdAt": item.created_at.isoformat(),
@@ -510,7 +526,8 @@ def describe(plans: list[ReplenishmentPlanItem]) -> dict[str, dict[str, object]]
             if known or override is not None:
                 received = rules.received_total(plan.status, _rule_override(override), estimated)
         if received is not None and override is not None and override.received_quantity is not None and state:
-            unbacked = max(0, int(override.received_quantity) - manual)
+            backed = manual if closed is None else closed.recognized_quantity
+            unbacked = max(0, int(override.received_quantity) - int(backed)) if backed is not None else 0
         if received is None:
             source = None
         elif override is not None:
@@ -548,11 +565,6 @@ def overdue_plan_ids() -> list[str]:
     past = PlanArrivalBaseline.objects.filter(grace_until__lt=shanghai_today()).values_list("plan_id", flat=True)
     plans = list(plan_queryset("confirmed").filter(id__in=list(past)))
     return [plan_id for plan_id, value in describe(plans).items() if value["outstandingQuantity"]]
-
-
-def received_now(plan: ReplenishmentPlanItem) -> int | None:
-    """这一刻的已到数；没核算过或不核算的计划返回空。"""
-    return describe([plan])[plan.id]["receivedQuantity"]
 
 
 def _require_plan(plan_id: str) -> ReplenishmentPlanItem:
@@ -848,18 +860,30 @@ def clear_override(principal: Principal, plan_id: str, reason: str, expected: in
     return _action_result(principal, plan)
 
 
-def record_completion(plan: ReplenishmentPlanItem, actor: str) -> None:
-    """点“完成”时记下当时的已到数和没到的件数。在改状态之前、同一事务内调用。
+def record_closing(plan: ReplenishmentPlanItem, actor: str, next_status: str) -> int | None:
+    """点“完成”“取消”时记下当时的到货情况，返回当时的已到数。在改状态之前、同一事务内调用。
 
-    日期取最近到货日和已有人工记录日期里较晚的，这样占的货和完成前一样。
+    记下算到哪天和当时的人工数，之后重算时这条计划在那些段里照原样参与，别的计划不受影响。
+    上次计算没包含它的（比如刚确认），之后不分给它。
     """
-    item = describe([plan])[plan.id]
-    current = item["receivedQuantity"]
-    override = item["override"] or {}
-    dates = [value for value in (item["lastArrivalDate"], override.get("throughDate")) if value]
+    # 和重算排队，避免读到算了一半的结果。
+    state = InventoryArrivalState.objects.select_for_update().filter(
+        warehouse=WAREHOUSE, product_code=plan.product_code
+    ).first()
+    current = describe([plan])[plan.id]["receivedQuantity"]
+    previous = active_overrides([plan.id]).get(plan.id)
+    manual = previous if previous is not None and previous.kind == "set" else None
+    counted = state is not None and plan.id in state.plan_ids and state.covered_through is not None
+    recognized = None
+    if counted:
+        recognized = sum(int(value) for value in PlanArrivalAllocation.objects.filter(
+            plan_id=plan.id).values_list("quantity", flat=True))
     _replace_override(
         plan, kind="close", active=True, received_quantity=current,
-        through_date=date.fromisoformat(max(dates)) if dates else shanghai_today(),
+        through_date=state.covered_through if counted else None, recognized_quantity=recognized,
+        manual_quantity=manual.received_quantity if manual else None,
+        manual_through_date=manual.through_date if manual else None,
         cancelled_quantity=int(plan.planned_quantity) - current if current is not None else 0,
-        previous_received=current, next_status="completed", actor=str(actor or "")[:320],
+        previous_received=current, next_status=next_status, actor=str(actor or "")[:320],
     )
+    return current

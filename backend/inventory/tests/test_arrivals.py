@@ -5,6 +5,7 @@ import json
 import uuid
 from unittest.mock import patch
 
+from django.db import transaction
 from django.test import SimpleTestCase, TestCase
 from django.utils import timezone
 
@@ -239,6 +240,53 @@ class ArrivalFlowTests(TestCase):
         update_plan("b", "completed", None)
         arrivals.recalculate(OPERATOR)
         self.assertEqual((self.figures("a"), self.figures("c")), before)
+
+    def test_completing_or_cancelling_leaves_other_plans_unchanged(self):
+        # 两种情况：人工数里有库存没认到的部分；人工数比认到的少。之后都又到了货。
+        for first, manual, later, before in (
+            (4, 7, (2, 3), [(10, 0), (2, 8)]),
+            (6, 4, (3,), [(7, 3), (2, 8)]),
+        ):
+            for status in ("completed", "cancelled"):
+                with self.subTest(manual=manual, status=status), transaction.atomic():
+                    self.plan("p", -12, 10)
+                    self.plan("q", -11, 10)
+                    self.publish(-12, 0)
+                    self.publish(-9, first)
+                    self.ship(-1, 1, code="OTHER")
+                    arrivals.recalculate(OPERATOR, start=True)
+                    arrivals.set_received(OPERATOR, "p", manual, self.at(-10), "点数", first)
+                    total, offset = first, -9
+                    for quantity in later:
+                        total, offset = total + quantity, offset + 1
+                        self.publish(offset, total)
+                    arrivals.recalculate(OPERATOR)
+                    self.assertEqual([self.figures("p"), self.figures("q")], before)
+                    update_plan("p", status, None)
+                    arrivals.recalculate(OPERATOR)
+                    self.assertEqual(self.figures("q"), before[1])
+                    record = PlanArrivalOverride.objects.get(plan_id="p", active=True)
+                    self.assertEqual((record.next_status, record.received_quantity, record.manual_quantity,
+                                      record.through_date), (status, before[0][0], manual, self.at(offset - 1)))
+                    self.assertEqual(record.recognized_quantity, min(first, manual) + before[0][0] - manual)
+                    # 之后到的货只给还开着的计划。
+                    self.publish(offset + 1, total + 4)
+                    arrivals.recalculate(OPERATOR)
+                    self.assertEqual(self.figures("q"), (6, 4))
+                    if status == "completed":
+                        self.assertEqual(self.figures("p"), (before[0][0], 0))
+                    transaction.set_rollback(True)
+
+    def test_a_plan_completed_before_it_was_counted_takes_nothing_from_others(self):
+        self.plan("q", -11, 10)
+        self.publish(-12, 0)
+        self.publish(-9, 4)
+        self.ship(-1, 1, code="OTHER")
+        arrivals.recalculate(OPERATOR, start=True)
+        self.plan("p", -12, 10)
+        update_plan("p", "completed", None)
+        arrivals.recalculate(OPERATOR)
+        self.assertEqual(self.figures("q"), (4, 6))
 
     def test_manual_number_survives_recalculation_and_can_be_cleared(self):
         self.plan("A", -10, 10)

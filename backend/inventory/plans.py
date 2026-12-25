@@ -377,15 +377,13 @@ def update_plan(
             )
         if (planned_quantity is not None or fields) and plan.status != "draft":
             raise InventoryApiError("只有备货草稿可以调整计划内容", code="conflict", status=409)
-        from .arrivals import is_tracked, received_now, record_completion
+        from .arrivals import is_tracked, record_closing
 
         previous_status, previous_quantity = plan.status, plan.planned_quantity
         before = field_values(plan)
         closing = previous_status == "confirmed" and status in {"completed", "cancelled"}
-        # 取消后分摊会被重算清掉，已到数要在改状态之前记下。
-        received = received_now(plan) if closing else None
-        if closing and status == "completed" and is_tracked(plan.warehouse):
-            record_completion(plan, actor_email)
+        # 要在改状态之前记下。
+        received = record_closing(plan, actor_email, status) if closing and is_tracked(plan.warehouse) else None
         plan.status = status
         if planned_quantity is not None:
             plan.planned_quantity = planned_quantity

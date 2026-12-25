@@ -46,7 +46,7 @@ class Segment:
 
 @dataclass(frozen=True)
 class Override:
-    kind: str  # set / close
+    kind: str  # set
     received: int | None
     through_date: date | None
 
@@ -60,6 +60,7 @@ class Plan:
     planned: int
     override: Override | None = None
     grace_until: date = date.max  # 过了这天还没到齐的排到后面
+    closed_through: date | None = None  # 已完成、已取消的：结束时算到哪天
 
 
 @dataclass(frozen=True)
@@ -130,16 +131,22 @@ def match_tolerance(outstanding: int) -> int:
 
 
 def _capacity(plan: Plan, segment: Segment, manual: int, estimated: int) -> tuple[int, str]:
-    """这条计划在这一段最多还能拿几件，以及算系统分的还是人工数。"""
+    """这条计划在这一段最多还能拿几件，以及算系统分的还是人工数。
+
+    已完成、已取消的计划在结束时算过的那些段里照原样参与，这样别的计划分到的一件不变；
+    之后认到的货不再给它。
+    """
+    if plan.status != "confirmed" and (
+        plan.closed_through is None or segment.end - timedelta(days=1) > plan.closed_through
+    ):
+        return 0, "estimated"
     outstanding = plan.planned - manual - estimated
     override = plan.override
     if override is None:
-        return (outstanding if plan.status == "confirmed" else 0), "estimated"
+        return outstanding, "estimated"
     fixed = int(override.received or 0)
     if segment.start <= (override.through_date or date.max):
         return min(outstanding, fixed - manual), "manual"
-    if plan.status != "confirmed":
-        return 0, "estimated"
     return min(outstanding, plan.planned - fixed - estimated), "estimated"
 
 
@@ -210,7 +217,7 @@ def allocate(
     整个货品重算一次。返回分摊结果和每段剩下（未分配）的件数。
     """
     ordered = sorted(
-        (plan for plan in plans if plan.status in {"confirmed", "completed"}),
+        (plan for plan in plans if plan.status in {"confirmed", "completed", "cancelled"}),
         key=lambda item: (item.order_date, item.created_at, item.id),
     )
     starts = {plan.id: plan_start(usable, plan.order_date) for plan in ordered}

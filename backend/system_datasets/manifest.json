@@ -18469,6 +18469,21 @@
           "column": "through_date",
           "unit": null
         },
+        "recognized_quantity": {
+          "type": "BigIntegerField",
+          "column": "recognized_quantity",
+          "unit": null
+        },
+        "manual_quantity": {
+          "type": "BigIntegerField",
+          "column": "manual_quantity",
+          "unit": null
+        },
+        "manual_through_date": {
+          "type": "DateField",
+          "column": "manual_through_date",
+          "unit": null
+        },
         "planned_quantity": {
           "type": "BigIntegerField",
           "column": "planned_quantity",
@@ -18555,6 +18570,11 @@
         "plans_digest": {
           "type": "CharField",
           "column": "plans_digest",
+          "unit": null
+        },
+        "plan_ids": {
+          "type": "JSONField",
+          "column": "plan_ids",
           "unit": null
         },
         "covered_through": {

@@ -631,6 +631,10 @@ class PlanArrivalOverride(models.Model):
     active = models.BooleanField()
     received_quantity = models.BigIntegerField(null=True, blank=True)
     through_date = models.DateField(null=True, blank=True)
+    # 以下三列只用于点“完成”“取消”时的记录（kind=close），此时 through_date 是当时算到哪天。
+    recognized_quantity = models.BigIntegerField(null=True, blank=True)  # 当时库存里认到、分给这条的件数
+    manual_quantity = models.BigIntegerField(null=True, blank=True)  # 当时生效的人工数
+    manual_through_date = models.DateField(null=True, blank=True)
     planned_quantity = models.BigIntegerField()
     cancelled_quantity = models.BigIntegerField(default=0)
     previous_received = models.BigIntegerField(null=True, blank=True)
@@ -669,6 +673,7 @@ class InventoryArrivalState(models.Model):
     status = models.CharField(max_length=16)
     rule_version = models.CharField(max_length=16)
     plans_digest = models.CharField(max_length=64)
+    plan_ids = models.JSONField(default=list)  # 上次参与分摊的计划
     covered_through = models.DateField(null=True, blank=True)
     sales_as_of = models.DateField(null=True, blank=True)
     error_code = models.CharField(max_length=64, default="", blank=True)
