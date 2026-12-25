@@ -705,7 +705,7 @@ def _uncached_project_items(principal, watched):
                 riskLabel=RISK_LABELS[watched_row.risk_override],
                 riskReasons=[f"人工设置：{watched_row.risk_reason_override}", f"系统原判：{item['autoRiskLabel']}（{auto_reason}）"],
             )
-        # 超期未到、已经点了完成的计划不再算“跟进”，按库存判断。
+        # 超期未到、货已认到齐、已经点了完成的计划不再算“跟进”，按库存判断。
         item["replenishmentReleased"] = bool(plan and plan.id in released)
         if waiting_for_stock(plan) and not item["replenishmentReleased"]:
             item.update(
@@ -855,7 +855,7 @@ def monitor(principal, options, *, export=False):
         "库龄只取最新吉客云库龄表格中仓名精确为广东仓的记录。",
         "备货数量与最新下单日期取备货计划中同货品、同广东仓的最新非取消计划。",
         "下单剩余库存=备货数量−下单日期之后广东仓实物库存逐日正向增量之和；下降不抵扣，结果可为负。下单当日为基线，缺失每日快照时待核算；快照增量不等于入库流水。",
-        "新增或增加正数备货量后按健康跟进，广东仓实物库存首次增加后恢复风险检测；库存下降不会重新开启旧备货周期。备货计划点了完成或超期未到后不再按跟进处理。",
+        "新增或增加正数备货量后按健康跟进，广东仓实物库存首次增加后恢复风险检测；库存下降不会重新开启旧备货周期。备货计划点了完成、超期未到或货已认到齐后不再按跟进处理。",
         "金额单位为人民币分，仅汇总已覆盖固定成本。",
         "健康分布按搜索、品牌、品类及供应商范围统计，风险点击筛选明细。",
         "天猫仓（映射分类菜鸟仓）与京东仓总库存取最新吉客云库存快照中按仓库映射归类的全部仓库可用库存合计（不含刷刷仓）；7/15/30日销量为吉客云销售明细同类仓库正向出库合计，仅展示、不参与广东仓风险判定。",

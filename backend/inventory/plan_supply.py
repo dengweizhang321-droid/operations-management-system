@@ -149,7 +149,7 @@ def arrived_follow_ids(plans: list[ReplenishmentPlanItem]) -> set[str]:
 
 
 def released_follow_ids(plans: list[ReplenishmentPlanItem]) -> set[str]:
-    """广东仓监控里不该再标“跟进”的计划：已经点了完成，或超期未到。
+    """广东仓监控里不该再标“跟进”的计划：已经点了完成、超期未到，或货已认到齐。
     有货刚到、库存里还没有的先不放出，否则会按缺货报。
     """
     released = {plan.id for plan in plans if plan.status == "completed"}
@@ -157,5 +157,5 @@ def released_follow_ids(plans: list[ReplenishmentPlanItem]) -> set[str]:
     confirmed = [plan for plan in plans if plan.status == "confirmed" and arrivals.is_tracked(plan.warehouse)]
     if confirmed:
         released.update(item.plan_id for item in confirmed_supply(confirmed, arrivals.shanghai_today())
-                        if item.overdue and not item.pending)
+                        if not item.pending and (item.overdue or _arrived(item)))
     return released

@@ -257,9 +257,9 @@ class CompareCommandTests(SupplyFixtures):
         self.assertEqual(self.supply("A"), (0, 0))
         rows, output = self.run_command()
         row = next(item for item in rows if item["仓"] == "广东仓")
-        self.assertEqual(row["监控跟进是否会变"], "货到齐也放出才会")
-        self.assertIn("改后每天 9 点的消息一共会报 0 个（现在 0 个）。", output)
-        self.assertIn("另有 1 个货已到齐、没点“完成”的货品仍按“跟进”处理；如果也放出，会再多报 1 个：P，一共 1 个。", output)
+        self.assertEqual(row["监控跟进是否会变"], "会")
+        self.assertIn("改后每天 9 点的消息一共会报 1 个（现在 0 个）。", output)
+        self.assertNotIn("货已到齐", output)
 
     def test_it_leaves_both_columns_empty_when_the_overview_gives_no_suggestion(self):
         self.publish(0, 5)
@@ -456,3 +456,21 @@ class FollowUpReleaseTests(SupplyFixtures):
         row = self.row()
         self.assertEqual((row["replenished"], schedule_monitor._is_replenished(row)), (False, False))
         self.assertEqual(row["replenishmentQuantity"], 40)
+
+    def test_a_fully_arrived_plan_is_judged_by_stock_again(self):
+        # 订 40。到货当天也发了 3 件：库存只净增 37，监控算出还剩 3，到货核销认到 40。
+        ReplenishmentPlanItem.objects.all().delete()
+        self.plan("A", 40, -10)
+        self.publish(-10, 0)
+        self.publish(-9, 37)
+        for offset in range(-8, 0):
+            self.publish(offset, 5)
+        self.ship(-10, 3)
+        arrivals.recalculate(flow.OPERATOR, start=True)
+        self.assertEqual(self.supply("A"), (0, 0))
+        row = self.row()
+        self.assertEqual(row["replenishmentRemainingQuantity"], 3)
+        self.assertEqual((row["replenishmentReleased"], row["replenished"], schedule_monitor._is_replenished(row)),
+                         (True, False, False))
+        self.assertIn(row["risk"], schedule_monitor.ALERT_LABELS)
+        self.assertEqual(ReplenishmentPlanItem.objects.get(id="A").status, "confirmed")
