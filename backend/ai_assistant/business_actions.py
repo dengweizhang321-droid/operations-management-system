@@ -830,7 +830,8 @@ def _describe(action_kind: str, payload: object, principal,
         if not isinstance(data, dict) or not data:
             raise _bad("请在 data 里提供要提交的字段")
         lines = (_workflow if action_kind == "workflow_operation_action" else _auxiliary)(action, clean, data, principal)
-    summary = "\n".join(lines)
+    # What it does comes first, so a long card does not bury it under its rows.
+    summary = "\n".join(sorted(lines, key=lambda line: not line.startswith("影响：")))
     if len(summary) > _limits.get()["summary"]:
         raise _bad("内容太长，放不下完整摘要；请分批下达或到页面操作")
     return _TITLES[action], summary, {"subAction": action, **clean}

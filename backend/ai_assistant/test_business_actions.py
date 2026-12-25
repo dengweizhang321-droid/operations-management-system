@@ -207,6 +207,9 @@ class BusinessDraftCase(TestCase):
         row = self.draft(kind, payload)
         for fragment in shown:
             self.assertIn(fragment, row.summary)
+        if "影响：" in row.summary:
+            own = [line for line in row.summary.split("\n") if not line.startswith("⚠️")]
+            self.assertTrue(own[0].startswith("影响："), row.summary)
         item = self.confirm(row)
         self.assertEqual(item["status"], "executed", item.get("errorMessage"))
         return item["receipt"]
@@ -448,8 +451,7 @@ class WebCardTests(BusinessDraftCase):
         row = self.card(INV, {"subAction": "update_plan_status", "planId": "p1", "status": "cancelled"})
         self.assertEqual(row.title, "修改备货计划状态")
         lines = row.summary.split("\n")
-        self.assertEqual(lines[0], "对象：1 条备货计划，共 5 件")
-        self.assertIn("影响：状态改为「已取消」", lines)
+        self.assertEqual(lines[:2], ["影响：状态改为「已取消」", "对象：1 条备货计划，共 5 件"])
         self.assertEqual(lines[-1], "附注（AI 填写，系统未核对，以上面的系统摘要为准）：只是看一下｜不会改任何数据")
         self.assertEqual(self.confirm_on_page(row)["status"], "executed")
         self.assertEqual(self.sent[0][2]["status"], "cancelled")

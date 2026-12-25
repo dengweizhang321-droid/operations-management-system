@@ -121,7 +121,8 @@ class ActionOutcomeTests(TestCase):
         card = self.draft("inventory_plan_action", {**payload, "notes": "换了个说法"}, summary="模型写的摘要")
         lines = card["summary"].split("\n")
         self.assertIn("结果还不确定", lines[0])
-        self.assertEqual(lines[1], "数量：1 个品项，共 1 件")
+        self.assertTrue(lines[1].startswith("影响："), lines)
+        self.assertIn("数量：1 个品项，共 1 件", lines)
         self.assertIn("附注（AI 填写", lines[-1])
 
     def test_lookup_of_an_unknown_batch_records_what_happened(self):
