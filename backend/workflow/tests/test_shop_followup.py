@@ -1,0 +1,375 @@
+"""单店异常跟进：用编造的小样本核对规则、通知状态和接口；不碰任何真实数据。"""
+from __future__ import annotations
+
+import json
+from datetime import date, datetime, timedelta
+from types import SimpleNamespace
+from unittest.mock import patch
+from urllib.parse import urlsplit
+from uuid import uuid4
+
+from django.db.models import F
+from django.test import SimpleTestCase, TestCase
+
+from ai_assistant.shop_followup import render_summary
+from netshop.models import NetshopDataRevision, NetshopImportBatch, NetshopRow
+from sales.models import SalesImportBatch
+from sales.tests.factories import TEST_SECRET, make_line, signed_headers
+from workflow import shop_followup_config, shop_followup_reads, shop_followup_rules as rules
+from workflow import shop_followup_service as service
+from workflow.management.commands.shop_followup_backtest import load_series, replay
+from workflow.models import (
+    ShopFollowupIssue,
+    ShopFollowupNotice,
+    WorkflowOperationsWriteAuthority,
+)
+
+STORE = "jd-maidehao-operator1"
+
+
+def falling(day: date) -> int:
+    """每天降 4%，任意一天的环比都约 -25%。"""
+    return int(1_000_000 * 0.96 ** (day - date(2026, 8, 1)).days)
+
+
+def flat(_day: date) -> int:
+    return 1_000_000
+
+
+def dip(day: date) -> int:
+    """8-13 至 8-19 少三成，之后恢复。"""
+    return 700_000 if date(2026, 8, 13) <= day <= date(2026, 8, 19) else 1_000_000
+
+
+def make_facts(check_date: date, jd=flat, erp=flat, erp_previous=flat, available=50, stock_date=None) -> dict:
+    data_date = check_date - timedelta(days=1)
+
+    def done(day: date) -> str:
+        return f"{(day + timedelta(days=1)).isoformat()}T10:00:00+08:00"
+
+    days = [data_date - timedelta(days=offset) for offset in range(20, -1, -1)]
+    previous_end = data_date.replace(year=data_date.year - 1)
+    netshop = {
+        "overview": [{"date": d.isoformat(), "amountCents": jd(d), "visitors": jd(d) // 1000,
+                      "buyers": jd(d) // 50_000, "completedAt": done(d), "batchId": "b"} for d in days],
+        "promotion": [{"date": d.isoformat(), "spendCents": 10_000} for d in days[-14:]],
+        "skuDays": [d.isoformat() for d in days], "masterSnapshotDate": data_date.isoformat(),
+        "skus": [
+            {"skuId": "s1", "productName": "切片机", "merchantCode": "A", "priceCents": 218_000, "productStatus": "上架",
+             "amount30Cents": 200_000, "amountCurrentCents": 10_000, "amountPreviousCents": 90_000},
+            {"skuId": "s2", "productName": "绞肉机", "merchantCode": "B", "priceCents": 99_000, "productStatus": "下架",
+             "amount30Cents": 100_000, "amountCurrentCents": 50_000, "amountPreviousCents": 40_000},
+            {"skuId": "s3", "productName": "配件", "merchantCode": None, "priceCents": 100, "productStatus": "",
+             "amount30Cents": 700_000, "amountCurrentCents": 1, "amountPreviousCents": 1},
+        ],
+    }
+    sales = {
+        "current": [{"date": d.isoformat(), "positiveCents": erp(d), "completedAt": done(d)} for d in days[-14:]],
+        "previousYear": [{"date": (previous_end - timedelta(days=offset)).isoformat(),
+                          "positiveCents": erp_previous(previous_end - timedelta(days=offset)),
+                          "completedAt": done(previous_end - timedelta(days=offset))} for offset in range(13, -1, -1)],
+        "topOrders": [{"date": data_date.isoformat(), "amountCents": 1_200_000, "productName": "切片机"}],
+        "topOrdersPreviousYear": [],
+    }
+    inventory = {
+        "sync": {"inventoryAsOf": (stock_date or check_date).isoformat()}, "version": "1", "sourceSnapshot": "x",
+        "items": [
+            {"productCode": "A", "productName": "切片机 A", "availableQuantity": available, "autoRisk": "healthy",
+             "riskOverride": "", "turnoverDays": 30.0, "leadDays": 90},
+            {"productCode": "B", "productName": "绞肉机 B", "availableQuantity": 5, "autoRisk": "urgent",
+             "riskOverride": "", "replenishmentPlanStatus": "confirmed", "replenishmentQuantity": 200},
+        ],
+    }
+    return {"netshop": netshop, "sales": sales, "inventory": inventory}
+
+
+class RuleTests(SimpleTestCase):
+    def test_threshold_is_inclusive_and_missing_day_is_not_zero(self):
+        end = date(2026, 8, 19)
+        for current, met in ((800, True), (801, False)):
+            data = {"jd": load_series([{"date": (end - timedelta(days=i)).isoformat(),
+                                        "amountCents": current if i < 7 else 1000} for i in range(14)])}
+            self.assertEqual(rules.window("sales_mom", data, end, 20)["met"], met)
+        data["jd"].pop(end - timedelta(days=9))
+        result = rules.window("sales_mom", data, end, 20)
+        self.assertEqual((result["state"], result["met"]), ("missing", False))
+        self.assertIn("8 月 10 日", result["missing"][0])
+
+    def test_data_imported_before_the_day_ended_does_not_count(self):
+        rows = [{"date": "2026-08-19", "amountCents": 1, "completedAt": "2026-08-19T15:59:00+00:00"},
+                {"date": "2026-08-18", "amountCents": 1, "completedAt": "2026-08-18T16:00:00+00:00"}]
+        self.assertEqual(list(rules.series(rows, "amountCents")), [date(2026, 8, 18)])
+
+    def test_last_year_window_counts_back_from_the_same_month_day(self):
+        data = {"erp": {}, "erpPrevious": load_series(
+            [{"date": (date(2027, 2, 28) - timedelta(days=i)).isoformat(), "amountCents": 1000} for i in range(7)])}
+        data["erp"] = load_series(
+            [{"date": (date(2028, 2, 29) - timedelta(days=i)).isoformat(), "amountCents": 700} for i in range(7)])
+        result = rules.window("sales_yoy", data, date(2028, 2, 29), 20)
+        self.assertEqual((result["state"], result["previousStart"], result["previousEnd"], result["met"]),
+                         ("done", "2027-02-22", "2027-02-28", True))
+
+    def test_calendar(self):
+        calendar = shop_followup_config.load()["calendar"]
+        national = shop_followup_config.calendar_skips(calendar, date(2026, 10, 6))
+        self.assertTrue(national["mom"] and not national["yoy"])
+        self.assertTrue(shop_followup_config.calendar_skips(calendar, date(2026, 11, 24))["mom"])
+        self.assertFalse(shop_followup_config.calendar_skips(calendar, date(2026, 11, 25))["mom"])
+        # 2027-03-01 对照 2026-03-01，落在 2026 年春节段。
+        self.assertTrue(shop_followup_config.calendar_skips(calendar, date(2027, 3, 1))["yoy"])
+        self.assertTrue(shop_followup_config.calendar_skips(calendar, date(2028, 1, 1))["warnings"])
+
+    def test_stock_verdicts(self):
+        confirmed = {"replenishmentPlanStatus": "confirmed", "replenishmentQuantity": 5}
+        self.assertEqual(rules.stock_verdict({"availableQuantity": 0, **confirmed}), "no_stock")
+        self.assertEqual(rules.stock_verdict({"availableQuantity": 3, "autoRisk": "urgent", **confirmed}), "planned")
+        self.assertEqual(rules.stock_verdict({"availableQuantity": 3, "autoRisk": "urgent",
+                                              "replenishmentPlanStatus": "draft", "replenishmentQuantity": 5}), "urgent")
+        self.assertEqual(rules.stock_verdict({"availableQuantity": 3, "autoRisk": "healthy", "riskOverride": "urgent"}),
+                         "urgent")
+        self.assertEqual(rules.stock_verdict({"availableQuantity": None}), "unknown")
+
+    def test_backtest_replay_opens_once_and_closes_after_two_clear_days(self):
+        data = {"jd": load_series([{"date": (date(2026, 8, 1) + timedelta(days=i)).isoformat(),
+                                    "amountCents": dip(date(2026, 8, 1) + timedelta(days=i))} for i in range(31)])}
+        segments = replay("sales_mom", data, date(2026, 8, 14), date(2026, 8, 31), shop_followup_config.load(), True)
+        self.assertEqual([(item["opened"], item["closed"]) for item in segments], [("2026-08-17", "2026-08-22")])
+
+    def test_model_sentences_must_match_direction_and_carry_no_number(self):
+        narration = {"digest": "d", "facts": [
+            {"factId": "visitors", "label": "访客", "trend": "down", "state": "ok"},
+            {"factId": "promotion", "label": "推广花费", "trend": "flat", "state": "ok"}]}
+
+        def reply(first, second="推广花费和上周差不多", trend="down"):
+            return json.dumps({"digest": "d", "points": [
+                {"factId": "visitors", "trend": trend, "text": first},
+                {"factId": "promotion", "trend": "flat", "text": second}]}, ensure_ascii=False)
+
+        self.assertEqual(render_summary(narration, reply("访客比上周少，先看流量")),
+                         "访客比上周少，先看流量。推广花费和上周差不多。")
+        for bad in (reply("访客少了21%"), reply("访客少了两成"), reply("访客比上周多"), reply("访客下降导致成交下滑"),
+                    reply("访客少", "推广花费降了"), reply("访客少", trend="up"), "不是 JSON"):
+            self.assertEqual(render_summary(narration, bad), "")
+
+
+class FlowTests(TestCase):
+    def run_check(self, day: date, hour=13, sent=True, **facts):
+        run_id = f"run-{uuid4()}"
+        scheduled = datetime(day.year, day.month, day.day, hour, tzinfo=service.SHANGHAI)
+        result = service.check(run_id, scheduled, [], {STORE: make_facts(day, **facts)})
+        if sent:
+            service.settle(run_id)
+        return run_id, result
+
+    def test_open_once_remind_on_day_seven_then_stay_quiet(self):
+        start = date(2026, 8, 20)
+        _run, first = self.run_check(start, jd=falling)
+        self.assertEqual(first["noticeCount"], 1)
+        self.assertIn("比前 7 天少卖", first["text"])
+        self.assertIn("{{小结}}", first["text"])
+        self.assertIn("约占本店近 30 天销售额 30%", first["text"])
+        self.assertIn("另有 1 个紧急但已有备货计划", first["text"])
+        self.assertFalse(any(ch.isdigit() for item in first["narration"]["facts"] for ch in json.dumps(item, ensure_ascii=False)))
+        issue = ShopFollowupIssue.objects.get()
+        self.assertIsNotNone(issue.notified_at)
+        self.assertEqual(self.run_check(start, hour=18, jd=falling)[1]["noticeCount"], 0)
+        sent = [self.run_check(start + timedelta(days=i), jd=falling)[1] for i in range(1, 10)]
+        self.assertEqual([item["noticeCount"] for item in sent], [0, 0, 0, 0, 0, 1, 0, 0, 0])
+        self.assertIn("已经第 7 天", sent[5]["text"])
+        self.assertEqual(ShopFollowupIssue.objects.count(), 1)
+
+    def test_recovery_needs_two_new_clear_days_and_a_gap_changes_nothing(self):
+        start = date(2026, 8, 20)
+        self.run_check(start, jd=dip)
+        self.run_check(start + timedelta(days=1), jd=dip)
+        self.run_check(start + timedelta(days=2), jd=dip)
+        self.assertEqual(ShopFollowupIssue.objects.get().status, "open")
+        self.run_check(start + timedelta(days=2), hour=18, jd=dip)
+        self.assertEqual(ShopFollowupIssue.objects.get().status, "open")
+        _run, closed = self.run_check(start + timedelta(days=3), jd=dip)
+        issue = ShopFollowupIssue.objects.get()
+        self.assertEqual(issue.status, "recovered")
+        self.assertIn("已恢复，结案", closed["text"])
+        self.assertIsNotNone(issue.recovery_notified_at)
+
+    def test_reimported_data_that_no_longer_meets_the_rule_is_corrected(self):
+        start = date(2026, 8, 20)
+        self.run_check(start, jd=dip)
+        _run, result = self.run_check(start + timedelta(days=1), jd=flat)
+        issue = ShopFollowupIssue.objects.get()
+        self.assertEqual(issue.status, "corrected")
+        self.assertIn("这个问题撤销", result["text"])
+        self.assertNotIn("pendingCorrection", issue.evidence)
+        self.assertEqual(self.run_check(start + timedelta(days=2), jd=flat)[1]["noticeCount"], 0)
+
+    def test_skipped_days_are_replayed(self):
+        start = date(2026, 8, 20)
+        self.run_check(start, jd=dip)
+        self.run_check(start + timedelta(days=5), jd=dip)
+        self.assertEqual(ShopFollowupIssue.objects.get().status, "recovered")
+
+    def test_undelivered_is_resent_and_unknown_is_repeated_once(self):
+        start = date(2026, 8, 20)
+        run_id, _result = self.run_check(start, jd=falling, sent=False)
+        self.assertIsNone(ShopFollowupIssue.objects.get().notified_at)
+        service.reconcile([{"runId": run_id, "status": "failed"}])
+        second, again = self.run_check(start + timedelta(days=1), jd=falling, sent=False)
+        self.assertEqual(again["noticeCount"], 1)
+        service.reconcile([{"runId": second, "status": "unknown"}])
+        third, repeated = self.run_check(start + timedelta(days=2), jd=falling, sent=False)
+        self.assertIn("上次消息可能没送到", repeated["text"])
+        service.reconcile([{"runId": third, "status": "unknown"}])
+        self.assertEqual(self.run_check(start + timedelta(days=3), jd=falling)[1]["noticeCount"], 0)
+        # 发出成功但回执丢了：下次按执行表的结果更正。
+        service.reconcile([{"runId": third, "status": "sent"}])
+        self.assertIsNotNone(ShopFollowupIssue.objects.get().notified_at)
+
+    def test_stock_opens_without_plan_and_closes_on_second_normal_snapshot(self):
+        start = date(2026, 8, 20)
+        _run, first = self.run_check(start, available=0)
+        self.assertIn("无库存可用", first["text"])
+        self.assertNotIn("{{小结}}", first["text"])
+        self.assertEqual(list(ShopFollowupIssue.objects.values_list("object_key", flat=True)), ["A"])
+        self.run_check(start + timedelta(days=1), available=40)
+        self.assertEqual(ShopFollowupIssue.objects.get().status, "open")
+        self.run_check(start + timedelta(days=2), available=40)
+        self.assertEqual(ShopFollowupIssue.objects.get().status, "recovered")
+
+    def test_missing_data_is_only_announced_by_the_evening_run(self):
+        start = date(2026, 8, 20)
+        _run, noon = self.run_check(start, stock_date=start - timedelta(days=1))
+        self.assertEqual(noon["noticeCount"], 0)
+        _run, evening = self.run_check(start, hour=18, stock_date=start - timedelta(days=1))
+        self.assertEqual(evening["noticeCount"], 1)
+        self.assertIn("缺 8 月 20 日库存快照", evening["text"])
+        self.assertEqual(ShopFollowupIssue.objects.count(), 0)
+
+    def test_yoy_reports_once_then_weekly(self):
+        start = date(2026, 8, 20)
+        low = lambda _day: 700_000
+        _run, first = self.run_check(start, erp=low)
+        self.assertIn("比去年同期少卖 30%", first["text"])
+        self.assertIn("按发货额计算", first["text"])
+        texts = [self.run_check(start + timedelta(days=i), erp=low)[1]["text"] for i in range(1, 9)]
+        self.assertEqual([bool(value) for value in texts], [False, False, False, True, False, False, False, False])
+        self.assertIn("同比问题还在", texts[3])  # 2026-08-24 周一
+
+    def test_ignored_issue_stays_quiet_and_is_not_reopened(self):
+        start = date(2026, 8, 20)
+        self.run_check(start, jd=falling)
+        issue = ShopFollowupIssue.objects.get()
+        service.ignore(issue.id, issue.version, "已知在清仓", "ops@example.test")
+        for offset in range(1, 9):
+            self.assertEqual(self.run_check(start + timedelta(days=offset), jd=falling)[1]["noticeCount"], 0)
+        self.assertEqual(ShopFollowupIssue.objects.count(), 1)
+
+
+@patch.dict("os.environ", {"TERUISI_DJANGO_INTERNAL_SECRET": TEST_SECRET})
+class ApiTests(TestCase):
+    def setUp(self):
+        WorkflowOperationsWriteAuthority.objects.filter(id=1).update(status="postgres")
+
+    def post(self, url, payload, request_id, role="admin"):
+        body = json.dumps(payload, ensure_ascii=False).encode()
+        return self.client.post(url, data=body, content_type="application/json; charset=utf-8",
+                                headers=signed_headers(url, method="POST", body=body, request_id=request_id, role=role))
+
+    def test_check_settle_read_and_ignore(self):
+        payload = {"runId": "run-1", "scheduledAt": "2026-08-20T13:00:00+08:00", "deliveries": []}
+        with patch("workflow.shop_followup_reads.read_all",
+                   return_value={STORE: make_facts(date(2026, 8, 20), jd=falling)}):
+            first = self.post("/api/workflow/shop-followup/check", payload, "shop-followup-check-run-1")
+            replay_response = self.post("/api/workflow/shop-followup/check", payload, "shop-followup-check-run-1")
+        self.assertEqual(first.status_code, 200, first.content)
+        self.assertEqual(replay_response.json(), first.json())
+        self.assertEqual(ShopFollowupNotice.objects.count(), 1)
+        settled = self.post("/api/workflow/shop-followup/settle", {"runId": "run-1", "outcome": "sent"}, "settle-1")
+        self.assertEqual(settled.json(), {"sent": 1})
+
+        url = "/api/workflow/shop-followup?view=open"
+        read = self.client.get(url, headers=signed_headers(url, role="viewer"))
+        self.assertEqual(read.status_code, 200, read.content)
+        item = read.json()["issues"][0]
+        self.assertEqual((item["notice"], read.json()["today"]["complete"]), ("sent", True))
+
+        action = f"/api/workflow/shop-followup/issues/{item['id']}/ignore"
+        denied = self.post(action, {"version": item["version"], "reason": "清仓中"}, "i-0", role="viewer")
+        self.assertEqual(denied.status_code, 403)
+        stale = self.post(action, {"version": item["version"] - 1, "reason": "清仓中"}, "i-1")
+        self.assertEqual(stale.status_code, 409)
+        done = self.post(action, {"version": item["version"], "reason": "清仓中"}, "i-2")
+        self.assertEqual((done.status_code, done.json()["status"]), (200, "ignored"))
+
+
+def _batch(batch_id: str, source: str, dataset: str, shop_name: str, **extra):
+    NetshopImportBatch.objects.create(
+        id=batch_id, source=source, dataset=dataset, platform="京东", shop_name=shop_name, file_name="t.xlsx",
+        file_size_bytes=1, file_hash="h", raw_file_hash="h", content_hash="h", scope_key=batch_id,
+        status="completed", created_at="2026-08-20T02:00:00.000Z", completed_at="2026-08-20T02:00:00.000Z",
+        **extra)
+
+
+def _row(key: str, batch_id: str, source: str, dataset: str, shop_name: str, **extra):
+    NetshopRow.objects.create(
+        source_row_key=key, source_row_hash=key, first_import_batch_id=batch_id, last_import_batch_id=batch_id,
+        source_row_number=1, source=source, dataset=dataset, platform="京东", shop_name=shop_name,
+        created_at="2026-08-20", updated_at="2026-08-20", **extra)
+
+
+@patch.dict("os.environ", {"TERUISI_DJANGO_INTERNAL_SECRET": TEST_SECRET})
+class SignedReadTests(TestCase):
+    """三个来源走真实接口和签名；只把网络换成测试客户端。"""
+
+    def test_reads_return_the_fields_the_rules_use(self):
+        shop = shop_followup_config.load()["shops"][0]
+        name = shop["shopName"]
+        _batch("overview", "jd_shop_overview", "trade_overview", name)
+        _batch("sku", "jd_sku_daily", "sku_daily", name)
+        _batch("master", "jd_product_master", "product_master", name, snapshot_date="2026-08-19")
+        _row("o1", "overview", "jd_shop_overview", "trade_overview", name, business_date="2026-08-19",
+             metrics_json={"transactionAmountCents": 9000, "visitors": 30, "transactionCustomers": 3})
+        _row("s1", "sku", "jd_sku_daily", "sku_daily", name, business_date="2026-08-19", sku_id="100",
+             transaction_amount_cents=9000)
+        _row("EXCL|1", "sku", "jd_sku_daily", "sku_daily", name, business_date="2026-08-19", sku_id="100",
+             transaction_amount_cents=-1000)
+        _row("m1", "master", "jd_product_master", "product_master", name, sku_id="100", price_cents=500,
+             product_name="切片机", raw_json={"SKU商家编码": "A", "商品状态": "上架"})
+        # PostgreSQL 要求写网店来源行的事务在写完后推进版本号。
+        NetshopDataRevision.objects.get_or_create(domain="netshop", defaults={"revision": 0, "source_digest": "0" * 64})
+        NetshopDataRevision.objects.filter(domain="netshop").update(revision=F("revision") + 1, source_digest="1" * 64)
+        SalesImportBatch.objects.create(
+            id="batch-1", source="test", file_name="s.xlsx", file_size_bytes=1, file_hash="f" * 64,
+            sheet_name="s", status="completed", created_at="2026-08-20T02:00:00+00:00",
+            completed_at="2026-08-20T02:00:00+00:00")
+        make_line(1, "a", shop_name=shop["erpShopName"], channel=shop["erpChannel"],
+                  ship_time="2026-08-19 10:00:00").save()
+
+        def open_url(request, timeout=None):
+            split = urlsplit(request.full_url)
+            headers = {key: value for key, value in request.header_items()}
+            response = self.client.get(f"{split.path}?{split.query}", headers=headers)
+            self.assertEqual(response.status_code, 200, (split.path, response.content))
+
+            class Body:
+                def __enter__(inner):
+                    return inner
+
+                def __exit__(inner, *_exc):
+                    return False
+
+                def read(inner, _limit=None):
+                    return response.content
+
+            return Body()
+
+        principal = SimpleNamespace(email="ops@example.test", display_name="Ops", role="admin", scope=None)
+        with patch("workflow.shop_followup_reads.urllib.request.urlopen", open_url):
+            facts = shop_followup_reads.read_all([shop], date(2026, 8, 19), 3, principal)[shop["storeKey"]]
+        overview = facts["netshop"]["overview"][0]
+        self.assertEqual((overview["amountCents"], overview["exclCents"]), (8000, -1000))
+        sku = facts["netshop"]["skus"][0]
+        self.assertEqual((sku["merchantCode"], sku["priceCents"], sku["amount30Cents"]), ("A", 500, 8000))
+        self.assertEqual(facts["sales"]["current"][0]["positiveCents"], 10_000)
+        self.assertEqual(rules.sales_series(facts)["erp"][date(2026, 8, 19)]["amountCents"], 10_000)
+        self.assertNotIn("orderNo", json.dumps(facts["sales"]["topOrders"]))
+        self.assertEqual(facts["inventory"]["items"], [])
