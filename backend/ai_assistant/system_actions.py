@@ -122,7 +122,7 @@ def _signed_get_json(
     except AiError:
         raise
     except urllib.error.HTTPError as err:
-        detail = err.read(2048).decode("utf-8", errors="replace")[:300]
+        detail = _error_detail(err)
         status = 502 if err.code >= 500 else err.code
         raise AiError(f"{service_label}调用失败（HTTP {err.code}）：{detail}", error_code, status) from err
     except Exception as err:
@@ -158,7 +158,7 @@ def _signed_post_json(
     except AiError:
         raise
     except urllib.error.HTTPError as err:
-        detail = err.read(2048).decode("utf-8", errors="replace")[:300]
+        detail = _error_detail(err)
         status = 502 if err.code >= 500 else err.code
         error = AiError(f"{service_label}调用失败（HTTP {err.code}）：{detail}", error_code, status)
         raise (mark_unknown(error) if err.code >= 500 else error) from err
@@ -327,7 +327,7 @@ def trigger_autoimport(payload: dict[str, Any], principal) -> dict[str, Any]:
             reply = json.loads(resp.read(512 * 1024).decode("utf-8"))
         return {"ok": True, "logicalRunId": logical_run_id, "ruleKey": rule_key or None, "requeueResult": reply}
     except urllib.error.HTTPError as err:
-        detail = err.read(2048).decode("utf-8", errors="replace")[:300]
+        detail = _error_detail(err)
         error = AiError(f"重新排队自动导入任务失败（HTTP {err.code}）：{detail}", "autoimport_trigger_failed", 502)
         raise (mark_unknown(error) if err.code >= 500 else error) from err
     except Exception as err:
@@ -741,6 +741,17 @@ def dispatch_confirmed_domain_action(
 
     raise AiError(f"不支持的跨领域确认动作：{action_kind}", "invalid_request", 400)
 
+def _error_detail(err) -> str:
+    """The service's own sentence about a failed request. Its JSON is never shown to a person."""
+    raw = err.read(16_384).decode("utf-8", errors="replace").strip()
+    try:
+        body = json.loads(raw)
+    except ValueError:
+        return "服务没有给出可读的原因" if raw.startswith(("{", "[")) else raw[:300]
+    found = (body.get("error") or body.get("message")) if isinstance(body, dict) else None
+    return found[:300] if isinstance(found, str) else "服务没有给出可读的原因"
+
+
 def _signed_request_json(
     method: str,
     base_url: str,
@@ -775,14 +786,7 @@ def _signed_request_json(
     except AiError:
         raise
     except urllib.error.HTTPError as err:
-        raw_err = err.read(4096).decode("utf-8", errors="replace")
-        detail = raw_err[:300]
-        try:
-            err_obj = json.loads(raw_err)
-            if isinstance(err_obj, dict) and err_obj.get("error"):
-                detail = str(err_obj["error"])[:300]
-        except ValueError:
-            pass
+        detail = _error_detail(err)
         status = 502 if err.code >= 500 else err.code
         error = AiError(f"{service_label}调用失败（HTTP {err.code}）：{detail}", error_code, status)
         raise (mark_unknown(error) if writes and err.code >= 500 else error) from err

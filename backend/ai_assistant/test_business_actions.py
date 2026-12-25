@@ -5,6 +5,7 @@ outside service, so each action is checked against what the writer actually keep
 """
 from __future__ import annotations
 
+import io
 import json
 from unittest.mock import patch
 from urllib.parse import parse_qs
@@ -439,6 +440,18 @@ class WebCardTests(BusinessDraftCase):
     def test_a_card_cannot_be_made_for_fields_it_cannot_show(self):
         with self.assertRaisesMessage(AiError, "不支持字段"):
             self.card(INV, {"subAction": "update_plan_status", "planId": "p1", "status": "cancelled", "extra": 1})
+
+
+class ServiceErrorTextTests(SimpleTestCase):
+    def test_a_person_never_gets_the_raw_json(self):
+        for raw, shown in (
+            ('{"ok":false,"status":"rejected","message":"第2行在最新库存快照中未找到","code":"not_found"}', "第2行在最新库存快照中未找到"),
+            ('{"error":"库存快照已过期","code":"conflict"}', "库存快照已过期"),
+            ('{"ok":false,"errors":[{"row":2}]}', "服务没有给出可读的原因"),
+            ('{"message":"' + "长" * 20_000 + '"}', "服务没有给出可读的原因"),
+            ("Bad Gateway", "Bad Gateway"),
+        ):
+            self.assertEqual(system_actions._error_detail(io.BytesIO(raw.encode())), shown)
 
 
 class VisibleTextTests(SimpleTestCase):
