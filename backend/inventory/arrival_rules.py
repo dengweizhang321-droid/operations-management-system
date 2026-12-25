@@ -132,8 +132,8 @@ def match_tolerance(outstanding: int) -> int:
     return 0 if outstanding < MATCH_FROM else max(1, outstanding * MATCH_PERCENT // 100)
 
 
-def _capacity(plan: Plan, segment: Segment, manual: int, estimated: int) -> tuple[int, str]:
-    """这条计划在这一段最多还能拿几件，以及算系统分的还是人工数。
+def _capacity(plan: Plan, segment: Segment, manual: int, estimated: int) -> tuple[int, int]:
+    """这条计划在这一段最多还能拿几件：（算进人工数的，算系统分的）。
 
     已完成、已取消的计划在结束时算过的那些段里照原样参与，这样别的计划分到的一件不变；
     之后认到的货不再给它。
@@ -141,15 +141,20 @@ def _capacity(plan: Plan, segment: Segment, manual: int, estimated: int) -> tupl
     if plan.status != "confirmed" and (
         plan.closed_through is None or segment.start > plan.closed_through
     ):
-        return 0, "estimated"
+        return 0, 0
     outstanding = plan.planned - manual - estimated
     override = plan.override
     if override is None:
-        return outstanding, "estimated"
+        return 0, max(0, outstanding)
     fixed = int(override.received or 0)
-    if segment.start <= (override.through_date or date.max):
-        return min(outstanding, fixed - manual), "manual"
-    return min(outstanding, plan.planned - fixed - estimated), "estimated"
+    through = override.through_date or date.max
+    if segment.start > through:
+        return 0, max(0, min(outstanding, plan.planned - fixed - estimated))
+    confirmed = max(0, min(outstanding, fixed - manual))
+    if segment.end - timedelta(days=1) <= through:
+        return confirmed, 0
+    # 这一段跨过了人工数算到的那天：先补满人工数，剩下的仍是新到的货。
+    return confirmed, max(0, min(outstanding - confirmed, plan.planned - fixed - estimated))
 
 
 def _allocate_once(
@@ -167,49 +172,63 @@ def _allocate_once(
         if left <= 0:
             continue
         day = segment.end - timedelta(days=1)
-        waiting: list[tuple[Plan, int, str]] = []
+        waiting: list[tuple[Plan, int, int]] = []
         limit: dict[str, int] = {}
         for plan in plans:
             start = starts[plan.id]
             if start is None or segment.start < start:
                 continue
-            cap, source = _capacity(plan, segment, manual[plan.id], estimated[plan.id])
+            confirmed, extra = _capacity(plan, segment, manual[plan.id], estimated[plan.id])
             if plan.status != "confirmed":
                 limit[plan.id] = max(0, plan.closed_received - manual[plan.id] - estimated[plan.id])
-            if cap > 0:
-                waiting.append((plan, cap, source))
+            if confirmed + extra > 0:
+                waiting.append((plan, confirmed, extra))
         # 不止一条在等、货又不够分：分给谁都是推断。
-        uncertain = len(waiting) > 1 and left < sum(cap for _plan, cap, _source in waiting)
-        served: set[str] = set()
+        uncertain = len(waiting) > 1 and left < sum(confirmed + extra for _plan, confirmed, extra in waiting)
 
-        def give(plan: Plan, cap: int, source: str, basis: str) -> int:
+        def give(plan: Plan, confirmed: int, extra: int, basis: str) -> int:
             nonlocal left
-            served.add(plan.id)
-            quantity = min(cap, left, limit.get(plan.id, left))
+            quantity = min(confirmed + extra, left, limit.get(plan.id, left))
             if quantity <= 0:
                 return 0
             left -= quantity
-            (manual if source == "manual" else estimated)[plan.id] += quantity
-            allocations.append(Allocation(
-                plan.id, index, source, quantity,
-                "manual" if source == "manual" else basis, uncertain and source != "manual",
-            ))
+            counted = min(quantity, confirmed)
+            if counted:
+                manual[plan.id] += counted
+                allocations.append(Allocation(plan.id, index, "manual", counted, "manual", False))
+            if quantity > counted:
+                # 跨过人工日期的那一段里多出来的，分不清是哪天到的，标推算。
+                crosses = plan.override is not None and segment.start <= (plan.override.through_date or date.max)
+                estimated[plan.id] += quantity - counted
+                allocations.append(Allocation(
+                    plan.id, index, "estimated", quantity - counted, basis, uncertain or crosses))
             return quantity
 
-        for plan, cap, source in waiting:
-            if plan.id in closed_first or (source == "manual" and plan.id in first_in_line):
-                give(plan, cap, source, "manual" if source == "manual" else "order")
-        rest = [item for item in waiting if item[0].id not in served]
-        matches = [item for item in rest if abs(left - item[1]) <= match_tolerance(item[1])]
+        rest: list[tuple[Plan, int, int]] = []
+        for plan, confirmed, extra in waiting:
+            if plan.id in closed_first:
+                give(plan, confirmed, extra, "order")
+            elif confirmed and plan.id in first_in_line:
+                give(plan, confirmed, 0, "manual")
+                if extra:
+                    rest.append((plan, 0, extra))
+            else:
+                rest.append((plan, confirmed, extra))
+        matches = [item for item in rest if abs(left - item[1] - item[2]) <= match_tolerance(item[1] + item[2])]
+        served: set[str] = set()
         if left > 0 and len(matches) == 1:
+            plan, confirmed, extra = matches[0]
+            served.add(plan.id)
             # 对得上的那条一件没拿（已结束、数量拿满）时，照常往下分。
-            if give(*matches[0], "matched") and left <= match_tolerance(matches[0][1]):
+            if give(plan, confirmed, extra, "matched") and left <= match_tolerance(confirmed + extra):
                 left_by_segment[index] = left
                 continue
         for overdue in (False, True):
-            for plan, cap, source in rest:
+            for plan, confirmed, extra in rest:
                 if plan.id not in served and (day > plan.grace_until) == overdue:
-                    give(plan, cap, source, "only" if len(waiting) == 1 else "overdue" if overdue else "order")
+                    served.add(plan.id)
+                    give(plan, confirmed, extra,
+                         "only" if len(waiting) == 1 else "overdue" if overdue else "order")
         left_by_segment[index] = left
     return allocations, left_by_segment
 

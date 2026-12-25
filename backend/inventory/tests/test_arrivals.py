@@ -385,6 +385,19 @@ class ArrivalFlowTests(TestCase):
                                  sum(InventoryArrivalSegment.objects.values_list("received_quantity", flat=True)))
                 transaction.set_rollback(True)
 
+    def test_goods_in_a_segment_crossing_the_manual_date_are_not_lost(self):
+        self.plan("A", -10, 10)
+        self.publish(-10, 0)
+        self.publish(-9, 4)
+        self.publish(-8, 4)
+        self.ship(-1, 1, code="OTHER")
+        arrivals.recalculate(OPERATOR, start=True)
+        arrivals.set_received(OPERATOR, "A", 4, self.at(-8), "核对是 4 件", 4)
+        self.publish(-6, 10)  # 缺 -7 那天，和人工日期并在一段
+        arrivals.recalculate(OPERATOR)
+        self.assertEqual(self.figures("A"), (10, 0))
+        self.assertTrue(arrivals.plans_view(["A"])["items"][0]["uncertain"])
+
     def test_completing_without_a_calculation_records_nothing_made_up(self):
         self.plan("early", -30, 5)
         self.publish(-10, 0)

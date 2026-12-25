@@ -381,7 +381,11 @@ function EditForm({ plan, arrival, onSaved }: {
   onSaved: () => void;
 }) {
   const [quantity, setQuantity] = useState(arrival.receivedQuantity === null ? "" : String(arrival.receivedQuantity));
-  const [through, setThrough] = useState(shanghaiIsoToday);
+  // 默认到系统算到的那天：填今天的话，当天下午到的货会被当成已经算进这个数里。
+  const [through, setThrough] = useState(() => {
+    const covered = arrival.coveredThrough;
+    return covered && covered >= orderDayOf(plan) ? covered : shanghaiIsoToday();
+  });
   const [reason, setReason] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
