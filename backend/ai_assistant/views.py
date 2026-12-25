@@ -730,9 +730,13 @@ def _dispatch(request, path=""):
             or root == "browser-settings"
         )
         if root == "action-drafts":
+            from . import action_drafts
             # A confirm calls other services: a surrounding transaction would roll the
             # stored outcome back and let the same draft run a second time.
-            external = payload.get("action") == "confirm"
+            # A DingTalk business draft reads its targets first: not under the write lock either.
+            external = payload.get("action") == "confirm" or (
+                payload.get("action") == "create" and payload.get("sourceChannel") == "dingtalk"
+                and payload.get("actionKind") in action_drafts.business_actions.BUSINESS_KINDS)
         if payload.get("action") == "test" and (parts == ["space", "profiles"]
                 or parts == ["models"] and payload.get("testMode") == "structured_output"):
             fields(params, set())

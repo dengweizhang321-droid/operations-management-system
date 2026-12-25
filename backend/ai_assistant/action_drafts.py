@@ -25,7 +25,7 @@ from typing import Any
 
 from django.utils import timezone
 
-from . import action_outcomes
+from . import action_outcomes, business_actions
 from . import dingtalk, dingtalk_settings, dingtalk_transport, dws_bridge, file_generator, system_actions
 from .policy import (
     AiError,
@@ -495,31 +495,36 @@ def create_draft(body: dict[str, Any], principal) -> dict[str, Any]:
     summary = text(body.get("summary", ""), "summary", 800, empty=True)
     project_id = identifier(body["projectId"], "projectId") if body.get("projectId") else None
     source_channel = choice(str(body.get("sourceChannel") or "web"), ["web", "dingtalk"], "sourceChannel")
-    clean_payload = _validate_kind_payload(action_kind, body["payload"])
+    requested = body["payload"]
+    if action_kind in business_actions.BUSINESS_KINDS and source_channel == "dingtalk":
+        # The chat confirms from the summary alone: the server writes it, not the model.
+        title, summary, requested = business_actions.describe(action_kind, requested, principal)
+    clean_payload = _validate_kind_payload(action_kind, requested)
     if action_kind == "replenishment_dispatch_draft" and clean_payload.get("skipFreshnessCheck") is True:
         # The person confirming must see that the stale-stock check is switched off.
         summary = ("⚠️ 本草稿忽略库存快照过期校验，确认即表示按过期库存下单。\n" + summary)[:800]
     payload_json = canonical(clean_payload)
     payload_digest = digest({"actionKind": action_kind, "title": title, "payload": clean_payload})
-    now = timezone.now()
-    confirm_code = _generate_confirm_code(principal.email)
-    row = AiConfirmedActionDraft.objects.create(
-        id=uid("ai-act-draft"),
-        owner_email=principal.email.lower(),
-        project_id=project_id,
-        action_kind=action_kind,
-        title=title,
-        summary=summary,
-        payload_json=payload_json,
-        payload_digest=payload_digest,
-        confirm_code=confirm_code,
-        source_channel=source_channel,
-        expires_at=now + timedelta(minutes=DRAFT_TTL_MINUTES),
-        risk_level=RISK_BY_KIND[action_kind],
-        status="draft",
-        created_at=now,
-        updated_at=now,
-    )
+    with mutation(principal):
+        now = timezone.now()
+        confirm_code = _generate_confirm_code(principal.email)
+        row = AiConfirmedActionDraft.objects.create(
+            id=uid("ai-act-draft"),
+            owner_email=principal.email.lower(),
+            project_id=project_id,
+            action_kind=action_kind,
+            title=title,
+            summary=summary,
+            payload_json=payload_json,
+            payload_digest=payload_digest,
+            confirm_code=confirm_code,
+            source_channel=source_channel,
+            expires_at=now + timedelta(minutes=DRAFT_TTL_MINUTES),
+            risk_level=RISK_BY_KIND[action_kind],
+            status="draft",
+            created_at=now,
+            updated_at=now,
+        )
     return {"item": draft_record(row)}
 
 
@@ -569,6 +574,12 @@ def _authorize_draft_actor(
         dws_bridge.require_l1_admin(principal)
     elif row.action_kind in UNSCOPED_OPERATOR_OR_ADMIN_KINDS:
         system_actions.require_unscoped_operator_or_admin(principal, action_label)
+
+    # A business command given in DingTalk is only answered where it was given,
+    # so a group draft cannot be confirmed from a private chat or the reverse.
+    if (row.action_kind in business_actions.BUSINESS_KINDS and row.source_channel == "dingtalk"
+            and conversation_type and not business_actions.bound_to(row, conversation_id)):
+        raise AiError("这张草稿只能在发起它的钉钉会话里确认或取消", "access_denied", 403)
 
     if row.owner_email.lower() == principal.email.lower():
         authorize_owner(row, principal)

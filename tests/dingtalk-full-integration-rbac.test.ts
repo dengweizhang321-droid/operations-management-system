@@ -11,7 +11,7 @@ registerHooks({
   },
 });
 
-const { getToolsForPrincipal } = await import("../lib/ai/tool-registry");
+const { aiToolRegistry, getToolsForPrincipal } = await import("../lib/ai/tool-registry");
 
 const L1_ADMIN_TOOLS = [
   "query_dingtalk_workspace",
@@ -75,4 +75,51 @@ test("DingTalk action draft schema never exposes personal chat send", () => {
   assert.ok(kinds.includes("dingtalk_mail_draft"));
   assert.ok(kinds.includes("system_autoimport_trigger_draft"));
   assert.ok(!kinds.some((k) => k.includes("personal_dm") || k.includes("chat_send")));
+});
+
+const BUSINESS_DRAFT_TOOLS = [
+  ["prepare_inventory_plan_action_draft", "execute_inventory_plan_action"],
+  ["prepare_workflow_operation_action_draft", "execute_workflow_operation_action"],
+  ["prepare_auxiliary_config_action_draft", "execute_auxiliary_config_action"],
+] as const;
+
+test("DingTalk business drafts share the web schemas and stay L1-only, draft-only", () => {
+  const byName = new Map(aiToolRegistry.map((entry) => [entry.name, entry]));
+  let subActions = 0;
+  for (const [draftName, executeName] of BUSINESS_DRAFT_TOOLS) {
+    const draft = byName.get(draftName);
+    const execute = byName.get(executeName);
+    assert.ok(draft && execute, `${draftName} must be registered`);
+    assert.equal(draft.inputSchema, execute.inputSchema);
+    assert.deepEqual(draft.execution.allowedSurfaces, ["dingtalk_chat"]);
+    assert.deepEqual(execute.execution.allowedSurfaces, ["pi_business"]);
+    assert.equal(draft.execution.mode, "direct");
+    assert.equal(draft.scopePolicy, "unscoped_only");
+    subActions += (draft.inputSchema as { properties: { subAction: { enum: string[] } } }).properties.subAction.enum.length;
+    for (const surface of ["ai_chat", "dingtalk_chat", "pi_agent", "pi_business"] as const) {
+      for (const actor of [l1Admin, l2Operator, l2ScopedAdmin, l3Colleague]) {
+        const visible = getToolsForPrincipal(actor, surface).some((t) => t.name === draftName);
+        assert.equal(visible, actor === l1Admin && surface === "dingtalk_chat", `${draftName} ${actor.email} ${surface}`);
+      }
+    }
+  }
+  assert.equal(subActions, 26);
+  const dingtalk = getToolsForPrincipal(l1Admin, "dingtalk_chat").map((t) => t.name);
+  assert.equal(new Set(dingtalk).size, dingtalk.length);
+  assert.ok(dingtalk.length <= 100, `dingtalk_chat catalog has ${dingtalk.length} tools`);
+  assert.ok(!dingtalk.some((name) => name.startsWith("execute_") || name.includes("browser")));
+});
+
+test("DingTalk business draft handler refuses other surfaces and extra arguments", async () => {
+  const handler = aiToolRegistry.find((entry) => entry.name === "prepare_workflow_operation_action_draft")!.handler;
+  const args = { subAction: "create_work_plan", title: "t", data: { title: "t" } };
+  const contextOn = (surface: "ai_chat" | "dingtalk_chat") =>
+    ({ principal: l1Admin, surface }) as unknown as NonNullable<Parameters<typeof handler>[1]>;
+  await assert.rejects(
+    async () => handler(args, contextOn("ai_chat")),
+    /只用于钉钉对话/,
+  );
+  await assert.rejects(
+    async () => handler({ ...args, sourceConversationId: "cid-x" }, contextOn("dingtalk_chat")),
+  );
 });
