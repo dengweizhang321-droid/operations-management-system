@@ -1142,8 +1142,14 @@ class JztShadowMaturityEconomicsNegativesTests(TestCase):
         self.assertEqual(run_info["matureRoi"]["window"], ["2026-08-28", "2026-09-10"])
         self.assertTrue(run_info["matureRoi"]["roiKnown"])
         self.assertAlmostEqual(run_info["matureRoi"]["maturedRoi"], 0.5, places=3)
-        self.assertTrue(run_info["fuse"]["fused"])
+        # The patrol is a trial run (no live gate): it reports the fuse without persisting it.
+        self.assertFalse(run_info["fuse"]["fused"])
+        self.assertTrue(run_info["fuse"]["wouldFuse"])
         self.assertEqual(run_info["fuse"]["fuseKind"], "roi")
+        self.config.refresh_from_db()
+        self.assertFalse(self.config.fused)
+
+        jzt_autopilot.evaluate_fuse(self.config, as_of=as_of, roi_value=0.5, roi_known=True)
         self.config.refresh_from_db()
         self.assertTrue(self.config.fused)
 

@@ -720,7 +720,8 @@ def _run_deterministic_schedule(row, run, principal, channel_guard):
             roi_txt = f"{float(roi_val):.2f}" if roi_val is not None else "未知"
             run_lines.append(
                 f"· {shop}：状态={status}（{'影子模式' if is_dry else '实盘模式'}）"
-                f" | 成熟ROI={roi_txt} | 熔断={'是' if fuse_info.get('fused') else '否'}"
+                f" | 成熟ROI={roi_txt} | 熔断="
+                f"{'是' if fuse_info.get('fused') else '本应熔断（试算未生效）' if fuse_info.get('wouldFuse') else '否'}"
                 f" | 保护词拦截={blocked_cnt}"
             )
             if not is_dry and status == "pending_confirm" and isinstance(neg_draft, dict) and isinstance(neg_draft.get("payload"), dict):

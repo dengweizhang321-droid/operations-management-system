@@ -298,6 +298,18 @@ def check_live_write_gate(
     }
 
 
+def _would_fuse_result(fuse_kind: str, reason: str) -> dict[str, object]:
+    return {
+        "fusedBefore": False,
+        "fused": False,
+        "wouldFuse": True,
+        "changed": False,
+        "fuseKind": fuse_kind,
+        "allowedActions": ["downgrade_only"],
+        "note": f"本应熔断（试算，未改熔断状态）：{reason}",
+    }
+
+
 def evaluate_fuse(
     config: JztAutopilotConfig,
     *,
@@ -307,8 +319,13 @@ def evaluate_fuse(
     intraday_spend_cents: int | None = None,
     day_budget_cents: int | None = None,
     now=None,
+    persist: bool = True,
 ) -> dict[str, object]:
-    """Strictly one-way fuse: False -> True only. Requires human admin reset_fuse to clear."""
+    """Strictly one-way fuse: False -> True only. Requires human admin reset_fuse to clear.
+
+    With persist=False (trial run) the config is never written; a fuse that would trip is
+    reported as wouldFuse.
+    """
     now = now or timezone.now()
     as_of = as_of or timezone.localtime(now).date()
 
@@ -331,6 +348,8 @@ def evaluate_fuse(
         )
         if spike["spikeDetected"]:
             reason = str(spike["note"])[:500]
+            if not persist:
+                return _would_fuse_result("budget", reason)
             updated = JztAutopilotConfig.objects.filter(pk=config.pk, fused=False).update(
                 fused=True,
                 fused_at=now,
@@ -389,6 +408,8 @@ def evaluate_fuse(
         }
 
     reason = f"近 {config.roi_fuse_window_days} 天成熟 ROI {float(roi_value):.2f} < 熔断阈值 {threshold:.2f}"
+    if not persist:
+        return _would_fuse_result("roi", reason)
     updated = JztAutopilotConfig.objects.filter(pk=config.pk, fused=False).update(
         fused=True,
         fused_at=now,
@@ -443,15 +464,17 @@ def classify_action_direction(action_type: str) -> str:
 def filter_proposals_by_fuse(
     config: JztAutopilotConfig,
     proposals: Sequence[Mapping[str, object]],
+    *,
+    would_fuse: bool = False,
 ) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
-    """Allow downgrade-only proposals when fused; block scale-up proposals."""
+    """Allow downgrade-only proposals when fused (or, in a trial run, when it would be)."""
     allowed: list[dict[str, object]] = []
     blocked: list[dict[str, object]] = []
     for p in proposals:
         item = dict(p)
         direction = classify_action_direction(str(item.get("actionType") or ""))
         item["direction"] = direction
-        if config.fused and direction != "downgrade":
+        if (config.fused or would_fuse) and direction != "downgrade":
             item["blockedByFuse"] = True
             blocked.append(item)
         else:
@@ -470,9 +493,10 @@ def _discover_negative_candidates_from_reports(
 ) -> list[dict[str, object]]:
     """Find search terms with significant clicks (>=10) and 0 orders in matured window.
 
-    Never kills terms on intraday or 3-day 0 orders: enforces matured cutoff (>=7d ago).
+    Never kills terms on intraday or 3-day 0 orders: enforces the default matured
+    cutoff (14 days, i.e. business dates <= T-15), so attribution has finished.
     """
-    cutoff = jzt_maturity.matured_cutoff(as_of, days=7)
+    cutoff = jzt_maturity.matured_cutoff(as_of)
     date_from = cutoff - timedelta(days=max(7, window_days) - 1)
     base_qs = (
         NetshopRow.objects.filter(
@@ -613,7 +637,10 @@ def run_daily_patrol(
             status="running",
         )
 
-        verification = jzt_negatives.verify_negative_tickets(cfg, as_of=as_of)
+        # A trial run writes its shadow ledger below but leaves ticket and fuse state alone.
+        verification = jzt_negatives.verify_negative_tickets(
+            cfg, as_of=as_of, persist=not effective_dry_run
+        )
         readiness = data_readiness(cfg.shop_name, as_of=as_of)
         window_days = max(1, int(cfg.roi_fuse_window_days or 14))
         date_to = jzt_maturity.matured_cutoff(as_of)
@@ -634,6 +661,7 @@ def run_daily_patrol(
             intraday_spend_cents=intraday_spend_cents,
             day_budget_cents=day_budget_cents,
             now=now,
+            persist=not effective_dry_run,
         )
 
         raw_negatives = (
@@ -669,7 +697,9 @@ def run_daily_patrol(
         if extra_proposals:
             proposals.extend(dict(p) for p in extra_proposals)
 
-        allowed_proposals, blocked_by_fuse = filter_proposals_by_fuse(cfg, proposals)
+        allowed_proposals, blocked_by_fuse = filter_proposals_by_fuse(
+            cfg, proposals, would_fuse=bool(fuse_res.get("wouldFuse"))
+        )
         if effective_dry_run:
             run_status = "shadow_logged"
         elif cfg.fused and not allowed_proposals:
