@@ -576,6 +576,35 @@ class ZeroSalesTests(TestCase):
         self.assertEqual((result["state"], result["missing"]), ("missing", ["吉客云里没找到这家店"]))
 
 
+class ShopDifferenceTextTests(SimpleTestCase):
+    def test_a_shop_without_promotion_data_never_says_it_did_not_arrive(self):
+        facts = {**make_facts(date(2026, 8, 20), jd=falling), "hasPromotion": False}
+        facts["netshop"]["promotion"] = []
+        causes = rules.build_causes("sales_mom", facts, date(2026, 8, 19), {})
+        promotion = next(cause for cause in causes if cause["id"] == "promotion")
+        self.assertEqual((promotion["state"], promotion["note"]), ("missing", "没有数据"))
+        self.assertIn("· 推广花费：没有数据", text.cause_lines(causes, True))
+        self.assertNotIn("推广", text.summary_text("sales_mom", causes))
+
+    def test_nothing_on_the_watch_list_means_not_checked(self):
+        day = date(2026, 8, 20)
+        facts = make_facts(day)
+        facts["inventory"]["items"] = []
+        stock = rules.stock_window(facts, day, day - timedelta(days=1), set())
+        self.assertEqual(stock["state"], "not_covered")
+        line, tag = shop_followup_page._stock_row(stock, False)
+        self.assertEqual((line, tag["label"]), ("在卖的货都不在广东仓监控清单里，缺货没查", "没查"))
+
+    def test_last_year_too_small_to_compare(self):
+        row = {"state": "done", "current": 6_000_000, "previous": 92_800, "dropBp": -614_300, "met": False}
+        line, tag = shop_followup_page._sales_row("sales_yoy", row, False)
+        self.assertIn("去年同期只有 928 元，差得太多，不比", line)
+        self.assertNotIn("%", line)
+        self.assertEqual(tag["label"], "没法比")
+        empty = {"state": "not_comparable", "current": 6_000_000, "previous": 0}
+        self.assertIn("去年同期没有发货，没法比", shop_followup_page._sales_row("sales_yoy", empty, False)[0])
+
+
 class PageTextTests(SimpleTestCase):
     def test_missing_and_calendar_rows(self):
         day = date(2026, 11, 20)

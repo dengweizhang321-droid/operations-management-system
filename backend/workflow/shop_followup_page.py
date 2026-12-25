@@ -49,7 +49,11 @@ def _sales_row(kind: str, result: dict, has_open: bool) -> tuple[str, dict]:
                f"{BASE_LABEL[kind]} {rules.money(result['previous'])}")
     suffix = "（按发货额）" if kind == "sales_yoy" else ""
     if result.get("state") == "not_comparable":
-        return f"{amounts}{suffix}。对比期没有成交额", _tag("没法比", "neutral")
+        reason = "去年同期没有发货，没法比" if kind == "sales_yoy" else "对比期没有成交额"
+        return f"{amounts}{suffix}。{reason}", _tag("没法比", "neutral")
+    if kind == "sales_yoy" and result["current"] >= result["previous"] * 4:  # 只改显示。
+        return (f"近 7 天发货 {rules.money(result['current'])}。去年同期只有 {rules.money(result['previous'])}，"
+                f"差得太多，不比{suffix}", _tag("没法比", "neutral"))
     line = f"{amounts}，{change(result['dropBp'])}{suffix}"
     skipped = result.get("skipped") or []
     # 日期表只挡新问题；已经在跟的问题照常显示有没有问题。
@@ -62,6 +66,8 @@ def _sales_row(kind: str, result: dict, has_open: bool) -> tuple[str, dict]:
 
 
 def _stock_row(stock: dict, calendar_day: bool) -> tuple[str, dict]:
+    if stock.get("state") == "not_covered":
+        return rules.NOT_COVERED_LINE, _tag("没查", "neutral")
     if stock.get("state") != "done":
         return "；".join(stock.get("missing") or []) + "，没有判断", _tag("缺数", "warning")
     coverage = stock["coverage"]

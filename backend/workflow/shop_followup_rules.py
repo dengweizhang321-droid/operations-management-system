@@ -16,6 +16,9 @@ from .shop_followup_config import same_day_last_year
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 SALES_KINDS = ("sales_mom", "sales_yoy")
 CATCH_UP_DAYS = 7
+# 这几种结果表示当天这一项已经看过了，不算缺数。
+CHECKED_STATES = ("done", "not_comparable", "not_covered")
+NOT_COVERED_LINE = "在卖的货都不在广东仓监控清单里，缺货没查"
 LIST_ONLY = "这家店这一项只列数字"
 
 
@@ -225,6 +228,8 @@ def stock_window(facts: dict, check_date: date, data_date: date, tracked: set[st
         code = (sku.get("merchantCode") or "").strip()
         if code:
             sold.setdefault(code, []).append(sku)
+    if not (set(sold) & set(watched)) and not tracked:
+        return {"state": "not_covered", "dataDate": snapshot, "missing": [], "products": {}, "coverage": None}
     products = {}
     for code in sorted((set(sold) & set(watched)) | tracked):
         item, skus = watched.get(code), sold.get(code, [])
@@ -328,7 +333,9 @@ def build_causes(kind: str, facts: dict, data_date: date, earlier_prices: dict) 
 
     spend = {row["date"]: row for row in netshop.get("promotion") or []}
     now_spend, before_spend = total(near, "spendCents", spend), total(prior, "spendCents", spend)
-    if now_spend is None or before_spend is None:
+    if not spend and facts.get("hasPromotion") is False:  # 这家店本来就没有推广数据。
+        causes.append(_cause("promotion", "推广花费", "missing", note="没有数据"))
+    elif now_spend is None or before_spend is None:
         causes.append(_cause("promotion", "推广花费", "missing", note="14 天没到齐，没比"))
     else:
         causes.append(_cause("promotion", "推广花费", trend=trend(now_spend, before_spend), current=money(now_spend),

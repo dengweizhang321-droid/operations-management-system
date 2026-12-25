@@ -187,6 +187,7 @@ def _evaluate_shop(shop: dict, facts: dict, config: dict, check_date: date) -> t
     data_date = check_date - timedelta(days=1)
     drop = config["rules"]["dropPercent"]
     store_key = shop["storeKey"]
+    facts = {**facts, "hasPromotion": shop.get("hasPromotion", True)}
     row = ShopFollowupCheck.objects.select_for_update().filter(store_key=store_key, run_date=check_date).first()
     result = dict(row.result) if row else {}
     active = {(issue.kind, issue.object_key): issue for issue in ShopFollowupIssue.objects.select_for_update()
@@ -241,7 +242,7 @@ def _evaluate_shop(shop: dict, facts: dict, config: dict, check_date: date) -> t
         result["prices"] = prices
     result["calendarWarnings"] = skips["warnings"]
     # 个别货品判断不了（长期没填生产周期等）不算当天缺数。
-    complete = all(result[kind].get("state") in ("done", "not_comparable") for kind in KIND_LABELS)
+    complete = all(result[kind].get("state") in rules.CHECKED_STATES for kind in KIND_LABELS)
     if row:
         row.attempts += 1
         row.data_date, row.complete, row.result, row.checked_at = data_date, complete, result, timezone.now()
@@ -303,7 +304,7 @@ def _candidates(shop: dict, result: dict, met: set, config: dict, check_date: da
         age = (check_date - issue.first_found_date).days + 1
         identity = (issue.kind, issue.object_key)
         # 当天这一项数据没到就什么都不发（包括补发），不带旧证据出去；数据到了那次再发。
-        if result[issue.kind].get("state") != "done":
+        if result[issue.kind].get("state") not in ("done", "not_covered"):
             continue
         if issue.notified_at is None:
             if issue.status == "open" and identity in met:
@@ -346,7 +347,8 @@ def _candidates(shop: dict, result: dict, met: set, config: dict, check_date: da
     if result["calendarWarnings"]:
         missing["日期表"] = result["calendarWarnings"]
     if final and missing:
-        checked = [label for label in KIND_LABELS.values() if label not in missing]
+        checked = [label for kind, label in KIND_LABELS.items()
+                   if label not in missing and result[kind].get("state") != "not_covered"]
         # 13:00 已经报过新问题的，这里不能说“没有新问题”。
         found_today = due["first"] or ShopFollowupIssue.objects.filter(
             store_key=store_key, first_found_date=check_date).exists()
@@ -363,7 +365,7 @@ def _render(shop: dict, result: dict, candidates: list, scheduled: datetime, bud
               f"数据到 {text.day(data_date)}，{text.day(local.date())} {local:%H:%M} 检查"]
     footer = []
     stock = result["stock_out"]
-    if stock.get("state") == "done":
+    if stock.get("state") in ("done", "not_covered"):
         footer += ["", text.coverage_line(stock)]
     footer.append(f"{text.day(local.date() + timedelta(days=1))}复查。处理或标记：智能管理系统 → 自动化中心 → 问题跟进")
 

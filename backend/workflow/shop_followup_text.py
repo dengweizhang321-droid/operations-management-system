@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from datetime import date
 
-from .shop_followup_rules import money, short_name
+from .shop_followup_rules import NOT_COVERED_LINE, money, short_name
 
 CLOSED_LABELS = {"sales_mom": "比前 7 天少卖的问题", "sales_yoy": "同比问题", "stock_out": "缺货问题"}
 RESEND = "上次消息可能没送到，再说一次。"
@@ -168,6 +168,8 @@ def missing_block(missing: dict, checked: list[str], found_today: bool) -> list[
 
 
 def coverage_line(stock: dict) -> str:
+    if stock.get("state") == "not_covered":
+        return f"{NOT_COVERED_LINE}。"
     coverage = stock["coverage"]
     text = f"缺货只查了监控清单里的货品，约占本店近 30 天销售额 {round(coverage['bp'] / 100)}%"
     if coverage["days"] < 30:
