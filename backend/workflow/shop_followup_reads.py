@@ -23,6 +23,7 @@ logger = logging.getLogger(__name__)
 
 REQUEST_SECONDS = 30
 TOTAL_SECONDS = 100
+INVENTORY_SECONDS = 25
 INVENTORY_FIELDS = (
     "productCode", "productName", "availableQuantity", "turnoverDays", "leadDays", "autoRisk", "riskOverride",
     "replenishmentPlanStatus", "replenishmentQuantity", "latestReplenishmentOrderDate", "outbound30dQuantity",
@@ -109,12 +110,15 @@ def read_all(shops: list, as_of: date, top: int, principal) -> dict:
             logger.warning("shop followup read failed: %s", label, exc_info=True)
             return None
 
-    stock = safe("inventory", lambda: inventory(principal, deadline))
-    return {
-        shop["storeKey"]: {
-            "netshop": safe("netshop", lambda shop=shop: netshop(shop, as_of, principal, deadline)),
-            "sales": safe("sales", lambda shop=shop: sales(shop, as_of, top, principal, deadline)),
+    stock = safe("inventory", lambda: inventory(principal, min(deadline, time.monotonic() + INVENTORY_SECONDS)))
+    result = {}
+    for index, shop in enumerate(shops):
+        # 每家店最多用“剩余时间 ÷ 剩余店数”，前面省下的留给后面；一家慢不挤掉别家。
+        now = time.monotonic()
+        limit = now + (deadline - now) / (len(shops) - index)
+        result[shop["storeKey"]] = {
+            "netshop": safe("netshop", lambda: netshop(shop, as_of, principal, limit)),
+            "sales": safe("sales", lambda: sales(shop, as_of, top, principal, limit)),
             "inventory": stock,
         }
-        for shop in shops
-    }
+    return result

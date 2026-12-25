@@ -605,6 +605,27 @@ class ShopDifferenceTextTests(SimpleTestCase):
         self.assertIn("去年同期没有发货，没法比", shop_followup_page._sales_row("sales_yoy", empty, False)[0])
 
 
+class ReadBudgetTests(SimpleTestCase):
+    def test_a_slow_shop_only_uses_its_own_share_of_the_time(self):
+        clock, limits = [0.0], []
+
+        def netshop(shop, _as_of, _principal, deadline):
+            limits.append((shop["storeKey"], deadline - clock[0]))
+            if shop["storeKey"] == "a":
+                clock[0] = deadline  # 第一家把自己的时间用光。
+                raise TimeoutError
+            return {}
+
+        with patch.object(shop_followup_reads.time, "monotonic", lambda: clock[0]), \
+                patch.object(shop_followup_reads, "netshop", netshop), \
+                patch.object(shop_followup_reads, "sales", lambda *_args: {}), \
+                patch.object(shop_followup_reads, "inventory", lambda *_args: {}):
+            facts = shop_followup_reads.read_all([{"storeKey": key} for key in "abcd"], date(2026, 8, 19), 3, None)
+        self.assertIsNone(facts["a"]["netshop"])
+        self.assertEqual(facts["b"]["netshop"], {})
+        self.assertEqual(limits, [("a", 25.0), ("b", 25.0), ("c", 37.5), ("d", 75.0)])
+
+
 class PageTextTests(SimpleTestCase):
     def test_missing_and_calendar_rows(self):
         day = date(2026, 11, 20)
