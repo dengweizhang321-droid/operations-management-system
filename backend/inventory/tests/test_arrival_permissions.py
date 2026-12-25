@@ -40,9 +40,10 @@ class ArrivalRoleTests(TestCase):
 
     def test_reader_readiness_passes_with_only_the_migration_grants_on_new_tables(self):
         with connection.cursor() as cursor:
-            # 旧表的授权由部署脚本做，这里补上；到货的表只靠迁移授权。
+            # 旧表的授权由部署脚本做，这里补上；到货的表和群通知表只靠迁移授权。
+            # 群通知表绝不能补整表权限，否则测不出按列授权的问题。
             for table in health.REQUIRED_INVENTORY_COLUMNS:
-                if table not in ARRIVAL_TABLES:
+                if table not in {*ARRIVAL_TABLES, GROUP_DELIVERY_TABLE}:
                     cursor.execute(f'GRANT SELECT ON "{table}" TO {READER}')
             cursor.execute(f"SET ROLE {READER}")
             try:
