@@ -192,6 +192,8 @@ def _allocate_once(
             if quantity <= 0:
                 return 0
             left -= quantity
+            if plan.id in limit:  # 已结束的计划在同一段里可能分两次拿
+                limit[plan.id] -= quantity
             counted = min(quantity, confirmed)
             if counted:
                 manual[plan.id] += counted

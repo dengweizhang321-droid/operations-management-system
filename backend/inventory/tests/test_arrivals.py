@@ -106,6 +106,17 @@ class ArrivalRulesTests(SimpleTestCase):
         _got, allocations = self.split(None, [(65, 200), (70, 150)])
         self.assertTrue(all(item.uncertain for item in allocations))
 
+    def test_a_closed_plan_never_exceeds_its_count_in_a_crossing_segment(self):
+        stamp = timezone.now()
+        days = usable(0, 1, 3)
+        segments = rules.build_segments(days, day(0), {"b1": 4, "b3": 14}, {}, day(9))
+        closed = rules.Plan(
+            "p", "completed", day(0), stamp, 20, rules.Override("set", 5, day(1)),
+            closed_received=5, closed_recognized=4, closed_through=day(1))
+        allocations, left = rules.allocate([closed], segments, days)
+        self.assertEqual(sum(a.quantity for a in allocations), 5)
+        self.assertEqual(sum(left), 9)
+
     def test_quantity_match_tolerance(self):
         self.assertEqual([rules.match_tolerance(value) for value in (1, 19, 20, 99, 100, 350, 500)],
                          [0, 0, 1, 1, 2, 7, 10])
