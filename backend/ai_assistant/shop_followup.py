@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import json
 import logging
-import re
 from datetime import timedelta
 from zoneinfo import ZoneInfo
 
@@ -23,20 +22,34 @@ SHANGHAI = ZoneInfo("Asia/Shanghai")
 SUMMARY_SLOT = "{{小结}}"
 SUMMARY_SECONDS = 90
 CHECK_TIMEOUT = 120
-BANNED_WORDS = ("导致", "造成", "因为", "由于", "所以", "原因是", "说明了", "必然", "肯定")
-DOWN_WORDS, UP_WORDS = ("少", "降", "跌", "低"), ("多", "升", "涨", "高")
-# 与 schedule_monitor.render 一致：禁止数字（含中文数字表达）、链接和提及。
-NUMBER_OR_LINK_RE = re.compile(
-    r"[0-9０-９]|https?://|www\.|@|[<>]|百分之|千分之|半(?:数|台|件|个|天|日|周|月|年)|"
-    r"[零〇一二三四五六七八九十百千万亿两壹贰叁肆伍陆柒捌玖拾佰仟]{2,}|"
-    r"[零〇一二三四五六七八九十两](?:台|件|个|天|日|周|月|年|元|分|成|倍|%|％)|点[零〇一二三四五六七八九]", re.I)
+# 方向说反了会直接误导人，黑名单堵不全：AI 只能从下面的固定句子里挑，改一个字都用模板。
+PHRASES = {
+    "visitors": {"down": ("访客下降了", "访客比上周少"), "up": ("访客上升了", "访客比上周多"),
+                 "flat": ("访客和上周差不多", "访客基本持平")},
+    "conversion": {"down": ("转化率下降了", "转化率比上周低"), "up": ("转化率上升了", "转化率比上周高"),
+                   "flat": ("转化率和上周差不多", "转化率基本持平")},
+    "promotion": {"down": ("推广花费下降了", "推广花费比上周少"), "up": ("推广花费上升了", "推广花费比上周多"),
+                  "flat": ("推广花费和上周差不多", "推广花费基本持平")},
+    "products": {"down": ("有商品比上周少卖",), "flat": ("没有商品比上周少卖",)},
+}
+ADVICE = {"visitors": "先看流量入口", "conversion": "先看详情页和价格", "promotion": "先看推广计划",
+          "products": "先看下面的商品"}
+FLAT_ADVICE = "暂时不用优先看"
 SYSTEM_PROMPT = (
     "facts 里是系统已经算好的几项指标和它们比上一周期的方向（up 上升、down 下降、flat 持平）。"
-    "请挑最值得先看的几项写两到四句中文，每句只说一项、不超过 60 字。"
-    "不得出现任何数字，不得推断因果（不要用导致、造成、因为、由于、所以、原因是、说明了、必然、肯定）。"
+    "请挑最值得先看的两到四项，每项一句。每项的 options 是这一项允许的全部句子，"
+    "text 必须原样照抄其中一句，不得改字、增减或自己写。"
     "只输出 JSON，不要代码块："
     '{"digest": 原样抄 facts 的 digest, "points": [{"factId": facts 里的编号, "trend": 该项的方向, "text": 一句话}]}'
 )
+
+
+def options(fact: dict) -> list[str]:
+    heads = PHRASES.get(fact["factId"], {}).get(fact["trend"], ())
+    if not heads:
+        return []
+    tail = FLAT_ADVICE if fact["trend"] == "flat" else ADVICE[fact["factId"]]
+    return [*heads, *(f"{head}，{tail}" for head in heads)]
 
 
 def render_summary(narration: dict, reply: str) -> str:
@@ -59,23 +72,16 @@ def render_summary(narration: dict, reply: str) -> str:
         if (not fact or point["factId"] in used or fact["state"] != "ok" or point["trend"] != fact["trend"]
                 or not isinstance(sentence, str)):
             return ""
-        sentence = sentence.strip()
-        if not sentence or len(sentence) > 60 or NUMBER_OR_LINK_RE.search(sentence):
-            return ""
-        if any(word in sentence for word in BANNED_WORDS):
-            return ""
-        # “差不多、最多、最少”不是在说方向。
-        wording = re.sub(r"差不多|最多|最少", "", sentence)
-        if any(word in wording for word in DOWN_WORDS) and fact["trend"] != "down":
-            return ""
-        if any(word in wording for word in UP_WORDS) and fact["trend"] != "up":
+        sentence = sentence.strip().removesuffix("。")
+        if sentence not in options(fact):
             return ""
         used.add(point["factId"])
-        sentences.append(sentence if sentence.endswith(("。", "！", "？")) else sentence + "。")
+        sentences.append(sentence + "。")
     return "".join(sentences)
 
 
 def narrate(row, run, principal, channel_guard, session, narration: dict) -> str:
+    facts = {**narration, "facts": [{**fact, "options": options(fact)} for fact in narration["facts"]]}
     try:
         with transport.request_budget(SUMMARY_SECONDS):
             answer = chat.answer(
@@ -84,7 +90,7 @@ def narrate(row, run, principal, channel_guard, session, narration: dict) -> str
                  "workspaceModule": "ai", "title": "志高助手 · 单店异常跟进"},
                 principal, run.id, dingtalk_session=session, channel_guard=channel_guard,
                 channel_time=run.scheduled_at, is_scheduled=True,
-                scheduled_analysis={"facts": narration, "systemPrompt": SYSTEM_PROMPT})
+                scheduled_analysis={"facts": facts, "systemPrompt": SYSTEM_PROMPT})
         return render_summary(narration, answer.get("reply") or "")
     except Exception:
         logger.warning("shop followup summary unavailable; using the template", exc_info=True)

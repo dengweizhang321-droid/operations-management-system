@@ -173,8 +173,8 @@ class RuleTests(SimpleTestCase):
                 {"factId": "visitors", "trend": trend, "text": first},
                 {"factId": "promotion", "trend": "flat", "text": second}]}, ensure_ascii=False)
 
-        self.assertEqual(render_summary(narration, reply("访客比上周少，先看流量")),
-                         "访客比上周少，先看流量。推广花费和上周差不多。")
+        self.assertEqual(render_summary(narration, reply("访客比上周少，先看流量入口。")),
+                         "访客比上周少，先看流量入口。推广花费和上周差不多。")
         for bad in (reply("访客少了21%"), reply("访客少了两成"), reply("访客比上周多"), reply("访客下降导致成交下滑"),
                     reply("访客少", "推广花费降了"), reply("访客少", trend="up"), "不是 JSON"):
             self.assertEqual(render_summary(narration, bad), "")
@@ -374,6 +374,27 @@ class FlowTests(TestCase):
             self.assertEqual(self.run_check(start + timedelta(days=offset), jd=falling)[1]["noticeCount"], 0)
         self.assertEqual(ShopFollowupIssue.objects.count(), 1)
 
+
+class SummaryDirectionTests(SimpleTestCase):
+    """反审列出的绕过写法，一句都不能放行。"""
+
+    def test_free_wording_is_replaced_by_the_template(self):
+        def summary(visitors, promotion, first, second):
+            narration = {"digest": "d", "facts": [
+                {"factId": "visitors", "label": "访客", "trend": visitors, "state": "ok"},
+                {"factId": "promotion", "label": "推广花费", "trend": promotion, "state": "ok"}]}
+            return render_summary(narration, json.dumps({"digest": "d", "points": [
+                {"factId": "visitors", "trend": visitors, "text": first},
+                {"factId": "promotion", "trend": promotion, "text": second}]}, ensure_ascii=False))
+
+        good = {"down": "推广花费下降了", "up": "推广花费上升了", "flat": "推广花费基本持平"}
+        for trend, sentence in (("down", "访客明显增加，流量不错"), ("down", "访客翻倍了"), ("up", "访客下滑得厉害"),
+                                ("flat", "访客明显下滑"), ("down", "访客少了一半"), ("down", "访客少，拖累了成交"),
+                                ("down", "访客比上周少，其实涨了不少"), ("flat", "访客基本持平，先看流量入口")):
+            self.assertEqual(summary(trend, "up", sentence, good["up"]), "", sentence)
+        self.assertEqual(summary("down", "up", "推广花费下降了", "访客上升了"), "")
+        self.assertEqual(summary("down", "up", "访客下降了，先看流量入口", good["up"]),
+                         "访客下降了，先看流量入口。推广花费上升了。")
 
 class InventoryReadTests(SimpleTestCase):
     def test_conflict_between_pages_restarts_the_whole_round(self):
