@@ -68,7 +68,9 @@ class ShopFollowupScheduleTests(TestCase):
         self.assertNotIn("{{", content)
         self.assertEqual(run.analysis_status, "succeeded")
         self.assertEqual(ShopFollowupNotice.objects.get().status, "sent")
-        self.assertIsNotNone(ShopFollowupIssue.objects.get().notified_at)
+        issue = ShopFollowupIssue.objects.get()
+        self.assertIsNotNone(issue.notified_at)
+        self.assertEqual(issue.first_evidence["summary"], "访客比上周少，先看流量入口。推广花费和上周差不多。")
 
         sender.reset_mock()
         with patch.object(provider, "turn", side_effect=AssertionError("没有新问题不调用模型")):

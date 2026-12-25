@@ -188,6 +188,7 @@ test("import removes duplicate chain rules while automation center groups workfl
       ["douyin", "抖音"],
       ["pdd", "拼多多"],
       ["erp", "ERP平台"],
+      ["issues", "问题跟进"],
     ],
   );
   assert.equal(normalizeShellLocation("/?module=import&source=jd_sku_daily"), "/?module=import&source=jd_sku_daily");

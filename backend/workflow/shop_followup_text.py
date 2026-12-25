@@ -95,9 +95,9 @@ def remind_block(issue, age: int) -> list[str]:
     evidence = issue.evidence
     if issue.kind == "stock_out":
         return [f"缺货问题已经第 {age} 天，还没恢复：{stock_title(evidence, issue.object_key, issue.object_name)}",
-                *stock_lines(evidence), "这是最后一次提醒。"]
+                *stock_lines(evidence), "这是最后一次提醒，之后只在页面显示。"]
     return [f"{CLOSED_LABELS[issue.kind]}已经第 {age} 天，还没恢复。{sales_amounts(issue.kind, evidence)}，"
-            f"少 {percent(evidence['dropBp'])}。这是最后一次提醒。"]
+            f"少 {percent(evidence['dropBp'])}。这是最后一次提醒，之后只在页面显示。"]
 
 
 def closed_block(issue, age: int) -> list[str]:

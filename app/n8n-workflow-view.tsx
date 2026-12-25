@@ -7,6 +7,7 @@ import ImportChainRulesView, {
   type QueueJumpTarget,
 } from "./import-chain-rules-view";
 import type { CurrentUser } from "./module-view-shared";
+import ShopFollowupView from "./shop-followup-view";
 import { moduleSubNavCatalog, type ModuleViewKey } from "./shell/navigation-catalog";
 import "./import-monitor.css";
 
@@ -18,7 +19,10 @@ type Props = {
   onOpenBatches?: () => void;
 };
 
-const platformByView: Record<ModuleViewKey<"n8n_workflows">, { filter: AutomationPlatformFilter; label: string }> = {
+// “问题跟进”不是平台页签：不过滤自动化规则，也不显示规则条数。
+type PlatformView = Exclude<ModuleViewKey<"n8n_workflows">, "issues">;
+
+const platformByView: Record<PlatformView, { filter: AutomationPlatformFilter; label: string }> = {
   all: { filter: "全部", label: "全部" },
   tmall: { filter: "天猫", label: "天猫" },
   jd: { filter: "京东", label: "京东" },
@@ -38,15 +42,11 @@ function countRulesForPlatform(filter: AutomationPlatformFilter): number {
   }).length;
 }
 
-const workflowTabs = moduleSubNavCatalog.n8n_workflows.map((item) => {
-  const meta = platformByView[item.view];
-  return {
-    key: item.view,
-    label: item.label,
-    filter: meta.filter,
-    count: countRulesForPlatform(meta.filter),
-  };
-});
+const workflowTabs = moduleSubNavCatalog.n8n_workflows.map((item) => ({
+  key: item.view,
+  label: item.label,
+  count: item.view === "issues" ? null : countRulesForPlatform(platformByView[item.view].filter),
+}));
 
 export default function N8nWorkflowView({
   currentUser,
@@ -56,7 +56,7 @@ export default function N8nWorkflowView({
   onOpenBatches,
 }: Props) {
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
-  const activeMeta = platformByView[moduleView] ?? platformByView.all;
+  const activeMeta = moduleView === "issues" ? platformByView.all : platformByView[moduleView] ?? platformByView.all;
   const activeTabId = `automation-platform-tab-${moduleView}`;
   const activePanelId = `automation-platform-panel-${moduleView}`;
 
@@ -93,20 +93,20 @@ export default function N8nWorkflowView({
               onKeyDown={(event) => handleTabKeyDown(event, index)}
             >
               <span>{label}</span>
-              <span className="import-tab-count" aria-label={`${count} 条规则`}>{count}</span>
+              {count !== null && <span className="import-tab-count" aria-label={`${count} 条规则`}>{count}</span>}
             </button>
           );
         })}
       </div>
       <div role="tabpanel" id={activePanelId} aria-labelledby={activeTabId}>
-        <ImportChainRulesView
+        {moduleView === "issues" ? <ShopFollowupView currentUser={currentUser} /> : <ImportChainRulesView
           key={moduleView}
           currentUser={currentUser}
           platformFilter={activeMeta.filter}
           platformLabel={activeMeta.label}
           onOpenQueueRecord={onOpenQueueRecord}
           onOpenBatches={onOpenBatches}
-        />
+        />}
       </div>
     </>
   );

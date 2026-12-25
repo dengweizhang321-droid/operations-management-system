@@ -103,9 +103,15 @@ def settle(request):
     def handler(payload, _principal_):
         if payload["outcome"] != "sent" or not isinstance(payload["runId"], str) or not RUN_ID_RE.fullmatch(payload["runId"]):
             raise _invalid("请求字段无效")
-        return (lambda: None), lambda _none: service.settle(payload["runId"])
+        summary = payload["summary"]
+        if summary is not None and not (
+                isinstance(summary, dict) and set(summary) == {"issueId", "text"}
+                and isinstance(summary["issueId"], str) and isinstance(summary["text"], str)
+                and 0 < len(summary["text"]) <= 400):
+            raise _invalid("summary 无效")
+        return (lambda: None), lambda _none: service.settle(payload["runId"], summary)
 
-    return _write(request, {"runId", "outcome"}, handler, "单店异常跟进回执失败")
+    return _write(request, {"runId", "outcome", "summary"}, handler, "单店异常跟进回执失败")
 
 
 @require_GET
@@ -145,5 +151,6 @@ def resume(request, issue_id):
 @require_POST
 def feedback(request, issue_id):
     return _write(request, {"version", "value"}, lambda payload, actor: (
-        lambda: None, lambda _none: service.feedback(issue_id, payload["version"], payload["value"], actor.email)),
+        lambda: None, lambda _none: service.feedback(
+            issue_id, payload["version"], payload["value"], actor.display_name or actor.email)),
         "反馈保存失败")

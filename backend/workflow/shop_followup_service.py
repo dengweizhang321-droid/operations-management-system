@@ -15,7 +15,7 @@ from django.db import connection, transaction
 from django.db.models import Count, Q
 from django.utils import timezone
 
-from . import shop_followup_config, shop_followup_rules as rules, shop_followup_text as text
+from . import shop_followup_config, shop_followup_page as page_view, shop_followup_rules as rules, shop_followup_text as text
 from .errors import WorkflowApiError
 from .models import ShopFollowupCheck, ShopFollowupIssue, ShopFollowupNotice
 
@@ -330,7 +330,7 @@ def _render(shop: dict, result: dict, candidates: list, scheduled: datetime, bud
     stock = result["stock_out"]
     if stock.get("state") == "done":
         footer += ["", text.coverage_line(stock)]
-    footer.append(f"{text.day(local.date() + timedelta(days=1))}复查。")
+    footer.append(f"{text.day(local.date() + timedelta(days=1))}复查。处理或标记：智能管理系统 → 自动化中心 → 问题跟进")
 
     def build(chosen: list, with_products: bool) -> str:
         lines = list(header)
@@ -435,8 +435,12 @@ def reconcile(deliveries: list) -> None:
         status="unknown")
 
 
-def settle(run_id: str) -> dict:
+def settle(run_id: str, summary: dict | None = None) -> dict:
     notices = list(ShopFollowupNotice.objects.select_for_update().filter(run_id=run_id, status="prepared"))
+    if summary and any(str(notice.issue_id) == summary["issueId"] for notice in notices):
+        issue = ShopFollowupIssue.objects.select_for_update().get(id=summary["issueId"])
+        issue.first_evidence = {**issue.first_evidence, "summary": summary["text"]}
+        issue.save(update_fields=["first_evidence"])
     for notice in notices:
         _stamp(notice)
     return {"sent": len(notices)}
@@ -453,7 +457,7 @@ def check(run_id: str, scheduled: datetime, deliveries: list, sources: dict) -> 
         _lock(shop["storeKey"])
     reconcile(deliveries)
 
-    messages, stores, narration, fallback = [], [], None, ""
+    messages, stores, narration, fallback, summary_issue = [], [], None, "", None
     budget = MESSAGE_BUDGET // max(1, len(config["shops"]))
     count = 0
     failures = []
@@ -479,6 +483,8 @@ def check(run_id: str, scheduled: datetime, deliveries: list, sources: dict) -> 
                 message = message.replace(f"\n{text.SUMMARY_SLOT}", "")
             else:
                 narration, fallback = shop_narration, shop_fallback
+                summary_issue = next(str(item["issue"].id) for item in chosen
+                                     if item["purpose"] == "first" and item["issue"].kind != "stock_out")
         for item in chosen:
             ShopFollowupNotice.objects.create(
                 item_key=item["key"], attempt=item["attempt"], run_id=run_id, issue=item["issue"],
@@ -488,7 +494,7 @@ def check(run_id: str, scheduled: datetime, deliveries: list, sources: dict) -> 
     if failures and len(failures) == len(config["shops"]):
         raise failures[0]
     return {"noticeCount": count, "text": "\n\n".join(messages), "fallbackSummary": fallback,
-            "narration": narration, "stores": stores}
+            "narration": narration, "summaryIssueId": summary_issue, "stores": stores}
 
 
 # ---- 页面 ----
@@ -545,17 +551,10 @@ def feedback(issue_id, version, value, actor: str) -> dict:
 
 def serialize(issue: ShopFollowupIssue, notice_status: str | None = None) -> dict:
     return {
-        "id": str(issue.id), "version": issue.version, "storeKey": issue.store_key, "kind": issue.kind,
-        "objectKey": issue.object_key, "objectName": issue.object_name, "status": issue.status,
+        "id": str(issue.id), "version": issue.version, "kind": issue.kind, "status": issue.status,
         "suppressing": issue.suppressing, "firstFoundDate": issue.first_found_date.isoformat(),
-        "lastCheckedDate": issue.last_checked_date.isoformat(), "dataDate": issue.last_data_date.isoformat(),
-        "nextCheckDate": issue.next_check_date.isoformat() if issue.next_check_date else None,
-        "clearStreak": issue.clear_streak, "evidence": issue.evidence, "firstEvidence": issue.first_evidence,
-        "timeline": issue.timeline, "closeReason": issue.close_reason,
-        "closedAt": issue.closed_at.isoformat() if issue.closed_at else None, "feedback": issue.feedback,
-        "feedbackBy": issue.feedback_by,
-        "feedbackAt": issue.feedback_at.isoformat() if issue.feedback_at else None,
-        "notice": "sent" if issue.notified_at else (notice_status or "pending"),
+        "feedback": issue.feedback,
+        **page_view.issue_view(issue, notice_status, timezone.localdate()),
     }
 
 
@@ -565,29 +564,32 @@ def overview(store_key: str, view: str, page: int, page_size: int) -> dict:
     store_key = store_key or (stores[0]["storeKey"] if stores else "")
     check_row = ShopFollowupCheck.objects.filter(store_key=store_key).order_by("-run_date").first()
     since = timezone.now() - timedelta(days=14)
+    today = timezone.localdate()
     scoped = ShopFollowupIssue.objects.filter(store_key=store_key)
     still_open = Q(status="open") | Q(suppressing=True)
-    if view == "open":
-        queryset = scoped.filter(still_open)
-    else:
-        queryset = scoped.exclude(still_open).filter(closed_at__gte=since)
+    active = scoped.filter(still_open)
+    queryset = active if view == "open" else scoped.exclude(still_open).filter(closed_at__gte=since)
     total = queryset.count()
     issues = list(queryset.order_by("first_found_date", "kind", "object_key")[(page - 1) * page_size:page * page_size])
     latest_first = {}
     for notice in ShopFollowupNotice.objects.filter(issue__in=issues, purpose="first").order_by("attempt"):
         latest_first[notice.issue_id] = notice.status
-    recent = scoped.filter(Q(status="open") | Q(closed_at__gte=since))
+    recent = scoped.filter(still_open | Q(closed_at__gte=since))
     marks = dict(recent.exclude(feedback="").values_list("feedback").annotate(total=Count("id")))
+    warnings = shop_followup_config.calendar_skips(config["calendar"], today)["warnings"]
     return {
         "stores": stores, "storeKey": store_key,
         "today": None if not check_row else {
-            "checkDate": check_row.run_date.isoformat(), "dataDate": check_row.data_date.isoformat(),
-            "checkedAt": check_row.checked_at.isoformat(), "complete": check_row.complete,
-            "result": {key: value for key, value in check_row.result.items() if key != "prices"}},
+            "complete": check_row.complete,
+            **page_view.today_view(check_row.run_date, check_row.data_date, check_row.checked_at, check_row.result,
+                                   set(active.values_list("kind", flat=True)), today)},
         "issues": [serialize(issue, latest_first.get(issue.id)) for issue in issues],
+        "openCount": active.count(),
         "pagination": {"page": page, "pageSize": page_size, "total": total,
                        "truncated": page * page_size < total},
         "feedbackStats": {"useful": marks.get("useful", 0), "useless": marks.get("useless", 0),
                           "unmarked": recent.filter(feedback="").count()},
-        "warnings": shop_followup_config.calendar_skips(config["calendar"], timezone.localdate())["warnings"],
+        # 日期表缺年份时的页面文字。
+        "warnings": [value.replace("日期表缺少 ", "日期表还没填 ").replace(" 年春节日期", " 年春节")
+                     for value in warnings],
     }

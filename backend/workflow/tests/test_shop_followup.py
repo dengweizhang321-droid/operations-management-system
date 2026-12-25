@@ -15,7 +15,7 @@ from ai_assistant.shop_followup import render_summary
 from netshop.models import NetshopDataRevision, NetshopImportBatch, NetshopRow
 from sales.models import SalesImportBatch
 from sales.tests.factories import TEST_SECRET, make_line, signed_headers
-from workflow import shop_followup_config, shop_followup_reads, shop_followup_rules as rules
+from workflow import shop_followup_config, shop_followup_page, shop_followup_reads, shop_followup_rules as rules
 from workflow import shop_followup_service as service
 from workflow.management.commands.shop_followup_backtest import load_series, replay
 from workflow.models import (
@@ -289,6 +289,23 @@ class FlowTests(TestCase):
         self.assertEqual(ShopFollowupIssue.objects.count(), 1)
 
 
+class PageTextTests(SimpleTestCase):
+    def test_missing_and_calendar_rows(self):
+        day = date(2026, 11, 20)
+        missing = rules.window("sales_mom", rules.sales_series(
+            {"netshop": {"overview": make_facts(day)["netshop"]["overview"][:-1]}, "sales": None}),
+            day - timedelta(days=1), 20)
+        line, tag = shop_followup_page._sales_row("sales_mom", missing, False)
+        self.assertEqual((tag["label"], missing["latestDate"]), ("缺数", "2026-11-18"))
+        self.assertIn("京东交易概况缺 11 月 19 日，没有判断", line)
+        dropped = {"state": "done", "current": 700_000, "previous": 1_000_000, "dropBp": 3000, "met": True,
+                   "skipped": ["双11 回落期"]}
+        line, tag = shop_followup_page._sales_row("sales_mom", dropped, False)
+        self.assertEqual(tag["label"], "大促回落期（只列数字）")
+        self.assertTrue(line.endswith("少 30%。双11 回落期，只列数字，不开新问题"), line)
+        self.assertEqual(shop_followup_page._sales_row("sales_mom", dropped, True)[1]["label"], "有问题")
+
+
 @patch.dict("os.environ", {"TERUISI_DJANGO_INTERNAL_SECRET": TEST_SECRET})
 class ApiTests(TestCase):
     def setUp(self):
@@ -308,7 +325,7 @@ class ApiTests(TestCase):
         self.assertEqual(first.status_code, 200, first.content)
         self.assertEqual(replay_response.json(), first.json())
         self.assertEqual(ShopFollowupNotice.objects.count(), 1)
-        settled = self.post("/api/workflow/shop-followup/settle", {"runId": "run-1", "outcome": "sent"}, "settle-1")
+        settled = self.post("/api/workflow/shop-followup/settle", {"runId": "run-1", "outcome": "sent", "summary": None}, "settle-1")
         self.assertEqual(settled.json(), {"sent": 1})
 
         url = "/api/workflow/shop-followup?view=open"
@@ -316,6 +333,22 @@ class ApiTests(TestCase):
         self.assertEqual(read.status_code, 200, read.content)
         item = read.json()["issues"][0]
         self.assertEqual((item["notice"], read.json()["today"]["complete"]), ("sent", True))
+
+        rows = read.json()["today"]["rows"]
+        self.assertEqual([row["label"] for row in rows], ["比前 7 天", "比去年同期", "缺货"])
+        self.assertEqual(rows[0]["tag"]["label"], "有问题")
+        self.assertIn("只查监控清单内的 2 个 SKU", rows[2]["text"])
+        self.assertEqual((item["title"], item["noticeLabel"], read.json()["openCount"]), ("比前 7 天少卖", "已发", 1))
+        self.assertIn("竞品：还没配置竞品对标组，查不了", item["unknown"])
+        self.assertTrue(item["history"][0].endswith(f"发现，首次：{item['first']}"))
+        limited = self.client.get(url, headers=signed_headers(url, role="operator", scope={"platforms": ["京东"]}))
+        self.assertEqual(limited.status_code, 403)
+
+        mark = f"/api/workflow/shop-followup/issues/{item['id']}/feedback"
+        marked = self.post(mark, {"version": item["version"], "value": "useful"}, "f-1")
+        self.assertEqual(marked.status_code, 200, marked.content)
+        self.assertTrue(marked.json()["markNote"].startswith("Test Admin "), marked.json()["markNote"])
+        item = {**item, "version": marked.json()["version"]}
 
         action = f"/api/workflow/shop-followup/issues/{item['id']}/ignore"
         denied = self.post(action, {"version": item["version"], "reason": "清仓中"}, "i-0", role="viewer")

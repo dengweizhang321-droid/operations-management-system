@@ -23,7 +23,7 @@ export type ModuleKey = (typeof moduleKeys)[number];
 export const moduleViewCatalog = {
   n8n_workflows: {
     defaultView: "all",
-    views: ["all", "tmall", "jd", "douyin", "pdd", "erp"],
+    views: ["all", "tmall", "jd", "douyin", "pdd", "erp", "issues"],
   },
   dashboard: { defaultView: "overview", views: ["overview"] },
   shop: { defaultView: "analysis", views: ["analysis", "outlets", "platforms", "products", "promotion"] },
@@ -108,6 +108,7 @@ export const moduleSubNavCatalog: {
     { view: "douyin", label: "抖音" },
     { view: "pdd", label: "拼多多" },
     { view: "erp", label: "ERP平台" },
+    { view: "issues", label: "问题跟进" },
   ],
   dashboard: [],
   shop: [

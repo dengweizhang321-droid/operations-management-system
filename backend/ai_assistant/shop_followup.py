@@ -117,7 +117,8 @@ def run_schedule(row, run, principal, channel_guard, session):
              "stores": result.get("stores")}
     if not result.get("noticeCount"):
         return "schedule_no_alerts", facts, "", None, {}
-    message, extra = result["text"], {"postDeliveryCommit": (MODE, run.id)}
+    message, receipt = result["text"], {"runId": run.id, "summary": None}
+    extra = {"postDeliveryCommit": (MODE, receipt)}
     if SUMMARY_SLOT in message:
         narration = result.get("narration")
         summary = narrate(row, run, principal, channel_guard, session, narration) if narration else ""
@@ -125,15 +126,19 @@ def run_schedule(row, run, principal, channel_guard, session):
         channel_guard()
         facts["aiSummary"] = bool(summary)
         line = f"小结（AI 写）：{summary}" if summary else f"小结：{result['fallbackSummary']}"
+        if summary and result.get("summaryIssueId"):
+            # 发出去之后随回执存到那条问题上，页面展开时能看到同一段话。
+            receipt["summary"] = {"issueId": result["summaryIssueId"], "text": summary[:400]}
         message = message.replace(SUMMARY_SLOT, line)
         extra["analysisStage"] = ("succeeded", "") if summary else ("not_required", "ai_unavailable_template")
     return None, facts, dingtalk.plain_reply(message, truncate=True), None, extra
 
 
-def settle(run_id: str, principal) -> None:
+def settle(receipt: dict, principal) -> None:
     """Called only after the channel accepted the message; the next run reconciles if this fails."""
+    run_id = receipt["runId"]
     try:
-        _post("/api/workflow/shop-followup/settle", {"runId": run_id, "outcome": "sent"}, principal,
+        _post("/api/workflow/shop-followup/settle", {**receipt, "outcome": "sent"}, principal,
               f"shop-followup-settle-{run_id}")
     except AiError:
         logger.warning("shop followup settle failed; the next run reconciles", exc_info=True)

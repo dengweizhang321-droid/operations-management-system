@@ -30,6 +30,7 @@ export const WORKFLOW_TEMPLATES_PATH = "/api/workflow/templates";
 export const WORKFLOW_OPERATION_RECORDS_PATH = "/api/workflow/operations-records";
 export const WORKFLOW_ATTACHMENT_CLEANUP_PATH = "/api/workflow/attachment-cleanup";
 export const WORKFLOW_INVENTORY_WORK_ITEMS_PATH = "/api/workflow/inventory-work-items";
+export const WORKFLOW_SHOP_FOLLOWUP_PATH = "/api/workflow/shop-followup";
 
 const encoder = new TextEncoder();
 const DEFAULT_TIMEOUT_MS = 15_000;
@@ -50,6 +51,7 @@ const OPERATION_RECORD_ACTIVITY_PATH_RE = new RegExp(`^/api/workflow/operations-
 const UUID_SEGMENT = "[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}";
 const AUTOMATION_RUN_ATTEMPTS_PATH_RE = new RegExp(`^/api/workflow/automation-runs/${UUID_SEGMENT}/attempts$`, "i");
 const AUTOMATION_RUN_MODULE_RESULTS_PATH_RE = new RegExp(`^/api/workflow/automation-runs/${UUID_SEGMENT}/module-results$`, "i");
+const SHOP_FOLLOWUP_ACTION_PATH_RE = new RegExp(`^/api/workflow/shop-followup/issues/${UUID_SEGMENT}/(?:ignore|resume|feedback)$`);
 
 type RuntimeEnvironment = Record<string, string | undefined>;
 
@@ -225,6 +227,8 @@ function validateRequest(input: WorkflowServiceRequest) {
   const automationExceptions = input.path === WORKFLOW_AUTOMATION_EXCEPTIONS_PATH;
   const automationRunAttempts = AUTOMATION_RUN_ATTEMPTS_PATH_RE.test(input.path);
   const automationRunModuleResults = AUTOMATION_RUN_MODULE_RESULTS_PATH_RE.test(input.path);
+  const shopFollowup = input.path === WORKFLOW_SHOP_FOLLOWUP_PATH;
+  const shopFollowupAction = SHOP_FOLLOWUP_ACTION_PATH_RE.test(input.path);
   const autoimportWrite = input.path === WORKFLOW_AUTOIMPORT_CLAIM_PATH || input.path === WORKFLOW_AUTOIMPORT_HEARTBEAT_PATH
     || input.path === WORKFLOW_AUTOIMPORT_REPORT_PATH || input.path === WORKFLOW_AUTOIMPORT_REQUEUE_PATH
     || input.path === WORKFLOW_AUTOIMPORT_PAUSE_TRIAL_TODAY_PATH || input.path === WORKFLOW_AUTOIMPORT_RESUME_TRIAL_TODAY_PATH;
@@ -232,11 +236,12 @@ function validateRequest(input: WorkflowServiceRequest) {
     ? (input.method === "GET" && (collection || project || productLines || productLineImage || productLineLearning || weeklyFollowup || weeklyReportConfig
       || input.path === WORKFLOW_IMPORT_CHAIN_STATUS_PATH || input.path === WORKFLOW_IMPORT_CHAIN_SUCCESS_PATH || input.path === WORKFLOW_AUTOIMPORT_TRIAL_STATE_PATH
       || tasks || taskSubresource || taskAttachment || templates || records || record || recordActivity
-      || automationRuns || automationExceptions || automationRunAttempts || automationRunModuleResults))
+      || automationRuns || automationExceptions || automationRunAttempts || automationRunModuleResults || shopFollowup))
       || (input.method === "POST" && consumer)
     : (input.method === "GET" && (learningOperation || attachmentCleanup))
       || (input.method === "POST" && (collection || productLines || productLineLearning || tasks || taskWritableCollection
-        || templates || records || attachmentCleanup || inventoryWorkItems || autoimportWrite || input.path === "/api/workflow/pi-business-n8n"))
+        || templates || records || attachmentCleanup || inventoryWorkItems || autoimportWrite || shopFollowupAction
+        || input.path === "/api/workflow/pi-business-n8n"))
       || (input.method === "PATCH" && (project || stage || productLine || weeklyReportConfig || tasks || templates || record))
       || (input.method === "DELETE" && (project || tasks || taskDeletableCollection || taskAttachment || templates || record));
   if (!allowed) throw unavailable();

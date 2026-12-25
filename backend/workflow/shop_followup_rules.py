@@ -80,7 +80,9 @@ def window(kind: str, data: dict, day: date, drop_percent: int) -> dict:
     if missing:
         missing = sorted(set(missing))
         text = "、".join(f"{item.month} 月 {item.day} 日" for item in missing[:3])
-        return {**base, "missing": [f"{label}缺 {text}" + (f"等 {len(missing)} 天" if len(missing) > 3 else "")]}
+        latest = max(current_source, default=None)
+        return {**base, "latestDate": latest.isoformat() if latest else None,
+                "missing": [f"{label}缺 {text}" + (f"等 {len(missing)} 天" if len(missing) > 3 else "")]}
     current_rows = [current_source[item] for item in current_days]
     previous_rows = [previous_source[item] for item in previous_days]
     current = sum(row["amountCents"] for row in current_rows)
@@ -201,11 +203,13 @@ def stock_window(facts: dict, check_date: date, data_date: date, tracked: set[st
             "amount30Cents": sum(sku["amount30Cents"] for sku in skus),
             "skuIds": [sku["skuId"] for sku in skus][:10],
         }
-    matched = sum(sku["amount30Cents"] for code, skus in sold.items() if code in watched for sku in skus)
+    matched_skus = [sku for code, skus in sold.items() if code in watched for sku in skus]
+    matched = sum(sku["amount30Cents"] for sku in matched_skus)
     return {
         "state": "done", "dataDate": snapshot, "missing": [], "products": products,
         "coverage": {"bp": matched * 10_000 // total if total else 0, "skuCount": len(netshop["skus"]),
-                     "matchedCodes": len(set(sold) & set(watched)), "days": len(covered)},
+                     "matchedCodes": len(set(sold) & set(watched)), "matchedSkuCount": len(matched_skus),
+                     "days": len(covered)},
         "version": inventory.get("version"), "sourceSnapshot": inventory.get("sourceSnapshot"),
     }
 
