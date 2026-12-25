@@ -997,7 +997,7 @@ def _action_result(principal: Principal, plan: ReplenishmentPlanItem) -> dict[st
 
 def _fix_allocations(
     plan: ReplenishmentPlanItem, previous: PlanArrivalOverride | None, override: rules.Override | None,
-    same_number: bool,
+    same_number: bool, earlier: bool = False,
 ) -> dict[str, object] | None:
     """改到货数、恢复自动时，当场把分摊改好并定下来，返回要记在这次人工记录上的内容。
 
@@ -1017,7 +1017,9 @@ def _fix_allocations(
     inputs = [_rule_plan(item, overrides.get(item.id), baselines[item.id]) for item in plans]
     inputs = [replace(item, override=override) if item.id == plan.id else item for item in inputs]
     start = _range_start(inputs, usable, ())
-    if same_number:
+    if same_number and earlier and start is not None:
+        entries = rules.confirm_earlier(inputs, _stored_segments(code, start), usable, entries, plan.id)
+    elif same_number:
         entries = rules.confirm_same(entries, plan.id)
     elif start is not None:
         before = _rule_plan(plan, previous, baselines[plan.id]).override
@@ -1048,11 +1050,11 @@ def set_received(
         current = describe([plan])[plan.id]["receivedQuantity"]
         _require_expected(current, expected)
         previous = active_overrides([plan.id]).get(plan.id)
-        # 数没变、日期往前改了，也按改数处理：新日期之后到的货要继续往上加，不能照原样定下。
+        # 数没变、日期往前改了：新日期之后没人要的货要继续往上加，已经算给它的货不能再加一次。
         earlier = previous is not None and previous.kind == "set" and previous.through_date is not None \
             and through < previous.through_date
         ledger = _fix_allocations(
-            plan, previous, rules.Override("set", received, through), received == current and not earlier)
+            plan, previous, rules.Override("set", received, through), received == current, earlier)
         _replace_override(
             plan, kind="set", active=True, received_quantity=received, through_date=through,
             previous_received=current, next_status=plan.status, reason=reason, actor=principal.email,

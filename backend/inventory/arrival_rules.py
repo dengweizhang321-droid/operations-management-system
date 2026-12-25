@@ -278,7 +278,8 @@ def _allocate_once(
             if plan.status != "confirmed":
                 room = min(room, plan.closed_received - manual[plan.id] - estimated[plan.id])
             quantity = min(claims[number][position], left, room)
-            if exact:
+            # 记成人工的货一直跟着原来那段走，不看日期：段变了就按日期重判的话，人工数上面会再加一次同一批货。
+            if exact or (entry.source == "manual" and plan.override is not None):
                 counted = 0
                 if entry.source == "manual" and plan.override is not None:
                     counted = quantity = min(quantity, int(plan.override.received or 0) - manual[plan.id])
@@ -470,6 +471,20 @@ def confirm_same(entries: Mapping[date, Sequence[Entry]], plan_id: str) -> dict[
     return result
 
 
+def confirm_earlier(
+    plans: Sequence[Plan], segments: Sequence[Segment], usable: Sequence[Usable],
+    entries: Mapping[date, Sequence[Entry]], plan_id: str,
+) -> dict[date, list[Entry]]:
+    """件数没变、只把日期往前改：已经算给它的货仍是这些货，记成人工数；
+    新日期之后还没人要的货再往上加。别的计划一件不动。plans 里这条计划已经带着新的人工数。"""
+    same = confirm_same(entries, plan_id)
+    ledger = freeze(segments, same, (item.id for item in plans if item.id != plan_id))
+    result = by_segment_end(allocate(plans, segments, usable, ledger)[0], segments)
+    inside = {item.end for item in segments}
+    result.update({end: list(items) for end, items in same.items() if end not in inside})
+    return result
+
+
 def restate(
     plans: Sequence[Plan], segments: Sequence[Segment], usable: Sequence[Usable],
     entries: Mapping[date, Sequence[Entry]], plan_id: str, previous: Override | None,
@@ -540,7 +555,11 @@ def _keep_for_new_number(
     plans: Sequence[Plan], plan: Plan, segments: Sequence[Segment], usable: Sequence[Usable],
     entries: Mapping[date, Sequence[Entry]], previous: Override | None, fixed: frozenset[str],
 ) -> tuple[dict[date, list[Entry]], tuple[str, date] | None]:
-    """改成另一个数时哪些分摊原样留下。空出来的和不够的部分交给分摊规则。"""
+    """改成另一个数时哪些分摊原样留下。空出来的和不够的部分交给分摊规则。
+
+    原来记成人工的货不管日期往哪边改都留着（最多留到新填的数）。数改小了，让出来的货不能再回到这条：
+    它们晚于新日期时，会被当成“之后新到的”加回去。
+    """
     number, through = int(plan.override.received or 0), plan.override.through_date or date.max
     keep = {end: [item for item in items if item.plan_id != plan.id] for end, items in entries.items()}
     starts = {item.end: item.start for item in segments}
@@ -548,6 +567,7 @@ def _keep_for_new_number(
     if previous is not None and previous.through_date is not None and through > previous.through_date:
         shut = (plan.id, previous.through_date)
     room, after, current = number, 0, int(previous.received or 0) if previous is not None else 0
+    released: date | None = None
     for end in sorted(entries):
         for item in entries[end]:
             if item.plan_id != plan.id:
@@ -560,9 +580,15 @@ def _keep_for_new_number(
                 if quantity > 0:
                     keep[end].append(replace(item, quantity=quantity))
                     after += quantity
-            elif shut is not None and item.source == "manual" and room > 0:
-                keep[end].append(replace(item, quantity=min(item.quantity, room)))
-                room -= min(item.quantity, room)
+            elif item.source == "manual":
+                kept = min(item.quantity, room)
+                if kept > 0:
+                    keep[end].append(replace(item, quantity=kept))
+                    room -= kept
+                if kept < item.quantity:
+                    released = end - timedelta(days=1)
+    if released is not None and released > (shut[1] if shut is not None else date.min):
+        shut = (plan.id, released)
 
     first = plan_start(usable, plan.order_date)
     reachable = [

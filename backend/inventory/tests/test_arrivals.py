@@ -755,6 +755,49 @@ class ArrivalFlowTests(TestCase):
         arrivals.recalculate(OPERATOR)
         self.assertEqual(self.figures("A"), (45, 55))
 
+    def five_in_late(self, ordered=10):
+        """订 ordered 件，前天的库存才多出 5 件。"""
+        self.plan("A", -9, ordered)
+        for offset, quantity in ((-10, 60), (-9, 60), (-5, 60), (-4, 65), (-3, 65)):
+            self.publish(offset, quantity)
+        self.ship(-1, 1, code="OTHER")
+        arrivals.recalculate(OPERATOR, start=True)
+
+    def fill(self, identifier, quantity, offset):
+        arrivals.set_received(
+            OPERATOR, identifier, quantity, self.at(offset), "按送货单", self.item(identifier)["receivedQuantity"])
+
+    def test_moving_the_date_earlier_never_counts_the_same_goods_twice(self):
+        for quantity, expected in ((5, (5, 5)), (4, (4, 6)), (6, (6, 4))):
+            with self.subTest(quantity=quantity), transaction.atomic():
+                self.five_in_late()
+                self.fill("A", 5, -2)
+                self.fill("A", quantity, -7)
+                arrivals.recalculate(OPERATOR)
+                self.assertEqual(self.figures("A"), expected)
+                transaction.set_rollback(True)
+
+    def test_an_early_date_stays_single_when_history_changes(self):
+        self.five_in_late()
+        self.fill("A", 5, -7)
+        self.assertEqual(self.figures("A"), (5, 5))
+        # 补进一笔发货：那一段多认到 2 件，只加这 2 件。
+        self.ship(-5, 2)
+        arrivals.recalculate(OPERATOR)
+        self.assertEqual(self.figures("A"), (7, 3))
+
+    def test_confirmed_goods_are_not_handed_to_another_plan_when_the_segment_shrinks(self):
+        self.plan("A", -9, 30)
+        self.plan("B", -8, 30)
+        for offset, quantity in ((-10, 10), (-5, 10), (-4, 10), (-3, 40)):
+            self.publish(offset, quantity)
+        self.ship(-1, 1, code="OTHER")
+        arrivals.recalculate(OPERATOR, start=True)
+        self.fill("A", 30, -5)
+        self.publish(-3, 39)
+        arrivals.recalculate(OPERATOR)
+        self.assertEqual([self.figures("A"), self.figures("B")], [(30, 0), (0, 30)])
+
     def test_endpoint_checks_role_and_fields(self):
         self.plan("A", -10, 10)
         path = "/api/inventory/replenishment/arrivals"
