@@ -124,6 +124,7 @@ export default function ShopFollowupView({ currentUser }: { currentUser: Current
     } catch (error) {
       if (error instanceof ApiError && error.status === 409) {
         setIgnoring(null);
+        setToast("");
         setConflict(true);
         setRefresh((value) => value + 1);
       } else {
@@ -184,7 +185,6 @@ export default function ShopFollowupView({ currentUser }: { currentUser: Current
       {errorNotice}
       {!canEdit && currentUser && <div className="followup-notice is-warning">当前账号只能查看；忽略和标记需要运营或管理员账号。</div>}
       {shown?.warnings.map((warning) => <div key={warning} className="followup-notice is-warning">{warning}。</div>)}
-      {conflict && <div className="followup-notice is-warning" role="alert">这条问题刚被改过，已重新读取，请再操作一次。</div>}
 
       <section className="panel followup-panel">
         <div className="followup-toolbar"><h2>今天查了哪些</h2></div>
@@ -300,6 +300,7 @@ export default function ShopFollowupView({ currentUser }: { currentUser: Current
         </form>
       </dialog>
       {toast && <div className="followup-toast" role="status">{toast}</div>}
+      {conflict && <div className="followup-notice is-warning is-floating" role="alert">这条问题刚被改过，已重新读取，请再操作一次。</div>}
     </div>
   );
 }

@@ -35,6 +35,8 @@
 .followup-empty { padding: 36px; text-align: center; color: var(--color-text-muted); font-size: 12px; }
 .followup-reason { width: 100%; min-height: 76px; padding: 6px 9px; border: 1px solid var(--line); border-radius: 6px; font: inherit; }
 .followup-reason-error { min-height: 18px; margin: 4px 0 0; color: var(--color-danger); font-size: 12px; }
+/* 操作在页面下方做，提示固定在右下角，不被顶部导航栏盖住。 */
+.followup-notice.is-floating { position: fixed; right: 18px; bottom: 18px; z-index: 110; max-width: min(360px, calc(100vw - 36px)); box-shadow: 0 4px 16px rgba(24, 41, 31, 0.18); }
 .followup-toast { position: fixed; right: 18px; bottom: 18px; z-index: 110; max-width: 360px; padding: 11px 15px; border-radius: 9px; background: var(--color-brand-hover); color: #fff; font-size: 13px; }
 @media (max-width: 900px) {
   .followup-columns { grid-template-columns: 1fr; }
