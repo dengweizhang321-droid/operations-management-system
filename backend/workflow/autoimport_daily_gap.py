@@ -1260,6 +1260,9 @@ def _daily_check_text(
         text += "，" if missing or not not_published else "。"
     if missing:
         text += f"{'其余规则里' if incomplete else ''}缺 {len(missing)} 项：{_names(missing)}。"
+        fetching = [i for i in missing if i.get("fetching")]
+        if fetching:
+            text += f"正在取：{_names(fetching)}。"
         # Only a retry the queue really holds is announced, with its real time.
         retrying = [i for i in missing if i.get("retryAt")]
         times = sorted({str(i["retryAt"]) for i in retrying})
@@ -1591,9 +1594,15 @@ def run_daily_gap_reconcile(
                 if run and src_str in run.get("retry_sources", set())
                 else None
             )
+            # Running, or queued with no later start time: it is being fetched now.
+            fetching = bool(run) and (
+                run["overall_status"] == "running"
+                or (run["overall_status"] == "pending_claim" and "next_retry_at" in run and run["next_retry_at"] is None)
+            )
             missing_items.append({
                 **part,
-                "retryAt": retry_at.strftime("%H:%M") if retry_at else "",
+                "fetching": fetching,
+                "retryAt": retry_at.strftime("%H:%M") if retry_at and not fetching else "",
                 "ruleKey": rule_key,
                 "chain": chain,
                 "accountKey": account_key,
