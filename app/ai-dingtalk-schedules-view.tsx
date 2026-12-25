@@ -220,7 +220,7 @@ const DETERMINISTIC_PRESETS: readonly DeterministicPreset[] = [
   },
   {
     mode: "shop_followup",
-    optionLabel: "单店异常跟进（已停用，不检查不发送）",
+    optionLabel: "单店异常跟进（建议 13:00 和 18:00 各建一条）",
     badgeLabel: "单店异常跟进",
     hideQuickCreate: true,
     defaultName: "13:00 单店异常跟进（切肉机店）",
