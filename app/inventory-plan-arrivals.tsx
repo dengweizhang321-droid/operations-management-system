@@ -58,6 +58,7 @@ export type PlanArrivals = {
   get: (plan: ReplenishmentPlanItem) => PlanArrival | undefined;
   ready: boolean;
   failed: boolean;
+  rowsFailed: boolean;
   summary: PlanArrivalSummary | null;
   progress: { done: number; total: number } | null;
   reload: () => void;
@@ -167,6 +168,7 @@ export function usePlanArrivals(
     get,
     ready: loaded.source === plans && !loaded.failed,
     failed: loaded.failed || summaryFailed,
+    rowsFailed: loaded.failed,
     summary,
     progress,
     reload,
@@ -250,7 +252,9 @@ export const PLAN_ARRIVAL_CSV_HEADERS = [
   "最近提交钉钉表时间", "群通知时间", "取消人", "取消时间", "库存算到哪天",
 ];
 
-export function planArrivalCsvCells(plan: ReplenishmentPlanItem, arrival: PlanArrival): Array<string | number> {
+/** 到货数读失败时 arrival 为空：到货各列写“没有读到”，原有列照常导出。 */
+export function planArrivalCsvCells(plan: ReplenishmentPlanItem, arrival: PlanArrival | undefined): Array<string | number> {
+  if (!arrival) return PLAN_ARRIVAL_CSV_HEADERS.map(() => "没有读到");
   const cell = cellOf(plan, arrival);
   const known = cell.main !== "—";
   const counted = !(arrival.calcStatus === "not_supported" && (plan.status === "confirmed" || plan.status === "completed"));
