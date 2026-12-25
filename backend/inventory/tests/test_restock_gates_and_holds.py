@@ -437,6 +437,17 @@ class SummaryAndDispatchConfirmTests(TestCase):
     def setUp(self) -> None:
         _activate_authority()
         self.today = date(2026, 12, 23)
+        # The dispatch gate judges snapshots against the real today: pin it.
+        clock = patch("inventory.plans._shanghai_today", lambda day=None: day or self.today)
+        clock.start()
+        self.addCleanup(clock.stop)
+
+    def test_dispatch_gate_ignores_the_date_the_caller_names(self) -> None:
+        old = self.today - timedelta(days=30)
+        _seed_three_snapshots(own_day=old, tmall_day=old, jd_day=old)
+        with self.assertRaisesMessage(InventoryApiError, "快照未更新至今日/昨日"):
+            plans.commit_confirmed_dispatch_plans(
+                {"asOfDate": old.isoformat(), "items": [], "dryRun": True}, "admin@example.test")
 
     def test_0915_summary_fails_closed_when_any_warehouse_snapshot_is_stale(self) -> None:
         # Own & Tmall fresh (yesterday), JD stale (2 days old) -> fail-closed lock!

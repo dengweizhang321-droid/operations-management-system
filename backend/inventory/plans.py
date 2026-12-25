@@ -872,7 +872,7 @@ def commit_confirmed_dispatch_plans(
         raise InventoryApiError("备货汇总摘要 SHA-256 不匹配，已拒绝提交", code="digest_mismatch", status=409)
 
     if not skip_freshness:
-        freshness = verify_three_warehouse_snapshots_fresh(as_of)
+        freshness = verify_three_warehouse_snapshots_fresh()  # against today, not the date the caller names
         if not freshness["fresh"]:
             stale = ", ".join(str(name) for name in freshness["staleWarehouses"])
             raise InventoryApiError(
