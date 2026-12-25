@@ -963,6 +963,12 @@ class TmallFlowTests(TestCase):
         issue = ShopFollowupIssue.objects.get(kind="sales_mom")
         self.assertIn("和前 7 天比（访客、购买率按商品相加）：商品访客", text.first_short(issue)[1])
 
+    def test_unread_shipments_are_said_once(self):
+        with with_tmall(TMALL_SHOP, "tmall-lili"):
+            sent = self.run_check({TMALL_SHOP: tmall_facts(self.DAY, jd=falling),
+                                   "tmall-lili": {**tmall_facts(self.DAY), "sales": None}}, hour=18)["text"]
+        self.assertIn("天猫-志高丽力专卖店没查同比、缺货：吉客云发货读取失败\n", sent)
+
     def test_missing_day_and_unread_shipments_are_not_zero(self):
         facts = tmall_facts(self.DAY, jd=falling)
         facts["netshop"]["overview"].pop(-3)
@@ -978,8 +984,8 @@ class TmallFlowTests(TestCase):
             change(facts)
             return rules.stock_window(facts, self.DAY, date(2026, 8, 19), set())
 
-        self.assertEqual(stock(lambda f: f.update(sales=None))["missing"], ["吉客云发货数据没读到"])
-        self.assertEqual(stock(lambda f: f["sales"].pop("products"))["missing"], ["吉客云发货数据没读到"])
+        self.assertEqual(stock(lambda f: f.update(sales=None))["missing"], ["吉客云发货读取失败"])
+        self.assertEqual(stock(lambda f: f["sales"].pop("products"))["missing"], ["吉客云发货读取失败"])
         self.assertEqual(stock(lambda f: f["sales"].update(shopFound=False))["missing"], ["吉客云里没找到这家店"])
         self.assertEqual(stock(lambda f: f["sales"].update(dataCutoffDate="2026-08-17"))["missing"],
                          ["吉客云发货数据只到 2026-08-17"])

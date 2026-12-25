@@ -217,7 +217,7 @@ def unknown_codes(stock: dict) -> list[str]:
 
 def _shipment_gaps(sales: dict | None, data_date: date) -> list[str]:
     if sales is None or "products" not in sales:
-        return ["吉客云发货数据没读到"]
+        return ["吉客云发货读取失败"]
     if sales.get("shopFound") is False:
         return ["吉客云里没找到这家店"]
     cutoff = sales.get("dataCutoffDate") or ""
