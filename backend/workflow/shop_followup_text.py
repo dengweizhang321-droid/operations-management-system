@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from datetime import date
 
-from .shop_followup_rules import NOT_COVERED_LINE, money, short_name
+from .shop_followup_rules import NOT_COVERED_LINE, change_text, money, short_name, trend
 
 CLOSED_LABELS = {"sales_mom": "比前 7 天少卖的问题", "sales_yoy": "同比问题", "stock_out": "缺货问题"}
 RESEND = "上次消息可能没送到，再说一次。"
@@ -51,7 +51,8 @@ def cause_lines(causes: list, with_products: bool) -> list[str]:
     return lines
 
 
-SUMMARY_ADVICE = {"visitors": "先看流量入口", "conversion": "先看详情页和价格", "promotion": "先看推广计划"}
+SUMMARY_ADVICE = {"visitors": "先看流量入口", "conversion": "先看详情页和价格", "promotion": "先看推广计划",
+                  "price": "先看卖了哪些低价货"}
 
 
 def _change_size(cause: dict) -> int:
@@ -60,17 +61,40 @@ def _change_size(cause: dict) -> int:
     return int(words[1].rstrip("%")) if len(words) == 2 else 0
 
 
+def _price(causes: list) -> dict | None:
+    """客单价不单独列一项归因，成交额和成交人数在转化率那项里。"""
+    raw = next((cause.get("raw") for cause in causes if cause["id"] == "conversion" and cause["state"] == "ok"), None)
+    if not raw or not raw.get("buyers") or not raw.get("previousBuyers"):
+        return None
+    current, previous = raw["amountCents"] // raw["buyers"], raw["previousAmountCents"] // raw["previousBuyers"]
+    return {"id": "price", "label": "客单价", "state": "ok", "trend": trend(current, previous),
+            "changeText": change_text(current, previous)}
+
+
+def _new_spend(cause: dict) -> int | None:
+    """前 7 天没花推广费、近 7 天花了：算不出百分比，单独说金额。"""
+    raw = cause.get("raw") or {}
+    if cause["id"] != "promotion" or cause["state"] != "ok" or raw.get("previousCents") != 0:
+        return None
+    return raw.get("currentCents") or None
+
+
 def summary_text(kind: str, causes: list) -> str:
     """按变化幅度写一两句；只提有数据的项目，数字和上面的明细一致。"""
     known = [cause for cause in causes if cause["id"] in SUMMARY_ADVICE and cause["state"] == "ok"]
+    price = _price(causes)
+    known += [price] if price else []
     lead = "和前 7 天比，" if kind == "sales_yoy" else ""
     if not known:
         return "访客、转化率和推广花费都缺数，请看明细。"
+    spent = next((value for value in map(_new_spend, known) if value), None)
+    started = f"推广花费前 7 天是 0，近 7 天 {money(spent)}" if spent else ""
     changed = sorted((cause for cause in known if cause["trend"] in ("up", "down") and _change_size(cause)),
                      key=_change_size, reverse=True)
     if not changed:
-        labels = "、".join(cause["label"] for cause in known)
-        return f"{lead}{labels}{'都' if len(known) > 1 else ''}没有明显变化，请看商品明细。"
+        labels = [cause["label"] for cause in known if not _new_spend(cause)]
+        quiet = f"{'、'.join(labels)}{'都' if len(labels) > 1 else ''}没有明显变化" if labels else ""
+        return f"{lead}{'；'.join(part for part in (started, quiet) if part)}，请看商品明细。"
     listed = changed[:2]
     falling = [cause for cause in changed if cause["trend"] == "down"]
     if falling and not any(cause["trend"] == "down" for cause in listed):
@@ -82,6 +106,8 @@ def summary_text(kind: str, causes: list) -> str:
         if cause["trend"] == "down" and not advised:
             part, advised = f"{part}，{SUMMARY_ADVICE[cause['id']]}", True
         parts.append(part)
+    if started:
+        parts.append(started)
     if not advised:
         parts.append("没有下降的项，请看商品明细")
     return f"{lead}{'；'.join(parts)}。"
@@ -148,7 +174,9 @@ def _short_causes(causes: list) -> str:
     for cause in causes:
         if cause["id"] in SUMMARY_ADVICE:
             if cause["state"] == "ok":
-                parts.append(f"{cause['label']}{cause['changeText'] or '没法比'}")
+                spent = _new_spend(cause)
+                change = f"从 0 到 {money(spent)}" if spent else cause["changeText"] or "没法比"
+                parts.append(f"{cause['label']}{change}")
             else:
                 parts.append(f"{cause['label']}{'没有数据' if cause['note'] == '没有数据' else '缺数'}")
         elif cause["id"] == "products":
@@ -158,6 +186,9 @@ def _short_causes(causes: list) -> str:
             elif items:
                 gap = items[0]["previousCents"] - items[0]["currentCents"]
                 fallen = f"少卖最多：{items[0]['name']}，少 {money(gap)}"
+    price = _price(causes)
+    if price and price["trend"] == "down":
+        parts.append(f"客单价{price['changeText']}")
     return f"和前 7 天比：{'，'.join(parts)}。{fallen}"
 
 

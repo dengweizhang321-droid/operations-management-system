@@ -228,6 +228,30 @@ class RuleTests(SimpleTestCase):
                         cause("promotion", "推广花费", "", state="missing")]
         self.assertEqual(text.summary_text("sales_mom", no_promotion), "访客、转化率都没有明显变化，请看商品明细。")
 
+    def test_summary_names_new_ad_spend_and_a_falling_basket(self):
+        day = date(2026, 8, 19)
+
+        def built(spend_before=10_000, cheaper=1, visitors_now=1000):
+            facts = make_facts(day + timedelta(days=1))
+            for row in facts["netshop"]["overview"]:
+                if (day - date.fromisoformat(row["date"])).days < 7:  # 成交人数不变、金额少了就是客单价跌。
+                    row["amountCents"], row["visitors"] = row["amountCents"] // cheaper, visitors_now
+            for row in facts["netshop"]["promotion"]:
+                if (day - date.fromisoformat(row["date"])).days >= 7:
+                    row["spendCents"] = spend_before
+            return rules.build_causes("sales_mom", facts, day, {})
+
+        self.assertEqual(text.summary_text("sales_mom", built(spend_before=0)),
+                         "推广花费前 7 天是 0，近 7 天 700 元；访客、转化率、客单价都没有明显变化，请看商品明细。")
+        self.assertEqual(text.summary_text("sales_mom", built(spend_before=0, visitors_now=700)),
+                         "变化最大的是转化率，升 43%；其次是访客，降 30%，先看流量入口；"
+                         "推广花费前 7 天是 0，近 7 天 700 元。")
+        causes = built(cheaper=2)
+        self.assertEqual(text.summary_text("sales_mom", causes), "变化最大的是客单价，降 50%，先看卖了哪些低价货。")
+        self.assertIn("客单价降 50%", text._short_causes(causes))
+        self.assertIn("推广花费从 0 到 700 元", text._short_causes(built(spend_before=0)))
+        self.assertNotIn("客单价", text._short_causes(built()))
+
 
 class FlowTests(TestCase):
     def setUp(self):
