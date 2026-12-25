@@ -12,6 +12,7 @@ import TmallWarehouseView from "./tmall-warehouse-view";
 import { canonicalizeJdLogisticsLocation, readJdLogisticsLocation } from "@/lib/inventory/jd-logistics-contract";
 import {
   type CurrentUser,
+  type FinanceRemovedScope,
   type UnifiedImportResponse,
   type ImportFeedback,
   DIRECT_IMPORT_FILE_SIZE,
@@ -40,6 +41,19 @@ const tmallProductAssetShopOptions = [
   { value: "天猫-志高亿用专卖店", label: "志高亿用专卖店" },
   { value: "天猫-志高拓丰专卖店", label: "志高拓丰专卖店" },
 ] as const;
+
+const financeScopeLabels: Record<string, string> = { shop: "店铺", group: "组汇总", business: "事业部合计" };
+
+/** 每个月份、每类主体一行，例如“2026-11 少了店铺：甲、乙”。 */
+function removedScopeLines(scopes: FinanceRemovedScope[]) {
+  const order = Object.keys(financeScopeLabels);
+  return [...new Set(scopes.map((scope) => scope.month))].sort().flatMap((month) => {
+    const inMonth = scopes.filter((scope) => scope.month === month);
+    return [...new Set(inMonth.map((scope) => scope.scopeType))]
+      .sort((left, right) => order.indexOf(left) - order.indexOf(right))
+      .map((type) => `${month} 少了${financeScopeLabels[type] ?? "范围"}：${inMonth.filter((scope) => scope.scopeType === type).map((scope) => scope.scopeName).join("、")}`);
+  });
+}
 
 export default function ImportView({
   importSource,
@@ -206,9 +220,21 @@ export default function ImportView({
     setFeedback(null);
   }, [activeSource.extensions, activeSource.label, activeSource.maxFileSize, activeSource.report, activeSource.systemLabel, canImport]);
 
-  const showImportResult = (payload: UnifiedImportResponse | null, responseStatus: number) => {
+  const showImportResult = (payload: UnifiedImportResponse | null, responseStatus: number, removalConfirmed: boolean) => {
     const warnings = payload?.warnings ?? payload?.batch?.warnings ?? [];
     const errors = payload?.errors ?? [];
+    if (payload?.code === "finance_scope_removal_unconfirmed" && payload.confirmRemovalToken && payload.removedScopes?.length && selectedFile) {
+      setFeedback({
+        tone: "warning",
+        title: removalConfirmed ? "要删掉的内容变了，请重新确认，尚未导入" : "这份财报比系统里已有的数据少，尚未导入",
+        message: removalConfirmed
+          ? "在您确认之前，系统里这个月的数据发生了变化。下面是最新的名单。"
+          : "财报按整月覆盖，继续导入会删掉下面这些数据。请先核对是不是传错了文件，或漏了工作表。",
+        details: removedScopeLines(payload.removedScopes),
+        confirmRemoval: { file: selectedFile, token: payload.confirmRemovalToken },
+      });
+      return false;
+    }
     if (!payload?.ok || payload.status === "rejected" || (activeSource.expectedDataset && (payload.batch as { dataset?: string } | undefined)?.dataset !== activeSource.expectedDataset)) {
       setFeedback({
         tone: "error",
@@ -218,7 +244,15 @@ export default function ImportView({
       });
       return false;
     }
-    if (payload.status === "duplicate") {
+    if (removalConfirmed && payload.status === "imported") {
+      const warningCount = payload.batch?.warningCount ?? warnings.length;
+      setFeedback({
+        tone: warningCount ? "warning" : "success",
+        title: warningCount ? `导入完成，含 ${warningCount} 条提示` : "导入完成",
+        message: `已按确认覆盖 ${(payload.importedMonths ?? []).join("、")}，成功写入 ${formatCount(payload.batch?.insertedCount)} 行${activeSource.label}数据。`,
+        details: warnings.slice(0, 8).map(issueText),
+      });
+    } else if (payload.status === "duplicate") {
       setFeedback({
         tone: "duplicate",
         title: "业务内容完全一致",
@@ -309,7 +343,9 @@ export default function ImportView({
     };
   };
 
-  const importFile = async () => {
+  const cancelRemoval = () => setFeedback({ tone: "warning", title: "已取消，系统数据没有变化", message: "可以重新选择正确的文件后再导入。", details: [] });
+
+  const importFile = async (confirmRemovalToken?: string) => {
     if (!canImport) {
       setFeedback({ tone: "error", title: "当前账号为只读模式", message: "仅管理员可以上传和导入业务数据。", details: [] });
       return;
@@ -336,7 +372,11 @@ export default function ImportView({
         if (selectedSource === "finance") {
           response = await fetch(activeSource.directEndpoint, {
             method: "POST",
-            headers: { "content-type": "application/octet-stream", "x-file-name": encodeURIComponent(selectedFile.name) },
+            headers: {
+              "content-type": "application/octet-stream",
+              "x-file-name": encodeURIComponent(selectedFile.name),
+              ...(confirmRemovalToken ? { "x-confirm-removal-token": confirmRemovalToken } : {}),
+            },
             body: selectedFile,
           });
         } else {
@@ -355,7 +395,7 @@ export default function ImportView({
         }
         outcome = { payload: await response.json().catch(() => null) as UnifiedImportResponse | null, status: response.status };
       }
-      if (showImportResult(outcome.payload, outcome.status)) await loadHistory();
+      if (showImportResult(outcome.payload, outcome.status, Boolean(confirmRemovalToken))) await loadHistory();
     } catch (requestError) {
       setFeedback({
         tone: "error",
@@ -368,6 +408,8 @@ export default function ImportView({
       setUploadStage("");
     }
   };
+
+  const confirmRemoval = selectedSource === "finance" && feedback?.confirmRemoval?.file === selectedFile ? feedback?.confirmRemoval : undefined;
 
   return (
     <>
@@ -424,7 +466,7 @@ export default function ImportView({
           </>}
         </article>
       </section>
-      {feedback && <section className={`import-feedback import-feedback-${feedback.tone}`} role={feedback.tone === "error" ? "alert" : "status"} aria-live="polite"><span className="feedback-symbol">{feedback.tone === "success" ? "✓" : feedback.tone === "duplicate" ? "≡" : feedback.tone === "warning" ? "!" : "×"}</span><div><strong>{feedback.title}</strong><p>{feedback.message}</p>{feedback.details.length > 0 && <ul>{feedback.details.map((detail, index) => <li key={`${detail}-${index}`}>{detail}</li>)}</ul>}</div></section>}
+      {feedback && <section className={`import-feedback import-feedback-${feedback.tone}`} role={feedback.tone === "error" || feedback.confirmRemoval ? "alert" : "status"} aria-live="polite"><span className="feedback-symbol">{feedback.tone === "success" ? "✓" : feedback.tone === "duplicate" ? "≡" : feedback.tone === "warning" ? "!" : "×"}</span><div><strong>{feedback.title}</strong><p>{feedback.message}</p>{feedback.details.length > 0 && <ul>{feedback.details.map((detail, index) => <li key={`${detail}-${index}`}>{detail}</li>)}</ul>}{confirmRemoval && <div className="import-feedback-actions"><button type="button" className="secondary-button" disabled={uploading} onClick={cancelRemoval}>取消，不导入</button><button type="button" className="primary-button" disabled={!canImport || uploading} onClick={() => void importFile(confirmRemoval.token)}>确认删掉这些并导入</button></div>}</div></section>}
       </>}
       {activeSection === "history" && queueHistory && !logisticsImport && !tmallImport && <ImportAutomationQueueView currentUser={currentUser} initialFocus={queueFocus} onShowChains={onOpenAutomationCenter} onShowBatches={() => selectLogistics(false)} />}
       {activeSection === "history" && !queueHistory && !logisticsImport && !tmallImport && <ImportRunRecordsView refreshKey={historyVersion} onShowChains={onOpenAutomationCenter} onShowQueue={() => selectQueueHistory()} />}

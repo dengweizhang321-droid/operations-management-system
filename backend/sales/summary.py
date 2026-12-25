@@ -141,7 +141,10 @@ def _align_to_cutoff(range_name: str, requested: dict[str, str], cutoff: str | N
     days = day_count(start, cutoff)
     if range_name in {"month", "quarter"} and requested.get("previousStartDate"):
         period["previousStartDate"] = requested["previousStartDate"]
-        period["previousEndDate"] = add_days(requested["previousStartDate"], days - 1)
+        # 上一期较短时（如 3 月 29—30 日对 2 月）不能越进本期，最多取到上一期末尾。
+        period["previousEndDate"] = min(
+            add_days(requested["previousStartDate"], days - 1), add_days(requested["startDate"], -1)
+        )
     elif range_name == "custom":
         custom_period = _custom_period(start, cutoff)
         period["previousStartDate"] = custom_period["previousStartDate"]

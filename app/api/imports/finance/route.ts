@@ -64,6 +64,8 @@ export async function POST(request: Request) {
     if (contentLength > MAX_FINANCE_FILE_BYTES + 512 * 1024) return errorResponse(413, "月度财报文件不能超过 8MB");
     let fileName = "";
     let bytes: Uint8Array;
+    // Set only after the importer reported which 主体/店铺 a whole-month replacement would delete.
+    let confirmRemovalToken = request.headers.get("x-confirm-removal-token") ?? "";
     if (isBinary) {
       const encodedName = request.headers.get("x-file-name") ?? "";
       try {
@@ -78,6 +80,8 @@ export async function POST(request: Request) {
       if (!(entry instanceof File)) return errorResponse(400, "缺少名为 file 的财报文件");
       fileName = entry.name;
       bytes = new Uint8Array(await entry.arrayBuffer());
+      const token = formData?.get("confirmRemovalToken");
+      if (typeof token === "string") confirmRemovalToken = token;
     }
     if (!/\.xlsx?$/i.test(fileName)) return errorResponse(400, "仅支持 .xls 或 .xlsx 月度财报");
     if (bytes.byteLength === 0) return errorResponse(400, "上传文件为空");
@@ -94,9 +98,13 @@ export async function POST(request: Request) {
       {
         method: "POST",
         path: FINANCE_IMPORTS_PATH,
-        payload: normalized as unknown as Record<string, unknown>,
+        payload: {
+          ...(normalized as unknown as Record<string, unknown>),
+          ...(confirmRemovalToken && normalized.disposition === "prepared" ? { confirmRemovalToken } : {}),
+        },
         service: "writer",
-        acceptedErrorStatuses: [422],
+        // 409 keeps the list of removed 主体/店铺 and its confirmation marker for the page.
+        acceptedErrorStatuses: [409, 422],
       },
       { signal: request.signal },
     );

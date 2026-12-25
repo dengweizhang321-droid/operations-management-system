@@ -27,7 +27,7 @@ export async function POST(request: Request) {
     const principal = await requireAppPrincipal(["admin"]);
     const registered = jdStoreRegistry.stores.find((store) => store.storeKey === "jd-yiyong-director");
     if (!registered || registered.platform !== "京东" || registered.shopName !== SHOP_NAME || registered.shopId !== "701455") {
-      return Response.json({ error: "运营系统受控店铺注册信息与诊断范围不一致" }, { status: 503 });
+      return Response.json({ error: "智能管理系统受控店铺注册信息与诊断范围不一致" }, { status: 503 });
     }
     const input = await readBoundedJsonObject(request, MAX_BODY_BYTES);
     const allowed = new Set(["startDate", "endDate", "shopName", "sourceRevision", "target"]);

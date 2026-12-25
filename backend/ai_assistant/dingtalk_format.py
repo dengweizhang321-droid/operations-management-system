@@ -458,7 +458,7 @@ def _build_fallback_analysis(title: str, raw_text: str, table: dict[str, Any] | 
         })
 
     m_src = re.search(r"(?:数据源|来源)[：:]\s*([^）)\n]{2,80})", norm_text)
-    source = m_src.group(1).strip() if m_src else "运营管理系统"
+    source = m_src.group(1).strip() if m_src else "智能管理系统"
     m_date = re.search(r"截止\s*(20\d\d-\d\d-\d\d)|\b(20\d\d-\d\d-\d\d)\b", norm_text)
     as_of = (m_date.group(1) or m_date.group(2)) if m_date else ""
 
@@ -767,7 +767,7 @@ def format_executive_markdown(raw_reply: str) -> dict[str, Any]:
             m_d = re.search(r"截止\s*(20\d\d-\d\d-\d\d)|\b(20\d\d-\d\d-\d\d)\b", body_no_fence)
             if m_d:
                 analysis["asOf"] = m_d.group(1) or m_d.group(2)
-        if not analysis.get("source") or str(analysis.get("source")).strip() == "运营管理系统":
+        if not analysis.get("source") or str(analysis.get("source")).strip() in {"智能管理系统", "运营管理系统"}:
             m_s = re.search(r"(?:数据源|来源)[：:]\s*([^）)\n]{2,60})", body_no_fence)
             if m_s:
                 analysis["source"] = m_s.group(1).strip()
@@ -831,7 +831,7 @@ def format_executive_markdown(raw_reply: str) -> dict[str, Any]:
             c_lines.append(f'#### <font color="{_COLOR_SECTION}">📝 核心总结</font>')
             for ln in sum_lines:
                 c_lines.append("- " + (_colorize_inline(ln) if "<font" not in ln else ln))
-        src = str(analysis.get("source") or "运营管理系统")
+        src = str(analysis.get("source") or "智能管理系统")
         as_of = str(analysis.get("asOf") or "")
         meta_txt = f"数据源：{src}" + (f" · 截止 {as_of}" if as_of and as_of not in src else "")
         c_lines.append("")
@@ -972,7 +972,7 @@ def build_executive_card_html(title: str, analysis: dict[str, Any]) -> tuple[str
     chart_type = str(chart.get("type") or "rank").lower()
     chart_title = str(chart.get("title") or "核心数据拆解")
     unit = str(chart.get("unit") or "")
-    source = str(analysis.get("source") or "运营管理系统")
+    source = str(analysis.get("source") or "智能管理系统")
     as_of = str(analysis.get("asOf") or "")
     table = analysis.get("table") if isinstance(analysis.get("table"), dict) else None
 
@@ -1256,7 +1256,7 @@ tr:nth-child(even) td {{ background: #f8fbf9; }}
   </div>
   <div class="footer">
     <span>{html_lib.escape(meta_line)}</span>
-    <span>由运营管理系统自动生成 · 仅供内部经营决策</span>
+    <span>由智能管理系统自动生成 · 仅供内部经营决策</span>
   </div>
 </div>
 </body>

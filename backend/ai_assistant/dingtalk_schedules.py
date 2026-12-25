@@ -358,6 +358,44 @@ def _format_draft_confirm_block(draft_item: dict) -> list[str]:
     ]
 
 
+# plain_reply cuts a reply longer than 3000 characters down to its first 2900.
+_VISIBLE_REPLY_CHARS = 2900
+
+
+def _split_finance_candidates(header: str, candidates: list[dict]) -> tuple[list[dict], list[str]]:
+    """(candidates to draft, file names to handle on the data import page).
+
+    Confirming a draft that carries a removal token deletes data, so it gets a
+    confirm code only when its whole removal list is inside the visible part of
+    the reply. Such drafts go first; the rest keep their order behind them.
+    """
+    removing = [c for c in candidates if c["payload"].get("confirmRemovalToken")]
+    names = [str(c.get("fileName") or "workbook.xlsx") for c in removing]
+    used = len(header) + len(_finance_import_page_line(names)) + 1
+    shown, deferred = [], []
+    for cand, name in zip(removing, names):
+        block = _format_draft_confirm_block({
+            "title": str(cand.get("title") or f"钉盘财报导入确认：{name}")[:200],
+            "summary": str(cand.get("summary") or "")[:800],
+            "confirmCode": "XXXXXXXX",
+        })
+        size = len("\n".join(block)) + 1
+        if used + size <= _VISIBLE_REPLY_CHARS:
+            used += size
+            shown.append(cand)
+        else:
+            deferred.append(name)
+    return shown + [c for c in candidates if not c["payload"].get("confirmRemovalToken")], deferred
+
+
+def _finance_import_page_line(names: list[str]) -> str:
+    files = "、".join(f"《{name}》" for name in names)
+    return (
+        f"以下 {len(names)} 份比系统已有数据少，名单在这条消息里显示不全，不能在钉钉确认，"
+        f"请到数据导入页上传核对：{files}"
+    )
+
+
 def _extract_finance_poll_payload(prompt_text: str) -> dict:
     out: dict = {}
     cleaned = (prompt_text or "").strip()
@@ -482,15 +520,21 @@ def _run_deterministic_schedule(row, run, principal, channel_guard):
             "gapDigest": res.get("gapDigest"),
             "counts": res.get("counts"),
         }
-        if not res.get("shouldNotify"):
+        # One line goes out every day, also with no gap or the same gap as last time, so
+        # a silent noon means the computer or a service is down. The digest is still
+        # committed only for a result that was not reported before.
+        text = str(res.get("dailyText") or res.get("digestText") or "")
+        if not text:
             return "schedule_no_alerts", facts, "", None, {}
-        commit_body: dict = {"date": local_date.isoformat(), "dryRun": False, "commitDigest": True}
-        if isinstance(res.get("gapDigest"), str) and res["gapDigest"].strip():
-            commit_body["ackDigest"] = res["gapDigest"].strip()
-            if isinstance(res.get("counts"), dict):
-                commit_body["counts"] = res["counts"]
-        extra = {"postDeliveryCommit": ("ops_daily_gap_reconcile", commit_body)}
-        return None, facts, dingtalk.plain_reply(str(res.get("digestText") or ""), truncate=True), None, extra
+        extra = {}
+        if res.get("shouldNotify"):
+            commit_body: dict = {"date": local_date.isoformat(), "dryRun": False, "commitDigest": True}
+            if isinstance(res.get("gapDigest"), str) and res["gapDigest"].strip():
+                commit_body["ackDigest"] = res["gapDigest"].strip()
+                if isinstance(res.get("counts"), dict):
+                    commit_body["counts"] = res["counts"]
+            extra = {"postDeliveryCommit": ("ops_daily_gap_reconcile", commit_body)}
+        return None, facts, dingtalk.plain_reply(text, truncate=True), None, extra
 
     if mode == "ops_jackyun_link_check":
         res = system_actions.run_ops_jackyun_link_check(
@@ -638,9 +682,13 @@ def _run_deterministic_schedule(row, run, principal, channel_guard):
         candidates = res.get("drafts") or []
         rejected = res.get("rejectedFiles") or []
         created_drafts = []
+        candidates = [c for c in candidates if isinstance(c, dict) and isinstance(c.get("payload"), dict)]
+        # Header with the counts at their widest, only to measure its length.
+        candidates, deferred = _split_finance_candidates(
+            f"【钉盘财报轮询预检 · {local_date.isoformat()}】发现待确认 99 份，预检未通过 99 份",
+            candidates,
+        )
         for cand in candidates:
-            if not isinstance(cand, dict) or not isinstance(cand.get("payload"), dict):
-                continue
             created_drafts.append(
                 _create_schedule_draft(
                     action_kind="finance_workbook_import_draft",
@@ -657,9 +705,11 @@ def _run_deterministic_schedule(row, run, principal, channel_guard):
             "createdDraftIds": [d["id"] for d in created_drafts],
             "rejectedCount": len(rejected),
         }
-        if not created_drafts and not rejected:
+        if not created_drafts and not rejected and not deferred:
             return "schedule_no_alerts", facts, "", None, {}
         lines = [f"【钉盘财报轮询预检 · {local_date.isoformat()}】发现待确认 {len(created_drafts)} 份，预检未通过 {len(rejected)} 份"]
+        if deferred:
+            lines.append(_finance_import_page_line(deferred))
         for d in created_drafts:
             lines.extend(_format_draft_confirm_block(d))
         for rej in rejected[:5]:
@@ -720,7 +770,8 @@ def _run_deterministic_schedule(row, run, principal, channel_guard):
             roi_txt = f"{float(roi_val):.2f}" if roi_val is not None else "未知"
             run_lines.append(
                 f"· {shop}：状态={status}（{'影子模式' if is_dry else '实盘模式'}）"
-                f" | 成熟ROI={roi_txt} | 熔断={'是' if fuse_info.get('fused') else '否'}"
+                f" | 成熟ROI={roi_txt} | 熔断="
+                f"{'是' if fuse_info.get('fused') else '本应熔断（试算未生效）' if fuse_info.get('wouldFuse') else '否'}"
                 f" | 保护词拦截={blocked_cnt}"
             )
             if not is_dry and status == "pending_confirm" and isinstance(neg_draft, dict) and isinstance(neg_draft.get("payload"), dict):

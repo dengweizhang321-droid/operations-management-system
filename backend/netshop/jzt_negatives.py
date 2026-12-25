@@ -685,8 +685,13 @@ def verify_negative_tickets(
     as_of: date | None = None,
     clean_days_required: int = VERIFY_CLEAN_DAYS,
     platform: str = "京东",
+    persist: bool = True,
 ) -> dict[str, object]:
-    """Verify open/done negative tickets against next-day jd_promotion search-term spend."""
+    """Verify open/done negative tickets against next-day jd_promotion search-term spend.
+
+    With persist=False (trial run) no ticket is changed; the returned id lists are what
+    a real run would record.
+    """
     as_of = as_of or timezone.localdate()
     tickets = list(
         JztNegativeTicket.objects.filter(
@@ -748,9 +753,10 @@ def verify_negative_tickets(
                     )
 
         if hits:
-            ticket.status = "verify_failed"
-            ticket.verified_at = now
-            ticket.save(update_fields=["status", "verified_at"])
+            if persist:
+                ticket.status = "verify_failed"
+                ticket.verified_at = now
+                ticket.save(update_fields=["status", "verified_at"])
             failed_ids.append(ticket.id)
             all_hits.extend(hits[:50])
             continue
@@ -775,7 +781,7 @@ def verify_negative_tickets(
             cursor_day += timedelta(days=1)
 
         if clean_days >= max(1, int(clean_days_required)):
-            if ticket.status != "done" or ticket.verified_at is None:
+            if persist and (ticket.status != "done" or ticket.verified_at is None):
                 ticket.status = "done"
                 ticket.verified_at = now
                 ticket.save(update_fields=["status", "verified_at"])
@@ -785,6 +791,7 @@ def verify_negative_tickets(
 
     return {
         "asOf": as_of.isoformat(),
+        "persisted": persist,
         "checkedCount": len(tickets),
         "failedTicketIds": failed_ids,
         "verifiedTicketIds": verified_ids,

@@ -74,7 +74,7 @@ def _verify_shuashua_exclusion(case: dict[str, Any]) -> tuple[bool, str]:
 def _verify_cents_and_net_sales(case: dict[str, Any]) -> tuple[bool, str]:
     inp = case["frozen_input"]
     yuan = (inp["positiveSalesCents"] + inp["refundLineCents"]) / 100.0
-    ok = math.isclose(yuan, case["expected"]["netSalesYuan"], rel_tol=1e-9) and "人民币分转元只除一次 100" in codex_reporting._ANALYSIS
+    ok = math.isclose(yuan, case["expected"]["netSalesYuan"], rel_tol=1e-9) and "人民币分转元除 100" in codex_reporting._ANALYSIS
     return ok, f"netSalesYuan={yuan}"
 
 
