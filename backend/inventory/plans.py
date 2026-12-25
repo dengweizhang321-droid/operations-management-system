@@ -383,7 +383,8 @@ def update_plan(
         before = field_values(plan)
         closing = previous_status == "confirmed" and status in {"completed", "cancelled"}
         # 要在改状态之前记下。
-        received = record_closing(plan, actor_email, status) if closing and is_tracked(plan.warehouse) else None
+        received, outdated = (
+            record_closing(plan, actor_email, status) if closing and is_tracked(plan.warehouse) else (None, False))
         plan.status = status
         if planned_quantity is not None:
             plan.planned_quantity = planned_quantity
@@ -406,7 +407,8 @@ def update_plan(
             record_event(
                 plan.id, "edited" if status == previous_status else status, actor_email,
                 from_status=previous_status, to_status=status, planned_before=previous_quantity,
-                planned_after=plan.planned_quantity, received_quantity=received, detail=changed)
+                planned_after=plan.planned_quantity, received_quantity=received,
+                detail={**changed, "arrivalOutdated": True} if outdated else changed)
         if status == "confirmed" and previous_status != "confirmed" and is_tracked(plan.warehouse):
             ensure_baseline([plan])
         return plan

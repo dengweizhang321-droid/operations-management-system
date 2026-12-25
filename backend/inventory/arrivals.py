@@ -438,6 +438,15 @@ def recalculate(
     }
 
 
+def refresh_before_closing(principal: Principal, plan_id: str) -> None:
+    """点“完成”“取消”记数之前，到货数待重算就先算一次。要在改状态的事务之外调用。"""
+    plan = ReplenishmentPlanItem.objects.filter(id=plan_id, status="confirmed").first()
+    if plan is None or not is_tracked(plan.warehouse):
+        return
+    if describe([plan])[plan.id]["calcStatus"] in {"stale", "failed"}:
+        _recalculate_after_action(principal, plan)
+
+
 def _recalculate_after_action(principal: Principal, plan: ReplenishmentPlanItem) -> bool:
     """改数、结单提交后顺手重算这个货品；失败不影响已经完成的操作。"""
     if not InventoryArrivalState.objects.exists():
@@ -527,7 +536,9 @@ def describe(plans: list[ReplenishmentPlanItem]) -> dict[str, dict[str, object]]
                 status = "waiting_sales"
             else:
                 status = "ok"
-            known = status in {"ok", "waiting_sales"} or (status == "stale" and state is not None)
+            # 上次计算没包含这条（刚建、刚确认）就是没算过，不能当成到了 0 件。
+            known = status in {"ok", "waiting_sales"} or (
+                status == "stale" and state is not None and plan.id in state.plan_ids)
             # 人工填过的数是确定的，算不出时也照常显示。
             if known or override is not None:
                 received = rules.received_total(plan.status, _rule_override(override), estimated)
@@ -869,8 +880,9 @@ def clear_override(principal: Principal, plan_id: str, reason: str, expected: in
     return _action_result(principal, plan)
 
 
-def record_closing(plan: ReplenishmentPlanItem, actor: str, next_status: str) -> int | None:
-    """点“完成”“取消”时记下当时的到货情况，返回当时的已到数。在改状态之前、同一事务内调用。
+def record_closing(plan: ReplenishmentPlanItem, actor: str, next_status: str) -> tuple[int | None, bool]:
+    """点“完成”“取消”时记下当时的到货情况，返回当时的已到数、当时是否待重算。
+    在改状态之前、同一事务内调用。
 
     记下算到哪天和当时的人工数，之后重算时这条计划在那些段里照原样参与，别的计划不受影响。
     上次计算没包含它的（比如刚确认），之后不分给它。
@@ -879,7 +891,8 @@ def record_closing(plan: ReplenishmentPlanItem, actor: str, next_status: str) ->
     state = InventoryArrivalState.objects.select_for_update().filter(
         warehouse=WAREHOUSE, product_code=plan.product_code
     ).first()
-    current = describe([plan])[plan.id]["receivedQuantity"]
+    value = describe([plan])[plan.id]
+    current, outdated = value["receivedQuantity"], value["calcStatus"] in {"stale", "failed"}
     previous = active_overrides([plan.id]).get(plan.id)
     manual = previous if previous is not None and previous.kind == "set" else None
     counted = state is not None and plan.id in state.plan_ids and state.covered_through is not None
@@ -896,5 +909,6 @@ def record_closing(plan: ReplenishmentPlanItem, actor: str, next_status: str) ->
         manual_through_date=manual.through_date if manual else None,
         cancelled_quantity=int(plan.planned_quantity) - current if current is not None else 0,
         previous_received=current, next_status=next_status, actor=str(actor or "")[:320],
+        reason="当时待更新" if outdated else "",
     )
-    return current
+    return current, outdated

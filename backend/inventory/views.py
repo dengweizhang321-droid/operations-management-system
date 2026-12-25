@@ -524,6 +524,10 @@ def replenishment(request: HttpRequest) -> JsonResponse:
                 days = round(float(days), 1)
             draft_fields["expectedConsumptionDays"] = days
         def patch() -> tuple[dict[str, object], int]:
+            if body["status"] in {"completed", "cancelled"}:
+                from .arrivals import refresh_before_closing
+
+                refresh_before_closing(principal, str(body["id"]))
             plan = update_plan(
                 str(body["id"]), str(body["status"]), quantity, draft_fields or None,
                 actor_email=principal.email)

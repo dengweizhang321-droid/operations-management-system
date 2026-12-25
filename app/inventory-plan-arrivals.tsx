@@ -465,6 +465,7 @@ function entryText(entry: PlanTimelineEntry): string {
     }
   }
   if (entry.action === "group_notified" && typeof entry.detail?.groupName === "string") parts.push(entry.detail.groupName);
+  if (entry.detail?.arrivalOutdated === true) parts.push("记的时候到货数还待更新");
   if (entry.reason) parts.push(`原因：${entry.reason}`);
   return parts.join("。");
 }

@@ -335,6 +335,29 @@ class ArrivalFlowTests(TestCase):
                 self.assertEqual((record.received_quantity, record.cancelled_quantity), (7, ordered - 7))
                 transaction.set_rollback(True)
 
+    def test_a_plan_the_last_calculation_did_not_see_is_not_recorded_as_zero(self):
+        self.plan("A", -10, 5)
+        self.publish(-10, 0)
+        self.publish(-9, 5)
+        self.publish(-8, 15)
+        self.ship(-1, 1, code="OTHER")
+        arrivals.recalculate(OPERATOR, start=True)
+        self.plan("B", -9, 10)  # 货到了之后才补录的单
+        self.assertEqual((self.item("B")["calcStatus"], self.figures("B")), ("stale", (None, None)))
+        with transaction.atomic():
+            with self.sales_down():
+                arrivals.refresh_before_closing(OPERATOR, "B")
+                update_plan("B", "completed", None)
+            record = PlanArrivalOverride.objects.get(plan_id="B")
+            self.assertEqual((record.received_quantity, record.cancelled_quantity, record.reason),
+                             (None, 0, "当时待更新"))
+            self.assertTrue(plan_evidence.timeline("B")[0]["detail"]["arrivalOutdated"])
+            transaction.set_rollback(True)
+        arrivals.refresh_before_closing(OPERATOR, "B")
+        update_plan("B", "completed", None)
+        record = PlanArrivalOverride.objects.get(plan_id="B")
+        self.assertEqual((record.received_quantity, record.cancelled_quantity, record.reason), (10, 0, ""))
+
     def test_completing_without_a_calculation_records_nothing_made_up(self):
         self.plan("early", -30, 5)
         self.publish(-10, 0)
@@ -456,6 +479,23 @@ class ArrivalFlowTests(TestCase):
         self.assertEqual([item["progress"] for item in items], ["overdue", "waiting"])
         page = query_plans({"status": "overdue"})
         self.assertEqual(([item["id"] for item in page["items"]], page["pagination"]["total"]), (["late"], 1))
+
+    def test_completing_from_the_plan_page_calculates_first(self):
+        self.plan("A", -10, 5)
+        self.publish(-10, 0)
+        self.ship(-1, 1, code="OTHER")
+        self.publish(-9, 0)
+        arrivals.recalculate(OPERATOR, start=True)
+        self.plan("B", -10, 3)
+        self.publish(-8, 8)
+        body = json.dumps({"id": "B", "status": "completed"})
+        with patch("inventory.views.verify_principal", return_value=OPERATOR):
+            response = self.client.patch(
+                "/api/inventory/replenishment", body, content_type="application/json",
+                HTTP_X_TERUISI_REQUEST_ID=str(uuid.uuid4()),
+                HTTP_X_TERUISI_CONTENT_SHA256=hashlib.sha256(body.encode()).hexdigest())
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(PlanArrivalOverride.objects.get(plan_id="B").received_quantity, 3)
 
     def test_endpoint_checks_role_and_fields(self):
         self.plan("A", -10, 10)
