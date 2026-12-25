@@ -448,21 +448,28 @@ def _get_reader_json(domain: str, path: str, query_params: dict[str, str] | None
     return payload if isinstance(payload, dict) else {}
 
 
-def _load_raw_rules() -> list[dict[str, object]]:
+def _load_rules_checked() -> tuple[list[dict[str, object]], str]:
+    """(valid rules, why the list is incomplete or ""). An unreadable file or a
+    skipped entry must not read as "nothing is missing"."""
     try:
         raw = json.loads(autoimport._rules_path().read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return []
+        return [], "取数规则读取失败"
     rules = raw.get("rules") if isinstance(raw, dict) else None
     if not isinstance(rules, list):
-        return []
+        return [], "取数规则读取失败"
     validated: list[dict[str, object]] = []
     for entry in rules:
         try:
             validated.append(autoimport._validate_rule(entry))
         except Exception:
             continue
-    return validated
+    skipped = len(rules) - len(validated)
+    return validated, f"有 {skipped} 条规则无效，没有检查" if skipped else ""
+
+
+def _load_raw_rules() -> list[dict[str, object]]:
+    return _load_rules_checked()[0]
 
 
 def _store_registries() -> tuple[dict[str, dict[str, object]], dict[str, dict[str, object]], dict[str, dict[str, object]]]:
@@ -1230,8 +1237,11 @@ def _daily_check_text(
     not_due_count: int,
     stores: dict[str, dict[str, object]],
     market_categories: dict[str, str],
+    incomplete: str = "",
 ) -> str:
-    """The one message sent every day at 12:30, also when nothing is missing."""
+    """The one message sent every day at 12:30, also when nothing is missing.
+    ``incomplete`` says why the check could not be finished; then the message
+    never claims that nothing is missing."""
 
     def _names(items: list[dict[str, object]]) -> str:
         names = [_daily_item_name(i, stores, market_categories) for i in items]
@@ -1239,12 +1249,13 @@ def _daily_check_text(
         return shown if len(names) <= DAILY_TEXT_MAX_NAMES else f"{shown}等 {len(names)} 项"
 
     expected = ok_count + len(missing)
-    text = (
-        f"【每日数据检查】{target_day.month} 月 {target_day.day} 日 {beijing_now:%H:%M}。"
-        f"昨天的数据应到 {expected} 项，已到 {ok_count} 项，"
-    )
+    text = f"【每日数据检查】{target_day.month} 月 {target_day.day} 日 {beijing_now:%H:%M}。"
+    if incomplete:
+        text += f"今天的检查没能完成：{incomplete}。"
+    else:
+        text += f"昨天的数据应到 {expected} 项，已到 {ok_count} 项，"
     if missing:
-        text += f"缺 {len(missing)} 项：{_names(missing)}。"
+        text += f"{'其余规则里' if incomplete else ''}缺 {len(missing)} 项：{_names(missing)}。"
         # Only a retry the queue really holds is announced, with its real time.
         retrying = [i for i in missing if i.get("retryAt")]
         times = sorted({str(i["retryAt"]) for i in retrying})
@@ -1253,7 +1264,7 @@ def _daily_check_text(
         else:
             for at in times:
                 text += f"系统 {at} 会再取一次：{_names([i for i in retrying if i['retryAt'] == at])}。"
-    else:
+    elif not incomplete:
         text += "没有缺的。"
     if corrected:
         text += "之前报缺的数据已经补齐。"
@@ -1445,7 +1456,7 @@ def run_daily_gap_reconcile(
     beijing_now = _as_beijing_now(now)
     target_day = _as_date(check_date, now=beijing_now)
     data_day = target_day - timedelta(days=1)
-    rules = _load_raw_rules()
+    rules, rule_problem = _load_rules_checked()
     paused_trial_rules = autoimport.load_paused_trial_rules(target_day)
     jd_stores, tmall_stores, selfop_accounts = _store_registries()
     market_categories = _market_category_names()
@@ -1600,6 +1611,9 @@ def run_daily_gap_reconcile(
                     "reason": "promotionStatus=not_applicable",
                 })
 
+    # Nothing expected at all means the check saw nothing, not that all data arrived.
+    incomplete = rule_problem or ("" if ok_items or missing_items else "没有一项应到的数据")
+
     actionable_gaps = [*missing_items, *not_published_items]
     gap_digest = _gap_fingerprint(actionable_gaps)
 
@@ -1610,7 +1624,12 @@ def run_daily_gap_reconcile(
         state = _read_state_file(state_path)
         prev_entry = state["days"].get(day_key) or {}
         previous_digest = prev_entry.get("gap_digest") if isinstance(prev_entry.get("gap_digest"), str) else None
-        if not actionable_gaps and previous_digest in {None, ZERO_FP}:
+        if incomplete:
+            # An unfinished check is never recorded as a result that was reported.
+            should_notify = False
+            deduplicated = False
+            status = "check_incomplete"
+        elif not actionable_gaps and previous_digest in {None, ZERO_FP}:
             should_notify = False
             deduplicated = False
             status = "ok_no_gap"
@@ -1662,6 +1681,8 @@ def run_daily_gap_reconcile(
         max_bytes=alert_digest.DEFAULT_MAX_BYTES,
         overflow_hint="（另有 {omitted} 条已折叠，请查看任务队列运行记录）",
     )
+    if incomplete:
+        digest_text = f"【12:30 自动导入日对账】检查日 {day_key}：今天的检查没能完成：{incomplete}。"
 
     return {
         "date": day_key,
@@ -1698,6 +1719,7 @@ def run_daily_gap_reconcile(
             not_due_count=len(not_due_items),
             stores={**selfop_accounts, **tmall_stores, **jd_stores},
             market_categories=market_categories,
+            incomplete=incomplete,
         ),
     }
 
