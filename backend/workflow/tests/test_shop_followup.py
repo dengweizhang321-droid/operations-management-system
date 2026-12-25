@@ -124,6 +124,24 @@ class RuleTests(SimpleTestCase):
         self.assertEqual((result["state"], result["previousStart"], result["previousEnd"], result["met"]),
                          ("done", "2027-02-22", "2027-02-28", True))
 
+    def test_two_quiet_shipping_days_while_jd_still_sells_are_missing_not_a_drop(self):
+        day = date(2026, 8, 19)
+
+        def yoy(jd, quiet=2):
+            facts = make_facts(day + timedelta(days=1), jd=jd, erp=lambda d: 0 if (day - d).days < quiet else 1_000_000)
+            return rules.window("sales_yoy", rules.sales_series(facts), day, 20)
+
+        renamed = yoy(flat)
+        self.assertEqual((renamed["state"], renamed["met"]), ("missing", False))
+        self.assertEqual(renamed["missing"], ["吉客云近几天没有这家店的发货，请核对店名"])
+        self.assertEqual(yoy(flat, quiet=1)["state"], "done")
+        # 订单少的店：京东近 3 天里有一天确实没成交，空两天发货照常比。
+        self.assertEqual(yoy(lambda d: 0 if (day - d).days == 2 else 1_000_000)["state"], "done")
+        # 京东的数没到时分不清，不判断。
+        unsure = make_facts(day + timedelta(days=1), erp=lambda d: 0 if (day - d).days < 2 else 1_000_000)
+        unsure["netshop"] = None
+        self.assertEqual(rules.window("sales_yoy", rules.sales_series(unsure), day, 20)["state"], "missing")
+
     def test_four_shops_resolve_with_distinct_names(self):
         shops = shop_followup_config.load()["shops"]
         self.assertEqual([shop["storeKey"] for shop in shops],
@@ -209,6 +227,30 @@ class RuleTests(SimpleTestCase):
         no_promotion = [cause("visitors", "访客", "持平"), cause("conversion", "转化率", "持平"),
                         cause("promotion", "推广花费", "", state="missing")]
         self.assertEqual(text.summary_text("sales_mom", no_promotion), "访客、转化率都没有明显变化，请看商品明细。")
+
+    def test_summary_names_new_ad_spend_and_a_falling_basket(self):
+        day = date(2026, 8, 19)
+
+        def built(spend_before=10_000, cheaper=1, visitors_now=1000):
+            facts = make_facts(day + timedelta(days=1))
+            for row in facts["netshop"]["overview"]:
+                if (day - date.fromisoformat(row["date"])).days < 7:  # 成交人数不变、金额少了就是客单价跌。
+                    row["amountCents"], row["visitors"] = row["amountCents"] // cheaper, visitors_now
+            for row in facts["netshop"]["promotion"]:
+                if (day - date.fromisoformat(row["date"])).days >= 7:
+                    row["spendCents"] = spend_before
+            return rules.build_causes("sales_mom", facts, day, {})
+
+        self.assertEqual(text.summary_text("sales_mom", built(spend_before=0)),
+                         "推广花费前 7 天是 0，近 7 天 700 元；访客、转化率、客单价都没有明显变化，请看商品明细。")
+        self.assertEqual(text.summary_text("sales_mom", built(spend_before=0, visitors_now=700)),
+                         "变化最大的是转化率，升 43%；其次是访客，降 30%，先看流量入口；"
+                         "推广花费前 7 天是 0，近 7 天 700 元。")
+        causes = built(cheaper=2)
+        self.assertEqual(text.summary_text("sales_mom", causes), "变化最大的是客单价，降 50%，先看卖了哪些低价货。")
+        self.assertIn("客单价降 50%", text._short_causes(causes))
+        self.assertIn("推广花费从 0 到 700 元", text._short_causes(built(spend_before=0)))
+        self.assertNotIn("客单价", text._short_causes(built()))
 
 
 class FlowTests(TestCase):
@@ -401,6 +443,16 @@ class FlowTests(TestCase):
         row = ShopFollowupCheck.objects.get(run_date=day)
         self.assertEqual((row.complete, row.result["stock_out"]["coverage"]["matchedSkuCount"]), (True, 1))
 
+    def test_a_renamed_erp_shop_is_reported_for_checking_and_opens_nothing(self):
+        day = date(2026, 8, 20)
+        renamed = lambda d: 0 if (day - d).days <= 2 else 1_000_000
+        _run, noon = self.run_check(day, erp=renamed)
+        self.assertEqual((noon["noticeCount"], ShopFollowupIssue.objects.count()), (0, 0))
+        _run, evening = self.run_check(day, hour=18, erp=renamed)
+        self.assertIn("吉客云近几天没有这家店的发货，请核对店名", evening["text"])
+        self.assertNotIn("少卖", evening["text"])
+        self.assertEqual(ShopFollowupIssue.objects.count(), 0)
+
     def test_an_unjudgeable_item_is_announced_once(self):
         start = date(2026, 8, 20)
         texts = [self.stock_check(start + timedelta(days=offset), hour, **self.NO_LEAD)["text"]
@@ -412,6 +464,16 @@ class FlowTests(TestCase):
         row = service.overview(STORE, "open", 1, 20)["today"]["rows"][2]
         self.assertIn("1 个货品判断不了，请到广东仓监控补资料：A（没填生产周期）", row["text"])
         self.assertEqual(row["tag"]["label"], "部分判断不了")
+
+    def test_a_different_reason_is_announced_again_but_the_same_one_is_not(self):
+        start = date(2026, 8, 20)
+        no_stock_number = {"availableQuantity": None}
+        steps = [no_stock_number, self.NO_LEAD, no_stock_number, self.NO_LEAD]
+        texts = [self.stock_check(start + timedelta(days=offset), 18, **item)["text"]
+                 for offset, item in enumerate(steps)]
+        self.assertIn("没有可用库存数，判断不了缺不缺货", texts[0])
+        self.assertIn("没填生产周期，判断不了紧不紧急", texts[1])
+        self.assertEqual(texts[2:], ["", ""])
 
     def test_unsent_unknown_notice_is_sent_again_and_other_missing_is_still_reported(self):
         def evening(day, sources_sales=True):
@@ -545,17 +607,23 @@ class ZeroSalesTests(TestCase):
     def test_a_jd_day_without_orders_is_zero_only_when_product_data_agrees(self):
         _batch("overview", "jd_shop_overview", "trade_overview", "店")
         _batch("sku", "jd_sku_daily", "sku_daily", "店")
-        for day in ("2026-08-17", "2026-08-18", "2026-08-19"):
-            _row(f"o{day}", "overview", "jd_shop_overview", "trade_overview", "店", business_date=day,
+        column, gone = {"成交金额": None}, {"成交额": None}
+        # 8-20 概况那份没有这一列，8-21 商品那份没有（接口改字段名时只有它认得出），8-22 两份都没有。
+        overviews = {"2026-08-17": column, "2026-08-18": column, "2026-08-19": column,
+                     "2026-08-20": gone, "2026-08-21": column, "2026-08-22": gone}
+        for day, raw in overviews.items():
+            _row(f"o{day}", "overview", "jd_shop_overview", "trade_overview", "店", business_date=day, raw_json=raw,
                  metrics_json={"visitors": 30, "transactionAmountCents": None, "transactionCustomers": None})
-        _row("none", "sku", "jd_sku_daily", "sku_daily", "店", business_date="2026-08-17", sku_id="1",
-             transaction_amount_cents=0)
-        _row("sold", "sku", "jd_sku_daily", "sku_daily", "店", business_date="2026-08-18", sku_id="1",
-             transaction_amount_cents=9000)
-        days = {row["date"]: row for row in netshop_facts._overview("店", "2026-08-17", "2026-08-19")}
+        for day, amount, raw in (("2026-08-17", 0, column), ("2026-08-18", 9000, column), ("2026-08-20", 0, column),
+                                 ("2026-08-21", 0, gone), ("2026-08-22", 0, gone)):
+            _row(f"s{day}", "sku", "jd_sku_daily", "sku_daily", "店", business_date=day, sku_id="1",
+                 transaction_amount_cents=amount, raw_json=raw)
+        days = {row["date"]: row for row in netshop_facts._overview("店", "2026-08-17", "2026-08-22")}
         self.assertEqual((days["2026-08-17"]["amountCents"], days["2026-08-17"]["buyers"]), (0, 0))
         self.assertIsNone(days["2026-08-18"]["amountCents"])  # 商品有成交、概况没有：对不上。
         self.assertIsNone(days["2026-08-19"]["amountCents"])  # 商品日数据还没到。
+        for day in ("2026-08-20", "2026-08-21", "2026-08-22"):  # 有一份认不出“成交金额”列，就不能记 0。
+            self.assertIsNone(days[day]["amountCents"], day)
 
     def test_a_shop_day_without_shipments_is_zero_and_a_wrong_name_is_not(self):
         SalesImportBatch.objects.create(
@@ -643,6 +711,21 @@ class FourShopTests(TestCase):
         self.assertIn("没有新情况：志高商用设备旗舰店、志高商用洗碗机旗舰店", result["text"])
         self.assertEqual(ShopFollowupNotice.objects.count(), 2)
         self.assertFalse(ShopFollowupIssue.objects.filter(notified_at__isnull=True).exists())
+        # SKU 数和成交额是两家加起来的，不是只写第一家的。
+        one = ShopFollowupIssue.objects.get(store_key=STORE).evidence
+        other = ShopFollowupIssue.objects.get(store_key=SHOPS[1]).evidence
+        total = rules.money(one["amount30Cents"] + other["amount30Cents"])
+        line = f"2 家合计涉及 {one['skuCount'] + other['skuCount']} 个 SKU，近 30 天成交 {total}"
+        self.assertIn(line, result["text"])
+        self.assertEqual(result["text"].count("近 30 天成交"), 1)
+
+    def test_the_seventh_day_reminder_of_a_shared_item_also_adds_up(self):
+        sources = four_shops(self.DAY, {STORE: ["ZG-SAME"], SHOPS[1]: ["ZG-SAME"]})
+        self.run_four(sources)
+        later = self.DAY + timedelta(days=6)
+        result = self.run_four(four_shops(later, {STORE: ["ZG-SAME"], SHOPS[1]: ["ZG-SAME"]}), day=later)
+        self.assertIn("已经第 7 天", result["text"])
+        self.assertIn("2 家合计涉及", result["text"])
 
     def test_one_failing_shop_does_not_take_the_others_down_and_is_named(self):
         bad, name = SHOPS[1], NAMES[1]

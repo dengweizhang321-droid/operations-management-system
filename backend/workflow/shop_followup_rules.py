@@ -71,6 +71,18 @@ def _digest(rows: list[dict]) -> str:
     return hashlib.sha256(text.encode()).hexdigest()[:16]
 
 
+def _erp_went_quiet(data: dict, day: date) -> bool:
+    """吉客云连续 2 天是 0、京东又没有记录说那几天也没生意：多半是吉客云改了店名或渠道名。
+
+    要求京东近 3 天里有一天明确记 0 才当真没卖（订单少的店发货会空两天）；京东的数没到时
+    分不清，也按缺数。
+    """
+    if any(data["erp"][item]["amountCents"] for item in _days(day, 2)):
+        return False
+    jd = data.get("jd") or {}
+    return not any((jd.get(item) or {}).get("amountCents") == 0 for item in _days(day, 3))
+
+
 def window(kind: str, data: dict, day: date, drop_percent: int) -> dict:
     """``state``: done / missing / not_comparable. ``met`` is only meaningful when done."""
     if kind == "sales_mom":
@@ -94,6 +106,8 @@ def window(kind: str, data: dict, day: date, drop_percent: int) -> dict:
         latest = max(current_source, default=None)
         return {**base, "latestDate": latest.isoformat() if latest else None,
                 "missing": [f"{label}缺 {_day_list(missing)}"]}
+    if kind == "sales_yoy" and _erp_went_quiet(data, day):
+        return {**base, "missing": ["吉客云近几天没有这家店的发货，请核对店名"]}
     current_rows = [current_source[item] for item in current_days]
     previous_rows = [previous_source[item] for item in previous_days]
     current = sum(row["amountCents"] for row in current_rows)
@@ -244,7 +258,7 @@ def stock_window(facts: dict, check_date: date, data_date: date, tracked: set[st
             "planOrderDate": item.get("latestReplenishmentOrderDate"),
             "unknownReason": unknown_reason(item),
             "amount30Cents": sum(sku["amount30Cents"] for sku in skus),
-            "skuIds": [sku["skuId"] for sku in skus][:10],
+            "skuCount": len(skus), "skuIds": [sku["skuId"] for sku in skus][:10],
         }
     # 判断不了的和人工标健康不判断的，都不算覆盖到了。
     judged = {code for code in set(sold) & set(watched)
