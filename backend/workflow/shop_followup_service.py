@@ -665,7 +665,8 @@ def check(run_id: str, scheduled: datetime, deliveries: list, sources: dict) -> 
         complete = not failed and all(result[kind].get("state") != "missing" for kind in KIND_LABELS)
         stores.append({"storeKey": shop["storeKey"], "complete": complete, **({"failed": True} if failed else {})})
         entries.append({"shop": shop, "result": result, "items": items, "complete": complete})
-    if failures and len(failures) == len(config["shops"]):
+    # 全部出错时先记执行失败、稍后重查；当天最后一次仍全错，要在群里说出来。
+    if failures and len(failures) == len(config["shops"]) and not final:
         raise failures[0]
     message, chosen = _compose(entries, scheduled, final)
     count = 0

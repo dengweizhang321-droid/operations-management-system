@@ -9,6 +9,7 @@ from unittest.mock import patch
 from urllib.parse import urlencode, urlsplit
 from uuid import uuid4
 
+from django.db import transaction
 from django.db.models import F
 from django.test import SimpleTestCase, TestCase
 from django.utils import timezone
@@ -861,6 +862,21 @@ class FourShopTests(TestCase):
             if target:
                 self.assertIn("检查程序出错", page["rows"][0]["text"], label)
                 self.assertFalse(ShopFollowupIssue.objects.filter(store_key=bad).exists(), label)
+
+    def test_every_shop_failing_fails_the_noon_run_and_is_said_in_the_evening(self):
+        sources = four_shops(self.DAY, {key: [] for key in SHOPS})
+        with patch("workflow.shop_followup_service._evaluate_shop", side_effect=RuntimeError("judge")):
+            # 接口那层的事务会整次回退，这里照样包一层。
+            with self.assertRaisesMessage(RuntimeError, "judge"), transaction.atomic():
+                self.run_four(sources)
+            self.assertFalse(ShopFollowupCheck.objects.exists())
+            evening = self.run_four(sources, hour=18)
+        self.assertEqual(evening["noticeCount"], 4)
+        for name in NAMES:
+            self.assertIn(f"{name}：检查出错，今天没结果", evening["text"])
+        self.assertEqual(ShopFollowupCheck.objects.count(), 4)
+        page = service.overview(STORE, "open", 1, 20)["today"]
+        self.assertIn("检查程序出错", page["rows"][0]["text"])
 
     def test_counts_add_up_across_shops(self):
         codes = {key: [f"ZG-SHOP{n}"] for n, key in enumerate(SHOPS)}
