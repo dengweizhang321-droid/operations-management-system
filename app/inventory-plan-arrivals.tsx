@@ -462,7 +462,9 @@ function EditForm({ plan, arrival, onSaved }: {
   const [picked, setPicked] = useState<string | null>(null);
   // 默认到系统算到的那天：填今天的话，当天下午到的货会被当成已经算进这个数里。
   // 但填的数比系统认到的大，多出来的多半是刚到的，按昨天记第二天会再加一次，所以换成今天。
-  const covered = arrival.coveredThrough;
+  // 上次人工填的日期更晚时接着用它：改个数，日期不能悄悄往前挪。
+  const last = arrival.override?.kind === "set" ? arrival.override.throughDate : null;
+  const covered = [arrival.coveredThrough, last].filter(Boolean).sort().pop();
   const raised = picked === null && typed && Number(quantity) > (arrival.receivedQuantity ?? 0);
   const through = picked ?? (!raised && covered && covered >= orderDayOf(plan) ? covered : shanghaiIsoToday());
   const [reason, setReason] = useState("");
