@@ -359,7 +359,7 @@ def send(report_id, body, principal):
         m.AiReportDelivery.objects.create(report_id=row.id, channel_id=channel_id, channel_digest=target_digest)
     try:
         filters = run_snapshot(row)["scope"]
-        notice = f"报告已复核：{run_snapshot(row)['pipeline']['name']}\n{filters['platform']} · {filters['shop']}\n{filters['startDate']} 至 {filters['endDate']}\n报告编号：{row.id}\n请登录运营系统 AI流水线查看与下载。"
+        notice = f"报告已复核：{run_snapshot(row)['pipeline']['name']}\n{filters['platform']} · {filters['shop']}\n{filters['startDate']} 至 {filters['endDate']}\n报告编号：{row.id}\n请登录智能管理系统 AI流水线查看与下载。"
         channels.send({"id": channel_id, "action": "send", "text": notice}, principal, expected_target_digest=target_digest)
     except Exception:
         with mutation():

@@ -118,7 +118,7 @@ def resolve_user(email_input: object) -> AppUser:
         raise AccessControlError(str(error)) from error
     user = AppUser.objects.select_related("role").filter(email=email).first()
     if user is None or user.status != "active" or user.role_id not in ROLE_CODES:
-        raise AccessControlError("当前账号未获得运营管理系统访问权限", code="access_denied", status=403)
+        raise AccessControlError("当前账号未获得智能管理系统访问权限", code="access_denied", status=403)
     user_state(user)
     return user
 

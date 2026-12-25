@@ -305,7 +305,7 @@ def _message(candidate):
             break
         rows.append(line)
         displayed += 1
-    footer = f"展示 {displayed} / {candidate['riskCount']} 条；完整风险集合及来源、阈值已绑定服务端摘要，请在运营管理系统C仓页查看全量。"
+    footer = f"展示 {displayed} / {candidate['riskCount']} 条；完整风险集合及来源、阈值已绑定服务端摘要，请在智能管理系统C仓页查看全量。"
     message = "\n".join(header + rows + [footer])
     if not displayed or len(message) > MAX_MESSAGE_CHARS:
         source._error("通知内容无法在消息上限内完整披露展示范围", "notification_message_too_large", 413)
