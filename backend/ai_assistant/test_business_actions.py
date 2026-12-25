@@ -546,10 +546,13 @@ class ChangedSinceDraftTests(BusinessDraftCase):
 
     def test_an_unreadable_value_keeps_the_draft(self):
         row = self.draft(INV, {"subAction": "sync_plan_to_dingtalk", "planIds": ["p1"]})
-        with patch.object(system_actions, "_signed_get_json",
-                          side_effect=AiError("超时", "business_target_read_failed", 503)):
-            with self.assertRaisesMessage(AiError, "暂时读不到现值"):
-                self.confirm(row)
+        for status in (409, 502, 503):  # 409 is what a read gets while stock is being imported
+            with patch.object(system_actions, "_signed_get_json",
+                              side_effect=AiError("读不到", "business_target_read_failed", status)):
+                with self.assertRaisesMessage(AiError, "本次没有执行，草稿还在") as caught:
+                    self.confirm(row)
+            # Below 500, or the page would say the action was submitted.
+            self.assertEqual(caught.exception.status, 409)
         self.assertEqual(self.confirm(row)["status"], "executed")
 
 

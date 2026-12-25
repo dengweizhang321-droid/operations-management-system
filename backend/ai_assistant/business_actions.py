@@ -870,8 +870,11 @@ def changes_since_draft(action_kind: str, payload: dict[str, Any], principal,
         _title, summary, current = describe(
             action_kind, basis["request"], principal, web=basis.get("web") is True, pins=pins)
     except AiError as error:
-        if error.status not in {400, 409}:
-            raise AiError(f"暂时读不到现值，本次没有执行，请稍后再回复确认：{error}", error.code, error.status) from error
+        # Only a rejection of the values themselves retires the draft. A busy or unreachable
+        # service (409 during an import included) keeps it; nothing has run either way.
+        if error.status != 400:
+            raise AiError(f"暂时读不到现值（可能正在导入库存），本次没有执行，草稿还在，请稍后再确认：{error}",
+                          "current_value_unreadable", 409) from error
         return str(error)
     approved = {key: value for key, value in payload.items() if key not in {"basis", "sourceConversationId"}}
     before, after = basis["summary"].split("\n"), summary.split("\n")
