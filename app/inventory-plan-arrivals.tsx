@@ -272,7 +272,7 @@ export function PlanArrivalHead({ arrivals, canManage }: { arrivals: PlanArrival
   }
   const lagging = summary?.laggingCount
     ? <span className="arrival-head-note">{summary.laggingCount} 个只算到 {monthDay(summary.coveredThrough) || "下单前"}</span> : null;
-  return <>已到 / 未到{action}{lagging}</>;
+  return <><span className="arrival-head-title">已到 / 未到</span>{action}{lagging}</>;
 }
 
 export const PLAN_ARRIVAL_CSV_HEADERS = [
