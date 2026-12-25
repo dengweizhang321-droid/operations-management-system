@@ -291,6 +291,8 @@ def run_command(name: str, args: dict[str, Any], operation: PiOperation, princip
     # Ordering on out-of-date stock takes a person: the model setting the flag is not consent.
     ignores_stale = clean_payload.get("acknowledgeStale") is True or clean_payload.get("skipFreshnessCheck") is True
     if not full_auto or ignores_stale:
+        # Read before the lock: it is the one row every AI write waits on.
+        stock_warning = action_drafts.stale_stock_warning(action_kind, clean_payload, principal)
         with mutation(principal):
             draft_res = action_drafts.create_draft(
                 {
@@ -301,6 +303,7 @@ def run_command(name: str, args: dict[str, Any], operation: PiOperation, princip
                     "sourceChannel": "web",
                 },
                 principal,
+                stock_warning=stock_warning,
             )
             item = draft_res["item"]
             audit(

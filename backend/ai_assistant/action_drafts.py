@@ -517,7 +517,16 @@ def stale_stock_warning(action_kind: str, payload: dict[str, Any], principal) ->
     return "⚠️ 本单设置了忽略过期检查（当前各仓库存数据未过期）。"
 
 
-def create_draft(body: dict[str, Any], principal) -> dict[str, Any]:
+def reads_before_saving(body: dict[str, Any]) -> bool:
+    """Creating this draft asks another service first, so no write lock may be held around it."""
+    inner = body.get("payload") if isinstance(body.get("payload"), dict) else {}
+    return (inner.get("acknowledgeStale") is True or inner.get("skipFreshnessCheck") is True
+            or body.get("sourceChannel") == "dingtalk"
+            and body.get("actionKind") in business_actions.BUSINESS_KINDS)
+
+
+def create_draft(body: dict[str, Any], principal, *, stock_warning: str | None = None) -> dict[str, Any]:
+    """A caller that holds the write lock reads ``stock_warning`` before taking it."""
     current_principal(principal, write=True)
     fields(
         body,
@@ -542,7 +551,7 @@ def create_draft(body: dict[str, Any], principal) -> dict[str, Any]:
         # DingTalk business drafts get the same line when bound to their conversation.
         summary = action_outcomes.with_warning(
             summary, action_outcomes.repeat_warning(principal.email.lower(), action_kind, clean_payload))
-    warning = stale_stock_warning(action_kind, clean_payload, principal)
+    warning = stale_stock_warning(action_kind, clean_payload, principal) if stock_warning is None else stock_warning
     if warning:
         # The person confirming must see it first.
         summary = f"{warning}\n{summary}"[:2000]

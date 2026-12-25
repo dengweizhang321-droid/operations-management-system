@@ -203,6 +203,18 @@ class FullAutoOutcomeTests(TestCase):
         self.assertEqual(AiConfirmedActionDraft.objects.get(id=result["draftId"]).status, "draft")
         self.assertIn("全程自动授权也必须由用户点击", result["message"])
 
+    def test_stock_date_is_read_before_the_write_lock(self):
+        depths = []
+
+        def read(base, path, query, principal, **kwargs):
+            depths.append(policy._mutation_depth.get())
+            return {"sync": {"inventoryAsOf": "2026-12-01", "inventoryStale": True}}
+
+        with patch.object(system_actions, "_signed_get_json", read):
+            self.run_tool(self.operation(), {"subAction": "create_single_plan", "warehouse": "w",
+                                             "productCode": "A", "plannedQuantity": 1, "acknowledgeStale": True})
+        self.assertEqual(depths, [0])
+
     def test_stale_order_draft_starts_with_the_stock_date(self):
         stale = lambda *args, **kwargs: {"sync": {"inventoryAsOf": "2026-12-01", "inventoryStale": True}}
         with patch.object(system_actions, "_signed_get_json", stale):
