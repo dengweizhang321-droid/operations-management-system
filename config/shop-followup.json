@@ -33,6 +33,24 @@
       "erpShopName": "志高商用洗碗机旗舰店（志高炊之王）",
       "erpChannel": "京东-志高商用洗碗机旗舰店（志高炊之王）",
       "listOnly": ["sales_mom"]
+    },
+    {
+      "storeKey": "tmall-yiyong",
+      "enabled": false,
+      "erpShopName": "志高亿用专卖店",
+      "erpChannel": "天猫-志高亿用专卖店"
+    },
+    {
+      "storeKey": "tmall-lili",
+      "enabled": false,
+      "erpShopName": "志高丽力专卖店",
+      "erpChannel": "天猫-志高丽力专卖店"
+    },
+    {
+      "storeKey": "tmall-cuizhiwang",
+      "enabled": false,
+      "erpShopName": "志高炊之王专卖店",
+      "erpChannel": "天猫-志高炊之王专卖店"
     }
   ],
   "calendar": {

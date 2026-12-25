@@ -1,7 +1,8 @@
 """单店异常跟进的配置与日期表（人工维护的 ``config/shop-followup.json``）。
 
 纯文件读取，不访问数据库，AI 定时执行进程与运营事务进程共用。店铺名称与平台以
-``config/jd-store-accounts.json`` 的 ``storeKey`` 为准，本配置只补吉客云侧名称。
+``config/jd-store-accounts.json``、``config/tmall-store-accounts.json`` 的 ``storeKey`` 为准，
+本配置只补吉客云侧名称。
 """
 from __future__ import annotations
 
@@ -11,6 +12,7 @@ from pathlib import Path
 
 CONFIG_DIR = Path(__file__).resolve().parents[2] / "config"
 KINDS = {"sales_mom", "sales_yoy", "stock_out"}
+ACCOUNT_FILES = ("jd-store-accounts.json", "tmall-store-accounts.json")
 
 
 class FollowupConfigError(ValueError):
@@ -27,17 +29,30 @@ def _read(name: str) -> dict:
     return value
 
 
+def _accounts() -> dict:
+    accounts: dict = {}
+    for name in ACCOUNT_FILES:
+        for row in _read(name).get("stores") or []:
+            key = row.get("storeKey")
+            if key in accounts:
+                raise FollowupConfigError(f"店铺 {key} 在账号文件里出现了两次")
+            accounts[key] = row
+    return accounts
+
+
 def load() -> dict:
     """Return {"rules", "shops", "calendar"} with each shop resolved to its platform identity."""
     config = _read("shop-followup.json")
-    accounts = {row.get("storeKey"): row for row in _read("jd-store-accounts.json").get("stores") or []}
+    accounts = _accounts()
     shops = []
     for item in config.get("shops") or []:
         if not item.get("enabled"):
             continue
         account = accounts.get(item.get("storeKey"))
         if not account or not account.get("shopName") or not account.get("platform"):
-            raise FollowupConfigError(f"店铺 {item.get('storeKey')} 不在 jd-store-accounts.json")
+            raise FollowupConfigError(f"店铺 {item.get('storeKey')} 不在店铺账号文件里")
+        if account.get("enabled") is False:  # 不静默跳过：两边配置对不上要让人看见。
+            raise FollowupConfigError(f"店铺 {item.get('storeKey')} 在账号文件里已停用，不能在这里打开")
         if not item.get("erpShopName") or not item.get("erpChannel"):
             raise FollowupConfigError(f"店铺 {item.get('storeKey')} 缺少吉客云店名或渠道名")
         list_only = item.get("listOnly") or []

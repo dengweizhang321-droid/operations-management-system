@@ -151,6 +151,47 @@ class RuleTests(SimpleTestCase):
         self.assertEqual([shop["hasPromotion"] for shop in shops], [True, False, True, False])
         self.assertEqual([shop["listOnly"] for shop in shops], [[], [], [], ["sales_mom"]])
 
+    def test_tmall_shops_are_off_by_default_and_bad_config_is_refused(self):
+        read = shop_followup_config._read
+
+        def with_files(change):
+            def fake(name):
+                value = read(name)
+                change(name, value)
+                return value
+            return patch("workflow.shop_followup_config._read", fake)
+
+        keys = ["tmall-yiyong", "tmall-lili", "tmall-cuizhiwang"]
+
+        def enable(name, value):
+            if name == "shop-followup.json":
+                for item in value["shops"]:
+                    item["enabled"] = True
+
+        with with_files(enable):
+            tmall = [shop for shop in shop_followup_config.load()["shops"] if shop["platform"] == "天猫"]
+        self.assertEqual([shop["storeKey"] for shop in tmall], keys)
+        self.assertEqual([shop["shopName"] for shop in tmall],
+                         ["天猫-志高亿用专卖店", "天猫-志高丽力专卖店", "天猫-志高炊之王专卖店"])
+        self.assertTrue(all(shop["hasPromotion"] and not shop["listOnly"] for shop in tmall))
+
+        def disabled_account(name, value):
+            enable(name, value)
+            if name == "tmall-store-accounts.json":
+                next(row for row in value["stores"] if row["storeKey"] == "tmall-lili")["enabled"] = False
+
+        with with_files(disabled_account):
+            with self.assertRaisesMessage(shop_followup_config.FollowupConfigError, "tmall-lili 在账号文件里已停用"):
+                shop_followup_config.load()
+
+        def twice(name, value):
+            if name == "tmall-store-accounts.json":
+                value["stores"].append({"storeKey": STORE, "platform": "天猫", "shopName": "天猫-重名"})
+
+        with with_files(twice):
+            with self.assertRaisesMessage(shop_followup_config.FollowupConfigError, "出现了两次"):
+                shop_followup_config.load()
+
     def test_new_year_fallback_blocks_only_the_week_on_week_comparison(self):
         calendar = shop_followup_config.load()["calendar"]
         for day, blocked in ((date(2026, 12, 31), False), (date(2027, 1, 1), True), (date(2027, 1, 7), True),
