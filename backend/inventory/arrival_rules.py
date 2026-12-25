@@ -260,36 +260,45 @@ def _allocate_once(
         if exact:
             exact_segments.add(index)
         left = left_by_segment[index]
-        for number in covering:
-            for position, entry in enumerate(ledger.blocks[number].entries):
-                plan = by_id.get(entry.plan_id)
-                if plan is None or not started(plan, segment):
-                    continue
-                room = plan.planned - manual[plan.id] - estimated[plan.id]
-                if plan.status != "confirmed":
-                    room = min(room, plan.closed_received - manual[plan.id] - estimated[plan.id])
-                quantity = min(claims[number][position], left, room)
-                if exact:
-                    counted = 0
-                    if entry.source == "manual" and plan.override is not None:
-                        counted = quantity = min(quantity, int(plan.override.received or 0) - manual[plan.id])
-                else:
-                    confirmed, extra = _capacity(plan, segment, manual[plan.id], estimated[plan.id])
-                    quantity = min(quantity, confirmed + extra)
-                    counted = min(quantity, confirmed)
-                if quantity <= 0:
-                    continue
-                claims[number][position] -= quantity
-                left -= quantity
-                if counted:
-                    manual[plan.id] += counted
-                    allocations.append(Allocation(plan.id, index, "manual", counted, "manual", False))
-                if quantity > counted:
-                    estimated[plan.id] += quantity - counted
-                    doubts = entry.doubts if entry.source == "estimated" else ""
-                    basis = entry.basis if entry.source == "estimated" else "order"
-                    allocations.append(Allocation(
-                        plan.id, index, "estimated", quantity - counted, basis, bool(doubts), doubts))
+        # 认到的件数变少、不够照原样放时：先给已结束的，再给人工数，最后才是系统分的。不能看计划编号的先后。
+        claimed = sorted(
+            (
+                (number, position, entry, by_id[entry.plan_id])
+                for number in covering for position, entry in enumerate(ledger.blocks[number].entries)
+                if entry.plan_id in by_id
+            ),
+            key=lambda item: (
+                item[3].status == "confirmed", item[2].source != "manual",
+                item[3].order_date, item[3].created_at, item[0], item[1]),
+        )
+        for number, position, entry, plan in claimed:
+            if not started(plan, segment):
+                continue
+            room = plan.planned - manual[plan.id] - estimated[plan.id]
+            if plan.status != "confirmed":
+                room = min(room, plan.closed_received - manual[plan.id] - estimated[plan.id])
+            quantity = min(claims[number][position], left, room)
+            if exact:
+                counted = 0
+                if entry.source == "manual" and plan.override is not None:
+                    counted = quantity = min(quantity, int(plan.override.received or 0) - manual[plan.id])
+            else:
+                confirmed, extra = _capacity(plan, segment, manual[plan.id], estimated[plan.id])
+                quantity = min(quantity, confirmed + extra)
+                counted = min(quantity, confirmed)
+            if quantity <= 0:
+                continue
+            claims[number][position] -= quantity
+            left -= quantity
+            if counted:
+                manual[plan.id] += counted
+                allocations.append(Allocation(plan.id, index, "manual", counted, "manual", False))
+            if quantity > counted:
+                estimated[plan.id] += quantity - counted
+                doubts = entry.doubts if entry.source == "estimated" else ""
+                basis = entry.basis if entry.source == "estimated" else "order"
+                allocations.append(Allocation(
+                    plan.id, index, "estimated", quantity - counted, basis, bool(doubts), doubts))
         left_by_segment[index] = left
 
     for index in order:

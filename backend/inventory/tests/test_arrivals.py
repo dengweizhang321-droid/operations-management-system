@@ -27,6 +27,7 @@ from inventory.revisions import revision_value
 from inventory.tests.test_imports import stock_payload, stock_row
 from inventory.warehouse_mapping import classify_warehouse
 from sales.auth import Principal
+from sales.models import SalesOrderLine
 from sales.tests.factories import make_line
 
 
@@ -712,6 +713,23 @@ class ArrivalFlowTests(TestCase):
             fresh = regional_read(OPERATOR, "overview", {"planStatus": "overdue"}, "detail", lambda: {"plans": [1]})
             cached = regional_read(OPERATOR, "overview", {"planStatus": None}, "detail", lambda: {"plans": [1]})
         self.assertEqual((fresh["plans"], cached["plans"], cache.call_count), ([1], [], 1))
+
+    def test_when_history_shrinks_the_finished_plan_is_served_first_whatever_the_ids(self):
+        # 认到 12 件，编号靠后的那条已完成（10 件），靠前的还开着（2 件）；重导销售后只认到 9 件。
+        self.plan("z", -12, 10)
+        self.plan("a", -11, 10)
+        self.publish(-12, 0)
+        self.publish(-10, 0)
+        self.publish(-9, 9)
+        self.ship(-10, 3)
+        self.ship(-1, 1, code="OTHER")
+        arrivals.recalculate(OPERATOR, start=True)
+        update_plan("z", "completed", None)
+        self.assertEqual((self.figures("z"), self.figures("a")), ((10, 0), (2, 8)))
+        SalesOrderLine.objects.filter(product_code="P").delete()
+        arrivals.recalculate(OPERATOR)
+        self.assertEqual(self.figures("a"), (0, 10))
+        self.assertEqual(sum(PlanArrivalAllocation.objects.values_list("quantity", flat=True)), 9)
 
     def test_endpoint_checks_role_and_fields(self):
         self.plan("A", -10, 10)
