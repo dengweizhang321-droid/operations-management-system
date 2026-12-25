@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useState } from "react";
 import { fetchBoundedJson } from "@/lib/ai/bounded-fetch";
+import { ACTION_CONFIRM_TIMEOUT_MS, confirmFailureText } from "@/lib/ai/draft-confirm";
 
 type ProjectFile = {
   id: string;
@@ -267,17 +268,29 @@ export default function AiProjectsPanel({
     setBusy(true);
     setError("");
     setNotice("");
+    let status: number | null = null;
+    let data: unknown = null;
     try {
-      await jsonApi("/api/ai/action-drafts", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ action: "confirm", id: draft.id, expectedDigest: draft.payloadDigest }),
+      const result = await fetchBoundedJson({
+        url: "/api/ai/action-drafts",
+        init: {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ action: "confirm", id: draft.id, expectedDigest: draft.payloadDigest }),
+        },
+        timeoutMs: ACTION_CONFIRM_TIMEOUT_MS,
+        maxBytes: 4 * 1024 * 1024,
       });
-      setNotice(`已确认并生成审计回执：「${draft.title}」。`);
+      status = result.response.status;
+      data = result.data;
+    } catch {
+      /* Timed out or disconnected after sending: the action may still be running. */
+    }
+    try {
       await loadAll();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
     } finally {
+      if (status !== null && status >= 200 && status < 300) setNotice(`已确认并生成审计回执：「${draft.title}」。`);
+      else setError(`「${draft.title}」：${confirmFailureText(status, data, (draft as { confirmCode?: string }).confirmCode)}`);
       setBusy(false);
     }
   };

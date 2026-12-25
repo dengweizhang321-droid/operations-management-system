@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
 import { fetchBoundedJson } from "@/lib/ai/bounded-fetch";
+import { ACTION_CONFIRM_TIMEOUT_MS, confirmFailureText } from "@/lib/ai/draft-confirm";
 import { AiBrowserActionCard, AiBrowserActionResult, BROWSER_ACTION_KIND, BROWSER_CONTINUE_HINT, BROWSER_CONTINUE_WAITING, browserCardPhase, browserConfirmOutcome, cleanLine, readBrowserAction, type BrowserContinueHandler, type BrowserOutcome } from "./ai-browser-action-card";
 
 type PendingDraft = {
@@ -159,8 +160,10 @@ export function AiPendingDraftsBar({ enabled, continueRef }: { enabled: boolean;
     setBusyId(draft.id);
     setError("");
     setNotice("");
+    let status: number | null = null;
+    let data: unknown = null;
     try {
-      const { response, data } = await fetchBoundedJson({
+      const result = await fetchBoundedJson({
         url: "/api/ai/action-drafts",
         init: {
           method: "POST",
@@ -171,24 +174,18 @@ export function AiPendingDraftsBar({ enabled, continueRef }: { enabled: boolean;
             expectedDigest: draft.payloadDigest,
           }),
         },
-        timeoutMs: 30_000,
+        timeoutMs: ACTION_CONFIRM_TIMEOUT_MS,
         maxBytes: 2 * 1024 * 1024,
       });
-      if (!response.ok) {
-        const msg =
-          data && typeof data === "object" && "error" in data
-            ? String((data as { error?: unknown }).error)
-            : "确认执行失败";
-        throw new Error(msg);
-      }
-      setNotice(`已确认并执行：「${draft.title}」`);
-      await refresh();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-      await refresh();
-    } finally {
-      setBusyId("");
+      status = result.response.status;
+      data = result.data;
+    } catch {
+      /* Timed out or disconnected after sending: the action may still be running. */
     }
+    if (status !== null && status >= 200 && status < 300) setNotice(`已确认并执行：「${draft.title}」`);
+    else setError(`「${draft.title}」：${confirmFailureText(status, data, draft.confirmCode)}`);
+    await refresh();
+    setBusyId("");
   };
 
   const rejectDraft = async (draft: PendingDraft) => {
