@@ -149,3 +149,11 @@ class FullAutoOutcomeTests(TestCase):
             }, operation, self.admin, "r3")
             self.assertEqual(write.call_count, 1)
         self.assertFalse(other["ok"])
+
+    def test_ignoring_stale_stock_always_needs_a_person(self):
+        with patch.object(action_drafts, "dispatch_action_payload") as write:
+            result = self.run_tool(self.operation(), acknowledgeStale=True)
+            write.assert_not_called()
+        self.assertEqual(result["mode"], "draft_confirmation_required")
+        self.assertEqual(AiConfirmedActionDraft.objects.get(id=result["draftId"]).status, "draft")
+        self.assertIn("全程自动授权也必须由用户点击", result["message"])

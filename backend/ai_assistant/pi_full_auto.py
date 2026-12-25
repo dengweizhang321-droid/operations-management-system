@@ -288,7 +288,9 @@ def run_command(name: str, args: dict[str, Any], operation: PiOperation, princip
     owner_email = principal.email.lower()
     started = timezone.now()
 
-    if not full_auto:
+    # Ordering on out-of-date stock takes a person: the model setting the flag is not consent.
+    ignores_stale = clean_payload.get("acknowledgeStale") is True or clean_payload.get("skipFreshnessCheck") is True
+    if not full_auto or ignores_stale:
         with mutation(principal):
             draft_res = action_drafts.create_draft(
                 {
@@ -313,6 +315,11 @@ def run_command(name: str, args: dict[str, Any], operation: PiOperation, princip
                 surface="pi_business",
             )
         confirm_code = item.get("confirmCode") or ""
+        next_step = (
+            "本单要求忽略库存过期检查，全程自动授权也必须由用户点击【确认执行】。请把过期情况告诉用户。"
+            if ignores_stale else
+            "请告知用户在对话上方点击【确认执行】，或在底栏切换为【全程自动授权】以在本会话内免确认直通执行。"
+        )
         return {
             "ok": True,
             "mode": "draft_confirmation_required",
@@ -321,11 +328,8 @@ def run_command(name: str, args: dict[str, Any], operation: PiOperation, princip
             "confirmCode": confirm_code,
             "actionKind": action_kind,
             "title": title,
-            "summary": summary,
-            "message": (
-                f"已生成待确认动作草稿（确认码 {confirm_code}，15 分钟内有效，尚未直接落库）。"
-                "请告知用户在对话上方点击【确认执行】，或在底栏切换为【全程自动授权】以在本会话内免确认直通执行。"
-            ),
+            "summary": item.get("summary") or summary,
+            "message": f"已生成待确认动作草稿（确认码 {confirm_code}，15 分钟内有效，尚未直接落库）。{next_step}",
         }
 
     # Full-auto path: Phase 1 (inside mutation) — idempotency check + reserve confirmed ledger row
@@ -381,23 +385,6 @@ def run_command(name: str, args: dict[str, Any], operation: PiOperation, princip
                     "code": action_outcomes.RESULT_UNKNOWN_CODE,
                     "message": "相同动作正在执行或结果还不确定，本次没有执行。请先到系统里核对；"
                     "确需再做一次，请关闭全程授权后用确认卡执行。" + unfinished.error_message,
-                },
-            }
-        # Within one user message nobody can have read the stale warning and agreed to it.
-        if clean_payload.get("acknowledgeStale") is True and AiConfirmedActionDraft.objects.filter(
-            owner_email=owner_email,
-            status="failed",
-            error_message__contains="库存快照已过期",
-            receipt_json__contains=f'"operationId":"{operation.id}"',
-        ).exists():
-            return {
-                "ok": False,
-                "mode": "full_auto",
-                "autoExecuted": False,
-                "actionKind": action_kind,
-                "error": {
-                    "code": "stale_needs_user",
-                    "message": "库存快照已过期，本轮已停下。请把过期情况告诉用户，用户在下一条消息明确要求继续后才能按过期库存建单。",
                 },
             }
         confirm_code = action_drafts._generate_confirm_code(owner_email)
