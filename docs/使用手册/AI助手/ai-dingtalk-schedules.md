@@ -73,6 +73,32 @@ Stream 恢复与定时投递相互隔离：接收器进程存活期间，即使�
 - 试跑看页面上的“有用/没用”：四家合计标过 5 条以上、有用占七成及以上算通过；7 天里标过的不满 5 条不下结论，继续跑到满 5 条，最晚到 2027-01-22（数据日 01-23 起进春节段，环比同比不开问题）。数字对不上、同一条重复发、没发出却显示“已发”、某天两次都没跑、一家店出错带倒别的店，任何一条出现先修。
 - 回测：`python backend/manage.py shop_followup_backtest --input <逐日金额.json>`，不连数据库，输入格式见命令文件开头。
 
+**停用**：在定时任务页停用那两条任务即可，代码不用动。跟进记录和页签保留，不再检查、不再发消息。
+
+**回退代码**（上线后要把这个功能撤下来时用）：**不要把代码整个退回旧版本。** 迁移 `workflow 0011` 给运营事务写角色授了三张新表的权限，旧代码不认这三张表，写服务就绪检查不通过；按现行发布和启动脚本，这会让启动在拉起网页前端之前报错，整个网页打不开。旧的调度代码还会把已建好的跟进任务当成 AI 问数任务，让模型写一段发到群里。
+
+正确做法是用备用分支 `codex/lean-step3-rollback`，不改数据库、不删任何数据：
+
+1. 取得用户授权。
+2. 把该分支最后那个“停用单店异常跟进”提交放到当时的 `main` 上（`git cherry-pick`；后来改过同一批文件的要处理冲突并重新检查）。
+3. 按正常流程发布。页签和接口撤下；已建的任务保留，每次只记“已停用”（页面显示 `错误码：shop_followup_disabled`），不发送。随后在页面停用这两条任务。
+
+重新启用：撤销那个停用提交（`git revert`）再发布，原来的记录接着用。
+
+**应急**（已经误退成旧代码、网页打不开时）：由有线上数据库授权的人执行下面这句收回权限，再重新启动。数据不删。
+
+```sql
+REVOKE ALL ON public.workflow_shop_followup_checks, public.workflow_shop_followup_issues, public.workflow_shop_followup_notices FROM teruisi_workflow_writer;
+```
+
+以后重新上这个功能前必须授回，否则写服务又会不就绪：
+
+```sql
+GRANT SELECT, INSERT, UPDATE ON public.workflow_shop_followup_checks, public.workflow_shop_followup_issues, public.workflow_shop_followup_notices TO teruisi_workflow_writer;
+```
+
+应急状态下旧调度代码仍会对跟进任务调模型，先停用那两条任务。
+
 ## 采用门禁
 
 正式上线前须在隔离 PostgreSQL 镜像验证 `0010`、真实 writer/reader 最小权限、备份独立恢复、运行接收器单例、中断恢复、跨账号/跨群拒绝和失效绑定；确认已合入最新 main 后再按受控发布流程进行 Django/Worker 版本采用与网页验收。不能以 SQLite 测试或保存配置代替真实平台投递验收。新任务默认停用，发布验收不创建任务或发送真实钉钉消息。
