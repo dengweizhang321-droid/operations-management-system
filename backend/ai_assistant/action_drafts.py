@@ -171,6 +171,9 @@ def draft_record(row: AiConfirmedActionDraft) -> dict[str, Any]:
         payload = json.loads(row.payload_json or "{}")
     except ValueError:
         payload = {}
+    if row.action_kind in business_actions.BUSINESS_KINDS and isinstance(payload, dict):
+        # A second copy of the request and summary, only for the check at confirm time (which reads the row).
+        payload.pop("basis", None)
     try:
         receipt = json.loads(row.receipt_json or "{}")
     except ValueError:

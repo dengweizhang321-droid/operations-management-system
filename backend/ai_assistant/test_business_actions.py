@@ -477,6 +477,15 @@ class WebCardTests(BusinessDraftCase):
         self.assertIn("CODE-0200｜广东仓｜200 件", again)
         self.assertIn("\n影响：", again)
 
+    def test_the_list_leaves_the_second_copy_on_the_server(self):
+        row = self.card(INV, {"subAction": "update_plan_status", "planId": "p1", "status": "cancelled"})
+        self.assertIn("basis", json.loads(row.payload_json))
+        listed = action_drafts.draft_record(row)["payload"]
+        self.assertEqual((listed["subAction"], "basis" in listed), ("update_plan_status", False))
+        self.plan["plannedQuantity"] = 999
+        with self.assertRaisesMessage(AiError, "内容刚被改过"):
+            self.confirm_on_page(row)
+
     def test_a_card_cannot_be_made_for_fields_it_cannot_show(self):
         with self.assertRaisesMessage(AiError, "不支持字段"):
             self.card(INV, {"subAction": "update_plan_status", "planId": "p1", "status": "cancelled", "extra": 1})
