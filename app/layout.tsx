@@ -32,7 +32,6 @@ export async function generateMetadata(): Promise<Metadata> {
   const origin = host
     ? `${protocol}://${host}`
     : "https://teruisi-ops-console.dengweizhang321.chatgpt.site";
-  const socialImage = new URL("/og.png", origin).toString();
 
   return {
     title,
@@ -47,13 +46,11 @@ export async function generateMetadata(): Promise<Metadata> {
       locale: "zh_CN",
       title,
       description,
-      images: [{ url: socialImage, width: 1728, height: 896, alt: title }],
     },
     twitter: {
-      card: "summary_large_image",
+      card: "summary",
       title,
       description,
-      images: [socialImage],
     },
   };
 }

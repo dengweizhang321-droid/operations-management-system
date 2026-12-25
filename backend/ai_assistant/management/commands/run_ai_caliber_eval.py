@@ -74,7 +74,7 @@ class Command(BaseCommand):
         results = []
         passed = 0
         system_prompt = (
-            "你是运营管理系统业务口径核验助手。仅根据题目给出的事实与系统业务口径计算，"
+            "你是智能管理系统业务口径核验助手。仅根据题目给出的事实与系统业务口径计算，"
             "严格返回一个 JSON 对象，只包含题目要求的字段名与精确数值/布尔值/字符串，不要输出多余解释。"
         )
         for case in selected:
