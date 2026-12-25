@@ -194,11 +194,13 @@ function cellOf(plan: ReplenishmentPlanItem, arrival: PlanArrival): { main: stri
   } else if (arrival.progress === "overdue") notes.push({ text: "超期未到", tone: "overdue" });
   else if (arrival.progress === "late" && arrival.lateDays) notes.push({ text: `晚 ${arrival.lateDays} 天`, tone: "late" });
   else if (arrival.progress === "arrived") notes.push({ text: "已到齐" });
+  const lagging = plan.status === "confirmed" && arrival.calcStatus === "lagging";
+  if (lagging) notes.push({ text: arrival.coveredThrough ? `库存只算到 ${monthDay(arrival.coveredThrough)}` : "库存还没算到下单之后" });
   if (arrival.uncertain) notes.push({ text: "推算，可能属于另一条计划" });
   if (plan.status === "confirmed" && (arrival.calcStatus === "stale" || arrival.calcStatus === "waiting_sales")) notes.push({ text: "待更新" });
   if (arrival.override && (arrival.override.kind === "set" || arrival.override.throughDate)) notes.push({ text: "人工确认" });
   if (!notes.length && arrival.lastArrivalDate) notes.push({ text: `最近 ${monthDay(arrival.lastArrivalDate)}` });
-  return { main: `${arrival.receivedQuantity} / ${arrival.outstandingQuantity ?? 0}`, notes: notes.slice(0, 2) };
+  return { main: `${arrival.receivedQuantity} / ${arrival.outstandingQuantity ?? 0}`, notes: notes.slice(0, lagging ? 3 : 2) };
 }
 
 export function PlanArrivalCell({ plan, arrival, failed, onOpen }: {
@@ -235,8 +237,12 @@ export function PlanArrivalHead({ arrivals, canManage }: { arrivals: PlanArrival
     action = <button type="button" className="arrival-head-action" title={summary.failedProducts.join("、")} onClick={() => void arrivals.calculate("changed")}>{summary.failedProducts.length} 个没算出来，重试</button>;
   } else if (canManage && summary?.started && summary.calculatedCount < summary.productCount) {
     action = <button type="button" className="arrival-head-action" title="点一下接着算" onClick={() => void arrivals.calculate("changed")}>{summary.calculatedCount} / {summary.productCount}</button>;
+  } else if (canManage && summary?.outdatedCount) {
+    action = <button type="button" className="arrival-head-action" title="库存或销售已经更新，点一下重算" onClick={() => void arrivals.calculate("changed")}>{summary.outdatedCount} 个是旧数，重算</button>;
   }
-  return <>已到 / 未到{action}</>;
+  const lagging = summary?.laggingCount
+    ? <span className="arrival-head-note">{summary.laggingCount} 个只算到 {monthDay(summary.coveredThrough) || "下单前"}</span> : null;
+  return <>已到 / 未到{action}{lagging}</>;
 }
 
 export const PLAN_ARRIVAL_CSV_HEADERS = [
@@ -286,10 +292,13 @@ function conclusion(plan: ReplenishmentPlanItem, detail: PlanArrivalDetail): str
     return `${text}，已完成，已到 ${arrival.receivedQuantity} 件${arrival.cancelledQuantity ? `，完成时 ${arrival.cancelledQuantity} 件没到` : ""}。`;
   }
   const outstanding = arrival.outstandingQuantity ?? 0;
-  if (outstanding > 0 && arrival.lateDays) text += `，到今天晚 ${arrival.lateDays} 天`;
+  const known = [arrival.coveredThrough, arrival.override?.throughDate].filter(Boolean).sort().pop();
+  if (outstanding > 0 && arrival.lateDays) text += `，到 ${monthDay(known)} 晚 ${arrival.lateDays} 天`;
   text += `，已到 ${arrival.receivedQuantity} 件，还差 ${outstanding} 件。`;
   if (!arrival.dueDate) text += `已下单 ${daysBetween(ordered, shanghaiIsoToday())} 天。没有生产周期，算不出应到日。`;
   if (arrival.progress === "overdue") text += "超期未到。";
+  if (arrival.calcStatus === "lagging") text += arrival.coveredThrough
+    ? `库存只算到 ${monthDay(arrival.coveredThrough)}，之后到的货还没算进来。` : "库存还没算到下单之后。";
   if (arrival.uncertain) text += `到货是按库存推算的${doubtText(arrival, segments)}。`;
   return text;
 }

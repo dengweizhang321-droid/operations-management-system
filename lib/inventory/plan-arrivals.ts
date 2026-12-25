@@ -5,7 +5,7 @@ import {
 } from "@/lib/django/inventory-service";
 
 export type PlanArrivalCalcStatus =
-  | "ok" | "waiting_sales" | "stale" | "failed" | "no_baseline" | "not_started" | "not_supported";
+  | "ok" | "waiting_sales" | "lagging" | "stale" | "failed" | "no_baseline" | "not_started" | "not_supported";
 
 export type PlanArrival = {
   planId: string;
@@ -62,6 +62,8 @@ export type PlanArrivalSummary = {
   productCount: number;
   calculatedCount: number;
   failedProducts: string[];
+  laggingCount: number;
+  outdatedCount: number;
   coveredThrough: string | null;
   salesAsOf: string | null;
 };

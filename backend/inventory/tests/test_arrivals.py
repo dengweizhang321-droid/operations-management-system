@@ -398,6 +398,35 @@ class ArrivalFlowTests(TestCase):
         self.assertEqual(self.figures("A"), (10, 0))
         self.assertTrue(arrivals.plans_view(["A"])["items"][0]["uncertain"])
 
+    def test_an_uncounted_stretch_is_said_so_and_never_judged_by_today(self):
+        self.plan("A", -50, 500)
+        self.publish(-50, 0)
+        self.publish(-25, 0)
+        self.ship(-1, 1, code="OTHER")
+        arrivals.recalculate(OPERATOR, start=True)
+        PlanArrivalBaseline.objects.filter(plan_id="A").update(due_date=self.at(-31), grace_until=self.at(-20))
+        arrivals.recalculate(OPERATOR)
+        value = arrivals.plans_view(["A"])["items"][0]
+        # 库存只算到 26 天前：按那天只晚 5 天、没过门槛，按今天判会变成超期。
+        self.assertEqual((value["calcStatus"], value["coveredThrough"], value["progress"], value["lateDays"]),
+                         ("lagging", self.at(-26).isoformat(), "late", 5))
+        self.assertEqual(query_plans({"status": "overdue"})["pagination"]["total"], 0)
+        overview = arrivals.summary()
+        self.assertEqual((overview["coveredThrough"], overview["laggingCount"], overview["outdatedCount"]),
+                         (self.at(-26).isoformat(), 1, 0))
+
+    def test_changed_scope_picks_up_new_stock(self):
+        self.plan("A", -10, 10)
+        self.publish(-10, 0)
+        self.publish(-9, 4)
+        self.ship(-1, 1, code="OTHER")
+        arrivals.recalculate(OPERATOR, start=True)
+        self.assertEqual(arrivals.recalculate(OPERATOR, "changed")["processed"], 0)
+        self.publish(-8, 6)
+        self.assertEqual(arrivals.summary()["outdatedCount"], 1)
+        self.assertEqual(arrivals.recalculate(OPERATOR, "changed")["processed"], 1)
+        self.assertEqual(self.figures("A"), (6, 4))
+
     def test_completing_without_a_calculation_records_nothing_made_up(self):
         self.plan("early", -30, 5)
         self.publish(-10, 0)
@@ -511,7 +540,7 @@ class ArrivalFlowTests(TestCase):
         self.plan("late", -70, 5)
         self.plan("fresh", -10, 5)
         self.publish(-70, 0)
-        self.publish(-9, 0)
+        self.publish(-1, 0)
         self.ship(-1, 1, code="OTHER")
         self.assertEqual(query_plans({"status": "overdue"})["pagination"]["total"], 0)
         arrivals.recalculate(OPERATOR, start=True)

@@ -177,6 +177,7 @@ class Migration(migrations.Migration):
                 ("plans_digest", models.CharField(max_length=64)),
                 ("plan_ids", models.JSONField(default=list)),
                 ("override_ids", models.JSONField(default=list)),
+                ("source_token", models.CharField(blank=True, default="", max_length=64)),
                 ("covered_through", models.DateField(blank=True, null=True)),
                 ("sales_as_of", models.DateField(blank=True, null=True)),
                 ("error_code", models.CharField(blank=True, default="", max_length=64)),

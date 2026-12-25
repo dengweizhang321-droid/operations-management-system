@@ -13,7 +13,7 @@ import json
 import logging
 
 from django.db import transaction
-from django.db.models import Count, Max, Q
+from django.db.models import Count, Max, Min, Q
 from django.utils import timezone
 
 from sales.auth import Principal
@@ -46,6 +46,7 @@ RULE_VERSION = "v1"
 DEFAULT_LIMIT = 20
 MAX_LIMIT = 25
 SALES_SPAN_DAYS = 366
+LAG_DAYS = 2  # 库存算到的那天落后今天超过这么多天，单独说明
 TRACKED_STATUSES = ("confirmed", "completed")
 
 SALES_UNAVAILABLE = "销售数据暂时读不到，请稍后重算"
@@ -188,6 +189,17 @@ def _stock_token() -> str:
     return head.state_token
 
 
+def _source_token(stock_token: str, sales_revision: str) -> str:
+    """这次计算用的是哪一版库存和销售。ERP 资料的版本不影响发货数，不算在内。"""
+    value = f"{stock_token}|{sales_revision.split('/')[0]}"
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def _current_source() -> str | None:
+    head = InventoryImportScopeHead.objects.filter(dataset="stock").first()
+    return None if head is None else _source_token(head.state_token, _sales_revision())
+
+
 # ───── 重算 ─────
 
 
@@ -198,6 +210,7 @@ class Context:
     outflows: dict[str, dict[date, int]]
     sales_as_of: date | None
     queried_from: date | None
+    source: str
 
 
 def _fetch_outflows(
@@ -234,7 +247,7 @@ def _load_context(principal: Principal, codes: list[str], extra_dates: tuple[dat
     token = _stock_token()
     usable = load_usable()
     if not usable:
-        return Context(token, [], {}, None, None)
+        return Context(token, [], {}, None, None, _source_token(token, _sales_revision()))
     orders = [effective_order_date(plan) for plan in participant_queryset().filter(product_code__in=codes)]
     starts = [start for start in (rules.plan_start(usable, day) for day in [*orders, *extra_dates]) if start]
     end = usable[-1].day
@@ -243,7 +256,7 @@ def _load_context(principal: Principal, codes: list[str], extra_dates: tuple[dat
         before = _sales_revision()
         outflows, as_of = _fetch_outflows(principal, codes, begin, end)
         if _sales_revision() == before:
-            return Context(token, usable, outflows, as_of, begin)
+            return Context(token, usable, outflows, as_of, begin, _source_token(token, before))
     raise InventoryApiError(SALES_UNAVAILABLE, code="service_unavailable", status=503)
 
 
@@ -367,6 +380,7 @@ def _recalculate_product(context: Context, code: str, anchor_dates: tuple[date, 
         state.plans_digest = plans_digest(plans, overrides, baselines)
         state.plan_ids = sorted(plan.id for plan in plans)
         state.override_ids = sorted(item.id for item in overrides.values())
+        state.source_token = context.source
         state.covered_through = max(covered) if covered else None
         state.sales_as_of = context.sales_as_of
         state.error_code = ""
@@ -400,10 +414,12 @@ def _needs_calculation(codes: list[str]) -> list[str]:
         for item in InventoryArrivalState.objects.filter(warehouse=WAREHOUSE, product_code__in=codes)
     }
     digests = _digests(codes)
+    source = _current_source()
     return [
         code for code in codes
         if (state := states.get(code)) is None or state.status == "failed"
         or state.rule_version != RULE_VERSION or state.plans_digest != digests[code]
+        or state.source_token != source
     ]
 
 
@@ -502,6 +518,7 @@ def describe(plans: list[ReplenishmentPlanItem]) -> dict[str, dict[str, object]]
     ).values_list("product_code", "segment_end"):
         waiting[code] = max(end, waiting.get(code, end))
     first_day = first_usable_day() if tracked else None
+    today = shanghai_today()
 
     result: dict[str, dict[str, object]] = {}
     for plan in plans:
@@ -538,10 +555,12 @@ def describe(plans: list[ReplenishmentPlanItem]) -> dict[str, dict[str, object]]
                 status = "stale"
             elif plan.product_code in waiting and waiting[plan.product_code] > order_date:
                 status = "waiting_sales"
+            elif (today - (state.covered_through or order_date)).days > LAG_DAYS:
+                status = "lagging"
             else:
                 status = "ok"
             # 上次计算没包含这条（刚建、刚确认）就是没算过，不能当成到了 0 件。
-            known = status in {"ok", "waiting_sales"} or (
+            known = status in {"ok", "waiting_sales", "lagging"} or (
                 status == "stale" and state is not None and plan.id in state.plan_ids)
             # 人工填过的数是确定的，算不出时也照常显示。
             if known or override is not None:
@@ -584,11 +603,22 @@ def describe(plans: list[ReplenishmentPlanItem]) -> dict[str, dict[str, object]]
     return result
 
 
+def _known_through(value: dict[str, object]) -> date | None:
+    """这条的到货数算到哪天：系统算到的和人工数算到的取靠后的。晚到、超期都按它判断，不按今天。"""
+    through = (value["override"] or {}).get("throughDate")
+    days = [date.fromisoformat(item) for item in (value["coveredThrough"], through) if item]
+    return max(days, default=None)
+
+
 def overdue_plan_ids() -> list[str]:
-    """超期未到：广东仓、已确认、过了门槛日、未到数大于 0。已到数和页面用同一份计算。"""
-    past = PlanArrivalBaseline.objects.filter(grace_until__lt=shanghai_today()).values_list("plan_id", flat=True)
+    """超期未到：广东仓、已确认、数算到的那天过了门槛日、未到数大于 0。和页面用同一份计算。"""
+    past = dict(PlanArrivalBaseline.objects.filter(
+        grace_until__lt=shanghai_today()).values_list("plan_id", "grace_until"))
     plans = list(plan_queryset("confirmed").filter(id__in=list(past)))
-    return [plan_id for plan_id, value in describe(plans).items() if value["outstandingQuantity"]]
+    return [
+        plan_id for plan_id, value in describe(plans).items()
+        if value["outstandingQuantity"] and (known := _known_through(value)) and known > past[plan_id]
+    ]
 
 
 def _require_plan(plan_id: str) -> ReplenishmentPlanItem:
@@ -665,7 +695,7 @@ def _maybe_more(plans: list[ReplenishmentPlanItem], values: dict[str, dict[str, 
     return result
 
 
-def _progress(value: dict[str, object], due: date | None, grace: date | None, today: date) -> tuple[str | None, int | None]:
+def _progress(value: dict[str, object], due: date | None, grace: date | None) -> tuple[str | None, int | None]:
     received, outstanding = value["receivedQuantity"], value["outstandingQuantity"]
     if received is None:
         return None, None
@@ -677,11 +707,13 @@ def _progress(value: dict[str, object], due: date | None, grace: date | None, to
         if due and arrived and received >= value["plannedQuantity"]:
             late = (date.fromisoformat(arrived) - due).days
     else:
+        known = _known_through(value)
         progress = (
-            "overdue" if grace and today > grace else "late" if due and today > due else "waiting"
+            "overdue" if grace and known and known > grace
+            else "late" if due and known and known > due else "waiting"
         )
-        if due:
-            late = (today - due).days
+        if due and known:
+            late = (known - due).days
     return progress, late if late and late > 0 else None
 
 
@@ -698,12 +730,11 @@ def present(plans: list[ReplenishmentPlanItem]) -> dict[str, dict[str, object]]:
     maybe = _maybe_more(plans, values)
     doubtful = set(PlanArrivalAllocation.objects.filter(
         plan_id__in=ids, uncertain=True).values_list("plan_id", flat=True))
-    today = shanghai_today()
     for plan in plans:
         value, baseline = values[plan.id], baselines.get(plan.id)
         due = baseline.due_date if baseline else None
         grace = baseline.grace_until if baseline else None
-        progress, late_days = _progress(value, due, grace, today) if plan.status != "cancelled" else (None, None)
+        progress, late_days = _progress(value, due, grace) if plan.status != "cancelled" else (None, None)
         value.update({
             "uncertain": plan.id in doubtful or maybe.get(plan.id, 0) > 0,
             "maybeMoreQuantity": maybe.get(plan.id, 0),
@@ -786,18 +817,26 @@ def detail(plan_id: str) -> dict[str, object]:
 
 
 def summary() -> dict[str, object]:
-    """列表表头用：算过没有、算了几个、哪些失败、库存和销售算到哪天。"""
+    """列表表头用：算过没有、算了几个、哪些失败、库存和销售最早算到哪天、几个落后。"""
     codes = target_codes()
     states = InventoryArrivalState.objects.filter(warehouse=WAREHOUSE, product_code__in=codes)
     done = states.exclude(status="failed").filter(rule_version=RULE_VERSION)
-    covered = states.aggregate(covered=Max("covered_through"), sales=Max("sales_as_of"))
+    covered = done.aggregate(covered=Min("covered_through"), sales=Min("sales_as_of"))
+    ordered: dict[str, date] = {}
+    for plan in plan_queryset("confirmed").only("product_code", "order_date", "created_at"):
+        day = effective_order_date(plan)
+        ordered[plan.product_code] = min(day, ordered.get(plan.product_code, day))
+    today, source = shanghai_today(), _current_source()
+    rows = list(done.values_list("product_code", "covered_through", "source_token"))
     return {
         "started": InventoryArrivalState.objects.exists(),
         "productCount": len(codes),
-        "calculatedCount": done.count(),
+        "calculatedCount": len(rows),
         "failedProducts": sorted(states.filter(status="failed").values_list("product_code", flat=True)),
         "coveredThrough": _iso(covered["covered"]),
         "salesAsOf": _iso(covered["sales"]),
+        "laggingCount": sum((today - (through or ordered[code])).days > LAG_DAYS for code, through, _ in rows),
+        "outdatedCount": sum(token != source for _code, _through, token in rows),
     }
 
 
