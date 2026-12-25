@@ -433,7 +433,8 @@ def _inventory(action: str, payload: dict[str, Any], principal) -> list[str]:
         robot = str(payload.get("robotName") or APPROVED_ROBOT_NAME).strip()
         if group != APPROVED_GROUP_NAME or robot != APPROVED_ROBOT_NAME:
             raise _bad(f"备货群消息只允许由“{APPROVED_ROBOT_NAME}”发到“{APPROVED_GROUP_NAME}”")
-        lines.append(f"影响：会由机器人「{robot}」向钉钉群「{group}」发消息并@采购员（发出后不能撤回）")
+        lines.append("影响：确认后立即执行，先把这些计划写入钉钉备货表，"
+                     f"再由机器人「{robot}」向钉钉群「{group}」发消息并@采购员（发出后不能撤回）")
         return lines
     if action == "update_guangdong_item":
         return _merge_monitor_item(payload, principal)
@@ -532,6 +533,39 @@ def _merge_switches(data: dict[str, Any]) -> list[str]:
     return lines
 
 
+_WEEKDAYS = "一二三四五六日"
+
+
+def _report_schedule(data: dict[str, Any], principal) -> list[str]:
+    """Where and when the weekly report will go once the change is saved."""
+    from . import system_actions
+
+    current = _read(principal, system_actions._workflow_reader_base(),
+                    "/api/workflow/new-product-weekly-report-config").get("config")
+    if not isinstance(current, dict):
+        raise _bad("暂时读不到周报现有配置，没有生成草稿")
+    _same_version(data, current)
+    after = {key: data.get(key, current.get(key))
+             for key in ("enabled", "targetGroupName", "robotName", "sendWeekday", "sendLocalTime")}
+    day = after["sendWeekday"]
+    if isinstance(day, bool) or not isinstance(day, int) or not 0 <= day <= 6:
+        raise _bad("sendWeekday 必须是 0（周一）到 6（周日）")
+    old_day = current.get("sendWeekday")
+    lines = [
+        _change("周报状态", "启用" if current.get("enabled") else "停用", "启用" if after["enabled"] else "停用"),
+        _change("目标群", current.get("targetGroupName"), after["targetGroupName"]),
+        _change("机器人", current.get("robotName"), after["robotName"]),
+        _change("发送时间（北京时间）", f"每周{_WEEKDAYS[old_day]} {current.get('sendLocalTime')}",
+                f"每周{_WEEKDAYS[day]} {after['sendLocalTime']}"),
+    ]
+    if after["enabled"]:
+        lines.append(f"影响：之后每周{_WEEKDAYS[day]} {_show(after['sendLocalTime'])} 自动向群"
+                     f"「{_show(after['targetGroupName'])}」发上一周的新品周报，发出后不能撤回")
+    else:
+        lines.append("影响：停用后不再自动发新品周报")
+    return lines
+
+
 _TASK_FALLBACKS = {"title": "未命名工作项", "workContent": "未填写工作内容", "category": "工作计划",
                    "owner": "未指定跟进人", "shopName": "未关联店铺"}
 
@@ -624,6 +658,13 @@ def _workflow(action: str, payload: dict[str, Any], data: dict[str, Any], princi
 def _auxiliary(action: str, payload: dict[str, Any], data: dict[str, Any], principal) -> list[str]:
     from . import system_actions
 
+    if action == "update_new_product_weekly_report_config":
+        unknown = sorted(set(data) - {"enabled", "targetGroupName", "robotName", "sendWeekday",
+                                      "sendLocalTime", "expectedVersion"})
+        if unknown or _has_null(data):
+            raise _bad(f"周报配置不支持字段或空值：{'、'.join(unknown) or 'null'}")
+        return _report_schedule(data, principal)
+
     base = system_actions._workflow_reader_base
     lines: list[str] = []
     if action == "update_product_line":
@@ -649,7 +690,6 @@ def _auxiliary(action: str, payload: dict[str, Any], data: dict[str, Any], princ
     lines += ["内容：", _fields(shown), *merged]
     effect = {
         "update_cs_auto_analysis_settings": "改变客服记录是否自动做 AI 分析",
-        "update_new_product_weekly_report_config": "改变新品周报的配置",
         "create_product_line": "新增一条产品线", "update_product_line": "按上述字段修改该产品线",
         "create_work_template": "新增一个工作模板", "update_work_template": "按上述字段修改该模板",
     }[action]
