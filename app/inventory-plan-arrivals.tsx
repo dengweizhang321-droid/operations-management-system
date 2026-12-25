@@ -206,10 +206,16 @@ function arrivalDays(arrival: PlanArrival, format: (value: string) => string): s
   return from && from !== to ? `${format(from)}~${format(to)}` : format(to);
 }
 
+/** 点完成或取消时到货数没算成，记下的是旧数。记录上的原因由后端写。 */
+const closedOutdated = (arrival: PlanArrival) =>
+  arrival.override?.kind === "close" && arrival.override.reason === "当时待更新";
+
 /** 这一列显示什么。大字是“已到 / 未到”，小字最多两条，超期、晚到和推算不能省。 */
 function cellOf(plan: ReplenishmentPlanItem, arrival: PlanArrival): { main: string; notes: Note[] } {
   const none = (text?: string) => ({ main: "—", notes: text ? [{ text }] : [] });
-  if (plan.status === "draft" || plan.status === "cancelled") return none();
+  const outdated = closedOutdated(arrival);
+  if (plan.status === "cancelled") return none(outdated ? "结束时数未更新" : undefined);
+  if (plan.status === "draft") return none();
   if (arrival.calcStatus === "not_supported") return none("只核算广东仓");
   if (arrival.receivedQuantity === null) {
     if (plan.status === "completed") return none("完成时没核算");
@@ -219,6 +225,7 @@ function cellOf(plan: ReplenishmentPlanItem, arrival: PlanArrival): { main: stri
   }
   const notes: Note[] = [];
   if (plan.status === "completed") {
+    if (outdated) notes.push({ text: "结束时数未更新" });
     if (arrival.cancelledQuantity > 0) notes.push({ text: `完成时 ${arrival.cancelledQuantity} 件没到` });
     else if (arrival.receivedQuantity >= arrival.plannedQuantity) notes.push({ text: "已到齐" });
   } else if (arrival.progress === "overdue") notes.push({ text: "超期未到", tone: "overdue" });
@@ -230,7 +237,7 @@ function cellOf(plan: ReplenishmentPlanItem, arrival: PlanArrival): { main: stri
   if (plan.status === "confirmed" && (arrival.calcStatus === "stale" || arrival.calcStatus === "waiting_sales")) notes.push({ text: "待更新" });
   if (arrival.override && (arrival.override.kind === "set" || arrival.override.throughDate)) notes.push({ text: "人工确认" });
   if (!notes.length && arrival.lastArrivalDate) notes.push({ text: `最近 ${arrivalDays(arrival, monthDay)}` });
-  return { main: `${arrival.receivedQuantity} / ${arrival.outstandingQuantity ?? 0}`, notes: notes.slice(0, lagging ? 3 : 2) };
+  return { main: `${arrival.receivedQuantity} / ${arrival.outstandingQuantity ?? 0}`, notes: notes.slice(0, lagging || outdated ? 3 : 2) };
 }
 
 export function PlanArrivalCell({ plan, arrival, failed, onOpen }: {
@@ -318,18 +325,19 @@ function recountText(arrival: PlanArrival): string {
 
 function conclusion(plan: ReplenishmentPlanItem, detail: PlanArrivalDetail): string {
   const { arrival, segments } = detail;
+  const outdated = closedOutdated(arrival) ? "结束时到货数还没更新。" : "";
   const ordered = orderDayOf(plan);
   const head = `${monthDay(ordered)} 下单 ${plan.plannedQuantity} 件`;
   if (arrival.calcStatus === "not_supported" && (plan.status === "confirmed" || plan.status === "completed")) return `${head}。只核算广东仓。`;
   if (plan.status === "cancelled") {
     const got = arrival.evidence.receivedAtCancel;
-    return `${head}，已取消。${got ? `取消时已到 ${got} 件，这些货不会改分给别的计划。` : ""}${recountText(arrival)}`;
+    return `${head}，已取消。${got ? `取消时已到 ${got} 件，这些货不会改分给别的计划。` : ""}${outdated}${recountText(arrival)}`;
   }
   let text = head + (arrival.dueDate ? `，应到 ${monthDay(arrival.dueDate)}` : "");
   const cell = cellOf(plan, arrival);
   if (cell.main === "—") return `${text}。${cell.notes.map(note => note.text).join("，")}。`;
   if (plan.status === "completed") {
-    return `${text}，已完成，已到 ${arrival.receivedQuantity} 件${arrival.cancelledQuantity ? `，完成时 ${arrival.cancelledQuantity} 件没到` : ""}。${recountText(arrival)}`;
+    return `${text}，已完成，已到 ${arrival.receivedQuantity} 件${arrival.cancelledQuantity ? `，完成时 ${arrival.cancelledQuantity} 件没到` : ""}。${outdated}${recountText(arrival)}`;
   }
   const outstanding = arrival.outstandingQuantity ?? 0;
   const known = [arrival.coveredThrough, arrival.override?.throughDate].filter(Boolean).sort().pop();
@@ -450,11 +458,13 @@ function EditForm({ plan, arrival, onSaved }: {
   onSaved: () => void;
 }) {
   const [quantity, setQuantity] = useState(arrival.receivedQuantity === null ? "" : String(arrival.receivedQuantity));
+  const [typed, setTyped] = useState(false);
+  const [picked, setPicked] = useState<string | null>(null);
   // 默认到系统算到的那天：填今天的话，当天下午到的货会被当成已经算进这个数里。
-  const [through, setThrough] = useState(() => {
-    const covered = arrival.coveredThrough;
-    return covered && covered >= orderDayOf(plan) ? covered : shanghaiIsoToday();
-  });
+  // 但填的数比系统认到的大，多出来的多半是刚到的，按昨天记第二天会再加一次，所以换成今天。
+  const covered = arrival.coveredThrough;
+  const raised = picked === null && typed && Number(quantity) > (arrival.receivedQuantity ?? 0);
+  const through = picked ?? (!raised && covered && covered >= orderDayOf(plan) ? covered : shanghaiIsoToday());
   const [reason, setReason] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -470,6 +480,7 @@ function EditForm({ plan, arrival, onSaved }: {
         body: { ...body, planId: plan.id, reason: reason.trim(), expectedReceived: arrival.receivedQuantity },
       });
       setReason("");
+      setTyped(false);
       setQuantity(result.item.receivedQuantity === null ? "" : String(result.item.receivedQuantity));
       setSaved(result.recalculated ? done : `${done}。数字待更新`);
       onSaved();
@@ -497,8 +508,8 @@ function EditForm({ plan, arrival, onSaved }: {
   return <section>
     <h3>改到货数</h3>
     <form className="arrival-edit" noValidate onSubmit={submit}>
-      <label>已到（件）<input type="number" min={0} max={plan.plannedQuantity} step={1} value={quantity} disabled={busy} onChange={event => setQuantity(event.target.value)} /></label>
-      <label>算到哪天<input type="date" min={orderDayOf(plan)} max={shanghaiIsoToday()} value={through} disabled={busy} onChange={event => setThrough(event.target.value)} /></label>
+      <label>已到（件）<input type="number" min={0} max={plan.plannedQuantity} step={1} value={quantity} disabled={busy} onChange={event => { setQuantity(event.target.value); setTyped(true); }} /></label>
+      <label>算到哪天<input type="date" min={orderDayOf(plan)} max={shanghaiIsoToday()} value={through} disabled={busy} onChange={event => setPicked(event.target.value)} /></label>
       <label className="reason">原因（必填）<input maxLength={200} value={reason} disabled={busy} onChange={event => setReason(event.target.value)} /></label>
       <button type="submit" className="primary-button" disabled={busy}>{busy ? "保存中…" : "保存"}</button>
       {arrival.override && <button type="button" className="secondary-button" disabled={busy} onClick={() => {
@@ -506,6 +517,7 @@ function EditForm({ plan, arrival, onSaved }: {
         void send({ action: "clear_override" }, "已恢复自动计算");
       }}>恢复自动计算</button>}
     </form>
+    {raised && <p className="arrival-muted" role="status">按今天算：今天到的货已经算在这个数里</p>}
     <p className="arrival-error" role="alert">{error}</p>
     <p className="arrival-muted" role="status">{saved}</p>
     {arrival.unbackedQuantity > 0 && <p className="arrival-muted">比库存里认到的多 {arrival.unbackedQuantity} 件，已按你填的记。</p>}
