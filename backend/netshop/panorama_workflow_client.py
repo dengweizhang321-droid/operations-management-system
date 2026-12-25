@@ -23,6 +23,8 @@ import urllib.request
 import uuid
 from zoneinfo import ZoneInfo
 
+from sales.auth import principal_claims
+
 from .errors import NetshopApiError
 from .bounded_consumer_http import open_bounded_consumer_request
 from .insights_common import actor_fence
@@ -126,7 +128,7 @@ def _config():
 
 def _signed_request(principal, base, secret, parameters):
     query = urllib.parse.urlencode(parameters)
-    envelope = base64.urlsafe_b64encode(json.dumps({"email": principal.email, "displayName": principal.display_name, "role": principal.role, "scope": principal.scope},
+    envelope = base64.urlsafe_b64encode(json.dumps(principal_claims(principal),
                                                   ensure_ascii=False, separators=(",", ":")).encode("utf-8")).rstrip(b"=").decode("ascii")
     timestamp, request_id = str(int(time.time())), str(uuid.uuid4())
     digest = hashlib.sha256(b"").hexdigest()

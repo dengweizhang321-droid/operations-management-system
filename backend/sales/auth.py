@@ -22,6 +22,9 @@ from django.http import HttpRequest
 ROLES = {"viewer", "analyst", "operator", "admin"}
 REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 HEX_64_RE = re.compile(r"^[a-f0-9]{64}$")
+STORE_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+# The only key name besides the default one: the separate staff entry.
+STAFF_KEY_NAME = "staff"
 
 
 class PrincipalEnvelopeError(Exception):
@@ -37,6 +40,27 @@ class Principal:
     display_name: str
     role: str
     scope: dict[str, list[str]] | None
+    # Only meaningful for store-bound accounts; every other account keeps the defaults.
+    pages: tuple[str, ...] = ()
+    can_view_cost: bool = True
+
+    @property
+    def store_keys(self) -> tuple[str, ...]:
+        return tuple(self.scope.get("stores", ())) if self.scope else ()
+
+
+def principal_claims(principal: Principal) -> dict[str, Any]:
+    """Envelope body for forwarding one identity to another Django service."""
+    claims: dict[str, Any] = {
+        "email": principal.email,
+        "displayName": principal.display_name,
+        "role": principal.role,
+        "scope": principal.scope,
+    }
+    if principal.store_keys:
+        claims["pages"] = list(principal.pages)
+        claims["canViewCost"] = principal.can_view_cost
+    return claims
 
 
 def _required_header(request: HttpRequest, name: str) -> str:
@@ -66,8 +90,11 @@ def _decode_principal(encoded: str) -> Principal:
         raise PrincipalEnvelopeError("身份名称无效")
     if role not in ROLES:
         raise PrincipalEnvelopeError("身份角色无效", status=403, code="access_denied")
+    pages: tuple[str, ...] = ()
+    can_view_cost = True
     if scope is not None:
-        if not isinstance(scope, dict) or set(scope) != {"warehouses", "channels", "platforms"}:
+        dimensions = {"warehouses", "channels", "platforms"}
+        if not isinstance(scope, dict) or set(scope) not in (dimensions, dimensions | {"stores"}):
             raise PrincipalEnvelopeError("身份数据范围无效", status=403, code="access_denied")
         normalized: dict[str, list[str]] = {}
         for key in ("warehouses", "channels", "platforms"):
@@ -77,14 +104,63 @@ def _decode_principal(encoded: str) -> Principal:
             if any(not isinstance(item, str) or not item.strip() or len(item) > 100 for item in items):
                 raise PrincipalEnvelopeError("身份数据范围无效", status=403, code="access_denied")
             normalized[key] = list(dict.fromkeys(item.strip() for item in items))
+        if "stores" in scope:
+            stores = scope["stores"]
+            if (
+                role != "viewer" or any(normalized.values())
+                or not isinstance(stores, list) or not 1 <= len(stores) <= 50
+                or any(not isinstance(item, str) or not STORE_KEY_RE.fullmatch(item) for item in stores)
+            ):
+                raise PrincipalEnvelopeError("身份数据范围无效", status=403, code="access_denied")
+            normalized["stores"] = list(dict.fromkeys(stores))
+            # A missing grant means none, never all.
+            granted = value.get("pages")
+            pages = tuple(item for item in granted if isinstance(item, str)) if isinstance(granted, list) else ()
+            can_view_cost = value.get("canViewCost") is True
         scope = normalized
-    return Principal(email=email.strip(), display_name=display_name, role=role, scope=scope)
+    return Principal(
+        email=email.strip(), display_name=display_name, role=role, scope=scope,
+        pages=pages, can_view_cost=can_view_cost,
+    )
 
 
-def verify_principal(request: HttpRequest) -> Principal:
+def _signing_secret(request: HttpRequest) -> tuple[str, bool]:
+    """Return the key the request claims to be signed with, and whether it is the staff key."""
     secret = os.getenv("TERUISI_DJANGO_INTERNAL_SECRET", "")
     if len(secret.encode("utf-8")) < 32:
         raise PrincipalEnvelopeError("Django 内部签名密钥未安全配置", status=503, code="service_unavailable")
+    key_name = request.headers.get("X-Teruisi-Key")
+    if key_name is None:
+        return secret, False
+    if key_name != STAFF_KEY_NAME:
+        raise PrincipalEnvelopeError("内部身份签名无效")
+    staff_secret = os.getenv("TERUISI_DJANGO_STAFF_SECRET", "")
+    if len(staff_secret.encode("utf-8")) < 32 or staff_secret == secret:
+        raise PrincipalEnvelopeError("员工入口签名未启用", status=503, code="service_unavailable")
+    return staff_secret, True
+
+
+def _require_store_page(principal: Principal, store_page: str | None) -> None:
+    """Store-bound accounts reach only endpoints that name one of their granted pages."""
+    if store_page is None or store_page not in principal.pages:
+        raise PrincipalEnvelopeError("当前账号只能访问已开放的本店页面", status=403, code="access_denied")
+    # Imported here: the mapping reaches netshop, which imports this module.
+    from access_control.store_scope import StoreScopeError, resolve_principal_stores
+
+    try:
+        resolve_principal_stores(principal.store_keys)
+    except StoreScopeError as error:
+        raise PrincipalEnvelopeError(str(error), status=403, code="access_denied") from error
+
+
+def verify_principal(request: HttpRequest, *, store_page: str | None = None) -> Principal:
+    """Verify the signed identity.
+
+    ``store_page`` is how an endpoint opens itself to store-bound accounts; such an
+    endpoint must also limit its own queries to ``principal.store_keys``. Without
+    it every store-bound account is refused.
+    """
+    secret, staff = _signing_secret(request)
     principal_b64 = _required_header(request, "X-Teruisi-Principal")
     timestamp_text = _required_header(request, "X-Teruisi-Timestamp")
     request_id = _required_header(request, "X-Teruisi-Request-Id")
@@ -126,4 +202,9 @@ def verify_principal(request: HttpRequest) -> Principal:
     supplied = signature[3:].lower() if signature.startswith("v1=") else ""
     if not HEX_64_RE.fullmatch(supplied) or not hmac.compare_digest(expected, supplied):
         raise PrincipalEnvelopeError("内部身份签名无效")
-    return _decode_principal(principal_b64)
+    principal = _decode_principal(principal_b64)
+    if staff and (principal.role != "viewer" or not principal.store_keys):
+        raise PrincipalEnvelopeError("员工入口只接受本店只读身份", status=403, code="access_denied")
+    if principal.store_keys:
+        _require_store_page(principal, store_page)
+    return principal

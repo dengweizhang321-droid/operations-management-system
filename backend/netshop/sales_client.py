@@ -14,7 +14,7 @@ import urllib.request
 import uuid
 from collections.abc import Sequence
 
-from sales.auth import Principal
+from sales.auth import Principal, principal_claims
 
 from .errors import NetshopApiError
 
@@ -80,12 +80,7 @@ def _base_url() -> str:
 
 def _principal_envelope(principal: Principal) -> str:
     raw = json.dumps(
-        {
-            "email": principal.email,
-            "displayName": principal.display_name,
-            "role": principal.role,
-            "scope": principal.scope,
-        },
+        principal_claims(principal),
         ensure_ascii=False,
         separators=(",", ":"),
     ).encode("utf-8")
