@@ -394,15 +394,28 @@ def _candidates(shop: dict, result: dict, met: set, config: dict, check_date: da
     return [*due["first"], *due["other"]]
 
 
+def _failure_reason(shop: dict) -> str:
+    """这家没查成的原因，写进当天的记录和页面。"""
+    return f"配置写错：{shop['configError']}" if "configError" in shop else FAILED_REASON
+
+
 def _failure_items(shop: dict, result: dict, check_date: date, final: bool) -> list[dict]:
-    """某家店检查出错时，当天最后一次检查的消息里要看得见。"""
-    key = f"missing:{shop['storeKey']}:{check_date.isoformat()}"
-    attempt = _attempt(key, "missing", check_date) if final else None
+    """某家店没查成时消息里要看得见：检查出错在当天最后一次说，配置写错当天第一次检查就说。"""
+    broken = shop.get("configError")
+    # 配置写错单独记，改好后当天的缺数提醒还能照发。
+    key = f"{'config' if broken else 'missing'}:{shop['storeKey']}:{check_date.isoformat()}"
+    attempt = _attempt(key, "missing", check_date) if final or broken else None
     if not attempt:
         return []
-    lost = [label for kind, label in KIND_LABELS.items() if result[kind].get("missing") == [FAILED_REASON]]
-    note = ("复查时检查出错，上次查到的结果保留" if not lost else
-            "检查出错，今天没结果" if len(lost) == len(KIND_LABELS) else f"检查出错，{'、'.join(lost)}今天没结果")
+    reason = _failure_reason(shop)
+    lost = [label for kind, label in KIND_LABELS.items() if result[kind].get("missing") == [reason]]
+    if broken:
+        done = ("复查没做，上次查到的结果保留" if not lost else
+                "今天没查" if len(lost) == len(KIND_LABELS) else f"{'、'.join(lost)}今天没查")
+        note = f"配置写错，{done}。{broken}"
+    else:
+        note = ("复查时检查出错，上次查到的结果保留" if not lost else
+                "检查出错，今天没结果" if len(lost) == len(KIND_LABELS) else f"检查出错，{'、'.join(lost)}今天没结果")
     return [_item(shop, "missing", key, attempt, check_date, keep=True, failed=note, missing={}, checked=[],
                   foundToday=False, rank=0, merge=None)]
 
@@ -414,7 +427,7 @@ def _record_failure(shop: dict, check_date: date) -> dict:
     result = dict(row.result) if row else {}
     for kind in KIND_LABELS:
         if (result.get(kind) or {}).get("state") not in rules.CHECKED_STATES:
-            result[kind] = {"state": "missing", "missing": [FAILED_REASON], "met": False, "products": {},
+            result[kind] = {"state": "missing", "missing": [_failure_reason(shop)], "met": False, "products": {},
                             "coverage": None, "dataDate": None}
     result.setdefault("calendarWarnings", [])
     complete = all(result[kind]["state"] in rules.CHECKED_STATES for kind in KIND_LABELS)
@@ -474,7 +487,8 @@ def _message(entries: list, items: list, chosen: list, level: str, scheduled: da
         if multi:
             lines += ["", entry["shop"]["shopName"]]
         for item in own:
-            block = (text.missing_block(item["missing"], item["checked"], item["foundToday"]) if item.get("keep")
+            block = ([item["failed"]] if item.get("failed")
+                     else text.missing_block(item["missing"], item["checked"], item["foundToday"]) if item.get("keep")
                      else list(item[level]))
             if item["purpose"] == "first":
                 number += 1
@@ -599,9 +613,14 @@ def settle(run_id: str) -> dict:
 
 def check(run_id: str, scheduled: datetime, deliveries: list, sources: dict) -> dict:
     """Evaluate every configured shop and prepare the notices of this run. Call inside a transaction."""
-    config = shop_followup_config.load()
     local = scheduled.astimezone(SHANGHAI)
     check_date = local.date()
+    try:
+        config = shop_followup_config.load()
+    except shop_followup_config.FollowupConfigError as error:
+        # 一家都查不了时不能不出声：发一条只说原因的消息，改好前每次检查都发。
+        reconcile(deliveries)
+        return {"noticeCount": 1, "text": text.config_broken(local, str(error)), "stores": []}
     retry_hour, retry_minute = (int(part) for part in config["rules"]["retryTime"].split(":"))
     final = (local.hour, local.minute) >= (retry_hour, retry_minute)
     for shop in config["shops"]:
@@ -611,15 +630,17 @@ def check(run_id: str, scheduled: datetime, deliveries: list, sources: dict) -> 
     entries, stores, failures = [], [], []
     for shop in config["shops"]:
         facts = sources.get(shop["storeKey"]) or {"netshop": None, "sales": None, "inventory": None}
-        failed = False
-        try:
-            with transaction.atomic():  # 一家店出错只回退这家；文字也在里面备好。
-                result, met = _evaluate_shop(shop, facts, config, check_date)
-                items = _candidates(shop, result, met, config, check_date, final)
-        except Exception as error:
-            logger.exception("shop followup evaluation failed: %s", shop["storeKey"])
-            failures.append(error)
-            failed = True
+        failed = "configError" in shop
+        if not failed:
+            try:
+                with transaction.atomic():  # 一家店出错只回退这家；文字也在里面备好。
+                    result, met = _evaluate_shop(shop, facts, config, check_date)
+                    items = _candidates(shop, result, met, config, check_date, final)
+            except Exception as error:
+                logger.exception("shop followup evaluation failed: %s", shop["storeKey"])
+                failures.append(error)
+                failed = True
+        if failed:
             with transaction.atomic():
                 result = _record_failure(shop, check_date)
                 items = _failure_items(shop, result, check_date, final)
@@ -730,6 +751,8 @@ def overview(store_key: str, view: str, page: int, page_size: int) -> dict:
         return {**marks(recent), "unmarked": recent.filter(feedback="").count()}
 
     warnings = shop_followup_config.calendar_skips(config["calendar"], today)["warnings"]
+    broken = [f"{shop['shopName']} 配置写错，没有检查：{shop['configError']}"
+              for shop in config["shops"] if "configError" in shop]
     return {
         "stores": stores, "storeKey": store_key,
         "today": None if not check_row else {
@@ -744,6 +767,6 @@ def overview(store_key: str, view: str, page: int, page_size: int) -> dict:
         # 试跑可能超过 14 天，合计另给“开始至今”标过的条数。
         "allStoresStats": None if len(keys) < 2 else {"shops": len(keys), **stats(every), "allTime": marks(every)},
         # 日期表缺年份时的页面文字。
-        "warnings": [value.replace("日期表缺少 ", "日期表还没填 ").replace(" 年春节日期", " 年春节")
-                     for value in warnings],
+        "warnings": broken + [value.replace("日期表缺少 ", "日期表还没填 ").replace(" 年春节日期", " 年春节")
+                              for value in warnings],
     }

@@ -256,6 +256,13 @@ def missing_block(missing: dict, checked: list[str], found_today: bool) -> list[
     return lines
 
 
+def config_broken(local, reason: str) -> str:
+    """整个跟进配置用不了时发的那条。"""
+    return "\n".join(["【问题跟进】今天没有检查任何店",
+                      f"{day(local.date())} {local:%H:%M}，配置写错：{reason}",
+                      "改好后下次检查照常。"])
+
+
 def brief_shop(name: str) -> str:
     """“志高商用厨电旗舰店” → “厨电”，“天猫-志高亿用专卖店” → “天猫亿用”。"""
     if name.startswith("天猫-"):

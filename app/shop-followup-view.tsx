@@ -51,7 +51,7 @@ export default function ShopFollowupView({ currentUser }: { currentUser: Current
   const [refresh, setRefresh] = useState(0);
   const [loaded, setLoaded] = useState<Loaded | null>(null);
   const [loading, setLoading] = useState(true);
-  const [readError, setReadError] = useState<{ message: string; forbidden: boolean } | null>(null);
+  const [readError, setReadError] = useState<{ message: string; forbidden: boolean; config: boolean } | null>(null);
   const [conflict, setConflict] = useState(false);
   const [expanded, setExpanded] = useState("");
   const [busy, setBusy] = useState("");
@@ -84,6 +84,7 @@ export default function ShopFollowupView({ currentUser }: { currentUser: Current
         setReadError({
           message: error instanceof Error ? error.message : "读取失败",
           forbidden: error instanceof ApiError && error.status === 403,
+          config: error instanceof ApiError && error.message.startsWith("配置写错"),
         });
         setLoading(false);
       });
@@ -170,13 +171,14 @@ export default function ShopFollowupView({ currentUser }: { currentUser: Current
   const errorNotice = readError && (
     <div className="followup-notice" role="alert">
       {readError.forbidden ? readError.message
+        : readError.config ? `${readError.message}。`
         : data ? "读取失败，请重试。下面是上次读到的内容，可能不是最新。" : "读取失败，请重试。"}
       {!readError.forbidden && <button type="button" className="row-action" onClick={reload}>重试</button>}
     </div>
   );
 
   if (shown && !today && shown.openCount === 0 && shown.pagination.total === 0) {
-    return <div className="followup">{strip}{errorNotice}<section className="panel followup-empty">还没有检查记录。到“AI 助理 → 定时任务”建好任务后才会检查。</section></div>;
+    return <div className="followup">{strip}{errorNotice}{shown.warnings.map((warning) => <div key={warning} className="followup-notice is-warning">{warning}。</div>)}<section className="panel followup-empty">还没有检查记录。到“AI 助理 → 定时任务”建好任务后才会检查。</section></div>;
   }
 
   return (

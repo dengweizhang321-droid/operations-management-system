@@ -180,17 +180,66 @@ class RuleTests(SimpleTestCase):
             if name == "tmall-store-accounts.json":
                 next(row for row in value["stores"] if row["storeKey"] == "tmall-lili")["enabled"] = False
 
+        def broken() -> dict:
+            return {shop["storeKey"]: shop for shop in shop_followup_config.load()["shops"] if "configError" in shop}
+
         with with_files(disabled_account):
-            with self.assertRaisesMessage(shop_followup_config.FollowupConfigError, "tmall-lili 在账号文件里已停用"):
-                shop_followup_config.load()
+            self.assertEqual([(key, shop["shopName"], shop["platform"]) for key, shop in broken().items()],
+                             [("tmall-lili", "天猫-志高丽力专卖店", "天猫")])
+            self.assertIn("在账号文件里已停用", broken()["tmall-lili"]["configError"])
+            self.assertEqual(len(shop_followup_config.load()["shops"]), 7)
 
         def twice(name, value):
             if name == "tmall-store-accounts.json":
                 value["stores"].append({"storeKey": STORE, "platform": "天猫", "shopName": "天猫-重名"})
 
-        with with_files(twice):
-            with self.assertRaisesMessage(shop_followup_config.FollowupConfigError, "出现了两次"):
+        with with_files(twice):  # 只有用到这个店铺键的那家报错。
+            self.assertEqual(list(broken()), [STORE])
+            self.assertIn("出现了两次", broken()[STORE]["configError"])
+
+        def misspelled(name, value):
+            if name == "shop-followup.json":
+                value["shops"][0]["storeKey"] = "jd-拼错了"
+                value["shops"][1]["erpChannel"] = ""
+                value["shops"][2]["listOnly"] = [{"a": 1}]
+                value["shops"].append(dict(value["shops"][3]))
+
+        with with_files(misspelled):
+            found = broken()
+            self.assertEqual([shop["configError"].split(" ", 2)[2] for shop in found.values()],
+                             ["不在店铺账号文件里", "缺少吉客云店名或渠道名",
+                              "的 listOnly 只能写 sales_mom、sales_yoy、stock_out", "在跟进配置里写了两次"])
+            self.assertEqual(found["jd-拼错了"]["shopName"], "志高切肉机旗舰店（志高迈德豪）")
+
+        def shared(change):
+            def apply(name, value):
+                if name == "shop-followup.json":
+                    change(value)
+            return apply
+
+        for change in (lambda value: value["rules"].pop("dropPercent"),
+                       lambda value: value["rules"].update(retryTime="晚上"),
+                       lambda value: value["calendar"]["promotions"][0].pop("days"),
+                       lambda value: value.update(shops=["x"])):
+            with with_files(shared(change)), self.assertRaises(shop_followup_config.FollowupConfigError):
                 shop_followup_config.load()
+
+    def test_broken_account_file_only_stops_the_shops_listed_in_it(self):
+        read = shop_followup_config._read
+
+        def fake(name):
+            if name == "tmall-store-accounts.json":
+                raise shop_followup_config.FollowupConfigError(f"配置文件 {name} 读不出来")
+            value = json.loads(json.dumps(read(name)))
+            for item in value.get("shops") or []:
+                item["enabled"] = True
+            return value
+
+        with patch("workflow.shop_followup_config._read", fake):
+            shops = shop_followup_config.load()["shops"]
+        self.assertEqual([shop["platform"] for shop in shops if "configError" not in shop], ["京东"] * 4)
+        self.assertEqual({(shop["platform"], shop["configError"]) for shop in shops if "configError" in shop},
+                         {("天猫", "配置文件 tmall-store-accounts.json 读不出来")})
 
     def test_new_year_fallback_blocks_only_the_week_on_week_comparison(self):
         calendar = shop_followup_config.load()["calendar"]
@@ -942,6 +991,99 @@ class TmallFlowTests(TestCase):
         self.assertIn("涉及：天猫亿用、天猫丽力", sent)
         jd_part = sent.split(TMALL_NAME)[0]
         self.assertNotIn("发货额", jd_part.split("A 切片机 A")[0])
+
+
+def disabled_accounts(*keys: str):
+    """四家京东店里，把 ``keys`` 在账号文件里写成停用。"""
+    read = shop_followup_config._read
+
+    def fake(name):
+        value = json.loads(json.dumps(read(name)))
+        for row in value.get("stores") or []:
+            if row.get("storeKey") in keys:
+                row["enabled"] = False
+        return value
+
+    return patch("workflow.shop_followup_config._read", fake)
+
+
+class ConfigErrorFlowTests(TestCase):
+    DAY = date(2026, 8, 20)
+
+    def run_check(self, sources, hour=13):
+        run_id = f"run-{uuid4()}"
+        result = service.check(run_id, datetime(2026, 8, 20, hour, tzinfo=service.SHANGHAI), [], sources)
+        service.settle(run_id)
+        return result
+
+    def sources(self):
+        return four_shops(self.DAY, {key: [f"ZG-SHOP{n}"] for n, key in enumerate(SHOPS)}, jd=falling)
+
+    def others(self, bad):
+        return (set(ShopFollowupIssue.objects.exclude(store_key=bad).values_list("store_key", "kind", "object_key")),
+                {row.store_key: {kind: row.result[kind]["state"] for kind in service.KIND_LABELS}
+                 for row in ShopFollowupCheck.objects.exclude(store_key=bad)})
+
+    def test_one_misconfigured_shop_is_named_at_once_and_the_others_carry_on(self):
+        bad, name = SHOPS[1], NAMES[1]
+        self.run_check(self.sources())
+        baseline = self.others(bad)
+        for model in (ShopFollowupNotice, ShopFollowupIssue, ShopFollowupCheck):
+            model.objects.all().delete()
+
+        with disabled_accounts(bad):
+            noon = self.run_check(self.sources())
+            evening = self.run_check(self.sources(), hour=18)
+            page = service.overview(bad, "open", 1, 20)
+        self.assertEqual(self.others(bad), baseline)
+        line = f"{name}：配置写错，今天没查。店铺 {bad} 在账号文件里已停用，不能在这里打开"
+        self.assertEqual(noon["text"].count(line), 1, noon["text"])
+        self.assertNotIn(f"还没查完（18:00 再查）：{name}", noon["text"])
+        self.assertNotIn(name, evening["text"])  # 当天说一次。
+        self.assertFalse(ShopFollowupIssue.objects.filter(store_key=bad).exists())
+        self.assertEqual({row["tag"]["label"] for row in page["today"]["rows"]}, {"缺数"})
+        self.assertIn(f"配置写错：店铺 {bad} 在账号文件里已停用", page["today"]["rows"][0]["text"])
+        self.assertEqual(page["warnings"],
+                         [f"{name} 配置写错，没有检查：店铺 {bad} 在账号文件里已停用，不能在这里打开"])
+
+    def test_a_config_broken_after_noon_keeps_the_noon_result(self):
+        bad, name = SHOPS[1], NAMES[1]
+        self.run_check(self.sources())
+        with disabled_accounts(bad):
+            evening = self.run_check(self.sources(), hour=18)
+        self.assertIn(f"{name}：配置写错，复查没做，上次查到的结果保留。", evening["text"])
+        row = ShopFollowupCheck.objects.get(store_key=bad)
+        self.assertEqual(row.result["sales_mom"]["state"], "done")
+
+    def test_every_shop_misconfigured_still_sends_a_message(self):
+        with disabled_accounts(*SHOPS):
+            result = self.run_check({})
+        self.assertEqual(result["noticeCount"], 4)
+        self.assertEqual(result["text"].count("配置写错，今天没查"), 4)
+        self.assertNotIn("日期表需要补填", result["text"])
+
+    def test_a_single_misconfigured_shop_says_why(self):
+        read = shop_followup_config._read
+
+        def fake(name):
+            value = json.loads(json.dumps(read(name)))
+            if name == "shop-followup.json":
+                value["shops"] = [{**value["shops"][0], "erpChannel": ""}]
+            return value
+
+        with patch("workflow.shop_followup_config._read", fake):
+            result = self.run_check({})
+        self.assertIn(f"配置写错，今天没查。店铺 {STORE} 缺少吉客云店名或渠道名", result["text"])
+        self.assertNotIn("日期表需要补填", result["text"])
+
+    def test_unusable_shared_config_is_said_in_the_message(self):
+        error = shop_followup_config.FollowupConfigError("配置文件 shop-followup.json 读不出来")
+        with patch("workflow.shop_followup_config.load", side_effect=error):
+            result = self.run_check({})
+        self.assertEqual(result["noticeCount"], 1)
+        self.assertIn("今天没有检查任何店", result["text"])
+        self.assertIn("配置写错：配置文件 shop-followup.json 读不出来", result["text"])
+        self.assertFalse(ShopFollowupNotice.objects.exists())
 
 
 class ShopDifferenceTextTests(SimpleTestCase):

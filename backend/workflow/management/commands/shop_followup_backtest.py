@@ -65,6 +65,8 @@ class Command(BaseCommand):
         shop = next((item for item in config["shops"] if item["storeKey"] == options["store"]), None)
         if options["store"] and not shop:
             raise CommandError(f"配置里没有启用的店铺 {options['store']}")
+        if shop and "configError" in shop:
+            raise CommandError(f"这家店配置写错：{shop['configError']}")
         list_only = set(shop["listOnly"]) if shop else set()
         for kind, label in (("sales_mom", "环比"), ("sales_yoy", "同比")):
             for use_calendar in (False, True):

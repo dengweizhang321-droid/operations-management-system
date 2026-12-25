@@ -57,7 +57,8 @@ def _replayed_write(request, principal, prepare, apply, fallback: str):
 
 
 def _config_error(error) -> object:
-    return _json({"error": str(error), "code": "config_invalid"}, 503)
+    # 代理层会改掉错误码，页面按开头这几个字认出是配置问题。
+    return _json({"error": f"配置写错，所有店都没有检查：{error}", "code": "config_invalid"}, 503)
 
 
 def _write(request, names: set[str], handler, fallback: str):
@@ -89,9 +90,13 @@ def check(request):
             raise _invalid("deliveries 无效")
 
         def prepare():
-            config = shop_followup_config.load()
+            try:
+                config = shop_followup_config.load()
+            except shop_followup_config.FollowupConfigError:
+                return {}  # 不取数；检查会把原因写进消息。
             as_of = scheduled.astimezone(service.SHANGHAI).date() - timedelta(days=1)
-            return shop_followup_reads.read_all(config["shops"], as_of, config["rules"]["topOrderCount"], principal)
+            shops = [shop for shop in config["shops"] if "configError" not in shop]
+            return shop_followup_reads.read_all(shops, as_of, config["rules"]["topOrderCount"], principal)
 
         return prepare, lambda sources: service.check(run_id, scheduled, deliveries, sources)
 
