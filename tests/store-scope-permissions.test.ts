@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
-import { registerHooks } from "node:module";
+import { register } from "node:module";
 import path from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
@@ -11,23 +11,21 @@ const state = {
   email: "clerk@example.test",
   user: {} as Record<string, unknown>,
   outbound: [] as string[],
+  identityChecks: 0,
 };
 (globalThis as typeof globalThis & { __storeScope?: unknown }).__storeScope = { env: { TERUISI_RUNTIME_ENV: "production" }, state };
 
-registerHooks({
-  resolve(specifier, context, nextResolve) {
-    if (specifier === "cloudflare:workers") {
-      return { url: "data:text/javascript,export const env=globalThis.__storeScope.env;", shortCircuit: true };
-    }
-    if (specifier === "next/headers") {
-      return {
-        url: "data:text/javascript,export async function headers(){return new Headers({host:'localhost:3000','oai-authenticated-user-email':globalThis.__storeScope.state.email});}export async function cookies(){return {get(){},getAll(){return []}};}",
-        shortCircuit: true,
-      };
-    }
-    return nextResolve(specifier, context);
-  },
-});
+// `register`, not `registerHooks`: CI runs Node 22.13, which only has the former.
+const stubs = {
+  "cloudflare:workers": "data:text/javascript,export const env=globalThis.__storeScope.env;",
+  "next/headers": "data:text/javascript,export async function headers(){return new Headers({host:'localhost:3000','oai-authenticated-user-email':globalThis.__storeScope.state.email});}export async function cookies(){return {get(){},getAll(){return []}};}",
+};
+register(`data:text/javascript,${encodeURIComponent(`
+  const stubs = ${JSON.stringify(stubs)};
+  export async function resolve(specifier, context, nextResolve) {
+    return Object.hasOwn(stubs, specifier) ? { url: stubs[specifier], shortCircuit: true } : nextResolve(specifier, context);
+  }
+`)}`);
 
 const reader = "http://127.0.0.1:18101";
 process.env.TERUISI_DJANGO_ACCESS_CONTROL_READER_BASE_URL = reader;
