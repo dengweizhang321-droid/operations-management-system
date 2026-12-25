@@ -154,8 +154,11 @@ def query_plans(options: dict[str, object]) -> dict[str, object]:
     total = rows.count()
     offset = (page - 1) * page_size
     page_rows = list(rows[offset : offset + page_size])
+    from .arrivals import arrival_summaries
+
+    arrivals = arrival_summaries(page_rows)
     return {
-        "items": [plan_payload(plan) for plan in page_rows],
+        "items": [{**plan_payload(plan), "arrival": arrivals[plan.id]} for plan in page_rows],
         "pagination": {
             "page": page,
             "pageSize": page_size,
@@ -334,6 +337,10 @@ def update_plan(
     status: str,
     planned_quantity: int | None,
     draft_fields: dict[str, object] | None = None,
+    *,
+    actor_email: str = "",
+    arrival_quantity: int | None = None,
+    arrival_note: str = "",
 ) -> ReplenishmentPlanItem | None:
     if status not in STATUSES:
         raise InventoryApiError("备货计划状态无效")
@@ -370,6 +377,9 @@ def update_plan(
             plan.coverage_days_tenths = round(float(days) * 10) if days is not None else None
         start_cycle(plan, previous_quantity)
         plan.save()
+        from .arrivals import on_plan_status_change
+
+        on_plan_status_change(plan, actor_email=actor_email, quantity=arrival_quantity, note=arrival_note)
         bump_revision({"kind": "replenishment_update", "planId": plan.id, "status": status})
         return plan
 
