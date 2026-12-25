@@ -643,6 +643,21 @@ class FourShopTests(TestCase):
         self.assertIn("没有新情况：志高商用设备旗舰店、志高商用洗碗机旗舰店", result["text"])
         self.assertEqual(ShopFollowupNotice.objects.count(), 2)
         self.assertFalse(ShopFollowupIssue.objects.filter(notified_at__isnull=True).exists())
+        # SKU 数和成交额是两家加起来的，不是只写第一家的。
+        one = ShopFollowupIssue.objects.get(store_key=STORE).evidence
+        other = ShopFollowupIssue.objects.get(store_key=SHOPS[1]).evidence
+        total = rules.money(one["amount30Cents"] + other["amount30Cents"])
+        line = f"2 家合计涉及 {one['skuCount'] + other['skuCount']} 个 SKU，近 30 天成交 {total}"
+        self.assertIn(line, result["text"])
+        self.assertEqual(result["text"].count("近 30 天成交"), 1)
+
+    def test_the_seventh_day_reminder_of_a_shared_item_also_adds_up(self):
+        sources = four_shops(self.DAY, {STORE: ["ZG-SAME"], SHOPS[1]: ["ZG-SAME"]})
+        self.run_four(sources)
+        later = self.DAY + timedelta(days=6)
+        result = self.run_four(four_shops(later, {STORE: ["ZG-SAME"], SHOPS[1]: ["ZG-SAME"]}), day=later)
+        self.assertIn("已经第 7 天", result["text"])
+        self.assertIn("2 家合计涉及", result["text"])
 
     def test_one_failing_shop_does_not_take_the_others_down_and_is_named(self):
         bad, name = SHOPS[1], NAMES[1]

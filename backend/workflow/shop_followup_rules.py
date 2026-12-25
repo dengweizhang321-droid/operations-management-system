@@ -244,7 +244,7 @@ def stock_window(facts: dict, check_date: date, data_date: date, tracked: set[st
             "planOrderDate": item.get("latestReplenishmentOrderDate"),
             "unknownReason": unknown_reason(item),
             "amount30Cents": sum(sku["amount30Cents"] for sku in skus),
-            "skuIds": [sku["skuId"] for sku in skus][:10],
+            "skuCount": len(skus), "skuIds": [sku["skuId"] for sku in skus][:10],
         }
     # 判断不了的和人工标健康不判断的，都不算覆盖到了。
     judged = {code for code in set(sold) & set(watched)

@@ -102,6 +102,15 @@ def unknown_line(code: str, product: dict) -> str:
             f"请到广东仓监控{action}；在那之前不再提醒，页面一直列着。")
 
 
+def stock_sales_line(evidences: list[dict]) -> str:
+    """涉及几个 SKU、卖了多少；几家店缺同一个货时给合计。"""
+    skus = sum(item.get("skuCount", len(item.get("skuIds") or [])) for item in evidences)
+    amounts = [item.get("amount30Cents") for item in evidences]
+    total = None if None in amounts else sum(amounts)
+    prefix = f"{len(evidences)} 家合计" if len(evidences) > 1 else ""
+    return f"{prefix}涉及 {skus} 个 SKU，近 30 天成交 {money(total)}"
+
+
 def stock_lines(evidence: dict) -> list[str]:
     available = evidence.get("available")
     line = f"广东仓可用 {'无记录' if available is None else available}"
@@ -118,7 +127,7 @@ def stock_lines(evidence: dict) -> list[str]:
         lines.append("备货计划：有一张草稿没确认")
     else:
         lines.append("备货计划：没有")
-    lines.append(f"涉及 {len(evidence.get('skuIds') or [])} 个 SKU，近 30 天成交 {money(evidence.get('amount30Cents'))}")
+    lines.append(stock_sales_line([evidence]))
     return lines
 
 

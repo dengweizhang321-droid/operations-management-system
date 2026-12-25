@@ -442,6 +442,12 @@ def _merge(entries: list) -> list[dict]:
             first["shops"] = [*first["shops"], *item["shops"]]
             first["notices"] = [*first["notices"], *(n for n in item["notices"] if n["key"] not in keys)]
             first["repeat"] = first["repeat"] or item["repeat"]
+    for item in merged:
+        if item["issue"] and len(item["notices"]) > 1:  # 几家店缺同一个货：那一行写合计。
+            evidences = [notice["issue"].evidence for notice in item["notices"]]
+            own, combined = text.stock_sales_line(evidences[:1]), text.stock_sales_line(evidences)
+            for level in ("full", "plain", "short"):
+                item[level] = [combined if line == own else line for line in item[level]]
     return merged
 
 
