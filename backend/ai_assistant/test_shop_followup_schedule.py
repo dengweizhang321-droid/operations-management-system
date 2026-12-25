@@ -11,7 +11,7 @@ from unittest.mock import Mock, patch
 from django.test import TestCase, override_settings
 from django.utils import timezone
 
-from workflow import shop_followup_views
+from workflow import shop_followup_config, shop_followup_views
 from workflow.models import ShopFollowupIssue, ShopFollowupNotice, WorkflowOperationsWriteAuthority
 from workflow.tests.test_shop_followup import STORE, make_facts, only
 
@@ -50,6 +50,33 @@ class ShopFollowupScheduleTests(TestCase):
         _item, queued = self._create_and_queue("shop_followup", hour=13)
         schedules.step(self.reader, sender)
         return m.AiDingTalkScheduleRun.objects.get(pk=queued["id"])
+
+    def test_unusable_config_is_sent_instead_of_failing_quietly(self):
+        sender = Mock(side_effect=stage._accepted_delivery)
+        error = shop_followup_config.FollowupConfigError("配置文件 shop-followup.json 读不出来")
+        with patch("workflow.shop_followup_config.load", side_effect=error):
+            run = self.run_once(sender)
+        self.assertEqual((run.status, run.error_code), ("sent", ""), run.stage_details_json)
+        self.assertIn("今天没有检查任何店", sender.call_args.args[1])
+
+    def test_a_misconfigured_shop_is_not_read(self):
+        broken = {"storeKey": "tmall-lili", "platform": "天猫", "shopName": "天猫-丽力", "configError": "写错了"}
+        real, asked = shop_followup_config.load, []
+
+        def load():
+            config = real()
+            return {**config, "shops": [*config["shops"], broken]}
+
+        def read(shops, *args):
+            asked.extend(shop["storeKey"] for shop in shops)
+            return _facts(shops, *args)
+
+        sender = Mock(side_effect=stage._accepted_delivery)
+        with patch("workflow.shop_followup_config.load", load), \
+                patch("workflow.shop_followup_reads.read_all", side_effect=read):
+            self.run_once(sender)
+        self.assertEqual(asked, [STORE])
+        self.assertIn("天猫-丽力：配置写错，今天没查。写错了", sender.call_args.args[1])
 
     def test_new_issue_is_sent_without_a_model_and_is_settled_then_stays_quiet(self):
         sender = Mock(side_effect=stage._accepted_delivery)
