@@ -662,6 +662,19 @@ class ChangedSinceDraftTests(BusinessDraftCase):
             self.confirm(other)
         self.assertEqual(write.call_count, 1)
 
+    def test_an_item_changed_midway_does_not_claim_the_batch_did_not_run(self):
+        row = self.draft(INV, {"subAction": "update_plan_status", "planIds": ["p1", "p2"], "status": "cancelled"})
+        real = action_drafts.dispatch_action_payload
+
+        def late(*args, **kwargs):
+            kwargs["pins"]["plans"]["p2"] = {"status": "confirmed", "plannedQuantity": 4}
+            return real(*args, **kwargs)
+
+        with patch.object(action_drafts, "dispatch_action_payload", late):
+            result = self.confirm(row)["receipt"]["result"]
+        self.assertEqual(result["updatedCount"], 1)
+        self.assertEqual([item["error"] for item in result["failures"]], ["内容刚被改过，请重新下指令。这一项没有执行。"])
+
     def test_an_unreadable_value_keeps_the_draft(self):
         row = self.draft(INV, {"subAction": "sync_plan_to_dingtalk", "planIds": ["p1"]})
         for status in (409, 502, 503):  # 409 is what a read gets while stock is being imported

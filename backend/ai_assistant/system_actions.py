@@ -948,7 +948,8 @@ def execute_inventory_plan_action(
             return _signed_request_json(*args, **kwargs)
         except AiError as error:
             if pins and getattr(error, "writer_code", "") == changed_code:
-                raise AiError("内容刚被改过，请重新下指令。本次没有执行。", "conflict", 409) from error
+                # One item of a batch: the others may well have run.
+                raise AiError("内容刚被改过，请重新下指令。这一项没有执行。", "conflict", 409) from error
             raise
 
     if sub_action == "batch_create_plans":
