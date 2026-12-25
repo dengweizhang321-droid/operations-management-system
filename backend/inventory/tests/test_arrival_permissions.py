@@ -5,6 +5,7 @@ from importlib import import_module
 import unittest
 from unittest.mock import patch
 
+from django.apps import apps
 from django.db import DatabaseError, connection, transaction
 from django.test import SimpleTestCase, TestCase
 
@@ -12,6 +13,7 @@ from inventory import arrivals
 from inventory.arrival_permissions import GROUP_DELIVERY_READ_COLUMNS, GROUP_DELIVERY_TABLE
 from inventory.models import InventoryImportScopeHead
 from inventory.tests import test_arrivals as flow
+from system_datasets.catalog import MANIFEST
 from system_datasets.permissions import grant_columns
 from teruisi_backend import health
 
@@ -31,6 +33,17 @@ class GroupDeliveryRegistrationTests(SimpleTestCase):
         self.assertEqual(GROUP_DELIVERY_READ_COLUMNS, migration.GROUP_READ_COLUMNS)
         self.assertNotIn(GROUP_DELIVERY_TABLE, health.REQUIRED_INVENTORY_COLUMNS)
         self.assertIn(GROUP_DELIVERY_TABLE, health.REQUIRED_INVENTORY_WRITER_COLUMNS)
+
+
+class ArrivalDatasetManifestTests(SimpleTestCase):
+    def test_every_column_of_the_arrival_tables_is_registered(self):
+        # 中央授权按清单逐列发；后加的列漏登记，重跑授权脚本后读账号就读不到。
+        specs = {item["table"]: item for item in MANIFEST["datasets"] if item["domain"] == "inventory"}
+        for table in ARRIVAL_TABLES:
+            model = apps.get_model("inventory", specs[table]["model"])
+            self.assertEqual(
+                set(specs[table]["fields"]) | set(specs[table]["excludedFields"]),
+                {field.attname for field in model._meta.concrete_fields}, table)
 
 
 @unittest.skipUnless(connection.vendor == "postgresql", "需要 PostgreSQL 和真实角色")

@@ -18416,6 +18416,11 @@
           "column": "uncertain",
           "unit": null
         },
+        "doubts": {
+          "type": "CharField",
+          "column": "doubts",
+          "unit": null
+        },
         "computed_at": {
           "type": "DateTimeField",
           "column": "computed_at",
@@ -18523,6 +18528,12 @@
           "type": "DateTimeField",
           "column": "created_at",
           "unit": null
+        },
+        "ledger": {
+          "type": "JSONField",
+          "column": "ledger",
+          "unit": null,
+          "json": true
         }
       },
       "excludedFields": {},
@@ -18577,6 +18588,12 @@
           "column": "plan_ids",
           "unit": null
         },
+        "override_ids": {
+          "type": "JSONField",
+          "column": "override_ids",
+          "unit": null,
+          "json": true
+        },
         "covered_through": {
           "type": "DateField",
           "column": "covered_through",
@@ -18598,7 +18615,9 @@
           "unit": null
         }
       },
-      "excludedFields": {},
+      "excludedFields": {
+        "source_token": "凭据、执行栅栏或内部存储定位信息不对 AI 暴露"
+      },
       "keys": [
         "id"
       ],
