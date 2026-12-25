@@ -362,6 +362,7 @@ def _recalculate_product(context: Context, code: str, anchor_dates: tuple[date, 
         state.rule_version = RULE_VERSION
         state.plans_digest = plans_digest(plans, overrides, baselines)
         state.plan_ids = sorted(plan.id for plan in plans)
+        state.override_ids = sorted(item.id for item in overrides.values())
         state.covered_through = max(covered) if covered else None
         state.sales_as_of = context.sales_as_of
         state.error_code = ""
@@ -494,6 +495,11 @@ def describe(plans: list[ReplenishmentPlanItem]) -> dict[str, dict[str, object]]
         state = states.get(plan.product_code)
         override = overrides.get(plan.id)
         rows = allocations.get(plan.id, [])
+        # 改数之后还没重算成功：旧分摊是按改数前算的，和人工数相加会把同一批货记两遍。
+        outdated = (override is not None and override.kind == "set"
+                    and (state is None or override.id not in state.override_ids))
+        if outdated:
+            rows = []
         estimated = sum(int(row.quantity) for row in rows if row.source == "estimated")
         manual = sum(int(row.quantity) for row in rows if row.source == "manual")
         closed = override if override is not None and override.kind == "close" else None
@@ -525,7 +531,10 @@ def describe(plans: list[ReplenishmentPlanItem]) -> dict[str, dict[str, object]]
             # 人工填过的数是确定的，算不出时也照常显示。
             if known or override is not None:
                 received = rules.received_total(plan.status, _rule_override(override), estimated)
-        if received is not None and override is not None and override.received_quantity is not None and state:
+        if received is not None:
+            received = min(received, int(plan.planned_quantity))
+        if (received is not None and override is not None and override.received_quantity is not None
+                and state and not outdated):
             backed = manual if closed is None else closed.recognized_quantity
             unbacked = max(0, int(override.received_quantity) - int(backed)) if backed is not None else 0
         if received is None:
@@ -878,6 +887,8 @@ def record_closing(plan: ReplenishmentPlanItem, actor: str, next_status: str) ->
     if counted:
         recognized = sum(int(value) for value in PlanArrivalAllocation.objects.filter(
             plan_id=plan.id).values_list("quantity", flat=True))
+        if current is not None:
+            recognized = min(recognized, current)
     _replace_override(
         plan, kind="close", active=True, received_quantity=current,
         through_date=state.covered_through if counted else None, recognized_quantity=recognized,

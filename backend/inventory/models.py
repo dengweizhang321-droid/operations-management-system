@@ -674,6 +674,7 @@ class InventoryArrivalState(models.Model):
     rule_version = models.CharField(max_length=16)
     plans_digest = models.CharField(max_length=64)
     plan_ids = models.JSONField(default=list)  # 上次参与分摊的计划
+    override_ids = models.JSONField(default=list)  # 上次计算用到的人工记录
     covered_through = models.DateField(null=True, blank=True)
     sales_as_of = models.DateField(null=True, blank=True)
     error_code = models.CharField(max_length=64, default="", blank=True)

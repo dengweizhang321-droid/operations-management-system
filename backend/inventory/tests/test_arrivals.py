@@ -312,6 +312,29 @@ class ArrivalFlowTests(TestCase):
                          [("received_cleared", 10, "op@example.invalid"),
                           ("received_set", 4, "op@example.invalid")])
 
+    def sales_down(self):
+        return patch("inventory.arrivals._fetch_outflows",
+                     side_effect=InventoryApiError("销售数据暂时读不到", status=503))
+
+    def test_a_manual_number_is_never_added_to_what_was_computed_before_it(self):
+        for ordered, status in ((20, "completed"), (10, "completed"), (10, "cancelled")):
+            with self.subTest(ordered=ordered, status=status), transaction.atomic():
+                self.plan("A", -10, ordered)
+                self.publish(-10, 0)
+                self.publish(-9, 7)
+                self.ship(-1, 1, code="OTHER")
+                arrivals.recalculate(OPERATOR, start=True)
+                with self.sales_down():
+                    result = arrivals.set_received(OPERATOR, "A", 7, self.at(0), "就是 7 件", 7)
+                    self.assertFalse(result["recalculated"])
+                    self.assertEqual((result["item"]["receivedQuantity"], result["item"]["outstandingQuantity"],
+                                      result["item"]["calcStatus"], result["item"]["unbackedQuantity"]),
+                                     (7, ordered - 7, "stale", 0))
+                    update_plan("A", status, None)
+                record = PlanArrivalOverride.objects.get(plan_id="A", active=True)
+                self.assertEqual((record.received_quantity, record.cancelled_quantity), (7, ordered - 7))
+                transaction.set_rollback(True)
+
     def test_completing_without_a_calculation_records_nothing_made_up(self):
         self.plan("early", -30, 5)
         self.publish(-10, 0)

@@ -609,6 +609,7 @@ REQUIRED_INVENTORY_COLUMNS = {
     },
     "inventory_arrival_states": {
         "id", "warehouse", "product_code", "status", "rule_version", "plans_digest", "plan_ids",
+        "override_ids",
         "covered_through", "sales_as_of", "error_code", "computed_at",
     },
     "replenishment_plan_events": {
