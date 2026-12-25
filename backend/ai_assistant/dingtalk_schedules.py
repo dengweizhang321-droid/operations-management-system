@@ -482,15 +482,21 @@ def _run_deterministic_schedule(row, run, principal, channel_guard):
             "gapDigest": res.get("gapDigest"),
             "counts": res.get("counts"),
         }
-        if not res.get("shouldNotify"):
+        # One line goes out every day, also with no gap or the same gap as last time, so
+        # a silent noon means the computer or a service is down. The digest is still
+        # committed only for a result that was not reported before.
+        text = str(res.get("dailyText") or res.get("digestText") or "")
+        if not text:
             return "schedule_no_alerts", facts, "", None, {}
-        commit_body: dict = {"date": local_date.isoformat(), "dryRun": False, "commitDigest": True}
-        if isinstance(res.get("gapDigest"), str) and res["gapDigest"].strip():
-            commit_body["ackDigest"] = res["gapDigest"].strip()
-            if isinstance(res.get("counts"), dict):
-                commit_body["counts"] = res["counts"]
-        extra = {"postDeliveryCommit": ("ops_daily_gap_reconcile", commit_body)}
-        return None, facts, dingtalk.plain_reply(str(res.get("digestText") or ""), truncate=True), None, extra
+        extra = {}
+        if res.get("shouldNotify"):
+            commit_body: dict = {"date": local_date.isoformat(), "dryRun": False, "commitDigest": True}
+            if isinstance(res.get("gapDigest"), str) and res["gapDigest"].strip():
+                commit_body["ackDigest"] = res["gapDigest"].strip()
+                if isinstance(res.get("counts"), dict):
+                    commit_body["counts"] = res["counts"]
+            extra = {"postDeliveryCommit": ("ops_daily_gap_reconcile", commit_body)}
+        return None, facts, dingtalk.plain_reply(text, truncate=True), None, extra
 
     if mode == "ops_jackyun_link_check":
         res = system_actions.run_ops_jackyun_link_check(

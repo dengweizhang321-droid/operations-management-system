@@ -1022,15 +1022,18 @@ class Stage23DeterministicSchedulesTests(TestCase):
             ("GET", "/api/market/benchmark-groups"): market_views.benchmark_groups,
         }
 
-        # 1) ops_daily_gap_reconcile via HMAC HTTP: no alerts -> denied/schedule_no_alerts, then gap -> sent
+        # 1) ops_daily_gap_reconcile via HMAC HTTP: no gap -> daily check still sent, then gap -> sent
         _, q1 = self._create_and_queue("ops_daily_gap_reconcile", hour=12, minute=30)
         sender = Mock(side_effect=_accepted_delivery)
-        with patch("workflow.autoimport_daily_gap.run_daily_gap_reconcile", return_value={"date": "2026-12-23", "status": "ok_no_gap", "shouldNotify": False, "gapDigest": "ok", "counts": {"missing": 0}, "digestText": ""}), \
+        with patch("workflow.autoimport_daily_gap.run_daily_gap_reconcile", return_value={"date": "2026-12-23", "status": "ok_no_gap", "shouldNotify": False, "gapDigest": "ok", "counts": {"missing": 0}, "digestText": "", "dailyText": "【每日数据检查】昨天的数据应到 24 项，已到 24 项，没有缺的。"}), \
+                patch("workflow.autoimport_daily_gap.ack_daily_gap_digest") as mock_ack_none, \
                 patch("ai_assistant.system_actions.urllib.request.urlopen", side_effect=_route_map(self.rf, routes)) as mock_open:
             schedules.step(reader, sender)
-        sender.assert_not_called()
+        self.assertIn("没有缺的", sender.call_args.args[1])
+        self.assertEqual(mock_open.call_count, 1)
         self.assertEqual(mock_open.call_args.args[0].full_url, "http://127.0.0.1:8062/api/workflow/ops-checks/gap")
-        self.assertEqual(m.AiDingTalkScheduleRun.objects.get(pk=q1["id"]).error_code, "schedule_no_alerts")
+        self.assertEqual(m.AiDingTalkScheduleRun.objects.get(pk=q1["id"]).status, "sent")
+        mock_ack_none.assert_not_called()
 
         _, q2 = self._create_and_queue("ops_daily_gap_reconcile", hour=12, minute=31)
         with patch("workflow.autoimport_daily_gap.run_daily_gap_reconcile", return_value={"date": "2026-12-23", "status": "gaps_found", "shouldNotify": True, "gapDigest": "abc123", "counts": {"missing": 1}, "digestText": "【12:30 自动导入日对账】真缺失 1 项"}), \
