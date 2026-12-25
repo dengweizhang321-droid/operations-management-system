@@ -124,6 +124,24 @@ class RuleTests(SimpleTestCase):
         self.assertEqual((result["state"], result["previousStart"], result["previousEnd"], result["met"]),
                          ("done", "2027-02-22", "2027-02-28", True))
 
+    def test_two_quiet_shipping_days_while_jd_still_sells_are_missing_not_a_drop(self):
+        day = date(2026, 8, 19)
+
+        def yoy(jd, quiet=2):
+            facts = make_facts(day + timedelta(days=1), jd=jd, erp=lambda d: 0 if (day - d).days < quiet else 1_000_000)
+            return rules.window("sales_yoy", rules.sales_series(facts), day, 20)
+
+        renamed = yoy(flat)
+        self.assertEqual((renamed["state"], renamed["met"]), ("missing", False))
+        self.assertEqual(renamed["missing"], ["吉客云近几天没有这家店的发货，请核对店名"])
+        self.assertEqual(yoy(flat, quiet=1)["state"], "done")
+        # 订单少的店：京东近 3 天里有一天确实没成交，空两天发货照常比。
+        self.assertEqual(yoy(lambda d: 0 if (day - d).days == 2 else 1_000_000)["state"], "done")
+        # 京东的数没到时分不清，不判断。
+        unsure = make_facts(day + timedelta(days=1), erp=lambda d: 0 if (day - d).days < 2 else 1_000_000)
+        unsure["netshop"] = None
+        self.assertEqual(rules.window("sales_yoy", rules.sales_series(unsure), day, 20)["state"], "missing")
+
     def test_four_shops_resolve_with_distinct_names(self):
         shops = shop_followup_config.load()["shops"]
         self.assertEqual([shop["storeKey"] for shop in shops],
@@ -401,6 +419,16 @@ class FlowTests(TestCase):
         row = ShopFollowupCheck.objects.get(run_date=day)
         self.assertEqual((row.complete, row.result["stock_out"]["coverage"]["matchedSkuCount"]), (True, 1))
 
+    def test_a_renamed_erp_shop_is_reported_for_checking_and_opens_nothing(self):
+        day = date(2026, 8, 20)
+        renamed = lambda d: 0 if (day - d).days <= 2 else 1_000_000
+        _run, noon = self.run_check(day, erp=renamed)
+        self.assertEqual((noon["noticeCount"], ShopFollowupIssue.objects.count()), (0, 0))
+        _run, evening = self.run_check(day, hour=18, erp=renamed)
+        self.assertIn("吉客云近几天没有这家店的发货，请核对店名", evening["text"])
+        self.assertNotIn("少卖", evening["text"])
+        self.assertEqual(ShopFollowupIssue.objects.count(), 0)
+
     def test_an_unjudgeable_item_is_announced_once(self):
         start = date(2026, 8, 20)
         texts = [self.stock_check(start + timedelta(days=offset), hour, **self.NO_LEAD)["text"]
@@ -545,17 +573,23 @@ class ZeroSalesTests(TestCase):
     def test_a_jd_day_without_orders_is_zero_only_when_product_data_agrees(self):
         _batch("overview", "jd_shop_overview", "trade_overview", "店")
         _batch("sku", "jd_sku_daily", "sku_daily", "店")
-        for day in ("2026-08-17", "2026-08-18", "2026-08-19"):
-            _row(f"o{day}", "overview", "jd_shop_overview", "trade_overview", "店", business_date=day,
+        column, gone = {"成交金额": None}, {"成交额": None}
+        # 8-20 概况那份没有这一列，8-21 商品那份没有（接口改字段名时只有它认得出），8-22 两份都没有。
+        overviews = {"2026-08-17": column, "2026-08-18": column, "2026-08-19": column,
+                     "2026-08-20": gone, "2026-08-21": column, "2026-08-22": gone}
+        for day, raw in overviews.items():
+            _row(f"o{day}", "overview", "jd_shop_overview", "trade_overview", "店", business_date=day, raw_json=raw,
                  metrics_json={"visitors": 30, "transactionAmountCents": None, "transactionCustomers": None})
-        _row("none", "sku", "jd_sku_daily", "sku_daily", "店", business_date="2026-08-17", sku_id="1",
-             transaction_amount_cents=0)
-        _row("sold", "sku", "jd_sku_daily", "sku_daily", "店", business_date="2026-08-18", sku_id="1",
-             transaction_amount_cents=9000)
-        days = {row["date"]: row for row in netshop_facts._overview("店", "2026-08-17", "2026-08-19")}
+        for day, amount, raw in (("2026-08-17", 0, column), ("2026-08-18", 9000, column), ("2026-08-20", 0, column),
+                                 ("2026-08-21", 0, gone), ("2026-08-22", 0, gone)):
+            _row(f"s{day}", "sku", "jd_sku_daily", "sku_daily", "店", business_date=day, sku_id="1",
+                 transaction_amount_cents=amount, raw_json=raw)
+        days = {row["date"]: row for row in netshop_facts._overview("店", "2026-08-17", "2026-08-22")}
         self.assertEqual((days["2026-08-17"]["amountCents"], days["2026-08-17"]["buyers"]), (0, 0))
         self.assertIsNone(days["2026-08-18"]["amountCents"])  # 商品有成交、概况没有：对不上。
         self.assertIsNone(days["2026-08-19"]["amountCents"])  # 商品日数据还没到。
+        for day in ("2026-08-20", "2026-08-21", "2026-08-22"):  # 有一份认不出“成交金额”列，就不能记 0。
+            self.assertIsNone(days[day]["amountCents"], day)
 
     def test_a_shop_day_without_shipments_is_zero_and_a_wrong_name_is_not(self):
         SalesImportBatch.objects.create(
