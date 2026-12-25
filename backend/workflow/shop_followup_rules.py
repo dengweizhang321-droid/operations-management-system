@@ -1,0 +1,344 @@
+"""单店异常跟进的判定规则（纯计算，不访问数据库）。
+
+销售类：某个数据日 ``d`` 的结论只由 ``d`` 往前的两个 7 天窗口决定，所以恢复、漏跑补算和
+数据重导后的复核都用数据本身重算，不靠运行次数累加。缺货类没有库存历史，靠前一次检查记录
+下来的结论。缺任何一天都不判断，不把缺数当 0。
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+from datetime import date, datetime, time, timedelta, timezone
+from zoneinfo import ZoneInfo
+
+from .shop_followup_config import same_day_last_year
+
+SHANGHAI = ZoneInfo("Asia/Shanghai")
+SALES_KINDS = ("sales_mom", "sales_yoy")
+CATCH_UP_DAYS = 7
+
+
+def _parse_time(value: object) -> datetime | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def series(rows: list | None, amount_key: str) -> dict[date, dict]:
+    """Days that are usable: an amount imported after that day ended (Beijing time)."""
+    result: dict[date, dict] = {}
+    for row in rows or []:
+        day = date.fromisoformat(row["date"])
+        completed = _parse_time(row.get("completedAt"))
+        day_end = datetime.combine(day + timedelta(days=1), time(), tzinfo=SHANGHAI)
+        if row.get(amount_key) is None or completed is None or completed < day_end:
+            continue
+        result[day] = {"date": row["date"], "amountCents": int(row[amount_key]),
+                       "batchId": row.get("batchId"), "completedAt": row.get("completedAt")}
+    return result
+
+
+def sales_series(facts: dict) -> dict:
+    """``facts`` = {"netshop", "sales"}; an unreadable source is ``None``."""
+    netshop, sales = facts.get("netshop"), facts.get("sales")
+    return {
+        "jd": None if netshop is None else series(netshop.get("overview"), "amountCents"),
+        "erp": None if sales is None else series(sales.get("current"), "positiveCents"),
+        "erpPrevious": None if sales is None else series(sales.get("previousYear"), "positiveCents"),
+    }
+
+
+def _days(end: date, count: int) -> list[date]:
+    return [end - timedelta(days=offset) for offset in range(count - 1, -1, -1)]
+
+
+def _digest(rows: list[dict]) -> str:
+    text = json.dumps([[row["date"], row["amountCents"]] for row in rows])
+    return hashlib.sha256(text.encode()).hexdigest()[:16]
+
+
+def window(kind: str, data: dict, day: date, drop_percent: int) -> dict:
+    """``state``: done / missing / not_comparable. ``met`` is only meaningful when done."""
+    if kind == "sales_mom":
+        current_source, previous_source, label = data["jd"], data["jd"], "京东交易概况"
+        current_days = _days(day, 7)
+        previous_days = _days(day - timedelta(days=7), 7)
+    else:
+        current_source, previous_source, label = data["erp"], data["erpPrevious"], "吉客云发货"
+        current_days = _days(day, 7)
+        # 先换末日，再往前数满 7 天，闰年不会多一天或少一天。
+        previous_days = _days(same_day_last_year(day), 7)
+    base = {"state": "missing", "dataDate": day.isoformat(), "met": False}
+    if current_source is None or previous_source is None:
+        return {**base, "missing": [f"{label}读取失败"]}
+    missing = [item for item in current_days if item not in current_source]
+    missing += [item for item in previous_days if item not in previous_source]
+    if missing:
+        missing = sorted(set(missing))
+        text = "、".join(f"{item.month} 月 {item.day} 日" for item in missing[:3])
+        return {**base, "missing": [f"{label}缺 {text}" + (f"等 {len(missing)} 天" if len(missing) > 3 else "")]}
+    current_rows = [current_source[item] for item in current_days]
+    previous_rows = [previous_source[item] for item in previous_days]
+    current = sum(row["amountCents"] for row in current_rows)
+    previous = sum(row["amountCents"] for row in previous_rows)
+    result = {
+        "state": "done", "dataDate": day.isoformat(), "current": current, "previous": previous,
+        "currentStart": current_days[0].isoformat(), "currentEnd": current_days[-1].isoformat(),
+        "previousStart": previous_days[0].isoformat(), "previousEnd": previous_days[-1].isoformat(),
+        "days": previous_rows + current_rows, "digest": _digest(previous_rows + current_rows), "met": False,
+        "dropBp": None,
+    }
+    if previous <= 0:
+        return {**result, "state": "not_comparable"}
+    result["dropBp"] = (previous - current) * 10_000 // previous
+    result["met"] = current * 100 <= previous * (100 - drop_percent)
+    return result
+
+
+def not_met_streak(kind: str, data: dict, day: date, drop_percent: int) -> int:
+    """Consecutive data days back from ``day`` on which the condition did not hold."""
+    streak = 0
+    while streak < CATCH_UP_DAYS:
+        result = window(kind, data, day - timedelta(days=streak), drop_percent)
+        if result["state"] != "done" or result["met"]:
+            break
+        streak += 1
+    return streak
+
+
+def walk(kind: str, data: dict, after: date, day: date, drop_percent: int, recovery_days: int) -> dict:
+    """Advance an open issue through every data day since it was last judged (at most 7).
+
+    Returns {"recoveredOn", "lastMet", "lastJudged"}. A missing day neither recovers nor resets.
+    """
+    outcome = {"recoveredOn": None, "lastMet": None, "lastJudged": None}
+    start = max(after + timedelta(days=1), day - timedelta(days=CATCH_UP_DAYS - 1))
+    current = start
+    while current <= day:
+        result = window(kind, data, current, drop_percent)
+        if result["state"] == "done":
+            outcome["lastJudged"] = current
+            if result["met"]:
+                outcome["lastMet"] = current
+            elif not_met_streak(kind, data, current, drop_percent) >= recovery_days:
+                outcome["recoveredOn"] = current
+                break
+        current += timedelta(days=1)
+    return outcome
+
+
+# ---- 缺货 ----
+
+def has_open_plan(item: dict) -> bool:
+    quantity = item.get("replenishmentQuantity")
+    return item.get("replenishmentPlanStatus") == "confirmed" and bool(quantity and quantity > 0)
+
+
+def stock_verdict(item: dict) -> str:
+    """no_stock / urgent / planned（紧急但已有在办计划）/ normal / unknown."""
+    available = item.get("availableQuantity")
+    if available is None:
+        return "unknown"
+    if available <= 0:
+        return "no_stock"
+    # 不看 risk / statusTag：备货跟进会把它们改成健康。
+    if (item.get("riskOverride") or item.get("autoRisk")) == "urgent":
+        return "planned" if has_open_plan(item) else "urgent"
+    return "normal"
+
+
+def stock_window(facts: dict, check_date: date, data_date: date, tracked: set[str]) -> dict:
+    """广东仓监控清单与近 30 天有成交 SKU 按货品编码对应；清单外不判断。
+
+    ``tracked`` 是已有未结缺货问题的货品编码：断货久了会掉出“有成交”名单，仍须复查。
+    """
+    netshop, inventory = facts.get("netshop"), facts.get("inventory")
+    missing = []
+    snapshot = None
+    if inventory is None:
+        missing.append("广东仓监控读取失败")
+    else:
+        snapshot = (inventory.get("sync") or {}).get("inventoryAsOf")
+        if not snapshot or snapshot < check_date.isoformat():
+            missing.append(f"缺 {check_date.month} 月 {check_date.day} 日库存快照（最新 {snapshot or '无'}）")
+    covered = []
+    if netshop is None:
+        missing.append("京东商品数据读取失败")
+    else:
+        covered = netshop.get("skuDays") or []
+        latest = max(covered, default="")
+        if not netshop.get("skus") or latest < (data_date - timedelta(days=2)).isoformat():
+            missing.append(f"京东商品成交数据只到 {latest or '无'}")
+        elif not netshop.get("masterSnapshotDate"):
+            missing.append("缺京东商品主数据，无法对应货品编码")
+    if missing:
+        return {"state": "missing", "dataDate": snapshot, "missing": missing, "products": {}, "coverage": None}
+
+    watched = {item["productCode"].strip(): item for item in inventory.get("items") or []}
+    sold: dict[str, list] = {}
+    total = 0
+    for sku in netshop["skus"]:
+        total += sku["amount30Cents"]
+        code = (sku.get("merchantCode") or "").strip()
+        if code:
+            sold.setdefault(code, []).append(sku)
+    products = {}
+    for code in sorted((set(sold) & set(watched)) | tracked):
+        item, skus = watched.get(code), sold.get(code, [])
+        if item is None:
+            products[code] = {"verdict": "removed", "name": ""}
+            continue
+        products[code] = {
+            "verdict": stock_verdict(item), "name": item.get("productName") or code,
+            "available": item.get("availableQuantity"), "turnoverDays": item.get("turnoverDays"),
+            "leadDays": item.get("leadDays"), "planStatus": item.get("replenishmentPlanStatus"),
+            "planQuantity": item.get("replenishmentQuantity"),
+            "planOrderDate": item.get("latestReplenishmentOrderDate"),
+            "amount30Cents": sum(sku["amount30Cents"] for sku in skus),
+            "skuIds": [sku["skuId"] for sku in skus][:10],
+        }
+    matched = sum(sku["amount30Cents"] for code, skus in sold.items() if code in watched for sku in skus)
+    return {
+        "state": "done", "dataDate": snapshot, "missing": [], "products": products,
+        "coverage": {"bp": matched * 10_000 // total if total else 0, "skuCount": len(netshop["skus"]),
+                     "matchedCodes": len(set(sold) & set(watched)), "days": len(covered)},
+        "version": inventory.get("version"), "sourceSnapshot": inventory.get("sourceSnapshot"),
+    }
+
+
+# ---- 归因 ----
+
+def money(cents: int | None) -> str:
+    if cents is None:
+        return "无数据"
+    yuan = cents / 100
+    return f"{yuan / 10_000:.1f} 万" if abs(yuan) >= 10_000 else f"{yuan:,.0f} 元"
+
+
+def count_text(value: int | None) -> str:
+    if value is None:
+        return "无数据"
+    return f"{value / 10_000:.2f} 万" if value >= 10_000 else f"{value:,}"
+
+
+def trend(current: float, previous: float) -> str:
+    if not previous:
+        return "flat" if not current else "up"
+    change = (current - previous) / previous
+    return "flat" if abs(change) < 0.05 else "up" if change > 0 else "down"
+
+
+def change_text(current: float, previous: float) -> str:
+    if not previous:
+        return ""
+    change = round((current - previous) * 100 / previous)
+    return "持平" if change == 0 else f"{'升' if change > 0 else '降'} {abs(change)}%"
+
+
+def _cause(identifier: str, label: str, state: str = "ok", **values) -> dict:
+    return {"id": identifier, "label": label, "state": state, "trend": values.get("trend", ""),
+            "currentText": values.get("current", ""), "previousText": values.get("previous", ""),
+            "changeText": values.get("change", ""), "note": values.get("note", ""),
+            "lines": values.get("lines", [])}
+
+
+def build_causes(kind: str, facts: dict, data_date: date, top_count: int, earlier_prices: dict) -> list[dict]:
+    """固定顺序：访客、转化率、推广花费、主力商品、竞品（同比再加大单）。缺数照样列出。"""
+    netshop, inventory = facts.get("netshop") or {}, facts.get("inventory")
+    days = {row["date"]: row for row in netshop.get("overview") or []}
+    near = [day.isoformat() for day in _days(data_date, 7)]
+    prior = [day.isoformat() for day in _days(data_date - timedelta(days=7), 7)]
+
+    def total(keys: list[str], field: str, source: dict = days) -> int | None:
+        values = [(source.get(key) or {}).get(field) for key in keys]
+        return None if any(value is None for value in values) else sum(values)
+
+    causes = []
+    visitors, visitors_before = total(near, "visitors"), total(prior, "visitors")
+    if visitors is None or visitors_before is None:
+        causes.append(_cause("visitors", "访客", "missing", note="缺天，没算"))
+    else:
+        causes.append(_cause("visitors", "访客", trend=trend(visitors, visitors_before), current=count_text(visitors),
+                             previous=count_text(visitors_before), change=change_text(visitors, visitors_before),
+                             note="按天相加"))
+
+    buyers, buyers_before = total(near, "buyers"), total(prior, "buyers")
+    amount, amount_before = total(near, "amountCents"), total(prior, "amountCents")
+    if None in (buyers, buyers_before, amount, amount_before) or not visitors or not visitors_before:
+        causes.append(_cause("conversion", "转化率", "missing", note="缺天或访客为 0，没算"))
+    else:
+        rate, rate_before = buyers / visitors, buyers_before / visitors_before
+        price = ""
+        if buyers and buyers_before:
+            price = f"客单价 {money(amount // buyers)}，前 7 天 {money(amount_before // buyers_before)}"
+        causes.append(_cause("conversion", "转化率", trend=trend(rate, rate_before), current=f"{rate * 100:.2f}%",
+                             previous=f"{rate_before * 100:.2f}%", change=change_text(rate, rate_before), note=price))
+
+    spend = {row["date"]: row for row in netshop.get("promotion") or []}
+    now_spend, before_spend = total(near, "spendCents", spend), total(prior, "spendCents", spend)
+    if now_spend is None or before_spend is None:
+        causes.append(_cause("promotion", "推广花费", "missing", note="14 天没到齐，没比"))
+    else:
+        causes.append(_cause("promotion", "推广花费", trend=trend(now_spend, before_spend), current=money(now_spend),
+                             previous=money(before_spend), change=change_text(now_spend, before_spend)))
+
+    skus = netshop.get("skus") or []
+    watched = {item["productCode"]: item for item in (inventory or {}).get("items") or []}
+    fallen = sorted((sku for sku in skus[:top_count] if sku["amountCurrentCents"] < sku["amountPreviousCents"]),
+                    key=lambda sku: sku["amountCurrentCents"] - sku["amountPreviousCents"])[:3]
+    if not skus:
+        causes.append(_cause("products", "少卖最多", "missing", note="商品数据没到"))
+    else:
+        lines = []
+        for sku in fallen:
+            item = watched.get((sku.get("merchantCode") or "").strip())
+            parts = [f"{short_name(sku.get('productName') or sku['skuId'])} 少 "
+                     f"{money(sku['amountPreviousCents'] - sku['amountCurrentCents'])}"]
+            price, before = sku.get("priceCents"), earlier_prices.get(sku["skuId"])
+            if price is None:
+                parts.append("挂牌价无数据")
+            elif before is None:
+                parts.append(f"挂牌价 {price / 100:,.0f} 元（只有当前价）")
+            elif before != price:
+                parts.append(f"挂牌价 {price / 100:,.0f} 元（7 天前 {before / 100:,.0f} 元）")
+            else:
+                parts.append(f"挂牌价 {price / 100:,.0f} 元（和 7 天前一样）")
+            if sku.get("productStatus") == "下架":
+                parts.append("已下架")
+            if inventory is None:
+                parts.append("库存没读到")
+            elif item is None:
+                parts.append("库存没查")
+            else:
+                parts.append(f"广东仓可用 {item.get('availableQuantity')}")
+            lines.append("，".join(parts))
+        causes.append(_cause("products", "少卖最多", trend="down" if fallen else "flat", lines=lines,
+                             note="" if fallen else f"近 30 天成交前 {min(top_count, len(skus))} 个商品没有下降的"))
+
+    causes.append(_cause("competitor", "竞品", "unavailable", note="还没配置竞品对标组，查不了"))
+
+    if kind == "sales_yoy":
+        sales = facts.get("sales") or {}
+
+        def orders(key: str) -> str:
+            return "；".join(f"{int(item['date'][5:7])} 月 {int(item['date'][8:])} 日 "
+                            f"{short_name(item['productName'])} {money(item['amountCents'])}"
+                            for item in sales.get(key) or []) or "无数据"
+
+        causes.append(_cause("orders", "大单", lines=[f"今年最大：{orders('topOrders')}",
+                                                     f"去年最大：{orders('topOrdersPreviousYear')}"]))
+    return causes
+
+
+def short_name(value: str, limit: int = 18) -> str:
+    value = " ".join((value or "").split())
+    return value if len(value) <= limit else value[:limit] + "…"
+
+
+def top_prices(facts: dict, top_count: int) -> dict:
+    return {sku["skuId"]: sku["priceCents"] for sku in ((facts.get("netshop") or {}).get("skus") or [])[:top_count]
+            if sku.get("priceCents") is not None}
