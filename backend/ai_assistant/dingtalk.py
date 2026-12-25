@@ -436,6 +436,14 @@ _BUSINESS_FOOTER_LIMIT = 2600
 _REPLY_LIMIT = 2900
 
 
+def _draft_heading(row) -> tuple[str, str]:
+    """A stale-stock warning goes above the title; returns (heading, remaining summary)."""
+    first, _, rest = (row.summary or "").partition("\n")
+    if first.startswith("⚠️"):
+        return f"{first}\n【待确认：{row.title}】", rest
+    return f"【待确认：{row.title}】", row.summary
+
+
 def _business_drafts_footer(principal, session, since_dt) -> str:
     """Full server-written summaries of the drafts this conversation just asked for."""
     from . import action_drafts, business_actions
@@ -450,8 +458,9 @@ def _business_drafts_footer(principal, session, since_dt) -> str:
     prefix = "@志高助手 " if session.conversation_type == "2" else ""
     text_out, dropped = "", 0
     for row in drafts:
+        heading, detail = _draft_heading(row)
         block = (
-            f"\n\n【待确认：{row.title}】\n{row.summary}\n"
+            f"\n\n{heading}\n{detail}\n"
             f"回复「{prefix}确认 {row.confirm_code}」执行，「{prefix}取消 {row.confirm_code}」放弃（15 分钟内有效）。"
         )
         if len(text_out) + len(block) > _BUSINESS_FOOTER_LIMIT:
@@ -485,6 +494,9 @@ def _pending_drafts_footer(owner_email: str, since_dt) -> str:
     lines = ["", "【待确认动作（15 分钟内有效）】"]
     for d in drafts:
         code = d.confirm_code or d.id[-6:]
+        if d.action_kind in {"replenishment_dispatch_draft", "inventory_plan_action"}:
+            # Orders: the system shows the whole summary itself (a stale-stock warning is its first line).
+            lines.append(d.summary)
         lines.append(f"- {d.title}（确认码：{code}）")
         lines.append(f"  群内请回复「@志高助手 确认 {code}」（私聊直接回复「确认 {code}」）；取消请回复「@志高助手 取消 {code}」。")
     return "\n".join(lines)

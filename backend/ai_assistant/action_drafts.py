@@ -22,6 +22,7 @@ import secrets
 import tempfile
 import time
 from typing import Any
+from urllib.parse import urlencode
 
 from django.utils import timezone
 
@@ -479,6 +480,43 @@ def _validate_kind_payload(action_kind: str, payload: dict[str, Any]) -> dict[st
     return payload
 
 
+def stale_stock_warning(action_kind: str, payload: dict[str, Any], principal) -> str:
+    """First line of a draft that switches the stale-stock check off: which day the stock is from."""
+    if action_kind == "inventory_plan_action" and payload.get("acknowledgeStale") is True:
+        path, query = "/api/inventory/overview", "view=overview&page=1&pageSize=1"
+    elif action_kind == "replenishment_dispatch_draft" and payload.get("skipFreshnessCheck") is True:
+        path = "/api/inventory/replenishment/summary"
+        query = urlencode({"asOfDate": str(payload["asOfDate"])}) if payload.get("asOfDate") else ""
+    else:
+        return ""
+    unreadable = "⚠️ 本单忽略库存过期检查，库存数据日期没能读到，请先到库存页核对；确认后仍按现有数据下单。"
+    try:
+        data = system_actions._signed_get_json(
+            system_actions._inventory_reader_base(), path, query, principal,
+            timeout=8, error_code="inventory_freshness_read_failed", service_label="库存读取服务",
+        )
+    except AiError:
+        return unreadable
+    if action_kind == "inventory_plan_action":
+        sync = data.get("sync") if isinstance(data.get("sync"), dict) else {}
+        day = sync.get("inventoryAsOf")
+        if not day:
+            return unreadable
+        if sync.get("inventoryStale"):
+            return f"⚠️ 库存数据是 {day} 的，已过期；确认后仍按这份数据建单。"
+        return f"⚠️ 本单设置了忽略过期检查（当前库存数据日期 {day}）。"
+    snapshots = data.get("snapshots") if isinstance(data.get("snapshots"), dict) else {}
+    names = {"own_stock": "吉客云分仓", "tmall_warehouse": "天猫仓", "jd_warehouse": "京东仓"}
+    stale = [
+        f"{names.get(key, key)} {info.get('snapshotDate') or '无数据'}"
+        for key, info in snapshots.items()
+        if isinstance(info, dict) and info.get("required") and not info.get("fresh")
+    ]
+    if stale:
+        return f"⚠️ 库存数据已过期（{'、'.join(stale)}）；确认后仍按这些数据下单。"
+    return "⚠️ 本单设置了忽略过期检查（当前各仓库存数据未过期）。"
+
+
 def create_draft(body: dict[str, Any], principal) -> dict[str, Any]:
     current_principal(principal, write=True)
     fields(
@@ -500,9 +538,10 @@ def create_draft(body: dict[str, Any], principal) -> dict[str, Any]:
         # The chat confirms from the summary alone: the server writes it, not the model.
         title, summary, requested = business_actions.describe(action_kind, requested, principal)
     clean_payload = _validate_kind_payload(action_kind, requested)
-    if action_kind == "replenishment_dispatch_draft" and clean_payload.get("skipFreshnessCheck") is True:
-        # The person confirming must see that the stale-stock check is switched off.
-        summary = ("⚠️ 本草稿忽略库存快照过期校验，确认即表示按过期库存下单。\n" + summary)[:800]
+    warning = stale_stock_warning(action_kind, clean_payload, principal)
+    if warning:
+        # The person confirming must see it first.
+        summary = f"{warning}\n{summary}"[:2000]
     payload_json = canonical(clean_payload)
     payload_digest = digest({"actionKind": action_kind, "title": title, "payload": clean_payload})
     with mutation(principal):

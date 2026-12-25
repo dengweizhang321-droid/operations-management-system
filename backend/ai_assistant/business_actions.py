@@ -256,8 +256,6 @@ def _inventory(action: str, payload: dict[str, Any], principal) -> list[str]:
         if common:
             lines += ["整单设置：", _fields(common)]
         lines.append(f"影响：在系统里新建备货计划（{'草稿' if status == 'draft' else '已确认，会占用在途数量'}）")
-        if payload.get("acknowledgeStale") is True:
-            lines.append("⚠️ 库存快照过期也继续建单：确认即表示按过期库存下单。")
         return lines
     if action == "update_plan_status":
         status = str(payload.get("status") or "")

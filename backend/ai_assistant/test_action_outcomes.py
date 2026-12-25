@@ -157,3 +157,10 @@ class FullAutoOutcomeTests(TestCase):
         self.assertEqual(result["mode"], "draft_confirmation_required")
         self.assertEqual(AiConfirmedActionDraft.objects.get(id=result["draftId"]).status, "draft")
         self.assertIn("全程自动授权也必须由用户点击", result["message"])
+
+    def test_stale_order_draft_starts_with_the_stock_date(self):
+        stale = lambda *args, **kwargs: {"sync": {"inventoryAsOf": "2026-12-01", "inventoryStale": True}}
+        with patch.object(system_actions, "_signed_get_json", stale):
+            result = self.run_tool(self.operation(), acknowledgeStale=True)
+        row = AiConfirmedActionDraft.objects.get(id=result["draftId"])
+        self.assertEqual(row.summary.splitlines()[0], "⚠️ 库存数据是 2026-12-01 的，已过期；确认后仍按这份数据建单。")
