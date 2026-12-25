@@ -185,7 +185,7 @@ def _stock_row(
     allow_negative: bool,
     warehouse_mapping: dict[str, dict[str, object]],
 ) -> dict[str, object]:
-    if not isinstance(item, dict) or set(item) != STOCK_FIELDS:
+    if not isinstance(item, dict) or set(item) - {"inboundRequestQuantity"} != STOCK_FIELDS:
         raise _error("库存行字段集合无效")
     source_row = int(_integer(item["sourceRowNumber"], "sourceRowNumber", 1, 1_000_000) or 0)
     warehouse = _text(item["warehouse"], "warehouse", 240)
@@ -243,6 +243,10 @@ def _stock_row(
         "inventoryAgeDays": age,
         "sales7dQuantity": int(_integer(item["sales7dQuantity"], "sales7dQuantity", -MAX_ABSOLUTE_QUANTITY, MAX_ABSOLUTE_QUANTITY) or 0),
         "sales30dQuantity": int(_integer(item["sales30dQuantity"], "sales30dQuantity", -MAX_ABSOLUTE_QUANTITY, MAX_ABSOLUTE_QUANTITY) or 0),
+        "inboundRequestQuantity": _integer(
+            item.get("inboundRequestQuantity"), "inboundRequestQuantity",
+            -MAX_ABSOLUTE_QUANTITY, MAX_ABSOLUTE_QUANTITY, nullable=True,
+        ),
     }
 
 
@@ -349,6 +353,7 @@ def _content_hash(data: dict[str, object]) -> str:
         row = dict(row_value)
         row.pop("sourceRowNumber", None)
         row.pop("rowKey", None)
+        row.pop("inboundRequestQuantity", None)
         business_rows.append(row)
     return _business_content_hash(
         str(data["dataset"]),
@@ -793,6 +798,7 @@ def _import_inventory_payload(payload: object, actor_email: str) -> dict[str, ob
                         inventory_age_days=row["inventoryAgeDays"],
                         sales_7d_quantity=int(row["sales7dQuantity"]),
                         sales_30d_quantity=int(row["sales30dQuantity"]),
+                        inbound_request_quantity=row["inboundRequestQuantity"],
                     )
                     for row in rows
                 ],
@@ -916,9 +922,20 @@ def _record_import_failure(
         )
 
 
+def _recalculate_arrivals(payload: object, result: dict[str, object]) -> None:
+    """到货核销在导入提交之后单独做：它失败只记日志，不影响库存导入结果。"""
+    if result.get("status") != "imported" or not isinstance(payload, dict) or payload.get("dataset") != "stock":
+        return
+    from .arrivals import after_stock_import
+
+    after_stock_import(date.fromisoformat(str(payload["snapshotDate"])))
+
+
 def import_inventory_payload(payload: object, actor_email: str) -> dict[str, object]:
     try:
-        return _import_inventory_payload(payload, actor_email)
+        result = _import_inventory_payload(payload, actor_email)
+        _recalculate_arrivals(payload, result)
+        return result
     except Exception as error:
         try:
             data = _normalized_payload(payload)
