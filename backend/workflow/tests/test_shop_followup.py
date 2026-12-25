@@ -239,6 +239,21 @@ class FlowTests(TestCase):
         self.run_check(start + timedelta(days=5), jd=dip)
         self.assertEqual(ShopFollowupIssue.objects.get().status, "recovered")
 
+    def test_catch_up_that_recovered_and_fell_again_opens_the_new_issue_at_once(self):
+        def sales(day):
+            if date(2026, 8, 13) <= day <= date(2026, 8, 19):
+                return 700_000
+            return 100_000 if day >= date(2026, 8, 24) else 1_000_000
+
+        self.run_check(date(2026, 8, 20), jd=sales)
+        _run, caught_up = self.run_check(date(2026, 8, 28), jd=sales)
+        self.assertEqual(list(ShopFollowupIssue.objects.order_by("first_found_date").values_list(
+            "status", "first_found_date")), [("recovered", date(2026, 8, 20)), ("open", date(2026, 8, 28))])
+        self.assertEqual(caught_up["noticeCount"], 1)
+        self.assertIn("发现 1 个新问题", caught_up["text"])
+        later = [self.run_check(date(2026, 8, 28) + timedelta(days=i), jd=flat)[1]["text"] for i in (10, 11)]
+        self.assertEqual("".join(later).count("已恢复，结案"), 1)
+
     def test_undelivered_is_resent_and_unknown_is_repeated_once(self):
         start = date(2026, 8, 20)
         run_id, _result = self.run_check(start, jd=falling, sent=False)

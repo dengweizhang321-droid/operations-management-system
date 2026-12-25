@@ -83,7 +83,9 @@ def _recheck_correction(issue: ShopFollowupIssue, data: dict, today: dict, drop:
 
 
 def _recheck_sales(issue, today: dict, data: dict, facts: dict, config: dict, check_date: date,
-                   data_date: date, earlier_prices: dict) -> None:
+                   data_date: date, earlier_prices: dict) -> date | None:
+    """Returns the data day on which this run's catch-up found the issue recovered, if it did."""
+    recovered_on = None
     drop, recovery = config["rules"]["dropPercent"], config["rules"]["recoveryDays"]
     issue.last_checked_date, issue.next_check_date = check_date, check_date + timedelta(days=1)
     if today["state"] == "missing":
@@ -101,9 +103,11 @@ def _recheck_sales(issue, today: dict, data: dict, facts: dict, config: dict, ch
             issue.evidence = {**_sales_evidence(issue.kind, today, facts, data_date, earlier_prices), **keep}
             issue.clear_streak = rules.not_met_streak(issue.kind, data, data_date, drop)
         if outcome["recoveredOn"]:
+            recovered_on = outcome["recoveredOn"]
             _close(issue, "recovered", f"连续 {recovery} 天没再低于门槛", check_date)
     issue.version += 1
     _save(issue)
+    return recovered_on
 
 
 def _recheck_stock(issue, product: dict, previous: dict | None, data_date: date, check_date: date,
@@ -186,9 +190,12 @@ def _evaluate_shop(shop: dict, facts: dict, config: dict, check_date: date) -> t
             continue  # 13:00 查完的，18:00 不再查。
         today = rules.window(kind, data, data_date, drop)
         issue = active.get((kind, ""))
+        recovered_on = None
         if issue:
-            _recheck_sales(issue, today, data, facts, config, check_date, data_date, earlier_prices)
-        elif today["state"] == "done" and today["met"] and not blocked[kind]:
+            recovered_on = _recheck_sales(issue, today, data, facts, config, check_date, data_date, earlier_prices)
+        # 漏跑补算：旧问题在早几天就结案了，今天又成立的要当新问题，和天天跑一致。
+        reopen = recovered_on is not None and recovered_on < data_date
+        if (not issue or reopen) and today["state"] == "done" and today["met"] and not blocked[kind]:
             _open_issue(shop, kind, "", "", check_date, data_date,
                         _sales_evidence(kind, today, facts, data_date, earlier_prices))
         result[kind] = _sales_summary(today, blocked[kind])
@@ -305,6 +312,9 @@ def _candidates(shop: dict, result: dict, met: set, config: dict, check_date: da
                 add("other", "remind", f"remind:{issue.id}", issue, lines=text.remind_block(issue, age))
         elif issue.status != "corrected" and issue.recovery_notified_at is None and identity not in met:
             closed_date = _closed_on(issue)
+            if ShopFollowupIssue.objects.filter(store_key=store_key, kind=issue.kind, object_key=issue.object_key,
+                                                first_found_date__gte=closed_date).exclude(pk=issue.pk).exists():
+                continue  # 同一对象后来又开了新问题，不再回头说旧的已结案。
             # 同比的恢复跟着周一汇总说。
             if issue.kind != "sales_yoy" or check_date.weekday() == 0 or _week(closed_date) < _week(check_date):
                 age = (closed_date - issue.first_found_date).days + 1
