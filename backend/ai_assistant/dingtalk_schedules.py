@@ -978,7 +978,7 @@ def step(config_reader, sender, media_sender=None, *, min_dispatch_interval_seco
                     run.model_snapshot_json = canonical(snapshot)
                     run.save(update_fields=["model_snapshot_json"])
                 channel_guard()
-                analysis_args = {}
+                analysis_args, late_only = {}, ""
                 if row.execution_mode == "guangdong_monitor":
                     active_phase = "data"
                     stage(run, "data", "running")
@@ -989,7 +989,12 @@ def step(config_reader, sender, media_sender=None, *, min_dispatch_interval_seco
                         run.facts_json = canonical(facts)
                         run.save(update_fields=["facts_json"])
                     stage(run, "data", "succeeded")
-                    if not schedule_monitor.alerts(facts):
+                    # 晚到提醒由程序拼，不进事实包和提示词。
+                    channel_guard()
+                    late = schedule_monitor.collect_late(principal, business_date)
+                    if not schedule_monitor.alerts(facts) and late:
+                        late_only = schedule_monitor.render_late(late, schedule_monitor.MAX_CONTENT_LENGTH)
+                    if not schedule_monitor.alerts(facts) and not late_only:
                         # Existing terminal denied state represents this explicit
                         # no-op; never claim a message was sent or call the model.
                         channel_guard()
@@ -1008,27 +1013,34 @@ def step(config_reader, sender, media_sender=None, *, min_dispatch_interval_seco
                     analysis_args["scheduled_analysis"] = {"facts": facts, "systemPrompt": schedule_monitor.SYSTEM_PROMPT}
                 else:
                     stage(run, "data", "not_required", "data_within_open_analysis")
-                active_phase = "analysis"
-                stage(run, "analysis", "running")
-                with transport.request_budget(ANALYSIS_LIMIT_SECONDS):
-                    answer = chat.answer({"clientRequestId": "ding-scheduled-" + run.id, "message": row.prompt,
-                        "modelId": bound_model.id,
-                        "conversationId": session.conversation_id, "workspaceModule": "ai", "title": "志高助手 · 定时任务"},
-                        principal, run.id, dingtalk_session=session, channel_guard=channel_guard, channel_time=run.scheduled_at,
-                        scheduled_thinking_level=row.thinking_level, is_scheduled=True, **analysis_args)
-                if row.thinking_level:
-                    # Record requested + effective alongside the existing model
-                    # config fingerprint; channel_guard keeps comparing against
-                    # the in-memory snapshot captured before this call, so this
-                    # update cannot affect that fencing.
-                    with mutation(principal):
-                        run.refresh_from_db(fields=["model_snapshot_json"])
-                        run.model_snapshot_json = canonical({**json.loads(run.model_snapshot_json),
-                            "requestedThinkingLevel": row.thinking_level,
-                            "effectiveThinkingLevel": (answer.get("scheduledThinkingLevel") or {}).get("effective")})
-                        run.save(update_fields=["model_snapshot_json"])
-                content = dingtalk.plain_reply(schedule_monitor.render(facts, answer["reply"]), truncate=False) if facts else dingtalk.plain_reply(answer["reply"])
-                stage(run, "analysis", "succeeded")
+                if late_only:
+                    # 只有晚到、没有库存预警：不调用模型。
+                    stage(run, "analysis", "not_required")
+                    content = late_only
+                else:
+                    active_phase = "analysis"
+                    stage(run, "analysis", "running")
+                    with transport.request_budget(ANALYSIS_LIMIT_SECONDS):
+                        answer = chat.answer({"clientRequestId": "ding-scheduled-" + run.id, "message": row.prompt,
+                            "modelId": bound_model.id,
+                            "conversationId": session.conversation_id, "workspaceModule": "ai", "title": "志高助手 · 定时任务"},
+                            principal, run.id, dingtalk_session=session, channel_guard=channel_guard, channel_time=run.scheduled_at,
+                            scheduled_thinking_level=row.thinking_level, is_scheduled=True, **analysis_args)
+                    if row.thinking_level:
+                        # Record requested + effective alongside the existing model
+                        # config fingerprint; channel_guard keeps comparing against
+                        # the in-memory snapshot captured before this call, so this
+                        # update cannot affect that fencing.
+                        with mutation(principal):
+                            run.refresh_from_db(fields=["model_snapshot_json"])
+                            run.model_snapshot_json = canonical({**json.loads(run.model_snapshot_json),
+                                "requestedThinkingLevel": row.thinking_level,
+                                "effectiveThinkingLevel": (answer.get("scheduledThinkingLevel") or {}).get("effective")})
+                            run.save(update_fields=["model_snapshot_json"])
+                    content = dingtalk.plain_reply(schedule_monitor.render(facts, answer["reply"]), truncate=False) if facts else dingtalk.plain_reply(answer["reply"])
+                    if facts:
+                        content = schedule_monitor.with_late(content, late)
+                    stage(run, "analysis", "succeeded")
                 attachment = None
         elif row.content_type == "screenshot":
             active_phase = "data"

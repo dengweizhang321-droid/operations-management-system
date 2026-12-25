@@ -207,6 +207,9 @@ class SchedulePilotTests(TestCase):
         self.config["bindings"] = [{**self.config["bindings"][0], "scope": None}]
         from access_control.models import AppUser
         AppUser.objects.filter(email=self.owner.email).update(scope=None)
+        late = patch.object(monitor, "collect_late", return_value={"total": 0, "dueCount": 0, "items": []})
+        late.start()
+        self.addCleanup(late.stop)
 
     def prepare(self, **kw):
         item = schedules.save({**self.payload, **kw}, ADMIN)["item"]

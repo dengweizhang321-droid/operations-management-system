@@ -48,6 +48,10 @@ MAX_LIMIT = 25
 SALES_SPAN_DAYS = 366
 LAG_DAYS = 2  # 库存算到的那天落后今天超过这么多天，单独说明
 TRACKED_STATUSES = ("confirmed", "completed")
+# 晚到第几天提一次；最后一次之后只计入总数。
+LATE_REMINDER_DAYS = (1, 3, 7, 14, 21, 28)
+LATE_LAST_DAY = 31
+LATE_ITEM_LIMIT = 50
 
 SALES_UNAVAILABLE = "销售数据暂时读不到，请稍后重算"
 IMPORT_RUNNING = "库存正在导入，请稍后重算"
@@ -975,6 +979,44 @@ def summary() -> dict[str, object]:
         "laggingCount": sum((today - (through or ordered[code])).days > LAG_DAYS for code, through, _ in rows),
         "outdatedCount": sum(token != source for _code, _through, token in rows),
     }
+
+
+def late(day: date) -> dict[str, object]:
+    """过了计划上填的预计到货日还没到齐的广东仓计划。
+
+    total 是全部条数，items 只给 day 这天该提的，晚得久的在前。数还没算到预计到货日的不算晚到。
+    """
+    plans = list(plan_queryset("confirmed").filter(expected_arrival_date__lt=day))
+    values = describe(plans)
+    waiting = []
+    for plan in plans:
+        value = values[plan.id]
+        known = _known_through(value)
+        if (value["calcStatus"] in {"ok", "waiting_sales"} and value["outstandingQuantity"]
+                and known and known >= plan.expected_arrival_date):
+            waiting.append(plan)
+    maybe = _maybe_more(plans, values)
+    due = []
+    for plan in waiting:
+        days = (day - plan.expected_arrival_date).days
+        if days in LATE_REMINDER_DAYS or days == LATE_LAST_DAY:
+            value = values[plan.id]
+            due.append({
+                "planId": plan.id,
+                "productCode": plan.product_code,
+                "productName": plan.product_name,
+                "plannedQuantity": value["plannedQuantity"],
+                "receivedQuantity": value["receivedQuantity"],
+                "outstandingQuantity": value["outstandingQuantity"],
+                "expectedArrivalDate": plan.expected_arrival_date.isoformat(),
+                "daysLate": days,
+                "lastReminder": days == LATE_LAST_DAY,
+                "buyer": plan.buyer.strip(),
+                "uncertain": bool(value["doubts"]) or maybe.get(plan.id, 0) > 0,
+                "coveredThrough": _known_through(value).isoformat(),
+            })
+    due.sort(key=lambda item: (-item["daysLate"], item["productCode"], item["planId"]))
+    return {"date": day.isoformat(), "total": len(waiting), "dueCount": len(due), "items": due[:LATE_ITEM_LIMIT]}
 
 
 # ───── 改到货数、点“完成”时记数 ─────

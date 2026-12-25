@@ -19,7 +19,7 @@ PLAN_ID_RE = re.compile(r"[A-Za-z0-9_\-]{1,128}")
 MAX_PLAN_IDS = 50
 MAX_REASON = 500
 
-VIEW_PARAMS = {"summary": {"view"}, "plans": {"view", "planIds"}, "detail": {"view", "planId"}}
+VIEW_PARAMS = {"summary": {"view"}, "plans": {"view", "planIds"}, "detail": {"view", "planId"}, "late": {"view", "date"}}
 ACTION_KEYS = {
     "recalculate": ({"scope"}, {"cursor", "limit", "start"}),
     "set_received": ({"planId", "receivedQuantity", "throughDate", "reason", "expectedReceived"}, set()),
@@ -41,15 +41,15 @@ def _integer(value: object, label: str, *, nullable: bool = False) -> int | None
     return value
 
 
-def _optional_date(value: object) -> date | None:
+def _optional_date(value: object, label: str = "throughDate") -> date | None:
     if value is None or value == "":
         return None
     if not isinstance(value, str):
-        raise InventoryApiError("throughDate 必须是 YYYY-MM-DD 日期")
+        raise InventoryApiError(f"{label} 必须是 YYYY-MM-DD 日期")
     try:
         return date.fromisoformat(value)
     except ValueError as error:
-        raise InventoryApiError("throughDate 必须是 YYYY-MM-DD 日期") from error
+        raise InventoryApiError(f"{label} 必须是 YYYY-MM-DD 日期") from error
 
 
 def _reason(value: object) -> str:
@@ -66,6 +66,11 @@ def _read(request: HttpRequest) -> dict[str, object]:
         raise InventoryApiError("到货核销查询参数无效")
     if view == "summary":
         return arrivals.summary()
+    if view == "late":
+        day = _optional_date(request.GET.get("date"), "date")
+        if day is None:
+            raise InventoryApiError("date 必须是 YYYY-MM-DD 日期")
+        return arrivals.late(day)
     if view == "detail":
         return arrivals.detail(_plan_id(request.GET.get("planId")))
     ids = [_plan_id(value) for value in request.GET.get("planIds", "").split(",") if value]

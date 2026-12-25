@@ -34,6 +34,9 @@ class ScheduleStorageBoundsTests(TestCase):
         fixture.DingTalkScheduleTests.setUp(self)
         self.config["bindings"] = [{**self.config["bindings"][0],
             "ownerEmail": ADMIN.email, "scope": None, "role": "admin"}]
+        late = patch.object(monitor, "collect_late", return_value={"total": 0, "dueCount": 0, "items": []})
+        late.start()
+        self.addCleanup(late.stop)
 
     def prepare(self, **changes):
         item = schedules.save({**self.payload, **changes}, ADMIN)["item"]

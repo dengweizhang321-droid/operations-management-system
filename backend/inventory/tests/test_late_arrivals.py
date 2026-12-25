@@ -1,9 +1,12 @@
 """2-6 自动填预计到货日、2-8 晚到提醒的取数。"""
 from __future__ import annotations
 
-from django.test import TestCase
+from unittest.mock import patch
 
-from inventory import plan_evidence
+from django.test import TestCase
+from sales.auth import Principal
+
+from inventory import arrivals, plan_evidence
 from inventory.models import (
     GuangdongMonitorItem,
     GuangdongSupplierCycle,
@@ -79,3 +82,72 @@ class ExpectedArrivalTests(TestCase):
         update_plan(old.id, "completed", None, actor_email="boss@example.invalid")
         old.refresh_from_db()
         self.assertIsNone(old.expected_arrival_date)
+
+
+class LateReminderTests(TestCase):
+    """到货日定在 35 天前、库存算到前天，换不同的“今天”看该不该提。"""
+
+    setUp = flow.ArrivalFlowTests.setUp
+    at = flow.ArrivalFlowTests.at
+    publish = flow.ArrivalFlowTests.publish
+    ship = flow.ArrivalFlowTests.ship
+    plan = flow.ArrivalFlowTests.plan
+
+    def expect(self, identifier, quantity=10, expected=-35, **values):
+        self.plan(identifier, -40, quantity)
+        ReplenishmentPlanItem.objects.filter(id=identifier).update(
+            expected_arrival_date=None if expected is None else self.at(expected), **values)
+
+    def count(self, last=0):
+        self.publish(-40, 0)
+        self.ship(-1, 1, code="OTHER")
+        self.publish(-1, last)
+        arrivals.recalculate(flow.OPERATOR, start=True)
+
+    def listed(self, days=7):
+        return [item["planId"] for item in arrivals.late(self.at(-35 + days))["items"]]
+
+    def test_reminds_on_the_agreed_days_only(self):
+        self.expect("A", buyer="张三")
+        self.count(last=4)
+        self.assertEqual(
+            [days for days in (0, 1, 2, 3, 7, 8, 14, 21, 28, 31, 32) if self.listed(days)], [1, 3, 7, 14, 21, 28, 31])
+        item = arrivals.late(self.at(-4))["items"][0]
+        self.assertEqual(
+            (item["receivedQuantity"], item["outstandingQuantity"], item["daysLate"], item["lastReminder"],
+             item["buyer"], item["uncertain"], item["coveredThrough"]),
+            (4, 6, 31, True, "张三", False, self.at(-2).isoformat()))
+        self.assertEqual(
+            (arrivals.late(self.at(-3))["total"], arrivals.late(self.at(-3))["dueCount"]), (1, 0))
+
+    def test_plans_without_a_date_or_already_settled_are_never_listed(self):
+        self.expect("old", expected=None)
+        self.expect("done")
+        self.expect("gone")
+        self.expect("by-hand")
+        # 库存还没算到预计到货日。
+        self.expect("uncovered", expected=-1)
+        self.count()
+        update_plan("done", "completed", None, actor_email="op@example.invalid")
+        update_plan("gone", "cancelled", None, actor_email="op@example.invalid")
+        # 按设计只提算过的：同货品有计划变动、还没重算时先不提；下一次导入会重算。
+        self.assertEqual(self.listed(), [])
+        arrivals.recalculate(flow.OPERATOR)
+        self.assertEqual(self.listed(), ["by-hand"])
+        arrivals.set_received(flow.OPERATOR, "by-hand", 10, self.at(-2), "点过货", 0)
+        self.assertEqual(self.listed(), [])
+        self.assertEqual(arrivals.late(self.at(0))["total"], 0)
+
+    def test_the_latest_are_first_and_the_endpoint_needs_a_date(self):
+        self.expect("newer", expected=-10)
+        self.expect("older", expected=-16)
+        self.count()
+        # -9 那天：一条晚 1 天，一条晚 7 天。
+        self.assertEqual([item["planId"] for item in arrivals.late(self.at(-9))["items"]], ["older", "newer"])
+        path = "/api/inventory/replenishment/arrivals"
+        viewer = Principal("viewer@example.invalid", "只读", "viewer", None)
+        with patch("inventory.views.verify_principal", return_value=viewer):
+            response = self.client.get(path, {"view": "late", "date": self.at(-9).isoformat()})
+            self.assertEqual((response.status_code, response.json()["total"]), (200, 2))
+            for query in ({"view": "late"}, {"view": "late", "date": ""}, {"view": "late", "date": "昨天"}):
+                self.assertEqual(self.client.get(path, query).status_code, 400)

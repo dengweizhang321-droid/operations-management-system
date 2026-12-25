@@ -5,7 +5,7 @@ import math
 import re
 from datetime import date
 
-from . import transport
+from . import dingtalk, system_actions, transport
 from .policy import AiError, canonical, digest
 
 logger = logging.getLogger(__name__)
@@ -27,6 +27,9 @@ heading和paragraph的text不超过五百字，仅写定性文字；需要提及
 用户要求的格式若超出以上协议（例如图片或附件），仅返回{"factsDigest":"原值","error":"format_unsupported"}，不擅自换成默认格式。不要在JSON外输出解释或Markdown围栏。"""
 RISKS = {"no_stock", "urgent", "warning", "stale", "unknown", "healthy"}
 ALERT_LABELS = {"no_stock": "无库存可用", "urgent": "紧急补货", "warning": "补货预警"}
+MAX_CONTENT_LENGTH = 2800
+LATE_READ_FAILED = "晚到计划这次没读到"
+LATE_TRUNCATED = "其余见备货计划页"
 MAX_FACTS_BYTES = 160000
 MAX_CHAT_FACTS_BYTES = 200000
 MAX_FACT_ITEMS = 1000
@@ -336,6 +339,61 @@ def render(facts, reply):
     sync = facts["data"]["sync"]
     lines.append("来源：广东仓人工启用监控清单；库存 " + sync["inventoryAsOf"] + "；销售截至 " + sync["salesThrough"] + "；库龄 " + (sync["inventoryAgeAsOf"] or "未覆盖"))
     content = "\n".join(lines)
-    if len(content) > 2800:
+    if len(content) > MAX_CONTENT_LENGTH:
         invalid("schedule_content_too_large")
     return content
+
+
+def collect_late(principal, business_date):
+    """读今天该提的晚到计划。读不到返回 None：原来的预警照发，不能因为这一段发不出去。"""
+    try:
+        data = system_actions._signed_get_json(
+            system_actions._inventory_reader_base(), "/api/inventory/replenishment/arrivals",
+            "view=late&date=" + business_date, principal, timeout=20,
+            error_code="schedule_late_unavailable", service_label="库存读取服务")
+        render_late(data, MAX_CONTENT_LENGTH)  # 字段不对也按没读到处理
+        return data
+    except Exception:
+        logger.warning("guangdong late plan read failed", exc_info=True)
+        return None
+
+
+def _late_line(number, item):
+    def day(value):
+        return date.fromisoformat(value).strftime("%m-%d")
+    line = (f"{number}. {item['productCode']} {item['productName']}：订 {item['plannedQuantity']}，"
+            f"已到 {item['receivedQuantity']}，差 {item['outstandingQuantity']}")
+    if item["uncertain"]:
+        line += "（推算，可能属于另一条计划）"
+    line += f"；应到 {day(item['expectedArrivalDate'])}，晚 {item['daysLate']} 天；"
+    line += f"采购 {item['buyer']}" if item["buyer"] else "采购没有记录"
+    if item["lastReminder"]:
+        line += "；超期未到，以后不再提醒"
+    return dingtalk.plain_reply(" ".join(line.split()))
+
+
+def render_late(late, limit):
+    """晚到这一段，不超过 limit 字。今天没有要提的、或连段头都放不下时返回空。"""
+    items = late["items"]
+    if not items:
+        return ""
+    header = f"晚到计划：共 {late['total']} 条没到齐，今天列 {late['dueCount']} 条"
+    lines = [_late_line(number, item) for number, item in enumerate(items, 1)]
+    for shown in range(len(lines), 0, -1):
+        through = min(date.fromisoformat(item["coveredThrough"]) for item in items[:shown])
+        parts = [header, *lines[:shown]]
+        if shown < late["dueCount"]:
+            parts.append(LATE_TRUNCATED)
+        parts.append("到货按库存推算，算到 " + through.strftime("%m-%d"))
+        section = "\n".join(parts)
+        if len(section) <= limit:
+            return section
+    return header if len(header) <= limit else ""
+
+
+def with_late(content, late):
+    """把晚到这一段接在预警后面。late 为 None 表示没读到。"""
+    if late is None:
+        return content + "\n" + LATE_READ_FAILED
+    section = render_late(late, MAX_CONTENT_LENGTH - len(content) - 1)
+    return content + "\n" + section if section else content
