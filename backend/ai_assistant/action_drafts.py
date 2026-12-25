@@ -485,8 +485,8 @@ def stale_stock_warning(action_kind: str, payload: dict[str, Any], principal) ->
     if action_kind == "inventory_plan_action" and payload.get("acknowledgeStale") is True:
         path, query = "/api/inventory/overview", "view=overview&page=1&pageSize=1"
     elif action_kind == "replenishment_dispatch_draft" and payload.get("skipFreshnessCheck") is True:
-        path = "/api/inventory/replenishment/summary"
-        query = urlencode({"asOfDate": str(payload["asOfDate"])}) if payload.get("asOfDate") else ""
+        # Against today, as the dispatch gate judges it, whatever date the draft names.
+        path, query = "/api/inventory/replenishment/summary", ""
     else:
         return ""
     unreadable = "⚠️ 本单忽略库存过期检查，库存数据日期没能读到，请先到库存页核对；确认后仍按现有数据下单。"

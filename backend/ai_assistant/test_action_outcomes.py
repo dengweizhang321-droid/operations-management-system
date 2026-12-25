@@ -231,6 +231,18 @@ class FullAutoOutcomeTests(TestCase):
             self.run_tool(self.operation(), acknowledgeStale=True)
         self.assertEqual(depths, [0])
 
+    def test_dispatch_staleness_is_asked_about_today(self):
+        queries = []
+
+        def read(base, path, query, principal, **kwargs):
+            queries.append(query)
+            return {"snapshots": {}}
+
+        with patch.object(system_actions, "_signed_get_json", read):
+            action_drafts.stale_stock_warning(
+                "replenishment_dispatch_draft", {"skipFreshnessCheck": True, "asOfDate": "2026-01-01"}, self.admin)
+        self.assertEqual(queries, [""])
+
     def test_stale_order_draft_starts_with_the_stock_date(self):
         stale = lambda *args, **kwargs: {"sync": {"inventoryAsOf": "2026-12-01", "inventoryStale": True}}
         with patch.object(system_actions, "_signed_get_json", stale):
