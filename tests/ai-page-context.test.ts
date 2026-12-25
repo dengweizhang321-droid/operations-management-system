@@ -40,7 +40,7 @@ test("AI page context is normalized from a strict allowlist", () => {
 });
 
 test("inventory and collector destinations create valid page context on navigation and refresh", () => {
-  for (const [module, view] of [["inventory", "tmall_warehouse"], ["n8n_workflows", "all"], ["n8n_workflows", "tmall"], ["n8n_workflows", "jd"], ["n8n_workflows", "douyin"], ["n8n_workflows", "pdd"], ["n8n_workflows", "erp"], ["n8n_workflows", "issues"]]) {
+  for (const [module, view] of [["inventory", "tmall_warehouse"], ["n8n_workflows", "all"], ["n8n_workflows", "tmall"], ["n8n_workflows", "jd"], ["n8n_workflows", "douyin"], ["n8n_workflows", "pdd"], ["n8n_workflows", "erp"]]) {
     const context = createAiPageContext({ module, view, startDate: "2026-10-01", endDate: "2026-10-18" });
     assert.equal(context.view, view);
     assert.deepEqual(normalizeAiPageContext(JSON.parse(serializeAiPageContextForSystemPrompt(context))), context);

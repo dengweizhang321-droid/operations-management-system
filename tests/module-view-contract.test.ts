@@ -25,7 +25,7 @@ import {
 const expectedViews = {
   n8n_workflows: {
     defaultView: "all",
-    views: ["all", "tmall", "jd", "douyin", "pdd", "erp", "issues"],
+    views: ["all", "tmall", "jd", "douyin", "pdd", "erp"],
   },
   dashboard: { defaultView: "overview", views: ["overview"] },
   shop: { defaultView: "analysis", views: ["analysis", "outlets", "platforms", "products", "promotion"] },

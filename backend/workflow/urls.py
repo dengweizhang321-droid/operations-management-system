@@ -4,7 +4,7 @@ from django.views.decorators.http import require_GET
 
 from . import (
     automation_run_views, autoimport_views, import_chain_views, operations_views, views,
-    bi_status, pi_business, pi_business_n8n, shop_followup_views,
+    bi_status, pi_business, pi_business_n8n,
 )
 
 
@@ -49,7 +49,6 @@ read_patterns = [
     path("operations-records", operations_views.operation_records, name="workflow-operation-records"),
     path("operations-records/<str:record_id>", operations_views.operation_record, name="workflow-operation-record"),
     path("operations-records/<str:record_id>/activity", operations_views.operation_record_activity, name="workflow-operation-record-activity"),
-    path("shop-followup", shop_followup_views.overview, name="workflow-shop-followup"),
 ]
 write_patterns = [
     path("autoimport/claim", autoimport_views.claim, name="workflow-autoimport-claim"),
@@ -86,11 +85,6 @@ write_patterns = [
     path("operations-records", operations_views.operation_records, name="workflow-operation-records-write"),
     path("operations-records/<str:record_id>", operations_views.operation_record, name="workflow-operation-record-write"),
     path("inventory-work-items", operations_views.inventory_work_item, name="workflow-inventory-work-items"),
-    path("shop-followup/check", shop_followup_views.check, name="workflow-shop-followup-check"),
-    path("shop-followup/settle", shop_followup_views.settle, name="workflow-shop-followup-settle"),
-    path("shop-followup/issues/<uuid:issue_id>/ignore", shop_followup_views.ignore, name="workflow-shop-followup-ignore"),
-    path("shop-followup/issues/<uuid:issue_id>/resume", shop_followup_views.resume, name="workflow-shop-followup-resume"),
-    path("shop-followup/issues/<uuid:issue_id>/feedback", shop_followup_views.feedback, name="workflow-shop-followup-feedback"),
 ]
 
 urlpatterns: list[object] = []
