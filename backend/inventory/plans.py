@@ -108,7 +108,12 @@ def query_plans(options: dict[str, object]) -> dict[str, object]:
         raise InventoryApiError("备货计划分页参数无效")
     rows = ReplenishmentPlanItem.objects.all()
     status = options.get("status")
-    if status is not None:
+    if status == "overdue":
+        # 不是真的计划状态，只是列表的一个筛选项。
+        from .arrivals import overdue_plan_ids
+
+        rows = rows.filter(status="confirmed", id__in=overdue_plan_ids())
+    elif status is not None:
         if status not in STATUSES:
             raise InventoryApiError("备货计划状态无效")
         rows = rows.filter(status=status)

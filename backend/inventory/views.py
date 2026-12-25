@@ -242,7 +242,7 @@ def _overview_options(request: HttpRequest) -> dict[str, object]:
     if view not in {"full", "dashboard", "overview", "plan"}:
         raise InventoryApiError("view 必须是 full、dashboard、overview 或 plan")
     plan_status = _one(request, "planStatus")
-    if plan_status is not None and plan_status not in {"draft", "confirmed", "completed", "cancelled"}:
+    if plan_status is not None and plan_status not in {"draft", "confirmed", "completed", "cancelled", "overdue"}:
         raise InventoryApiError("planStatus 无效")
     include_cancelled = _one(request, "includeCancelledPlans")
     if include_cancelled not in {None, "true", "false"}:

@@ -17,7 +17,7 @@ from inventory.models import (GuangdongSupplierCycle, InventoryArrivalSegment, I
                               InventoryImportBatch, InventoryStockLine, InventoryWriteAuthority,
                               PlanArrivalAllocation, PlanArrivalBaseline, PlanArrivalOverride,
                               ReplenishmentPlanItem)
-from inventory.plans import update_plan, upsert_plan
+from inventory.plans import query_plans, update_plan, upsert_plan
 from inventory.revisions import revision_value
 from inventory.tests.test_imports import stock_payload, stock_row
 from inventory.warehouse_mapping import classify_warehouse
@@ -342,6 +342,19 @@ class ArrivalFlowTests(TestCase):
         self.assertEqual(PlanArrivalBaseline.objects.get(plan_id=plan.id).grace_until, self.at(50))
         update_plan(plan.id, "cancelled", None, actor_email="b@example.invalid")
         self.assertEqual(plan_evidence.timeline(plan.id)[0]["receivedQuantity"], 4)
+
+    def test_overdue_filter_matches_the_progress_of_each_plan(self):
+        self.plan("late", -70, 5)
+        self.plan("fresh", -10, 5)
+        self.publish(-70, 0)
+        self.publish(-9, 0)
+        self.ship(-1, 1, code="OTHER")
+        self.assertEqual(query_plans({"status": "overdue"})["pagination"]["total"], 0)
+        arrivals.recalculate(OPERATOR, start=True)
+        items = arrivals.plans_view(["late", "fresh"])["items"]
+        self.assertEqual([item["progress"] for item in items], ["overdue", "waiting"])
+        page = query_plans({"status": "overdue"})
+        self.assertEqual(([item["id"] for item in page["items"]], page["pagination"]["total"]), (["late"], 1))
 
     def test_endpoint_checks_role_and_fields(self):
         self.plan("A", -10, 10)

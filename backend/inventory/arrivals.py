@@ -543,6 +543,13 @@ def describe(plans: list[ReplenishmentPlanItem]) -> dict[str, dict[str, object]]
     return result
 
 
+def overdue_plan_ids() -> list[str]:
+    """超期未到：广东仓、已确认、过了门槛日、未到数大于 0。已到数和页面用同一份计算。"""
+    past = PlanArrivalBaseline.objects.filter(grace_until__lt=shanghai_today()).values_list("plan_id", flat=True)
+    plans = list(plan_queryset("confirmed").filter(id__in=list(past)))
+    return [plan_id for plan_id, value in describe(plans).items() if value["outstandingQuantity"]]
+
+
 def received_now(plan: ReplenishmentPlanItem) -> int | None:
     """这一刻的已到数；没核算过或不核算的计划返回空。"""
     return describe([plan])[plan.id]["receivedQuantity"]
