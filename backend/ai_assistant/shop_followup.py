@@ -49,7 +49,7 @@ def run_schedule(row, run, principal, channel_guard, session):
     if not result.get("noticeCount"):
         return "schedule_no_alerts", facts, "", None, {}
     extra = {"postDeliveryCommit": (MODE, {"runId": run.id})}
-    return None, facts, dingtalk.plain_reply(result["text"], truncate=True), None, extra
+    return None, facts, dingtalk.plain_reply(result["text"], truncate=False), None, extra
 
 
 def settle(receipt: dict, principal) -> None:

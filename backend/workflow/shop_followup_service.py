@@ -22,7 +22,8 @@ logger = logging.getLogger(__name__)
 SHANGHAI = rules.SHANGHAI
 KIND_LABELS = {"sales_mom": "环比", "sales_yoy": "同比", "stock_out": "缺货"}
 CLOSED_STATUSES = ("recovered", "corrected", "out_of_scope")
-MESSAGE_BUDGET = 2500  # 钉钉单条上限 2800，留一点余量。
+FAILED_REASON = "检查程序出错"
+MESSAGE_BUDGET = 2500  # 几家店合起来算；钉钉单条上限 2800，留一点余量。
 TIMELINE_LIMIT = 60
 
 
@@ -286,16 +287,43 @@ def _closed_on(issue: ShopFollowupIssue) -> date:
     return date.fromisoformat(value) if value else timezone.localtime(issue.closed_at, SHANGHAI).date()
 
 
+RANKS = {"correction": 3, "remind": 4, "closed": 5, "weekly": 6, "unknown": 7}
+NOTICE_PATH = "智能管理系统 → 自动化中心 → 问题跟进"
+
+
+def _rank(purpose: str, issue) -> int:
+    """越小越急：无库存 > 销售下滑 > 紧急补货 > 更正和变重 > 第 7 天提醒 > 结案 > 周一那句 > 判断不了。"""
+    if purpose != "first":
+        return RANKS[purpose]
+    if issue.kind != "stock_out":
+        return 1
+    return 0 if issue.evidence.get("verdict") == "no_stock" else 2
+
+
+def _item(shop: dict, purpose: str, key: str, attempt: tuple, check_date: date, issue=None, **extra) -> dict:
+    return {
+        "purpose": purpose, "issue": issue, "shops": [shop["shopName"]], "repeat": attempt[1],
+        "since": issue.first_found_date if issue else check_date,
+        "notices": [{"key": key, "attempt": attempt[0], "issue": issue, "store": shop["storeKey"],
+                     "purpose": purpose}], **extra,
+    }
+
+
 def _candidates(shop: dict, result: dict, met: set, config: dict, check_date: date, final: bool) -> list[dict]:
-    """Everything due now, in message order."""
+    """Everything due now, in message order, each with its full / no-product / short wording."""
     store_key = shop["storeKey"]
     due: dict[str, list] = {key: [] for key in ("first", "other")}
 
-    def add(group, purpose, key, issue=None, **extra):
+    def add(group, purpose, key, issue=None, *, full=None, plain=None, short=None, rank=None, merge=None):
         attempt = _attempt(key, purpose, check_date)
-        if attempt:
-            due[group].append({"purpose": purpose, "key": key, "issue": issue, "attempt": attempt[0],
-                               "repeat": attempt[1], **extra})
+        if not attempt:
+            return
+        if issue and issue.kind == "stock_out":
+            merge = (purpose, issue.object_key)  # 同一货品几家店都要说时只写一次。
+        due[group].append(_item(
+            shop, purpose, key, attempt, check_date, issue, merge=merge,
+            rank=_rank(purpose, issue) if rank is None else rank,
+            full=full, plain=plain or full, short=short or full))
 
     issues = ShopFollowupIssue.objects.filter(
         Q(status="open") | Q(status__in=CLOSED_STATUSES, notified_at__isnull=False), store_key=store_key,
@@ -308,7 +336,8 @@ def _candidates(shop: dict, result: dict, met: set, config: dict, check_date: da
             continue
         if issue.notified_at is None:
             if issue.status == "open" and identity in met:
-                add("first", "first", f"first:{issue.id}", issue)
+                add("first", "first", f"first:{issue.id}", issue, full=text.first_block(issue, True),
+                    plain=text.first_block(issue, False), short=text.first_short(issue))
             continue
         correction = issue.evidence.get("pendingCorrection")
         if correction:
@@ -318,15 +347,17 @@ def _candidates(shop: dict, result: dict, met: set, config: dict, check_date: da
             product = (result[issue.kind].get("products") or {}).get(issue.object_key) or {}
             # “情况变重”只在今天仍无库存时才说。
             if issue.kind != "stock_out" or product.get("verdict") == "no_stock":
-                add("other", "correction", correction["key"], issue, lines=[line])
+                add("other", "correction", correction["key"], issue, full=[line])
         if issue.status == "open":
             if issue.kind == "sales_yoy":
                 if _week(_first_reported(issue)) < _week(check_date):
                     year, week = _week(check_date)
                     add("other", "weekly", f"weekly:{store_key}:{year}-W{week:02d}", None,
-                        lines=text.weekly_block(issue, age))
+                        full=text.weekly_block(issue, age))
             elif age >= config["rules"]["reminderAfterDays"] and identity in met:
-                add("other", "remind", f"remind:{issue.id}", issue, lines=text.remind_block(issue, age))
+                block = text.remind_block(issue, age)
+                add("other", "remind", f"remind:{issue.id}", issue, full=block,
+                    short=[block[0], block[-1]] if issue.kind == "stock_out" else block)
         elif issue.status != "corrected" and issue.recovery_notified_at is None and identity not in met:
             closed_date = _closed_on(issue)
             if ShopFollowupIssue.objects.filter(store_key=store_key, kind=issue.kind, object_key=issue.object_key,
@@ -335,71 +366,171 @@ def _candidates(shop: dict, result: dict, met: set, config: dict, check_date: da
             # 同比的恢复跟着周一汇总说。
             if issue.kind != "sales_yoy" or check_date.weekday() == 0 or _week(closed_date) < _week(check_date):
                 age = (closed_date - issue.first_found_date).days + 1
-                add("other", "closed", f"closed:{issue.id}", issue, lines=text.closed_block(issue, age))
+                add("other", "closed", f"closed:{issue.id}", issue, full=text.closed_block(issue, age))
 
-    missing = {KIND_LABELS[kind]: result[kind]["missing"] for kind in KIND_LABELS
-               if result[kind].get("state") == "missing"}
     # 判断不了的货品每个货号只说一次，之后只在页面显示；没发出去的下次补。
     if final:
         for code in rules.unknown_codes(result["stock_out"]):
             product = result["stock_out"]["products"][code]
-            add("other", "missing", f"unknown:{code}", None, lines=[text.unknown_line(code, product)])
+            key = f"unknown:{code}"
+            add("other", "missing", key, None, full=[text.unknown_line(code, product)], rank=RANKS["unknown"],
+                merge=key)
+
+    missing = {KIND_LABELS[kind]: result[kind]["missing"] for kind in KIND_LABELS
+               if result[kind].get("state") == "missing"}
     if result["calendarWarnings"]:
         missing["日期表"] = result["calendarWarnings"]
-    if final and missing:
+    attempt = _attempt(f"missing:{store_key}:{check_date.isoformat()}", "missing", check_date) if final and missing else None
+    if attempt:
         checked = [label for kind, label in KIND_LABELS.items()
                    if label not in missing and result[kind].get("state") != "not_covered"]
         # 13:00 已经报过新问题的，这里不能说“没有新问题”。
         found_today = due["first"] or ShopFollowupIssue.objects.filter(
             store_key=store_key, first_found_date=check_date).exists()
-        add("other", "missing", f"missing:{store_key}:{check_date.isoformat()}", None,
-            lines=text.missing_block(missing, checked, bool(found_today)))
+        due["other"].append(_item(
+            shop, "missing", f"missing:{store_key}:{check_date.isoformat()}", attempt, check_date, keep=True,
+            missing=missing, checked=checked, foundToday=bool(found_today), rank=0, merge=None))
     return [*due["first"], *due["other"]]
 
 
-def _render(shop: dict, result: dict, candidates: list, scheduled: datetime, budget: int) -> tuple[str, list]:
-    """Fit one channel message; whatever does not fit is left unrecorded for the next check."""
-    local = scheduled.astimezone(SHANGHAI)
-    data_date = local.date() - timedelta(days=1)
-    header = [f"【问题跟进】{shop['shopName']}",
-              f"数据到 {text.day(data_date)}，{text.day(local.date())} {local:%H:%M} 检查"]
-    footer = []
-    stock = result["stock_out"]
-    if stock.get("state") in ("done", "not_covered"):
-        footer += ["", text.coverage_line(stock)]
-    footer.append(f"{text.day(local.date() + timedelta(days=1))}复查。处理或标记：智能管理系统 → 自动化中心 → 问题跟进")
+def _failure_items(shop: dict, result: dict, check_date: date, final: bool) -> list[dict]:
+    """某家店检查出错时，当天最后一次检查的消息里要看得见。"""
+    key = f"missing:{shop['storeKey']}:{check_date.isoformat()}"
+    attempt = _attempt(key, "missing", check_date) if final else None
+    if not attempt:
+        return []
+    lost = [label for kind, label in KIND_LABELS.items() if result[kind].get("missing") == [FAILED_REASON]]
+    note = ("复查时检查出错，上次查到的结果保留" if not lost else
+            "检查出错，今天没结果" if len(lost) == len(KIND_LABELS) else f"检查出错，{'、'.join(lost)}今天没结果")
+    return [_item(shop, "missing", key, attempt, check_date, keep=True, failed=note, missing={}, checked=[],
+                  foundToday=False, rank=0, merge=None)]
 
-    def build(chosen: list, with_products: bool) -> str:
-        lines = list(header)
-        firsts = sum(item["purpose"] == "first" for item in chosen)
+
+def _record_failure(shop: dict, check_date: date) -> dict:
+    """这家的改动已经回退；另记一行“没查完”，已查完的保留，页面看得见，18:00 会重查。"""
+    store_key = shop["storeKey"]
+    row = ShopFollowupCheck.objects.select_for_update().filter(store_key=store_key, run_date=check_date).first()
+    result = dict(row.result) if row else {}
+    for kind in KIND_LABELS:
+        if (result.get(kind) or {}).get("state") not in rules.CHECKED_STATES:
+            result[kind] = {"state": "missing", "missing": [FAILED_REASON], "met": False, "products": {},
+                            "coverage": None, "dataDate": None}
+    result.setdefault("calendarWarnings", [])
+    complete = all(result[kind]["state"] in rules.CHECKED_STATES for kind in KIND_LABELS)
+    ShopFollowupCheck.objects.update_or_create(
+        store_key=store_key, run_date=check_date, create_defaults={
+            "platform": shop["platform"], "shop_name": shop["shopName"], "data_date": check_date - timedelta(days=1),
+            "complete": complete, "result": result},
+        defaults={"complete": complete, "result": result, "checked_at": timezone.now()})
+    return result
+
+
+def _merge(entries: list) -> list[dict]:
+    """同一货品几家店都要说时只写一次，各店的通知记录照建。"""
+    merged: list[dict] = []
+    seen: dict = {}
+    for index, entry in enumerate(entries):
+        for item in entry["items"]:
+            item = {**item, "entry": index}
+            first = seen.get(item["merge"]) if item["merge"] else None
+            if first is None:
+                merged.append(item)
+                if item["merge"]:
+                    seen[item["merge"]] = item
+                continue
+            keys = {notice["key"] for notice in first["notices"]}
+            first["shops"] = [*first["shops"], *item["shops"]]
+            first["notices"] = [*first["notices"], *(n for n in item["notices"] if n["key"] not in keys)]
+            first["repeat"] = first["repeat"] or item["repeat"]
+    return merged
+
+
+def _message(entries: list, items: list, chosen: list, level: str, scheduled: datetime, final: bool) -> str:
+    local = scheduled.astimezone(SHANGHAI)
+    stamp = f"数据到 {text.day(local.date() - timedelta(days=1))}，{text.day(local.date())} {local:%H:%M} 检查"
+    next_day = text.day(local.date() + timedelta(days=1))
+    multi = len(entries) > 1
+    firsts = sum(item["purpose"] == "first" for item in chosen)
+    if multi:
+        lines = [f"【问题跟进】{len(entries)} 家京东店", stamp + (f"。发现 {firsts} 个新问题" if firsts else "")]
+    else:
+        lines = [f"【问题跟进】{entries[0]['shop']['shopName']}", stamp]
         if firsts:
             lines += ["", f"发现 {firsts} 个新问题"]
-        number, summarized = 0, False
-        for item in chosen:
+    number, summarized = 0, False
+    for index, entry in enumerate(entries):
+        own = [item for item in chosen if item["entry"] == index and not (multi and item.get("keep"))]
+        if not own:
+            continue
+        if multi:
+            lines += ["", entry["shop"]["shopName"]]
+        for item in own:
+            block = (text.missing_block(item["missing"], item["checked"], item["foundToday"]) if item.get("keep")
+                     else list(item[level]))
             if item["purpose"] == "first":
                 number += 1
-                block = text.first_block(item["issue"], with_products)
                 block[0] = f"{number}. {block[0]}"
-            else:
-                block = list(item["lines"])
             if item["repeat"]:
                 block.insert(0, text.RESEND)
-            lines += ["", *block]
+            if not multi:
+                lines.append("")
+            lines += block
+            if len(item["shops"]) > 1:
+                lines.append(f"涉及：{'、'.join(text.brief_shop(name) for name in item['shops'])}")
             # 一条消息只放一段小结，跟在第一个销售问题下面。
             if not summarized and item["purpose"] == "first" and item["issue"].kind != "stock_out":
                 lines.append(f"小结：{item['issue'].evidence['summary']}")
                 summarized = True
-        if len(chosen) < len(candidates):
-            lines += ["", f"还有 {len(candidates) - len(chosen)} 条没放下，下次检查时发。"]
-        return "\n".join([*lines, *footer])
+        stock = entry["result"]["stock_out"]
+        if multi and stock.get("state") in ("done", "not_covered"):
+            lines.append(text.coverage_line(stock))
+    if multi:
+        gaps = text.gap_lines([item for item in chosen if item.get("keep")], len(entries))
+        if gaps:
+            lines += ["", *gaps]
+    if len(chosen) < len(items):
+        lines += ["", f"还有 {len(items) - len(chosen)} 条没放下，下次检查时发。"]
+    if multi:
+        mentioned = {name for item in items for name in item["shops"]}
+        others = [entry for entry in entries if entry["shop"]["shopName"] not in mentioned]
+        quiet = [entry["shop"]["shopName"] for entry in others if entry["complete"]]
+        waiting = [entry["shop"]["shopName"] for entry in others if not entry["complete"]]
+        if quiet:
+            lines += ["", f"没有新情况：{'、'.join(quiet)}"]
+        if waiting and not final:
+            lines += ["", f"还没查完（18:00 再查）：{'、'.join(waiting)}"]
+        lines += ["", f"{next_day}复查。明细、处理和标记：{NOTICE_PATH}"]
+    else:
+        stock = entries[0]["result"]["stock_out"]
+        if stock.get("state") in ("done", "not_covered"):
+            lines += ["", text.coverage_line(stock)]
+        lines.append(f"{next_day}复查。处理或标记：{NOTICE_PATH}")
+    return "\n".join(lines)
 
-    chosen = list(candidates)
-    message = build(chosen, True)
-    if len(message) > budget:
-        message = build(chosen, False)
-    while len(message) > budget and len(chosen) > 1:
-        chosen.pop()
-        message = build(chosen, False)
+
+def _compose(entries: list, scheduled: datetime, final: bool) -> tuple[str, list]:
+    """一次检查一条消息。放不下时依次：去掉商品行、全部短写法、从最不急的开始去掉整条。
+
+    没放进去的不建通知记录，下次检查照样是待发。缺数和出错的行永远保留。
+    """
+    items = _merge(entries)
+    if not items:
+        return "", []
+    levels = ["full", "plain", "short"]
+    # 几家店合在一条里时，新的销售问题超过一个就用短写法。
+    if len(entries) > 1 and sum(item["purpose"] == "first" and item["rank"] == 1 for item in items) >= 2:
+        levels = ["short"]
+    chosen = list(items)
+    for level in levels:
+        message = _message(entries, items, chosen, level, scheduled, final)
+        if len(message) <= MESSAGE_BUDGET:
+            return message, chosen
+    while len(message) > MESSAGE_BUDGET:
+        droppable = [item for item in chosen if not item.get("keep")]
+        if len(droppable) <= 1:
+            break
+        chosen.remove(max(droppable, key=lambda item: (item["rank"], item["since"], item["entry"])))
+        message = _message(entries, items, chosen, levels[-1], scheduled, final)
     return message, chosen
 
 
@@ -468,35 +599,35 @@ def check(run_id: str, scheduled: datetime, deliveries: list, sources: dict) -> 
         _lock(shop["storeKey"])
     reconcile(deliveries)
 
-    messages, stores = [], []
-    budget = MESSAGE_BUDGET // max(1, len(config["shops"]))
-    count = 0
-    failures = []
+    entries, stores, failures = [], [], []
     for shop in config["shops"]:
         facts = sources.get(shop["storeKey"]) or {"netshop": None, "sales": None, "inventory": None}
+        failed = False
         try:
-            with transaction.atomic():  # 一家店出错只回退这家。
+            with transaction.atomic():  # 一家店出错只回退这家；文字也在里面备好。
                 result, met = _evaluate_shop(shop, facts, config, check_date)
-                candidates = _candidates(shop, result, met, config, check_date, final)
-                message, chosen = _render(shop, result, candidates, scheduled, budget) if candidates else ("", [])
+                items = _candidates(shop, result, met, config, check_date, final)
         except Exception as error:
             logger.exception("shop followup evaluation failed: %s", shop["storeKey"])
             failures.append(error)
-            stores.append({"storeKey": shop["storeKey"], "complete": False, "failed": True})
-            continue
-        stores.append({"storeKey": shop["storeKey"],
-                       "complete": all(result[kind].get("state") != "missing" for kind in KIND_LABELS)})
-        if not candidates:
-            continue
-        for item in chosen:
-            ShopFollowupNotice.objects.create(
-                item_key=item["key"], attempt=item["attempt"], run_id=run_id, issue=item["issue"],
-                store_key=shop["storeKey"], purpose=item["purpose"], check_date=check_date)
-        count += len(chosen)
-        messages.append(message)
+            failed = True
+            with transaction.atomic():
+                result = _record_failure(shop, check_date)
+                items = _failure_items(shop, result, check_date, final)
+        complete = not failed and all(result[kind].get("state") != "missing" for kind in KIND_LABELS)
+        stores.append({"storeKey": shop["storeKey"], "complete": complete, **({"failed": True} if failed else {})})
+        entries.append({"shop": shop, "result": result, "items": items, "complete": complete})
     if failures and len(failures) == len(config["shops"]):
         raise failures[0]
-    return {"noticeCount": count, "text": "\n\n".join(messages), "stores": stores}
+    message, chosen = _compose(entries, scheduled, final)
+    count = 0
+    for item in chosen:
+        for notice in item["notices"]:
+            ShopFollowupNotice.objects.create(
+                item_key=notice["key"], attempt=notice["attempt"], run_id=run_id, issue=notice["issue"],
+                store_key=notice["store"], purpose=notice["purpose"], check_date=check_date)
+            count += 1
+    return {"noticeCount": count, "text": message, "stores": stores}
 
 
 # ---- 页面 ----

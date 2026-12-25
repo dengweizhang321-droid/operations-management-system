@@ -134,6 +134,47 @@ def first_block(issue, with_products: bool) -> list[str]:
     return lines
 
 
+def _short_causes(causes: list) -> str:
+    parts, fallen = [], ""
+    for cause in causes:
+        if cause["id"] in SUMMARY_ADVICE:
+            if cause["state"] == "ok":
+                parts.append(f"{cause['label']}{cause['changeText'] or '没法比'}")
+            else:
+                parts.append(f"{cause['label']}{'没有数据' if cause['note'] == '没有数据' else '缺数'}")
+        elif cause["id"] == "products":
+            items = (cause.get("raw") or {}).get("items") or []
+            if cause["state"] != "ok":
+                fallen = "少卖最多没比。"
+            elif items:
+                gap = items[0]["previousCents"] - items[0]["currentCents"]
+                fallen = f"少卖最多：{items[0]['name']}，少 {money(gap)}"
+    return f"和前 7 天比：{'，'.join(parts)}。{fallen}"
+
+
+def first_short(issue) -> list[str]:
+    """几家店合在一条里时用的短写法，明细到页面看。"""
+    evidence = issue.evidence
+    if issue.kind == "stock_out":
+        available = evidence.get("available")
+        if evidence.get("verdict") == "no_stock":
+            status, quantity = evidence.get("planStatus"), evidence.get("planQuantity")
+            detail = (f"备货计划已确认 {quantity}" if status == "confirmed" and quantity
+                      else "备货计划是草稿" if status == "draft" else "没有备货计划")
+        else:
+            detail = f"可用 {'无记录' if available is None else available}"
+            if evidence.get("turnoverDays") is not None:
+                detail += f"，能卖 {round(evidence['turnoverDays'])} 天"
+            if evidence.get("leadDays") is not None:
+                detail += f"，生产要 {evidence['leadDays']} 天"
+        return [f"{stock_title(evidence, issue.object_key, issue.object_name)}：{detail}"]
+    compare = "比前 7 天" if issue.kind == "sales_mom" else "比去年同期"
+    amounts = sales_amounts(issue.kind, evidence)
+    if issue.kind == "sales_yoy":
+        amounts = amounts.split("（")[0] + "（按发货额）"
+    return [f"{compare}少卖 {percent(evidence['dropBp'])}：{amounts}", _short_causes(evidence.get("causes") or [])]
+
+
 def remind_block(issue, age: int) -> list[str]:
     evidence = issue.evidence
     if issue.kind == "stock_out":
@@ -156,7 +197,9 @@ def closed_block(issue, age: int) -> list[str]:
 def weekly_block(issue, age: int) -> list[str]:
     drop = issue.evidence.get("dropBp")
     change = f"比去年同期少 {percent(drop)}" if drop and drop > 0 else "已不低于去年同期"
-    return [f"同比问题还在：近 7 天发货{change}，已经第 {age} 天。"]
+    first = issue.first_evidence.get("dropBp")
+    found = f"（发现时少 {percent(first)}）" if first else ""
+    return [f"同比问题还在：近 7 天发货{change}{found}，已经第 {age} 天。"]
 
 
 def missing_block(missing: dict, checked: list[str], found_today: bool) -> list[str]:
@@ -164,6 +207,35 @@ def missing_block(missing: dict, checked: list[str], found_today: bool) -> list[
     lines += [f"· {label}：{'；'.join(reasons)}" for label, reasons in missing.items()]
     if checked:
         lines.append(f"{'、'.join(checked)}已查" + ("。" if found_today else "，没有新问题。"))
+    return lines
+
+
+def brief_shop(name: str) -> str:
+    """“志高商用厨电旗舰店” → “厨电”。"""
+    return name.removeprefix("志高").removeprefix("商用").removesuffix("旗舰店") or name
+
+
+def gap_lines(items: list, total: int) -> list[str]:
+    """几家店合在一条里时，没查成的每家一行；原因一样的合成一行。"""
+    grouped: dict[tuple, list] = {}
+    calendar: list[str] = []
+    lines = []
+    for item in items:
+        name = item["shops"][0]
+        if item.get("failed"):
+            lines.append(f"{name}：{item['failed']}")
+            continue
+        missing = dict(item["missing"])
+        calendar += missing.pop("日期表", [])
+        if missing:
+            reasons = "；".join(dict.fromkeys(reason for values in missing.values() for reason in values))
+            grouped.setdefault(("、".join(missing), reasons), []).append(name)
+    for (labels, reasons), names in grouped.items():
+        who = (f"{total} 家都" if len(names) == total else
+               names[0] if len(names) == 1 else "、".join(brief_shop(name) for name in names))
+        lines.append(f"{who}没查{labels}：{reasons}")
+    if calendar:
+        lines.append(f"日期表需要补填：{'；'.join(dict.fromkeys(calendar))}")
     return lines
 
 

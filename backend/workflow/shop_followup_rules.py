@@ -376,7 +376,7 @@ def build_causes(kind: str, facts: dict, data_date: date, earlier_prices: dict) 
             else:
                 parts.append(f"广东仓可用 {item.get('availableQuantity')}")
             lines.append("，".join(parts))
-            raw.append({"skuId": sku["skuId"], "currentCents": sku["amountCurrentCents"],
+            raw.append({"name": short_name(sku.get("productName") or sku["skuId"]), "skuId": sku["skuId"], "currentCents": sku["amountCurrentCents"],
                         "previousCents": sku["amountPreviousCents"], "priceCents": price, "earlierPriceCents": before,
                         "availableQuantity": item.get("availableQuantity") if item else None})
         causes.append(_cause("products", "少卖最多", trend="down" if fallen else "flat", lines=lines,

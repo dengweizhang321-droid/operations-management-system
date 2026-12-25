@@ -576,6 +576,129 @@ class ZeroSalesTests(TestCase):
         self.assertEqual((result["state"], result["missing"]), ("missing", ["吉客云里没找到这家店"]))
 
 
+SHOPS = (STORE, "jd-chudian-weizhang", "jd-yiyong-director", "jd-cuizhiwang-dengweizhang")
+NAMES = ("志高切肉机旗舰店", "志高商用厨电旗舰店", "志高商用设备旗舰店", "志高商用洗碗机旗舰店")
+
+
+def four_shops(day: date, codes: dict, jd=flat, erp=flat, in_stock=()) -> dict:
+    """``codes``: ``{storeKey: [货品编码]}``；清单里这些货都没库存（``in_stock`` 里的只是紧急），库存数据四家共用。"""
+    sources = {}
+    items = [{"productCode": code, "productName": f"货品 {code}", "availableQuantity": 67 if code in in_stock else 0,
+              "autoRisk": "urgent",
+              "riskOverride": "", "turnoverDays": 0.0, "leadDays": 90}
+             for code in sorted({code for values in codes.values() for code in values})]
+    for key in SHOPS:
+        facts = make_facts(day, jd=jd, erp=erp)
+        facts["netshop"]["skus"] += [
+            {"skuId": code, "productName": f"货品 {code}", "merchantCode": code, "priceCents": 100, "productStatus": "",
+             "amount30Cents": 1000, "amountCurrentCents": 1, "amountPreviousCents": 1} for code in codes.get(key, [])]
+        facts["inventory"] = {**facts["inventory"], "items": items}
+        sources[key] = facts
+    return sources
+
+
+class FourShopTests(TestCase):
+    DAY = date(2026, 8, 20)
+
+    def setUp(self):
+        self.enterContext(only(*SHOPS))
+
+    def run_four(self, sources, day=None, hour=13):
+        day, run_id = day or self.DAY, f"run-{uuid4()}"
+        result = service.check(run_id, datetime(day.year, day.month, day.day, hour, tzinfo=service.SHANGHAI), [], sources)
+        service.settle(run_id)
+        return result
+
+    def found(self):
+        return set(ShopFollowupIssue.objects.values_list("store_key", "kind", "object_key"))
+
+    def test_everything_at_once_stays_whole_and_the_rest_goes_next_time(self):
+        codes = {key: [f"ZG-SHOP{n}-{i:03d}" for i in range(15)] for n, key in enumerate(SHOPS)}
+        urgent = {code for values in codes.values() for code in values[2:]}  # 每家 2 个无库存、13 个紧急。
+        sources = four_shops(self.DAY, codes, jd=falling, erp=lambda _day: 700_000, in_stock=urgent)
+        first = self.run_four(sources)
+        self.assertLessEqual(len(first["text"]), 2800)
+        self.assertTrue(first["text"].startswith("【问题跟进】4 家京东店\n"), first["text"][:80])
+        self.assertIn("条没放下，下次检查时发。", first["text"])
+        self.assertTrue(first["text"].endswith("问题跟进"), "消息不能被截断")
+        self.assertIn("小结：", first["text"])
+        self.assertEqual(first["text"].count("小结："), 1)
+        # 洗碗机店环比只列数字，其余三家环比、四家同比、每家 15 个缺货。
+        self.assertEqual(len(self.found()), 3 + 4 + 60)
+        unsent = ShopFollowupIssue.objects.filter(notified_at__isnull=True)
+        self.assertTrue(unsent.exists())
+        self.assertFalse(ShopFollowupNotice.objects.filter(issue__in=unsent).exists())
+        # 无库存和销售下滑更急，挤掉的只能是紧急补货。
+        self.assertEqual({(issue.kind, issue.evidence["verdict"]) for issue in unsent}, {("stock_out", "urgent")})
+        for hour in range(14, 18):
+            self.run_four(sources, hour=hour)
+        self.assertFalse(ShopFollowupIssue.objects.filter(notified_at__isnull=True).exists())
+
+    def test_one_item_in_two_shops_is_written_once_and_recorded_for_both(self):
+        codes = {STORE: ["ZG-SAME"], SHOPS[1]: ["ZG-SAME"]}
+        result = self.run_four(four_shops(self.DAY, codes))
+        self.assertEqual(result["text"].count("无库存可用"), 1)
+        self.assertIn("涉及：切肉机、厨电", result["text"])
+        self.assertIn("发现 1 个新问题", result["text"])
+        self.assertIn("没有新情况：志高商用设备旗舰店、志高商用洗碗机旗舰店", result["text"])
+        self.assertEqual(ShopFollowupNotice.objects.count(), 2)
+        self.assertFalse(ShopFollowupIssue.objects.filter(notified_at__isnull=True).exists())
+
+    def test_one_failing_shop_does_not_take_the_others_down_and_is_named(self):
+        bad, name = SHOPS[1], NAMES[1]
+        codes = {key: [f"ZG-SHOP{n}"] for n, key in enumerate(SHOPS)}
+        self.run_four(four_shops(self.DAY, codes, jd=falling))
+        baseline = {item for item in self.found() if item[0] != bad}
+        real_evaluate, real_short = service._evaluate_shop, text.first_short
+
+        def evaluate(shop, *args):
+            if shop["storeKey"] == bad:
+                raise RuntimeError("judge")
+            return real_evaluate(shop, *args)
+
+        def short(issue):
+            if issue.store_key == bad:
+                raise RuntimeError("write")
+            return real_short(issue)
+
+        def timeout(sources):
+            sources[bad] = {**sources[bad], "netshop": None, "sales": None}
+            return sources
+
+        for label, target, replacement, expected in (
+                ("读取超时", None, None, f"{name}没查环比、同比、缺货："),
+                ("判断报错", "workflow.shop_followup_service._evaluate_shop", evaluate, f"{name}：检查出错，今天没结果"),
+                ("写字报错", "workflow.shop_followup_text.first_short", short, f"{name}：检查出错，今天没结果")):
+            for model in (ShopFollowupNotice, ShopFollowupIssue, ShopFollowupCheck):
+                model.objects.all().delete()
+            sources = four_shops(self.DAY, codes, jd=falling)
+            context = patch(target, replacement) if target else patch("workflow.shop_followup_reads.TOTAL_SECONDS", 100)
+            if not target:
+                sources = timeout(sources)
+            with context:
+                noon = self.run_four(sources)
+                evening = self.run_four(sources, hour=18)
+            self.assertEqual({item for item in self.found() if item[0] != bad}, baseline, label)
+            self.assertFalse(ShopFollowupIssue.objects.exclude(store_key=bad).filter(notified_at__isnull=True).exists())
+            self.assertNotIn("检查出错", noon["text"], label)
+            self.assertIn(f"还没查完（18:00 再查）：{name}", noon["text"], label)
+            self.assertIn(expected, evening["text"], label)
+            page = service.overview(bad, "open", 1, 20)["today"]
+            self.assertEqual({row["tag"]["label"] for row in page["rows"]}, {"缺数"}, label)
+            if target:
+                self.assertIn("检查程序出错", page["rows"][0]["text"], label)
+                self.assertFalse(ShopFollowupIssue.objects.filter(store_key=bad).exists(), label)
+
+    def test_the_same_gap_in_every_shop_is_one_line(self):
+        sources = four_shops(self.DAY, {})
+        for facts in sources.values():
+            facts["inventory"] = None
+        evening = self.run_four(sources, hour=18)
+        self.assertIn("4 家都没查缺货：广东仓监控读取失败", evening["text"])
+        self.assertEqual(evening["text"].count("广东仓监控读取失败"), 1)
+        self.assertEqual(ShopFollowupNotice.objects.filter(purpose="missing").count(), 4)
+
+
 class ShopDifferenceTextTests(SimpleTestCase):
     def test_a_shop_without_promotion_data_never_says_it_did_not_arrive(self):
         facts = {**make_facts(date(2026, 8, 20), jd=falling), "hasPromotion": False}
