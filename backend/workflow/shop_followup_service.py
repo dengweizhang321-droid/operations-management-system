@@ -76,13 +76,12 @@ def _recheck_correction(issue: ShopFollowupIssue, data: dict, today: dict, drop:
     if first["met"] or issue.status != "open" or today["state"] != "done":
         return
     note = f"更正：{text.day(issue.first_data_date)}的数据重新导入过。按新数据，当时没有少卖到门槛，"
-    if today["met"]:
-        note += "但现在仍低于门槛，问题保留。"
-    else:
+    kept = today["met"]
+    if not kept:
         note += "这个问题撤销。"
         _close(issue, "corrected", "数据更正", check_date)
     issue.evidence = {**issue.evidence, "pendingCorrection": {
-        "key": f"correction:{issue.id}:{issue.first_data_date.isoformat()}", "text": note}}
+        "key": f"correction:{issue.id}:{issue.first_data_date.isoformat()}", "text": note, "kept": kept}}
 
 
 def _recheck_sales(issue, today: dict, data: dict, facts: dict, config: dict, check_date: date,
@@ -278,22 +277,32 @@ def _candidates(shop: dict, result: dict, met: set, config: dict, check_date: da
     ).order_by("kind", "first_found_date", "object_key")
     for issue in issues:
         age = (check_date - issue.first_found_date).days + 1
+        identity = (issue.kind, issue.object_key)
+        # 当天这一项数据没到就什么都不发（包括补发），不带旧证据出去；数据到了那次再发。
+        if result[issue.kind].get("state") != "done":
+            continue
         if issue.notified_at is None:
-            if issue.status == "open":
+            if issue.status == "open" and identity in met:
                 add("first", "first", f"first:{issue.id}", issue)
             continue
         correction = issue.evidence.get("pendingCorrection")
         if correction:
-            add("other", "correction", correction["key"], issue, lines=[correction["text"]])
+            line = correction["text"]
+            if correction.get("kept"):
+                line += "但现在仍低于门槛，问题保留。" if identity in met else "问题先保留，连续两天不低于门槛才结案。"
+            product = (result[issue.kind].get("products") or {}).get(issue.object_key) or {}
+            # “情况变重”只在今天仍无库存时才说。
+            if issue.kind != "stock_out" or product.get("verdict") == "no_stock":
+                add("other", "correction", correction["key"], issue, lines=[line])
         if issue.status == "open":
             if issue.kind == "sales_yoy":
                 if _week(_first_reported(issue)) < _week(check_date):
                     year, week = _week(check_date)
                     add("other", "weekly", f"weekly:{store_key}:{year}-W{week:02d}", None,
                         lines=text.weekly_block(issue, age))
-            elif age >= config["rules"]["reminderAfterDays"] and (issue.kind, issue.object_key) in met:
+            elif age >= config["rules"]["reminderAfterDays"] and identity in met:
                 add("other", "remind", f"remind:{issue.id}", issue, lines=text.remind_block(issue, age))
-        elif issue.status != "corrected" and issue.recovery_notified_at is None:
+        elif issue.status != "corrected" and issue.recovery_notified_at is None and identity not in met:
             closed_date = _closed_on(issue)
             # 同比的恢复跟着周一汇总说。
             if issue.kind != "sales_yoy" or check_date.weekday() == 0 or _week(closed_date) < _week(check_date):

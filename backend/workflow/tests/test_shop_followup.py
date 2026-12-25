@@ -19,6 +19,7 @@ from workflow import shop_followup_config, shop_followup_reads, shop_followup_ru
 from workflow import shop_followup_service as service
 from workflow.management.commands.shop_followup_backtest import load_series, replay
 from workflow.models import (
+    ShopFollowupCheck,
     ShopFollowupIssue,
     ShopFollowupNotice,
     WorkflowOperationsWriteAuthority,
@@ -153,10 +154,13 @@ class RuleTests(SimpleTestCase):
 
 
 class FlowTests(TestCase):
-    def run_check(self, day: date, hour=13, sent=True, **facts):
+    def run_check(self, day: date, hour=13, sent=True, late=False, **facts):
         run_id = f"run-{uuid4()}"
         scheduled = datetime(day.year, day.month, day.day, hour, tzinfo=service.SHANGHAI)
-        result = service.check(run_id, scheduled, [], {STORE: make_facts(day, **facts)})
+        source = make_facts(day, **facts)
+        if late:  # 京东交易概况前一天的数还没到。
+            source["netshop"]["overview"].pop()
+        result = service.check(run_id, scheduled, [], {STORE: source})
         if sent:
             service.settle(run_id)
         return run_id, result
@@ -223,6 +227,27 @@ class FlowTests(TestCase):
         # 发出成功但回执丢了：下次按执行表的结果更正。
         service.reconcile([{"runId": third, "status": "sent"}])
         self.assertIsNotNone(ShopFollowupIssue.objects.get().notified_at)
+
+    def test_resend_waits_for_the_data_of_that_day(self):
+        start = date(2026, 8, 20)
+        for outcome in ("failed", "unknown"):
+            ShopFollowupNotice.objects.all().delete()
+            ShopFollowupIssue.objects.all().delete()
+            ShopFollowupCheck.objects.all().delete()
+            run_id, _result = self.run_check(start, jd=falling, sent=False)
+            service.reconcile([{"runId": run_id, "status": outcome}])
+            _run, waiting = self.run_check(start + timedelta(days=1), jd=falling, late=True)
+            self.assertEqual(waiting["noticeCount"], 0, outcome)
+            _run, again = self.run_check(start + timedelta(days=1), hour=14, jd=falling)
+            self.assertIn("数据到 8 月 20 日", again["text"])
+            self.assertEqual(again["noticeCount"], 1, outcome)
+
+    def test_unsent_first_notice_is_not_resent_once_the_rule_stops_matching(self):
+        start = date(2026, 8, 20)
+        run_id, _result = self.run_check(start, jd=dip, sent=False)
+        service.reconcile([{"runId": run_id, "status": "failed"}])
+        _run, later = self.run_check(start + timedelta(days=2), jd=dip)
+        self.assertEqual(later["noticeCount"], 0)
 
     def test_stock_opens_without_plan_and_closes_on_second_normal_snapshot(self):
         start = date(2026, 8, 20)
