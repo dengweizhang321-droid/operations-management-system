@@ -220,7 +220,7 @@ def _is_replenished(row):
         return True
     if row.get("riskSource") == "备货跟进" or row.get("statusTagCode") == "followup":
         return True
-    if row.get("riskSource") == "型号设置":
+    if row.get("riskSource") == "型号设置" or row.get("replenishmentReleased"):
         return False
     plan_status = row.get("replenishmentPlanStatus")
     remaining = row.get("replenishmentRemainingQuantity")

@@ -72,5 +72,5 @@ def advance_cycles(batch):
 
 
 def waiting_for_stock(plan):
-    return bool(plan and plan.warehouse == "广东仓" and plan.status != "cancelled"
+    return bool(plan and plan.warehouse == "广东仓" and plan.status not in {"cancelled", "completed"}
                 and plan.planned_quantity > 0 and plan.guangdong_health.get("active") is True)

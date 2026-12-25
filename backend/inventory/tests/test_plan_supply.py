@@ -12,7 +12,8 @@ from django.core.management.base import CommandError
 from django.db import transaction
 from django.test import TestCase
 
-from inventory import arrivals, plan_supply, query
+from ai_assistant import schedule_monitor
+from inventory import arrivals, guangdong, plan_supply, query
 from inventory.models import (
     GuangdongMonitorItem,
     InventoryOperatingSettings,
@@ -414,3 +415,44 @@ class SwitchedDeductionTests(SupplyFixtures):
 
     def stored_plans(self):
         return list(ReplenishmentPlanItem.objects.order_by("id").values())
+
+
+class FollowUpReleaseTests(SupplyFixtures):
+    """广东仓监控：超期未到、已经点了完成的计划不再算“跟进”。"""
+
+    def setUp(self):
+        super().setUp()
+        for offset in range(-30, 0):
+            self.ship(offset, 2)
+        GuangdongMonitorItem.objects.create(
+            product_code="P", lead_days_override=45, buffer_days_override=5, updated_by="x")
+        self.publish(0, 5)
+
+    def row(self):
+        data = guangdong.monitor(flow.OPERATOR, {})
+        return next(item for item in data["items"] if item["productCode"] == "P")
+
+    def follow(self, ordered, status="confirmed"):
+        ReplenishmentPlanItem.objects.all().delete()
+        self.plan("A", 40, ordered, status=status, guangdong_health={"active": True})
+        row = self.row()
+        return (row["riskSource"] == "备货跟进", row["replenished"], row["statusTagCode"],
+                schedule_monitor._is_replenished(row))
+
+    def test_an_open_plan_within_the_threshold_is_still_followed_up(self):
+        # 型号周期 45 天：应到日 = 下单 + 45，门槛日再加 30 天。
+        self.assertEqual(self.follow(-75)[:2], (True, True))
+        self.assertTrue(self.follow(-75)[3])
+
+    def test_an_overdue_plan_is_judged_by_stock_again(self):
+        self.assertEqual(self.follow(-76), (False, False, "urgent", False))
+
+    def test_a_completed_plan_is_judged_by_stock_again(self):
+        self.assertEqual(self.follow(-5, status="completed"), (False, False, "urgent", False))
+
+    def test_an_overdue_plan_without_the_waiting_cycle_does_not_count_as_restocked(self):
+        ReplenishmentPlanItem.objects.all().delete()
+        self.plan("A", 40, -76)
+        row = self.row()
+        self.assertEqual((row["replenished"], schedule_monitor._is_replenished(row)), (False, False))
+        self.assertEqual(row["replenishmentQuantity"], 40)

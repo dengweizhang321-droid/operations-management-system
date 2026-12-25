@@ -202,32 +202,35 @@ def compare() -> tuple[list[str], list[dict[str, object]], list[str]]:
     return [*COLUMNS, trust_column], rows, summary
 
 
-def _monitor_changes(principal) -> dict[str, list[str]]:
+def _monitor_changes(principal) -> dict[str, object]:
     """哪些货品会从“跟进”里放出来，其中哪些因此进 9 点的消息。"""
     data = guangdong.monitor(principal, {"version": guangdong.version()}, export=True)
     plans = guangdong._latest_plans([row["productCode"] for row in data["items"]])
-    released_ids = plan_supply.released_follow_ids(list(plans.values()))
     arrived_ids = plan_supply.arrived_follow_ids(list(plans.values()))
     released, reported, arrived, arrived_reported = [], [], [], []
-    current = 0
+    total = 0
     for row in data["items"]:
         alerted = row["risk"] in ALERT_LABELS and not _is_replenished(row)
-        current += alerted
+        total += alerted
         plan = plans.get(row["productCode"])
-        if plan is None or not row.get("replenished"):
+        if plan is None:
             continue
-        if plan.id in released_ids:
-            codes, news = released, reported
-        elif plan.id in arrived_ids:
-            codes, news = arrived, arrived_reported
-        else:
-            continue
-        codes.append(row["productCode"])
-        risk = (row["riskOverride"] or row["autoRisk"]) if row.get("riskSource") == "备货跟进" else row["risk"]
-        if risk in ALERT_LABELS and not alerted:
-            news.append(row["productCode"])
+        if row["replenishmentReleased"]:
+            # 监控已经切换：按切换前的规则判断它原来是不是“跟进”。
+            remaining = row.get("replenishmentRemainingQuantity") or 0
+            if not (plan.guangdong_health.get("active") is True
+                    or (plan.status == "confirmed" and not row["riskOverride"] and remaining > 0)):
+                continue
+            released.append(row["productCode"])
+            if row["risk"] in ALERT_LABELS:
+                reported.append(row["productCode"])
+        elif plan.id in arrived_ids and row.get("replenished"):
+            arrived.append(row["productCode"])
+            risk = (row["riskOverride"] or row["autoRisk"]) if row.get("riskSource") == "备货跟进" else row["risk"]
+            if risk in ALERT_LABELS and not alerted:
+                arrived_reported.append(row["productCode"])
     return {"released": sorted(released), "reported": sorted(reported), "arrived": sorted(arrived),
-            "arrivedReported": sorted(arrived_reported), "current": current, "total": current + len(reported)}
+            "arrivedReported": sorted(arrived_reported), "current": total - len(reported), "total": total}
 
 
 def _selfop_changes(today) -> list[str]:
