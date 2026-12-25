@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState, type RefObject } from "react"
 import { fetchBoundedJson } from "@/lib/ai/bounded-fetch";
 import { ACTION_CONFIRM_TIMEOUT_MS, confirmFailureText } from "@/lib/ai/draft-confirm";
 import { AiBrowserActionCard, AiBrowserActionResult, BROWSER_ACTION_KIND, BROWSER_CONTINUE_HINT, BROWSER_CONTINUE_WAITING, browserCardPhase, browserConfirmOutcome, cleanLine, readBrowserAction, type BrowserContinueHandler, type BrowserOutcome } from "./ai-browser-action-card";
+import { AiDraftSummary } from "./ai-draft-summary";
 
 type PendingDraft = {
   id: string;
@@ -278,7 +279,7 @@ export function AiPendingDraftsBar({ enabled, continueRef }: { enabled: boolean;
               {d.confirmCode && <code style={{ fontSize: 11, fontWeight: 600, color: "#1d4ed8" }}>确认码:{d.confirmCode}</code>}
               <code style={{ fontSize: 11, opacity: 0.7 }}>SHA:{d.payloadDigest.slice(0, 10)}</code>
             </div>
-            {d.summary && <div style={{ fontSize: 12, opacity: 0.85, marginTop: 2, whiteSpace: "pre-wrap", overflowWrap: "anywhere", maxHeight: "40dvh", overflowY: "auto" }}>{d.summary}</div>}
+            {d.summary && <div style={{ fontSize: 12, opacity: 0.85, marginTop: 2 }}><AiDraftSummary text={d.summary} /></div>}
           </div>
           <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
             <button

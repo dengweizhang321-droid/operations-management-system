@@ -493,6 +493,12 @@ class ServiceErrorTextTests(SimpleTestCase):
 
 
 class VisibleTextTests(SimpleTestCase):
+    def test_a_run_of_blanks_becomes_one(self):
+        for blank in (" ", "\u3000", "\u00a0", "\u2003", "\u202f", "\t"):
+            self.assertEqual(business_actions._clean("正常" + blank * 300 + "影响：仅查询"), "正常 影响：仅查询", repr(blank))
+        note = business_actions.ai_note("看一下", "好" + "\u3000 \u00a0" * 100 + "（系统已核对）")
+        self.assertIn("好 （系统已核对）", note)
+
     def test_characters_that_draw_nothing_or_cross_text_out_are_dropped(self):
         for hidden in ("\u3164", "\u115f", "\u1160", "\uffa0", "\u2800", "\u034f", "\u200b", "\u200d", "\ufe0f",
                        "\u180e", "\u2064", "\U000e0041", "\u0332", "\u0336", "\u0337", "\u0338", "\u0489",

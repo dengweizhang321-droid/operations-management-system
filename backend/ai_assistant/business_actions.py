@@ -188,7 +188,8 @@ def _clean(value: str) -> str:
         "\n" if char in "\r\n\u0085\u2028\u2029" else " " if char == "\t" else char
         for char in value.replace("\r\n", "\n")
     ))
-    shown = lines.replace("\n", " ⏎ ").translate(_MARKUP).replace("://", "：//")
+    # A run of blanks (full-width and no-break ones too) could wrap the text onto a line of its own.
+    shown = re.sub(r"\s{2,}", " ", lines.replace("\n", " ⏎ ")).translate(_MARKUP).replace("://", "：//")
     return re.sub(r"(?i)\bwww\.", "www．", shown)
 
 
