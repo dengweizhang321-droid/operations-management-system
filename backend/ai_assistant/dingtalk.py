@@ -5,8 +5,10 @@ import base64
 from datetime import timedelta, datetime, UTC
 import hashlib
 import json
+import logging
 from pathlib import Path
 import re
+import time
 from django.db import connection
 from django.utils import timezone
 from sales.auth import Principal
@@ -709,8 +711,27 @@ def _claim_receipt(mode: str = "any"):
         return None
 
 
+logger = logging.getLogger(__name__)
+_STALE_SWEEP_SECONDS = 60
+_next_stale_sweep = 0.0
+
+
+def _close_stale_actions() -> None:
+    """Confirmed actions whose process died are ended without waiting for a reply."""
+    global _next_stale_sweep
+    if time.monotonic() < _next_stale_sweep:
+        return
+    _next_stale_sweep = time.monotonic() + _STALE_SWEEP_SECONDS
+    from . import action_outcomes
+    try:
+        action_outcomes.close_stale_confirmed()
+    except Exception as error:
+        logger.warning("stale_action_sweep_failed error=%s", type(error).__name__)
+
+
 def step(config_reader, sender, *, media_sender=None, media_downloader=None, markdown_sender=None, mode="any"):
     """One durable work item. Sender receives a trusted session and plain text."""
+    _close_stale_actions()
     row = _claim_receipt(mode=mode)
     if row is None:
         return False

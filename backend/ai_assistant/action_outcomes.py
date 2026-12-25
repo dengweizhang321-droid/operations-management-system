@@ -66,6 +66,37 @@ def needs_reconciliation(row) -> bool:
     return row.status == "confirmed" or (row.status == "failed" and stored_outcome(row) == "unknown")
 
 
+def _is_stale(row) -> bool:
+    return (row.status == "confirmed" and row.confirmed_at is not None
+            and timezone.now() - row.confirmed_at > STALE_CONFIRMED)
+
+
+def close_stale_confirmed() -> int:
+    """A run killed midway may never be asked about again: end it as unknown.
+
+    Browser cards have their own end states and are left alone.
+    """
+    from .project_models import AiConfirmedActionDraft
+
+    rows = list(
+        AiConfirmedActionDraft.objects.filter(
+            status="confirmed", confirmed_at__lt=timezone.now() - STALE_CONFIRMED,
+        ).exclude(action_kind="browser_action_draft").order_by("confirmed_at")[:50]
+    )
+    if not rows:
+        return 0
+    closed = 0
+    with mutation():
+        for row in rows:
+            closed += AiConfirmedActionDraft.objects.filter(id=row.id, status="confirmed").update(
+                status="failed",
+                error_message=_unknown_message(row, "执行中断，没有留下结果"),
+                receipt_json=canonical({"outcome": "unknown"}),
+                updated_at=timezone.now(),
+            )
+    return closed
+
+
 def receipt_ids(row) -> list[str]:
     """Inventory writer request ids this draft used; empty when it cannot be queried."""
     from .system_actions import _sub_request_id
@@ -144,6 +175,9 @@ def reconcile(row, principal) -> None:
 
     Returns after storing "executed"; raises AiError while it is failed or unknown.
     """
+    # First, so that a receipt stuck at "processing" cannot keep the draft open forever.
+    if _is_stale(row):
+        _store(row, "failed", error_message=_unknown_message(row, "执行中断，没有留下结果"), receipt={"outcome": "unknown"})
     ids = receipt_ids(row)
     detail = "这类操作无法自动查询结果"
     if ids:
@@ -178,9 +212,7 @@ def reconcile(row, principal) -> None:
                 _store(row, "failed", error_message=message, receipt={"outcome": "failed"})
                 raise AiError(message, "action_failed", 409)
             detail = f"库存服务还没有这次请求的完整记录{progress}"
-    if row.status == "confirmed" and row.confirmed_at and timezone.now() - row.confirmed_at > STALE_CONFIRMED:
-        _store(row, "failed", error_message=_unknown_message(row, "执行中断，没有留下结果"), receipt={"outcome": "unknown"})
-    elif row.status == "confirmed":
+    if row.status == "confirmed":
         detail = f"这张草稿正在执行或刚刚中断；{detail}"
     raise mark_unknown(AiError(_unknown_message(row, detail), RESULT_UNKNOWN_CODE, 503))
 
