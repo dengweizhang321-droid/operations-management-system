@@ -6,7 +6,7 @@ import urllib.error
 from datetime import date, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import patch
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 from uuid import uuid4
 
 from django.db.models import F
@@ -956,19 +956,75 @@ class ApiTests(TestCase):
         self.assertEqual((done.status_code, done.json()["status"]), (200, "ignored"))
 
 
-def _batch(batch_id: str, source: str, dataset: str, shop_name: str, **extra):
+def _batch(batch_id: str, source: str, dataset: str, shop_name: str, platform="京东",
+           completed_at="2026-08-20T02:00:00.000Z", **extra):
     NetshopImportBatch.objects.create(
-        id=batch_id, source=source, dataset=dataset, platform="京东", shop_name=shop_name, file_name="t.xlsx",
-        file_size_bytes=1, file_hash="h", raw_file_hash="h", content_hash="h", scope_key=batch_id,
-        status="completed", created_at="2026-08-20T02:00:00.000Z", completed_at="2026-08-20T02:00:00.000Z",
+        id=batch_id, source=source, dataset=dataset, platform=platform, shop_name=shop_name, file_name="t.xlsx",
+        file_size_bytes=1, file_hash=batch_id, raw_file_hash="h", content_hash="h", scope_key=batch_id,
+        status="completed", created_at="2026-08-20T02:00:00.000Z", completed_at=completed_at,
         **extra)
 
 
-def _row(key: str, batch_id: str, source: str, dataset: str, shop_name: str, **extra):
+def _row(key: str, batch_id: str, source: str, dataset: str, shop_name: str, platform="京东", **extra):
     NetshopRow.objects.create(
         source_row_key=key, source_row_hash=key, first_import_batch_id=batch_id, last_import_batch_id=batch_id,
-        source_row_number=1, source=source, dataset=dataset, platform="京东", shop_name=shop_name,
+        source_row_number=1, source=source, dataset=dataset, platform=platform, shop_name=shop_name,
         created_at="2026-08-20", updated_at="2026-08-20", **extra)
+
+
+class TmallReadTests(TestCase):
+    """天猫没有全店概况：按商品相加；缺天不补 0，整天为空的字段是 None。"""
+
+    SHOP = "天猫-店"
+
+    def add(self, key, day, spu, amount, visitors=10, buyers=1, name="商用开水器", batch="daily"):
+        _row(key, batch, "tmall_product_daily", "spu_daily", self.SHOP, "天猫", business_date=day, spu_id=spu,
+             product_name=name, transaction_amount_cents=amount or 0, visitors=visitors or 0,
+             transaction_customers=buyers or 0,
+             metrics_json={"transactionAmountCents": amount, "visitors": visitors, "transactionCustomers": buyers})
+
+    def test_days_are_summed_over_products_and_gaps_stay_gaps(self):
+        _batch("daily", "tmall_product_daily", "spu_daily", self.SHOP, "天猫")
+        _batch("late", "tmall_product_daily", "spu_daily", self.SHOP, "天猫", "2026-08-21T02:00:00.000Z")
+        _batch("old", "tmall_product_master", "product_master", self.SHOP, "天猫", snapshot_date="2026-08-01")
+        _batch("master", "tmall_product_master", "product_master", self.SHOP, "天猫", snapshot_date="2026-08-19")
+        self.add("a1", "2026-08-17", "1", 5000)
+        self.add("a2", "2026-08-17", "2", 3000, visitors=None, buyers=None, name="补差价链接", batch="late")
+        self.add("b1", "2026-08-19", "1", None, visitors=None, buyers=2)  # 整天没有金额和访客。
+        self.add("EXCL|1", "2026-08-17", "1", -1000, visitors=-1, buyers=-1)
+        self.add("EXCL|2", "2026-08-19", "1", -1000, visitors=-1, buyers=-1)
+        _row("m0", "old", "tmall_product_master", "product_master", self.SHOP, "天猫", spu_id="1",
+             product_name="旧名字", metrics_json={"itemPriceCents": 1})
+        _row("m1", "master", "tmall_product_master", "product_master", self.SHOP, "天猫", spu_id="1",
+             product_name="开水器 60 升", metrics_json={"itemPriceCents": 218_000}, raw_json={})
+        NetshopDataRevision.objects.get_or_create(domain="netshop", defaults={"revision": 0, "source_digest": "0" * 64})
+        NetshopDataRevision.objects.filter(domain="netshop").update(revision=F("revision") + 1, source_digest="1" * 64)
+
+        facts = netshop_facts.read_facts("天猫", self.SHOP, date(2026, 8, 19))
+        self.assertEqual(facts["overviewLabel"], "天猫商品支付合计")
+        first, last = facts["overview"]  # 8-18 没有行，不返回。
+        self.assertEqual((first["date"], first["amountCents"], first["visitors"], first["buyers"], first["exclCents"]),
+                         ("2026-08-17", 7000, 9, 0, -1000))
+        self.assertEqual(first["completedAt"], "2026-08-21T02:00:00.000Z")
+        self.assertEqual((last["date"], last["amountCents"], last["visitors"], last["buyers"]),
+                         ("2026-08-19", None, None, 1))
+        self.assertEqual(facts["skuDays"], ["2026-08-17", "2026-08-19"])
+        self.assertEqual(facts["masterSnapshotDate"], "2026-08-19")
+        main, extra = facts["skus"]
+        self.assertEqual(
+            (main["skuId"], main["productName"], main["merchantCode"], main["priceCents"], main["productStatus"],
+             main["isService"], main["amount30Cents"]),
+            ("1", "开水器 60 升", None, 218_000, None, False, 3000))
+        self.assertEqual((extra["productName"], extra["priceCents"], extra["isService"]), ("补差价链接", None, True))
+        # 京东的返回不多字段。
+        self.assertNotIn("overviewLabel", netshop_facts.read_facts("京东", "店", date(2026, 8, 19)))
+
+    def test_the_platform_is_required(self):
+        with patch.dict("os.environ", {"TERUISI_DJANGO_INTERNAL_SECRET": TEST_SECRET}):
+            for extra, status in (({}, 400), ({"platform": "拼多多"}, 400), ({"platform": "天猫"}, 200)):
+                path = "/api/netshop/shop-followup-facts?" + urlencode({"shopName": "x", "asOf": "2026-08-19", **extra})
+                response = self.client.get(path, headers=signed_headers(path, role="admin"))
+                self.assertEqual(response.status_code, status, (extra, response.content))
 
 
 @patch.dict("os.environ", {"TERUISI_DJANGO_INTERNAL_SECRET": TEST_SECRET})

@@ -1,15 +1,23 @@
-"""单店异常跟进需要的京东网店事实（只读，仅签名内部调用）。
+"""单店异常跟进需要的网店事实（只读，仅签名内部调用）。京东和天猫分两套取数，返回结构一样。
 
+京东：
 全店成交、访客、成交人数取商智交易概况并扣减已确认的 ``EXCL|`` 冲销；商品只列近 30 天
 有成交的 SKU，商家编码、挂牌价和上下架状态取最新京东商品主数据快照。缺的日期不补零，
 每天附批次与完成时间，由调用方判断是否齐全；当天确实没成交（京东给空值，同一天商品日数据
-已导入、成交合计为空或 0，且两份原始行里都还有“成交金额”这一列）的记 0。读前读后数据版本一致才返回。
+已导入、成交合计为空或 0，且两份原始行里都还有“成交金额”这一列）的记 0。
+
+天猫没有全店概况，也对不到货品编码：成交、商品访客、支付买家按天把各商品相加（访客和买家有
+重复，只比涨跌），连同 ``EXCL|`` 冲销；某天没有行就不返回，不补 0，某个字段整天为空返回
+None。商品按 SPU 列，``skuId`` 放 SPU 编号，``merchantCode`` 固定为空；挂牌价（一口价）和状态
+取最新天猫商品主数据。名字像补差价、售后这类链接的标 ``isService``，成交合计照算。
+
+两个平台都是读前读后数据版本一致才返回。
 """
 from __future__ import annotations
 
 from datetime import date, timedelta
 
-from django.db.models import Exists, OuterRef, Q, Sum
+from django.db.models import Exists, Max, OuterRef, Q, Sum
 from django.http import HttpRequest, JsonResponse
 from django.views.decorators.http import require_GET
 
@@ -22,6 +30,11 @@ EXCL = "EXCL|"
 SCHEMA_VERSION = "netshop-shop-followup-v1"
 OVERVIEW_DAYS = 21
 MAX_SKUS = 2_000
+PLATFORMS = (PLATFORM, "天猫")
+TMALL = "天猫"
+TMALL_OVERVIEW_LABEL = "天猫商品支付合计"
+# 名字里带这些字样的是补差价、售后类链接，不是在卖的商品。
+SERVICE_WORDS = ("补差", "差价", "售后", "专拍", "邮费", "运费")
 
 
 def _completed(queryset):
@@ -61,9 +74,15 @@ def _overview(shop_name: str, start: str, end: str) -> list[dict]:
             "buyers": _number(metrics.get("transactionCustomers")),
             "batchId": batch_id, "completedAt": times.get(batch_id), "exclCents": 0,
         }
-    offsets = _completed(NetshopRow.objects.filter(
-        source="jd_sku_daily", dataset="sku_daily", source_row_key__startswith=EXCL, **scope,
-    )).values("business_date").annotate(
+    _apply_offsets(days, dict(source="jd_sku_daily", dataset="sku_daily", **scope))
+    _fill_days_without_orders(days, scope)
+    return [days[key] for key in sorted(days)]
+
+
+def _apply_offsets(days: dict, scope: dict) -> None:
+    """把 ``EXCL|`` 冲销加到有原始数据的日子上。"""
+    offsets = _completed(NetshopRow.objects.filter(source_row_key__startswith=EXCL, **scope)).values(
+        "business_date").annotate(
         amount=Sum("transaction_amount_cents"), uv=Sum("visitors"), buyer=Sum("transaction_customers"))
     for offset in offsets:
         day = days.get(offset["business_date"])
@@ -73,8 +92,6 @@ def _overview(shop_name: str, start: str, end: str) -> list[dict]:
         for field, key in (("amountCents", "amount"), ("visitors", "uv"), ("buyers", "buyer")):
             if day[field] is not None:
                 day[field] += int(offset[key] or 0)
-    _fill_days_without_orders(days, scope)
-    return [days[key] for key in sorted(days)]
 
 
 def _fill_days_without_orders(days: dict, scope: dict) -> None:
@@ -107,24 +124,30 @@ def _fill_days_without_orders(days: dict, scope: dict) -> None:
             day.update(amountCents=0, buyers=0, noOrders=True)
 
 
-def _skus(shop_name: str, as_of: date) -> tuple[list[dict], list[str], str | None]:
+def _sold(source: str, dataset: str, platform: str, key: str, shop_name: str, as_of: date) -> tuple[list, list[str]]:
+    """近 30 天有成交的商品（按 ``key``）和这 30 天里有原始数据的日期。"""
     start = (as_of - timedelta(days=29)).isoformat()
     current_start = (as_of - timedelta(days=6)).isoformat()
     previous_start = (as_of - timedelta(days=13)).isoformat()
     base = _completed(NetshopRow.objects.filter(
-        source="jd_sku_daily", dataset="sku_daily", platform=PLATFORM, shop_name=shop_name,
+        source=source, dataset=dataset, platform=platform, shop_name=shop_name,
         business_date__gte=start, business_date__lte=as_of.isoformat(),
     ))
     covered = sorted(set(base.exclude(source_row_key__startswith=EXCL).values_list("business_date", flat=True).distinct()))
     totals = list(
-        base.values("sku_id").annotate(
+        base.values(key).annotate(
             amount30=Sum("transaction_amount_cents"),
             current=Sum("transaction_amount_cents", filter=Q(business_date__gte=current_start)),
             previous=Sum("transaction_amount_cents", filter=Q(business_date__gte=previous_start, business_date__lt=current_start)),
-        ).filter(amount30__gt=0).order_by("-amount30", "sku_id")[: MAX_SKUS + 1]
+        ).filter(amount30__gt=0).order_by("-amount30", key)[: MAX_SKUS + 1]
     )
     if len(totals) > MAX_SKUS:
         raise NetshopApiError("有成交 SKU 超过读取上限", code="service_unavailable", status=503)
+    return totals, covered
+
+
+def _skus(shop_name: str, as_of: date) -> tuple[list[dict], list[str], str | None]:
+    totals, covered = _sold("jd_sku_daily", "sku_daily", PLATFORM, "sku_id", shop_name, as_of)
     batches = _latest_master_batches(shop_name)
     master: dict[str, tuple] = {}
     if batches:
@@ -150,7 +173,67 @@ def _skus(shop_name: str, as_of: date) -> tuple[list[dict], list[str], str | Non
     return skus, covered, snapshot
 
 
-def read_facts(shop_name: str, as_of: date) -> dict:
+def _tmall_overview(shop_name: str, start: str, end: str) -> list[dict]:
+    """按天把各商品相加。某天没有行就不返回这天；某个字段整天为空返回 None。"""
+    scope = dict(source="tmall_product_daily", dataset="spu_daily", platform=TMALL, shop_name=shop_name,
+                 business_date__gte=start, business_date__lte=end)
+    rows = _completed(NetshopRow.objects.filter(**scope).exclude(source_row_key__startswith=EXCL)).values_list(
+        "business_date", "metrics_json__transactionAmountCents", "metrics_json__visitors",
+        "metrics_json__transactionCustomers", "last_import_batch_id")
+    days: dict[str, dict] = {}
+    batches: dict[str, set] = {}
+    for business_date, amount, visitors, buyers, batch_id in rows.iterator(chunk_size=2000):
+        day = days.setdefault(business_date, {"date": business_date, "amountCents": None, "visitors": None,
+                                              "buyers": None, "exclCents": 0})
+        for field, value in (("amountCents", amount), ("visitors", visitors), ("buyers", buyers)):
+            number = _number(value)
+            if number is not None:
+                day[field] = (day[field] or 0) + number
+        batches.setdefault(business_date, set()).add(batch_id)
+    times = _completed_times(set().union(*batches.values()))
+    for business_date, day in days.items():
+        latest = max(batches[business_date], key=lambda item: (times.get(item) or "", item))
+        day.update(batchId=latest, completedAt=times.get(latest))
+    _apply_offsets(days, scope)
+    return [days[key] for key in sorted(days)]
+
+
+def _tmall_products(shop_name: str, as_of: date) -> tuple[list[dict], list[str], str | None]:
+    totals, covered = _sold("tmall_product_daily", "spu_daily", TMALL, "spu_id", shop_name, as_of)
+    totals = [row for row in totals if row["spu_id"]]
+    batch = (NetshopImportBatch.objects.filter(
+        source="tmall_product_master", dataset="product_master", platform=TMALL, shop_name=shop_name,
+        status="completed").exclude(id__startswith="excl-batch:")
+        .order_by("-snapshot_date", "-completed_at", "-created_at", "-id").first())
+    master: dict[str, tuple] = {}
+    if batch:
+        for spu_id, name, raw, metrics in NetshopRow.objects.filter(
+            source="tmall_product_master", dataset="product_master", platform=TMALL, shop_name=shop_name,
+            last_import_batch_id=batch.id,
+        ).order_by("id").values_list("spu_id", "product_name", "raw_json", "metrics_json").iterator(chunk_size=2000):
+            status = raw.get("商品状态") if isinstance(raw, dict) else None
+            price = _number(metrics.get("itemPriceCents")) if isinstance(metrics, dict) else None
+            master[spu_id] = (name, price, status.strip() if isinstance(status, str) else None)
+    # 主数据里没有的商品（下架后常见）用日报里的名字。
+    unnamed = [row["spu_id"] for row in totals if not (master.get(row["spu_id"]) or ("",))[0]]
+    daily_names = dict(NetshopRow.objects.filter(
+        source="tmall_product_daily", dataset="spu_daily", platform=TMALL, shop_name=shop_name, spu_id__in=unnamed,
+        business_date__gte=(as_of - timedelta(days=29)).isoformat(), business_date__lte=as_of.isoformat(),
+    ).exclude(source_row_key__startswith=EXCL).values_list("spu_id").annotate(name=Max("product_name")))
+    products = []
+    for row in totals:
+        name, price, status = master.get(row["spu_id"], ("", None, None))
+        name = name or daily_names.get(row["spu_id"]) or ""
+        products.append({
+            "skuId": row["spu_id"], "productName": name, "merchantCode": None, "priceCents": price,
+            "productStatus": status, "isService": any(word in name for word in SERVICE_WORDS),
+            "amount30Cents": int(row["amount30"] or 0), "amountCurrentCents": int(row["current"] or 0),
+            "amountPreviousCents": int(row["previous"] or 0),
+        })
+    return products, covered, (batch.snapshot_date or None) if batch else None
+
+
+def read_facts(platform: str, shop_name: str, as_of: date) -> dict:
     start = (as_of - timedelta(days=OVERVIEW_DAYS - 1)).isoformat()
     end = as_of.isoformat()
     for _attempt in range(2):
@@ -158,15 +241,18 @@ def read_facts(shop_name: str, as_of: date) -> dict:
         promotion = [
             {"date": business_date, "spendCents": int(spend), "batchId": batch_id}
             for business_date, spend, batch_id in NetshopPromotionShopDaily.objects.filter(
-                platform=PLATFORM, shop_name=shop_name, business_date__gte=start, business_date__lte=end,
+                platform=platform, shop_name=shop_name, business_date__gte=start, business_date__lte=end,
             ).order_by("business_date").values_list("business_date", "spend_cents", "source_batch_id")
         ]
-        skus, sku_days, snapshot = _skus(shop_name, as_of)
+        skus, sku_days, snapshot = (_tmall_products if platform == TMALL else _skus)(shop_name, as_of)
+        overview = (_tmall_overview if platform == TMALL else _overview)(shop_name, start, end)
         result = {
-            "schemaVersion": SCHEMA_VERSION, "platform": PLATFORM, "shopName": shop_name, "asOf": end,
-            "revision": before, "overview": _overview(shop_name, start, end), "promotion": promotion,
+            "schemaVersion": SCHEMA_VERSION, "platform": platform, "shopName": shop_name, "asOf": end,
+            "revision": before, "overview": overview, "promotion": promotion,
             "skuDays": sku_days, "skus": skus, "masterSnapshotDate": snapshot,
         }
+        if platform == TMALL:  # 京东的返回保持原样。
+            result["overviewLabel"] = TMALL_OVERVIEW_LABEL
         if _revision() == before:
             return result
     raise NetshopApiError("网店数据正在更新，请稍后重试", code="service_unavailable", status=503)
@@ -179,8 +265,11 @@ def view(request: HttpRequest) -> JsonResponse:
         principal = _principal(request, {"operator", "admin"})
         if principal.scope is not None:
             raise NetshopApiError("单店异常跟进仅支持未受限数据范围账号", code="access_denied", status=403)
-        if set(request.GET) != {"shopName", "asOf"}:
+        if set(request.GET) != {"platform", "shopName", "asOf"}:
             raise NetshopApiError("查询条件无效")
+        platform = request.GET["platform"]
+        if platform not in PLATFORMS:
+            raise NetshopApiError("platform 只能是京东或天猫")
         shop_name = request.GET["shopName"].strip()
         if not shop_name or len(shop_name) > 100:
             raise NetshopApiError("shopName 无效")
@@ -188,6 +277,6 @@ def view(request: HttpRequest) -> JsonResponse:
             as_of = date.fromisoformat(request.GET["asOf"])
         except ValueError as error:
             raise NetshopApiError("asOf 无效") from error
-        return _json(read_facts(shop_name, as_of))
+        return _json(read_facts(platform, shop_name, as_of))
     except Exception as error:
         return _error(error, "单店异常跟进网店事实读取失败")

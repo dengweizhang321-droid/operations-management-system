@@ -60,7 +60,8 @@ def _signed_get(domain: str, path: str, query: dict, principal, deadline: float)
 
 def netshop(shop: dict, as_of: date, principal, deadline: float) -> dict:
     return _signed_get("netshop", "/api/netshop/shop-followup-facts",
-                       {"shopName": shop["shopName"], "asOf": as_of.isoformat()}, principal, deadline)
+                       {"platform": shop["platform"], "shopName": shop["shopName"], "asOf": as_of.isoformat()},
+                       principal, deadline)
 
 
 def sales(shop: dict, as_of: date, top: int, principal, deadline: float) -> dict:
