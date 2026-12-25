@@ -568,3 +568,5 @@ from .automation_models import (  # noqa: E402,F401
     AutomationModule,
     AutomationModuleResult,
 )
+
+from .shop_followup_models import ShopFollowupCheck, ShopFollowupIssue, ShopFollowupNotice  # noqa: E402,F401

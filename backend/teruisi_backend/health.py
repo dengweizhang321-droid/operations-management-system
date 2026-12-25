@@ -713,6 +713,12 @@ REQUIRED_WORKFLOW_COLUMNS = {
         "shop_name", "occurred_at", "version", "created_by", "updated_by", "deleted_at",
     },
     "workflow_operation_activities": {"id", "record_id", "action", "actor_email", "actor_role", "from_version", "to_version", "detail"},
+    "workflow_shop_followup_checks": {"id", "store_key", "run_date", "data_date", "complete", "result"},
+    "workflow_shop_followup_issues": {
+        "id", "store_key", "kind", "object_key", "status", "suppressing", "first_found_date", "last_data_date",
+        "clear_streak", "evidence", "first_evidence", "timeline", "version",
+    },
+    "workflow_shop_followup_notices": {"id", "item_key", "attempt", "run_id", "issue_id", "purpose", "status", "check_date"},
     "workflow_new_product_projects": {
         "id", "product_name", "supplier_name", "brand", "category",
         "erp_product_code", "sku_code", "spu_code", "proposed_date", "owner", "shop_plan",
@@ -770,6 +776,8 @@ REQUIRED_WORKFLOW_INDEXES = {
     "workflow_np_target_shop_idx", "workflow_np_stage_state_idx", "workflow_np_activity_idx",
     "workflow_npl_active_start_idx", "workflow_npl_updated_idx", "workflow_npl_code_line_idx",
     "workflow_npl_active_name_uq", "workflow_npl_code_batch_idx", "workflow_npl_delivery_week_idx", "workflow_npl_delivery_time_idx",
+    "workflow_followup_check_uq", "workflow_followup_active_uq", "workflow_followup_status_idx",
+    "workflow_followup_notice_uq", "workflow_followup_run_idx",
     "workflow_task_status_idx", "workflow_task_deleted_idx", "workflow_task_updated_idx",
     "workflow_task_comment_idx", "workflow_task_activity_idx", "workflow_task_reminder_idx",
     "workflow_template_active_idx", "workflow_task_link_idx", "workflow_task_link_uq",
@@ -799,6 +807,9 @@ WORKFLOW_WRITER_TABLE_PRIVILEGES = {
     "workflow_attachment_cleanup_queue": ("SELECT", "INSERT", "UPDATE", "DELETE"),
     "workflow_operation_records": ("SELECT", "INSERT", "UPDATE"),
     "workflow_operation_activities": ("SELECT", "INSERT"),
+    "workflow_shop_followup_checks": ("SELECT", "INSERT", "UPDATE"),
+    "workflow_shop_followup_issues": ("SELECT", "INSERT", "UPDATE"),
+    "workflow_shop_followup_notices": ("SELECT", "INSERT", "UPDATE"),
     "sales_order_lines": ("SELECT",),
     "sales_import_batches": ("SELECT",),
     "erp_product_master": ("SELECT",),
@@ -2120,6 +2131,7 @@ def _validate_workflow_schema(cursor, *, writer: bool) -> None:
         "workflow_task_reminders", "workflow_task_templates", "workflow_task_entity_links",
         "workflow_task_attachments", "workflow_attachment_cleanup_queue",
         "workflow_operation_records", "workflow_operation_activities",
+        "workflow_shop_followup_checks", "workflow_shop_followup_issues", "workflow_shop_followup_notices",
     ):
         constraints = connection.introspection.get_constraints(cursor, table)
         present_indexes.update(

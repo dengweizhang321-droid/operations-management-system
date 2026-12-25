@@ -18749,6 +18749,21 @@
       "model": "erp_reference.ErpReferenceSyncCheckpoint",
       "coveredBy": null,
       "reason": "已退役 ERP bridge 的非生产模型；仅历史迁移审计，不复活旧读取路径"
+    },
+    {
+      "model": "workflow.ShopFollowupCheck",
+      "coveredBy": null,
+      "reason": "单店异常跟进的每日检查记录，仅经专用接口读取"
+    },
+    {
+      "model": "workflow.ShopFollowupNotice",
+      "coveredBy": null,
+      "reason": "单店异常跟进的提醒发送记录，仅本功能内部使用"
+    },
+    {
+      "model": "workflow.ShopFollowupIssue",
+      "coveredBy": null,
+      "reason": "单店异常跟进的问题与证据记录，仅经专用接口读取"
     }
   ]
 }
