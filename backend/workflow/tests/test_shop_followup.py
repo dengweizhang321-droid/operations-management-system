@@ -233,6 +233,15 @@ class FlowTests(TestCase):
         self.assertNotIn("pendingCorrection", issue.evidence)
         self.assertEqual(self.run_check(start + timedelta(days=2), jd=flat)[1]["noticeCount"], 0)
 
+    def test_correction_waits_for_the_data_of_the_day(self):
+        start = date(2026, 8, 20)
+        self.run_check(start, jd=dip)
+        _run, noon = self.run_check(start + timedelta(days=1), jd=flat, late=True)
+        self.assertEqual((noon["noticeCount"], ShopFollowupIssue.objects.get().status), (0, "open"))
+        _run, evening = self.run_check(start + timedelta(days=1), hour=18, jd=flat)
+        self.assertEqual(ShopFollowupIssue.objects.get().status, "corrected")
+        self.assertIn("这个问题撤销", evening["text"])
+
     def test_skipped_days_are_replayed(self):
         start = date(2026, 8, 20)
         self.run_check(start, jd=dip)

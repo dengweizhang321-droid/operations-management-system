@@ -63,16 +63,21 @@ def _sales_evidence(issue_kind: str, result: dict, facts: dict, data_date: date,
     return {**result, "causes": rules.build_causes(issue_kind, facts, data_date, earlier_prices)}
 
 
-def _recheck_correction(issue: ShopFollowupIssue, data: dict, today: dict, drop: int, check_date: date) -> None:
-    """The first day that met the rule is recomputed when its data was imported again."""
+def _recheck_correction(issue: ShopFollowupIssue, data: dict, today: dict, drop: int, check_date: date) -> bool:
+    """The first day that met the rule is recomputed when its data was imported again.
+
+    Returns True when the correction has to wait for today's data; nothing is recorded as seen then.
+    """
     first = rules.window(issue.kind, data, issue.first_data_date, drop)
     seen = issue.evidence.get("recheckDigest") or issue.first_evidence.get("digest")
     if first["state"] != "done" or first["digest"] == seen:
-        return
+        return False
+    if not first["met"] and issue.status == "open" and today["state"] == "missing":
+        return True
     issue.evidence = {**issue.evidence, "recheckDigest": first["digest"]}
     _log(issue, "updated", f"{text.day(issue.first_data_date)}前后的数据重新导入过，金额有变化")
     if first["met"] or issue.status != "open" or today["state"] != "done":
-        return
+        return False
     note = f"更正：{text.day(issue.first_data_date)}的数据重新导入过。按新数据，当时没有少卖到门槛，"
     kept = today["met"]
     if not kept:
@@ -80,6 +85,7 @@ def _recheck_correction(issue: ShopFollowupIssue, data: dict, today: dict, drop:
         _close(issue, "corrected", "数据更正", check_date)
     issue.evidence = {**issue.evidence, "pendingCorrection": {
         "key": f"correction:{issue.id}:{issue.first_data_date.isoformat()}", "text": note, "kept": kept}}
+    return False
 
 
 def _recheck_sales(issue, today: dict, data: dict, facts: dict, config: dict, check_date: date,
@@ -90,8 +96,9 @@ def _recheck_sales(issue, today: dict, data: dict, facts: dict, config: dict, ch
     issue.last_checked_date, issue.next_check_date = check_date, check_date + timedelta(days=1)
     if today["state"] == "missing":
         issue.evidence = {**issue.evidence, "lastNote": "；".join(today["missing"])}
-    _recheck_correction(issue, data, today, drop, check_date)
-    if issue.status == "open" or issue.suppressing:
+    waiting = _recheck_correction(issue, data, today, drop, check_date)
+    # 更正还没处理时也不推进复查，免得问题先按“已恢复”结掉。
+    if not waiting and (issue.status == "open" or issue.suppressing):
         outcome = rules.walk(issue.kind, data, issue.last_data_date, data_date, drop, recovery)
         if outcome["lastMet"]:
             issue.last_met_date = outcome["lastMet"]
