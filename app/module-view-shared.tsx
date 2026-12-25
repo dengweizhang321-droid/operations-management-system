@@ -581,10 +581,18 @@ export type UnifiedImportBatch = {
   warnings?: ImportIssue[];
 };
 
+export type FinanceRemovedScope = { month: string; scopeKey: string; scopeType: string; scopeName: string };
+
 export type UnifiedImportResponse = {
   ok: boolean;
   status?: string;
+  code?: string;
   message?: string;
+  /** 月度财报：本次写入的月份。 */
+  importedMonths?: string[];
+  /** 月度财报比该月已有主体少时返回：会被删掉的名单和覆盖它们所需的确认标记。 */
+  removedScopes?: FinanceRemovedScope[];
+  confirmRemovalToken?: string;
   batch?: UnifiedImportBatch | null;
   warnings?: ImportIssue[];
   errors?: ImportIssue[];
@@ -946,6 +954,8 @@ export type ImportFeedback = {
   title: string;
   message: string;
   details: string[];
+  /** 仅财报少主体时有：确认只对拦下时的那份文件有效。 */
+  confirmRemoval?: { file: File; token: string };
 };
 
 export const salesRangeMap: Record<SalesRangeLabel, SalesRange> = {

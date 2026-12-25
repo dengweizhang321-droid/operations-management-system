@@ -522,7 +522,7 @@ def update_state(state: dict, slot: dt.datetime, results: dict[str, dict], now: 
 
 def notify(text: str) -> None:
     script = ("on run argv", "display notification (item 1 of argv) with title (item 2 of argv)", "end run")
-    subprocess.run(["/usr/bin/osascript", *[part for line in script for part in ("-e", line)], text, "运营管理系统 · 夜间备份"],
+    subprocess.run(["/usr/bin/osascript", *[part for line in script for part in ("-e", line)], text, "智能管理系统 · 夜间备份"],
                    capture_output=True, timeout=30, check=False)
 
 

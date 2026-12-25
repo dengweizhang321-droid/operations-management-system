@@ -358,7 +358,7 @@ def setup_via_popup() -> None:
     apple_script = (
         f'display dialog "请输入钉钉企业内部机器人「{robot_name}」({robot_code}) 的 AppSecret：\\n'
         f'（密文将绑定当前 Mac 钥匙串加密保存，不进日志或聊天）" '
-        f'default answer "" with title "运营管理系统 · 钉钉机器人凭据录入" '
+        f'default answer "" with title "智能管理系统 · 钉钉机器人凭据录入" '
         f'buttons {{"取消", "加密保存"}} default button "加密保存" with hidden answer\n'
         f'text returned of result'
     )

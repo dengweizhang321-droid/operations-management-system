@@ -40,7 +40,7 @@ export async function GET(request: Request) {
     selections(params, "channel", "channels");
     selections(params, "platform", "platforms");
     parseProductQueriesStrict([...params.getAll("productQuery"), ...params.getAll("productQueries")]);
-    return routeDjangoSalesReadRequest({ request, principal });
+    return await routeDjangoSalesReadRequest({ request, principal });
   } catch (error) {
     const auth = authorizationErrorResponse(error);
     if (auth) return auth;

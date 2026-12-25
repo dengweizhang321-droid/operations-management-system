@@ -180,7 +180,7 @@ export async function getJdPromotionDiagnosticForChat(
   const shopName = args.shopName.trim();
   const store = jdStoreRegistry.stores.find((item) => item.platform === "京东" && item.enabled !== false && item.shopName === shopName);
   if (!store || store.platform !== "京东" || store.shopName !== shopName || !store.shopId) {
-    throw new Error("运营系统受控店铺注册信息与推广诊断范围不一致");
+    throw new Error("智能管理系统受控店铺注册信息与推广诊断范围不一致");
   }
   netshopPlatformsForPrincipal(context.principal, ["京东"]);
   netshopOutletsForPrincipal(context.principal, [{ platform: "京东", shopName }], ["京东"]);

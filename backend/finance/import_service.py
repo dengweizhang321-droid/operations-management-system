@@ -33,6 +33,7 @@ JS_SAFE_INTEGER = 9_007_199_254_740_991
 HEX_64_RE = re.compile(r"^[a-f0-9]{64}$")
 MONTH_RE = re.compile(r"^(?:19|20|21)\d{2}-(?:0[1-9]|1[0-2])$")
 ZERO_TOKEN = "0" * 64
+_SCOPE_TYPE_LABELS = {"business": "事业部合计", "group": "组汇总", "shop": "店铺"}
 
 
 def _canonical_json(value: object, ignored: frozenset[str] = frozenset(), *, top_level: bool = True) -> str:
@@ -226,6 +227,7 @@ def validate_import_payload(payload: object) -> dict[str, object]:
     allowed = {
         "schemaVersion", "disposition", "fileName", "fileSizeBytes", "rawFileHash",
         "sourceSheetCount", "months", "warnings", "errors", "message",
+        "confirmRemovalToken",
     }
     if set(payload) - allowed:
         raise FinanceApiError("财务导入请求包含未知字段")
@@ -311,6 +313,11 @@ def validate_import_payload(payload: object) -> dict[str, object]:
         })
     months.sort(key=lambda item: str(item["month"]))
     base.update({"sourceSheetCount": source_sheet_count, "months": months})
+    token = payload.get("confirmRemovalToken")
+    if token is not None:
+        if not isinstance(token, str) or not HEX_64_RE.fullmatch(token):
+            raise FinanceApiError("覆盖确认标记无效")
+        base["confirmRemovalToken"] = token
     return base
 
 
@@ -412,7 +419,63 @@ def _line_model(line: dict[str, object], created_at: str) -> FinanceLine:
     )
 
 
-def _import_prepared(payload: dict[str, object], actor_email: str) -> dict[str, object]:
+def removed_scope_check(months: Sequence[dict[str, object]]) -> dict[str, object] | None:
+    """Columns (核算主体/组/店铺) that a whole-month replacement would delete.
+
+    A column is identified by month plus scopeKey ("business|group|shop:名称").
+    subjectName and section are the rows inside a column, so they are not part of it.
+    The confirmation token is bound to this file content and to exactly this list.
+    """
+    month_keys = sorted(str(month["month"]) for month in months)
+    incoming = {
+        (str(month["month"]), str(line["scopeKey"]))
+        for month in months
+        for line in month["lines"]  # type: ignore[attr-defined]
+    }
+    existing = (
+        FinanceLine.objects.filter(month__in=month_keys)
+        .values_list("month", "scope_key", "scope_type", "scope_name")
+        .order_by()
+        .distinct()
+    )
+    removed = sorted(
+        {
+            (month, scope_type, scope_key): {
+                "month": month,
+                "scopeKey": scope_key,
+                "scopeType": scope_type,
+                "scopeName": scope_name,
+            }
+            for month, scope_key, scope_type, scope_name in existing
+            if (month, scope_key) not in incoming
+        }.items()
+    )
+    if not removed:
+        return None
+    scopes = [item for _key, item in removed]
+    _scope, content_hash, _count = _fingerprint(months)
+    token = _sha256_text(
+        _canonical_json(
+            {
+                "content": content_hash,
+                "removed": [[item["month"], item["scopeKey"]] for item in scopes],
+            }
+        )
+    )
+    by_month: dict[str, dict[str, list[str]]] = {}
+    for item in scopes:
+        label = _SCOPE_TYPE_LABELS.get(item["scopeType"], "范围")
+        by_month.setdefault(item["month"], {}).setdefault(label, []).append(item["scopeName"])
+    text = "；".join(
+        f"{month} 少了" + "，".join(f"{label} {'、'.join(names)}" for label, names in groups.items())
+        for month, groups in by_month.items()
+    )
+    return {"token": token, "removedScopes": scopes, "text": text}
+
+
+def _import_prepared(
+    payload: dict[str, object], actor_email: str, *, confirm_removal_token: str = ""
+) -> dict[str, object]:
     months = payload["months"]  # type: ignore[assignment]
     month_keys = [str(item["month"]) for item in months]
     scope_key, content_hash, row_count = _fingerprint(months)
@@ -456,6 +519,20 @@ def _import_prepared(payload: dict[str, object], actor_email: str) -> dict[str, 
                 "skippedMonths": month_keys,
                 "warnings": list(current.warnings_json or []),
             }
+
+        # Checked before anything is written: replacing a month deletes every line of it.
+        removal = removed_scope_check(months)
+        if removal and confirm_removal_token != removal["token"]:
+            raise FinanceApiError(
+                f"本次财报比系统里已有的数据少：{removal['text']}。整月覆盖会删掉这些数据，"
+                "本次未写入任何内容；核对无误后需确认覆盖。",
+                code="finance_scope_removal_unconfirmed",
+                status=409,
+                payload={
+                    "confirmRemovalToken": removal["token"],
+                    "removedScopes": removal["removedScopes"],
+                },
+            )
 
         previous_state = head.state_token or "initial"
         batch_id = _attempt_hash(scope_key, content_hash, previous_state)
@@ -574,7 +651,9 @@ def _import_prepared(payload: dict[str, object], actor_email: str) -> dict[str, 
     }
 
 
-def import_finance_payload(payload: object, actor_email: str) -> dict[str, object]:
+def import_finance_payload(
+    payload: object, actor_email: str, *, confirm_removal_token: str = ""
+) -> dict[str, object]:
     validated = validate_import_payload(payload)
     actor = actor_email.strip().lower()
     if not actor or len(actor) > 320:
@@ -582,7 +661,12 @@ def import_finance_payload(payload: object, actor_email: str) -> dict[str, objec
     if validated["disposition"] == "rejected":
         return _record_rejection(validated, actor)
     try:
-        return _import_prepared(validated, actor)
+        return _import_prepared(
+            validated,
+            actor,
+            confirm_removal_token=confirm_removal_token
+            or str(validated.get("confirmRemovalToken") or ""),
+        )
     except IntegrityError as error:
         raise FinanceApiError(
             "财务导入遇到并发冲突，请刷新后重试",

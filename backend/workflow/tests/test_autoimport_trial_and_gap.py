@@ -1,5 +1,5 @@
 """Tests for M2: trial pause-today, per-source backfill decoupling, alert_digest,
-12:30 daily gap reconciliation, and 00:10 Jackyun cross-table link check.
+daily gap reconciliation, and 00:10 Jackyun cross-table link check.
 """
 
 from __future__ import annotations
@@ -472,6 +472,33 @@ class DailyGapReconcileTests(TestCase):
             self.assertEqual(second["status"], "deduplicated")
             self.assertFalse(second["shouldNotify"])
             self.assertEqual(second["gapDigest"], first["gapDigest"])
+
+
+class DailyCheckIncompleteTests(TestCase):
+    """An unfinished check must say so instead of "nothing is missing", and record nothing."""
+
+    def _run(self, rules, *, rules_text=None):
+        with _isolated_rules_and_states(rules):
+            if rules_text is not None:
+                autoimport._rules_path().write_text(rules_text, encoding="utf-8")
+            result = autoimport_daily_gap.run_daily_gap_reconcile(
+                date(2026, 12, 23), now=_beijing(2026, 12, 23, 12, 30)
+            )
+            recorded = autoimport_daily_gap._gap_state_path().exists()
+        self.assertEqual(result["status"], "check_incomplete")
+        self.assertFalse(result["shouldNotify"])
+        self.assertFalse(recorded)
+        self.assertNotIn("没有缺的", result["dailyText"])
+        return result["dailyText"]
+
+    def test_unreadable_rules_file(self):
+        text = self._run([], rules_text="{")
+        self.assertIn("今天的检查没能完成：取数规则读取失败。", text)
+
+    def test_invalid_rule_is_counted_and_valid_gaps_are_still_listed(self):
+        text = self._run([NON_TRIAL_MARKET_RULE, {"ruleKey": "broken"}])
+        self.assertIn("今天的检查没能完成：有 1 条规则无效，没有检查。", text)
+        self.assertIn("其余规则里缺 1 项", text)
 
 
 class JackyunPostImportLinkCheckTests(TestCase):

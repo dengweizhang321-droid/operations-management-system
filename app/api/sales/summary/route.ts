@@ -49,7 +49,7 @@ export async function GET(request: Request) {
     params.delete("productCodes");
     if (productQueries.length > 0) params.set("productQuery", productQueries.join(","));
     request = new Request(url, request);
-    return routeDjangoSalesReadRequest({ request, principal });
+    return await routeDjangoSalesReadRequest({ request, principal });
   } catch (error) {
     const authResponse = authorizationErrorResponse(error);
     if (authResponse) return authResponse;
