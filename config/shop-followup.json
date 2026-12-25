@@ -1,0 +1,28 @@
+{
+  "version": 1,
+  "rules": {
+    "dropPercent": 20,
+    "recoveryDays": 2,
+    "reminderAfterDays": 7,
+    "retryTime": "18:00",
+    "topSkuCount": 10,
+    "topOrderCount": 3
+  },
+  "shops": [
+    {
+      "storeKey": "jd-maidehao-operator1",
+      "enabled": true,
+      "erpShopName": "志高切肉机旗舰店（志高迈德豪）",
+      "erpChannel": "京东-志高切肉机旗舰店（志高迈德豪）"
+    }
+  ],
+  "calendar": {
+    "promotions": [
+      { "name": "6·18 回落期", "monthDay": "06-18", "days": 13 },
+      { "name": "双11 回落期", "monthDay": "11-11", "days": 13 },
+      { "name": "双12 回落期", "monthDay": "12-12", "days": 13 }
+    ],
+    "nationalDay": { "name": "国庆及节后一周", "startMonthDay": "10-01", "endMonthDay": "10-14" },
+    "springFestival": { "name": "春节前后", "daysBefore": 14, "daysAfter": 21, "dates": ["2026-02-17", "2027-02-06"] }
+  }
+}
