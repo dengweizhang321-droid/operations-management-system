@@ -21,6 +21,7 @@ from inventory.models import (GuangdongMonitorAudit, GuangdongMonitorItem, Guang
                               PlanArrivalAllocation, PlanArrivalBaseline, PlanArrivalOverride,
                               ReplenishmentPlanItem)
 from inventory.plans import query_plans, update_plan, upsert_plan
+from inventory.regions import regional_read
 from inventory.revisions import revision_value
 from inventory.tests.test_imports import stock_payload, stock_row
 from inventory.warehouse_mapping import classify_warehouse
@@ -599,6 +600,13 @@ class ArrivalFlowTests(TestCase):
                 HTTP_X_TERUISI_CONTENT_SHA256=hashlib.sha256(body.encode()).hexdigest())
         self.assertEqual(response.status_code, 200)
         self.assertEqual(PlanArrivalOverride.objects.get(plan_id="B").received_quantity, 3)
+
+    def test_the_overdue_filter_is_never_served_from_the_cache(self):
+        with patch("inventory.regions.cached_base", return_value={"plans": []}) as cache, \
+                patch("inventory.regions.snapshot", return_value=("v",)):
+            fresh = regional_read(OPERATOR, "overview", {"planStatus": "overdue"}, "detail", lambda: {"plans": [1]})
+            cached = regional_read(OPERATOR, "overview", {"planStatus": None}, "detail", lambda: {"plans": [1]})
+        self.assertEqual((fresh["plans"], cached["plans"], cache.call_count), ([1], [], 1))
 
     def test_endpoint_checks_role_and_fields(self):
         self.plan("A", -10, 10)
