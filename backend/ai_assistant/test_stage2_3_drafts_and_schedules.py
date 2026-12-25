@@ -1253,6 +1253,45 @@ class Stage23DeterministicSchedulesTests(TestCase):
         inv_draft = AiConfirmedActionDraft.objects.get(action_kind="replenishment_dispatch_draft")
         self.assertIn(f"确认 {inv_draft.confirm_code}", sender.call_args.args[1])
 
+    def test_finance_drive_poll_gives_no_code_when_removal_list_would_be_cut(self):
+        reader = lambda: dingtalk_settings.effective(self.config)
+        sender = Mock(side_effect=_accepted_delivery)
+        routes = {("POST", "/api/finance/drive-ingest/poll"): finance_views.drive_ingest_poll}
+
+        def candidate(index):
+            raw_hash = str(index) * 64
+            name = f"财报{index}.xlsx"
+            return {
+                "title": f"钉盘财报导入确认：{name}",
+                "summary": "注意：比系统已有数据少：" + f"店铺{index}、" * 140,
+                "fileName": name,
+                "payload": {
+                    "workbookKind": "monthly_finance",
+                    "nodeId": f"node-{index}",
+                    "fileName": name,
+                    "rawFileHash": raw_hash,
+                    "normalizedPayload": {"rawFileHash": raw_hash, "months": []},
+                    "confirmRemovalToken": raw_hash,
+                },
+            }
+
+        _, queued = self._create_and_queue("finance_drive_poll", hour=10, minute=0)
+        poll_resp = {"ok": True, "polledCount": 5, "drafts": [candidate(i) for i in range(1, 6)], "rejectedFiles": []}
+        with patch("finance.drive_ingest.poll_drive_folder", return_value=poll_resp), \
+                patch("ai_assistant.system_actions.urllib.request.urlopen", side_effect=_route_map(self.rf, routes)):
+            schedules.step(reader, sender)
+        self.assertEqual(m.AiDingTalkScheduleRun.objects.get(pk=queued["id"]).status, "sent")
+        text = sender.call_args.args[1]
+        drafts = list(AiConfirmedActionDraft.objects.filter(action_kind="finance_workbook_import_draft"))
+        self.assertTrue(0 < len(drafts) < 5)
+        # Every draft that has a code shows its whole removal list in the delivered text.
+        for draft in drafts:
+            self.assertIn(f"确认 {draft.confirm_code}", text)
+            self.assertIn(draft.summary, text)
+        self.assertIn(f"以下 {5 - len(drafts)} 份比系统已有数据少", text)
+        self.assertIn("请到数据导入页上传核对：", text)
+        self.assertIn("《财报5.xlsx》", text)
+
     def test_jzt_daily_patrol_shadow_vs_pending_confirm(self):
         reader = lambda: dingtalk_settings.effective(self.config)
         sender = Mock(side_effect=_accepted_delivery)
