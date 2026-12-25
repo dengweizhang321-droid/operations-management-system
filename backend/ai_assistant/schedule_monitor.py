@@ -29,6 +29,8 @@ RISKS = {"no_stock", "urgent", "warning", "stale", "unknown", "healthy"}
 ALERT_LABELS = {"no_stock": "无库存可用", "urgent": "紧急补货", "warning": "补货预警"}
 MAX_CONTENT_LENGTH = 2800
 LATE_READ_FAILED = "晚到计划这次没读到"
+# 没有库存预警、晚到计划又没读到：不能当成“没事”悄悄跳过。
+NO_ALERTS_LATE_UNREAD = "广东仓库存监控：今天没有库存预警；晚到计划没读到，请到备货计划页查看。"
 LATE_TRUNCATED = "其余见备货计划页"
 MAX_FACTS_BYTES = 160000
 MAX_CHAT_FACTS_BYTES = 200000

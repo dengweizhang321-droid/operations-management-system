@@ -992,8 +992,11 @@ def step(config_reader, sender, media_sender=None, *, min_dispatch_interval_seco
                     # 晚到提醒由程序拼，不进事实包和提示词。
                     channel_guard()
                     late = schedule_monitor.collect_late(principal, business_date)
-                    if not schedule_monitor.alerts(facts) and late:
-                        late_only = schedule_monitor.render_late(late, schedule_monitor.MAX_CONTENT_LENGTH)
+                    if late is None:
+                        stage(run, "data", "succeeded", "schedule_late_unavailable")
+                    if not schedule_monitor.alerts(facts):
+                        late_only = (schedule_monitor.NO_ALERTS_LATE_UNREAD if late is None
+                                     else schedule_monitor.render_late(late, schedule_monitor.MAX_CONTENT_LENGTH))
                     if not schedule_monitor.alerts(facts) and not late_only:
                         # Existing terminal denied state represents this explicit
                         # no-op; never claim a message was sent or call the model.
@@ -1014,7 +1017,7 @@ def step(config_reader, sender, media_sender=None, *, min_dispatch_interval_seco
                 else:
                     stage(run, "data", "not_required", "data_within_open_analysis")
                 if late_only:
-                    # 只有晚到、没有库存预警：不调用模型。
+                    # 没有库存预警，只发晚到那一段（或“没读到”）：不调用模型。
                     stage(run, "analysis", "not_required")
                     content = late_only
                 else:

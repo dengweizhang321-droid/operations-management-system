@@ -1,4 +1,5 @@
 """广东仓监控消息里的晚到计划段。"""
+import json
 from unittest.mock import Mock, patch
 
 from django.test import SimpleTestCase, TestCase
@@ -109,6 +110,8 @@ class LateDeliveryTests(TestCase):
                     self.assertTrue(lines[-1].startswith("来源："))
                 else:
                     self.assertEqual(lines[-1], tail)
+                self.assertEqual(json.loads(run.stage_details_json)["data"]["errorCode"],
+                                 "schedule_late_unavailable" if payload is None else "")
 
     def test_late_plans_alone_are_sent_without_the_model(self):
         run, generated, sent = self.run_once(False, late(item()))
@@ -117,8 +120,13 @@ class LateDeliveryTests(TestCase):
         self.assertTrue(run.content_text.startswith("晚到计划：共 1 条没到齐，今天列 1 条"))
 
     def test_nothing_to_say_sends_nothing(self):
-        for payload in (NOTHING, None):
-            with self.subTest(payload=payload):
-                run, generated, sent = self.run_once(False, payload)
-                self.assertEqual((run.status, run.error_code, generated, sent),
-                                 ("denied", "schedule_no_alerts", 0, 0))
+        run, generated, sent = self.run_once(False, NOTHING)
+        self.assertEqual((run.status, run.error_code, generated, sent),
+                         ("denied", "schedule_no_alerts", 0, 0))
+
+    def test_an_unread_late_list_is_never_reported_as_nothing_to_say(self):
+        run, generated, sent = self.run_once(False, None)
+        self.assertEqual((run.status, run.error_code, run.analysis_status, run.delivery_status, generated, sent),
+                         ("sent", "", "not_required", "succeeded", 0, 1))
+        self.assertEqual(run.content_text, monitor.NO_ALERTS_LATE_UNREAD)
+        self.assertEqual(json.loads(run.stage_details_json)["data"]["errorCode"], "schedule_late_unavailable")
