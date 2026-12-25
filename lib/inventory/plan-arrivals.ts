@@ -57,6 +57,52 @@ export type PlanArrival = {
   };
 };
 
+export type PlanArrivalSummary = {
+  started: boolean;
+  productCount: number;
+  calculatedCount: number;
+  failedProducts: string[];
+  coveredThrough: string | null;
+  salesAsOf: string | null;
+};
+
+export type PlanArrivalSegment = {
+  segmentStart: string;
+  segmentEnd: string;
+  status: "ok" | "waiting_sales";
+  openingQuantity: number;
+  closingQuantity: number;
+  outboundQuantity: number;
+  rawQuantity: number;
+  receivedQuantity: number;
+  planQuantity: number;
+  basis: "only" | "matched" | "order" | "overdue" | "manual" | null;
+  uncertain: boolean;
+  others: Array<{ planId: string; orderDate: string | null; quantity: number }>;
+  unallocatedQuantity: number;
+};
+
+export type PlanTimelineEntry = {
+  at: string;
+  action: string;
+  actor: string;
+  reason: string;
+  fromStatus?: string;
+  toStatus?: string;
+  plannedBefore?: number | null;
+  plannedAfter?: number | null;
+  receivedBefore?: number | null;
+  receivedQuantity?: number | null;
+  detail?: Record<string, unknown> | null;
+};
+
+export type PlanArrivalDetail = {
+  arrival: PlanArrival;
+  latestStockIn: number | null;
+  segments: PlanArrivalSegment[];
+  timeline: PlanTimelineEntry[];
+};
+
 type RecalculateResult = { nextCursor?: string | null; skipped?: string; failed?: unknown[] };
 
 const REFRESH_TIME_LIMIT_MS = 60_000;
