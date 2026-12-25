@@ -144,6 +144,15 @@ class RuleTests(SimpleTestCase):
         segments = replay("sales_mom", data, date(2026, 8, 14), date(2026, 8, 31), shop_followup_config.load(), True)
         self.assertEqual([(item["opened"], item["closed"]) for item in segments], [("2026-08-17", "2026-08-22")])
 
+    def test_products_are_not_compared_when_a_sku_day_is_missing(self):
+        day = date(2026, 8, 20)
+        facts = make_facts(day)
+        facts["netshop"]["skuDays"].remove("2026-08-19")
+        cause = next(item for item in rules.build_causes("sales_mom", facts, date(2026, 8, 19), 10, {})
+                     if item["id"] == "products")
+        self.assertEqual((cause["state"], cause["note"], cause["lines"]),
+                         ("missing", "商品数据缺 8 月 19 日，没比", []))
+
     def test_model_sentences_must_match_direction_and_carry_no_number(self):
         narration = {"digest": "d", "facts": [
             {"factId": "visitors", "label": "访客", "trend": "down", "state": "ok"},

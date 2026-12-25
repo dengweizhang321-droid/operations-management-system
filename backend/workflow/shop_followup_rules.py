@@ -56,6 +56,11 @@ def _days(end: date, count: int) -> list[date]:
     return [end - timedelta(days=offset) for offset in range(count - 1, -1, -1)]
 
 
+def _day_list(days: list[date]) -> str:
+    text = "、".join(f"{item.month} 月 {item.day} 日" for item in days[:3])
+    return text + (f"等 {len(days)} 天" if len(days) > 3 else "")
+
+
 def _digest(rows: list[dict]) -> str:
     text = json.dumps([[row["date"], row["amountCents"]] for row in rows])
     return hashlib.sha256(text.encode()).hexdigest()[:16]
@@ -79,10 +84,9 @@ def window(kind: str, data: dict, day: date, drop_percent: int) -> dict:
     missing += [item for item in previous_days if item not in previous_source]
     if missing:
         missing = sorted(set(missing))
-        text = "、".join(f"{item.month} 月 {item.day} 日" for item in missing[:3])
         latest = max(current_source, default=None)
         return {**base, "latestDate": latest.isoformat() if latest else None,
-                "missing": [f"{label}缺 {text}" + (f"等 {len(missing)} 天" if len(missing) > 3 else "")]}
+                "missing": [f"{label}缺 {_day_list(missing)}"]}
     current_rows = [current_source[item] for item in current_days]
     previous_rows = [previous_source[item] for item in previous_days]
     current = sum(row["amountCents"] for row in current_rows)
@@ -312,8 +316,12 @@ def build_causes(kind: str, facts: dict, data_date: date, top_count: int, earlie
     watched = {item["productCode"]: item for item in (inventory or {}).get("items") or []}
     fallen = sorted((sku for sku in skus[:top_count] if sku["amountCurrentCents"] < sku["amountPreviousCents"]),
                     key=lambda sku: sku["amountCurrentCents"] - sku["amountPreviousCents"])[:3]
+    have = set(netshop.get("skuDays") or [])
+    gaps = [day for day in _days(data_date, 14) if day.isoformat() not in have]
     if not skus:
         causes.append(_cause("products", "少卖最多", "missing", note="商品数据没到"))
+    elif gaps:  # 缺的那天会被当成没卖，每个商品都会显得少卖。
+        causes.append(_cause("products", "少卖最多", "missing", note=f"商品数据缺 {_day_list(gaps)}，没比"))
     else:
         lines, raw = [], []
         for sku in fallen:
