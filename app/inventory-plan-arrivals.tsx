@@ -394,8 +394,13 @@ function checkText(segment: PlanArrivalSegment): string {
     : `期初 ${start} + 到货 ${arrived} − 发货 ${shipped} = 期末 ${end}`;
 }
 
+/** 默认只列认到货的、库存减少对不上的和在等销售数据的；其余收成一行。 */
+const worthShowing = (segment: PlanArrivalSegment) =>
+  segment.status === "waiting_sales" || segment.receivedQuantity > 0 || segment.rawQuantity < 0;
+
 function Segments({ plan, detail }: { plan: ReplenishmentPlanItem; detail: PlanArrivalDetail }) {
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(new Set());
+  const [showAll, setShowAll] = useState(false);
   const { arrival, segments, latestStockIn } = detail;
   if (arrival.calcStatus === "not_supported" && (plan.status === "confirmed" || plan.status === "completed")) {
     return <p className="arrival-muted">只核算广东仓。</p>;
@@ -405,10 +410,14 @@ function Segments({ plan, detail }: { plan: ReplenishmentPlanItem; detail: PlanA
     if (!next.delete(key)) next.add(key);
     return next;
   });
+  const quietDays = segments.filter(segment => !worthShowing(segment))
+    .reduce((sum, segment) => sum + daysBetween(segment.segmentStart, segment.segmentEnd), 0);
+  const rows = showAll ? segments : segments.filter(worthShowing);
   return <>
-    {segments.length === 0 ? <p className="arrival-muted">下单后库存里还没有认到这个货品的到货。</p> : <div className="data-table-wrap"><table className="data-table">
+    {!segments.some(segment => segment.receivedQuantity > 0) && <p className="arrival-muted">下单后库存里还没有认到这个货品的到货。</p>}
+    {segments.length > 0 && <div className="data-table-wrap"><table className="data-table">
       <thead><tr><th>到货日期</th><th>库存认到</th><th>算给这条</th><th>算给别的计划</th><th>未分配</th><th>依据</th></tr></thead>
-      <tbody>{[...segments].reverse().flatMap(segment => {
+      <tbody>{[...rows].reverse().flatMap(segment => {
         const key = segment.segmentEnd;
         const last = dayBefore(segment.segmentEnd);
         const label = segment.segmentStart === last ? monthDay(last) : `${monthDay(segment.segmentStart)} 至 ${monthDay(last)}（缺快照，合并计算）`;
@@ -423,7 +432,10 @@ function Segments({ plan, detail }: { plan: ReplenishmentPlanItem; detail: PlanA
           <td>{segment.basis ? basisLabel[segment.basis] ?? segment.basis : "—"}</td>
         </tr>;
         return open ? [row, <tr key={`${key}-check`} className="arrival-check"><td colSpan={6}>{checkText(segment)}</td></tr>] : [row];
-      })}</tbody>
+      })}
+      {quietDays > 0 && <tr><td colSpan={6}><button type="button" className="row-action" aria-expanded={showAll} onClick={() => setShowAll(value => !value)}>
+        {showAll ? "▾ 收起没有到货的日子" : `▸ 其他 ${quietDays} 天没有到货`}
+      </button></td></tr>}</tbody>
     </table></div>}
     <p className="arrival-muted">
       {latestStockIn ? `吉客云入库申请 ${latestStockIn} 件，仅供参考。` : ""}
