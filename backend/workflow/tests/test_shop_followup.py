@@ -242,6 +242,15 @@ class FlowTests(TestCase):
         self.assertEqual(ShopFollowupIssue.objects.get().status, "corrected")
         self.assertIn("这个问题撤销", evening["text"])
 
+    def test_check_record_keeps_the_data_revisions(self):
+        day = date(2026, 8, 20)
+        source = make_facts(day)
+        source["netshop"]["revision"], source["sales"]["revision"] = "77", "88"
+        service.check("run-revision", datetime(2026, 8, 20, 13, tzinfo=service.SHANGHAI), [], {STORE: source})
+        result = ShopFollowupCheck.objects.get().result
+        self.assertEqual((result["sales_mom"]["revision"], result["sales_yoy"]["revision"],
+                          result["stock_out"]["netshopRevision"], result["stock_out"]["version"]), ("77", "88", "77", "1"))
+
     def test_skipped_days_are_replayed(self):
         start = date(2026, 8, 20)
         self.run_check(start, jd=dip)

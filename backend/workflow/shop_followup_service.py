@@ -55,8 +55,8 @@ def _close(issue: ShopFollowupIssue, status: str, reason: str, check_date: date)
     _log(issue, "closed", reason)
 
 
-def _sales_summary(result: dict, skipped: list) -> dict:
-    return {**result, "skipped": skipped, "checkedAt": timezone.now().isoformat()}
+def _sales_summary(result: dict, skipped: list, revision: str | None) -> dict:
+    return {**result, "skipped": skipped, "revision": revision, "checkedAt": timezone.now().isoformat()}
 
 
 def _sales_evidence(issue_kind: str, result: dict, facts: dict, data_date: date, earlier_prices: dict) -> dict:
@@ -205,7 +205,8 @@ def _evaluate_shop(shop: dict, facts: dict, config: dict, check_date: date) -> t
         if (not issue or reopen) and today["state"] == "done" and today["met"] and not blocked[kind]:
             _open_issue(shop, kind, "", "", check_date, data_date,
                         _sales_evidence(kind, today, facts, data_date, earlier_prices))
-        result[kind] = _sales_summary(today, blocked[kind])
+        source = facts.get("netshop" if kind == "sales_mom" else "sales") or {}
+        result[kind] = _sales_summary(today, blocked[kind], source.get("revision"))
 
     earlier = result.get("stock_out") or {}
     if earlier.get("state") != "done" or rules.unknown_codes(earlier):  # 有判断不了的货品时，后一次再查。
@@ -225,6 +226,7 @@ def _evaluate_shop(shop: dict, facts: dict, config: dict, check_date: date) -> t
                                 {**product, "dataDate": snapshot})
         if stock["state"] == "done" or earlier.get("state") != "done":
             stock["checkedAt"] = timezone.now().isoformat()
+            stock["netshopRevision"] = (facts.get("netshop") or {}).get("revision")
             result["stock_out"] = stock
 
     prices = rules.top_prices(facts, config["rules"]["topSkuCount"])
