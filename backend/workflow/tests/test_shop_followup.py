@@ -919,6 +919,17 @@ def tmall_facts(day: date, available=0, **kwargs) -> dict:
     return facts
 
 
+class TmallServiceLinkTests(SimpleTestCase):
+    def test_make_up_links_are_told_from_ordinary_titles(self):
+        for name in ("补差价链接", "补差价专拍", "运费补差", "邮费专拍", "补运费 补邮费", "差价专用链接", "安装差价",
+                     "售后链接", "售后专拍 配件", "运费链接", "偏远地区运费", "补拍链接", "定制补款", "邮费"):
+            self.assertTrue(netshop_facts.SERVICE_LINK.search(name), name)
+        for name in ("商用开水器 免运费", "净水器 包邮 送运费险", "洗碗机 售后无忧 全国联保", "包邮包安装 无需补差价",
+                     "切肉机 30天价保 买贵退差价", "厨房冰箱 全国包售后", "开水器 免邮费 不补差价", "无差价 绞肉机",
+                     "运费险赠送 制冰机", "商用电磁炉 差价补偿"):
+            self.assertIsNone(netshop_facts.SERVICE_LINK.search(name), name)
+
+
 class TmallFlowTests(TestCase):
     DAY = date(2026, 8, 20)
 

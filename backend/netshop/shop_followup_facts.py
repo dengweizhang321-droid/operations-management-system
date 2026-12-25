@@ -15,6 +15,7 @@ None。商品按 SPU 列，``skuId`` 放 SPU 编号，``merchantCode`` 固定为
 """
 from __future__ import annotations
 
+import re
 from datetime import date, timedelta
 
 from django.db.models import Exists, Max, OuterRef, Q, Sum
@@ -33,8 +34,15 @@ MAX_SKUS = 2_000
 PLATFORMS = (PLATFORM, "天猫")
 TMALL = "天猫"
 TMALL_OVERVIEW_LABEL = "天猫商品支付合计"
-# 名字里带这些字样的是补差价、售后类链接，不是在卖的商品。
-SERVICE_WORDS = ("补差", "差价", "售后", "专拍", "邮费", "运费")
+# 补差价、补运费、售后专拍这类链接不是在卖的商品。只认这些说法：标题里写“免运费”“运费险”
+# “售后无忧”“无需补差价”“买贵退差价”的是正常商品。
+SERVICE_LINK = re.compile(
+    r"(?<![免无需不])补(?:差|价|拍|款|邮费|运费)"
+    r"|(?<![无零没退赔返补])差价(?![保补])"
+    r"|专拍"
+    r"|(?:邮费|运费|售后)(?:专用|专链|链接)"
+    r"|偏远(?:地区)?(?:邮费|运费)"
+    r"|^\s*(?:邮费|运费)\s*$")
 
 
 def _completed(queryset):
@@ -226,7 +234,7 @@ def _tmall_products(shop_name: str, as_of: date) -> tuple[list[dict], list[str],
         name = name or daily_names.get(row["spu_id"]) or ""
         products.append({
             "skuId": row["spu_id"], "productName": name, "merchantCode": None, "priceCents": price,
-            "productStatus": status, "isService": any(word in name for word in SERVICE_WORDS),
+            "productStatus": status, "isService": bool(SERVICE_LINK.search(name)),
             # 主数据只导出在售商品：有主数据却没有它，多半是下架了。
             "offSale": bool(master) and row["spu_id"] not in master,
             "amount30Cents": int(row["amount30"] or 0), "amountCurrentCents": int(row["current"] or 0),
