@@ -1,0 +1,37 @@
+# 第五步 5-1：权限里加店铺
+
+2026-12-26。分支 `codex/lean-step5-shop-scope`，基于 `origin/main` 的 `d93dc9ee`。未合并、未发布。
+
+长期约定见 [鉴权、敏感数据与AI工具](../规范/安全与AI工具.md)。本文只记本次范围、上线影响和回退。
+
+## 做了什么
+
+- 账号范围多了第三种形状：`scope.stores`。新表 `access_control_staff_profiles` 存岗位、可看页面、能否看成本。
+- 店铺账号默认什么都打不开。本次没有任何接口对它放开。
+- 权限接口（`POST`、`PUT /api/access-control/users`）可带 `scope.stores`、`jobLabel`、`pages`、`canViewCost`。页面还没改。
+- 现有权限页不认识店铺，保存店铺账号时三项范围是空的；后端保留原绑定，所以在现有页面上停用账号、改名称不会清掉店铺。
+- 改绑时账号版本加 1 并写权限审计，下一次请求生效。会话撤销随登录功能（5-2B）做。
+- 设计里“只验签、不解析身份”的函数只给会话接口用，留到 5-2B。
+
+## 上线影响
+
+- 含迁移 `access_control 0002`：只加一张表并给权限读写角色授权。
+- 后端改动重启全部 Django 服务；`lib/` 改动重启 Worker。
+- 没有店铺账号时，现有账号的身份、签名内容和页面都不变。
+
+## 回退
+
+旧代码读不懂带 `stores` 的范围，健康检查也不接受未知表上的授权，按顺序做：
+
+1. 还没有建过店铺账号：跳到第 3 步。
+2. 在现有权限页把每个店铺账号设为“停用”并打开“不限制数据范围”。
+3. 对 `teruisi_access_control_reader`、`teruisi_access_control_writer` 执行 `REVOKE ALL ON access_control_staff_profiles`。
+4. 按正常发布入口发布回退提交。表可以留着。
+
+以上都是生产操作，须另有授权。
+
+## 已知事项
+
+- 分支 `codex/dev-board`（未合并）也用了 `access_control 0002`。后合并的一方要改号并改依赖。
+- 备份是整库 `pg_dump`，新表自动包含。`tools/postgres-consistent-backup.py` 的必备表清单没改（该文件有摘要绑定）。
+- Windows 的 `tools/django-access-control.ps1` 没改（已停用）。
