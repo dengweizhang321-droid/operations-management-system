@@ -619,9 +619,6 @@ REQUIRED_INVENTORY_COLUMNS = {
         "plan_id", "lead_days", "lead_source", "lead_set_at", "due_date", "due_source",
         "grace_until", "recorded_at",
     },
-    "inventory_replenishment_group_deliveries": {
-        "id", "plan_ids", "target_group_name", "status", "claimed_by", "created_at", "delivered_at",
-    },
 }
 REQUIRED_INVENTORY_WRITER_COLUMNS = {
     "inventory_tmall_warehouse_audits": {"id", "owner", "batch_id", "actor", "status", "result", "created_at"},
@@ -1940,6 +1937,11 @@ def _validate_inventory_schema(cursor, *, writer: bool, bi_consumer: bool = Fals
             validate_jd_sku_mapping_read(cursor)
         except ValueError as error:
             raise ReadinessError("inventory_reader_jd_sku_mapping_columns_missing") from error
+        from inventory.arrival_permissions import validate_group_delivery_read
+        try:
+            validate_group_delivery_read(cursor)
+        except ValueError as error:
+            raise ReadinessError("inventory_reader_group_delivery_columns_missing") from error
     tables = set(connection.introspection.table_names(cursor))
     expected = (REQUIRED_BI_INVENTORY_COLUMNS if bi_consumer else
                 REQUIRED_INVENTORY_WRITER_COLUMNS if writer else REQUIRED_INVENTORY_COLUMNS)
