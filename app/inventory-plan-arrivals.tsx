@@ -256,12 +256,16 @@ export function planArrivalCsvCells(plan: ReplenishmentPlanItem, arrival: PlanAr
   const counted = !(arrival.calcStatus === "not_supported" && (plan.status === "confirmed" || plan.status === "completed"));
   const only = (value: string | number) => (counted ? value : NOT_COUNTED);
   const { evidence } = arrival;
+  // 晚几天算不出时不能写成 0。
+  const lateUnknown = arrival.progress === "arrived"
+    ? arrival.unbackedQuantity > 0 || !arrival.lastArrivalDate
+    : !arrival.coveredThrough && !arrival.override?.throughDate;
   return [
     evidence.createdBy ?? NONE,
     only(arrival.dueDate ?? NONE),
     only(arrival.dueSource === "plan" ? "计划填写" : arrival.dueSource === "cycle" ? "按周期推算" : NONE),
     only(cell.notes.map(note => note.text).join("；") || (known ? "在途" : NONE)),
-    only(arrival.lateDays ?? (known && arrival.dueDate ? 0 : NONE)),
+    only(arrival.lateDays ?? (known && arrival.dueDate && !lateUnknown ? 0 : NONE)),
     only(known ? arrival.receivedQuantity ?? NONE : NONE),
     only(known ? arrival.outstandingQuantity ?? NONE : NONE),
     only(known ? (arrival.uncertain ? "是" : "否") : NONE),

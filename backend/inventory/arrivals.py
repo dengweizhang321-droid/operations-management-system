@@ -702,9 +702,9 @@ def _progress(value: dict[str, object], due: date | None, grace: date | None) ->
     late = None
     if outstanding == 0:
         progress = "arrived"
-        through = (value["override"] or {}).get("throughDate")
-        arrived = max((item for item in (value["lastArrivalDate"], through) if item), default=None)
-        if due and arrived and received >= value["plannedQuantity"]:
+        # 晚几天只按库存里认到的到货日算；人工数算到哪天不是到货日。有没对上到货的部分就不算。
+        arrived = value["lastArrivalDate"]
+        if due and arrived and not value["unbackedQuantity"] and received >= value["plannedQuantity"]:
             late = (date.fromisoformat(arrived) - due).days
     else:
         known = _known_through(value)

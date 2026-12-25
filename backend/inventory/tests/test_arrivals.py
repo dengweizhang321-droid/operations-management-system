@@ -448,6 +448,19 @@ class ArrivalFlowTests(TestCase):
         self.assertEqual(arrivals.recalculate(OPERATOR, "changed")["processed"], 1)
         self.assertEqual(self.figures("A"), (6, 4))
 
+    def test_confirming_today_does_not_turn_an_early_arrival_into_a_late_one(self):
+        self.plan("A", -30, 10)
+        self.publish(-30, 0)
+        self.publish(-20, 0)
+        self.publish(-19, 9)
+        self.ship(-1, 1, code="OTHER")
+        self.publish(-1, 9)
+        arrivals.recalculate(OPERATOR, start=True)
+        PlanArrivalBaseline.objects.filter(plan_id="A").update(due_date=self.at(-15))
+        arrivals.set_received(OPERATOR, "A", 10, self.at(0), "核对实收 10 件", 9)
+        value = arrivals.plans_view(["A"])["items"][0]
+        self.assertEqual((value["progress"], value["unbackedQuantity"], value["lateDays"]), ("arrived", 1, None))
+
     def test_completing_without_a_calculation_records_nothing_made_up(self):
         self.plan("early", -30, 5)
         self.publish(-10, 0)
