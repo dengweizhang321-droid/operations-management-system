@@ -403,6 +403,44 @@ class AuxiliaryActionTests(BusinessDraftCase):
         self.assertEqual((row.active, row.category, row.name), (False, "工作计划", "周检"))
 
 
+class WebCardTests(BusinessDraftCase):
+    def card(self, kind, payload, title="只是看一下", summary="不会改任何数据"):
+        item = action_drafts.create_draft(
+            {"actionKind": kind, "title": title, "summary": summary, "sourceChannel": "web", "payload": payload},
+            self.a)["item"]
+        return AiConfirmedActionDraft.objects.get(id=item["id"])
+
+    def confirm_on_page(self, row):
+        return action_drafts.confirm_and_execute(
+            {"action": "confirm", "id": row.id, "expectedDigest": row.payload_digest}, self.a)["item"]
+
+    def test_the_card_says_what_runs_and_marks_the_model_words(self):
+        row = self.card(INV, {"subAction": "update_plan_status", "planId": "p1", "status": "cancelled"})
+        self.assertEqual(row.title, "修改备货计划状态")
+        lines = row.summary.split("\n")
+        self.assertEqual(lines[0], "对象：1 条备货计划，共 5 件")
+        self.assertIn("影响：状态改为「已取消」", lines)
+        self.assertEqual(lines[-1], "附注（AI 填写，系统未核对，以上面的系统摘要为准）：只是看一下｜不会改任何数据")
+        self.assertEqual(self.confirm_on_page(row)["status"], "executed")
+        self.assertEqual(self.sent[0][2]["status"], "cancelled")
+
+    def test_a_page_card_takes_the_whole_batch_and_is_checked_again(self):
+        items = [{"productCode": f"C{n}", "plannedQuantity": n} for n in range(1, 121)]
+        row = self.card(INV, {"subAction": "batch_create_plans", "warehouse": "广东仓", "items": items})
+        self.assertIn("C120｜广东仓｜120 件", row.summary)
+        with self.assertRaisesMessage(AiError, "最多 20 个品项"):
+            self.draft(INV, {"subAction": "batch_create_plans", "warehouse": "广东仓", "items": items})
+        self.assertEqual(self.confirm_on_page(row)["status"], "executed")
+        status = self.card(INV, {"subAction": "update_plan_status", "planId": "p1", "status": "cancelled"})
+        self.plan["plannedQuantity"] = 999
+        with self.assertRaisesMessage(AiError, "内容刚被改过"):
+            self.confirm_on_page(status)
+
+    def test_a_card_cannot_be_made_for_fields_it_cannot_show(self):
+        with self.assertRaisesMessage(AiError, "不支持字段"):
+            self.card(INV, {"subAction": "update_plan_status", "planId": "p1", "status": "cancelled", "extra": 1})
+
+
 class VisibleTextTests(SimpleTestCase):
     def test_characters_that_draw_nothing_or_cross_text_out_are_dropped(self):
         for hidden in ("\u3164", "\u115f", "\u1160", "\uffa0", "\u2800", "\u034f", "\u200b", "\u200d", "\ufe0f",

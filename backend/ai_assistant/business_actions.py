@@ -1,6 +1,6 @@
-"""DingTalk drafts for the 26 business sub-actions the web agent can run.
+"""Confirmation drafts for the 26 business sub-actions the web agent can run.
 
-The person confirms in chat from the summary alone, so this module writes it from
+The person confirms from the summary alone (in chat or on the web card), so this module writes it from
 the payload that will run (never from model text): unlisted fields are refused,
 targets are looked up by id, and anything too long is refused instead of cut.
 A draft is bound to the DingTalk conversation that asked for it.
@@ -10,6 +10,7 @@ and payload, nothing runs.
 from __future__ import annotations
 
 import copy
+from contextvars import ContextVar
 import json
 import re
 from typing import Any
@@ -30,6 +31,10 @@ DRAFT_TOOL_NAMES = frozenset({
 MAX_PLANS = 20
 MAX_ROWS = 30
 MAX_SUMMARY = 1800
+# A chat message holds less than a page card, which takes what the writers accept.
+_CHAT_LIMITS = {"plans": MAX_PLANS, "sync": MAX_PLANS, "items": MAX_PLANS, "rows": MAX_ROWS, "summary": MAX_SUMMARY}
+_CARD_LIMITS = {"plans": 50, "sync": 20, "items": 200, "rows": 500, "summary": 40_000}
+_limits: ContextVar[dict[str, int]] = ContextVar("business_draft_limits", default=_CHAT_LIMITS)
 APPROVED_GROUP_NAME = "志高/特睿思备货计划群"
 APPROVED_ROBOT_NAME = "志高助手"
 
@@ -218,14 +223,14 @@ def _quantity(value: object, label: str) -> int:
     return value
 
 
-def _plan_ids(payload: dict[str, Any], *, single: bool = True) -> list[str]:
+def _plan_ids(payload: dict[str, Any], *, single: bool = True, limit: str = "plans") -> list[str]:
     values = [payload["planId"]] if single and payload.get("planId") else payload.get("planIds")
     if single and payload.get("planId") and payload.get("planIds"):
         raise _bad("planId 和 planIds 只能提供一个")
     if not isinstance(values, list) or not values:
         raise _bad("请提供备货计划 ID")
-    if len(values) > MAX_PLANS:
-        raise _bad(f"钉钉一张草稿最多 {MAX_PLANS} 条备货计划，请分批下达")
+    if len(values) > _limits.get()[limit]:
+        raise _bad(f"一张草稿最多 {_limits.get()[limit]} 条备货计划，请分批下达")
     if not all(isinstance(v, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", v) for v in values):
         raise _bad("备货计划 ID 无效")
     if len(set(values)) != len(values):
@@ -302,8 +307,8 @@ def _creation_rows(action: str, payload: dict[str, Any]) -> list[dict[str, Any]]
     items = payload.get("items")
     if not isinstance(items, list) or not items:
         raise _bad("请提供备货明细 items")
-    if len(items) > MAX_PLANS:
-        raise _bad(f"钉钉一张草稿最多 {MAX_PLANS} 个品项，请分批下达或到网页操作")
+    if len(items) > _limits.get()["items"]:
+        raise _bad(f"一张草稿最多 {_limits.get()['items']} 个品项，请分批下达或到页面操作")
     for index, item in enumerate(items, start=1):
         if not isinstance(item, dict) or set(item) - _ITEM_KEYS:
             raise _bad(f"第 {index} 条备货明细含有无法识别的字段")
@@ -427,8 +432,8 @@ def _merge_watchlist(payload: dict[str, Any], principal) -> list[str]:
     rows = payload.get("rows")
     if not isinstance(rows, list) or not rows or not all(isinstance(row, dict) for row in rows):
         raise _bad("请提供监控清单 rows")
-    if len(rows) > MAX_ROWS:
-        raise _bad(f"钉钉一张草稿最多 {MAX_ROWS} 行监控清单，请分批下达或到网页导入")
+    if len(rows) > _limits.get()["rows"]:
+        raise _bad(f"一张草稿最多 {_limits.get()['rows']} 行监控清单，请分批下达或到页面导入")
     try:
         # The writer's own preview resolves names to codes and returns the current values.
         preview = system_actions._signed_request_json(
@@ -493,7 +498,8 @@ def _inventory(action: str, payload: dict[str, Any], principal, pins: dict[str, 
             lines.append(f"影响：计划数量改为 {_quantity(payload['plannedQuantity'], '')} 件")
         return lines
     if action in {"sync_plan_to_dingtalk", "notify_replenishment_group"}:
-        ids = _plan_ids(payload, single=action == "sync_plan_to_dingtalk")
+        sync = action == "sync_plan_to_dingtalk"
+        ids = _plan_ids(payload, single=sync, limit="sync" if sync else "plans")
         rows, total = _plan_lines(ids, principal, pins)
         lines = [f"对象：{len(ids)} 条备货计划，共 {total} 件", *rows]
         if action == "sync_plan_to_dingtalk":
@@ -563,7 +569,7 @@ def _merge_targets(data: dict[str, Any], item: dict[str, Any]) -> list[str]:
     if len(merged) > 20:
         raise _bad("一个项目最多 20 个目标店铺")
     kept = [_shop(row) for identity, row in merged.items() if identity not in touched]
-    lines.append(f"  其余店铺保留不动：{'、'.join(kept) if kept else '无'}（钉钉里不能移除店铺）")
+    lines.append(f"  其余店铺保留不动：{'、'.join(kept) if kept else '无'}（这里不能移除店铺，要移除请到页面操作）")
     data["targets"] = list(merged.values())
     return lines
 
@@ -587,7 +593,7 @@ def _merge_line_lists(data: dict[str, Any], item: dict[str, Any]) -> list[str]:
         added = [code for code in given if code not in current]
         data["codes"] = [{"productCode": code} for code in [*current, *added]]
         lines.append(f"  新增代码：{_show('、'.join(added)) if added else '无'}；保留原有代码 {len(current)} 个")
-    lines.append("  钉钉里只新增匹配词和代码，不移除；要移除请到页面操作")
+    lines.append("  这里只新增匹配词和代码，不移除；要移除请到页面操作")
     return lines
 
 
@@ -792,9 +798,18 @@ def _auxiliary(action: str, payload: dict[str, Any], data: dict[str, Any], princ
     return [*lines, f"影响：{effect}"]
 
 
-def describe(action_kind: str, payload: object, principal, *,
+def describe(action_kind: str, payload: object, principal, *, web: bool = False,
              pins: dict[str, Any] | None = None) -> tuple[str, str, dict[str, Any]]:
-    """Validate one DingTalk request and return (title, summary, payload that will run)."""
+    """Validate one request and return (title, summary, payload that will run)."""
+    token = _limits.set(_CARD_LIMITS if web else _CHAT_LIMITS)
+    try:
+        return _describe(action_kind, payload, principal, pins)
+    finally:
+        _limits.reset(token)
+
+
+def _describe(action_kind: str, payload: object, principal,
+              pins: dict[str, Any] | None) -> tuple[str, str, dict[str, Any]]:
     if not isinstance(payload, dict):
         raise _bad("草稿载荷必须为对象")
     action = str(payload.get("subAction") or "")
@@ -815,8 +830,8 @@ def describe(action_kind: str, payload: object, principal, *,
             raise _bad("请在 data 里提供要提交的字段")
         lines = (_workflow if action_kind == "workflow_operation_action" else _auxiliary)(action, clean, data, principal)
     summary = "\n".join(lines)
-    if len(summary) > MAX_SUMMARY:
-        raise _bad("内容太长，钉钉里放不下完整摘要；请分批下达或到网页操作")
+    if len(summary) > _limits.get()["summary"]:
+        raise _bad("内容太长，放不下完整摘要；请分批下达或到页面操作")
     return _TITLES[action], summary, {"subAction": action, **clean}
 
 
@@ -852,7 +867,8 @@ def changes_since_draft(action_kind: str, payload: dict[str, Any], principal,
     if not isinstance(basis, dict):
         return ""
     try:
-        _title, summary, current = describe(action_kind, basis["request"], principal, pins=pins)
+        _title, summary, current = describe(
+            action_kind, basis["request"], principal, web=basis.get("web") is True, pins=pins)
     except AiError as error:
         if error.status not in {400, 409}:
             raise AiError(f"暂时读不到现值，本次没有执行，请稍后再回复确认：{error}", error.code, error.status) from error
@@ -871,6 +887,12 @@ def changes_since_draft(action_kind: str, payload: dict[str, Any], principal,
     lines = lines or ["内容已经有了新版本（改动的部分不在摘要里），请重新查询"]
     shown = "\n".join(lines[:20])[:1200]
     return shown + ("\n（还有更多变化，请重新查询）" if len(lines) > 20 else "")
+
+
+def ai_note(title: str, summary: str) -> str:
+    """The model's own wording, kept on the web card only as a labelled remark."""
+    words = "｜".join(dict.fromkeys(part.strip() for part in (title, summary) if part and part.strip()))
+    return f"附注（AI 填写，系统未核对，以上面的系统摘要为准）：{_clean(words)[:400]}" if words else ""
 
 
 def bind_conversation(draft_id: str, conversation_id: str, principal) -> None:

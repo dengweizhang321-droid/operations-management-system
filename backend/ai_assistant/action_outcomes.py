@@ -67,8 +67,12 @@ def action_family(payload: dict[str, Any]) -> str:
 
 def content_digest(action_kind: str, payload: dict[str, Any]) -> str:
     """Identity of what would be written: wording, confirmation flags and plan remarks do not count."""
+    # A draft written from the system summary holds merged values; what was asked is the comparable part.
+    basis = payload.get("basis")
+    if isinstance(basis, dict) and isinstance(basis.get("request"), dict):
+        payload = {key: value for key, value in basis["request"].items() if value is not None}
     content = {key: value for key, value in payload.items()
-               if key not in {"sourceConversationId", "acknowledgeStale", "skipFreshnessCheck", "basis"}}
+               if key not in {"sourceConversationId", "acknowledgeStale", "skipFreshnessCheck", "title", "summary"}}
     if content.get("subAction") in _PLAN_CREATIONS:
         content.pop("notes", None)
         if isinstance(content.get("items"), list):

@@ -517,7 +517,7 @@ export default function AiProjectsPanel({
                     <span>风险：{d.riskLevel} · {STATUS_LABELS[d.status] || d.status}</span>
                   </div>
                   <h4>{d.title}</h4>
-                  <p>{d.summary || "待人工核对具体调整项后确认。"}</p>
+                  <p style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere", maxHeight: "40dvh", overflowY: "auto" }}>{d.summary || "待人工核对具体调整项后确认。"}</p>
                   <p className="report-muted" style={{ fontSize: 12 }}>
                     摘要绑定：<code>{d.payloadDigest.slice(0, 14)}</code>
                   </p>

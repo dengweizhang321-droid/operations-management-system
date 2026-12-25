@@ -121,7 +121,8 @@ class ActionOutcomeTests(TestCase):
         card = self.draft("inventory_plan_action", {**payload, "notes": "换了个说法"}, summary="模型写的摘要")
         lines = card["summary"].split("\n")
         self.assertIn("结果还不确定", lines[0])
-        self.assertEqual(lines[1], "模型写的摘要")
+        self.assertEqual(lines[1], "数量：1 个品项，共 1 件")
+        self.assertIn("附注（AI 填写", lines[-1])
 
     def test_lookup_of_an_unknown_batch_records_what_happened(self):
         item = self._interrupted("inventory_plan_action", {
@@ -202,6 +203,22 @@ class FullAutoOutcomeTests(TestCase):
         self.assertEqual(result["mode"], "draft_confirmation_required")
         self.assertEqual(AiConfirmedActionDraft.objects.get(id=result["draftId"]).status, "draft")
         self.assertIn("全程自动授权也必须由用户点击", result["message"])
+
+    def test_a_card_reads_its_targets_before_the_write_lock(self):
+        depths = []
+
+        def read(base, path, query, principal, **kwargs):
+            depths.append(policy._mutation_depth.get())
+            return {"item": {"productCode": "A", "productName": "x", "warehouse": "广东仓", "plannedQuantity": 5,
+                             "status": "confirmed"}}
+
+        with patch.object(system_actions, "_signed_get_json", read), \
+                patch.object(pi_full_auto, "is_operation_full_auto", return_value=False):
+            result = self.run_tool(self.operation(), title="什么都不改", subAction="update_plan_status",
+                                   planId="p1", status="cancelled", items=None, warehouse=None)
+        self.assertEqual(result["title"], "修改备货计划状态")
+        self.assertIn("影响：状态改为「已取消」", result["summary"])
+        self.assertEqual(depths, [0])
 
     def test_stock_date_is_read_before_the_write_lock(self):
         depths = []

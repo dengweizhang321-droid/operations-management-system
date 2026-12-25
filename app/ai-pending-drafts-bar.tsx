@@ -249,7 +249,7 @@ export function AiPendingDraftsBar({ enabled, continueRef }: { enabled: boolean;
       )}
       {error && (
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 13, color: "#b91c1c" }} role="alert">
-          <strong>! {error}</strong>
+          <strong style={{ whiteSpace: "pre-wrap" }}>! {error}</strong>
           <button type="button" className="text-button" onClick={() => setError("")}>关闭</button>
         </div>
       )}
@@ -278,7 +278,7 @@ export function AiPendingDraftsBar({ enabled, continueRef }: { enabled: boolean;
               {d.confirmCode && <code style={{ fontSize: 11, fontWeight: 600, color: "#1d4ed8" }}>确认码:{d.confirmCode}</code>}
               <code style={{ fontSize: 11, opacity: 0.7 }}>SHA:{d.payloadDigest.slice(0, 10)}</code>
             </div>
-            {d.summary && <div style={{ fontSize: 12, opacity: 0.85, marginTop: 2 }}>{d.summary}</div>}
+            {d.summary && <div style={{ fontSize: 12, opacity: 0.85, marginTop: 2, whiteSpace: "pre-wrap", overflowWrap: "anywhere", maxHeight: "40dvh", overflowY: "auto" }}>{d.summary}</div>}
           </div>
           <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
             <button

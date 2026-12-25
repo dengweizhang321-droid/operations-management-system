@@ -24,7 +24,7 @@ from typing import Any
 from django.db.models import Q
 from django.utils import timezone
 
-from . import action_drafts, action_outcomes, dws_bridge, pi_service as service
+from . import action_drafts, action_outcomes, business_actions, dws_bridge, pi_service as service
 from .chat import audit
 from .pi_models import PiOperation, PiSession, PiWorkspace
 from .policy import AiError, canonical, choice, current_principal, digest, mutation, text, uid
@@ -293,6 +293,13 @@ def run_command(name: str, args: dict[str, Any], operation: PiOperation, princip
     if not full_auto or ignores_stale:
         # Read before the lock: it is the one row every AI write waits on.
         stock_warning = action_drafts.stale_stock_warning(action_kind, clean_payload, principal)
+        described = None
+        if action_kind in business_actions.BUSINESS_KINDS:
+            try:
+                described = business_actions.describe(action_kind, clean_payload, principal, web=True)
+            except AiError as err:
+                err.pre_dispatch = True
+                raise
         with mutation(principal):
             draft_res = action_drafts.create_draft(
                 {
@@ -304,6 +311,7 @@ def run_command(name: str, args: dict[str, Any], operation: PiOperation, princip
                 },
                 principal,
                 stock_warning=stock_warning,
+                described=described,
             )
             item = draft_res["item"]
             audit(
@@ -330,7 +338,7 @@ def run_command(name: str, args: dict[str, Any], operation: PiOperation, princip
             "draftId": item["id"],
             "confirmCode": confirm_code,
             "actionKind": action_kind,
-            "title": title,
+            "title": item.get("title") or title,
             "summary": item.get("summary") or summary,
             "message": f"已生成待确认动作草稿（确认码 {confirm_code}，15 分钟内有效，尚未直接落库）。{next_step}",
         }

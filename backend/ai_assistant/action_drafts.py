@@ -521,12 +521,12 @@ def reads_before_saving(body: dict[str, Any]) -> bool:
     """Creating this draft asks another service first, so no write lock may be held around it."""
     inner = body.get("payload") if isinstance(body.get("payload"), dict) else {}
     return (inner.get("acknowledgeStale") is True or inner.get("skipFreshnessCheck") is True
-            or body.get("sourceChannel") == "dingtalk"
-            and body.get("actionKind") in business_actions.BUSINESS_KINDS)
+            or body.get("actionKind") in business_actions.BUSINESS_KINDS)
 
 
-def create_draft(body: dict[str, Any], principal, *, stock_warning: str | None = None) -> dict[str, Any]:
-    """A caller that holds the write lock reads ``stock_warning`` before taking it."""
+def create_draft(body: dict[str, Any], principal, *, stock_warning: str | None = None,
+                 described: tuple[str, str, dict[str, Any]] | None = None) -> dict[str, Any]:
+    """A caller that holds the write lock reads ``stock_warning`` and ``described`` before taking it."""
     current_principal(principal, write=True)
     fields(
         body,
@@ -543,11 +543,15 @@ def create_draft(body: dict[str, Any], principal, *, stock_warning: str | None =
     project_id = identifier(body["projectId"], "projectId") if body.get("projectId") else None
     source_channel = choice(str(body.get("sourceChannel") or "web"), ["web", "dingtalk"], "sourceChannel")
     requested = body["payload"]
-    if action_kind in business_actions.BUSINESS_KINDS and source_channel == "dingtalk":
-        # The chat confirms from the summary alone: the server writes it, not the model.
-        title, summary, described = business_actions.describe(action_kind, requested, principal)
+    note = ""
+    if action_kind in business_actions.BUSINESS_KINDS:
+        # Chat or web card, the person confirms from what they read: the server writes it, not the model.
+        web = source_channel == "web"
+        if web:
+            note = business_actions.ai_note(title, summary)
+        title, summary, payload = described or business_actions.describe(action_kind, requested, principal, web=web)
         # What it was written from, so that confirming can tell whether anything moved.
-        requested = {**described, "basis": {"request": requested, "summary": summary}}
+        requested = {**payload, "basis": {"request": requested, "summary": summary, "web": web}}
     clean_payload = _validate_kind_payload(action_kind, requested)
     if source_channel == "web":
         # DingTalk business drafts get the same line when bound to their conversation.
@@ -555,8 +559,12 @@ def create_draft(body: dict[str, Any], principal, *, stock_warning: str | None =
             summary, action_outcomes.repeat_warning(principal.email.lower(), action_kind, clean_payload))
     warning = stale_stock_warning(action_kind, clean_payload, principal) if stock_warning is None else stock_warning
     if warning:
-        # The person confirming must see it first.
-        summary = f"{warning}\n{summary}"[:2000]
+        # The person confirming must see it first. A system summary is never cut.
+        summary = f"{warning}\n{summary}"
+        if action_kind not in business_actions.BUSINESS_KINDS:
+            summary = summary[:2000]
+    if note:
+        summary = f"{summary}\n{note}"
     payload_json = canonical(clean_payload)
     payload_digest = digest({"actionKind": action_kind, "title": title, "payload": clean_payload})
     with mutation(principal):
