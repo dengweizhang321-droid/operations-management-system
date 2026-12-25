@@ -113,6 +113,8 @@ _LABELS = {
     "expectedArrivalDate": "预计到货日", "expectedConsumptionDays": "预计消耗天数",
     "requiresInspection": "需验货", "expectedVersion": "当前版本号", "description": "说明",
     "remindAt": "提醒时间", "autoAnalysisEnabled": "自动分析", "backlogEnabled": "积压补跑",
+    "lifecycleStatus": "项目状态", "source": "来源", "active": "启用",
+    "startOffsetDays": "开始偏移天数", "dueOffsetDays": "截止偏移天数",
 }
 _STAGES = {"modeling": "建模", "pricing": "定价", "image": "图片", "video": "视频", "listing": "上架",
            "stocking": "备货", "review": "复盘"}
@@ -215,43 +217,67 @@ def _plan_lines(plan_ids: list[str], principal) -> tuple[list[str], int]:
     return lines, total
 
 
+_ROW_FIELDS = ("buyer", "operatorName", "department", "planType", "orderDate", "expectedArrivalDate",
+               "expectedConsumptionDays", "requiresInspection", "notes")
+
+
+def _creation_rows(action: str, payload: dict[str, Any]) -> list[dict[str, Any]]:
+    """The rows exactly as they will be written, defaults and overrides resolved."""
+    from . import system_actions
+
+    if action == "create_single_plan":
+        _text(payload, "warehouse", 100)
+        _text(payload, "productCode", 100)
+        _quantity(payload.get("plannedQuantity"), "")
+        body = system_actions.single_plan_body(payload)
+        warehouse, code = body["key"].split("\x1f")
+        return [{**{key: body.get(key) for key in _ROW_FIELDS}, "productCode": code, "warehouse": warehouse,
+                 "plannedQuantity": body["plannedQuantity"], "status": body["status"]}]
+    items = payload.get("items")
+    if not isinstance(items, list) or not items:
+        raise _bad("请提供备货明细 items")
+    if len(items) > MAX_PLANS:
+        raise _bad(f"钉钉一张草稿最多 {MAX_PLANS} 个品项，请分批下达或到网页操作")
+    for index, item in enumerate(items, start=1):
+        if not isinstance(item, dict) or set(item) - _ITEM_KEYS:
+            raise _bad(f"第 {index} 条备货明细含有无法识别的字段")
+        code = _text(item, "productCode", 100)
+        _quantity(item.get("plannedQuantity"), f"{code} ")
+        if not (item.get("warehouse") or payload.get("warehouse")):
+            raise _bad(f"{code} 缺少入库仓库")
+    return system_actions.batch_plan_rows(payload)
+
+
+def _creation_lines(action: str, payload: dict[str, Any]) -> list[str]:
+    rows = _creation_rows(action, payload)
+    supplied = {key for source in [payload, *(payload.get("items") or [])]
+                for key, value in source.items() if value not in (None, "")}
+    shown = [key for key in _ROW_FIELDS
+             if key in supplied or any(row.get(key) not in (None, "") for row in rows)]
+    common = [key for key in shown if len({canonical(row.get(key)) for row in rows}) == 1]
+    drafts = sum(1 for row in rows if row["status"] == "draft")
+    mixed = 0 < drafts < len(rows)
+    lines = [f"数量：{len(rows)} 个品项，共 {sum(row['plannedQuantity'] for row in rows)} 件"]
+    for row in rows:
+        detail = "".join(f"｜{_LABELS.get(key, key)} {_show(row.get(key))}" for key in shown if key not in common)
+        if mixed:
+            detail += "｜草稿" if row["status"] == "draft" else "｜已确认"
+        lines.append(f"  {row['productCode']}｜{row['warehouse']}｜{row['plannedQuantity']} 件{detail}")
+    if common:
+        lines.append("每条相同：" + "；".join(f"{_LABELS.get(key, key)} {_show(rows[0].get(key))}" for key in common))
+    if mixed:
+        state = f"已确认 {len(rows) - drafts} 条，会占用在途数量；草稿 {drafts} 条"
+    else:
+        state = "草稿" if drafts else "已确认，会占用在途数量"
+    lines.append(f"影响：在系统里新建备货计划（{state}）")
+    if drafts:
+        lines.append("注意：同一库存批次里同仓同货号已有草稿时，会改那条草稿，不另建")
+    return lines
+
+
 def _inventory(action: str, payload: dict[str, Any], principal) -> list[str]:
     if action in {"batch_create_plans", "create_single_plan"}:
-        common = {key: payload[key] for key in _PLAN_COMMON if payload.get(key) not in (None, "")}
-        if action == "create_single_plan":
-            _text(payload, "warehouse", 100)
-            items = [{"productCode": _text(payload, "productCode", 100),
-                      "plannedQuantity": _quantity(payload.get("plannedQuantity"), "")}]
-        else:
-            items = payload.get("items")
-            if not isinstance(items, list) or not items:
-                raise _bad("请提供备货明细 items")
-            if len(items) > MAX_PLANS:
-                raise _bad(f"钉钉一张草稿最多 {MAX_PLANS} 个品项，请分批下达或到网页操作")
-        rows, total = [], 0
-        for index, item in enumerate(items, start=1):
-            if not isinstance(item, dict) or set(item) - _ITEM_KEYS:
-                raise _bad(f"第 {index} 条备货明细含有无法识别的字段")
-            code = _text(item, "productCode", 100)
-            quantity = _quantity(item.get("plannedQuantity"), f"{code} ")
-            warehouse = item.get("warehouse") or payload.get("warehouse")
-            if not warehouse:
-                raise _bad(f"{code} 缺少入库仓库")
-            total += quantity
-            extra = {key: value for key, value in item.items()
-                     if key not in {"productCode", "plannedQuantity", "warehouse"} and value not in (None, "")}
-            detail = "".join(f"｜{_LABELS.get(key, key)} {_show(value)}" for key, value in extra.items())
-            rows.append(f"  {code}｜{warehouse}｜{quantity} 件{detail}")
-        status = str(payload.get("status") or "confirmed")
-        if action == "batch_create_plans":
-            common.pop("warehouse", None)
-        else:
-            common = {key: value for key, value in common.items() if key != "warehouse"}
-        lines = [f"数量：{len(rows)} 个品项，共 {total} 件", *rows]
-        if common:
-            lines += ["整单设置：", _fields(common)]
-        lines.append(f"影响：在系统里新建备货计划（{'草稿' if status == 'draft' else '已确认，会占用在途数量'}）")
-        return lines
+        return _creation_lines(action, payload)
     if action == "update_plan_status":
         status = str(payload.get("status") or "")
         if status not in {"draft", "confirmed", "completed", "cancelled"}:
@@ -310,6 +336,46 @@ def _inventory(action: str, payload: dict[str, Any], principal) -> list[str]:
     return ["要改的设置：", _fields(settings), "影响：改动库存补货运营参数，只改列出的项"]
 
 
+_TASK_FALLBACKS = {"title": "未命名工作项", "workContent": "未填写工作内容", "category": "工作计划",
+                   "owner": "未指定跟进人", "shopName": "未关联店铺"}
+
+
+def _has_null(value: object) -> bool:
+    if isinstance(value, dict):
+        return any(_has_null(item) for item in value.values())
+    if isinstance(value, list):
+        return any(_has_null(item) for item in value)
+    return value is None
+
+
+def _effective(action: str, data: dict[str, Any]) -> dict[str, Any]:
+    """What the writing service will store: the values it fills in are shown too."""
+    if _has_null(data):
+        raise _bad("data 里不要传 null：不改的字段请不要传")
+    shown = dict(data)
+    if action == "create_work_plan":
+        shown = {**_TASK_FALLBACKS, "startDate": "待排期", "due": "待排期", "status": "待开始",
+                 "priority": "normal", **data}
+    elif action == "create_operation_record":
+        shown = {"status": "正常" if data.get("type") == "inspection" else "待回复", "priority": "normal", **data}
+    elif action == "create_launch_project":
+        shown = {"lifecycleStatus": "active", "priority": "normal", "source": "manual", **data}
+        if isinstance(data.get("targets"), list):
+            shown["targets"] = [{"status": "pending", **item} if isinstance(item, dict) else item
+                                for item in data["targets"]]
+    elif action == "create_work_template":
+        shown = {"category": "工作计划", "priority": "normal", "active": True,
+                 "startOffsetDays": 0, "dueOffsetDays": 0, **data}
+    elif action == "create_product_line":
+        shown = {"active": True, **data}
+    blank = {key for key, value in shown.items() if isinstance(value, str) and not value.strip()}
+    if action in {"create_work_plan", "update_work_plan"}:
+        shown.update({key: _TASK_FALLBACKS[key] for key in blank & set(_TASK_FALLBACKS)})
+    elif action in {"create_work_template", "update_work_template"} and "category" in blank:
+        shown["category"] = "工作计划"
+    return shown
+
+
 def _workflow(action: str, payload: dict[str, Any], data: dict[str, Any], principal) -> list[str]:
     from . import system_actions
 
@@ -335,7 +401,13 @@ def _workflow(action: str, payload: dict[str, Any], data: dict[str, Any], princi
             if stage not in _STAGES:
                 raise _bad("stageKey 必须是 " + "/".join(_STAGES))
             lines.append(f"阶段：{_STAGES[stage]}")
-    lines += ["内容：", _fields(data)]
+            current = next((row for row in item.get("stages") or []
+                            if isinstance(row, dict) and row.get("stageKey") == stage), {})
+            # The writer drops an old blocker once the stage is not blocked.
+            if (current.get("blocker") and "blocker" not in data
+                    and data.get("status", current.get("status")) != "blocked"):
+                lines.append(f"同时清空原阻塞原因：{_show(current['blocker'])}")
+    lines += ["内容：", _fields(_effective(action, data))]
     effect = {
         "create_work_plan": "新增一条工作计划", "update_work_plan": "按上述字段修改该工作计划",
         "add_task_comment": "在该工作计划下新增评论", "add_task_reminder": "给该工作计划新增提醒",
@@ -359,11 +431,13 @@ def _auxiliary(action: str, payload: dict[str, Any], data: dict[str, Any], princ
             raise _bad("lineId 必须是产品线 UUID") from error
         item = _listed(_read(principal, base(), "/api/workflow/new-product-lines"), line_id)
         lines.append(f"对象：产品线「{_name(item)}」（{line_id}）")
+        if "productImageUrl" in data and item.get("productImageFileName"):
+            lines.append(f"同时清掉已上传的产品图：{_show(item['productImageFileName'])}")
     elif action == "update_work_template":
         template_id = _text(payload, "templateId", 128)
         item = _listed(_read(principal, base(), "/api/workflow/templates", "includeInactive=true"), template_id)
         lines.append(f"对象：工作模板「{_name(item)}」（{template_id}）")
-    lines += ["内容：", _fields(data)]
+    lines += ["内容：", _fields(_effective(action, data))]
     effect = {
         "update_cs_auto_analysis_settings": "改变客服记录是否自动做 AI 分析",
         "update_new_product_weekly_report_config": "改变新品周报的配置",

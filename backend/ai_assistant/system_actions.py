@@ -830,6 +830,87 @@ def _each_plan(plan_ids: list[str], call, *, keep_going: bool = False) -> list[d
     return failures
 
 
+def _inspection(value: object, default: bool) -> bool:
+    if value is None:
+        return default
+    if not isinstance(value, bool):
+        raise AiError("requiresInspection 必须是布尔值", "invalid_request", 400)
+    return value
+
+
+def batch_plan_rows(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    """The exact rows a batch creation writes; the DingTalk summary is written from them too."""
+    raw_items = payload.get("items")
+    if not isinstance(raw_items, list) or not 1 <= len(raw_items) <= 200:
+        raise AiError("批量新建备货计划必须提供 1–200 条 items 明细", "invalid_request", 400)
+    default_warehouse = text(str(payload.get("warehouse") or ""), "warehouse", 100, empty=True)
+    default_buyer = text(str(payload.get("buyer") or ""), "buyer", 200, empty=True)
+    default_operator = text(str(payload.get("operatorName") or ""), "operatorName", 200, empty=True)
+    default_department = text(str(payload.get("department") or ""), "department", 200, empty=True)
+    default_plan_type = text(str(payload.get("planType") or "常规"), "planType", 100, empty=True)
+    default_order_date = str(payload.get("orderDate") or "").strip() or None
+    default_arrival_date = str(payload.get("expectedArrivalDate") or "").strip() or None
+    default_status = str(payload.get("status") or "confirmed").strip()
+    if default_status not in {"draft", "confirmed"}:
+        raise AiError("备货计划状态只能是 draft 或 confirmed", "invalid_request", 400)
+    default_inspection = _inspection(payload.get("requiresInspection"), False)
+    default_notes = text(str(payload.get("notes") or ""), "notes", 1000, empty=True)
+
+    rows: list[dict[str, Any]] = []
+    for idx, item in enumerate(raw_items, start=1):
+        if not isinstance(item, dict):
+            raise AiError(f"第 {idx} 条备货明细格式无效", "invalid_request", 400)
+        code = text(str(item.get("productCode") or ""), f"items[{idx}].productCode", 100)
+        wh = text(str(item.get("warehouse") or default_warehouse), f"items[{idx}].warehouse", 100)
+        qty = item.get("plannedQuantity")
+        if isinstance(qty, bool) or not isinstance(qty, int) or not 1 <= qty <= 10_000_000:
+            raise AiError(f"第 {idx} 条（{code}）计划数量必须是 1–10,000,000 的整数", "invalid_request", 400)
+        row_status = str(item.get("status") or default_status).strip()
+        if row_status not in {"draft", "confirmed"}:
+            raise AiError(f"第 {idx} 条状态必须是 draft 或 confirmed", "invalid_request", 400)
+        days = item.get("expectedConsumptionDays")
+        rows.append({
+            "productCode": code,
+            "warehouse": wh,
+            "plannedQuantity": qty,
+            "buyer": text(str(item.get("buyer") if item.get("buyer") is not None else default_buyer), "buyer", 200, empty=True),
+            "operatorName": text(str(item.get("operatorName") if item.get("operatorName") is not None else default_operator), "operatorName", 200, empty=True),
+            "department": text(str(item.get("department") if item.get("department") is not None else default_department), "department", 200, empty=True),
+            "planType": text(str(item.get("planType") if item.get("planType") is not None else default_plan_type), "planType", 100, empty=True),
+            "orderDate": str(item.get("orderDate") or default_order_date or "").strip() or None,
+            "expectedArrivalDate": str(item.get("expectedArrivalDate") or default_arrival_date or "").strip() or None,
+            "expectedConsumptionDays": days if days is not None else payload.get("expectedConsumptionDays"),
+            "status": row_status,
+            "requiresInspection": _inspection(item.get("requiresInspection"), default_inspection),
+            "notes": text(str(item.get("notes") if item.get("notes") is not None else default_notes), "notes", 1000, empty=True),
+        })
+    return rows
+
+
+def single_plan_body(payload: dict[str, Any]) -> dict[str, Any]:
+    """The exact request a single creation sends."""
+    warehouse = text(str(payload.get("warehouse") or ""), "warehouse", 100)
+    product_code = text(str(payload.get("productCode") or ""), "productCode", 100)
+    qty = payload.get("plannedQuantity")
+    if isinstance(qty, bool) or not isinstance(qty, int) or not 1 <= qty <= 10_000_000:
+        raise AiError("plannedQuantity 必须是 1–10,000,000 的整数", "invalid_request", 400)
+    status = str(payload.get("status") or "confirmed")
+    if status not in {"draft", "confirmed"}:
+        raise AiError("新建备货计划状态只能是 draft 或 confirmed", "invalid_request", 400)
+    body: dict[str, Any] = {
+        "key": f"{warehouse}\x1f{product_code}",
+        "plannedQuantity": qty,
+        "manual": True,
+        "acknowledgeStale": payload.get("acknowledgeStale") is True,
+        "status": status,
+        "requiresInspection": _inspection(payload.get("requiresInspection"), False),
+    }
+    for key in ("buyer", "operatorName", "department", "planType", "orderDate", "expectedArrivalDate", "expectedConsumptionDays", "notes"):
+        if payload.get(key) is not None and payload.get(key) != "":
+            body[key] = payload[key]
+    return body
+
+
 def execute_inventory_plan_action(
     payload: dict[str, Any],
     principal,
@@ -844,54 +925,12 @@ def execute_inventory_plan_action(
     sub_action = str(payload.get("subAction") or "").strip()
 
     if sub_action == "batch_create_plans":
-        raw_items = payload.get("items")
-        if not isinstance(raw_items, list) or not 1 <= len(raw_items) <= 200:
-            raise AiError("批量新建备货计划必须提供 1–200 条 items 明细", "invalid_request", 400)
-        default_warehouse = text(str(payload.get("warehouse") or ""), "warehouse", 100, empty=True)
-        default_buyer = text(str(payload.get("buyer") or ""), "buyer", 200, empty=True)
-        default_operator = text(str(payload.get("operatorName") or ""), "operatorName", 200, empty=True)
-        default_department = text(str(payload.get("department") or ""), "department", 200, empty=True)
-        default_plan_type = text(str(payload.get("planType") or "常规"), "planType", 100, empty=True)
-        default_order_date = str(payload.get("orderDate") or "").strip() or None
-        default_arrival_date = str(payload.get("expectedArrivalDate") or "").strip() or None
-        default_status = str(payload.get("status") or "confirmed").strip()
-        if default_status not in {"draft", "confirmed"}:
-            raise AiError("备货计划状态只能是 draft 或 confirmed", "invalid_request", 400)
-        default_inspection = bool(payload.get("requiresInspection", False))
-        default_notes = text(str(payload.get("notes") or ""), "notes", 1000, empty=True)
+        rows = batch_plan_rows(payload)
+        total_qty = sum(row["plannedQuantity"] for row in rows)
+        default_warehouse = str(payload.get("warehouse") or "").strip()
+        default_buyer = str(payload.get("buyer") or "").strip()
         # Stale stock stops the plan unless the user asked to go on with it.
         acknowledge_stale = payload.get("acknowledgeStale") is True
-
-        rows: list[dict[str, Any]] = []
-        total_qty = 0
-        for idx, item in enumerate(raw_items, start=1):
-            if not isinstance(item, dict):
-                raise AiError(f"第 {idx} 条备货明细格式无效", "invalid_request", 400)
-            code = text(str(item.get("productCode") or ""), f"items[{idx}].productCode", 100)
-            wh = text(str(item.get("warehouse") or default_warehouse), f"items[{idx}].warehouse", 100)
-            qty = item.get("plannedQuantity")
-            if isinstance(qty, bool) or not isinstance(qty, int) or not 1 <= qty <= 10_000_000:
-                raise AiError(f"第 {idx} 条（{code}）计划数量必须是 1–10,000,000 的整数", "invalid_request", 400)
-            row_status = str(item.get("status") or default_status).strip()
-            if row_status not in {"draft", "confirmed"}:
-                raise AiError(f"第 {idx} 条状态必须是 draft 或 confirmed", "invalid_request", 400)
-            row: dict[str, Any] = {
-                "productCode": code,
-                "warehouse": wh,
-                "plannedQuantity": qty,
-                "buyer": text(str(item.get("buyer") if item.get("buyer") is not None else default_buyer), "buyer", 200, empty=True),
-                "operatorName": text(str(item.get("operatorName") if item.get("operatorName") is not None else default_operator), "operatorName", 200, empty=True),
-                "department": text(str(item.get("department") if item.get("department") is not None else default_department), "department", 200, empty=True),
-                "planType": text(str(item.get("planType") if item.get("planType") is not None else default_plan_type), "planType", 100, empty=True),
-                "orderDate": str(item.get("orderDate") or default_order_date or "").strip() or None,
-                "expectedArrivalDate": str(item.get("expectedArrivalDate") or default_arrival_date or "").strip() or None,
-                "expectedConsumptionDays": item.get("expectedConsumptionDays"),
-                "status": row_status,
-                "requiresInspection": bool(item.get("requiresInspection", default_inspection)),
-                "notes": text(str(item.get("notes") if item.get("notes") is not None else default_notes), "notes", 1000, empty=True),
-            }
-            rows.append(row)
-            total_qty += qty
 
         file_sha = hashlib.sha256(canonical(rows).encode("utf-8")).hexdigest()
         res = _signed_request_json(
@@ -936,22 +975,7 @@ def execute_inventory_plan_action(
         }
 
     if sub_action == "create_single_plan":
-        warehouse = text(str(payload.get("warehouse") or ""), "warehouse", 100)
-        product_code = text(str(payload.get("productCode") or ""), "productCode", 100)
-        qty = payload.get("plannedQuantity")
-        if isinstance(qty, bool) or not isinstance(qty, int) or not 1 <= qty <= 10_000_000:
-            raise AiError("plannedQuantity 必须是 1–10,000,000 的整数", "invalid_request", 400)
-        body: dict[str, Any] = {
-            "key": f"{warehouse}\x1f{product_code}",
-            "plannedQuantity": qty,
-            "manual": True,
-            "acknowledgeStale": payload.get("acknowledgeStale") is True,
-            "status": str(payload.get("status") or "confirmed"),
-            "requiresInspection": bool(payload.get("requiresInspection", False)),
-        }
-        for key in ("buyer", "operatorName", "department", "planType", "orderDate", "expectedArrivalDate", "expectedConsumptionDays", "notes"):
-            if payload.get(key) is not None and payload.get(key) != "":
-                body[key] = payload[key]
+        body = single_plan_body(payload)
         res = _signed_request_json(
             "POST",
             _inventory_writer_base(),
