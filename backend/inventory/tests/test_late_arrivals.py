@@ -6,6 +6,7 @@ from unittest.mock import patch
 from django.test import TestCase
 from sales.auth import Principal
 
+from ai_assistant import schedule_monitor as monitor
 from inventory import arrivals, plan_evidence
 from inventory.models import (
     GuangdongMonitorItem,
@@ -120,6 +121,20 @@ class LateReminderTests(TestCase):
 
     def listed(self, days=7):
         return [item["planId"] for item in arrivals.late(self.at(-35 + days))["items"]]
+
+    def test_the_message_gives_the_real_reason_for_a_guess(self):
+        # 只有一条计划，库存先少 6 件又回来：不能让人去找另一条计划。
+        self.expect("A")
+        for offset, quantity in ((-40, 100), (-5, 94), (-1, 100)):
+            self.publish(offset, quantity)
+        self.ship(1, 1, code="OTHER")
+        arrivals.recalculate(flow.OPERATOR, start=True)
+        data = arrivals.late(self.at(-28))
+        self.assertEqual((data["items"][0]["uncertain"], data["items"][0]["doubtNote"]),
+                         (True, "推算，可能是盘点或归还"))
+        line = monitor.render_late(data, 2800).splitlines()[1]
+        self.assertIn("差 4（推算，可能是盘点或归还）；", line)
+        self.assertNotIn("另一条", line)
 
     def test_reminds_on_the_agreed_days_only(self):
         self.expect("A", buyer="张三")

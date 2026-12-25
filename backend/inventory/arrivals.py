@@ -11,6 +11,7 @@ from datetime import date, datetime, timedelta
 import hashlib
 import json
 import logging
+from pathlib import Path
 
 from django.db import transaction
 from django.db.models import Count, Max, Min, Q
@@ -610,12 +611,20 @@ def _override_payload(item: PlanArrivalOverride) -> dict[str, object]:
 
 
 DOUBT_ORDER = ("waiting", "rebound", "uncounted", "crosses")
+# 推算原因的说法，页面和钉钉晚到消息共用这一份。
+DOUBT_NOTES = json.loads(
+    (Path(__file__).resolve().parents[2] / "config" / "arrival-doubt-notes.json").read_text(encoding="utf-8"))
 
 
 def _doubts(rows: list[PlanArrivalAllocation]) -> list[str]:
     """这些分摊为什么是推算，按页面要先说的顺序。"""
     found = {name for row in rows for name in row.doubts.split(",")}
     return [name for name in DOUBT_ORDER if name in found]
+
+
+def _with_maybe(doubts: list[str], maybe: int) -> list[str]:
+    """可能还有货算给了别人时补上这一条原因。排第一的就是列表和消息里写的那个。"""
+    return ["waiting", *doubts] if maybe > 0 and "waiting" not in doubts else doubts
 
 
 def describe(plans: list[ReplenishmentPlanItem]) -> dict[str, dict[str, object]]:
@@ -872,8 +881,7 @@ def present(plans: list[ReplenishmentPlanItem]) -> dict[str, dict[str, object]]:
         due = baseline.due_date if baseline else None
         grace = baseline.grace_until if baseline else None
         progress, late_days = _progress(value, due, grace) if plan.status != "cancelled" else (None, None)
-        if maybe.get(plan.id, 0) > 0 and "waiting" not in value["doubts"]:
-            value["doubts"] = ["waiting", *value["doubts"]]
+        value["doubts"] = _with_maybe(value["doubts"], maybe.get(plan.id, 0))
         value.update({
             "uncertain": bool(value["doubts"]),
             "maybeMoreQuantity": maybe.get(plan.id, 0),
@@ -1011,6 +1019,7 @@ def late(day: date) -> dict[str, object]:
         days = (day - plan.expected_arrival_date).days
         if days in LATE_REMINDER_DAYS or days == LATE_LAST_DAY:
             value = values[plan.id]
+            doubts = _with_maybe(value["doubts"], maybe.get(plan.id, 0))
             due.append({
                 "planId": plan.id,
                 "productCode": plan.product_code,
@@ -1022,7 +1031,8 @@ def late(day: date) -> dict[str, object]:
                 "daysLate": days,
                 "lastReminder": days == LATE_LAST_DAY,
                 "buyer": plan.buyer.strip(),
-                "uncertain": bool(value["doubts"]) or maybe.get(plan.id, 0) > 0,
+                "uncertain": bool(doubts),
+                "doubtNote": DOUBT_NOTES[doubts[0]] if doubts else "",
                 "coveredThrough": _known_through(value).isoformat(),
             })
     due.sort(key=lambda item: (-item["daysLate"], item["productCode"], item["planId"]))

@@ -15,7 +15,7 @@ def item(number=1, **values):
     return {"planId": f"p{number}", "productCode": f"PJ-{number:03d}", "productName": "滤芯",
             "plannedQuantity": 500, "receivedQuantity": 151, "outstandingQuantity": 349,
             "expectedArrivalDate": "2026-12-20", "daysLate": 3, "lastReminder": False, "buyer": "张三",
-            "uncertain": False, "coveredThrough": "2026-12-22", **values}
+            "uncertain": False, "doubtNote": "", "coveredThrough": "2026-12-22", **values}
 
 
 def late(*items, total=None, due=None):
@@ -27,7 +27,7 @@ class LateSectionTests(SimpleTestCase):
     def test_the_message_reads_like_the_agreed_sample(self):
         second = item(2, productCode="ZG-XX-01", productName="切肉机", plannedQuantity=40, receivedQuantity=0,
                       outstandingQuantity=40, expectedArrivalDate="2026-12-16", daysLate=7, buyer="",
-                      uncertain=True)
+                      uncertain=True, doubtNote="推算，可能属于另一条计划")
         self.assertEqual(monitor.render_late(late(item(), second, total=5), 2800), "\n".join([
             "晚到计划：共 5 条没到齐，今天列 2 条",
             "1. PJ-001 滤芯：订 500，已到 151，差 349；应到 12-20，晚 3 天；采购 张三",

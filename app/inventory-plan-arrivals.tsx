@@ -2,6 +2,7 @@
 
 import { type FormEvent, useCallback, useEffect, useRef, useState } from "react";
 
+import DOUBT_NOTE_TEXT from "@/config/arrival-doubt-notes.json";
 import { ApiError } from "@/lib/http/api-error";
 import { requestJson } from "@/lib/http/api-client";
 import type {
@@ -36,12 +37,8 @@ const fieldLabel: Record<string, string> = {
   suggestedQuantity: "建议数量", coverageDaysTenths: "预计消耗周期(0.1天)", reason: "备货原因", notes: "备注",
 };
 
-const DOUBT_NOTE: Record<PlanArrivalDoubt, string> = {
-  waiting: "推算，可能属于另一条计划",
-  rebound: "推算，可能是盘点或归还",
-  uncounted: "推算，可能属于已完成的那条",
-  crosses: "推算，分不清是哪天到的",
-};
+// 和钉钉晚到消息用同一份说法。
+const DOUBT_NOTE: Record<PlanArrivalDoubt, string> = DOUBT_NOTE_TEXT;
 
 const monthDay = (value: string | null | undefined) => (value ? value.slice(5, 10) : "");
 const dayBefore = (value: string) => new Date(Date.parse(`${value}T00:00:00Z`) - 86_400_000).toISOString().slice(0, 10);

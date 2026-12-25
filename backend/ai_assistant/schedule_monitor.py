@@ -364,7 +364,7 @@ def _late_line(number, item):
     line = (f"{number}. {item['productCode']} {item['productName']}：订 {item['plannedQuantity']}，"
             f"已到 {item['receivedQuantity']}，差 {item['outstandingQuantity']}")
     if item["uncertain"]:
-        line += "（推算，可能属于另一条计划）"
+        line += f"（{item['doubtNote']}）"
     line += f"；应到 {day(item['expectedArrivalDate'])}，晚 {item['daysLate']} 天；"
     line += f"采购 {item['buyer']}" if item["buyer"] else "采购没有记录"
     if item["lastReminder"]:
