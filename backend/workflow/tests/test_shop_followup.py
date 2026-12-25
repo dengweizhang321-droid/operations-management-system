@@ -261,6 +261,41 @@ class FlowTests(TestCase):
         self.run_check(start + timedelta(days=2), available=40)
         self.assertEqual(ShopFollowupIssue.objects.get().status, "recovered")
 
+    def stock_check(self, day, hour=13, **item):
+        source = make_facts(day)
+        source["inventory"]["items"][0].update(item)
+        run_id = f"run-{uuid4()}"
+        result = service.check(run_id, datetime(day.year, day.month, day.day, hour, tzinfo=service.SHANGHAI), [],
+                               {STORE: source})
+        service.settle(run_id)
+        return result
+
+    def test_unjudgeable_stock_neither_recovers_nor_counts_as_checked(self):
+        start = date(2026, 8, 20)
+        self.stock_check(start, autoRisk="urgent")
+        unknown = {"autoRisk": "unknown", "leadDays": None, "outbound30dQuantity": 30}
+        for offset in (1, 2, 3):
+            self.stock_check(start + timedelta(days=offset), **unknown)
+        self.assertEqual(ShopFollowupIssue.objects.get().status, "open")
+
+        day = start + timedelta(days=4)
+        noon = self.stock_check(day, availableQuantity=None)
+        self.assertEqual((noon["noticeCount"], noon["stores"][0]["complete"]), (0, False))
+        evening = self.stock_check(day, hour=18, availableQuantity=None)
+        self.assertIn("缺货：1 个货品判断不了：A", evening["text"])
+        self.assertNotIn("缺货已查", evening["text"])
+        self.assertNotIn("、缺货", evening["text"])
+        row = ShopFollowupCheck.objects.get(run_date=day)
+        self.assertEqual((row.complete, row.result["stock_out"]["coverage"]["matchedSkuCount"]), (False, 1))
+
+    def test_unjudgeable_stock_is_judged_again_later_and_zero_sales_is_normal(self):
+        day = date(2026, 8, 20)
+        self.stock_check(day, autoRisk="unknown", outbound30dQuantity=None)
+        self.stock_check(day, hour=18, autoRisk="urgent")
+        self.assertEqual(ShopFollowupIssue.objects.get().object_key, "A")
+        self.assertEqual(rules.stock_verdict(
+            {"availableQuantity": 3, "autoRisk": "unknown", "leadDays": 90, "outbound30dQuantity": 0}), "normal")
+
     def test_missing_data_is_only_announced_by_the_evening_run(self):
         start = date(2026, 8, 20)
         _run, noon = self.run_check(start, stock_date=start - timedelta(days=1))

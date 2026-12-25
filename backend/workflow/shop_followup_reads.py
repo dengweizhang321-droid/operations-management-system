@@ -25,7 +25,7 @@ REQUEST_SECONDS = 30
 TOTAL_SECONDS = 100
 INVENTORY_FIELDS = (
     "productCode", "productName", "availableQuantity", "turnoverDays", "leadDays", "autoRisk", "riskOverride",
-    "replenishmentPlanStatus", "replenishmentQuantity", "latestReplenishmentOrderDate",
+    "replenishmentPlanStatus", "replenishmentQuantity", "latestReplenishmentOrderDate", "outbound30dQuantity",
 )
 
 

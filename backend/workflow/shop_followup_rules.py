@@ -147,10 +147,22 @@ def stock_verdict(item: dict) -> str:
         return "unknown"
     if available <= 0:
         return "no_stock"
+    # 库存模块缺生产周期或销量时给 unknown，判不了就不能当正常；销量确实是 0 的仍算正常。
+    if (not item.get("riskOverride") and item.get("autoRisk") == "unknown"
+            and (item.get("leadDays") is None or item.get("outbound30dQuantity") is None)):
+        return "unknown"
     # 不看 risk / statusTag：备货跟进会把它们改成健康。
     if (item.get("riskOverride") or item.get("autoRisk")) == "urgent":
         return "planned" if has_open_plan(item) else "urgent"
     return "normal"
+
+
+def unknown_codes(stock: dict) -> list[str]:
+    return sorted(code for code, product in (stock.get("products") or {}).items() if product["verdict"] == "unknown")
+
+
+def unknown_text(codes: list[str]) -> str:
+    return f"{len(codes)} 个货品判断不了：{'、'.join(codes[:10])}" + (" 等" if len(codes) > 10 else "")
 
 
 def stock_window(facts: dict, check_date: date, data_date: date, tracked: set[str]) -> dict:
@@ -203,12 +215,14 @@ def stock_window(facts: dict, check_date: date, data_date: date, tracked: set[st
             "amount30Cents": sum(sku["amount30Cents"] for sku in skus),
             "skuIds": [sku["skuId"] for sku in skus][:10],
         }
-    matched_skus = [sku for code, skus in sold.items() if code in watched for sku in skus]
+    # 判断不了的货品不算覆盖到了。
+    judged = {code for code in set(sold) & set(watched) if products[code]["verdict"] != "unknown"}
+    matched_skus = [sku for code in judged for sku in sold[code]]
     matched = sum(sku["amount30Cents"] for sku in matched_skus)
     return {
         "state": "done", "dataDate": snapshot, "missing": [], "products": products,
         "coverage": {"bp": matched * 10_000 // total if total else 0, "skuCount": len(netshop["skus"]),
-                     "matchedCodes": len(set(sold) & set(watched)), "matchedSkuCount": len(matched_skus),
+                     "matchedCodes": len(judged), "matchedSkuCount": len(matched_skus),
                      "days": len(covered)},
         "version": inventory.get("version"), "sourceSnapshot": inventory.get("sourceSnapshot"),
     }

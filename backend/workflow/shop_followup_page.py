@@ -75,13 +75,18 @@ def _stock_row(stock: dict, calendar_day: bool) -> tuple[str, dict]:
     if counts["urgent"]:
         found.append(f"紧急且没备货计划 {counts['urgent']} 个")
     problem = bool(found)
+    unknown = rules.unknown_codes(stock)
+    if unknown:
+        found.append(rules.unknown_text(unknown))
     if counts["planned"]:
         found.append(f"另有 {counts['planned']} 个已有备货计划，不提醒")
     if not problem:
-        found.insert(0, "清单内没有要处理的")
+        found.insert(0, "能判断的里面没有要处理的" if unknown else "清单内没有要处理的")
     if calendar_day and not problem:
         found.append("缺货不受日期表影响")
-    return f"{line}。{'；'.join(found)}", _tag("有问题", "danger") if problem else _tag("正常", "success")
+    tag = (_tag("有问题", "danger") if problem else
+           _tag("缺数", "warning") if unknown else _tag("正常", "success"))
+    return f"{line}。{'；'.join(found)}", tag
 
 
 def today_view(run_date: date, data_date: date, checked_at: datetime, result: dict, open_kinds: set,

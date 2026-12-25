@@ -195,7 +195,8 @@ def _evaluate_shop(shop: dict, facts: dict, config: dict, check_date: date) -> t
                         _sales_evidence(kind, today, facts, config, data_date, earlier_prices))
         result[kind] = _sales_summary(today, blocked[kind])
 
-    if (result.get("stock_out") or {}).get("state") != "done":
+    earlier = result.get("stock_out") or {}
+    if earlier.get("state") != "done" or rules.unknown_codes(earlier):  # 有判断不了的货品时，后一次再查。
         inventory = facts.get("inventory") or {}
         snapshot = (inventory.get("sync") or {}).get("inventoryAsOf")
         tracked = {key for kind, key in active if kind == "stock_out"}
@@ -210,14 +211,16 @@ def _evaluate_shop(shop: dict, facts: dict, config: dict, check_date: date) -> t
                 elif product["verdict"] in ("no_stock", "urgent"):
                     _open_issue(shop, "stock_out", code, product["name"], check_date, current_date,
                                 {**product, "dataDate": snapshot})
-        stock["checkedAt"] = timezone.now().isoformat()
-        result["stock_out"] = stock
+        if stock["state"] == "done" or earlier.get("state") != "done":
+            stock["checkedAt"] = timezone.now().isoformat()
+            result["stock_out"] = stock
 
     prices = rules.top_prices(facts, config["rules"]["topSkuCount"])
     if prices:
         result["prices"] = prices
     result["calendarWarnings"] = skips["warnings"]
-    complete = all((result[kind]).get("state") in ("done", "not_comparable") for kind in KIND_LABELS)
+    complete = (all(result[kind].get("state") in ("done", "not_comparable") for kind in KIND_LABELS)
+                and not rules.unknown_codes(result["stock_out"]))
     if row:
         row.attempts += 1
         row.data_date, row.complete, row.result, row.checked_at = data_date, complete, result, timezone.now()
@@ -311,10 +314,13 @@ def _candidates(shop: dict, result: dict, met: set, config: dict, check_date: da
 
     missing = {KIND_LABELS[kind]: result[kind]["missing"] for kind in KIND_LABELS
                if result[kind].get("state") == "missing"}
+    unknown = rules.unknown_codes(result["stock_out"])
+    if unknown:
+        missing[KIND_LABELS["stock_out"]] = [rules.unknown_text(unknown)]
     if result["calendarWarnings"]:
         missing["日期表"] = result["calendarWarnings"]
     if final and missing:
-        checked = [label for kind, label in KIND_LABELS.items() if result[kind].get("state") != "missing"]
+        checked = [label for label in KIND_LABELS.values() if label not in missing]
         add("other", "missing", f"missing:{store_key}:{check_date.isoformat()}", None,
             lines=text.missing_block(missing, checked, len(due["first"])))
     return [*due["first"], *due["other"]]
@@ -474,7 +480,8 @@ def check(run_id: str, scheduled: datetime, deliveries: list, sources: dict) -> 
             stores.append({"storeKey": shop["storeKey"], "complete": False, "failed": True})
             continue
         stores.append({"storeKey": shop["storeKey"],
-                       "complete": all(result[kind].get("state") != "missing" for kind in KIND_LABELS)})
+                       "complete": all(result[kind].get("state") != "missing" for kind in KIND_LABELS)
+                       and not rules.unknown_codes(result["stock_out"])})
         if not candidates:
             continue
         shop_narration, shop_fallback = _narration(chosen)
