@@ -18,7 +18,7 @@ export type FollowupIssue = {
 };
 
 export type FollowupOverview = {
-  stores: Array<{ storeKey: string; shopName: string }>;
+  stores: Array<{ storeKey: string; shopName: string; openCount: number }>;
   storeKey: string;
   today: null | {
     isToday: boolean; checkDate: string; checkedAtText: string; footer: string;
@@ -28,6 +28,9 @@ export type FollowupOverview = {
   openCount: number;
   pagination: { page: number; pageSize: number; total: number; truncated: boolean };
   feedbackStats: { useful: number; useless: number; unmarked: number };
+  allStoresStats: null | {
+    shops: number; useful: number; useless: number; unmarked: number; allTime: { useful: number; useless: number };
+  };
   warnings: string[];
 };
 
@@ -145,6 +148,7 @@ export default function ShopFollowupView({ currentUser }: { currentUser: Current
 
   const switchList = (next: ListView) => { setView(next); setPage(1); setExpanded(""); };
   const stats = shown?.feedbackStats;
+  const all = shown?.allStoresStats;
   const whenText = !shown ? (loading ? "正在读取…" : "")
     : !today ? ""
       : today.isToday ? today.checkedAtText : `今天还没检查，13:00 开始。上次检查：${today.checkDate}`;
@@ -154,7 +158,7 @@ export default function ShopFollowupView({ currentUser }: { currentUser: Current
       <label>店铺{" "}
         <select value={storeKey || data?.storeKey || ""} disabled={!data}
           onChange={(event) => { setStoreKey(event.target.value); setPage(1); setExpanded(""); }}>
-          {data?.stores.map((store) => <option key={store.storeKey} value={store.storeKey}>{store.shopName}</option>)}
+          {data?.stores.map((store) => <option key={store.storeKey} value={store.storeKey}>{store.shopName}（没结案 {store.openCount}）</option>)}
         </select>
       </label>
       <span role="status">{whenText}</span>
@@ -270,6 +274,7 @@ export default function ShopFollowupView({ currentUser }: { currentUser: Current
           </table>
         </div>
         {stats && <div className="followup-foot">近 14 天标了 {stats.useful + stats.useless} 条，有用 {stats.useful} 条；还有 {stats.unmarked} 条没标（不算有用）。</div>}
+        {all && <div className="followup-foot">{all.shops} 家合计：近 14 天标了 {all.useful + all.useless} 条，有用 {all.useful} 条，还有 {all.unmarked} 条没标；开始至今标了 {all.allTime.useful + all.allTime.useless} 条，有用 {all.allTime.useful} 条。</div>}
         {current && current.pagination.total > current.pagination.pageSize && (
           <div className="followup-foot followup-pages">
             <span>共 {current.pagination.total} 条，第 {current.pagination.page} 页</span>

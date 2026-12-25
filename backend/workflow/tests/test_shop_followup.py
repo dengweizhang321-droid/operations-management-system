@@ -689,6 +689,18 @@ class FourShopTests(TestCase):
                 self.assertIn("检查程序出错", page["rows"][0]["text"], label)
                 self.assertFalse(ShopFollowupIssue.objects.filter(store_key=bad).exists(), label)
 
+    def test_counts_add_up_across_shops(self):
+        codes = {key: [f"ZG-SHOP{n}"] for n, key in enumerate(SHOPS)}
+        self.run_four(four_shops(self.DAY, codes))
+        first, second, *_rest = ShopFollowupIssue.objects.order_by("store_key")
+        service.feedback(first.id, first.version, "useful", "ops")
+        service.feedback(second.id, second.version, "useless", "ops")
+        page = service.overview(first.store_key, "open", 1, 20)
+        self.assertEqual({store["openCount"] for store in page["stores"]}, {1})
+        self.assertEqual(page["allStoresStats"], {
+            "shops": 4, "useful": 1, "useless": 1, "unmarked": 2, "allTime": {"useful": 1, "useless": 1}})
+        self.assertEqual(page["feedbackStats"], {"useful": 1, "useless": 0, "unmarked": 0})
+
     def test_the_same_gap_in_every_shop_is_one_line(self):
         sources = four_shops(self.DAY, {})
         for facts in sources.values():

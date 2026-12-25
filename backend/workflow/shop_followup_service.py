@@ -692,13 +692,17 @@ def serialize(issue: ShopFollowupIssue, notice_status: str | None = None) -> dic
 
 def overview(store_key: str, view: str, page: int, page_size: int) -> dict:
     config = shop_followup_config.load()
-    stores = [{"storeKey": shop["storeKey"], "shopName": shop["shopName"]} for shop in config["shops"]]
+    keys = [shop["storeKey"] for shop in config["shops"]]
+    still_open = Q(status="open") | Q(suppressing=True)
+    every = ShopFollowupIssue.objects.filter(store_key__in=keys)
+    open_counts = dict(every.filter(still_open).values_list("store_key").annotate(total=Count("id")))
+    stores = [{"storeKey": shop["storeKey"], "shopName": shop["shopName"],
+               "openCount": open_counts.get(shop["storeKey"], 0)} for shop in config["shops"]]
     store_key = store_key or (stores[0]["storeKey"] if stores else "")
     check_row = ShopFollowupCheck.objects.filter(store_key=store_key).order_by("-run_date").first()
     since = timezone.now() - timedelta(days=14)
     today = timezone.localdate()
     scoped = ShopFollowupIssue.objects.filter(store_key=store_key)
-    still_open = Q(status="open") | Q(suppressing=True)
     active = scoped.filter(still_open)
     queryset = active if view == "open" else scoped.exclude(still_open).filter(closed_at__gte=since)
     total = queryset.count()
@@ -706,8 +710,16 @@ def overview(store_key: str, view: str, page: int, page_size: int) -> dict:
     latest_first = {}
     for notice in ShopFollowupNotice.objects.filter(issue__in=issues, purpose="first").order_by("attempt"):
         latest_first[notice.issue_id] = notice.status
-    recent = scoped.filter(still_open | Q(closed_at__gte=since))
-    marks = dict(recent.exclude(feedback="").values_list("feedback").annotate(total=Count("id")))
+    recently = still_open | Q(closed_at__gte=since)
+
+    def marks(issues) -> dict:
+        counted = dict(issues.exclude(feedback="").values_list("feedback").annotate(total=Count("id")))
+        return {"useful": counted.get("useful", 0), "useless": counted.get("useless", 0)}
+
+    def stats(issues) -> dict:
+        recent = issues.filter(recently)
+        return {**marks(recent), "unmarked": recent.filter(feedback="").count()}
+
     warnings = shop_followup_config.calendar_skips(config["calendar"], today)["warnings"]
     return {
         "stores": stores, "storeKey": store_key,
@@ -719,8 +731,9 @@ def overview(store_key: str, view: str, page: int, page_size: int) -> dict:
         "openCount": active.count(),
         "pagination": {"page": page, "pageSize": page_size, "total": total,
                        "truncated": page * page_size < total},
-        "feedbackStats": {"useful": marks.get("useful", 0), "useless": marks.get("useless", 0),
-                          "unmarked": recent.filter(feedback="").count()},
+        "feedbackStats": stats(scoped),
+        # 试跑可能超过 14 天，合计另给“开始至今”标过的条数。
+        "allStoresStats": None if len(keys) < 2 else {"shops": len(keys), **stats(every), "allTime": marks(every)},
         # 日期表缺年份时的页面文字。
         "warnings": [value.replace("日期表缺少 ", "日期表还没填 ").replace(" 年春节日期", " 年春节")
                      for value in warnings],
