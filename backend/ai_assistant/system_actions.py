@@ -28,6 +28,7 @@ from django.conf import settings
 from django.utils import timezone
 
 from . import configuration, knowledge_rag, models as m, space
+from .action_outcomes import is_unknown, mark_unknown
 from .policy import AiError, canonical, current_principal, identifier, text, uid
 
 logger = logging.getLogger(__name__)
@@ -152,16 +153,27 @@ def _signed_post_json(
             raw = resp.read(16 * 1024 * 1024).decode("utf-8")
             parsed = json.loads(raw) if raw else {}
             if not isinstance(parsed, dict):
-                raise AiError(f"{service_label}返回了非对象响应", error_code, 502)
+                raise mark_unknown(AiError(f"{service_label}返回了非对象响应", error_code, 502))
             return parsed
     except AiError:
         raise
     except urllib.error.HTTPError as err:
         detail = err.read(2048).decode("utf-8", errors="replace")[:300]
         status = 502 if err.code >= 500 else err.code
-        raise AiError(f"{service_label}调用失败（HTTP {err.code}）：{detail}", error_code, status) from err
+        error = AiError(f"{service_label}调用失败（HTTP {err.code}）：{detail}", error_code, status)
+        raise (mark_unknown(error) if err.code >= 500 else error) from err
     except Exception as err:
-        raise AiError(f"无法连接本机{service_label}：{err}", f"{error_code}_unavailable", 503) from err
+        raise _no_reply(err, service_label, error_code, write=True) from err
+
+
+def _no_reply(err: Exception, service_label: str, error_code: str, *, write: bool) -> AiError:
+    """A write that got no reply may still have run; only a refused connection proves it did not."""
+    code = f"{error_code}_unavailable"
+    if isinstance(err, urllib.error.URLError) and isinstance(err.reason, ConnectionRefusedError):
+        return AiError(f"无法连接本机{service_label}（请求未发出）：{err}", code, 503)
+    if not write:
+        return AiError(f"无法连接本机{service_label}：{err}", code, 503)
+    return mark_unknown(AiError(f"本机{service_label}没有正常回应：{err}", code, 503))
 
 
 def _signed_internal_headers(method: str, path: str, query: str, body_bytes: bytes, principal, request_id: str | None = None) -> dict[str, str]:
@@ -316,9 +328,10 @@ def trigger_autoimport(payload: dict[str, Any], principal) -> dict[str, Any]:
         return {"ok": True, "logicalRunId": logical_run_id, "ruleKey": rule_key or None, "requeueResult": reply}
     except urllib.error.HTTPError as err:
         detail = err.read(2048).decode("utf-8", errors="replace")[:300]
-        raise AiError(f"重新排队自动导入任务失败（HTTP {err.code}）：{detail}", "autoimport_trigger_failed", 502) from err
+        error = AiError(f"重新排队自动导入任务失败（HTTP {err.code}）：{detail}", "autoimport_trigger_failed", 502)
+        raise (mark_unknown(error) if err.code >= 500 else error) from err
     except Exception as err:
-        raise AiError(f"无法连接本机 workflow 写入服务：{err}", "autoimport_trigger_unavailable", 503) from err
+        raise _no_reply(err, "workflow 写入服务", "autoimport_trigger", write=True) from err
 
 
 def run_space_image_generation(payload: dict[str, Any], principal) -> dict[str, Any]:
@@ -686,7 +699,7 @@ def dispatch_confirmed_domain_action(
             body,
             principal,
             request_id=req_id,
-            timeout=45,
+            timeout=120,
             error_code="inventory_dispatch_failed",
             service_label="库存写入服务",
         )
@@ -738,6 +751,7 @@ def _signed_request_json(
     error_code: str = "domain_action_failed",
     service_label: str = "领域服务",
 ) -> dict[str, Any]:
+    writes = method.upper() != "GET"
     body_bytes = canonical(payload).encode("utf-8") if payload is not None else b""
     headers = _signed_internal_headers(method, path, query, body_bytes, principal, request_id=request_id)
     full_url = f"{base_url}{path}?{query}" if query else f"{base_url}{path}"
@@ -752,7 +766,8 @@ def _signed_request_json(
             raw = resp.read(4 * 1024 * 1024).decode("utf-8")
             parsed = json.loads(raw) if raw else {}
             if not isinstance(parsed, dict):
-                raise AiError(f"{service_label}返回了非对象响应", error_code, 502)
+                error = AiError(f"{service_label}返回了非对象响应", error_code, 502)
+                raise mark_unknown(error) if writes else error
             return parsed
     except AiError:
         raise
@@ -766,15 +781,37 @@ def _signed_request_json(
         except ValueError:
             pass
         status = 502 if err.code >= 500 else err.code
-        raise AiError(f"{service_label}调用失败（HTTP {err.code}）：{detail}", error_code, status) from err
+        error = AiError(f"{service_label}调用失败（HTTP {err.code}）：{detail}", error_code, status)
+        raise (mark_unknown(error) if writes and err.code >= 500 else error) from err
     except Exception as err:
-        raise AiError(f"无法连接本机{service_label}：{err}", f"{error_code}_unavailable", 503) from err
+        raise _no_reply(err, service_label, error_code, write=writes) from err
 
 
 def _sub_request_id(base_req_id: str | None, suffix: str) -> str:
     if base_req_id:
         return f"{base_req_id}:{suffix}"[:120]
     return uid("ai-fa")
+
+
+def _each_plan(plan_ids: list[str], call) -> list[dict[str, Any]]:
+    """Run one write per plan and return the refusals; raises when nothing can be claimed."""
+    failures: list[dict[str, Any]] = []
+    refused: AiError | None = None
+    for index, plan_id in enumerate(plan_ids):
+        try:
+            call(index, plan_id)
+        except AiError as error:
+            if is_unknown(error):
+                done = index - len(failures)
+                raise mark_unknown(AiError(
+                    f"第 {index + 1}/{len(plan_ids)} 条结果不确定（此前成功 {done} 条，其后未执行）：{error}",
+                    error.code, error.status,
+                )) from error
+            refused = error
+            failures.append({"planId": plan_id, "ok": False, "error": str(error)})
+    if refused is not None and len(failures) == len(plan_ids):
+        raise refused
+    return failures
 
 
 def execute_inventory_plan_action(
@@ -847,7 +884,7 @@ def execute_inventory_plan_action(
             principal,
             payload={"rows": rows, "acknowledgeStale": acknowledge_stale, "fileSha256": file_sha},
             request_id=_sub_request_id(request_id, "inv-batch"),
-            timeout=25,
+            timeout=60,
             error_code="inventory_plan_batch_failed",
             service_label="库存写入服务",
         )
@@ -929,7 +966,8 @@ def execute_inventory_plan_action(
         else:
             raise AiError("请提供 planId 或 1–50 个 planIds", "invalid_request", 400)
         updated: list[dict[str, Any]] = []
-        for idx, pid in enumerate(plan_ids):
+
+        def patch_plan(idx: int, pid: str) -> None:
             patch_body: dict[str, Any] = {"id": pid, "status": status}
             if payload.get("plannedQuantity") is not None and len(plan_ids) == 1:
                 patch_body["plannedQuantity"] = payload["plannedQuantity"]
@@ -945,12 +983,15 @@ def execute_inventory_plan_action(
             )
             if isinstance(res.get("item"), dict):
                 updated.append(res["item"])
+
+        failures = _each_plan(plan_ids, patch_plan)
         return {
-            "ok": True,
+            "ok": not failures,
             "subAction": sub_action,
             "updatedCount": len(updated),
             "status": status,
             "planIds": [str(it.get("id")) for it in updated if it.get("id")],
+            "failures": failures,
             "objectUrl": "/?module=inventory&view=plan",
         }
 
@@ -962,8 +1003,9 @@ def execute_inventory_plan_action(
             plan_ids = [text(str(x), "planId", 128) for x in payload["planIds"]]
         else:
             raise AiError("同步钉钉备货计划请提供 planId 或 1–20 个 planIds", "invalid_request", 400)
-        results = []
-        for idx, pid in enumerate(plan_ids):
+        results: list[dict[str, Any]] = []
+
+        def sync_plan(idx: int, pid: str) -> None:
             res = _signed_request_json(
                 "POST",
                 _inventory_writer_base(),
@@ -971,11 +1013,20 @@ def execute_inventory_plan_action(
                 principal,
                 payload={"id": pid},
                 request_id=_sub_request_id(request_id, f"inv-dt-{idx}"),
+                timeout=120,
                 error_code="inventory_dingtalk_sync_failed",
                 service_label="库存写入服务",
             )
             results.append({"planId": pid, "result": res})
-        return {"ok": True, "subAction": sub_action, "syncedCount": len(results), "results": results}
+
+        failures = _each_plan(plan_ids, sync_plan)
+        return {
+            "ok": not failures,
+            "subAction": sub_action,
+            "syncedCount": len(results),
+            "results": results,
+            "failures": failures,
+        }
 
     if sub_action == "notify_replenishment_group":
         raw_ids = payload.get("planIds")
@@ -1004,6 +1055,7 @@ def execute_inventory_plan_action(
             principal,
             payload={"action": "send", "planIds": plan_ids, "targetGroupName": group_name, "robotName": robot_name, "previewToken": token},
             request_id=_sub_request_id(request_id, "inv-grp-send"),
+            timeout=120,
             error_code="inventory_group_send_failed",
             service_label="库存写入服务",
         )

@@ -20,9 +20,10 @@ from datetime import timedelta
 import json
 from typing import Any
 
+from django.db.models import Q
 from django.utils import timezone
 
-from . import action_drafts, dws_bridge, pi_service as service
+from . import action_drafts, action_outcomes, dws_bridge, pi_service as service
 from .chat import audit
 from .pi_models import PiOperation, PiSession, PiWorkspace
 from .policy import AiError, canonical, choice, current_principal, digest, mutation, text, uid
@@ -352,6 +353,31 @@ def run_command(name: str, args: dict[str, Any], operation: PiOperation, princip
                 "message": f"本轮已自动执行过相同动作「{rec['title']}」（幂等防重命中，未重复写入）。",
             }
         now = timezone.now()
+        # The same write still running, or with an unknown result, is never started again.
+        unfinished = (
+            AiConfirmedActionDraft.objects.filter(
+                Q(status="confirmed") | Q(status="failed", receipt_json__contains='"outcome":"unknown"'),
+                owner_email=owner_email,
+                action_kind=action_kind,
+                payload_digest=payload_digest,
+                created_at__gte=now - timedelta(minutes=action_drafts.DRAFT_TTL_MINUTES),
+            )
+            .order_by("-created_at")
+            .first()
+        )
+        if unfinished is not None:
+            return {
+                "ok": False,
+                "mode": "full_auto",
+                "autoExecuted": False,
+                "draftId": unfinished.id,
+                "actionKind": action_kind,
+                "error": {
+                    "code": action_outcomes.RESULT_UNKNOWN_CODE,
+                    "message": unfinished.error_message
+                    or "相同动作正在执行或结果还不确定，没有重复执行；请先到系统里核对。",
+                },
+            }
         confirm_code = action_drafts._generate_confirm_code(owner_email)
         row = AiConfirmedActionDraft.objects.create(
             id=uid("ai-act-draft"),
@@ -382,14 +408,12 @@ def run_command(name: str, args: dict[str, Any], operation: PiOperation, princip
             principal,
             draft_id=draft_id,
         )
-    except AiError as err:
+    except Exception as error:
+        failure = action_outcomes.record_failure(
+            AiConfirmedActionDraft.objects.get(id=draft_id), error, extra={"operationId": operation.id},
+        )
         elapsed_ms = int((timezone.now() - started).total_seconds() * 1000)
         with mutation(principal):
-            AiConfirmedActionDraft.objects.filter(id=draft_id).update(
-                status="failed",
-                error_message=str(err)[:500],
-                updated_at=timezone.now(),
-            )
             audit(
                 principal,
                 operation.id,
@@ -397,7 +421,7 @@ def run_command(name: str, args: dict[str, Any], operation: PiOperation, princip
                 "failed",
                 arguments={"actionKind": action_kind, "subAction": clean_payload.get("subAction"), "mode": "full_auto"},
                 provider_call_id=request_id,
-                error_code=err.code,
+                error_code=failure.code,
                 duration=elapsed_ms,
                 surface="pi_business",
             )
@@ -407,7 +431,7 @@ def run_command(name: str, args: dict[str, Any], operation: PiOperation, princip
             "autoExecuted": False,
             "draftId": draft_id,
             "actionKind": action_kind,
-            "error": {"code": err.code, "message": str(err)},
+            "error": {"code": failure.code, "message": str(failure)},
         }
 
     # Phase 3 (inside mutation) — commit receipt, audit & live chat receipt event

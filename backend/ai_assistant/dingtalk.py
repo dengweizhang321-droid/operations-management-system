@@ -342,7 +342,7 @@ def _handle_confirm_shortcut(
 
     conv_type = str(getattr(session, "conversation_type", "") or "")
     conv_id = str(getattr(session, "external_conversation_id", "") or "")
-    from . import action_drafts
+    from . import action_drafts, action_outcomes
     if m_confirm:
         code = m_confirm.group(1).upper()
         try:
@@ -393,7 +393,10 @@ def _handle_confirm_shortcut(
                         "fileName": stored["fileName"],
                         "kind": stored["kind"],
                     })
-            status_note = "（已执行过，幂等返回原回执）" if res.get("replayed") else ""
+            if res.get("reconciled"):
+                status_note = "（查到了上次执行的实际结果，本次没有重做）"
+            else:
+                status_note = "（已执行过，幂等返回原回执）" if res.get("replayed") else ""
             attach_note = (
                 f"\n已随消息附上生成文件：{', '.join(d['fileName'] for d in deliveries)}。"
                 if deliveries
@@ -403,8 +406,11 @@ def _handle_confirm_shortcut(
                 f"已确认并执行【{item['title']}】（确认码 {code}）{status_note}。\n"
                 f"动作类型：{item['actionKind']}；执行状态：{item['status']}；确认人：{principal.email}。{attach_note}"
             )
-            return reply, deliveries
+            summary = action_outcomes.result_summary(item.get("receipt"))
+            return (f"{reply}\n{summary}" if summary else reply), deliveries
         except AiError as err:
+            if action_outcomes.is_unknown(err):
+                return f"确认码 {code}：{err}", []
             return f"确认码 {code} 执行未完成：{err}", []
 
     code = m_cancel.group(1).upper()

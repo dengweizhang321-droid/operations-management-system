@@ -25,6 +25,7 @@ from typing import Any
 
 from django.utils import timezone
 
+from . import action_outcomes
 from . import dingtalk, dingtalk_settings, dingtalk_transport, dws_bridge, file_generator, system_actions
 from .policy import (
     AiError,
@@ -793,6 +794,10 @@ def confirm_and_execute(
         raise AiError("网页操作只能在网页的确认卡上确认", "access_denied", 403)
     if row.status == "executed":
         return {"item": draft_record(row), "replayed": True}
+    if action_outcomes.needs_reconciliation(row):
+        # Only asks what the first run did; raises while that is still not known.
+        action_outcomes.reconcile(row, principal)
+        return {"item": draft_record(row), "replayed": True, "reconciled": True}
     if row.status != "draft":
         raise AiError(f"当前状态 {row.status} 不允许再次确认执行", "conflict", 409)
     now = timezone.now()
@@ -805,10 +810,11 @@ def confirm_and_execute(
     if digest({"actionKind": row.action_kind, "title": row.title, "payload": payload}) != row.payload_digest:
         raise AiError("草稿载荷完整性校验失败，请重新生成后再确认", "digest_mismatch", 409)
 
-    updated = AiConfirmedActionDraft.objects.filter(
-        id=row.id,
-        status="draft",
-    ).update(status="confirmed", confirmed_at=now, updated_at=now)
+    with mutation(principal):
+        updated = AiConfirmedActionDraft.objects.filter(
+            id=row.id,
+            status="draft",
+        ).update(status="confirmed", confirmed_at=now, updated_at=now)
     if updated != 1:
         row.refresh_from_db()
         if row.status == "executed":
@@ -841,13 +847,10 @@ def confirm_and_execute(
         row.receipt_json = canonical(receipt)
         row.executed_at = done_at
         row.updated_at = done_at
-        row.save(update_fields=["status", "receipt_json", "executed_at", "updated_at"])
-    except AiError as err:
-        row.status = "failed"
-        row.error_message = str(err)[:500]
-        row.updated_at = timezone.now()
-        row.save(update_fields=["status", "error_message", "updated_at"])
-        raise
+        with mutation():
+            row.save(update_fields=["status", "receipt_json", "executed_at", "updated_at"])
+    except Exception as err:
+        raise action_outcomes.record_failure(row, err) from err
     out: dict[str, Any] = {"item": draft_record(row), "replayed": False}
     if delivery_attachment:
         out["delivery"] = delivery_attachment

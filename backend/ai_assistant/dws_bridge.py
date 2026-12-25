@@ -19,6 +19,7 @@ import urllib.request
 from typing import Any
 from urllib.parse import urlparse
 
+from .action_outcomes import mark_unknown
 from .policy import AiError, canonical
 
 READONLY_COMMANDS = frozenset({
@@ -165,9 +166,12 @@ def _dispatch(command: str, params: dict[str, Any], *, actor_email: str, confirm
             err_msg = detail[:240]
         if err.code in (400, 403, 404, 409, 413, 422):
             raise AiError(f"钉钉指令未执行（{err.code}）：{err_msg}", "dws_request_rejected", err.code) from err
-        raise AiError(f"宿主机 DWS 桥返回错误 ({err.code}): {err_msg}", "dws_bridge_error", 502) from err
+        raise mark_unknown(AiError(f"宿主机 DWS 桥返回错误 ({err.code}): {err_msg}", "dws_bridge_error", 502)) from err
     except (urllib.error.URLError, TimeoutError, ValueError) as err:
-        raise AiError(f"无法连接宿主机 DWS 桥：{err}", "dws_bridge_unreachable", 503) from err
+        failure = AiError(f"无法连接宿主机 DWS 桥：{err}", "dws_bridge_unreachable", 503)
+        # Only a refused connection proves a write command never reached the bridge.
+        refused = isinstance(err, urllib.error.URLError) and isinstance(err.reason, ConnectionRefusedError)
+        raise (failure if refused else mark_unknown(failure)) from err
 
 
 def call_readonly(command: str, params: dict[str, Any], principal) -> dict[str, Any]:
