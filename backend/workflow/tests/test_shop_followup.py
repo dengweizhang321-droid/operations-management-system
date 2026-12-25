@@ -279,6 +279,17 @@ class FlowTests(TestCase):
         service.reconcile([{"runId": third, "status": "sent"}])
         self.assertIsNotNone(ShopFollowupIssue.objects.get().notified_at)
 
+    def test_resuming_a_never_delivered_issue_keeps_it_unsent(self):
+        start = date(2026, 8, 20)
+        run_id, _result = self.run_check(start, jd=falling, sent=False)
+        service.reconcile([{"runId": run_id, "status": "failed"}])
+        issue = ShopFollowupIssue.objects.get()
+        service.ignore(issue.id, issue.version, "先放一放", "ops@example.test")
+        issue.refresh_from_db()
+        self.assertEqual(service.resume(issue.id, issue.version, "ops@example.test")["noticeLabel"], "待发")
+        _run, again = self.run_check(start + timedelta(days=1), jd=falling)
+        self.assertIn("发现 1 个新问题", again["text"])
+
     def test_resend_waits_for_the_data_of_that_day(self):
         start = date(2026, 8, 20)
         for outcome in ("failed", "unknown"):

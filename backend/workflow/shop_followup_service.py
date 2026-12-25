@@ -552,8 +552,7 @@ def resume(issue_id, version, actor: str) -> dict:
     issue.status, issue.suppressing = "open", False
     issue.close_reason, issue.closed_by, issue.closed_at = "", "", None
     issue.next_check_date = timezone.localdate() + timedelta(days=1)
-    # 恢复跟进不补发首次通知。
-    issue.notified_at = issue.notified_at or timezone.now()
+    # 通知时间只在钉钉受理后写：已发过首次通知的不会再发，从没发出去的下次按首次补发。
     issue.version += 1
     _log(issue, "resumed", "恢复跟进", actor)
     _save(issue)
