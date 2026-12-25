@@ -185,7 +185,7 @@ def stock_window(facts: dict, check_date: date, data_date: date, tracked: set[st
     else:
         covered = netshop.get("skuDays") or []
         latest = max(covered, default="")
-        if not netshop.get("skus") or latest < (data_date - timedelta(days=2)).isoformat():
+        if not netshop.get("skus") or latest <= (data_date - timedelta(days=2)).isoformat():
             missing.append(f"京东商品成交数据只到 {latest or '无'}")
         elif not netshop.get("masterSnapshotDate"):
             missing.append("缺京东商品主数据，无法对应货品编码")

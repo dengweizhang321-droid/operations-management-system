@@ -131,6 +131,13 @@ class RuleTests(SimpleTestCase):
                          "urgent")
         self.assertEqual(rules.stock_verdict({"availableQuantity": None}), "unknown")
 
+    def test_product_data_two_days_late_counts_as_missing(self):
+        day = date(2026, 8, 20)
+        for late, state in ((1, "done"), (2, "missing")):
+            facts = make_facts(day)
+            facts["netshop"]["skuDays"] = facts["netshop"]["skuDays"][:-late]
+            self.assertEqual(rules.stock_window(facts, day, day - timedelta(days=1), set())["state"], state, late)
+
     def test_backtest_replay_opens_once_and_closes_after_two_clear_days(self):
         data = {"jd": load_series([{"date": (date(2026, 8, 1) + timedelta(days=i)).isoformat(),
                                     "amountCents": dip(date(2026, 8, 1) + timedelta(days=i))} for i in range(31)])}
