@@ -102,8 +102,10 @@ def _deliveries(run) -> list[dict]:
     rows = m.AiDingTalkScheduleRun.objects.filter(
         schedule__execution_mode=MODE, scheduled_at__gte=timezone.now() - timedelta(days=8),
         status__in=("sent", "failed", "denied", "unknown"),
-    ).exclude(pk=run.id).order_by("-scheduled_at").values_list("id", "status")[:200]
-    return [{"runId": run_id, "status": status} for run_id, status in rows]
+    ).exclude(pk=run.id).order_by("-scheduled_at").values_list("id", "status", "delivery_status")[:200]
+    # 进程在取数或写小结时中断，执行记“结果不明”，但投递还没开始，肯定没发出。
+    return [{"runId": run_id, "status": "failed" if (status, delivery) == ("unknown", "not_required") else status}
+            for run_id, status, delivery in rows]
 
 
 def _post(path: str, body: dict, principal, request_id: str) -> dict:

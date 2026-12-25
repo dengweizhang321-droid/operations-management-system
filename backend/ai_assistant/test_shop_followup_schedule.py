@@ -6,15 +6,17 @@ from __future__ import annotations
 
 import re
 from datetime import timedelta
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from django.test import TestCase, override_settings
+from django.utils import timezone
 
 from workflow import shop_followup_views
 from workflow.models import ShopFollowupIssue, ShopFollowupNotice, WorkflowOperationsWriteAuthority
 from workflow.tests.test_shop_followup import STORE, make_facts
 
-from . import dingtalk_schedules as schedules, dingtalk_settings, models as m, provider
+from . import dingtalk_schedules as schedules, dingtalk_settings, models as m, provider, shop_followup
 from . import test_stage2_3_drafts_and_schedules as stage  # 只借夹具，不重复收集它的用例。
 
 ROUTES = {
@@ -92,3 +94,12 @@ class ShopFollowupScheduleTests(TestCase):
         self.assertIn("ai_unavailable_template", again.stage_details_json)
         self.assertEqual(list(ShopFollowupNotice.objects.order_by("attempt").values_list("status", flat=True)),
                          ["not_sent", "sent"])
+
+    def test_run_interrupted_before_sending_is_reported_as_not_sent(self):
+        _item, queued = self._create_and_queue("shop_followup", hour=13)
+        other = m.AiDingTalkScheduleRun.objects.get(pk=queued["id"])
+        for delivery, reported in (("not_required", "failed"), ("unknown", "unknown")):
+            m.AiDingTalkScheduleRun.objects.filter(pk=other.pk).update(status="unknown", delivery_status=delivery,
+                                                                       scheduled_at=timezone.now())
+            self.assertEqual(shop_followup._deliveries(SimpleNamespace(id="current")),
+                             [{"runId": other.pk, "status": reported}])
