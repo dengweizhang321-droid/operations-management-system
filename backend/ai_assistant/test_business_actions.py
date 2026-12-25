@@ -504,6 +504,9 @@ class ChangedSinceDraftTests(BusinessDraftCase):
         self.blocked(supplier, "安全缓冲天数：12")
         self.blocked(categories, "龙头")
         self.blocked(watchlist, "页面上刚写的")
+        for row in (supplier, categories, watchlist):
+            for noise in ("supplementCategories", "rows", "（空），", "版本号"):
+                self.assertNotIn(noise, AiConfirmedActionDraft.objects.get(id=row.id).error_message)
 
     def test_a_version_moved_where_the_summary_only_counts(self):
         line = followup.create_product_line(

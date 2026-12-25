@@ -850,7 +850,8 @@ def _difference(before: dict[str, Any], after: dict[str, Any]) -> list[str]:
                          for item in one if item not in other)
                 for one, other in ((was, now), (now, was))
             )
-            lines.append(f"{label}：少了 {_show(gone)}，多了 {_show(added)}")
+            parts = [f"{word} {_show(text)}" for word, text in (("少了", gone), ("多了", added)) if text]
+            lines.append(f"{label}：{'，'.join(parts) or '顺序变了'}")
         else:
             lines.append(f"{label}：{_show(was)} → {_show(now)}")
     return lines
@@ -883,11 +884,12 @@ def changes_since_draft(action_kind: str, payload: dict[str, Any], principal,
         return ""
     lines = ([f"草稿时：{line.strip()}" for line in before if line not in after]
              + [f"现在：{line.strip()}" for line in after if line not in before])
-    # A list the summary only counts (product codes) is spelled out.
-    lines += [line for line in _difference(approved, current) if "少了" in line or not lines]
     # A version number tells the reader nothing by itself.
     lines = [line for line in lines if _LABELS["expectedVersion"] not in line]
-    lines = lines or ["内容已经有了新版本（改动的部分不在摘要里），请重新查询"]
+    # Product codes are the one list the summary only counts, so their change is spelled out.
+    fields = _difference(approved, current)
+    lines += [line for line in fields if line.startswith(_LABELS["codes"])]
+    lines = lines or fields or ["内容已经有了新版本（改动的部分不在摘要里），请重新查询"]
     shown = "\n".join(lines[:20])[:1200]
     return shown + ("\n（还有更多变化，请重新查询）" if len(lines) > 20 else "")
 
