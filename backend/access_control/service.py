@@ -331,10 +331,14 @@ def update_user(target_email: str, payload: dict[str, Any], *, actor_email: str,
         if user.version != values["expected_version"]:
             raise AccessControlError("用户权限已被其他管理员修改，请刷新后重试", code="version_conflict", status=409)
         before = user_state(user)
-        # The existing management page knows only the three older dimensions and sends
-        # them empty for a store account. Keep the binding instead of dropping it.
-        if _is_store_scope(before["scope"]) and values["scope"] == EMPTY_SCOPE:
-            values["scope"] = before["scope"]
+        # The existing management page knows only the three older dimensions. A request
+        # without stores must never widen a store account: three empty lists keep the
+        # binding, and any other range is accepted only for an account left disabled.
+        if _is_store_scope(before["scope"]) and not _is_store_scope(values["scope"]):
+            if values["scope"] == EMPTY_SCOPE:
+                values["scope"] = before["scope"]
+            elif values["status"] != "disabled":
+                raise AccessControlError("这个账号绑定了店铺。要改成其他范围，请先停用")
         _check_store_binding(values, before["scope"]["stores"] if _is_store_scope(before["scope"]) else [])
         _assert_admin_invariant(user.email, values["role"], values["status"], values["scope"])
         if (

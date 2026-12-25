@@ -230,12 +230,32 @@ class StoreAccountRecordTests(TestCase):
 
     def test_unbinding_clears_grants_and_older_records_keep_their_fields(self):
         self.assertEqual(self.create().status_code, 201)
-        unbound = self.update(1, scope=None)
+        unbound = self.update(1, scope=None, status="disabled")
         self.assertEqual(unbound.status_code, 200, unbound.content)
         self.assertNotIn("pages", unbound.json()["user"])
         profile = StaffProfile.objects.get(user_id=STAFF)
         self.assertEqual((profile.pages, profile.can_view_cost, profile.job_label), ([], False, ""))
+        self.assertEqual(self.update(2, scope=None).status_code, 200)
         self.assertNotIn("pages", self.resolved())
+
+    def test_page_that_knows_no_stores_cannot_widen_a_store_account(self):
+        self.assertEqual(self.create().status_code, 201)
+        platform = {**NO_DIMENSIONS, "platforms": ["京东"]}
+        for scope in (platform, None):
+            with self.subTest(scope=scope):
+                response = self.update(1, scope=scope)
+                self.assertEqual(response.status_code, 400, response.content)
+                self.assertIn("请先停用", str(response.json()))
+        self.assertEqual(self.resolved()["scope"], bound(STORE_A))
+        # Enabling a disabled store account with a wider range is refused as well.
+        self.assertEqual(self.update(1, scope=NO_DIMENSIONS, status="disabled").status_code, 200)
+        self.assertEqual(self.update(2, scope=platform).status_code, 400)
+        self.assertEqual(AppUser.objects.get(email=STAFF).scope, bound(STORE_A))
+        # Rolling back: left disabled, the account may take a range older code reads.
+        retired = {**NO_DIMENSIONS, "platforms": ["已停用"]}
+        response = self.update(2, scope=retired, status="disabled")
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(response.json()["user"]["scope"], retired)
 
     def test_last_admin_cannot_become_a_store_account(self):
         response = self.send("PUT", USERS, {
