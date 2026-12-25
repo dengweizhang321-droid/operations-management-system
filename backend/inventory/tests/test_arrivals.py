@@ -58,7 +58,7 @@ class ArrivalRulesTests(SimpleTestCase):
         missing_product = rules.build_segments(usable(0, 1), day(0), {"b1": 5}, {}, day(3))
         self.assertEqual(missing_product[0].received, 5)
 
-    def test_start_is_previous_snapshot_and_manual_numbers_take_their_turn(self):
+    def test_start_is_previous_snapshot_and_manual_numbers_come_first(self):
         days = usable(0, 2, 4, 6)
         self.assertEqual(rules.plan_start(days, day(3)), day(2))
         self.assertIsNone(rules.plan_start(days, day(-1)))
@@ -70,9 +70,58 @@ class ArrivalRulesTests(SimpleTestCase):
         ]
         allocations, left = rules.allocate(plans, segments, days)
         self.assertEqual([(a.plan_id, a.segment_index, a.source, a.quantity) for a in allocations],
-                         [("old", 0, "manual", 3), ("old", 1, "estimated", 2), ("old", 2, "estimated", 3),
-                          ("new", 0, "estimated", 1)])
+                         [("old", 0, "manual", 3), ("new", 0, "estimated", 1), ("old", 1, "estimated", 2),
+                          ("old", 2, "estimated", 3)])
         self.assertEqual(left, [0, 0, 0])
+
+    def split(self, old_cycle, arrivals_by_day, new_order=58):
+        """PJ-HQ-006：旧单 350，58 天后又下 500。返回两条分到的件数和分摊。"""
+        stamp = timezone.now()
+        plans = [
+            rules.Plan("old", "confirmed", day(0), stamp, 350,
+                       grace_until=day(old_cycle + 30) if old_cycle else day(60)),
+            rules.Plan("new", "confirmed", day(new_order), stamp, 500, grace_until=day(new_order + 60)),
+        ]
+        offsets = sorted({0, new_order, *[offset + 1 for offset, _quantity in arrivals_by_day]})
+        days = usable(*offsets)
+        stock = {f"b{point}": sum(quantity for offset, quantity in arrivals_by_day if offset < point)
+                 for point in offsets}
+        segments = rules.build_segments(days, day(0), stock, {}, day(400))
+        allocations, _left = rules.allocate(plans, segments, days)
+        got = tuple(sum(a.quantity for a in allocations if a.plan_id == name) for name in ("old", "new"))
+        return got, allocations
+
+    def test_three_step_split_reproduces_the_design_table(self):
+        for cycle, arrived, expected in (
+            (None, [(70, 501)], (0, 500)), (90, [(70, 501)], (0, 500)),
+            (None, [(70, 350)], (350, 0)), (90, [(70, 350)], (350, 0)),
+            (None, [(65, 200), (70, 150)], (0, 350)), (90, [(65, 200), (70, 150)], (350, 0)),
+        ):
+            with self.subTest(cycle=cycle, arrived=arrived):
+                self.assertEqual(self.split(cycle, arrived)[0], expected)
+        # 会分错的那一行：分到的货必须标成推算存疑。
+        _got, allocations = self.split(None, [(65, 200), (70, 150)])
+        self.assertTrue(all(item.uncertain for item in allocations))
+
+    def test_quantity_match_tolerance(self):
+        self.assertEqual([rules.match_tolerance(value) for value in (1, 19, 20, 99, 100, 350, 500)],
+                         [0, 0, 1, 1, 2, 7, 10])
+        stamp = timezone.now()
+        days = usable(0, 1)
+
+        def run(sizes, arrived):
+            plans = [rules.Plan(f"p{index}", "confirmed", day(0), stamp + timedelta(seconds=index), size)
+                     for index, size in enumerate(sizes)]
+            segments = rules.build_segments(days, day(0), {"b1": arrived}, {}, day(9))
+            allocations, left = rules.allocate(plans, segments, days)
+            return [(a.plan_id, a.quantity, a.basis) for a in allocations], left[0]
+
+        # 正好等于允差给对得上的那条，零头不再分；超过 1 件就按下单先后。
+        self.assertEqual(run([350, 100], 102), ([("p1", 100, "matched")], 2))
+        self.assertEqual(run([350, 100], 103), ([("p0", 103, "order")], 0))
+        # 件数相同的两条分不清，按下单先后。
+        self.assertEqual(run([100, 100], 100), ([("p0", 100, "order")], 0))
+        self.assertEqual(run([30, 19], 18), ([("p0", 18, "order")], 0))
 
 
 class ArrivalFlowTests(TestCase):
@@ -129,51 +178,57 @@ class ArrivalFlowTests(TestCase):
         self.assertEqual(InventoryArrivalState.objects.count(), 0)
         self.assertEqual(self.item("A")["calcStatus"], "not_started")
 
-    def test_ten_ordered_four_then_three_arrive_and_close_at_seven(self):
+    def test_ten_ordered_four_then_three_arrive_and_complete_at_seven(self):
         self.plan("A", -10, 10)
         self.publish(-10, 0)
         self.publish(-9, 4)
         self.ship(-1, 1, code="OTHER")
-        before = (revision_value(), ReplenishmentPlanItem.objects.get(id="A").updated_at)
+        before = (revision_value(), ReplenishmentPlanItem.objects.values().get(id="A"))
         self.assertEqual(arrivals.recalculate(OPERATOR, start=True)["changed"], 1)
         self.assertEqual(self.figures("A"), (4, 6))
         stored = self.rows()
         self.assertEqual(arrivals.recalculate(OPERATOR)["changed"], 0)
         self.assertEqual(self.rows(), stored)
-        self.assertEqual((revision_value(), ReplenishmentPlanItem.objects.get(id="A").updated_at), before)
+        self.assertEqual((revision_value(), ReplenishmentPlanItem.objects.values().get(id="A")), before)
         # 当天发走的 2 件要加回来（5 − 4 + 2 = 3）；别的仓的发货不算。
         self.ship(-9, 2)
         self.ship(-9, 50, warehouse="义乌仓")
         self.publish(-8, 5)
         arrivals.recalculate(OPERATOR)
         self.assertEqual(self.figures("A"), (7, 3))
-        with self.assertRaisesMessage(InventoryApiError, "到货数刚有变化（现在是 7 件）"):
-            arrivals.close(OPERATOR, "A", 4, self.at(-9), "旧数", 4)
-        result = arrivals.close(OPERATOR, "A", 7, None, "", 7)
-        item = result["item"]
-        self.assertEqual(ReplenishmentPlanItem.objects.get(id="A").status, "completed")
-        self.assertEqual((item["receivedQuantity"], item["outstandingQuantity"], item["cancelledQuantity"],
-                          result["recalculated"]), (7, 0, 3, True))
-        self.assertEqual(PlanArrivalOverride.objects.get(plan_id="A").through_date, self.at(-9))
+        update_plan("A", "completed", None, actor_email="op@example.invalid")
+        record = PlanArrivalOverride.objects.get(plan_id="A")
+        self.assertEqual((record.kind, record.received_quantity, record.cancelled_quantity,
+                          record.through_date, record.reason, record.actor),
+                         ("close", 7, 3, self.at(-9), "", "op@example.invalid"))
+        self.ship(-10, 400)
+        arrivals.recalculate(OPERATOR)
+        self.assertEqual(self.figures("A"), (7, 0))
+        item = arrivals.plans_view(["A"])["items"][0]
+        self.assertEqual((item["cancelledQuantity"], item["progress"], item["calcStatus"]), (3, "arrived", "ok"))
 
-    def test_closing_a_stale_old_plan_releases_goods_and_closed_numbers_stay(self):
+    def test_correcting_the_old_plan_hands_the_goods_to_the_new_one(self):
         self.plan("old", -20, 350)
         self.plan("new", -10, 500)
         for offset, quantity in ((-20, 0), (-10, 0), (-9, 501)):
             self.publish(offset, quantity)
         self.ship(-1, 1, code="OTHER")
         arrivals.recalculate(OPERATOR, start=True)
+        self.assertEqual((self.figures("old"), self.figures("new")), ((0, 350), (500, 0)))
+        old = arrivals.plans_view(["old"])["items"][0]
+        self.assertEqual((old["uncertain"], old["maybeMoreQuantity"], old["progress"]), (True, 350, "waiting"))
+        result = arrivals.set_received(OPERATOR, "old", 350, self.at(0), "旧单已到齐", 0)
+        self.assertTrue(result["recalculated"])
         self.assertEqual((self.figures("old"), self.figures("new")), ((350, 0), (151, 349)))
-        arrivals.close(OPERATOR, "old", 0, None, "早已取消", 350)
-        self.assertEqual(ReplenishmentPlanItem.objects.get(id="old").status, "cancelled")
-        self.assertEqual(self.figures("new"), (500, 0))
-        self.assertEqual(arrivals.summary()["unallocatedQuantity"], 1)
-        arrivals.close(OPERATOR, "new", 500, None, "", 500)
-        self.ship(-10, 400)
-        arrivals.recalculate(OPERATOR)
-        self.assertEqual(self.figures("new"), (500, 0))
+        arrivals.clear_override(OPERATOR, "old", "录错了", 350)
+        self.assertEqual((self.figures("old"), self.figures("new")), ((0, 350), (500, 0)))
+        detail = arrivals.detail("old")
+        self.assertEqual([row["action"] for row in detail["timeline"]], ["received_cleared", "received_set"])
+        self.assertEqual([(row["receivedQuantity"], row["planQuantity"], row["unallocatedQuantity"],
+                           row["others"][0]["quantity"]) for row in detail["segments"] if row["others"]],
+                         [(501, 0, 1, 500)])
 
-    def test_closing_with_the_system_number_leaves_other_plans_unchanged(self):
+    def test_completing_at_the_system_number_leaves_other_plans_unchanged(self):
         for identifier, offset, quantity in (("a", -12, 3), ("b", -11, 6), ("c", -10, 5)):
             self.plan(identifier, offset, quantity)
         for offset, quantity in ((-12, 0), (-9, 4), (-8, 10)):
@@ -181,7 +236,8 @@ class ArrivalFlowTests(TestCase):
         self.ship(-1, 1, code="OTHER")
         arrivals.recalculate(OPERATOR, start=True)
         before = (self.figures("a"), self.figures("c"))
-        arrivals.close(OPERATOR, "b", self.figures("b")[0], None, "", self.figures("b")[0])
+        update_plan("b", "completed", None)
+        arrivals.recalculate(OPERATOR)
         self.assertEqual((self.figures("a"), self.figures("c")), before)
 
     def test_manual_number_survives_recalculation_and_can_be_cleared(self):
@@ -193,30 +249,32 @@ class ArrivalFlowTests(TestCase):
         result = arrivals.set_received(OPERATOR, "A", 6, self.at(-10), "实收 6 件", 4)
         self.assertEqual((result["item"]["receivedQuantity"], result["item"]["unbackedQuantity"],
                           result["item"]["source"]), (6, 2, "manual"))
+        with self.assertRaisesMessage(InventoryApiError, "到货数刚有变化（现在是 6 件）"):
+            arrivals.set_received(OPERATOR, "A", 5, self.at(-10), "旧数", 4)
         self.publish(-8, 9)
         arrivals.recalculate(OPERATOR)
         self.assertEqual(self.figures("A"), (10, 0))
         self.assertEqual(self.item("A")["source"], "mixed")
         cleared = arrivals.clear_override(OPERATOR, "A", "录错了", 10)["item"]
         self.assertEqual((cleared["receivedQuantity"], cleared["override"]), (9, None))
-        history = arrivals.detail("A")["history"]
-        self.assertEqual([(row["kind"], row["previousReceived"], row["actor"]) for row in history],
-                         [("clear", 10, "op@example.invalid"), ("set", 4, "op@example.invalid")])
+        timeline = arrivals.detail("A")["timeline"]
+        self.assertEqual([(row["action"], row["receivedBefore"], row["actor"]) for row in timeline],
+                         [("received_cleared", 10, "op@example.invalid"),
+                          ("received_set", 4, "op@example.invalid")])
 
-    def test_old_complete_button_records_the_number_and_no_baseline_is_reported(self):
+    def test_completing_without_a_calculation_records_nothing_made_up(self):
         self.plan("early", -30, 5)
-        self.plan("A", -10, 10)
         self.publish(-10, 0)
         self.publish(-9, 4)
         self.ship(-1, 1, code="OTHER")
+        self.plan("A", -10, 10)
         arrivals.recalculate(OPERATOR, start=True)
         self.assertEqual((self.item("early")["calcStatus"], self.figures("early")),
                          ("no_baseline", (None, None)))
-        update_plan("A", "completed", None)
-        record = PlanArrivalOverride.objects.get(plan_id="A")
-        self.assertEqual((record.kind, record.received_quantity, record.cancelled_quantity,
-                          record.through_date, record.reason), ("close", 4, 6, self.at(-10), "从状态按钮完成"))
-        self.assertEqual(self.figures("A"), (4, 0))
+        update_plan("early", "completed", None)
+        record = PlanArrivalOverride.objects.get(plan_id="early")
+        self.assertEqual((record.received_quantity, record.cancelled_quantity), (None, 0))
+        self.assertEqual(self.figures("early"), (None, 0))
 
     def test_stock_in_column_is_stored_as_reference_only(self):
         self.plan("A", -10, 10)
@@ -225,6 +283,7 @@ class ArrivalFlowTests(TestCase):
         self.ship(-1, 1, code="OTHER")
         arrivals.recalculate(OPERATOR, start=True)
         self.assertEqual(arrivals.detail("A")["latestStockIn"], 500)
+        self.assertEqual(arrivals.summary()["calculatedCount"], 1)
         self.assertEqual(self.figures("A"), (4, 6))
         batches = InventoryImportBatch.objects.filter(dataset="stock").order_by("snapshot_date")
         self.assertEqual([batch.totals_json["canonicalFormatVersion"] for batch in batches],
@@ -302,5 +361,7 @@ class ArrivalFlowTests(TestCase):
         self.assertEqual((response.status_code, response.json()["items"][0]["calcStatus"]), (200, "not_started"))
         self.assertEqual(post(viewer, {"action": "recalculate", "scope": "all"}).status_code, 403)
         self.assertEqual(post(OPERATOR, {"action": "recalculate", "scope": "all", "extra": 1}).status_code, 400)
+        self.assertEqual(post(OPERATOR, {"action": "close", "planId": "A", "receivedQuantity": 1,
+                                         "expectedReceived": None}).status_code, 400)
         response = post(OPERATOR, {"action": "recalculate", "scope": "changed", "start": True})
         self.assertEqual((response.status_code, response.json()["processed"]), (200, 1))

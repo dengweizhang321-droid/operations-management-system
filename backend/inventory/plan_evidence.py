@@ -101,17 +101,14 @@ def ensure_baseline(plans: list[ReplenishmentPlanItem]) -> dict[str, PlanArrival
     return result
 
 
-def group_notification(plan_id: str) -> dict[str, object] | None:
-    """最近一次送达的群通知。只读取角色获准的几列。"""
-    rows = (
+def delivered_groups():
+    """送达的群通知，最近的在前。只取读取角色获准的几列。"""
+    return (
         ReplenishmentGroupDelivery.objects.filter(status="delivered")
         .order_by("-delivered_at", "-created_at")
         .values("plan_ids", "target_group_name", "claimed_by", "delivered_at", "created_at")
+        .iterator(chunk_size=200)
     )
-    for row in rows.iterator(chunk_size=200):
-        if plan_id in (row["plan_ids"] or []):
-            return row
-    return None
 
 
 def timeline(plan_id: str) -> list[dict[str, object]]:
@@ -132,11 +129,7 @@ def timeline(plan_id: str) -> list[dict[str, object]]:
             "receivedBefore": item.previous_received, "receivedQuantity": item.received_quantity,
             "detail": {"throughDate": item.through_date.isoformat() if item.through_date else None},
         }))
-    for row in (
-        ReplenishmentGroupDelivery.objects.filter(status="delivered")
-        .values("plan_ids", "target_group_name", "claimed_by", "delivered_at", "created_at")
-        .iterator(chunk_size=200)
-    ):
+    for row in delivered_groups():
         if plan_id in (row["plan_ids"] or []):
             entries.append((row["delivered_at"] or row["created_at"], {
                 "action": "group_notified", "actor": row["claimed_by"], "reason": "",

@@ -1,4 +1,4 @@
-"""到货核销接口：GET 看汇总、单条和明细；POST 重算、改到货数、恢复自动、结单。"""
+"""到货核销接口：GET 看汇总、单条和明细；POST 重算、改到货数、恢复自动。"""
 from __future__ import annotations
 
 from datetime import date
@@ -24,7 +24,6 @@ ACTION_KEYS = {
     "recalculate": ({"scope"}, {"cursor", "limit", "start"}),
     "set_received": ({"planId", "receivedQuantity", "throughDate", "reason", "expectedReceived"}, set()),
     "clear_override": ({"planId", "reason", "expectedReceived"}, set()),
-    "close": ({"planId", "receivedQuantity", "expectedReceived"}, {"throughDate", "reason"}),
 }
 
 
@@ -98,8 +97,7 @@ def _write(principal, body: dict[str, object]) -> dict[str, object]:
         return arrivals.clear_override(principal, plan_id, reason, expected)
     received = _integer(body["receivedQuantity"], "receivedQuantity")
     through = _optional_date(body.get("throughDate"))
-    handler = arrivals.set_received if action == "set_received" else arrivals.close
-    return handler(principal, plan_id, received, through, reason, expected)
+    return arrivals.set_received(principal, plan_id, received, through, reason, expected)
 
 
 @require_http_methods(["GET", "POST"])

@@ -1,6 +1,6 @@
-"""到货核销：取数、重算、改数、结单、读取。计算规则在 arrival_rules。
+"""到货核销：取数、重算、改数、读取，以及点“完成”时记到货数。计算规则在 arrival_rules。
 
-加锁：重算只锁自己的“货品计算状态”行；结单按 快照范围 → 计划行 → 人工记录 → 版本行。
+加锁：重算只锁自己的“货品计算状态”行；点“完成”按 快照范围 → 计划行 → 人工记录 → 版本行。
 重算不调用 bump_revision，也不改备货计划的任何字段。
 """
 from __future__ import annotations
@@ -13,13 +13,14 @@ import json
 import logging
 
 from django.db import transaction
-from django.db.models import Count
+from django.db.models import Count, Max
 from django.utils import timezone
 
 from sales.auth import Principal
 from sales.consumers import execute_consumer_query, validate_consumer_request
 
 from . import arrival_rules as rules
+from . import plan_evidence
 from .errors import InventoryApiError
 from .models import (
     InventoryArrivalSegment,
@@ -28,7 +29,9 @@ from .models import (
     InventoryImportScopeHead,
     InventoryStockLine,
     PlanArrivalAllocation,
+    PlanArrivalBaseline,
     PlanArrivalOverride,
+    PlanEvent,
     ReplenishmentPlanItem,
 )
 from .query import _sales_revision, _warehouse_key
@@ -44,8 +47,6 @@ DEFAULT_LIMIT = 20
 MAX_LIMIT = 25
 SALES_SPAN_DAYS = 366
 TRACKED_STATUSES = ("confirmed", "completed")
-BUTTON_ACTOR = "（状态按钮）"
-BUTTON_REASON = "从状态按钮完成"
 
 SALES_UNAVAILABLE = "销售数据暂时读不到，请稍后重算"
 IMPORT_RUNNING = "库存正在导入，请稍后重算"
@@ -79,9 +80,13 @@ def active_overrides(plan_ids: list[str]) -> dict[str, PlanArrivalOverride]:
     }
 
 
-def plans_digest(plans: list[ReplenishmentPlanItem], overrides: dict[str, PlanArrivalOverride]) -> str:
+def plans_digest(
+    plans: list[ReplenishmentPlanItem], overrides: dict[str, PlanArrivalOverride],
+    baselines: dict[str, PlanArrivalBaseline],
+) -> str:
     values = sorted(
-        [plan.id, plan.status, effective_order_date(plan).isoformat(), int(plan.planned_quantity)]
+        [plan.id, plan.status, effective_order_date(plan).isoformat(), int(plan.planned_quantity),
+         baselines[plan.id].grace_until.isoformat() if plan.id in baselines else ""]
         for plan in plans
     )
     ids = sorted(overrides[plan.id].id for plan in plans if plan.id in overrides)
@@ -92,20 +97,24 @@ def _digests(codes: list[str]) -> dict[str, str]:
     grouped: dict[str, list[ReplenishmentPlanItem]] = defaultdict(list)
     for plan in plan_queryset(*TRACKED_STATUSES).filter(product_code__in=codes):
         grouped[plan.product_code].append(plan)
-    overrides = active_overrides([plan.id for plans in grouped.values() for plan in plans])
-    return {code: plans_digest(grouped.get(code, []), overrides) for code in codes}
+    ids = [plan.id for plans in grouped.values() for plan in plans]
+    overrides, baselines = active_overrides(ids), plan_evidence.baselines(ids)
+    return {code: plans_digest(grouped.get(code, []), overrides, baselines) for code in codes}
 
 
-def _rule_plan(plan: ReplenishmentPlanItem, override: PlanArrivalOverride | None) -> rules.Plan:
-    effective = None
-    if override is not None and override.kind in {"set", "close"}:
-        value = override.received_quantity
-        effective = rules.Override(
-            override.kind, int(value) if value is not None else None, override.through_date
-        )
+def _rule_override(override: PlanArrivalOverride | None) -> rules.Override | None:
+    if override is None or override.kind not in {"set", "close"}:
+        return None
+    value = override.received_quantity
+    return rules.Override(override.kind, int(value) if value is not None else None, override.through_date)
+
+
+def _rule_plan(
+    plan: ReplenishmentPlanItem, override: PlanArrivalOverride | None, baseline: PlanArrivalBaseline,
+) -> rules.Plan:
     return rules.Plan(
         plan.id, plan.status, effective_order_date(plan), plan.created_at,
-        max(0, int(plan.planned_quantity)), effective,
+        max(0, int(plan.planned_quantity)), _rule_override(override), baseline.grace_until,
     )
 
 
@@ -284,7 +293,9 @@ def _recalculate_product(context: Context, code: str, anchor_dates: tuple[date, 
         if _stock_token() != context.token:
             raise InventoryApiError(IMPORT_RUNNING, code="import_running", status=409)
 
-        inputs = [_rule_plan(plan, overrides.get(plan.id)) for plan in plans]
+        # 缺应到日和门槛记录的计划在这里补上，只写记录表，不改计划。
+        baselines = plan_evidence.ensure_baseline(plans)
+        inputs = [_rule_plan(plan, overrides.get(plan.id), baselines[plan.id]) for plan in plans]
         start = _range_start(inputs, context.usable, anchor_dates)
         if start is not None and start < context.queried_from:
             raise InventoryApiError("计划在核算期间有变动，请重新计算", code="plans_changed", status=409)
@@ -325,6 +336,7 @@ def _recalculate_product(context: Context, code: str, anchor_dates: tuple[date, 
             wanted[key] = {
                 "plan_id": item.plan_id, "product_code": code, "source": item.source, "source_key": key[2],
                 "arrival_date": segment.end - timedelta(days=1), "quantity": item.quantity,
+                "basis": item.basis, "uncertain": item.uncertain,
             }
         changed |= _sync_rows(PlanArrivalAllocation, existing, wanted, now)
 
@@ -335,7 +347,7 @@ def _recalculate_product(context: Context, code: str, anchor_dates: tuple[date, 
             else "ok"
         )
         state.rule_version = RULE_VERSION
-        state.plans_digest = plans_digest(plans, overrides)
+        state.plans_digest = plans_digest(plans, overrides, baselines)
         state.covered_through = max(covered) if covered else None
         state.sales_as_of = context.sales_as_of
         state.error_code = ""
@@ -440,7 +452,7 @@ def _override_payload(item: PlanArrivalOverride) -> dict[str, object]:
 
 
 def describe(plans: list[ReplenishmentPlanItem]) -> dict[str, dict[str, object]]:
-    """每条计划的到货情况。页面、改数时的核对和清理清单都用这一份。"""
+    """每条计划的到货数。页面、改数时的核对和点“完成”时记数都用这一份。"""
     tracked = [plan for plan in plans if is_tracked(plan.warehouse)]
     codes = sorted({plan.product_code for plan in tracked})
     ids = [plan.id for plan in plans]
@@ -496,7 +508,7 @@ def describe(plans: list[ReplenishmentPlanItem]) -> dict[str, dict[str, object]]
             known = status in {"ok", "waiting_sales"} or (status == "stale" and state is not None)
             # 人工填过的数是确定的，算不出时也照常显示。
             if known or override is not None:
-                received = rules.received_total(plan.status, _rule_plan(plan, override).override, estimated)
+                received = rules.received_total(plan.status, _rule_override(override), estimated)
         if received is not None and override is not None and override.received_quantity is not None and state:
             unbacked = max(0, int(override.received_quantity) - manual)
         if received is None:
@@ -543,9 +555,130 @@ def _require_plan(plan_id: str) -> ReplenishmentPlanItem:
     return plan
 
 
+def _group_notifications(plan_ids: set[str]) -> dict[str, dict[str, object]]:
+    """每条计划最近一次送达的群通知。"""
+    result: dict[str, dict[str, object]] = {}
+    for row in plan_evidence.delivered_groups():
+        for plan_id in row["plan_ids"] or []:
+            if plan_id in plan_ids:
+                result.setdefault(plan_id, row)
+    return result
+
+
+def _iso(value: date | datetime | None) -> str | None:
+    return value.isoformat() if value else None
+
+
+def _evidence(
+    plan: ReplenishmentPlanItem, cancelled: PlanEvent | None, group: dict[str, object] | None,
+) -> dict[str, object]:
+    """只放系统记下来的内容，没有的一律为空，不推测。"""
+    return {
+        "createdBy": plan.created_by or None,
+        "createdAt": _iso(plan.created_at),
+        "updatedAt": _iso(plan.updated_at),
+        "orderDate": _iso(plan.order_date),
+        "buyer": plan.buyer or None,
+        "supplier": plan.supplier or None,
+        "dingtalkSyncedAt": _iso(plan.dingtalk_synced_at),
+        "dingtalkSyncedBy": plan.dingtalk_synced_by or None,
+        "groupNotifiedAt": _iso(group["delivered_at"]) if group else None,
+        "groupName": group["target_group_name"] if group else None,
+        "groupNotifiedBy": group["claimed_by"] if group else None,
+        "cancelledBy": (cancelled.actor or None) if cancelled else None,
+        "cancelledAt": _iso(cancelled.created_at) if cancelled else None,
+        "cancelReason": (cancelled.reason or None) if cancelled else None,
+        "receivedAtCancel": cancelled.received_quantity if cancelled else None,
+    }
+
+
+def _maybe_more(plans: list[ReplenishmentPlanItem], values: dict[str, dict[str, object]]) -> dict[str, int]:
+    """可能也是这条、但算给了别人的件数：没到齐的旧单不能让页面像在下结论说没到。"""
+    open_plans = [plan for plan in plans if values[plan.id]["outstandingQuantity"]]
+    if not open_plans:
+        return {}
+    codes = {plan.product_code for plan in open_plans}
+    doubtful: dict[str, list[tuple[str, date, str, int]]] = defaultdict(list)
+    for code, plan_id, arrived, key, quantity in PlanArrivalAllocation.objects.filter(
+        product_code__in=codes, uncertain=True
+    ).values_list("product_code", "plan_id", "arrival_date", "source_key", "quantity"):
+        doubtful[code].append((plan_id, arrived, key, int(quantity)))
+    starts = {
+        (code, end.isoformat()): begin for code, begin, end in InventoryArrivalSegment.objects.filter(
+            warehouse=WAREHOUSE, product_code__in=codes
+        ).values_list("product_code", "segment_start", "segment_end")
+    }
+    result: dict[str, int] = {}
+    for plan in open_plans:
+        ordered = effective_order_date(plan)
+        through = (values[plan.id]["override"] or {}).get("throughDate")
+        confirmed_until = date.fromisoformat(through) if through else None
+        total = sum(
+            quantity for plan_id, arrived, key, quantity in doubtful.get(plan.product_code, [])
+            if plan_id != plan.id and arrived >= ordered
+            and (confirmed_until is None or starts.get((plan.product_code, key), arrived) > confirmed_until)
+        )
+        result[plan.id] = min(total, int(values[plan.id]["outstandingQuantity"]))
+    return result
+
+
+def _progress(value: dict[str, object], due: date | None, grace: date | None, today: date) -> tuple[str | None, int | None]:
+    received, outstanding = value["receivedQuantity"], value["outstandingQuantity"]
+    if received is None:
+        return None, None
+    late = None
+    if outstanding == 0:
+        progress = "arrived"
+        through = (value["override"] or {}).get("throughDate")
+        arrived = max((item for item in (value["lastArrivalDate"], through) if item), default=None)
+        if due and arrived and received >= value["plannedQuantity"]:
+            late = (date.fromisoformat(arrived) - due).days
+    else:
+        progress = (
+            "overdue" if grace and today > grace else "late" if due and today > due else "waiting"
+        )
+        if due:
+            late = (today - due).days
+    return progress, late if late and late > 0 else None
+
+
+def present(plans: list[ReplenishmentPlanItem]) -> dict[str, dict[str, object]]:
+    """页面要的全部字段：到货数、应到日和门槛、是否推算、凭据。"""
+    values = describe(plans)
+    ids = [plan.id for plan in plans]
+    baselines = plan_evidence.baselines(ids)
+    cancelled = {
+        event.plan_id: event
+        for event in PlanEvent.objects.filter(plan_id__in=ids, action="cancelled").order_by("created_at", "id")
+    }
+    groups = _group_notifications(set(ids))
+    maybe = _maybe_more(plans, values)
+    doubtful = set(PlanArrivalAllocation.objects.filter(
+        plan_id__in=ids, uncertain=True).values_list("plan_id", flat=True))
+    today = shanghai_today()
+    for plan in plans:
+        value, baseline = values[plan.id], baselines.get(plan.id)
+        due = baseline.due_date if baseline else None
+        grace = baseline.grace_until if baseline else None
+        progress, late_days = _progress(value, due, grace, today) if plan.status != "cancelled" else (None, None)
+        value.update({
+            "uncertain": plan.id in doubtful or maybe.get(plan.id, 0) > 0,
+            "maybeMoreQuantity": maybe.get(plan.id, 0),
+            "dueDate": _iso(due),
+            "dueSource": (baseline.due_source or None) if baseline else None,
+            "leadDays": baseline.lead_days if baseline else None,
+            "leadSetAt": _iso(baseline.lead_set_at) if baseline else None,
+            "graceUntil": _iso(grace),
+            "progress": progress,
+            "lateDays": late_days,
+            "evidence": _evidence(plan, cancelled.get(plan.id), groups.get(plan.id)),
+        })
+    return values
+
+
 def plans_view(plan_ids: list[str]) -> dict[str, object]:
     plans = list(ReplenishmentPlanItem.objects.filter(id__in=plan_ids))
-    values = describe(plans)
+    values = present(plans)
     return {"items": [values[plan_id] for plan_id in plan_ids if plan_id in values]}
 
 
@@ -560,100 +693,72 @@ def latest_stock_in(product_codes: list[str]) -> dict[str, int]:
     }
 
 
+def _segments_for(plan: ReplenishmentPlanItem) -> list[dict[str, object]]:
+    rows = list(InventoryArrivalSegment.objects.filter(
+        warehouse=WAREHOUSE, product_code=plan.product_code, segment_end__gt=effective_order_date(plan),
+    ).order_by("segment_end"))
+    allocations: dict[str, list[PlanArrivalAllocation]] = defaultdict(list)
+    for item in PlanArrivalAllocation.objects.filter(product_code=plan.product_code):
+        allocations[item.source_key].append(item)
+    other_ids = {item.plan_id for items in allocations.values() for item in items if item.plan_id != plan.id}
+    others = {item.id: item for item in ReplenishmentPlanItem.objects.filter(id__in=other_ids)}
+    segments = []
+    for row in rows:
+        items = allocations.get(row.segment_end.isoformat(), [])
+        mine = [item for item in items if item.plan_id == plan.id]
+        segments.append({
+            "segmentStart": row.segment_start.isoformat(),
+            "segmentEnd": row.segment_end.isoformat(),
+            "status": row.status,
+            "openingQuantity": int(row.opening_quantity),
+            "closingQuantity": int(row.closing_quantity),
+            "outboundQuantity": int(row.outbound_quantity),
+            "rawQuantity": int(row.raw_quantity),
+            "receivedQuantity": int(row.received_quantity),
+            "planQuantity": sum(int(item.quantity) for item in mine),
+            "basis": mine[0].basis if mine else None,
+            "uncertain": any(item.uncertain for item in items),
+            "others": [
+                {
+                    "planId": item.plan_id,
+                    "orderDate": _iso(effective_order_date(others[item.plan_id])) if item.plan_id in others else None,
+                    "quantity": int(item.quantity),
+                }
+                for item in items if item.plan_id != plan.id
+            ],
+            "unallocatedQuantity": max(0, int(row.received_quantity) - sum(int(item.quantity) for item in items)),
+        })
+    return segments
+
+
 def detail(plan_id: str) -> dict[str, object]:
     plan = _require_plan(plan_id)
-    segments: list[dict[str, object]] = []
-    if is_tracked(plan.warehouse):
-        rows = list(InventoryArrivalSegment.objects.filter(
-            warehouse=WAREHOUSE, product_code=plan.product_code,
-            segment_end__gt=effective_order_date(plan),
-        ).order_by("segment_end"))
-        shares: dict[str, dict[str, int]] = defaultdict(lambda: {"plan": 0, "others": 0})
-        for allocation in PlanArrivalAllocation.objects.filter(product_code=plan.product_code):
-            key = "plan" if allocation.plan_id == plan.id else "others"
-            shares[allocation.source_key][key] += int(allocation.quantity)
-        for row in rows:
-            share = shares[row.segment_end.isoformat()]
-            segments.append({
-                "segmentStart": row.segment_start.isoformat(),
-                "segmentEnd": row.segment_end.isoformat(),
-                "status": row.status,
-                "openingQuantity": int(row.opening_quantity),
-                "closingQuantity": int(row.closing_quantity),
-                "outboundQuantity": int(row.outbound_quantity),
-                "rawQuantity": int(row.raw_quantity),
-                "receivedQuantity": int(row.received_quantity),
-                "planQuantity": share["plan"],
-                "otherPlansQuantity": share["others"],
-                "unallocatedQuantity": max(0, int(row.received_quantity) - share["plan"] - share["others"]),
-            })
+    tracked = is_tracked(plan.warehouse)
     return {
-        "arrival": describe([plan])[plan.id],
-        "latestStockIn": (
-            latest_stock_in([plan.product_code]).get(plan.product_code) if is_tracked(plan.warehouse) else None
-        ),
-        "segments": segments,
-        "history": [
-            {
-                **_override_payload(item),
-                "previousReceived": (
-                    int(item.previous_received) if item.previous_received is not None else None
-                ),
-                "cancelledQuantity": int(item.cancelled_quantity),
-            }
-            for item in PlanArrivalOverride.objects.filter(plan_id=plan.id).order_by("-created_at", "-id")[:50]
-        ],
+        "arrival": present([plan])[plan.id],
+        "latestStockIn": latest_stock_in([plan.product_code]).get(plan.product_code) if tracked else None,
+        "segments": _segments_for(plan) if tracked else [],
+        "timeline": plan_evidence.timeline(plan.id),
     }
-
-
-def _unallocated(plans: list[ReplenishmentPlanItem]) -> int:
-    """只数各货品当前计算范围内、没分给任何计划的到货。"""
-    earliest: dict[str, date] = {}
-    for plan in plans:
-        day = effective_order_date(plan)
-        earliest[plan.product_code] = min(day, earliest.get(plan.product_code, day))
-    total = 0
-    for code, end, received in InventoryArrivalSegment.objects.filter(
-        warehouse=WAREHOUSE, product_code__in=list(earliest), status="ok"
-    ).values_list("product_code", "segment_end", "received_quantity"):
-        if end > earliest[code]:
-            total += int(received)
-    for code, arrived, quantity in PlanArrivalAllocation.objects.filter(
-        product_code__in=list(earliest)
-    ).values_list("product_code", "arrival_date", "quantity"):
-        if arrived >= earliest[code]:
-            total -= int(quantity)
-    return max(0, total)
 
 
 def summary() -> dict[str, object]:
-    plans = list(plan_queryset("confirmed"))
-    values = list(describe(plans).values())
-    known = [item for item in values if item["receivedQuantity"] is not None]
-    codes = {plan.product_code for plan in plans}
+    """列表表头用：算过没有、算了几个、哪些失败、库存和销售算到哪天。"""
+    codes = target_codes()
+    states = InventoryArrivalState.objects.filter(warehouse=WAREHOUSE, product_code__in=codes)
+    done = states.exclude(status="failed").filter(rule_version=RULE_VERSION)
+    covered = states.aggregate(covered=Max("covered_through"), sales=Max("sales_as_of"))
     return {
         "started": InventoryArrivalState.objects.exists(),
-        "planCount": len(plans),
         "productCount": len(codes),
-        "receivedQuantity": sum(item["receivedQuantity"] for item in known),
-        "outstandingQuantity": sum(item["outstandingQuantity"] for item in known),
-        "fullCount": sum(item["outstandingQuantity"] == 0 for item in known),
-        "partialCount": sum(item["receivedQuantity"] > 0 and item["outstandingQuantity"] > 0 for item in known),
-        "noneCount": sum(item["receivedQuantity"] == 0 and item["outstandingQuantity"] > 0 for item in known),
-        "unknownCount": len(values) - len(known),
-        "staleCount": sum(item["calcStatus"] == "stale" for item in values),
-        "unallocatedQuantity": _unallocated(plans),
-        "failedProducts": sorted(
-            InventoryArrivalState.objects.filter(
-                warehouse=WAREHOUSE, status="failed", product_code__in=codes
-            ).values_list("product_code", flat=True)
-        ),
-        "coveredThrough": max((item["coveredThrough"] for item in values if item["coveredThrough"]), default=None),
-        "salesAsOf": max((item["salesAsOf"] for item in values if item["salesAsOf"]), default=None),
+        "calculatedCount": done.count(),
+        "failedProducts": sorted(states.filter(status="failed").values_list("product_code", flat=True)),
+        "coveredThrough": _iso(covered["covered"]),
+        "salesAsOf": _iso(covered["sales"]),
     }
 
 
-# ───── 改数和结单 ─────
+# ───── 改到货数、点“完成”时记数 ─────
 
 
 def _lock_open_plan(plan_id: str) -> ReplenishmentPlanItem:
@@ -661,7 +766,7 @@ def _lock_open_plan(plan_id: str) -> ReplenishmentPlanItem:
     if plan is None:
         raise InventoryApiError("备货计划不存在", code="not_found", status=404)
     if plan.status != "confirmed" or not is_tracked(plan.warehouse):
-        raise InventoryApiError("只有广东仓已确认的计划可以改到货数或结单", code="plan_not_open", status=409)
+        raise InventoryApiError("只有广东仓已确认的计划可以改到货数", code="plan_not_open", status=409)
     return plan
 
 
@@ -699,7 +804,7 @@ def _replace_override(plan: ReplenishmentPlanItem, **values: object) -> None:
 def _action_result(principal: Principal, plan: ReplenishmentPlanItem) -> dict[str, object]:
     recalculated = _recalculate_after_action(principal, plan)
     plan.refresh_from_db()
-    return {"ok": True, "item": describe([plan])[plan.id], "recalculated": recalculated}
+    return {"ok": True, "item": present([plan])[plan.id], "recalculated": recalculated}
 
 
 def set_received(
@@ -736,56 +841,18 @@ def clear_override(principal: Principal, plan_id: str, reason: str, expected: in
     return _action_result(principal, plan)
 
 
-def _through_for_system_number(item: dict[str, object]) -> date:
-    """按系统数结单时占的货要和结单前一样：最近到货日，和已有人工记录的日期取较晚的。"""
-    override = item["override"] or {}
-    dates = [value for value in (item["lastArrivalDate"], override.get("throughDate")) if value]
-    return date.fromisoformat(max(dates)) if dates else shanghai_today()
+def record_completion(plan: ReplenishmentPlanItem, actor: str) -> None:
+    """点“完成”时记下当时的已到数和没到的件数。在改状态之前、同一事务内调用。
 
-
-def close(
-    principal: Principal, plan_id: str, received: int, through: date | None, reason: str, expected: int | None,
-) -> dict[str, object]:
-    from .plans import _apply_plan_update_locked
-
-    with transaction.atomic():
-        lock_active_authority()
-        try:
-            lock_stock_scope()
-        except InventoryApiError as error:
-            raise InventoryApiError("库存正在导入，请稍后再试", code="import_running", status=409) from error
-        plan = _lock_open_plan(plan_id)
-        _require_quantity(plan, received)
-        item = describe([plan])[plan.id]
-        current = item["receivedQuantity"]
-        _require_expected(current, expected)
-        if received == 0:
-            through = None
-        elif received != current:
-            through = _require_date(plan, through)
-            reason = _require_reason(reason)
-        else:
-            through = _through_for_system_number(item)
-        status = "completed" if received else "cancelled"
-        _replace_override(
-            plan, kind="close", active=True, received_quantity=received, through_date=through,
-            cancelled_quantity=int(plan.planned_quantity) - received, previous_received=current,
-            next_status=status, reason=reason, actor=principal.email,
-        )
-        # 已经不等货了，广东仓监控不该继续标“跟进”；取消时由现有 start_cycle 清空。
-        if status == "completed" and plan.guangdong_health:
-            plan.guangdong_health = {**plan.guangdong_health, "active": False}
-        _apply_plan_update_locked(plan, status, None, {})
-    return _action_result(principal, plan)
-
-
-def record_button_close(plan: ReplenishmentPlanItem) -> None:
-    """旧的“完成”按钮也留一条结单记录。在改状态之前、同一事务内调用。"""
+    日期取最近到货日和已有人工记录日期里较晚的，这样占的货和完成前一样。
+    """
     item = describe([plan])[plan.id]
     current = item["receivedQuantity"]
+    override = item["override"] or {}
+    dates = [value for value in (item["lastArrivalDate"], override.get("throughDate")) if value]
     _replace_override(
         plan, kind="close", active=True, received_quantity=current,
-        through_date=_through_for_system_number(item),
+        through_date=date.fromisoformat(max(dates)) if dates else shanghai_today(),
         cancelled_quantity=int(plan.planned_quantity) - current if current is not None else 0,
-        previous_received=current, next_status="completed", reason=BUTTON_REASON, actor=BUTTON_ACTOR,
+        previous_received=current, next_status="completed", actor=str(actor or "")[:320],
     )

@@ -21,13 +21,40 @@ export type PlanArrival = {
   orderDateAssumed: boolean;
   unbackedQuantity: number;
   override: {
-    kind: "set" | "clear" | "close";
+    kind: "set" | "clear" | "close";  // close：点“完成”时自动记下的
     receivedQuantity: number | null;
     throughDate: string | null;
     actor: string;
     reason: string;
     createdAt: string;
   } | null;
+  /** 以下字段由读取接口返回。 */
+  uncertain: boolean;
+  maybeMoreQuantity: number;
+  dueDate: string | null;
+  dueSource: "plan" | "cycle" | null;
+  leadDays: number | null;
+  leadSetAt: string | null;
+  graceUntil: string | null;
+  progress: "arrived" | "waiting" | "late" | "overdue" | null;
+  lateDays: number | null;
+  evidence: {
+    createdBy: string | null;
+    createdAt: string | null;
+    updatedAt: string | null;
+    orderDate: string | null;
+    buyer: string | null;
+    supplier: string | null;
+    dingtalkSyncedAt: string | null;
+    dingtalkSyncedBy: string | null;
+    groupNotifiedAt: string | null;
+    groupName: string | null;
+    groupNotifiedBy: string | null;
+    cancelledBy: string | null;
+    cancelledAt: string | null;
+    cancelReason: string | null;
+    receivedAtCancel: number | null;
+  };
 };
 
 type RecalculateResult = { nextCursor?: string | null; skipped?: string; failed?: unknown[] };

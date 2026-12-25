@@ -13,6 +13,8 @@ from zoneinfo import ZoneInfo
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 EXPORT_HOUR_LIMIT = 6  # 只有当天 00:00（含）到 06:00（不含）导出的快照才当分段点
 ROW_RATIO_PERCENT = 80  # 广东仓行数不得少于前一份可用快照的这个比例
+MATCH_FROM = 20  # 未到数达到这个件数才允许“几乎相等”
+MATCH_PERCENT = 2
 
 
 @dataclass(frozen=True)
@@ -57,6 +59,7 @@ class Plan:
     created_at: datetime
     planned: int
     override: Override | None = None
+    grace_until: date = date.max  # 过了这天还没到齐的排到后面
 
 
 @dataclass(frozen=True)
@@ -65,6 +68,8 @@ class Allocation:
     segment_index: int
     source: str  # estimated / manual
     quantity: int
+    basis: str = ""  # only / matched / order / overdue / manual
+    uncertain: bool = False
 
 
 def exported_in_window(batch: Batch) -> bool:
@@ -120,47 +125,109 @@ def build_segments(
     return segments
 
 
+def match_tolerance(outstanding: int) -> int:
+    return 0 if outstanding < MATCH_FROM else max(1, outstanding * MATCH_PERCENT // 100)
+
+
+def _capacity(plan: Plan, segment: Segment, manual: int, estimated: int) -> tuple[int, str]:
+    """这条计划在这一段最多还能拿几件，以及算系统分的还是人工数。"""
+    outstanding = plan.planned - manual - estimated
+    override = plan.override
+    if override is None:
+        return (outstanding if plan.status == "confirmed" else 0), "estimated"
+    fixed = int(override.received or 0)
+    if segment.start <= (override.through_date or date.max):
+        return min(outstanding, fixed - manual), "manual"
+    if plan.status != "confirmed":
+        return 0, "estimated"
+    return min(outstanding, plan.planned - fixed - estimated), "estimated"
+
+
+def _allocate_once(
+    plans: Sequence[Plan], segments: Sequence[Segment], starts: Mapping[str, date | None],
+    first_in_line: frozenset[str],
+) -> tuple[list[Allocation], list[int]]:
+    left_by_segment = [segment.received if segment.status == "ok" else 0 for segment in segments]
+    allocations: list[Allocation] = []
+    manual: dict[str, int] = {plan.id: 0 for plan in plans}
+    estimated: dict[str, int] = {plan.id: 0 for plan in plans}
+
+    for index in sorted(range(len(segments)), key=lambda item: segments[item].end):
+        segment = segments[index]
+        left = left_by_segment[index]
+        if left <= 0:
+            continue
+        day = segment.end - timedelta(days=1)
+        waiting: list[tuple[Plan, int, str]] = []
+        for plan in plans:
+            start = starts[plan.id]
+            if start is None or segment.start < start:
+                continue
+            cap, source = _capacity(plan, segment, manual[plan.id], estimated[plan.id])
+            if cap > 0:
+                waiting.append((plan, cap, source))
+        # 不止一条在等、货又不够分：分给谁都是推断。
+        uncertain = len(waiting) > 1 and left < sum(cap for _plan, cap, _source in waiting)
+        served: set[str] = set()
+
+        def give(plan: Plan, cap: int, source: str, basis: str) -> None:
+            nonlocal left
+            served.add(plan.id)
+            quantity = min(cap, left)
+            if quantity <= 0:
+                return
+            left -= quantity
+            (manual if source == "manual" else estimated)[plan.id] += quantity
+            allocations.append(Allocation(
+                plan.id, index, source, quantity,
+                "manual" if source == "manual" else basis, uncertain and source != "manual",
+            ))
+
+        for plan, cap, source in waiting:
+            if source == "manual" and plan.id in first_in_line:
+                give(plan, cap, source, "manual")
+        rest = [item for item in waiting if item[0].id not in served]
+        matches = [item for item in rest if abs(left - item[1]) <= match_tolerance(item[1])]
+        if left > 0 and len(matches) == 1:
+            give(*matches[0], "matched")
+            if left <= match_tolerance(matches[0][1]):
+                left_by_segment[index] = left
+                continue
+        for overdue in (False, True):
+            for plan, cap, source in rest:
+                if plan.id not in served and (day > plan.grace_until) == overdue:
+                    give(plan, cap, source, "only" if len(waiting) == 1 else "overdue" if overdue else "order")
+        left_by_segment[index] = left
+    return allocations, left_by_segment
+
+
 def allocate(
     plans: Iterable[Plan], segments: Sequence[Segment], usable: Sequence[Usable],
 ) -> tuple[list[Allocation], list[int]]:
-    """按下单先后分摊，人工记录也按这个顺序占货。返回分摊结果和每段剩下的件数。"""
-    left = [segment.received if segment.status == "ok" else 0 for segment in segments]
-    allocations: list[Allocation] = []
+    """每段依次：件数对得上的优先 → 没过门槛的按下单先后 → 过了门槛的按下单先后。
 
-    def take(plan_id: str, need: int, source: str, indexes: Iterable[int]) -> None:
-        for index in indexes:
-            if need <= 0:
-                return
-            quantity = min(need, left[index])
-            if quantity > 0:
-                left[index] -= quantity
-                need -= quantity
-                allocations.append(Allocation(plan_id, index, source, quantity))
-
-    ordered = sorted(range(len(segments)), key=lambda index: segments[index].end)
-    for plan in sorted(plans, key=lambda item: (item.order_date, item.created_at, item.id)):
-        if plan.status not in {"confirmed", "completed"}:
-            continue
-        start = plan_start(usable, plan.order_date)
-        if start is None:
-            continue
-        available = [index for index in ordered
-                     if segments[index].status == "ok" and segments[index].start >= start]
-        override = plan.override
-        if override is not None:
-            fixed = int(override.received or 0)
-            through = override.through_date or date.max
-            take(plan.id, fixed, "manual", [i for i in available if segments[i].start <= through])
-            if plan.status == "confirmed":
-                take(plan.id, plan.planned - fixed, "estimated",
-                     [i for i in available if segments[i].start > through])
-        elif plan.status == "confirmed":
-            take(plan.id, plan.planned, "estimated", available)
-    return allocations, left
+    人工数优先：按上面算完后还有人工数没对上到货的，让它们在各自日期以内的段里先拿，
+    整个货品重算一次。返回分摊结果和每段剩下（未分配）的件数。
+    """
+    ordered = sorted(
+        (plan for plan in plans if plan.status in {"confirmed", "completed"}),
+        key=lambda item: (item.order_date, item.created_at, item.id),
+    )
+    starts = {plan.id: plan_start(usable, plan.order_date) for plan in ordered}
+    allocations, left = _allocate_once(ordered, segments, starts, frozenset())
+    matched: dict[str, int] = {}
+    for item in allocations:
+        if item.source == "manual":
+            matched[item.plan_id] = matched.get(item.plan_id, 0) + item.quantity
+    short = frozenset(
+        plan.id for plan in ordered
+        if plan.override is not None and matched.get(plan.id, 0) < int(plan.override.received or 0)
+    )
+    return _allocate_once(ordered, segments, starts, short) if short else (allocations, left)
 
 
 def received_total(status: str, override: Override | None, estimated: int) -> int | None:
-    """“已到”的唯一口径。返回 None 表示结单时没核算。"""
+    """“已到”的唯一口径。返回 None 表示完成时没核算。"""
     if status == "completed":
         return override.received if override is not None and override.kind == "close" else None
     if override is not None:
