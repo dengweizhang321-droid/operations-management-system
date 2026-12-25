@@ -7,6 +7,7 @@ import { requestJson } from "@/lib/http/api-client";
 import type {
   PlanArrival,
   PlanArrivalDetail,
+  PlanArrivalDoubt,
   PlanArrivalSegment,
   PlanArrivalSummary,
   PlanTimelineEntry,
@@ -33,6 +34,13 @@ const fieldLabel: Record<string, string> = {
   department: "部门", planType: "类型", orderDate: "下单日", expectedArrivalDate: "预计到货日",
   requiresInspection: "是否验货", currentStockQuantity: "现有库存", sales30dQuantity: "近30天销量",
   suggestedQuantity: "建议数量", coverageDaysTenths: "预计消耗周期(0.1天)", reason: "备货原因", notes: "备注",
+};
+
+const DOUBT_NOTE: Record<PlanArrivalDoubt, string> = {
+  waiting: "推算，可能属于另一条计划",
+  rebound: "推算，可能是盘点或归还",
+  uncounted: "推算，可能属于已完成的那条",
+  crosses: "推算，分不清是哪天到的",
 };
 
 const monthDay = (value: string | null | undefined) => (value ? value.slice(5, 10) : "");
@@ -218,7 +226,7 @@ function cellOf(plan: ReplenishmentPlanItem, arrival: PlanArrival): { main: stri
   else if (arrival.progress === "arrived") notes.push({ text: "已到齐" });
   const lagging = plan.status === "confirmed" && arrival.calcStatus === "lagging";
   if (lagging) notes.push({ text: arrival.coveredThrough ? `库存只算到 ${monthDay(arrival.coveredThrough)}` : "库存还没算到下单之后" });
-  if (arrival.uncertain) notes.push({ text: "推算，可能属于另一条计划" });
+  if (arrival.uncertain) notes.push({ text: arrival.doubts[0] ? DOUBT_NOTE[arrival.doubts[0]] : "推算" });
   if (plan.status === "confirmed" && (arrival.calcStatus === "stale" || arrival.calcStatus === "waiting_sales")) notes.push({ text: "待更新" });
   if (arrival.override && (arrival.override.kind === "set" || arrival.override.throughDate)) notes.push({ text: "人工确认" });
   if (!notes.length && arrival.lastArrivalDate) notes.push({ text: `最近 ${arrivalDays(arrival, monthDay)}` });
@@ -337,16 +345,24 @@ function conclusion(plan: ReplenishmentPlanItem, detail: PlanArrivalDetail): str
 
 function doubtText(arrival: PlanArrival, segments: PlanArrivalSegment[]): string {
   const confirmedUntil = arrival.override?.throughDate;
-  const doubtful = segments.filter(segment => segment.uncertain && (!confirmedUntil || segment.segmentStart > confirmedUntil));
+  const recent = segments.filter(segment => !confirmedUntil || segment.segmentStart > confirmedUntil);
   const day = (segment: PlanArrivalSegment) => monthDay(dayBefore(segment.segmentEnd));
-  if (arrival.maybeMoreQuantity > 0) {
-    const lines = doubtful.flatMap(segment => segment.others.map(other =>
-      `${day(segment)} 到的 ${segment.receivedQuantity} 件里有 ${other.quantity} 件算给了 ${monthDay(other.orderDate)} 下单的那条`));
-    return `：${lines.length ? `${lines.join("，")}，其中` : ""}最多 ${arrival.maybeMoreQuantity} 件可能是这条的`;
-  }
-  const lines = doubtful.filter(segment => segment.planQuantity > 0)
-    .map(segment => `${day(segment)} 到的 ${segment.receivedQuantity} 件里有 ${segment.planQuantity} 件算给了这条`);
-  return lines.length ? `：${lines.join("，")}，同时还有别的计划在等` : "";
+  // 跨过人工日期的段起点在那天之前，不能按“之后到的”筛掉。
+  const daysWith = (doubt: PlanArrivalDoubt) => segments.filter(segment => segment.doubts.includes(doubt)).map(day).join("、");
+  const reasons = arrival.doubts.map(doubt => {
+    if (doubt === "rebound") return `${daysWith(doubt)} 增加的库存之前有过对不上的减少、数量接近，可能是盘点调整或借出归还`;
+    if (doubt === "uncounted") return `${daysWith(doubt)} 到的货可能属于之前没核算过就完成的那条`;
+    if (doubt === "crosses") return `${daysWith(doubt)} 那段缺快照、跨过了人工确认的日期，分不清是哪天到的`;
+    if (arrival.maybeMoreQuantity > 0) {
+      const lines = recent.flatMap(segment => segment.others.filter(other => other.maybe).map(other =>
+        `${day(segment)} 到的 ${segment.receivedQuantity} 件里有 ${other.quantity} 件算给了 ${monthDay(other.orderDate)} 下单的那条`));
+      return `${lines.length ? `${lines.join("，")}，其中` : ""}最多 ${arrival.maybeMoreQuantity} 件可能是这条的`;
+    }
+    const lines = recent.filter(segment => segment.doubts.includes("waiting") && segment.planQuantity > 0)
+      .map(segment => `${day(segment)} 到的 ${segment.receivedQuantity} 件里有 ${segment.planQuantity} 件算给了这条`);
+    return lines.length ? `${lines.join("，")}，同时还有别的计划在等` : "还有别的计划在等";
+  });
+  return reasons.length ? `：${reasons.join("；")}` : "";
 }
 
 function Facts({ plan, arrival }: { plan: ReplenishmentPlanItem; arrival: PlanArrival }) {

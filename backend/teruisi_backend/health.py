@@ -599,7 +599,7 @@ REQUIRED_INVENTORY_COLUMNS = {
     },
     "replenishment_plan_arrival_allocations": {
         "id", "plan_id", "product_code", "source", "source_key", "arrival_date", "quantity",
-        "basis", "uncertain", "computed_at",
+        "basis", "uncertain", "doubts", "computed_at",
     },
     "replenishment_plan_arrival_overrides": {
         "id", "plan_id", "kind", "active", "received_quantity", "through_date",

@@ -150,6 +150,8 @@ class ArrivalRulesTests(SimpleTestCase):
             segments = rules.build_segments(days, day(0), stock, {}, day(9))
             allocations, _left = rules.allocate([plan], segments, days)
             self.assertEqual([item.uncertain for item in allocations], [expected])
+            # 只有一条计划：原因只能是库存先减后增，不能说还有别的计划在等。
+            self.assertEqual([item.doubts for item in allocations], ["rebound" if expected else ""])
 
     def test_quantity_match_tolerance(self):
         self.assertEqual([rules.match_tolerance(value) for value in (1, 19, 20, 99, 100, 350, 500)],
@@ -494,7 +496,9 @@ class ArrivalFlowTests(TestCase):
         self.publish(-9, 500)
         self.ship(-1, 1, code="OTHER")
         arrivals.recalculate(OPERATOR, start=True)
-        self.assertTrue(arrivals.plans_view(["old"])["items"][0]["uncertain"])
+        value = arrivals.plans_view(["old"])["items"][0]
+        self.assertEqual((value["uncertain"], value["doubts"]), (True, ["uncounted"]))
+        self.assertEqual(arrivals.detail("old")["segments"][0]["doubts"], ["uncounted"])
 
     def test_late_days_count_from_the_earliest_possible_day_and_a_recount_is_shown(self):
         self.plan("A", -12, 7)

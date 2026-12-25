@@ -7,6 +7,9 @@ import {
 export type PlanArrivalCalcStatus =
   | "ok" | "waiting_sales" | "lagging" | "stale" | "failed" | "no_baseline" | "not_started" | "not_supported";
 
+/** 为什么是推算：别的计划在等 / 库存先减后增 / 没核算过就完成的计划 / 跨过人工日期。 */
+export type PlanArrivalDoubt = "waiting" | "rebound" | "uncounted" | "crosses";
+
 export type PlanArrival = {
   planId: string;
   calcStatus: PlanArrivalCalcStatus;
@@ -32,6 +35,7 @@ export type PlanArrival = {
   } | null;
   /** 以下字段由读取接口返回。 */
   uncertain: boolean;
+  doubts: PlanArrivalDoubt[];
   maybeMoreQuantity: number;
   dueDate: string | null;
   dueSource: "plan" | "cycle" | null;
@@ -82,7 +86,8 @@ export type PlanArrivalSegment = {
   planQuantity: number;
   basis: "only" | "matched" | "order" | "overdue" | "manual" | null;
   uncertain: boolean;
-  others: Array<{ planId: string; orderDate: string | null; quantity: number }>;
+  doubts: PlanArrivalDoubt[];
+  others: Array<{ planId: string; orderDate: string | null; quantity: number; maybe: boolean }>;
   unallocatedQuantity: number;
 };
 

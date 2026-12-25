@@ -609,6 +609,7 @@ class PlanArrivalAllocation(models.Model):
     # only 当时只有它在等 / matched 件数对得上 / order 按下单先后 / overdue 过门槛后才轮到 / manual 人工
     basis = models.CharField(max_length=16, blank=True, default="")
     uncertain = models.BooleanField(default=False)
+    doubts = models.CharField(max_length=64, blank=True, default="")  # 推算的原因，见 arrival_rules
     computed_at = models.DateTimeField(default=timezone.now)
 
     class Meta:

@@ -94,6 +94,11 @@ class Migration(migrations.Migration):
             name="uncertain",
             field=models.BooleanField(default=False),
         ),
+        migrations.AddField(
+            model_name="planarrivalallocation",
+            name="doubts",
+            field=models.CharField(blank=True, default="", max_length=64),
+        ),
         # 回退时表和列整体删除；群通知的按列授权保留也无害。
         migrations.RunPython(grant, migrations.RunPython.noop),
     ]

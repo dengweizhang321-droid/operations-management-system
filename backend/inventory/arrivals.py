@@ -370,7 +370,7 @@ def _recalculate_product(context: Context, code: str, anchor_dates: tuple[date, 
             wanted[key] = {
                 "plan_id": item.plan_id, "product_code": code, "source": item.source, "source_key": key[2],
                 "arrival_date": segment.end - timedelta(days=1), "quantity": item.quantity,
-                "basis": item.basis, "uncertain": item.uncertain,
+                "basis": item.basis, "uncertain": item.uncertain, "doubts": item.doubts,
             }
         changed |= _sync_rows(PlanArrivalAllocation, existing, wanted, now)
 
@@ -501,6 +501,15 @@ def _override_payload(item: PlanArrivalOverride) -> dict[str, object]:
     }
 
 
+DOUBT_ORDER = ("waiting", "rebound", "uncounted", "crosses")
+
+
+def _doubts(rows: list[PlanArrivalAllocation]) -> list[str]:
+    """这些分摊为什么是推算，按页面要先说的顺序。"""
+    found = {name for row in rows for name in row.doubts.split(",")}
+    return [name for name in DOUBT_ORDER if name in found]
+
+
 def describe(plans: list[ReplenishmentPlanItem]) -> dict[str, dict[str, object]]:
     """每条计划的到货数。页面、改数时的核对和点“完成”时记数都用这一份。"""
     tracked = [plan for plan in plans if is_tracked(plan.warehouse)]
@@ -603,6 +612,7 @@ def describe(plans: list[ReplenishmentPlanItem]) -> dict[str, dict[str, object]]
             # 缺了几天快照时只知道货在这几天里到的：这是最早可能的那天。
             "lastArrivalFrom": None,
             "recognizedNow": None,
+            "doubts": _doubts(rows),
             "coveredThrough": state.covered_through if state else None,
             "salesAsOf": state.sales_as_of if state else None,
             "orderDateAssumed": plan.order_date is None,
@@ -692,8 +702,9 @@ def _maybe_more(plans: list[ReplenishmentPlanItem], values: dict[str, dict[str, 
         return {}
     codes = {plan.product_code for plan in open_plans}
     doubtful: dict[str, list[tuple[str, date, str, int]]] = defaultdict(list)
+    # 只有“别的计划在等”造成的推算，那些货才可能是这条的。
     for code, plan_id, arrived, key, quantity in PlanArrivalAllocation.objects.filter(
-        product_code__in=codes, uncertain=True
+        product_code__in=codes, uncertain=True, doubts__contains="waiting"
     ).values_list("product_code", "plan_id", "arrival_date", "source_key", "quantity"):
         doubtful[code].append((plan_id, arrived, key, int(quantity)))
     starts = {
@@ -748,15 +759,15 @@ def present(plans: list[ReplenishmentPlanItem]) -> dict[str, dict[str, object]]:
     }
     groups = _group_notifications(set(ids))
     maybe = _maybe_more(plans, values)
-    doubtful = set(PlanArrivalAllocation.objects.filter(
-        plan_id__in=ids, uncertain=True).values_list("plan_id", flat=True))
     for plan in plans:
         value, baseline = values[plan.id], baselines.get(plan.id)
         due = baseline.due_date if baseline else None
         grace = baseline.grace_until if baseline else None
         progress, late_days = _progress(value, due, grace) if plan.status != "cancelled" else (None, None)
+        if maybe.get(plan.id, 0) > 0 and "waiting" not in value["doubts"]:
+            value["doubts"] = ["waiting", *value["doubts"]]
         value.update({
-            "uncertain": plan.id in doubtful or maybe.get(plan.id, 0) > 0,
+            "uncertain": bool(value["doubts"]),
             "maybeMoreQuantity": maybe.get(plan.id, 0),
             "dueDate": _iso(due),
             "dueSource": (baseline.due_source or None) if baseline else None,
@@ -812,11 +823,13 @@ def _segments_for(plan: ReplenishmentPlanItem) -> list[dict[str, object]]:
             "planQuantity": sum(int(item.quantity) for item in mine),
             "basis": mine[0].basis if mine else None,
             "uncertain": any(item.uncertain for item in items),
+            "doubts": _doubts(mine),
             "others": [
                 {
                     "planId": item.plan_id,
                     "orderDate": _iso(effective_order_date(others[item.plan_id])) if item.plan_id in others else None,
                     "quantity": int(item.quantity),
+                    "maybe": "waiting" in item.doubts,
                 }
                 for item in items if item.plan_id != plan.id
             ],

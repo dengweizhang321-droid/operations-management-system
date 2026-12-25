@@ -77,6 +77,7 @@ class Allocation:
     quantity: int
     basis: str = ""  # only / matched / order / overdue / manual
     uncertain: bool = False
+    doubts: str = ""  # 为什么是推算：waiting,rebound,uncounted,crosses，逗号分隔
 
 
 def exported_in_window(batch: Batch) -> bool:
@@ -204,14 +205,18 @@ def _allocate_once(
                 limit[plan.id] = max(0, plan.closed_received - manual[plan.id] - estimated[plan.id])
             if confirmed + extra > 0:
                 waiting.append((plan, confirmed, extra))
-        # 不止一条在等、货又不够分：分给谁都是推断。
-        uncertain = len(waiting) > 1 and left < sum(confirmed + extra for _plan, confirmed, extra in waiting)
-        # 库存先减后增，或者有没核算过就完成的计划（货可能是它的）时，分给谁也都不能当确定的。
-        uncertain = uncertain or segment.rebound or any(
+        # 这一段分出去的货为什么不能当确定的。页面按原因写字，不能张冠李戴。
+        reasons: list[str] = []
+        if len(waiting) > 1 and left < sum(confirmed + extra for _plan, confirmed, extra in waiting):
+            reasons.append("waiting")  # 不止一条在等、货又不够分
+        if segment.rebound:
+            reasons.append("rebound")  # 库存先减后增，可能根本不是到货
+        if any(
             plan.uncounted_until is not None and segment.start <= plan.uncounted_until
             and (starts[plan.id] is None or segment.start >= starts[plan.id])
             for plan in plans
-        )
+        ):
+            reasons.append("uncounted")  # 货可能是没核算过就完成的那条的
 
         def give(plan: Plan, confirmed: int, extra: int, basis: str) -> int:
             nonlocal left
@@ -229,8 +234,9 @@ def _allocate_once(
                 # 跨过人工日期的那一段里多出来的，分不清是哪天到的，标推算。
                 crosses = plan.override is not None and segment.start <= (plan.override.through_date or date.max)
                 estimated[plan.id] += quantity - counted
+                doubts = reasons + ["crosses"] if crosses else reasons
                 allocations.append(Allocation(
-                    plan.id, index, "estimated", quantity - counted, basis, uncertain or crosses))
+                    plan.id, index, "estimated", quantity - counted, basis, bool(doubts), ",".join(doubts)))
             return quantity
 
         rest: list[tuple[Plan, int, int]] = []
