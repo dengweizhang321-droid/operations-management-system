@@ -11,11 +11,14 @@ import time
 from pathlib import Path
 from unittest.mock import patch
 
+from django.db import connection
 from django.test import RequestFactory, SimpleTestCase, TestCase, override_settings
+from django.test.utils import CaptureQueriesContext
 from django.urls import URLPattern, URLResolver, get_resolver
 
 from access_control.models import AccessControlDataRevision, AppUser, PermissionAuditEvent, StaffProfile
 from access_control.policy import PolicyError, normalize_scope, scope_covers
+from access_control.service import resolve_user, user_state
 from access_control.store_scope import StoreScopeError, registered_stores, resolve_principal_stores, resolve_store
 from sales.auth import PrincipalEnvelopeError, verify_principal
 from sales.tests.factories import TEST_SECRET
@@ -202,6 +205,23 @@ class StoreAccountRecordTests(TestCase):
         only_grants = self.update(2, scope=bound(STORE_B), canViewCost=True)
         self.assertEqual(only_grants.status_code, 200, only_grants.content)
         self.assertEqual(self.update(3, scope=bound(STORE_B), canViewCost=True).status_code, 400)
+
+    def test_stores_and_grants_are_read_together(self):
+        self.assertEqual(self.create().status_code, 201)
+        account = resolve_user(STAFF)
+        self.assertEqual(self.update(1, scope=bound(STORE_B), canViewCost=False).status_code, 200)
+        # What was resolved before the rebinding stays one consistent pair.
+        state = user_state(account)
+        self.assertEqual((state["scope"], state["canViewCost"]), (bound(STORE_A), True))
+        with CaptureQueriesContext(connection) as queries:
+            state = user_state(resolve_user(STAFF))
+        self.assertEqual((state["scope"], state["canViewCost"]), (bound(STORE_B), False))
+        grant_reads = [query["sql"] for query in queries if "access_control_staff_profiles" in query["sql"]]
+        self.assertEqual(len(grant_reads), 1)
+        self.assertIn('FROM "access_control_users"', grant_reads[0])
+        with CaptureQueriesContext(connection) as queries:
+            resolve_user(ADMIN)
+        self.assertNotIn("access_control_staff_profiles", " ".join(query["sql"] for query in queries))
 
     def test_invalid_bindings_are_rejected_without_writing(self):
         cases = [

@@ -70,7 +70,13 @@ def _is_store_scope(scope: dict[str, list[str]] | None) -> bool:
 
 
 def _profile_state(user: AppUser) -> dict[str, Any]:
-    profile = StaffProfile.objects.filter(user_id=user.email).first()
+    # ``resolve_user`` joins the grants into the statement that read the account.
+    # Every other caller reads them fresh, leaving nothing cached on the object,
+    # so a state taken after a save never shows the grants from before it.
+    if AppUser.staff_profile.is_cached(user):
+        profile = getattr(user, "staff_profile", None)
+    else:
+        profile = StaffProfile.objects.filter(user_id=user.email).first()
     if profile is None:
         return {"jobLabel": "", "pages": [], "canViewCost": False}
     return {
@@ -190,6 +196,11 @@ def resolve_user(email_input: object) -> AppUser:
     except PolicyError as error:
         raise AccessControlError(str(error)) from error
     user = AppUser.objects.select_related("role").filter(email=email).first()
+    if user is not None and isinstance(user.scope, dict) and "stores" in user.scope:
+        # Read again with the grants in one statement: two reads could pair the old
+        # stores with the new grants when a rebinding lands between them. Other
+        # accounts never touch the grants table.
+        user = AppUser.objects.select_related("role", "staff_profile").filter(email=email).first()
     if user is None or user.status != "active" or user.role_id not in ROLE_CODES:
         raise AccessControlError("当前账号未获得智能管理系统访问权限", code="access_denied", status=403)
     user_state(user)
