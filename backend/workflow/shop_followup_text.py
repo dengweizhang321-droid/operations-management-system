@@ -1,0 +1,133 @@
+"""单店异常跟进的消息文字（纯拼装）。数字都由规则算好后传进来，AI 不参与。"""
+from __future__ import annotations
+
+from datetime import date
+
+from .shop_followup_rules import money, short_name
+
+SUMMARY_SLOT = "{{小结}}"
+CLOSED_LABELS = {"sales_mom": "比前 7 天少卖的问题", "sales_yoy": "同比问题", "stock_out": "缺货问题"}
+RESEND = "上次消息可能没送到，再说一次。"
+
+
+def day(value: str | date) -> str:
+    value = date.fromisoformat(value) if isinstance(value, str) else value
+    return f"{value.month} 月 {value.day} 日"
+
+
+def percent(drop_bp: int) -> str:
+    return f"{round(drop_bp / 100)}%"
+
+
+def sales_amounts(kind: str, evidence: dict) -> str:
+    if kind == "sales_mom":
+        return (f"近 7 天成交 {money(evidence['current'])}，前 7 天 {money(evidence['previous'])}"
+                "（京东交易概况）")
+    return (f"近 7 天发货 {money(evidence['current'])}，去年同期 {money(evidence['previous'])}"
+            "（按发货额计算：吉客云正向发货额，没扣退款）")
+
+
+def cause_lines(causes: list, with_products: bool) -> list[str]:
+    lines = []
+    for cause in causes:
+        if cause["id"] == "orders":
+            lines += [f"· {line}" for line in cause["lines"]]
+        elif cause["state"] != "ok":
+            lines.append(f"· {cause['label']}：{cause['note']}")
+        elif cause["id"] == "products":
+            if not cause["lines"]:
+                lines.append(f"· {cause['note']}")
+            elif with_products:
+                lines += ["· 少卖最多：", *[f"  {line}" for line in cause["lines"]]]
+            else:
+                lines.append(f"· 少卖最多的商品有 {len(cause['lines'])} 个，明细略")
+        else:
+            label = "访客（按天相加）" if cause["id"] == "visitors" else cause["label"]
+            line = f"· {label}：{cause['currentText']}，前 7 天 {cause['previousText']}"
+            if cause["changeText"]:
+                line += f"，{cause['changeText']}"
+            if cause["id"] == "conversion" and cause["note"]:
+                line += f"；{cause['note']}"
+            lines.append(line)
+    return lines
+
+
+def stock_title(evidence: dict, object_key: str, name: str) -> str:
+    title = f"{object_key} {short_name(name)}"
+    if evidence.get("verdict") == "no_stock":
+        return f"{title} 无库存可用"
+    return f"{title} 紧急补货，没有备货计划"
+
+
+def stock_lines(evidence: dict) -> list[str]:
+    available = evidence.get("available")
+    line = f"广东仓可用 {'无记录' if available is None else available}"
+    if evidence.get("turnoverDays") is not None:
+        line += f"，按销量能卖 {round(evidence['turnoverDays'])} 天"
+    if evidence.get("leadDays") is not None:
+        line += f"，生产要 {evidence['leadDays']} 天"
+    lines = [line]
+    status, quantity = evidence.get("planStatus"), evidence.get("planQuantity")
+    ordered = f"，{day(evidence['planOrderDate'])}下单" if evidence.get("planOrderDate") else ""
+    if status == "confirmed" and quantity:
+        lines.append(f"备货计划：已确认 {quantity}{ordered}")
+    elif status == "draft":
+        lines.append("备货计划：有一张草稿没确认")
+    else:
+        lines.append("备货计划：没有")
+    lines.append(f"涉及 {len(evidence.get('skuIds') or [])} 个 SKU，近 30 天成交 {money(evidence.get('amount30Cents'))}")
+    return lines
+
+
+def first_block(issue, with_products: bool) -> list[str]:
+    evidence = issue.evidence
+    if issue.kind == "stock_out":
+        return [stock_title(evidence, issue.object_key, issue.object_name), *stock_lines(evidence)]
+    compare = "比前 7 天" if issue.kind == "sales_mom" else "比去年同期"
+    lines = [f"{compare}少卖 {percent(evidence['dropBp'])}", sales_amounts(issue.kind, evidence),
+             *cause_lines(evidence.get("causes") or [], with_products)]
+    if issue.kind == "sales_yoy":
+        lines.append("访客、转化和推广没有去年的数据，上面是和前 7 天比。")
+    return lines
+
+
+def remind_block(issue, age: int) -> list[str]:
+    evidence = issue.evidence
+    if issue.kind == "stock_out":
+        return [f"缺货问题已经第 {age} 天，还没恢复：{stock_title(evidence, issue.object_key, issue.object_name)}",
+                *stock_lines(evidence), "这是最后一次提醒。"]
+    return [f"{CLOSED_LABELS[issue.kind]}已经第 {age} 天，还没恢复。{sales_amounts(issue.kind, evidence)}，"
+            f"少 {percent(evidence['dropBp'])}。这是最后一次提醒。"]
+
+
+def closed_block(issue, age: int) -> list[str]:
+    subject = CLOSED_LABELS[issue.kind]
+    if issue.kind == "stock_out":
+        subject += f" {issue.object_key} {short_name(issue.object_name)}"
+    if issue.status == "out_of_scope":
+        return [f"{subject}：已移出监控清单，不再判断。"]
+    reason = f"{issue.close_reason}，" if issue.close_reason else ""
+    return [f"{subject}已恢复，结案。{reason}从发现到结案 {age} 天。"]
+
+
+def weekly_block(issue, age: int) -> list[str]:
+    drop = issue.evidence.get("dropBp")
+    change = f"比去年同期少 {percent(drop)}" if drop and drop > 0 else "已不低于去年同期"
+    return [f"同比问题还在：近 7 天发货{change}，已经第 {age} 天。"]
+
+
+def missing_block(missing: dict, checked: list[str], new_count: int) -> list[str]:
+    lines = ["有数据没到，今天有项目没判断：" if set(missing) - {"日期表"} else "日期表需要补填："]
+    lines += [f"· {label}：{'；'.join(reasons)}" for label, reasons in missing.items()]
+    if checked:
+        lines.append(f"{'、'.join(checked)}已查" + ("，没有新问题。" if not new_count else "。"))
+    return lines
+
+
+def coverage_line(stock: dict) -> str:
+    coverage = stock["coverage"]
+    text = f"缺货只查了监控清单里的货品，约占本店近 30 天销售额 {round(coverage['bp'] / 100)}%"
+    if coverage["days"] < 30:
+        text += f"（商品数据只有 {coverage['days']} 天）"
+    planned = sum(product["verdict"] == "planned" for product in stock["products"].values())
+    return text + "。" + (f"另有 {planned} 个紧急但已有备货计划，不重复提醒。" if planned else "")
