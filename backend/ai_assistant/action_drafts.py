@@ -376,6 +376,8 @@ def _validate_kind_payload(action_kind: str, payload: dict[str, Any]) -> dict[st
         has_items = isinstance(items, list) and len(items) > 0
         if not has_plans and not has_items:
             raise AiError("备货派单草稿必须提供非空的 planIds 或 items", "invalid_request", 400)
+        if "skipFreshnessCheck" in payload and type(payload["skipFreshnessCheck"]) is not bool:
+            raise AiError("skipFreshnessCheck 必须是布尔值", "invalid_request", 400)
         if payload.get("payloadSha256") and payload.get("expectedSha256") and str(payload["payloadSha256"]) != str(payload["expectedSha256"]):
             raise AiError("备货派单草稿摘要不一致", "digest_mismatch", 409)
         return dict(payload)
@@ -494,6 +496,9 @@ def create_draft(body: dict[str, Any], principal) -> dict[str, Any]:
     project_id = identifier(body["projectId"], "projectId") if body.get("projectId") else None
     source_channel = choice(str(body.get("sourceChannel") or "web"), ["web", "dingtalk"], "sourceChannel")
     clean_payload = _validate_kind_payload(action_kind, body["payload"])
+    if action_kind == "replenishment_dispatch_draft" and clean_payload.get("skipFreshnessCheck") is True:
+        # The person confirming must see that the stale-stock check is switched off.
+        summary = ("⚠️ 本草稿忽略库存快照过期校验，确认即表示按过期库存下单。\n" + summary)[:800]
     payload_json = canonical(clean_payload)
     payload_digest = digest({"actionKind": action_kind, "title": title, "payload": clean_payload})
     now = timezone.now()

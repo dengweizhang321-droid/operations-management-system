@@ -110,7 +110,7 @@ def _store(row, status: str, *, error_message: str = "", receipt: dict[str, Any]
 def record_failure(row, error: BaseException, *, extra: dict[str, Any] | None = None) -> AiError:
     """Store a failed run on the draft and return the error to raise."""
     if not is_unknown(error):
-        _store(row, "failed", error_message=str(error))
+        _store(row, "failed", error_message=str(error), receipt=dict(extra) if extra else None)
         return error
     if isinstance(error, AiError):
         detail, code = str(error), error.code

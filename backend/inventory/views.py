@@ -477,7 +477,9 @@ def replenishment(request: HttpRequest) -> JsonResponse:
                 if not manual and overview_data["quality"]["recommendationsSuppressed"]:
                     raise InventoryApiError("库存数据质量门禁未通过，已暂停创建精确补货计划", code="conflict", status=409)
                 if overview_data["sync"]["inventoryStale"] and body.get("acknowledgeStale") is not True:
-                    raise InventoryApiError("库存快照已过期，请先同步或明确确认继续", code="conflict", status=409)
+                    raise InventoryApiError(
+                        f"库存快照已过期（快照日期 {overview_data['sync'].get('inventoryAsOf') or '未知'}），"
+                        "请先同步或明确确认继续", code="conflict", status=409)
                 if not overview_data["items"]:
                     raise InventoryApiError("当前库存快照中未找到该货品与仓库", code="not_found", status=404)
                 item = overview_data["items"][0]; suggested = item["suggestedQuantity"]
@@ -566,7 +568,9 @@ def replenishment_import(request: HttpRequest) -> JsonResponse:
             if not sources["latestBatchId"]:
                 raise InventoryApiError("当前没有可用于创建备货计划的库存快照", code="conflict", status=409)
             if sources["inventoryStale"] and not acknowledge_stale:
-                raise InventoryApiError("库存快照已过期，请先同步或明确确认继续", code="conflict", status=409)
+                raise InventoryApiError(
+                    f"库存快照已过期（快照日期 {sources.get('inventoryAsOf') or '未知'}），请先同步或明确确认继续",
+                    code="conflict", status=409)
             by_key = sources["itemsByKey"]
             if not isinstance(by_key, dict):
                 raise InventoryApiError("当前库存快照无法生成备货计划", code="service_unavailable", status=503)

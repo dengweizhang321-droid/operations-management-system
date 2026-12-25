@@ -378,6 +378,23 @@ def run_command(name: str, args: dict[str, Any], operation: PiOperation, princip
                     or "相同动作正在执行或结果还不确定，没有重复执行；请先到系统里核对。",
                 },
             }
+        # Within one user message nobody can have read the stale warning and agreed to it.
+        if clean_payload.get("acknowledgeStale") is True and AiConfirmedActionDraft.objects.filter(
+            owner_email=owner_email,
+            status="failed",
+            error_message__contains="库存快照已过期",
+            receipt_json__contains=f'"operationId":"{operation.id}"',
+        ).exists():
+            return {
+                "ok": False,
+                "mode": "full_auto",
+                "autoExecuted": False,
+                "actionKind": action_kind,
+                "error": {
+                    "code": "stale_needs_user",
+                    "message": "库存快照已过期，本轮已停下。请把过期情况告诉用户，用户在下一条消息明确要求继续后才能按过期库存建单。",
+                },
+            }
         confirm_code = action_drafts._generate_confirm_code(owner_email)
         row = AiConfirmedActionDraft.objects.create(
             id=uid("ai-act-draft"),

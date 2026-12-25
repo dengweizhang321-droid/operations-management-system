@@ -843,7 +843,8 @@ def execute_inventory_plan_action(
             raise AiError("备货计划状态只能是 draft 或 confirmed", "invalid_request", 400)
         default_inspection = bool(payload.get("requiresInspection", False))
         default_notes = text(str(payload.get("notes") or ""), "notes", 1000, empty=True)
-        acknowledge_stale = bool(payload.get("acknowledgeStale", True))
+        # Stale stock stops the plan unless the user asked to go on with it.
+        acknowledge_stale = payload.get("acknowledgeStale") is True
 
         rows: list[dict[str, Any]] = []
         total_qty = 0
@@ -928,7 +929,7 @@ def execute_inventory_plan_action(
             "key": f"{warehouse}\x1f{product_code}",
             "plannedQuantity": qty,
             "manual": True,
-            "acknowledgeStale": bool(payload.get("acknowledgeStale", True)),
+            "acknowledgeStale": payload.get("acknowledgeStale") is True,
             "status": str(payload.get("status") or "confirmed"),
             "requiresInspection": bool(payload.get("requiresInspection", False)),
         }
