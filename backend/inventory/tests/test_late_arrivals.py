@@ -130,13 +130,32 @@ class LateReminderTests(TestCase):
         self.count()
         update_plan("done", "completed", None, actor_email="op@example.invalid")
         update_plan("gone", "cancelled", None, actor_email="op@example.invalid")
-        # 按设计只提算过的：同货品有计划变动、还没重算时先不提；下一次导入会重算。
-        self.assertEqual(self.listed(), [])
+        self.assertEqual(self.listed(), ["by-hand"])
         arrivals.recalculate(flow.OPERATOR)
         self.assertEqual(self.listed(), ["by-hand"])
         arrivals.set_received(flow.OPERATOR, "by-hand", 10, self.at(-2), "点过货", 0)
         self.assertEqual(self.listed(), [])
         self.assertEqual(arrivals.late(self.at(0))["total"], 0)
+
+    def test_a_change_elsewhere_does_not_silence_a_counted_plan(self):
+        self.expect("A")
+        self.expect("done")
+        self.count()
+        update_plan("done", "completed", None, actor_email="op@example.invalid")
+        # 上次核算之后才建的还没算过，不提。
+        self.expect("new")
+        self.assertEqual(arrivals.describe(list(ReplenishmentPlanItem.objects.filter(id="A")))["A"]["calcStatus"], "stale")
+        self.assertEqual((self.listed(), arrivals.late(self.at(-28))["total"]), (["A"], 1))
+
+    def test_an_uncalculated_change_is_still_silent_when_stock_data_is_behind(self):
+        self.expect("A")
+        self.expect("done")
+        self.publish(-40, 0)
+        self.ship(-1, 1, code="OTHER")
+        self.publish(-10, 0)
+        arrivals.recalculate(flow.OPERATOR, start=True)
+        update_plan("done", "completed", None, actor_email="op@example.invalid")
+        self.assertEqual(self.listed(), [])
 
     def test_the_latest_are_first_and_the_endpoint_needs_a_date(self):
         self.expect("newer", expected=-10)

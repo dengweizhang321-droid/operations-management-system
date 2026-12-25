@@ -985,14 +985,24 @@ def late(day: date) -> dict[str, object]:
     """过了计划上填的预计到货日还没到齐的广东仓计划。
 
     total 是全部条数，items 只给 day 这天该提的，晚得久的在前。数还没算到预计到货日的不算晚到。
+    同货品有计划变动、还没重算时（stale），上次核算包含、库存数据没落后的照样提。
     """
     plans = list(plan_queryset("confirmed").filter(expected_arrival_date__lt=day))
     values = describe(plans)
+    states = {
+        item.product_code: item for item in InventoryArrivalState.objects.filter(
+            warehouse=WAREHOUSE, product_code__in={plan.product_code for plan in plans})
+    }
+    today = shanghai_today()
     waiting = []
     for plan in plans:
         value = values[plan.id]
         known = _known_through(value)
-        if (value["calcStatus"] in {"ok", "waiting_sales"} and value["outstandingQuantity"]
+        state = states.get(plan.product_code)
+        counted = value["calcStatus"] in {"ok", "waiting_sales"} or (
+            value["calcStatus"] == "stale" and state is not None and plan.id in state.plan_ids
+            and state.covered_through is not None and (today - state.covered_through).days <= LAG_DAYS)
+        if (counted and value["outstandingQuantity"]
                 and known and known >= plan.expected_arrival_date):
             waiting.append(plan)
     maybe = _maybe_more(plans, values)
