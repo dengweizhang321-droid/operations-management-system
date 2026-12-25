@@ -433,6 +433,8 @@ def _stamp(notice: ShopFollowupNotice) -> None:
         return
     if notice.purpose == "first":
         issue.notified_at = now
+        # 首次消息写的就是最新情况，之前攒下的更正已经不用再说。
+        issue.evidence = {key: value for key, value in issue.evidence.items() if key != "pendingCorrection"}
     elif notice.purpose == "remind":
         issue.reminded_at = now
     elif notice.purpose == "closed":

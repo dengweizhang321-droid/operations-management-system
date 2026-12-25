@@ -300,6 +300,16 @@ class FlowTests(TestCase):
         _run, again = self.run_check(start + timedelta(days=1), jd=falling)
         self.assertIn("发现 1 个新问题", again["text"])
 
+    def test_first_notice_already_saying_no_stock_is_not_followed_by_a_worse_notice(self):
+        day = date(2026, 8, 20)
+        source = make_facts(day)
+        source["inventory"]["items"][0]["autoRisk"] = "urgent"
+        service.check("run-urgent", datetime(2026, 8, 20, 13, tzinfo=service.SHANGHAI), [], {STORE: source})
+        service.reconcile([{"runId": "run-urgent", "status": "failed"}])
+        _run, first = self.run_check(day + timedelta(days=1), available=0)
+        self.assertIn("无库存可用", first["text"])
+        self.assertEqual(self.run_check(day + timedelta(days=1), hour=18, available=0)[1]["noticeCount"], 0)
+
     def test_resend_waits_for_the_data_of_that_day(self):
         start = date(2026, 8, 20)
         for outcome in ("failed", "unknown"):
