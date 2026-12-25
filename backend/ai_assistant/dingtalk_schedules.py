@@ -13,7 +13,7 @@ from django.conf import settings
 from django.utils import timezone
 from sales.auth import Principal
 
-from . import action_drafts, chat, dingtalk, dingtalk_settings, models as m, reports, scheduled_page_capture, schedule_monitor, system_actions, transport
+from . import action_drafts, chat, dingtalk, dingtalk_settings, models as m, reports, scheduled_page_capture, schedule_monitor, shop_followup, system_actions, transport
 from .configuration import resolve_model
 from .dingtalk_transport import DingTalkDeliveryError
 from .model_capabilities import options as generation_options
@@ -38,6 +38,7 @@ DETERMINISTIC_EXECUTION_MODES = (
     "finance_drive_poll",
     "inventory_replenishment_summary",
     "jzt_daily_patrol",
+    "shop_followup",
 )
 VALID_EXECUTION_MODES = ("open_analysis", "guangdong_monitor", *DETERMINISTIC_EXECUTION_MODES)
 APPROVED_WORKFLOW_ROBOT_NAME = "志高助手"
@@ -462,7 +463,7 @@ def _collect_exclusion_drafts_from_scan(scan_res: dict, local_date, principal) -
     return created_drafts
 
 
-def _run_deterministic_schedule(row, run, principal, channel_guard):
+def _run_deterministic_schedule(row, run, principal, channel_guard, session=None):
     """Execute a deterministic Stage 2/3 schedule mode without invoking any LLM."""
     mode = row.execution_mode
     local_now = run.scheduled_at.astimezone(SHANGHAI)
@@ -746,6 +747,9 @@ def _run_deterministic_schedule(row, run, principal, channel_guard):
             lines.extend(_format_draft_confirm_block(d))
         return None, facts, dingtalk.plain_reply("\n".join(lines), truncate=True), None, {}
 
+    if mode == shop_followup.MODE:
+        return shop_followup.run_schedule(row, run, principal, channel_guard, session)
+
     raise AiError(f"不支持的定时执行模式：{mode}", "invalid_request", 400)
 
 
@@ -882,7 +886,7 @@ def step(config_reader, sender, media_sender=None, *, min_dispatch_interval_seco
                 active_phase = "data"
                 stage(run, "data", "running")
                 no_op_code, det_facts, content, attachment, extra_meta = _run_deterministic_schedule(
-                    row, run, principal, channel_guard
+                    row, run, principal, channel_guard, session
                 )
                 post_delivery_commit = extra_meta.get("postDeliveryCommit")
                 channel_guard()
@@ -919,7 +923,7 @@ def step(config_reader, sender, media_sender=None, *, min_dispatch_interval_seco
                             locked_task.last_run_at = run.scheduled_at
                             locked_task.save(update_fields=["last_run_at"])
                     return True
-                stage(run, "analysis", "not_required", "deterministic_execution")
+                stage(run, "analysis", *extra_meta.get("analysisStage", ("not_required", "deterministic_execution")))
             else:
                 bound_model = resolve_model(row.model_id or None)
                 snapshot = model_snapshot(bound_model)
@@ -1050,6 +1054,8 @@ def step(config_reader, sender, media_sender=None, *, min_dispatch_interval_seco
                     system_actions.run_ops_daily_gap_reconcile(commit_payload, principal)
                 elif commit_mode == "ops_jackyun_link_check":
                     system_actions.run_ops_jackyun_link_check(commit_payload, principal)
+                elif commit_mode == shop_followup.MODE:
+                    shop_followup.settle(commit_payload, principal)
             except Exception:
                 pass
     except Exception as error:

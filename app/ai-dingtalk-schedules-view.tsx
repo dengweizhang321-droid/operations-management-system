@@ -14,7 +14,8 @@ type DeterministicExecutionMode =
   | "jzt_daily_patrol"
   | "finance_drive_poll"
   | "netshop_weekly_report"
-  | "cs_weekly_insights";
+  | "cs_weekly_insights"
+  | "shop_followup";
 
 type ExecutionMode = "open_analysis" | "guangdong_monitor" | DeterministicExecutionMode;
 
@@ -175,6 +176,19 @@ const DETERMINISTIC_PRESETS: readonly DeterministicPreset[] = [
     minute: 0,
     timeHint: "建议每日 13:00",
     description: "按成熟归因窗口评估各店京准通 ROI 与无效花费词，影子模式仅记账验证，实盘模式推送 4 位确认码由运营/管理员确认。",
+  },
+  {
+    mode: "shop_followup",
+    optionLabel: "单店异常跟进（建议 13:00 和 18:00 各建一条）",
+    badgeLabel: "13:00 单店异常跟进",
+    defaultName: "13:00 单店异常跟进（切肉机店）",
+    defaultPrompt: "检查单店销售环比、同比下滑与广东仓缺货；数字与是否开问题由系统计算，AI 只把算好的事实概括成两三句话，AI 不可用时照常发固定模板。",
+    cadence: "daily",
+    day: 1,
+    hour: 13,
+    minute: 0,
+    timeHint: "建议每日 13:00；再建一条 18:00 的补查缺数",
+    description: "同一问题只开一条，每天复查，第 7 天提醒一次，恢复后结案。13:00 缺数只记录，再建一条 18:00 的任务（同一模式）补查并报缺数。没有要提醒的内容时不发消息、不调用 AI。请先发测试群聊。",
   },
   {
     mode: "finance_drive_poll",
