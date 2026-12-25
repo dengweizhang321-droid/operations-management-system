@@ -63,6 +63,7 @@ CONSUMER_OPERATIONS = frozenset(
         "freshness",
         "summary",
         "inventory_demand",
+        "inventory_arrival_outflows",
         "inventory_inbound_windows",
         "product_performance",
         "customer_service_products",
@@ -339,6 +340,9 @@ def validate_consumer_request(payload: dict[str, object]) -> dict[str, object]:
             "platforms", "outlets", "categories",
         },
         "inventory_demand": {"operation", "startDate", "endDate", "productCodes", "limit"},
+        "inventory_arrival_outflows": {
+            "operation", "warehouse", "productCodes", "startDate", "endDate", "limit",
+        },
         "inventory_inbound_windows": {"operation", "asOfDate", "productCodes", "limit"},
         "product_performance": {
             "operation", "startDate", "endDate", "platforms", "outlets",
@@ -396,6 +400,18 @@ def validate_consumer_request(payload: dict[str, object]) -> dict[str, object]:
         )
         normalized["productCodes"] = _strings(
             payload, "productCodes", maximum_items=500, maximum_length=200
+        )
+        normalized["limit"] = _integer(payload, "limit", default=10_000, maximum=10_000)
+        return normalized
+    if operation == "inventory_arrival_outflows":
+        normalized["warehouse"] = _text(payload.get("warehouse"), label="warehouse", maximum=100)
+        normalized["productCodes"] = _strings(
+            payload, "productCodes", maximum_items=25, maximum_length=200, required=True
+        )
+        if not normalized["productCodes"]:
+            raise SalesRequestError("productCodes 不能为空")
+        normalized["startDate"], normalized["endDate"] = _exclusive_range(
+            payload, required=True, maximum_days=366
         )
         normalized["limit"] = _integer(payload, "limit", default=10_000, maximum=10_000)
         return normalized
@@ -611,9 +627,12 @@ def _summary(principal: Principal, request: dict[str, object]) -> dict[str, obje
     return {key: payload[key] for key in keys if key in payload}
 
 
+_WAREHOUSE_KEY_TOKENS = ("配送中心", "仓库", "库房", "仓", " ", "（", "）", "(", ")", "-")
+
+
 def _warehouse_key_expression():
     expression = Lower(Trim(F("warehouse")), output_field=TextField())
-    for token in ("配送中心", "仓库", "库房", "仓", " ", "（", "）", "(", ")", "-"):
+    for token in _WAREHOUSE_KEY_TOKENS:
         expression = Replace(
             expression,
             Value(token, output_field=TextField()),
@@ -721,6 +740,44 @@ def _inventory_demand(principal: Principal, request: dict[str, object]) -> dict[
         "dataCutoffDate": data_cutoff,
         "rows": [_row(row) for row in selected[:limit]],
         "truncated": truncated,
+    }
+
+
+def _inventory_arrival_outflows(
+    principal: Principal, request: dict[str, object]
+) -> dict[str, object]:
+    """单个仓每天的发货正数量（退货不抵减），供到货核销把当天发走的货加回来。"""
+    base = _without_special_products(_scoped_business(principal)).exclude(product_code="")
+    _data_start, data_cutoff = _bounds(base)
+    warehouse_key = str(request["warehouse"]).lower()
+    for token in _WAREHOUSE_KEY_TOKENS:
+        warehouse_key = warehouse_key.replace(token, "")
+    grouped = (
+        base.filter(
+            business_date__gte=request["startDate"],
+            business_date__lt=request["endDate"],
+            product_code__in=request["productCodes"],
+            quantity__gt=0,
+        )
+        .annotate(warehouse_key=_warehouse_key_expression())
+        .filter(warehouse_key=warehouse_key)
+        .values("business_date", "product_code")
+        .annotate(shipped=Sum("quantity"))
+        .order_by("business_date", "product_code")
+    )
+    limit = request["limit"]
+    selected = list(grouped[: limit + 1])
+    return {
+        "asOfDate": data_cutoff,
+        "rows": [
+            {
+                "date": str(row["business_date"])[:10],
+                "productCode": str(row["product_code"]),
+                "quantity": int(row["shipped"] or 0),
+            }
+            for row in selected[:limit]
+        ],
+        "truncated": len(selected) > limit,
     }
 
 
@@ -1692,6 +1749,7 @@ HANDLERS: dict[str, OperationHandler] = {
     "freshness": _freshness,
     "summary": _summary,
     "inventory_demand": _inventory_demand,
+    "inventory_arrival_outflows": _inventory_arrival_outflows,
     "inventory_inbound_windows": _inventory_inbound_windows,
     "product_performance": _product_performance,
     "customer_service_products": _customer_service_products,

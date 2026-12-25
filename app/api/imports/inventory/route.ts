@@ -10,6 +10,7 @@ import {
 import { withCurrentInventoryBatchOwnership } from "@/lib/django/inventory-batch-ownership";
 import { importExecutionHttpStatus, parsePositiveIntegerQuery, safeApiErrorResponse } from "@/lib/http/api-error";
 import { importInventoryStockToDjango } from "@/lib/inventory/django-import-service";
+import { refreshPlanArrivals } from "@/lib/inventory/plan-arrivals";
 import { syncLatestInventoryProjection } from "@/lib/products/inventory-projection-sync";
 
 const MAX_DIRECT_INVENTORY_FILE_BYTES = 1024 * 1024;
@@ -71,6 +72,7 @@ export async function POST(request: Request) {
     const result = payload.ok
       ? { ...payload, inventoryProjection: await syncLatestInventoryProjection(principal, { signal: request.signal }) }
       : payload;
+    if (payload.ok && payload.status === "imported") await refreshPlanArrivals(principal);
     return Response.json(result, { status: importExecutionHttpStatus(result), headers: { "cache-control": "no-store" } });
   } catch (error) {
     const authResponse = authorizationErrorResponse(error);

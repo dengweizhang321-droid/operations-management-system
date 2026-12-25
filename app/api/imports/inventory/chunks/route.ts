@@ -15,6 +15,7 @@ import {
   releaseDjangoInventoryUpload,
 } from "@/lib/inventory/django-chunked-upload";
 import { importInventoryStockToDjango } from "@/lib/inventory/django-import-service";
+import { refreshPlanArrivals } from "@/lib/inventory/plan-arrivals";
 import { syncLatestInventoryProjection } from "@/lib/products/inventory-projection-sync";
 
 function reject(status: number, message: string, extra: Record<string, unknown> = {}) {
@@ -78,6 +79,7 @@ export async function POST(request: Request) {
           ? { ...imported, inventoryProjection: await syncLatestInventoryProjection(principal, { signal: request.signal }) }
           : imported;
         await finishDjangoInventoryUpload(principal, uploadId, claim.ownerToken, result, request.signal);
+        if (imported.ok && imported.status === "imported") await refreshPlanArrivals(principal);
         return Response.json(result, { status: importExecutionHttpStatus(result), headers: { "cache-control": "no-store" } });
       } catch (error) {
         await releaseDjangoInventoryUpload(principal, uploadId, claim.ownerToken, request.signal).catch(() => undefined);
