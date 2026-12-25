@@ -441,6 +441,16 @@ class FlowTests(TestCase):
         self.assertIn("1 个货品判断不了，请到广东仓监控补资料：A（没填生产周期）", row["text"])
         self.assertEqual(row["tag"]["label"], "部分判断不了")
 
+    def test_a_different_reason_is_announced_again_but_the_same_one_is_not(self):
+        start = date(2026, 8, 20)
+        no_stock_number = {"availableQuantity": None}
+        steps = [no_stock_number, self.NO_LEAD, no_stock_number, self.NO_LEAD]
+        texts = [self.stock_check(start + timedelta(days=offset), 18, **item)["text"]
+                 for offset, item in enumerate(steps)]
+        self.assertIn("没有可用库存数，判断不了缺不缺货", texts[0])
+        self.assertIn("没填生产周期，判断不了紧不紧急", texts[1])
+        self.assertEqual(texts[2:], ["", ""])
+
     def test_unsent_unknown_notice_is_sent_again_and_other_missing_is_still_reported(self):
         def evening(day, sources_sales=True):
             source = make_facts(day)

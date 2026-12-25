@@ -368,11 +368,11 @@ def _candidates(shop: dict, result: dict, met: set, config: dict, check_date: da
                 age = (closed_date - issue.first_found_date).days + 1
                 add("other", "closed", f"closed:{issue.id}", issue, full=text.closed_block(issue, age))
 
-    # 判断不了的货品每个货号只说一次，之后只在页面显示；没发出去的下次补。
+    # 判断不了的货品每个货号、每种原因只说一次，之后只在页面显示；没发出去的下次补。
     if final:
         for code in rules.unknown_codes(result["stock_out"]):
             product = result["stock_out"]["products"][code]
-            key = f"unknown:{code}"
+            key = f"unknown:{code}:{product.get('unknownReason') or '资料不全'}"
             add("other", "missing", key, None, full=[text.unknown_line(code, product)], rank=RANKS["unknown"],
                 merge=key)
 
