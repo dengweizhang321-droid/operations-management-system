@@ -29,7 +29,7 @@ from .models import (
     InventoryStockLine,
     ReplenishmentPlanItem,
 )
-from .plan_evidence import changes, ensure_baseline, field_values, record_event
+from .plan_evidence import changes, ensure_baseline, field_values, fill_expected_arrival, record_event
 from .revisions import bump_revision, revision_value
 from .replenishment_health import lock_stock_scope, start_cycle
 from .tmall_warehouse_models import TmallWarehouseBatch
@@ -292,6 +292,7 @@ def _upsert_plan_locked(data: dict[str, object], actor_email: str) -> Replenishm
     }
     from .arrivals import is_tracked
 
+    auto_filled = ""
     try:
         plan = (
             ReplenishmentPlanItem.objects.select_for_update().filter(**lookup).first()
@@ -307,8 +308,12 @@ def _upsert_plan_locked(data: dict[str, object], actor_email: str) -> Replenishm
             start_cycle(plan)
             plan.save(update_fields=["guangdong_health"])
             plan.refresh_from_db()
+            auto_filled = fill_expected_arrival(plan) if plan.status == "confirmed" else ""
+            if auto_filled:
+                plan.save(update_fields=["expected_arrival_date"])
             record_event(
-                plan.id, "created", actor_email, to_status=plan.status, planned_after=plan.planned_quantity)
+                plan.id, "created", actor_email, to_status=plan.status, planned_after=plan.planned_quantity,
+                reason=auto_filled)
         else:
             previous_quantity = plan.planned_quantity
             before = field_values(plan)
@@ -325,7 +330,7 @@ def _upsert_plan_locked(data: dict[str, object], actor_email: str) -> Replenishm
                     plan.id, "edited", actor_email, from_status=plan.status, to_status=plan.status,
                     planned_before=previous_quantity, planned_after=plan.planned_quantity, detail=changed)
         if plan.status == "confirmed" and is_tracked(plan.warehouse):
-            ensure_baseline([plan])
+            ensure_baseline([plan], computed=bool(auto_filled))
         return plan
     except IntegrityError as error:
         raise InventoryApiError("备货草稿已被其他请求更新", code="conflict", status=409) from error
@@ -415,6 +420,8 @@ def update_plan(
             days = fields["expectedConsumptionDays"]
             plan.coverage_days_tenths = round(float(days) * 10) if days is not None else None
         start_cycle(plan, previous_quantity)
+        auto_filled = (
+            fill_expected_arrival(plan) if status == "confirmed" and previous_status != "confirmed" else "")
         plan.save()
         bump_revision({"kind": "replenishment_update", "planId": plan.id, "status": status})
         changed = changes(before, field_values(plan))
@@ -422,10 +429,10 @@ def update_plan(
             record_event(
                 plan.id, "edited" if status == previous_status else status, actor_email,
                 from_status=previous_status, to_status=status, planned_before=previous_quantity,
-                planned_after=plan.planned_quantity, received_quantity=received,
+                planned_after=plan.planned_quantity, received_quantity=received, reason=auto_filled,
                 detail={**changed, "arrivalOutdated": True} if outdated else changed)
         if status == "confirmed" and previous_status != "confirmed" and is_tracked(plan.warehouse):
-            ensure_baseline([plan])
+            ensure_baseline([plan], computed=bool(auto_filled))
         return plan
 
 
