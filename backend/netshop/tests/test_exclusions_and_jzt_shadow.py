@@ -1126,6 +1126,26 @@ class JztShadowMaturityEconomicsNegativesTests(TestCase):
         self.assertEqual(archive_resp.json()["status"], "dry_run_ok")
         self.assertGreater(archive_resp.json()["sizeBytes"], 0)
 
+    def test_patrol_without_dispatcher_persists_fuse_once_config_leaves_trial_mode(self) -> None:
+        self.config.dry_run = False
+        self.config.save(update_fields=["dry_run"])
+
+        explicit_trial = jzt_autopilot.run_daily_patrol(
+            shop_name=self.shop, as_of=date(2026, 9, 25), dry_run=True,
+            intraday_spend_cents=160_000, day_budget_cents=100_000,
+        )
+        self.assertTrue(explicit_trial["runs"][0]["fuse"]["wouldFuse"])
+        self.config.refresh_from_db()
+        self.assertFalse(self.config.fused)
+
+        patrol = jzt_autopilot.run_daily_patrol(
+            shop_name=self.shop, as_of=date(2026, 9, 25),
+            intraday_spend_cents=160_000, day_budget_cents=100_000,
+        )
+        self.assertTrue(patrol["runs"][0]["fuse"]["fused"])
+        self.config.refresh_from_db()
+        self.assertTrue(self.config.fused)
+
     def test_matured_roi_window_t28_to_t15_trips_fuse_and_blocks_scale_up_confirm(self) -> None:
         # as_of = 2026-09-25 -> matured_cutoff = 2026-09-10 (T-15), 14d window = [2026-08-28, 2026-09-10]!
         as_of = date(2026, 9, 25)
@@ -1142,7 +1162,7 @@ class JztShadowMaturityEconomicsNegativesTests(TestCase):
         self.assertEqual(run_info["matureRoi"]["window"], ["2026-08-28", "2026-09-10"])
         self.assertTrue(run_info["matureRoi"]["roiKnown"])
         self.assertAlmostEqual(run_info["matureRoi"]["maturedRoi"], 0.5, places=3)
-        # The patrol is a trial run (no live gate): it reports the fuse without persisting it.
+        # The config is still in trial mode: the patrol reports the fuse without persisting it.
         self.assertFalse(run_info["fuse"]["fused"])
         self.assertTrue(run_info["fuse"]["wouldFuse"])
         self.assertEqual(run_info["fuse"]["fuseKind"], "roi")

@@ -629,6 +629,9 @@ def run_daily_patrol(
 
         live_gate = check_live_write_gate(cfg, now=now)
         effective_dry_run = True if (dry_run is True or not live_gate["allowed"]) else bool(cfg.dry_run)
+        # Saving fuse and ticket state depends only on whether this is a trial. The gate above
+        # decides automatic dispatch, which the patrol never has, so it must not decide this.
+        persist = not (dry_run is True or cfg.dry_run)
 
         patrol_run = JztPatrolRun.objects.create(
             config=cfg,
@@ -638,9 +641,7 @@ def run_daily_patrol(
         )
 
         # A trial run writes its shadow ledger below but leaves ticket and fuse state alone.
-        verification = jzt_negatives.verify_negative_tickets(
-            cfg, as_of=as_of, persist=not effective_dry_run
-        )
+        verification = jzt_negatives.verify_negative_tickets(cfg, as_of=as_of, persist=persist)
         readiness = data_readiness(cfg.shop_name, as_of=as_of)
         window_days = max(1, int(cfg.roi_fuse_window_days or 14))
         date_to = jzt_maturity.matured_cutoff(as_of)
@@ -661,7 +662,7 @@ def run_daily_patrol(
             intraday_spend_cents=intraday_spend_cents,
             day_budget_cents=day_budget_cents,
             now=now,
-            persist=not effective_dry_run,
+            persist=persist,
         )
 
         raw_negatives = (
