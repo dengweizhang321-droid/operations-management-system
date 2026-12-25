@@ -786,8 +786,10 @@ class Stage23DraftsAndHmacDispatchTests(TestCase):
         seen_in_flight_errors: list[int] = []
 
         def _dispatch_during_in_flight(*args, **kwargs):
-            # While first confirm holds status="confirmed", a second confirm must fail 409
-            with self.assertRaises(AiError) as dup_err:
+            # While first confirm holds status="confirmed", a second one only looks up the result
+            # (never runs it again) and says it cannot tell yet.
+            with patch("ai_assistant.action_outcomes._query_receipts", return_value={}), \
+                    self.assertRaises(AiError) as dup_err:
                 action_drafts.confirm_and_execute(
                     {"action": "confirm", "id": draft["id"], "expectedDigest": draft["payloadDigest"]},
                     self.l1_admin,
@@ -808,7 +810,7 @@ class Stage23DraftsAndHmacDispatchTests(TestCase):
                 self.l1_admin,
             )
         self.assertEqual(mock_disp.call_count, 1)
-        self.assertEqual(seen_in_flight_errors, [409, 409])
+        self.assertEqual(seen_in_flight_errors, [503, 409])
         self.assertEqual(done["item"]["status"], "executed")
 
         # 5) Atomic race where row transitions to confirmed between initial check and UPDATE -> 409 conflict

@@ -91,6 +91,30 @@ class ActionOutcomeTests(TestCase):
         states = dict(AiConfirmedActionDraft.objects.values_list("id", "status"))
         self.assertEqual((states[item["id"]], states[fresh["id"]]), ("failed", "confirmed"))
 
+    def test_unexpected_error_is_unknown_and_a_second_confirm_only_looks_up(self):
+        item = self.draft("dingtalk_todo_draft", {"title": "a"})
+        with patch.object(action_drafts, "dispatch_action_payload", side_effect=RuntimeError("boom")) as write:
+            with self.assertRaises(AiError) as failed:
+                self.confirm(item)
+            with self.assertRaises(AiError):
+                self.confirm(item)
+            self.assertEqual(write.call_count, 1)
+        self.assertEqual(failed.exception.code, action_outcomes.RESULT_UNKNOWN_CODE)
+        self.assertNotIn("未执行", str(failed.exception))
+
+    def test_lookup_of_an_unknown_batch_records_what_happened(self):
+        item = self._interrupted("inventory_plan_action", {
+            "subAction": "batch_create_plans", "warehouse": "w", "items": [{"productCode": "A", "plannedQuantity": 1}]})
+        done = lambda ids, principal: {
+            request_id: {"status": "completed", "responseStatus": 200, "response": {"importedCount": 1}}
+            for request_id in ids}
+        with patch.object(action_outcomes, "_query_receipts", done), \
+                patch.object(action_drafts, "dispatch_action_payload") as write:
+            result = self.confirm(item)
+            write.assert_not_called()
+        self.assertTrue(result["reconciled"])
+        self.assertEqual(result["item"]["status"], "executed")
+
 
 @override_settings(DJANGO_PROCESS_ROLE="development", DJANGO_ENVIRONMENT="test")
 class FullAutoOutcomeTests(TestCase):
