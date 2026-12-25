@@ -65,9 +65,11 @@ def netshop(shop: dict, as_of: date, principal, deadline: float) -> dict:
 
 
 def sales(shop: dict, as_of: date, top: int, principal, deadline: float) -> dict:
-    return _signed_get("sales", "/api/sales/shop-followup-facts",
-                       {"platform": shop["platform"], "shopName": shop["erpShopName"], "channel": shop["erpChannel"],
-                        "asOf": as_of.isoformat(), "top": top}, principal, deadline)
+    query = {"platform": shop["platform"], "shopName": shop["erpShopName"], "channel": shop["erpChannel"],
+             "asOf": as_of.isoformat(), "top": top}
+    if shop["platform"] == "天猫":  # 天猫商品对不到货品编码，缺货用发过货的货品对。
+        query["products"] = 1
+    return _signed_get("sales", "/api/sales/shop-followup-facts", query, principal, deadline)
 
 
 def inventory(principal, deadline: float) -> dict:

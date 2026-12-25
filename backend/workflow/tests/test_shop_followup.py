@@ -1019,6 +1019,30 @@ class TmallReadTests(TestCase):
         # 京东的返回不多字段。
         self.assertNotIn("overviewLabel", netshop_facts.read_facts("京东", "店", date(2026, 8, 19)))
 
+    def test_shipped_products_are_listed_only_when_asked(self):
+        SalesImportBatch.objects.create(
+            id="batch-1", source="test", file_name="s.xlsx", file_size_bytes=1, file_hash="f" * 64,
+            sheet_name="s", status="completed", created_at="2026-08-20T02:00:00+00:00",
+            completed_at="2026-08-20T02:00:00+00:00")
+        shop = {"shop_name": "店甲", "channel": "天猫-店甲", "platform": "天猫"}
+        for number, (key, code, day) in enumerate((("a", "A", "2026-08-19"), ("b", "A", "2026-07-21"),
+                                                   ("c", "B", "2026-07-20")), start=1):  # 7-20 在 30 天以外。
+            make_line(number, key, product_code=code, ship_time=f"{day} 10:00:00", **shop).save()
+
+        query = {"platform": "天猫", "shopName": "店甲", "channel": "天猫-店甲", "asOf": "2026-08-19", "top": 3}
+        with patch.dict("os.environ", {"TERUISI_DJANGO_INTERNAL_SECRET": TEST_SECRET}):
+            def read(**extra):
+                path = "/api/sales/shop-followup-facts?" + urlencode({**query, **extra})
+                return self.client.get(path, headers=signed_headers(path, role="admin"))
+
+            plain, listed = read(), read(products=1)
+            self.assertEqual(read(products=0).status_code, 400)
+        self.assertEqual((plain.status_code, listed.status_code), (200, 200), listed.content)
+        self.assertNotIn("products", plain.json())
+        self.assertEqual([(item["productCode"], item["positiveCents30"]) for item in listed.json()["products"]],
+                         [("A", 20_000)])
+        self.assertEqual({**listed.json(), "products": None}, {**plain.json(), "products": None})
+
     def test_the_platform_is_required(self):
         with patch.dict("os.environ", {"TERUISI_DJANGO_INTERNAL_SECRET": TEST_SECRET}):
             for extra, status in (({}, 400), ({"platform": "拼多多"}, 400), ({"platform": "天猫"}, 200)):
