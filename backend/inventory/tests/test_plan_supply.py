@@ -20,6 +20,8 @@ from inventory.models import (
     ReplenishmentPlanItem,
 )
 from inventory.plans import update_plan
+from inventory.plans import confirmed_plan_quantities
+from inventory.revisions import revision_value
 
 from . import test_arrivals as flow
 
@@ -63,6 +65,14 @@ class PlanSupplyTests(SupplyFixtures):
     def test_guangdong_not_calculated_yet_deducts_the_order(self):
         self.plan("A", 10, -10)
         self.assertEqual(self.supply("A"), (10, 0))
+
+    def test_a_failed_calculation_deducts_the_order_until_the_threshold(self):
+        self.plan("A", 10, -10)
+        self.arrive(4)
+        arrivals._mark_failed("P", "boom")
+        self.assertEqual(self.supply("A"), (10, 0))
+        PlanArrivalBaseline.objects.filter(plan_id="A").update(grace_until=self.at(-1))
+        self.assertEqual(self.supply("A"), (0, 10))
 
     def test_guangdong_stops_the_day_after_the_threshold(self):
         # 门槛日 = 应到日 + 30 天。
@@ -216,7 +226,7 @@ class CompareCommandTests(SupplyFixtures):
                          ("44", "4", "40", "超期未到"))
         overview = query._uncached_overview_items(flow.OPERATOR, {})[1]
         live = next(item for item in overview if item["productCode"] == "P")
-        self.assertEqual(row["现在建议"], str(live["suggestedQuantity"]))
+        self.assertEqual(row["改后建议"], str(live["suggestedQuantity"]))
         self.assertGreater(int(row["改后建议"]), int(row["现在建议"]))
         self.assertIn("建议量增加 1 个货品仓", output)
         self.assertIn("自营补货汇总的扣减没有变化", output)
@@ -260,7 +270,7 @@ class CompareCommandTests(SupplyFixtures):
         self.assertEqual((row["现在建议"], row["改后建议"], row["现在扣"], row["改后扣"]), ("", "", "40", "0"))
         self.assertIn("没有给出补货建议", output)
 
-    def test_it_stops_when_the_current_column_differs_from_the_live_overview(self):
+    def test_it_stops_when_the_new_column_differs_from_the_live_overview(self):
         self.publish(0, 5)
         real = query._uncached_overview_items
 
@@ -270,7 +280,7 @@ class CompareCommandTests(SupplyFixtures):
             return tuple(result)
 
         with patch.object(query, "_uncached_overview_items", drifted), self.assertRaisesMessage(
-                CommandError, "“现在”列和线上不一致"):
+                CommandError, "“改后”列和线上不一致"):
             self.run_command()
         self.assertEqual(list(self.out.iterdir()), [])
 
@@ -310,11 +320,76 @@ class CompareCommandTests(SupplyFixtures):
         self.publish(-1, 0)
         self.ship(-1, 1, code="OTHER")
         self.plan("A", 40, -5)
-        self.plan("B", 30, -5, code="P", batch="b")
         arrivals.recalculate(flow.OPERATOR, start=True)
         arrivals.set_received(flow.OPERATOR, "A", 40, self.today, "到了", 0)
-        arrivals.set_received(flow.OPERATOR, "B", 30, self.today, "到了", 0)
-        update_plan("B", "completed", None, actor_email="x@example.invalid")
         rows, _output = self.run_command()
         row = next(item for item in rows if item["货品"] == "P" and item["仓"] == "广东仓")
-        self.assertEqual((row["现在扣"], row["改后扣"], row["变化原因"]), ("40", "70", "到货还没进库存"))
+        self.assertEqual((row["现在扣"], row["改后扣"], row["变化原因"]), ("40", "40", "到货还没进库存"))
+
+
+class SwitchedDeductionTests(SupplyFixtures):
+    def setUp(self):
+        super().setUp()
+        InventoryOperatingSettings.objects.filter(id=1).update(auto_replenishment=True)
+        for offset in range(-30, 0):
+            self.ship(offset, 2)
+
+    def overview(self):
+        result = query.inventory_overview(flow.OPERATOR, {})
+        item = next(row for row in result["items"] if row["productCode"] == "P" and row["warehouse"] == "广东仓")
+        sample = next(row for row in result["mapping"]["samples"] if row["productCode"] == "P")
+        return item, sample["alertReason"]
+
+    def test_the_overview_deducts_what_has_not_arrived_and_says_what_it_dropped(self):
+        self.plan("A", 40, -10)
+        self.plan("OLD", 350, -70)  # 过了下单后 60 天
+        self.plan("D", 3, -1, status="draft")
+        self.publish(-1, 5)
+        item, reason = self.overview()
+        self.assertEqual((item["plannedInTransitQuantity"], item["overduePlanQuantity"]), (43, 350))
+        self.assertIn("另有 350 件超期未到，不再算在途", reason)
+        self.assertNotIn("在途按库存推算", reason)
+        self.assertIsNone(item["suggestionNote"])
+
+    def test_the_overview_and_the_self_operated_summary_use_the_same_figures(self):
+        self.plan("A", 10, -10)
+        self.plan("OLD", 7, -70)
+        self.plan("JD", 5, -31, warehouse="京东自营仓")
+        self.arrive(4)
+        open_plans, overdue = confirmed_plan_quantities(["P"], self.today)
+        item, _reason = self.overview()
+        self.assertEqual(
+            (open_plans[("广东仓", "P")], overdue[("广东仓", "P")]),
+            (item["plannedInTransitQuantity"], item["overduePlanQuantity"]))
+        self.assertEqual(overdue[("京东自营仓", "P")], 5)
+
+    def test_completed_plans_of_the_latest_batch_are_still_deducted_in_full(self):
+        self.publish(-1, 5)
+        latest = query._latest_batch("stock")
+        self.plan("DONE", 9, -5, status="completed", batch=latest.id)
+        self.plan("GONE", 8, -5, status="completed")
+        self.assertEqual(self.overview()[0]["plannedInTransitQuantity"], 9)
+
+    def test_changed_arrival_figures_move_the_cache_version_and_leave_plans_alone(self):
+        self.plan("A", 10, -10)
+        self.publish(-10, 0)
+        self.publish(-9, 4)
+        self.ship(-1, 1, code="OTHER")
+        before = self.stored_plans()
+
+        def moved(action):
+            start = revision_value()
+            action()
+            return revision_value() != start
+
+        self.assertTrue(moved(lambda: arrivals.recalculate(flow.OPERATOR, start=True)))
+        self.assertFalse(moved(lambda: arrivals.recalculate(flow.OPERATOR)))
+        self.assertTrue(moved(lambda: arrivals.set_received(flow.OPERATOR, "A", 7, self.at(-9), "点过货", 6)))
+        self.assertTrue(moved(lambda: arrivals.clear_override(flow.OPERATOR, "A", "撤回", 7)))
+        self.assertTrue(moved(lambda: arrivals._mark_failed("P", "boom")))
+        self.assertFalse(moved(lambda: arrivals._mark_failed("P", "boom")))
+        self.assertTrue(moved(lambda: arrivals.recalculate(flow.OPERATOR)))
+        self.assertEqual(self.stored_plans(), before)
+
+    def stored_plans(self):
+        return list(ReplenishmentPlanItem.objects.order_by("id").values())

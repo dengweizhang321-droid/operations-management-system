@@ -287,6 +287,17 @@ def _only_lead_time_missing(guangdong: dict[str, object]) -> bool:
     )
 
 
+def _with_supply_note(reason: str, rows: list[dict[str, object]]) -> str:
+    """预警说明后面补上在途扣减的两种情况。"""
+    notes = [reason]
+    overdue = sum(int(row.get("overduePlanQuantity") or 0) for row in rows)
+    if overdue:
+        notes.append(f"另有 {overdue} 件超期未到，不再算在途")
+    if any(row.get("plannedEstimated") for row in rows):
+        notes.append("在途按库存推算")
+    return "；".join(notes)
+
+
 def _suggestion_hold(
     suggested: int | None,
     sales_30d: int | None,
@@ -556,15 +567,26 @@ def _uncached_overview_items(principal: Principal, options: dict[str, object]) -
         for row in ErpProductMaster.objects.filter(product_code__in=product_codes)
     }
     from .guangdong import overview_risks
+    from .plan_supply import confirmed_supply
     guangdong = overview_risks(principal, sorted({row.product_code for row in stock_rows if row.warehouse == "广东仓"}))
-    plans = defaultdict(lambda: {"quantity": 0, "draft": False})
+    # 草稿和本批次刚完成的按订货数扣；已确认的只扣还算在途的部分。
+    plans = defaultdict(lambda: {"quantity": 0, "draft": False, "overdue": 0, "estimated": False})
+    confirmed_plans = []
     for plan in ReplenishmentPlanItem.objects.filter(
         Q(status__in=["draft", "confirmed"])
         | Q(status="completed", source_batch_id=latest.id)
     ):
+        if plan.status == "confirmed":
+            confirmed_plans.append(plan)
+            continue
         key = (plan.product_code, plan.warehouse)
         plans[key]["quantity"] += int(plan.planned_quantity)
         plans[key]["draft"] = plans[key]["draft"] or plan.status == "draft"
+    for part in confirmed_supply(confirmed_plans, timezone.localdate()):
+        entry = plans[(part.product_code, part.warehouse)]
+        entry["quantity"] += part.deducted
+        entry["overdue"] += part.overdue
+        entry["estimated"] = entry["estimated"] or bool(part.deducted and part.estimated)
     items: list[dict[str, object]] = []
     for row in stock_rows:
         if row.warehouse.strip() == "刷刷仓":
@@ -673,6 +695,8 @@ def _uncached_overview_items(principal: Principal, options: dict[str, object]) -
                 "lockedQuantity": int(row.locked_quantity),
                 "sourceInTransitQuantity": int(row.in_transit_quantity),
                 "plannedInTransitQuantity": int(plan["quantity"]),
+                "overduePlanQuantity": int(plan["overdue"]),
+                "plannedEstimated": bool(plan["estimated"]),
                 "totalInTransitQuantity": int(row.in_transit_quantity) + int(plan["quantity"]),
                 "unitCostCents": unit_cost,
                 "inventoryAgeDays": row.inventory_age_days,
@@ -889,7 +913,7 @@ def _mapping_samples(
                 "manualReviewCount": 0 if suppressed else sum(item.get("suggestionHold") == "manual_review" for item in included),
                 "alertStatus": alert_item["status"],
                 "alertLabel": alert_item["statusLabel"],
-                "alertReason": alert_item["reason"],
+                "alertReason": _with_supply_note(str(alert_item["reason"]), included or ordered),
                 "unmatchedWarehouseCount": sum(item["sales30d"] is None for item in ordered),
             }
         )

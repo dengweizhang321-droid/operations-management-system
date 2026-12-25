@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import date, timedelta
+from datetime import date
 import hashlib
 import json
 from pathlib import Path
@@ -544,33 +544,14 @@ def _canonical_digest(payload: object) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
-OPEN_PLAN_WINDOW_DAYS = selfop_restock_gates.DEFAULT_REPLENISHMENT_CYCLE_DAYS
-
-
 def confirmed_plan_quantities(
     product_codes: list[str],
     as_of: date,
 ) -> tuple[dict[tuple[str, str], int], dict[tuple[str, str], int]]:
-    """Split confirmed plans into (still arriving, overdue) quantities by (warehouse, product).
+    """已确认计划按 (仓, 货号) 分成仍算在途和超期未到两份；口径只在 plan_supply 里。"""
+    from .plan_supply import plan_supply  # plan_supply 依赖的到货核销又依赖本模块
 
-    Nothing marks a plan as arrived automatically, so a plan only counts as supply until the later
-    of its expected arrival date and 30 days after ordering. After that it is reported as overdue
-    instead of suppressing replenishment forever.
-    """
-    open_quantities: dict[tuple[str, str], int] = {}
-    overdue_quantities: dict[tuple[str, str], int] = {}
-    codes = sorted({code for code in product_codes if code})
-    for plan in ReplenishmentPlanItem.objects.filter(status="confirmed", product_code__in=codes).only(
-        "warehouse", "product_code", "planned_quantity", "order_date", "expected_arrival_date", "created_at",
-    ):
-        ordered = plan.order_date or plan.created_at.astimezone(SHANGHAI_TZ).date()
-        window_end = ordered + timedelta(days=OPEN_PLAN_WINDOW_DAYS)
-        if plan.expected_arrival_date is not None:
-            window_end = max(window_end, plan.expected_arrival_date)
-        target = open_quantities if as_of <= window_end else overdue_quantities
-        key = (plan.warehouse, plan.product_code)
-        target[key] = target.get(key, 0) + int(plan.planned_quantity)
-    return open_quantities, overdue_quantities
+    return plan_supply(product_codes, as_of)
 
 
 def _dispatch_block_reasons(item: dict[str, object]) -> list[str]:
@@ -823,8 +804,7 @@ def build_0915_replenishment_summary(
         )
     if overdue_plan_products:
         summary_lines.append(
-            f"另有 {len(overdue_plan_products)} 个货品的已确认计划超过 {OPEN_PLAN_WINDOW_DAYS} 天仍未标记完成"
-            f"（共 {overdue_plan_qty} 件），本次没有扣减，确认前请核对是否已到货。"
+            f"另有 {len(overdue_plan_products)} 个货品的计划超期未到（共 {overdue_plan_qty} 件），没有扣减。"
         )
     if unmapped_or_missing_buyer:
         summary_lines.append(

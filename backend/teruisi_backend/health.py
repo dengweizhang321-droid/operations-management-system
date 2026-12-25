@@ -2031,7 +2031,12 @@ def _validate_bi_reader_state(cursor) -> None:
 
 
 def _validate_bi_monitor_permissions(cursor) -> None:
-    for table in ("inventory_guangdong_monitor_items", "inventory_guangdong_supplier_cycles"):
+    for table in (
+        "inventory_guangdong_monitor_items", "inventory_guangdong_supplier_cycles",
+        # 库存总览扣减备货计划时要读到货核销。
+        "inventory_arrival_states", "inventory_arrival_segments", "replenishment_plan_arrival_allocations",
+        "replenishment_plan_arrival_overrides", "replenishment_plan_baselines",
+    ):
         # A schema/introspection check alone does not prove SELECT permission.
         # LIMIT 0 checks every ORM column without reading business records.
         cursor.execute(f'SELECT * FROM "{table}" LIMIT 0')

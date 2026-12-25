@@ -14,7 +14,7 @@ from bi.models import BiMigrationRun
 from bi.tests.test_api import BiFixtureMixin
 from inventory.models import (
     GuangdongMonitorItem, GuangdongSupplierCycle, InventoryAgeLine,
-    InventoryDataRevision, InventoryOperatingSettings, InventoryStockLine,
+    InventoryDataRevision, InventoryOperatingSettings, InventoryStockLine, ReplenishmentPlanItem,
 )
 from sales.tests.factories import TEST_SECRET, signed_headers
 
@@ -34,6 +34,10 @@ class BiPostgresPermissionTests(BiFixtureMixin, TransactionTestCase):
         InventoryAgeLine.objects.update(warehouse="广东仓")
         GuangdongMonitorItem.objects.create(product_code="P1", risk_override="healthy", risk_reason_override="test")
         GuangdongSupplierCycle.objects.create(supplier="test supplier", lead_days=10)
+        # 有已确认计划时，总览扣减要读到货核销的表。
+        ReplenishmentPlanItem.objects.create(
+            id="bi-plan", source_batch_id="test", product_code="P1", product_name="test", warehouse="广东仓",
+            status="confirmed", planned_quantity=3, suggested_quantity=3)
         BiMigrationRun.objects.create(
             id="bi-apply-" + "a" * 32, plan_id="bi-plan-" + "b" * 32,
             status="verified", contract_version="bi-dashboard-read-model-v1",
@@ -86,7 +90,11 @@ class BiPostgresPermissionTests(BiFixtureMixin, TransactionTestCase):
         self.assertEqual(self.readiness().status_code, 200)
 
     def test_readiness_rejects_each_missing_configuration_grant(self):
-        for table in ("inventory_guangdong_monitor_items", "inventory_guangdong_supplier_cycles"):
+        for table in (
+            "inventory_guangdong_monitor_items", "inventory_guangdong_supplier_cycles",
+            "inventory_arrival_states", "inventory_arrival_segments", "replenishment_plan_arrival_allocations",
+            "replenishment_plan_arrival_overrides", "replenishment_plan_baselines",
+        ):
             with self.subTest(table=table):
                 with connection.cursor() as cursor:
                     cursor.execute(f'REVOKE SELECT ON "{table}" FROM teruisi_bi_reader')

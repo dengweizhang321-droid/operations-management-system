@@ -1,7 +1,7 @@
 """到货核销：取数、重算、改数、读取，以及点“完成”时记到货数。计算规则在 arrival_rules。
 
 加锁：重算只锁自己的“货品计算状态”行；点“完成”按 快照范围 → 计划行 → 人工记录 → 版本行。
-重算不调用 bump_revision，也不改备货计划的任何字段。
+到货数会影响在途扣减：结果有变化时在事务最后升库存版本，没变化不升。备货计划的任何字段都不改。
 """
 from __future__ import annotations
 
@@ -36,6 +36,7 @@ from .models import (
     ReplenishmentPlanItem,
 )
 from .query import _sales_revision, _warehouse_key
+from .revisions import bump_revision
 from .replenishment_health import lock_stock_scope
 from .write_requests import lock_active_authority
 
@@ -424,6 +425,7 @@ def _recalculate_product(context: Context, code: str, anchor_dates: tuple[date, 
             defaults={"status": "no_baseline", "rule_version": "", "plans_digest": ""},
         )
         state = InventoryArrivalState.objects.select_for_update().get(warehouse=WAREHOUSE, product_code=code)
+        previous_status, previous_overrides = state.status, list(state.override_ids)
         # 拿到状态行的锁之后再读计划、人工记录和库存。
         plans = list(participant_queryset().filter(product_code=code))
         overrides = active_overrides([plan.id for plan in plans])
@@ -486,12 +488,22 @@ def _recalculate_product(context: Context, code: str, anchor_dates: tuple[date, 
         state.error_code = ""
         state.computed_at = now
         state.save()
+        # 从算失败恢复、人工记录刚算进去时，分摊行没变，页面和总览读到的数也会变。
+        if changed or previous_status == "failed" or previous_overrides != state.override_ids:
+            _bump(code)
         return changed
+
+
+def _bump(code: str) -> None:
+    """总览按库存版本缓存。放在事务最后：所有写库存的地方都是最后才锁版本行。"""
+    bump_revision({"kind": "arrival_figures", "productCode": code})
 
 
 def _mark_failed(code: str, error_code: str) -> None:
     with transaction.atomic():
         lock_active_authority()
+        was_failed = InventoryArrivalState.objects.select_for_update().filter(
+            warehouse=WAREHOUSE, product_code=code, status="failed").exists()
         InventoryArrivalState.objects.update_or_create(
             warehouse=WAREHOUSE, product_code=code,
             defaults={
@@ -502,6 +514,8 @@ def _mark_failed(code: str, error_code: str) -> None:
                 "rule_version": RULE_VERSION, "plans_digest": "",
             },
         )
+        if not was_failed:
+            _bump(code)
 
 
 def target_codes() -> list[str]:
@@ -1155,6 +1169,7 @@ def set_received(
         )
         if ledger is not None:
             _count_override(plan)
+        _bump(plan.product_code)
     return _action_result(principal, plan)
 
 
@@ -1173,6 +1188,7 @@ def clear_override(principal: Principal, plan_id: str, reason: str, expected: in
             plan, kind="clear", active=False, previous_received=current, next_status=plan.status,
             reason=reason, actor=principal.email, ledger=ledger,
         )
+        _bump(plan.product_code)
     return _action_result(principal, plan)
 
 

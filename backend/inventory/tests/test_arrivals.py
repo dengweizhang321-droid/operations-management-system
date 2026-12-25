@@ -280,7 +280,12 @@ class ArrivalFlowTests(TestCase):
         stored = self.rows()
         self.assertEqual(arrivals.recalculate(OPERATOR)["changed"], 0)
         self.assertEqual(self.rows(), stored)
-        self.assertEqual((revision_value(), ReplenishmentPlanItem.objects.values().get(id="A")), before)
+        # 到货数变了要升库存版本（总览按它缓存），计划本身不动；没变化时版本也不升。
+        self.assertNotEqual(revision_value(), before[0])
+        self.assertEqual(ReplenishmentPlanItem.objects.values().get(id="A"), before[1])
+        unchanged = revision_value()
+        arrivals.recalculate(OPERATOR)
+        self.assertEqual(revision_value(), unchanged)
         # 当天发走的 2 件要加回来（5 − 4 + 2 = 3）；别的仓的发货不算。
         self.ship(-9, 2)
         self.ship(-9, 50, warehouse="义乌仓")

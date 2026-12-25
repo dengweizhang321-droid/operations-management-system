@@ -225,7 +225,7 @@ function cellOf(plan: ReplenishmentPlanItem, arrival: PlanArrival): { main: stri
     if (outdated) notes.push({ text: "结束时数未更新" });
     if (arrival.cancelledQuantity > 0) notes.push({ text: `完成时 ${arrival.cancelledQuantity} 件没到` });
     else if (arrival.receivedQuantity >= arrival.plannedQuantity) notes.push({ text: "已到齐" });
-  } else if (arrival.progress === "overdue") notes.push({ text: "超期未到", tone: "overdue" });
+  } else if (arrival.progress === "overdue") notes.push({ text: "超期未到，不再算在途", tone: "overdue" });
   else if (arrival.progress === "late" && arrival.lateDays) notes.push({ text: `晚 ${arrival.lateDays} 天`, tone: "late" });
   else if (arrival.progress === "arrived") notes.push({ text: "已到齐" });
   const lagging = plan.status === "confirmed" && arrival.calcStatus === "lagging";

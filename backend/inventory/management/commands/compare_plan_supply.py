@@ -1,7 +1,8 @@
 """补货建议改扣“未到数量”前后各算一遍，出变化表。只读，不写库。
 
-同一份库存、同一份销售，每个货品按现在的扣法和新的扣法各算一次。
-“现在”那一列自己重算一遍，和线上总览的结果有一条对不上就报错退出。
+同一份库存、同一份销售，每个货品按切换前的扣法和“扣未到数量”各算一次。
+总览已经切换成扣未到数量，所以“改后”那一列必须和线上总览一致，有一条对不上就报错退出。
+切换前给人看的变化表要用切换前的版本跑。
 到货一个都没算出来过时不出表；有没重算、算失败的货品时照出，在汇总开头和表头写明。
 """
 from __future__ import annotations
@@ -32,7 +33,7 @@ TRUST_COLUMN = "到货数可不可信"
 
 
 class Command(BaseCommand):
-    help = "对比补货建议改扣未到数量前后的变化（只读）"
+    help = "对比补货建议改扣未到数量前后的变化（只读）；改后列和线上总览核对"
 
     def add_arguments(self, parser):
         parser.add_argument("--out", required=True, help="CSV 写到哪个目录")
@@ -132,10 +133,10 @@ def compare() -> tuple[list[str], list[dict[str, object]], list[str]]:
         gd = risks.get(item["productCode"]) if item["warehouse"] == "广东仓" else None
         now = _suggested(item, planned_now, int(settings["targetDays"]), gd)
         new = _suggested(item, planned_new, int(settings["targetDays"]), gd)
-        if planned_now != item["plannedInTransitQuantity"] or now != item["suggestedQuantity"]:
+        if planned_new != item["plannedInTransitQuantity"] or new != item["suggestedQuantity"]:
             raise CommandError(
-                f"“现在”列和线上不一致：{item['warehouse']} {item['productCode']}，"
-                f"扣减 {planned_now}/{item['plannedInTransitQuantity']}，建议 {now}/{item['suggestedQuantity']}")
+                f"“改后”列和线上不一致：{item['warehouse']} {item['productCode']}，"
+                f"扣减 {planned_new}/{item['plannedInTransitQuantity']}，建议 {new}/{item['suggestedQuantity']}")
         if suppressed:
             now = new = None
         change = (new or 0) - (now or 0)
