@@ -17,7 +17,7 @@ NOTICE = {
 }
 CLOSED_LABELS = {"recovered": "已恢复", "corrected": "已撤销", "out_of_scope": "不再判断", "ignored": "已忽略"}
 STOCK_STATES = {
-    "no_stock": "无库存可用", "urgent": "紧急补货", "planned": "紧急补货（已有备货计划）", "normal": "不缺货",
+    "no_stock": "无库存可用", "urgent": "紧急补货", "planned": "已有备货计划", "normal": "不缺货",
 }
 
 
@@ -77,7 +77,8 @@ def _stock_row(stock: dict, calendar_day: bool) -> tuple[str, dict]:
     problem = bool(found)
     unknown = rules.unknown_codes(stock)
     if unknown:
-        found.append(rules.unknown_text(unknown))
+        listed = "、".join(f"{code}（{stock['products'][code].get('unknownReason') or '资料不全'}）" for code in unknown)
+        found.append(f"{len(unknown)} 个货品判断不了，请到广东仓监控补资料：{listed}")
     if counts["planned"]:
         found.append(f"另有 {counts['planned']} 个已有备货计划，不提醒")
     healthy = rules.codes_with(stock, "manual_healthy")
@@ -88,7 +89,7 @@ def _stock_row(stock: dict, calendar_day: bool) -> tuple[str, dict]:
     if calendar_day and not problem:
         found.append("缺货不受日期表影响")
     tag = (_tag("有问题", "danger") if problem else
-           _tag("缺数", "warning") if unknown else _tag("正常", "success"))
+           _tag("部分判断不了", "neutral") if unknown else _tag("正常", "success"))
     return f"{line}。{'；'.join(found)}", tag
 
 

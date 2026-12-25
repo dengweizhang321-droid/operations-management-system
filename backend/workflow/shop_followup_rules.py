@@ -144,6 +144,19 @@ def has_open_plan(item: dict) -> bool:
     return item.get("replenishmentPlanStatus") == "confirmed" and bool(quantity and quantity > 0)
 
 
+def unknown_reason(item: dict) -> str:
+    """为什么判断不了紧不紧急；能判断时为空。"""
+    if item.get("availableQuantity") is None:
+        return "没有可用库存数"
+    # 库存模块缺生产周期或销量时给 unknown，判不了就不能当正常；销量确实是 0 的仍算正常。
+    if not item.get("riskOverride") and item.get("autoRisk") == "unknown":
+        if item.get("leadDays") is None:
+            return "没填生产周期"
+        if item.get("outbound30dQuantity") is None:
+            return "没有近 30 天出库数"
+    return ""
+
+
 def stock_verdict(item: dict) -> str:
     """no_stock / urgent / planned（紧急但已有在办计划）/ normal / unknown / manual_healthy."""
     # 人工设为“库存健康”表示不再备货（库存总览同样不给补货建议），可用为 0 也不报。
@@ -154,13 +167,13 @@ def stock_verdict(item: dict) -> str:
         return "unknown"
     if available <= 0:
         return "no_stock"
-    # 库存模块缺生产周期或销量时给 unknown，判不了就不能当正常；销量确实是 0 的仍算正常。
-    if (not item.get("riskOverride") and item.get("autoRisk") == "unknown"
-            and (item.get("leadDays") is None or item.get("outbound30dQuantity") is None)):
-        return "unknown"
+    reason = unknown_reason(item)
     # 不看 risk / statusTag：备货跟进会把它们改成健康。
-    if (item.get("riskOverride") or item.get("autoRisk")) == "urgent":
-        return "planned" if has_open_plan(item) else "urgent"
+    if reason or (item.get("riskOverride") or item.get("autoRisk")) == "urgent":
+        # 已经有确认的备货计划，就不用再问紧不紧急（也就不需要生产周期）。
+        if has_open_plan(item):
+            return "planned"
+        return "unknown" if reason else "urgent"
     return "normal"
 
 
@@ -171,9 +184,6 @@ def codes_with(stock: dict, verdict: str) -> list[str]:
 def unknown_codes(stock: dict) -> list[str]:
     return codes_with(stock, "unknown")
 
-
-def unknown_text(codes: list[str]) -> str:
-    return f"{len(codes)} 个货品判断不了：{'、'.join(codes[:10])}" + (" 等" if len(codes) > 10 else "")
 
 
 def stock_window(facts: dict, check_date: date, data_date: date, tracked: set[str]) -> dict:
@@ -223,6 +233,7 @@ def stock_window(facts: dict, check_date: date, data_date: date, tracked: set[st
             "leadDays": item.get("leadDays"), "planStatus": item.get("replenishmentPlanStatus"),
             "planQuantity": item.get("replenishmentQuantity"),
             "planOrderDate": item.get("latestReplenishmentOrderDate"),
+            "unknownReason": unknown_reason(item),
             "amount30Cents": sum(sku["amount30Cents"] for sku in skus),
             "skuIds": [sku["skuId"] for sku in skus][:10],
         }

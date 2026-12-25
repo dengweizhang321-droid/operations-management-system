@@ -59,6 +59,14 @@ def stock_title(evidence: dict, object_key: str, name: str) -> str:
     return f"{title} 紧急补货，没有备货计划"
 
 
+def unknown_line(code: str, product: dict) -> str:
+    reason = product.get("unknownReason") or "资料不全"
+    subject = "缺不缺货" if reason == "没有可用库存数" else "紧不紧急"
+    action = "补上" if reason == "没填生产周期" else "核对"
+    return (f"{code} {short_name(product.get('name') or '')} {reason}，判断不了{subject}。"
+            f"请到广东仓监控{action}；在那之前不再提醒，页面一直列着。")
+
+
 def stock_lines(evidence: dict) -> list[str]:
     available = evidence.get("available")
     line = f"广东仓可用 {'无记录' if available is None else available}"
@@ -130,4 +138,4 @@ def coverage_line(stock: dict) -> str:
     if coverage["days"] < 30:
         text += f"（商品数据只有 {coverage['days']} 天）"
     planned = sum(product["verdict"] == "planned" for product in stock["products"].values())
-    return text + "。" + (f"另有 {planned} 个紧急但已有备货计划，不重复提醒。" if planned else "")
+    return text + "。" + (f"另有 {planned} 个已有备货计划，不重复提醒。" if planned else "")

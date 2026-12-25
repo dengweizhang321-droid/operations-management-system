@@ -238,8 +238,8 @@ def _evaluate_shop(shop: dict, facts: dict, config: dict, check_date: date) -> t
     if prices:
         result["prices"] = prices
     result["calendarWarnings"] = skips["warnings"]
-    complete = (all(result[kind].get("state") in ("done", "not_comparable") for kind in KIND_LABELS)
-                and not rules.unknown_codes(result["stock_out"]))
+    # 个别货品判断不了（长期没填生产周期等）不算当天缺数。
+    complete = all(result[kind].get("state") in ("done", "not_comparable") for kind in KIND_LABELS)
     if row:
         row.attempts += 1
         row.data_date, row.complete, row.result, row.checked_at = data_date, complete, result, timezone.now()
@@ -336,9 +336,11 @@ def _candidates(shop: dict, result: dict, met: set, config: dict, check_date: da
 
     missing = {KIND_LABELS[kind]: result[kind]["missing"] for kind in KIND_LABELS
                if result[kind].get("state") == "missing"}
-    unknown = rules.unknown_codes(result["stock_out"])
-    if unknown:
-        missing[KIND_LABELS["stock_out"]] = [rules.unknown_text(unknown)]
+    # 判断不了的货品每个货号只说一次，之后只在页面显示；没发出去的下次补。
+    if final:
+        for code in rules.unknown_codes(result["stock_out"]):
+            product = result["stock_out"]["products"][code]
+            add("other", "missing", f"unknown:{code}", None, lines=[text.unknown_line(code, product)])
     if result["calendarWarnings"]:
         missing["日期表"] = result["calendarWarnings"]
     if final and missing:
@@ -507,8 +509,7 @@ def check(run_id: str, scheduled: datetime, deliveries: list, sources: dict) -> 
             stores.append({"storeKey": shop["storeKey"], "complete": False, "failed": True})
             continue
         stores.append({"storeKey": shop["storeKey"],
-                       "complete": all(result[kind].get("state") != "missing" for kind in KIND_LABELS)
-                       and not rules.unknown_codes(result["stock_out"])})
+                       "complete": all(result[kind].get("state") != "missing" for kind in KIND_LABELS)})
         if not candidates:
             continue
         shop_narration, shop_fallback = _narration(chosen)

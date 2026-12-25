@@ -200,7 +200,7 @@ class FlowTests(TestCase):
         self.assertIn("比前 7 天少卖", first["text"])
         self.assertIn("{{小结}}", first["text"])
         self.assertIn("约占本店近 30 天销售额 30%", first["text"])
-        self.assertIn("另有 1 个紧急但已有备货计划", first["text"])
+        self.assertIn("另有 1 个已有备货计划", first["text"])
         self.assertFalse(any(ch.isdigit() for item in first["narration"]["facts"] for ch in json.dumps(item, ensure_ascii=False)))
         issue = ShopFollowupIssue.objects.get()
         self.assertIsNotNone(issue.notified_at)
@@ -351,23 +351,59 @@ class FlowTests(TestCase):
         service.settle(run_id)
         return result
 
-    def test_unjudgeable_stock_neither_recovers_nor_counts_as_checked(self):
+    NO_LEAD = {"autoRisk": "unknown", "leadDays": None, "outbound30dQuantity": 30}
+
+    def test_unjudgeable_stock_does_not_recover_and_does_not_leave_the_day_incomplete(self):
         start = date(2026, 8, 20)
         self.stock_check(start, autoRisk="urgent")
-        unknown = {"autoRisk": "unknown", "leadDays": None, "outbound30dQuantity": 30}
         for offset in (1, 2, 3):
-            self.stock_check(start + timedelta(days=offset), **unknown)
+            self.stock_check(start + timedelta(days=offset), **self.NO_LEAD)
         self.assertEqual(ShopFollowupIssue.objects.get().status, "open")
 
         day = start + timedelta(days=4)
         noon = self.stock_check(day, availableQuantity=None)
-        self.assertEqual((noon["noticeCount"], noon["stores"][0]["complete"]), (0, False))
+        self.assertEqual((noon["noticeCount"], noon["stores"][0]["complete"]), (0, True))
         evening = self.stock_check(day, hour=18, availableQuantity=None)
-        self.assertIn("缺货：1 个货品判断不了：A", evening["text"])
-        self.assertNotIn("缺货已查", evening["text"])
-        self.assertNotIn("、缺货", evening["text"])
+        self.assertIn("A 切片机 A 没有可用库存数，判断不了缺不缺货", evening["text"])
         row = ShopFollowupCheck.objects.get(run_date=day)
-        self.assertEqual((row.complete, row.result["stock_out"]["coverage"]["matchedSkuCount"]), (False, 1))
+        self.assertEqual((row.complete, row.result["stock_out"]["coverage"]["matchedSkuCount"]), (True, 1))
+
+    def test_an_unjudgeable_item_is_announced_once(self):
+        start = date(2026, 8, 20)
+        texts = [self.stock_check(start + timedelta(days=offset), hour, **self.NO_LEAD)["text"]
+                 for offset in range(10) for hour in (13, 18)]
+        sent = [value for value in texts if value]
+        self.assertEqual(len(sent), 1)
+        self.assertIn("A 切片机 A 没填生产周期，判断不了紧不紧急。请到广东仓监控补上", sent[0])
+        self.assertNotIn("有数据没到", sent[0])
+        row = service.overview(STORE, "open", 1, 20)["today"]["rows"][2]
+        self.assertIn("1 个货品判断不了，请到广东仓监控补资料：A（没填生产周期）", row["text"])
+        self.assertEqual(row["tag"]["label"], "部分判断不了")
+
+    def test_unsent_unknown_notice_is_sent_again_and_other_missing_is_still_reported(self):
+        def evening(day, sources_sales=True):
+            source = make_facts(day)
+            source["inventory"]["items"][0].update(self.NO_LEAD)
+            if not sources_sales:
+                source["sales"] = None
+            run_id = f"run-{uuid4()}"
+            result = service.check(run_id, datetime(day.year, day.month, day.day, 18, tzinfo=service.SHANGHAI), [],
+                                   {STORE: source})
+            return run_id, result["text"]
+
+        run_id, first = evening(date(2026, 8, 20))
+        self.assertIn("没填生产周期", first)
+        service.reconcile([{"runId": run_id, "status": "failed"}])
+        _run, second = evening(date(2026, 8, 21), sources_sales=False)
+        self.assertIn("没填生产周期", second)
+        self.assertIn("吉客云发货读取失败", second)
+
+    def test_a_confirmed_plan_needs_no_lead_time(self):
+        plan = {"replenishmentPlanStatus": "confirmed", "replenishmentQuantity": 3}
+        self.assertEqual(rules.stock_verdict({"availableQuantity": 1, **self.NO_LEAD, **plan}), "planned")
+        day = date(2026, 8, 20)
+        result = self.stock_check(day, hour=18, **self.NO_LEAD, **plan)
+        self.assertEqual(result["noticeCount"], 0)
 
     def test_unjudgeable_stock_is_judged_again_later_and_zero_sales_is_normal(self):
         day = date(2026, 8, 20)
