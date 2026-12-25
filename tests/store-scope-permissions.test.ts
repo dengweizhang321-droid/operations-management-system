@@ -1,0 +1,203 @@
+import assert from "node:assert/strict";
+import { readdirSync, readFileSync } from "node:fs";
+import { registerHooks } from "node:module";
+import path from "node:path";
+import test from "node:test";
+import { pathToFileURL } from "node:url";
+
+// A store-bound account is capped at its stores: everything not opened is refused.
+
+const state = {
+  email: "clerk@example.test",
+  user: {} as Record<string, unknown>,
+  outbound: [] as string[],
+};
+(globalThis as typeof globalThis & { __storeScope?: unknown }).__storeScope = { env: { TERUISI_RUNTIME_ENV: "production" }, state };
+
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier === "cloudflare:workers") {
+      return { url: "data:text/javascript,export const env=globalThis.__storeScope.env;", shortCircuit: true };
+    }
+    if (specifier === "next/headers") {
+      return {
+        url: "data:text/javascript,export async function headers(){return new Headers({host:'localhost:3000','oai-authenticated-user-email':globalThis.__storeScope.state.email});}export async function cookies(){return {get(){},getAll(){return []}};}",
+        shortCircuit: true,
+      };
+    }
+    return nextResolve(specifier, context);
+  },
+});
+
+const reader = "http://127.0.0.1:18101";
+process.env.TERUISI_DJANGO_ACCESS_CONTROL_READER_BASE_URL = reader;
+process.env.TERUISI_DJANGO_ACCESS_CONTROL_WRITER_BASE_URL = "http://127.0.0.1:18102";
+process.env.TERUISI_DJANGO_INTERNAL_SECRET = "store-scope-test-transport-secret-32-bytes";
+globalThis.fetch = async (input: string | URL | Request) => {
+  const url = String(input instanceof Request ? input.url : input);
+  if (url !== `${reader}/api/access-control/principal/resolve`) {
+    state.outbound.push(url);
+    return Response.json({ error: "unexpected" }, { status: 503 });
+  }
+  return Response.json({ user: state.user }, { headers: { "x-access-control-revision": "1:aaaaaaaaaaaa" } });
+};
+
+const expected = JSON.parse(readFileSync(new URL("./fixtures/store-scope.json", import.meta.url), "utf8")) as {
+  stores: Array<[string, string, string, string]>;
+  disabled: string[];
+};
+const STORE_A = "jd-maidehao-operator1";
+const STORE_B = "jd-chudian-weizhang";
+const none = { warehouses: [], channels: [], platforms: [] };
+
+function account(overrides: Record<string, unknown> = {}) {
+  state.user = {
+    email: state.email, displayName: "店员", role: "viewer", status: "active",
+    scope: { ...none, stores: [STORE_A] }, pages: ["store-panorama"], canViewCost: false, ...overrides,
+  };
+}
+
+const denied = { status: 403, code: "access_denied" };
+
+test("both languages map every enabled store to the same names", async () => {
+  const { resolveStore, resolvePrincipalStores, StoreScopeError } = await import("../lib/auth/store-scope");
+  const registries = ["jd-store-accounts.json", "tmall-store-accounts.json"].flatMap((name) =>
+    (JSON.parse(readFileSync(new URL(`../config/${name}`, import.meta.url), "utf8")) as { stores: Array<{ storeKey: string; enabled: boolean }> }).stores);
+  assert.deepEqual(registries.filter((row) => row.enabled).map((row) => row.storeKey).sort(), expected.stores.map((row) => row[0]).sort());
+  for (const [storeKey, platform, netshopShopName, salesChannel] of expected.stores) {
+    assert.deepEqual(resolveStore(storeKey), { storeKey, platform, netshopShopName, salesChannel });
+  }
+  for (const key of ["jd-unknown", "", `${STORE_A} `, STORE_A.toUpperCase(), ...expected.disabled]) {
+    assert.throws(() => resolveStore(key), StoreScopeError, key);
+  }
+  assert.deepEqual(resolvePrincipalStores([STORE_A, expected.disabled[0]]).map((store) => store.storeKey), [STORE_A]);
+  for (const keys of [[expected.disabled[0]], [], [STORE_A, "jd-unknown"]]) {
+    assert.throws(() => resolvePrincipalStores(keys), StoreScopeError);
+  }
+});
+
+test("a store account gets only a granted page on a route that opened itself", async () => {
+  const { requireAppPrincipal, requireUnrestrictedDataScope } = await import("../lib/auth/authorization");
+  const open = { storeScoped: { page: "store-panorama" as const } };
+  account();
+  const principal = await requireAppPrincipal(undefined, open);
+  assert.deepEqual(principal.scope?.stores, [STORE_A]);
+  assert.deepEqual([principal.pages, principal.canViewCost], [["store-panorama"], false]);
+  assert.throws(() => requireUnrestrictedDataScope(principal, "x"), denied);
+  await assert.rejects(requireAppPrincipal(), denied);
+  await assert.rejects(requireAppPrincipal(undefined, { storeScoped: { page: "cs-manager" } }), denied);
+  await assert.rejects(requireAppPrincipal(["admin"], open), { status: 403 });
+  for (const overrides of [
+    { pages: [] }, { pages: undefined }, { role: "admin" },
+    { scope: { ...none, stores: ["jd-unknown"] } }, { scope: { ...none, stores: [expected.disabled[0]] } },
+  ]) {
+    account(overrides);
+    await assert.rejects(requireAppPrincipal(undefined, open), denied, JSON.stringify(overrides));
+  }
+  // A scope that mixes stores with anything else is not trusted at all.
+  for (const scope of [{ ...none, platforms: ["京东"], stores: [STORE_A] }, { ...none, stores: [] }]) {
+    account({ scope });
+    await assert.rejects(requireAppPrincipal(undefined, open), { status: 503 });
+  }
+});
+
+test("rebinding applies to the next request", async () => {
+  const { requireAppPrincipal } = await import("../lib/auth/authorization");
+  const open = { storeScoped: { page: "store-panorama" as const } };
+  account();
+  assert.deepEqual((await requireAppPrincipal(undefined, open)).scope?.stores, [STORE_A]);
+  account({ scope: { ...none, stores: [STORE_B] } });
+  assert.deepEqual((await requireAppPrincipal(undefined, open)).scope?.stores, [STORE_B]);
+  account({ scope: { ...none, stores: [STORE_B] }, pages: [] });
+  await assert.rejects(requireAppPrincipal(undefined, open), denied);
+});
+
+test("older accounts are unchanged, on the wire too", async () => {
+  const { requireAppPrincipal } = await import("../lib/auth/authorization");
+  const { createSalesGatewayAuthHeaders } = await import("../lib/django/sales-gateway");
+  const envelope = async (principal: Parameters<typeof createSalesGatewayAuthHeaders>[0]["principal"]) => {
+    const headers = await createSalesGatewayAuthHeaders({
+      secret: process.env.TERUISI_DJANGO_INTERNAL_SECRET!, principal, method: "GET", path: "/api/sales/x",
+      rawQuery: "", timestamp: 1, requestId: "r",
+    });
+    return Buffer.from(headers.get("x-teruisi-principal")!, "base64url").toString("utf8");
+  };
+  for (const [role, scope] of [["admin", null], ["viewer", { ...none, platforms: ["京东"] }]] as const) {
+    account({ role, scope, pages: undefined, canViewCost: undefined });
+    const principal = await requireAppPrincipal();
+    assert.deepEqual(Object.keys(principal), ["email", "displayName", "role", "scope"]);
+    assert.equal(await envelope(principal), JSON.stringify({ email: principal.email, displayName: principal.displayName, role, scope }));
+  }
+  account();
+  const principal = await requireAppPrincipal(undefined, { storeScoped: { page: "store-panorama" } });
+  assert.deepEqual(JSON.parse(await envelope(principal)), {
+    email: state.email, displayName: "店员", role: "viewer",
+    scope: { ...none, stores: [STORE_A] }, pages: ["store-panorama"], canViewCost: false,
+  });
+});
+
+const root = path.resolve(import.meta.dirname, "..");
+
+function routeFiles(directory: string): string[] {
+  return readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
+    const file = path.join(directory, entry.name);
+    if (entry.isDirectory()) return routeFiles(file);
+    return entry.name === "route.ts" ? [file] : [];
+  });
+}
+
+// Machine callbacks with their own credential: they never read a user identity.
+const OWN_CREDENTIAL = new Set(["app/mcp", "app/api/market/annotations/worker", "app/api/ai/webhooks/[channelId]"]);
+// Routes that reject an unknown operation name before the identity; probe their real ones.
+const OPERATIONS: Record<string, string[]> = {
+  "app/api/inventory/guangdong-monitor/[operation]": ["watchlist", "products", "suppliers", "category-rules", "export", "template", "preview", "import", "file-preview", "items"],
+  "app/api/workflow/autoimport/[action]": ["trial-state", "enqueue", "claim", "start", "heartbeat", "finish", "requeue"],
+};
+
+test("no route serves a store account or calls a backend for it", { timeout: 120_000 }, async () => {
+  account({ pages: ["store-panorama", "cs-manager"], canViewCost: true });
+  const files = routeFiles(path.join(root, "app")).sort();
+  assert.ok(files.length > 200, `only ${files.length} routes found`);
+  const problems: string[] = [];
+  let refused = 0;
+  for (const file of files) {
+    const route = path.relative(root, path.dirname(file));
+    const loaded = await import(pathToFileURL(file).href) as Record<string, unknown>;
+    const template = `http://localhost:3000/${route.replace(/^app\//, "")}`;
+    for (const operation of OPERATIONS[route] ?? ["x"]) {
+      for (const method of ["GET", "POST", "PUT", "PATCH", "DELETE"]) {
+        const handler = loaded[method] as ((request: Request, context: unknown) => Promise<Response>) | undefined;
+        if (!handler) continue;
+        state.outbound = [];
+        const request = new Request(template.replace(/\[[^\]]+\]/g, operation), {
+          method,
+          headers: { origin: "http://localhost:3000", "sec-fetch-site": "same-origin", "content-type": "application/json" },
+          ...(method === "GET" ? {} : { body: "{}" }),
+        });
+        const params = Promise.resolve(new Proxy({}, { get: (_, key) => key === "then" ? undefined : operation }));
+        const { status } = await handler(request, { params });
+        const label = `${method} ${route} (${operation}) -> ${status}`;
+        if (status === 403) refused += 1;
+        if (state.outbound.length) problems.push(`${label} called ${state.outbound[0]}`);
+        if (status >= 200 && status < 300) problems.push(`${label} answered`);
+        // 404/405 means the request was rejected as malformed before anything was read.
+        else if (status !== 403 && status !== 404 && status !== 405 && !OWN_CREDENTIAL.has(route)) problems.push(label);
+      }
+    }
+  }
+  assert.ok(refused > 300, `only ${refused} requests reached the identity check`);
+  assert.deepEqual(problems, []);
+});
+
+// Opening a page is a deliberate act: add the route here together with its own store filtering.
+test("no route has opened itself to store accounts yet", () => {
+  const sources = (directory: string): string[] => readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
+    const file = path.join(directory, entry.name);
+    if (entry.isDirectory()) return sources(file);
+    return /\.tsx?$/.test(entry.name) ? [file] : [];
+  });
+  const opened = ["app", "lib", "worker"].flatMap((directory) => sources(path.join(root, directory)))
+    .filter((file) => /storeScoped\s*:/.test(readFileSync(file, "utf8")))
+    .map((file) => path.relative(root, file));
+  assert.deepEqual(opened, []);
+});
