@@ -393,6 +393,24 @@ def _load_ledger(code: str) -> rules.Ledger:
     ), frozenset(value["held"]), sealed=True)
 
 
+def _freeze(code: str, held: set[str] | list[str], cleared: str = "") -> dict[str, object]:
+    """把当时的分摊定下来。
+
+    白天手工重导会让最后一天的段暂时消失，到第二天零点才回来。上次定在那几段里的人工数和已结束计划的数
+    要接着留着，不然段回来时，已经确认过的货会当成新到的再加一次。cleared 是刚恢复自动的那条，不留。
+    """
+    segments = _stored_segments(code)
+    ledger = rules.freeze(segments, _stored_entries(code), held)
+    last = max((item.end for item in segments), default=None)
+    closed = set(participant_queryset().filter(product_code=code).exclude(status="confirmed").values_list("id", flat=True))
+    gone = tuple(
+        replace(block, entries=tuple(
+            item for item in block.entries
+            if item.plan_id != cleared and (item.source == "manual" or item.plan_id in closed)))
+        for block in _load_ledger(code).blocks if last is None or block.start >= last)
+    return _ledger_json(replace(ledger, blocks=ledger.blocks + gone))
+
+
 def _recalculate_product(context: Context, code: str, anchor_dates: tuple[date, ...] = ()) -> bool:
     with transaction.atomic():
         lock_active_authority()
@@ -1039,7 +1057,7 @@ def _fix_allocations(
         entries = rules.restate(inputs, _stored_segments(code, start), usable, entries, plan.id, before)
     _sync_allocations(code, entries, live, start, timezone.now())
     # 只定下算过的计划。刚确认还没算过的不能进名单，否则这些段里早到的货永远轮不到它。
-    return _ledger_json(rules.freeze(_stored_segments(code), _stored_entries(code), live & set(state.plan_ids)))
+    return _freeze(code, live & set(state.plan_ids), plan.id if override is None else "")
 
 
 def _count_override(plan: ReplenishmentPlanItem) -> None:
@@ -1129,8 +1147,6 @@ def record_closing(plan: ReplenishmentPlanItem, actor: str, next_status: str) ->
         cancelled_quantity=int(plan.planned_quantity) - current if current is not None else 0,
         previous_received=current, next_status=next_status, actor=str(actor or "")[:320],
         reason="当时待更新" if outdated else "",
-        ledger=_ledger_json(rules.freeze(
-            _stored_segments(plan.product_code), _stored_entries(plan.product_code),
-            state.plan_ids)) if state is not None else None,
+        ledger=_freeze(plan.product_code, state.plan_ids) if state is not None else None,
     )
     return current, outdated

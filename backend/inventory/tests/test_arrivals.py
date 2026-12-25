@@ -227,7 +227,7 @@ class ArrivalFlowTests(TestCase):
     def at(self, offset):
         return self.today + timedelta(days=offset)
 
-    def publish(self, offset, quantity, code="P", **extra):
+    def publish(self, offset, quantity, code="P", clock="00:30:00", **extra):
         snapshot = self.at(offset).isoformat()
         mapping = classify_warehouse("广东仓")
         row = stock_row(code, 2, warehouse="广东仓", available=quantity)
@@ -236,7 +236,7 @@ class ArrivalFlowTests(TestCase):
                    lockedQuantity=0, snapshotDate=snapshot, **extra)
         payload = stock_payload(row, raw_seed=uuid.uuid4().hex)
         payload["snapshotDate"] = snapshot
-        payload["totals"]["sourceExportedAt"] = f"{snapshot}T00:30:00+08:00"
+        payload["totals"]["sourceExportedAt"] = f"{snapshot}T{clock}+08:00"
         return import_inventory_payload(payload, "arrival@example.invalid")
 
     def ship(self, offset, quantity, warehouse="广东仓", code="P"):
@@ -707,6 +707,54 @@ class ArrivalFlowTests(TestCase):
                 HTTP_X_TERUISI_CONTENT_SHA256=hashlib.sha256(body.encode()).hexdigest())
         self.assertEqual(response.status_code, 200)
         self.assertEqual(PlanArrivalOverride.objects.get(plan_id="B").received_quantity, 3)
+
+    def confirmed_then_reimported(self, earlier=(-10, -9, -4, -3, -2)):
+        """甲乙各订 40，到了 30 件，人工确认算给甲；当天白天又手工重导了一次库存。"""
+        self.plan("A", -9 if len(earlier) > 1 else -2, 40)
+        self.plan("B", -8 if len(earlier) > 1 else -2, 40)
+        for offset in earlier:
+            self.publish(offset, 60)
+        self.publish(-1, 90)
+        self.ship(1, 1, code="OTHER")
+        arrivals.recalculate(OPERATOR, start=True)
+        arrivals.set_received(OPERATOR, "A", 30, self.at(-2), "收货", self.item("A")["receivedQuantity"])
+        self.publish(-1, 91, clock="09:27:00")  # 内容不同才会换批次
+        arrivals.recalculate(OPERATOR)
+
+    def close_a(self):
+        arrivals.refresh_before_closing(OPERATOR, "A")
+        update_plan("A", "completed", None, actor_email=OPERATOR.email)
+
+    def assert_not_counted_again(self):
+        # 第二天零点导入后那一段回来，确认过的 30 件还是甲的，乙没有多出来。
+        self.publish(0, 90)
+        arrivals.recalculate(OPERATOR)
+        self.assertEqual(self.item("A")["receivedQuantity"], 30)
+        self.assertEqual(self.figures("B"), (0, 40))
+
+    def test_closing_on_the_day_of_a_reimport_keeps_what_was_confirmed(self):
+        self.confirmed_then_reimported()
+        self.close_a()
+        self.assert_not_counted_again()
+
+    def test_confirming_again_on_the_day_of_a_reimport_counts_once(self):
+        self.confirmed_then_reimported()
+        arrivals.set_received(OPERATOR, "A", 30, self.at(-3), "按送货单", self.item("A")["receivedQuantity"])
+        self.assert_not_counted_again()
+
+    def test_a_reimport_that_takes_the_only_segment_keeps_what_was_confirmed(self):
+        self.confirmed_then_reimported(earlier=(-2,))
+        self.assertFalse(InventoryArrivalSegment.objects.exists())
+        self.close_a()
+        self.assert_not_counted_again()
+
+    def test_a_record_cleared_on_the_day_of_a_reimport_is_not_kept(self):
+        self.confirmed_then_reimported()
+        arrivals.clear_override(OPERATOR, "A", "填错了", self.item("A")["receivedQuantity"])
+        self.publish(0, 90)
+        arrivals.recalculate(OPERATOR)
+        self.assertEqual((self.figures("A"), self.figures("B")), ((30, 10), (0, 40)))
+        self.assertFalse(PlanArrivalAllocation.objects.filter(source="manual").exists())
 
     def complete_checked(self, planned=3):
         """钉钉和网页确认卡结束计划时带“核对时的样子”。"""
