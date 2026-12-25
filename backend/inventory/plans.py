@@ -244,7 +244,8 @@ def with_unchanged_plan(plan_id: str, expected: object, write):
             lock_stock_scope()
         plan = ReplenishmentPlanItem.objects.select_for_update().filter(id=plan_id).first()
         if plan is None or {"status": plan.status, "plannedQuantity": int(plan.planned_quantity)} != expected:
-            raise InventoryApiError("备货计划刚被改过", code="version_conflict", status=409)
+            # Its own code: callers must not confuse this with other 409s of the same write.
+            raise InventoryApiError("备货计划刚被改过", code="plan_changed", status=409)
         return write()
 
 

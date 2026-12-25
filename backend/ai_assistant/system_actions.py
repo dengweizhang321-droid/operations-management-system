@@ -122,7 +122,7 @@ def _signed_get_json(
     except AiError:
         raise
     except urllib.error.HTTPError as err:
-        detail = _error_detail(err)
+        detail = _error_reply(err)[0]
         status = 502 if err.code >= 500 else err.code
         raise AiError(f"{service_label}调用失败（HTTP {err.code}）：{detail}", error_code, status) from err
     except Exception as err:
@@ -158,7 +158,7 @@ def _signed_post_json(
     except AiError:
         raise
     except urllib.error.HTTPError as err:
-        detail = _error_detail(err)
+        detail = _error_reply(err)[0]
         status = 502 if err.code >= 500 else err.code
         error = AiError(f"{service_label}调用失败（HTTP {err.code}）：{detail}", error_code, status)
         raise (mark_unknown(error) if err.code >= 500 else error) from err
@@ -327,7 +327,7 @@ def trigger_autoimport(payload: dict[str, Any], principal) -> dict[str, Any]:
             reply = json.loads(resp.read(512 * 1024).decode("utf-8"))
         return {"ok": True, "logicalRunId": logical_run_id, "ruleKey": rule_key or None, "requeueResult": reply}
     except urllib.error.HTTPError as err:
-        detail = _error_detail(err)
+        detail = _error_reply(err)[0]
         error = AiError(f"重新排队自动导入任务失败（HTTP {err.code}）：{detail}", "autoimport_trigger_failed", 502)
         raise (mark_unknown(error) if err.code >= 500 else error) from err
     except Exception as err:
@@ -741,15 +741,17 @@ def dispatch_confirmed_domain_action(
 
     raise AiError(f"不支持的跨领域确认动作：{action_kind}", "invalid_request", 400)
 
-def _error_detail(err) -> str:
-    """The service's own sentence about a failed request. Its JSON is never shown to a person."""
+def _error_reply(err) -> tuple[str, str]:
+    """The service's own sentence and error code. Its JSON is never shown to a person."""
     raw = err.read(16_384).decode("utf-8", errors="replace").strip()
     try:
         body = json.loads(raw)
     except ValueError:
-        return "服务没有给出可读的原因" if raw.startswith(("{", "[")) else raw[:300]
-    found = (body.get("error") or body.get("message")) if isinstance(body, dict) else None
-    return found[:300] if isinstance(found, str) else "服务没有给出可读的原因"
+        return ("服务没有给出可读的原因" if raw.startswith(("{", "[")) else raw[:300]), ""
+    if not isinstance(body, dict):
+        return "服务没有给出可读的原因", ""
+    found = body.get("error") or body.get("message")
+    return (found[:300] if isinstance(found, str) else "服务没有给出可读的原因"), str(body.get("code") or "")
 
 
 def _signed_request_json(
@@ -786,9 +788,10 @@ def _signed_request_json(
     except AiError:
         raise
     except urllib.error.HTTPError as err:
-        detail = _error_detail(err)
+        detail, writer_code = _error_reply(err)
         status = 502 if err.code >= 500 else err.code
         error = AiError(f"{service_label}调用失败（HTTP {err.code}）：{detail}", error_code, status)
+        error.writer_code = writer_code
         raise (mark_unknown(error) if writes and err.code >= 500 else error) from err
     except Exception as err:
         raise _no_reply(err, service_label, error_code, write=writes) from err
@@ -931,11 +934,12 @@ def execute_inventory_plan_action(
     # ``pins``: what a confirmation read just before this write. The write only lands on that state.
     pins = pins or {}
 
-    def pinned(*args, **kwargs) -> dict[str, Any]:
+    def pinned(changed_code: str, *args, **kwargs) -> dict[str, Any]:
+        """``changed_code`` is how this writer says the state moved; other refusals keep their reason."""
         try:
             return _signed_request_json(*args, **kwargs)
         except AiError as error:
-            if pins and error.status == 409:
+            if pins and getattr(error, "writer_code", "") == changed_code:
                 raise AiError("内容刚被改过，请重新下指令。本次没有执行。", "conflict", 409) from error
             raise
 
@@ -1030,6 +1034,7 @@ def execute_inventory_plan_action(
             if pid in pins.get("plans", {}):
                 patch_body["expected"] = pins["plans"][pid]
             res = pinned(
+                "plan_changed",
                 "PATCH",
                 _inventory_writer_base(),
                 "/api/inventory/replenishment",
@@ -1148,6 +1153,7 @@ def execute_inventory_plan_action(
             "source": "AI全程授权维护",
         }
         res = pinned(
+            "version_conflict",
             "PATCH",
             _inventory_writer_base(),
             "/api/inventory/guangdong-monitor/items",
@@ -1177,6 +1183,7 @@ def execute_inventory_plan_action(
             "source": "AI全程授权维护",
         }
         res = pinned(
+            "version_conflict",
             "PATCH",
             _inventory_writer_base(),
             "/api/inventory/guangdong-monitor/suppliers",
@@ -1204,6 +1211,7 @@ def execute_inventory_plan_action(
             "source": "AI全程授权维护",
         }
         res = pinned(
+            "version_conflict",
             "PATCH",
             _inventory_writer_base(),
             "/api/inventory/guangdong-monitor/category-rules",
@@ -1231,6 +1239,7 @@ def execute_inventory_plan_action(
         if not preview.get("valid"):
             raise AiError("广东仓监控清单预校验未通过，请检查货品编码与格式", "invalid_request", 400)
         res = pinned(
+            "version_conflict",
             "POST",
             _inventory_writer_base(),
             "/api/inventory/guangdong-monitor/import",

@@ -450,8 +450,9 @@ class SummaryAndDispatchConfirmTests(TestCase):
         seen = {"status": "draft", "plannedQuantity": 30}
         self.assertEqual(plans.with_unchanged_plan(plan.id, seen, lambda: "written"), "written")
         ReplenishmentPlanItem.objects.filter(id=plan.id).update(planned_quantity=999)
-        with self.assertRaisesMessage(InventoryApiError, "刚被改过"):
+        with self.assertRaisesMessage(InventoryApiError, "刚被改过") as caught:
             plans.with_unchanged_plan(plan.id, seen, lambda: self.fail("must not write"))
+        self.assertEqual(caught.exception.code, "plan_changed")
 
     def test_dispatch_gate_ignores_the_date_the_caller_names(self) -> None:
         old = self.today - timedelta(days=30)

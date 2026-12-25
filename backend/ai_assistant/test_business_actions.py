@@ -8,18 +8,21 @@ from __future__ import annotations
 import io
 import json
 from unittest.mock import patch
+import urllib.error
 from urllib.parse import parse_qs
+import urllib.request
 import uuid
 
 from django.test import SimpleTestCase, TestCase, override_settings
 from django.utils import timezone
 
-from inventory import guangdong, settings_service
+from inventory import guangdong, plans as inventory_plans, settings_service
 from inventory.errors import InventoryApiError
 from inventory.models import (
     GuangdongMonitorItem, GuangdongSupplierCycle, InventoryOperatingSettings, InventoryWriteAuthority,
+    InventoryImportScopeHead, ReplenishmentPlanItem,
 )
-from inventory.views import _replenishment_import_row
+from inventory.views import _error as writer_reply, _replenishment_import_row
 from sales.models import ErpProductMaster
 from workflow import followup, new_products, operations
 from workflow.models import (
@@ -33,6 +36,22 @@ from .project_models import AiConfirmedActionDraft
 INV, WF, AUX = "inventory_plan_action", "workflow_operation_action", "auxiliary_config_action"
 PLAN = {"id": "plan-1", "productCode": "P1", "productName": "直饮机", "warehouse": "广东仓",
         "supplier": "供应商甲", "plannedQuantity": 5, "status": "confirmed"}
+
+
+REAL_REQUEST = system_actions._signed_request_json
+
+
+def refused(error: InventoryApiError) -> AiError:
+    """The inventory writer's refusal as the real transport hands it on."""
+    reply = writer_reply(error, "库存写入失败")
+    failure = urllib.error.HTTPError("http://writer.invalid", reply.status_code, "", {}, io.BytesIO(reply.content))
+    with patch.object(urllib.request, "urlopen", side_effect=failure), \
+            patch.object(system_actions, "_signed_internal_headers", return_value={}):
+        try:
+            REAL_REQUEST("PATCH", "http://writer.invalid", "/x", None, service_label="库存写入服务")
+        except AiError as caught:
+            return caught
+    raise AssertionError("the transport must raise")
 
 
 @override_settings(DJANGO_PROCESS_ROLE="development", DJANGO_ENVIRONMENT="test")
@@ -72,6 +91,9 @@ class BusinessDraftCase(TestCase):
         if path == "/api/inventory/overview":
             return {"sync": {"inventoryAsOf": "2026-12-01", "inventoryStale": True}}
         if path == "/api/inventory/replenishment":
+            stored = ReplenishmentPlanItem.objects.filter(id=args["id"]).first()
+            if stored:
+                return {"item": inventory_plans.plan_payload(stored)}
             return {"item": {**self.plan, "id": args["id"]}}
         if path == "/api/inventory/guangdong-monitor/watchlist":
             return guangdong.list_items()
@@ -113,10 +135,17 @@ class BusinessDraftCase(TestCase):
             try:
                 return guangdong.mutate(payload, principal.email)
             except InventoryApiError as error:
-                raise AiError(str(error), error.code, error.status) from error
-        if path == "/api/inventory/replenishment" and method == "PATCH" and "expected" in payload:
-            if payload["expected"] != {key: self.plan[key] for key in ("status", "plannedQuantity")}:
-                raise AiError("备货计划刚被改过", "version_conflict", 409)
+                raise refused(error) from error
+        if path == "/api/inventory/replenishment" and method == "PATCH":
+            if ReplenishmentPlanItem.objects.filter(id=payload["id"]).exists():
+                try:
+                    inventory_plans.with_unchanged_plan(payload["id"], payload["expected"], lambda: (
+                        inventory_plans.update_plan(payload["id"], payload["status"], payload.get("plannedQuantity"))))
+                except InventoryApiError as error:
+                    raise refused(error) from error
+                return {"ok": True, "item": {"id": payload["id"]}}
+            if "expected" in payload and payload["expected"] != {key: self.plan[key] for key in ("status", "plannedQuantity")}:
+                raise refused(InventoryApiError("备货计划刚被改过", code="plan_changed", status=409))
         if path == "/api/inventory/settings":
             return settings_service.update_settings(payload, principal.email)
         if path == "/api/inventory/replenishment/import":
@@ -460,7 +489,7 @@ class ServiceErrorTextTests(SimpleTestCase):
             ('{"message":"' + "长" * 20_000 + '"}', "服务没有给出可读的原因"),
             ("Bad Gateway", "Bad Gateway"),
         ):
-            self.assertEqual(system_actions._error_detail(io.BytesIO(raw.encode())), shown)
+            self.assertEqual(system_actions._error_reply(io.BytesIO(raw.encode()))[0], shown)
 
 
 class VisibleTextTests(SimpleTestCase):
@@ -568,6 +597,33 @@ class ChangedSinceDraftTests(BusinessDraftCase):
                     with self.assertRaisesMessage(AiError, "内容刚被改过"):
                         self.confirm(row)
                 self.assertEqual(stored(), expected)
+
+    def test_a_refusal_that_is_not_a_change_keeps_its_reason(self):
+        def stored(plan_id, status, warehouse="京东仓"):
+            ReplenishmentPlanItem.objects.create(
+                id=plan_id, source_batch_id="b", warehouse=warehouse, product_code="P", product_name="p",
+                status=status, planned_quantity=30, suggested_quantity=30, current_stock_quantity=0,
+                created_by="t@example.invalid")
+
+        stored("done", "completed")
+        stored("fixed", "confirmed")
+        stored("moving", "draft", "广东仓")
+        InventoryImportScopeHead.objects.filter(dataset="stock").update(status="importing")
+        stored("open", "confirmed")
+        for body, reason in (
+            ({"planId": "done", "status": "cancelled"}, "不能将completed状态的备货计划更新为cancelled"),
+            ({"planId": "fixed", "status": "confirmed", "plannedQuantity": 40}, "不能将confirmed状态"),
+            ({"planId": "moving", "status": "confirmed"}, "库存快照正在更新"),
+        ):
+            with self.subTest(reason):
+                with self.assertRaisesMessage(AiError, reason) as caught:
+                    self.confirm(self.draft(INV, {"subAction": "update_plan_status", **body}))
+                self.assertNotIn("内容刚被改过", str(caught.exception))
+        result = self.run_action(INV, {"subAction": "update_plan_status", "planIds": ["open", "done"],
+                                       "status": "cancelled"})
+        self.assertEqual(result["result"]["updatedCount"], 1)
+        self.assertEqual([(item["planId"], "不能将completed状态" in item["error"])
+                          for item in result["result"]["failures"]], [("done", True)])
 
     def test_an_unreadable_value_keeps_the_draft(self):
         row = self.draft(INV, {"subAction": "sync_plan_to_dingtalk", "planIds": ["p1"]})
