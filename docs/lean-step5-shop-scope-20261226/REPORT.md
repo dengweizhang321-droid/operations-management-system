@@ -35,3 +35,16 @@
 - 分支 `codex/dev-board`（未合并）也用了 `access_control 0002`。后合并的一方要改号并改依赖。
 - 备份是整库 `pg_dump`，新表自动包含。`tools/postgres-consistent-backup.py` 的必备表清单没改（该文件有摘要绑定）。
 - Windows 的 `tools/django-access-control.ps1` 没改（已停用）。
+
+## 检查结果
+
+与未改动的 `d93dc9ee` 副本对照。
+
+- 权限测试：`access_control` 32 个通过，`tests/store-scope-permissions.test.ts` 6 个通过。
+- 迁移：`makemigrations --check` 无差异；在临时 PostgreSQL 上执行 `0001`、`0002`，读写两个角色的授权通过健康检查里的权限核对（旧表授权在临时库里手工补齐）。临时库上的全量迁移停在与本次无关的 `ai_assistant 0038`（需要受保护预置角色）。
+- `vinext build` 通过；改动文件的 ESLint 通过。
+- 后端按 app 分别测试：除本次新增用例外，失败用例名与基线一致。`products` 在两边都建库失败。
+- 前端 `tests/*.test.ts`：4944 个，345 个失败、16 个取消，失败名与基线一致。`release-acceptance-closeout.test.ts` 在两边都卡住，手动结束。
+- `tsc`（171 个错误）、`check-django-production-boundary.mjs`（退出 1）与基线一致。
+
+店铺账号遍历测试不含两类入口：不带身份的健康探针，以及用自己凭据的入口（`/mcp`、标注 worker、AI webhook、Pi 网关）。其余入口没有一个返回成功，拒绝状态是 403，个别是 404 或 405。
