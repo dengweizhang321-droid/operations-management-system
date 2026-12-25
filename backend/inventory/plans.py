@@ -1099,6 +1099,13 @@ def commit_confirmed_dispatch_plans(
                     plan.status = "confirmed"
                     start_cycle(plan, previous_qty)
                     plan.save()
+                    record_event(
+                        plan.id, "confirmed", actor_email, from_status="draft", to_status="confirmed",
+                        planned_before=previous_qty, planned_after=plan.planned_quantity)
+                    from .arrivals import is_tracked
+
+                    if is_tracked(plan.warehouse):
+                        ensure_baseline([plan])
                 committed_plans.append(plan)
 
         if validated_items:

@@ -20,7 +20,7 @@ from inventory.models import (GuangdongMonitorAudit, GuangdongMonitorItem, Guang
                               InventoryImportBatch, InventoryStockLine, InventoryWriteAuthority,
                               PlanArrivalAllocation, PlanArrivalBaseline, PlanArrivalOverride,
                               ReplenishmentPlanItem)
-from inventory.plans import query_plans, update_plan, upsert_plan
+from inventory.plans import commit_confirmed_dispatch_plans, query_plans, update_plan, upsert_plan
 from inventory.regions import regional_read
 from inventory.revisions import revision_value
 from inventory.tests.test_imports import stock_payload, stock_row
@@ -556,6 +556,17 @@ class ArrivalFlowTests(TestCase):
         item.delete()
         self.assertEqual(set_at("supplier", "甲厂"), changed_at)
         self.assertIsNone(set_at("unrecorded", "乙厂"))
+
+    def test_confirming_a_draft_from_dispatch_is_recorded_too(self):
+        self.publish(-10, 0)
+        plan = self.draft("a@example.invalid", buyer="采购甲", operatorName="运营甲", status="draft")
+        with patch("inventory.plans._validate_dispatch_buyer_and_supplier"):
+            commit_confirmed_dispatch_plans(
+                {"planIds": [plan.id], "syncDingTalk": False, "notifyGroup": False, "skipFreshnessCheck": True},
+                "boss@example.invalid")
+        first = plan_evidence.timeline(plan.id)[0]
+        self.assertEqual((first["action"], first["actor"]), ("confirmed", "boss@example.invalid"))
+        self.assertTrue(PlanArrivalBaseline.objects.filter(plan_id=plan.id).exists())
 
     def test_cancel_records_what_had_arrived_and_the_due_date_never_moves(self):
         self.publish(-10, 0)
