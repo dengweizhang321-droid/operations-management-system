@@ -566,6 +566,30 @@ def _report_schedule(data: dict[str, Any], principal) -> list[str]:
     return lines
 
 
+def _work_item_plan(data: dict[str, Any], principal) -> str:
+    """A work item is made from a confirmed plan that exists, named the way the page names it."""
+    from . import system_actions
+
+    reference = str(data.get("entityId") or "").strip().removeprefix("replenishment-plan:")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", reference):
+        raise _bad("data.entityId 请填备货计划 ID")
+    plan = _item(_read(principal, system_actions._inventory_reader_base(),
+                       "/api/inventory/replenishment", urlencode({"id": reference})))
+    if plan.get("status") != "confirmed":
+        state = {"draft": "草稿", "completed": "已完成", "cancelled": "已取消"}.get(plan.get("status"), "未知状态")
+        raise _bad(f"这条备货计划现在是{state}，只有已确认的计划才能转为采购执行事项")
+    name = str(plan.get("productName") or plan.get("productCode") or "")
+    data["entityId"] = f"replenishment-plan:{plan.get('id')}"
+    data["entityType"] = "product"
+    data["label"] = f"{name} · {plan.get('warehouse')} · {plan.get('plannedQuantity')} 件"[:240]
+    data.setdefault("title", f"[采购备货] {name}"[:160])
+    data.setdefault("category", "库存补货")
+    data.setdefault("workContent", f"供应商：{plan.get('supplier') or '供应商待补充'}\n"
+                                   f"入仓仓库：{plan.get('warehouse')}\n计划数量：{plan.get('plannedQuantity')}")
+    return (f"对象：备货计划 {_show(plan.get('productCode'))} {_show(name[:40])}｜{_show(plan.get('warehouse'))}"
+            f"｜{plan.get('plannedQuantity')} 件｜已确认")
+
+
 _TASK_FALLBACKS = {"title": "未命名工作项", "workContent": "未填写工作内容", "category": "工作计划",
                    "owner": "未指定跟进人", "shopName": "未关联店铺"}
 
@@ -583,7 +607,7 @@ def _effective(action: str, data: dict[str, Any]) -> dict[str, Any]:
     if _has_null(data):
         raise _bad("data 里不要传 null：不改的字段请不要传")
     shown = dict(data)
-    if action == "create_work_plan":
+    if action in {"create_work_plan", "create_inventory_work_item"}:
         shown = {**_TASK_FALLBACKS, "startDate": "待排期", "due": "待排期", "status": "待开始",
                  "priority": "normal", **data}
     elif action == "create_operation_record":
@@ -599,7 +623,7 @@ def _effective(action: str, data: dict[str, Any]) -> dict[str, Any]:
     elif action == "create_product_line":
         shown = {"active": True, **data}
     blank = {key for key, value in shown.items() if isinstance(value, str) and not value.strip()}
-    if action in {"create_work_plan", "update_work_plan"}:
+    if action in {"create_work_plan", "update_work_plan", "create_inventory_work_item"}:
         shown.update({key: _TASK_FALLBACKS[key] for key in blank & set(_TASK_FALLBACKS)})
     elif action in {"create_work_template", "update_work_template"} and "category" in blank:
         shown["category"] = "工作计划"
@@ -611,7 +635,9 @@ def _workflow(action: str, payload: dict[str, Any], data: dict[str, Any], princi
 
     base = system_actions._workflow_reader_base
     lines: list[str] = []
-    if action in {"update_work_plan", "add_task_comment", "add_task_reminder"}:
+    if action == "create_inventory_work_item":
+        lines.append(_work_item_plan(data, principal))
+    elif action in {"update_work_plan", "add_task_comment", "add_task_reminder"}:
         task_id = _text(payload, "taskId", 128)
         item = _item(_read(principal, base(), "/api/workflow/tasks", urlencode({"id": task_id})))
         lines.append(f"对象：工作计划「{_name(item)}」（{task_id}）")
@@ -647,7 +673,7 @@ def _workflow(action: str, payload: dict[str, Any], data: dict[str, Any], princi
     effect = {
         "create_work_plan": "新增一条工作计划", "update_work_plan": "按上述字段修改该工作计划",
         "add_task_comment": "在该工作计划下新增评论", "add_task_reminder": "给该工作计划新增提醒",
-        "create_inventory_work_item": "为已确认的备货计划新建采购执行事项",
+        "create_inventory_work_item": "为这条备货计划新建采购执行事项；它已有未完成事项时不会新建",
         "create_operation_record": "新增一条运营记录", "update_operation_record": "按上述字段修改该运营记录",
         "create_launch_project": "新增一个上新项目", "update_launch_project": "按上述字段修改该项目",
         "update_launch_stage": "按上述字段更新该阶段",

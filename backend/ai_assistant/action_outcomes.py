@@ -311,6 +311,12 @@ def result_summary(receipt: object) -> str:
     if not isinstance(result, dict):
         return ""
     lines: list[str] = []
+    if result.get("subAction") == "create_inventory_work_item" and isinstance(result.get("result"), dict):
+        task = result["result"].get("task") if isinstance(result["result"].get("task"), dict) else {}
+        if result["result"].get("created") is False:
+            lines.append(f"已经有了，没有新建：这条备货计划已有未完成的执行事项「{task.get('title')}」（{task.get('status')}）")
+        elif result["result"].get("created") is True:
+            lines.append(f"已新建采购执行事项「{task.get('title')}」")
     if "committedCount" in result:
         lines.append(f"备货计划已确认 {result.get('committedCount')} 条")
         synced = [item for item in result.get("dingtalkSync") or [] if isinstance(item, dict)]
