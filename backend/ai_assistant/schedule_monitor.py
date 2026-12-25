@@ -32,6 +32,7 @@ LATE_READ_FAILED = "晚到计划这次没读到"
 # 没有库存预警、晚到计划又没读到：不能当成“没事”悄悄跳过。
 NO_ALERTS_LATE_UNREAD = "广东仓库存监控：今天没有库存预警；晚到计划没读到，请到备货计划页查看。"
 LATE_TRUNCATED = "其余见备货计划页"
+NOT_LISTED = "还有 {} 个没列出，见广东仓监控页"
 MAX_FACTS_BYTES = 160000
 MAX_CHAT_FACTS_BYTES = 200000
 MAX_FACT_ITEMS = 1000
@@ -249,7 +250,33 @@ FIELD_LABELS = {"productName": "商品名称", "productCode": "规格编码", "s
 REQUIRED_FIELDS = {"productName", "productCode", "turnoverDays", "inventoryAgeDays"}
 
 
-def render(facts, reply):
+def late_room(late):
+    """预警太长要少列时，给后面晚到那一段留多少字（连换行）。最多留三分之一。"""
+    section = LATE_READ_FAILED if late is None else render_late(late, MAX_CONTENT_LENGTH // 3)
+    return len(section) + 1 if section else 0
+
+
+def _shorten(lines, footer, limit):
+    """少列几个货品，让整条放得下。lines 每项是（文字, 所在明细块, 风险次序），只有货品行有次序。"""
+    items = [index for index, line in enumerate(lines) if line[2] is not None]
+    # 先去掉最不急的，同一级从后往前去；货品去完还放不下，再从后往前去标题和说明。
+    order = sorted(items, key=lambda index: (lines[index][2], index), reverse=True)
+    order += [index for index, line in reversed(list(enumerate(lines))) if line[1] is None]
+    dropped, hidden, content = set(), 0, footer
+    for index in order:
+        dropped.add(index)
+        hidden += lines[index][2] is not None
+        # 一个明细块的货品都去掉了，它的分组名和表头也不留。
+        blocks = {lines[position][1] for position in items if position not in dropped}
+        parts = [text for position, (text, block, _rank) in enumerate(lines)
+                 if position not in dropped and (block is None or block in blocks)]
+        content = "\n".join([*parts, NOT_LISTED.format(hidden), footer])
+        if len(content) <= limit:
+            break
+    return content
+
+
+def render(facts, reply, keep_free=0):
     """AI arranges the saved task's report; code owns identities, labels and values."""
     try:
         def unique(pairs):
@@ -305,11 +332,11 @@ def render(facts, reply):
         if kind in ("heading", "paragraph"):
             if set(block) != {"type", "text"}:
                 invalid("schedule_analysis_invalid")
-            lines.append(prose(block["text"]))
+            lines.append((prose(block["text"]), None, None))
         elif kind == "risk_counts":
             if set(block) != {"type"}:
                 invalid("schedule_analysis_invalid")
-            lines.append("；".join(f"{label}：{sum(row['risk'] == risk for row in rows.values())} 个" for risk, label in ALERT_LABELS.items()))
+            lines.append(("；".join(f"{label}：{sum(row['risk'] == risk for row in rows.values())} 个" for risk, label in ALERT_LABELS.items()), None, None))
         elif kind in ("table", "item_list"):
             required = {"type", "columns", "rowIds"} | ({"layout"} if kind == "item_list" else set())
             if set(block) not in (required, required | {"riskGroup"}):
@@ -324,25 +351,27 @@ def render(facts, reply):
                 risk = block["riskGroup"]
                 if not isinstance(risk, str) or risk not in ALERT_LABELS or any(rows[row_id]["risk"] != risk for row_id in ids):
                     invalid("schedule_analysis_reference_invalid")
-                lines.append(ALERT_LABELS[risk])
+                lines.append((ALERT_LABELS[risk], len(seen), None))
+            def rank(row_id):
+                return list(ALERT_LABELS).index(rows[row_id]["risk"])
             if kind == "table":
-                lines.append(" | ".join(FIELD_LABELS[field] for field in columns))
-                lines.extend(" | ".join(cell(rows[row_id], field) for field in columns) for row_id in ids)
+                lines.append((" | ".join(FIELD_LABELS[field] for field in columns), len(seen), None))
+                lines.extend((" | ".join(cell(rows[row_id], field) for field in columns), len(seen), rank(row_id)) for row_id in ids)
             else:
                 if block["layout"] not in ("single_line", "multi_line"):
                     invalid("schedule_analysis_invalid")
                 separator = "；" if block["layout"] == "single_line" else "\n"
-                lines.extend(separator.join(FIELD_LABELS[field] + "：" + cell(rows[row_id], field) for field in columns) for row_id in ids)
+                lines.extend((separator.join(FIELD_LABELS[field] + "：" + cell(rows[row_id], field) for field in columns), len(seen), rank(row_id)) for row_id in ids)
             seen.update(ids)
         else:
             invalid("schedule_analysis_invalid")
     if seen != set(rows):
         invalid("schedule_analysis_reference_invalid")
     sync = facts["data"]["sync"]
-    lines.append("来源：广东仓人工启用监控清单；库存 " + sync["inventoryAsOf"] + "；销售截至 " + sync["salesThrough"] + "；库龄 " + (sync["inventoryAgeAsOf"] or "未覆盖"))
-    content = "\n".join(lines)
+    footer = "来源：广东仓人工启用监控清单；库存 " + sync["inventoryAsOf"] + "；销售截至 " + sync["salesThrough"] + "；库龄 " + (sync["inventoryAgeAsOf"] or "未覆盖")
+    content = "\n".join([*(text for text, _block, _rank in lines), footer])
     if len(content) > MAX_CONTENT_LENGTH:
-        invalid("schedule_content_too_large")
+        content = _shorten(lines, footer, MAX_CONTENT_LENGTH - keep_free)
     return content
 
 

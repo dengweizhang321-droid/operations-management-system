@@ -1040,7 +1040,7 @@ def step(config_reader, sender, media_sender=None, *, min_dispatch_interval_seco
                                 "requestedThinkingLevel": row.thinking_level,
                                 "effectiveThinkingLevel": (answer.get("scheduledThinkingLevel") or {}).get("effective")})
                             run.save(update_fields=["model_snapshot_json"])
-                    content = dingtalk.plain_reply(schedule_monitor.render(facts, answer["reply"]), truncate=False) if facts else dingtalk.plain_reply(answer["reply"])
+                    content = dingtalk.plain_reply(schedule_monitor.render(facts, answer["reply"], schedule_monitor.late_room(late)), truncate=False) if facts else dingtalk.plain_reply(answer["reply"])
                     if facts:
                         content = schedule_monitor.with_late(content, late)
                     stage(run, "analysis", "succeeded")

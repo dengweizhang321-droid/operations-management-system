@@ -129,14 +129,45 @@ class MonitorContractTests(SimpleTestCase):
             with self.subTest(fault=fault), patch.object(monitor.transport, "catalog", return_value=[{"name": "get_data_freshness"}, {"name": "get_inventory_page_data"}]), patch.object(monitor.transport, "execute_tool", side_effect=changed), self.assertRaises(AiError):
                 monitor.collect(Principal("fixture@example.invalid", "Fixture", "analyst", None), "run", fresh["currentBusinessDate"], Mock())
 
-    def test_oversize_report_fails_before_analysis_and_no_alerts_are_valid(self):
-        fresh, data = sample(count=50)
+    def test_a_long_report_lists_fewer_products_instead_of_failing(self):
+        fresh, data = sample(count=100)
         for row in data["items"]:
-            row["productName"] = "合成型号" * 10
-        with self.assertRaises(AiError) as raised:
-            facts = self.collect(fresh, data)
-            monitor.render(facts, analysis(facts))
-        self.assertEqual(raised.exception.code, "schedule_content_too_large")
+            row["productName"] = "合成型号" * 4
+        facts = self.collect(fresh, data)
+        for keep_free in (0, 900):
+            with self.subTest(keep_free=keep_free):
+                content = monitor.render(facts, analysis(facts), keep_free)
+                lines = content.splitlines()
+                listed = sum(line.startswith("商品名称：") for line in lines)
+                self.assertLessEqual(len(content), monitor.MAX_CONTENT_LENGTH - keep_free)
+                self.assertGreater(len(content), monitor.MAX_CONTENT_LENGTH - keep_free - 100)
+                self.assertEqual(lines[-2], f"还有 {100 - listed} 个没列出，见广东仓监控页")
+                self.assertTrue(lines[-1].startswith("来源："))
+                self.assertIn("紧急补货：100 个", content)
+
+    def test_shortening_drops_the_least_urgent_first_and_leaves_no_empty_table(self):
+        fresh, data = sample(count=60)
+        for number, row in enumerate(data["items"]):
+            row.update(productName="合成型号" * 6, risk="no_stock" if number >= 40 else "warning")
+        for group in data["distribution"]:
+            group["itemCount"] = {"no_stock": 20, "warning": 40}.get(group["risk"], 0)
+        facts = self.collect(fresh, data)
+        columns = ["productName", "productCode", "turnoverDays", "inventoryAgeDays"]
+        ids = {risk: [row["evidenceId"] for row in monitor.alerts(facts) if row["risk"] == risk]
+               for risk in ("warning", "no_stock")}
+        # 预警排在前面，断货排在后面：去掉的应当是预警，不是末尾的断货。
+        reply = analysis(facts, blocks=[{"type": "table", "columns": columns, "rowIds": ids[risk], "riskGroup": risk}
+                                        for risk in ("warning", "no_stock")])
+        content = monitor.render(facts, reply)
+        self.assertLessEqual(len(content), monitor.MAX_CONTENT_LENGTH)
+        self.assertEqual([number for number in range(40, 60) if f"| P{number} |" not in content], [])
+        self.assertIn("补货预警", content)
+        self.assertRegex(content, r"还有 \d+ 个没列出，见广东仓监控页\n来源：")
+        content = monitor.render(facts, reply, monitor.MAX_CONTENT_LENGTH - 700)
+        self.assertNotIn("补货预警", content)
+        self.assertIn("无库存可用\n商品名称 | 规格编码", content)
+
+    def test_no_alerts_are_valid(self):
         fresh, data = sample(count=0)
         self.assertEqual(monitor.alerts(self.collect(fresh, data)), [])
 

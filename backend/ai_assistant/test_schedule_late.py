@@ -72,9 +72,9 @@ class LateDeliveryTests(TestCase):
     setUp = base.SchedulePilotTests.setUp
     prepare = base.SchedulePilotTests.prepare
 
-    def run_once(self, alerts, payload):
+    def run_once(self, alerts, payload, count=1):
         _task, run = self.prepare(modelId=self.model.id, executionMode="guangdong_monitor")
-        fresh, data = base.sample()
+        fresh, data = base.sample(count=count)
         if not alerts:
             data["items"][0].update(risk="healthy", riskSource="备货跟进")
             for group in data["distribution"]:
@@ -112,6 +112,19 @@ class LateDeliveryTests(TestCase):
                     self.assertEqual(lines[-1], tail)
                 self.assertEqual(json.loads(run.stage_details_json)["data"]["errorCode"],
                                  "schedule_late_unavailable" if payload is None else "")
+
+    def test_a_long_report_is_sent_with_the_late_section_kept(self):
+        many = late(*[item(number) for number in range(1, 51)], total=60, due=60)
+        for payload, tail in ((many, "到货按库存推算，算到 12-22"), (None, "晚到计划这次没读到")):
+            with self.subTest(tail=tail):
+                run, _generated, sent = self.run_once(True, payload, count=100)
+                self.assertEqual((run.status, sent), ("sent", 1))
+                self.assertLessEqual(len(run.content_text), monitor.MAX_CONTENT_LENGTH)
+                self.assertRegex(run.content_text, r"还有 \d+ 个没列出，见广东仓监控页\n来源：")
+                self.assertEqual(run.content_text.splitlines()[-1], tail)
+                if payload:
+                    self.assertIn("晚到计划：共 60 条没到齐", run.content_text)
+                    self.assertIn("其余见备货计划页", run.content_text)
 
     def test_late_plans_alone_are_sent_without_the_model(self):
         run, generated, sent = self.run_once(False, late(item()))
