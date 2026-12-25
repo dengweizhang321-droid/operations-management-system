@@ -519,7 +519,7 @@ function EditForm({ plan, arrival, onSaved }: {
         void send({ action: "clear_override" }, "已恢复自动计算");
       }}>恢复自动计算</button>}
     </form>
-    {raised && <p className="arrival-muted" role="status">按今天算：今天到的货已经算在这个数里</p>}
+    {raised && <p className="arrival-muted" role="status">按今天算：今天到的货已经算在这个数里{arrival.override?.kind === "set" ? "。如果是刚才填错了，先点“恢复自动”再重填。" : ""}</p>}
     <p className="arrival-error" role="alert">{error}</p>
     <p className="arrival-muted" role="status">{saved}</p>
     {arrival.unbackedQuantity > 0 && <p className="arrival-muted">比库存里认到的多 {arrival.unbackedQuantity} 件，已按你填的记。</p>}
