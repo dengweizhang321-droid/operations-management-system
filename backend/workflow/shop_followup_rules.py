@@ -411,7 +411,9 @@ def build_causes(kind: str, facts: dict, data_date: date, earlier_prices: dict) 
             parts = [f"{short_name(sku.get('productName') or sku['skuId'])} 少 "
                      f"{money(sku['amountPreviousCents'] - sku['amountCurrentCents'])}"]
             price, before = sku.get("priceCents"), earlier_prices.get(sku["skuId"])
-            if price is None:
+            if sku.get("offSale"):
+                parts.append("不在最新在售清单里，可能已下架")
+            elif price is None:
                 parts.append("挂牌价无数据")
             elif before is None:
                 parts.append(f"挂牌价 {price / 100:,.0f} 元（只有当前价）")

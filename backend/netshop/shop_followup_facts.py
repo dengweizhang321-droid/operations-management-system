@@ -227,6 +227,8 @@ def _tmall_products(shop_name: str, as_of: date) -> tuple[list[dict], list[str],
         products.append({
             "skuId": row["spu_id"], "productName": name, "merchantCode": None, "priceCents": price,
             "productStatus": status, "isService": any(word in name for word in SERVICE_WORDS),
+            # 主数据只导出在售商品：有主数据却没有它，多半是下架了。
+            "offSale": bool(master) and row["spu_id"] not in master,
             "amount30Cents": int(row["amount30"] or 0), "amountCurrentCents": int(row["current"] or 0),
             "amountPreviousCents": int(row["previous"] or 0),
         })

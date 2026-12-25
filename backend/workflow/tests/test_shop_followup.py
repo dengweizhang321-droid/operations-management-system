@@ -947,6 +947,16 @@ class TmallFlowTests(TestCase):
         self.assertEqual((stock.object_key, stock.platform, stock.evidence["basis"]), ("A", "天猫", "shipment"))
         self.assertNotIn("skuCount", stock.evidence)
 
+    def test_a_product_gone_from_the_on_sale_list_is_said_to_be_possibly_off_sale(self):
+        facts = tmall_facts(self.DAY, jd=falling, erp=lambda _d: 700_000)
+        facts["netshop"]["skus"][0] |= {"priceCents": None, "offSale": True}
+        with with_tmall(TMALL_SHOP):
+            sent = self.run_check({TMALL_SHOP: facts})["text"]
+            shown = json.dumps(service.overview("", "open", 1, 20), ensure_ascii=False)
+        for text_shown in (sent, shown):
+            self.assertIn("商用开水器 少 400 元，不在最新在售清单里，可能已下架", text_shown)
+            self.assertNotIn("挂牌价无数据", text_shown)
+
     def test_short_wording_still_says_the_counts_are_added_up(self):
         with with_tmall(TMALL_SHOP):
             self.run_check({TMALL_SHOP: tmall_facts(self.DAY, jd=falling)})
@@ -1267,6 +1277,7 @@ class TmallReadTests(TestCase):
              main["isService"], main["amount30Cents"]),
             ("1", "开水器 60 升", None, 218_000, None, False, 3000))
         self.assertEqual((extra["productName"], extra["priceCents"], extra["isService"]), ("补差价链接", None, True))
+        self.assertEqual((main["offSale"], extra["offSale"]), (False, True))
         # 京东的返回不多字段。
         self.assertNotIn("overviewLabel", netshop_facts.read_facts("京东", "店", date(2026, 8, 19)))
 
