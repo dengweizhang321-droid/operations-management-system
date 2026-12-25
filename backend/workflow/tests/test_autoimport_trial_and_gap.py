@@ -1,5 +1,5 @@
 """Tests for M2: trial pause-today, per-source backfill decoupling, alert_digest,
-12:30 daily gap reconciliation, and 00:10 Jackyun cross-table link check.
+daily gap reconciliation, and 00:10 Jackyun cross-table link check.
 """
 
 from __future__ import annotations

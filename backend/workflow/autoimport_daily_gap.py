@@ -1,4 +1,4 @@
-"""Daily autoimport reconciliation (12:30) and Jackyun post-import link check (00:10).
+"""Daily autoimport reconciliation and Jackyun post-import link check (00:10).
 
 Provides:
 - ``run_daily_gap_reconcile``: compares enabled rules in ``autoimport_rules.json``
@@ -1239,7 +1239,7 @@ def _daily_check_text(
     market_categories: dict[str, str],
     incomplete: str = "",
 ) -> str:
-    """The one message sent every day at 12:30, also when nothing is missing.
+    """The one message sent every day, also when nothing is missing.
     ``incomplete`` says why the check could not be finished; then the message
     never claims that nothing is missing."""
 
@@ -1461,7 +1461,7 @@ def run_daily_gap_reconcile(
     force: bool = False,
     commit_digest: bool = True,
 ) -> dict[str, object]:
-    """12:30 daily gap reconciliation comparing enabled rules vs DB import batches."""
+    """Daily gap reconciliation comparing enabled rules vs DB import batches."""
     beijing_now = _as_beijing_now(now)
     target_day = _as_date(check_date, now=beijing_now)
     data_day = target_day - timedelta(days=1)
@@ -1674,7 +1674,7 @@ def run_daily_gap_reconcile(
         return f"· {item['ruleKey']} / {src_name}（{item['accountKey']}）：{item['reason']}"
 
     header = (
-        f"【12:30 自动导入日对账】检查日 {day_key}（数据日 {data_day.isoformat()}）"
+        f"【自动导入日对账】检查日 {day_key}（数据日 {data_day.isoformat()}）"
         f" | 正常 {len(ok_items)} | 真缺失 {len(missing_items)} | 未出数 {len(not_published_items)}"
         f" | 不适用 {len(not_applicable_items)} | 停用/停试 {len(disabled_items)}"
     )
@@ -1698,7 +1698,7 @@ def run_daily_gap_reconcile(
         overflow_hint="（另有 {omitted} 条已折叠，请查看任务队列运行记录）",
     )
     if incomplete:
-        digest_text = f"【12:30 自动导入日对账】检查日 {day_key}：今天的检查没能完成：{incomplete}。"
+        digest_text = f"【自动导入日对账】检查日 {day_key}：今天的检查没能完成：{incomplete}。"
 
     return {
         "date": day_key,
