@@ -3,11 +3,16 @@ from __future__ import annotations
 
 from importlib import import_module
 import unittest
+from unittest.mock import patch
 
-from django.db import connection
+from django.db import DatabaseError, connection, transaction
 from django.test import SimpleTestCase, TestCase
 
+from inventory import arrivals
 from inventory.arrival_permissions import GROUP_DELIVERY_READ_COLUMNS, GROUP_DELIVERY_TABLE
+from inventory.models import InventoryImportScopeHead
+from inventory.tests import test_arrivals as flow
+from system_datasets.permissions import grant_columns
 from teruisi_backend import health
 
 
@@ -67,3 +72,72 @@ class ArrivalRoleTests(TestCase):
                 "SELECT column_name FROM information_schema.column_privileges "
                 "WHERE grantee=%s AND table_name=%s AND privilege_type='SELECT'", [READER, GROUP_DELIVERY_TABLE])
             self.assertEqual({row[0] for row in cursor.fetchall()}, set(GROUP_DELIVERY_READ_COLUMNS))
+
+
+@unittest.skipUnless(connection.vendor == "postgresql", "需要 PostgreSQL 和真实角色")
+class ArrivalReaderEndpointTests(TestCase):
+    """用真实读账号走到货读接口。授权照部署脚本：旧表整表读，按列授权的表只给那几列。"""
+
+    at, publish = flow.ArrivalFlowTests.at, flow.ArrivalFlowTests.publish
+    plan, ship = flow.ArrivalFlowTests.plan, flow.ArrivalFlowTests.ship
+
+    def setUp(self):
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT count(*) FROM pg_roles WHERE rolname=%s", [READER])
+            if cursor.fetchone()[0] != 1:
+                self.skipTest("库存读角色不存在")
+        flow.ArrivalFlowTests.setUp(self)
+        self.publish(-10, 0)
+        self.publish(-9, 6)
+        self.plan("A", -10, 10)
+        self.ship(-1, 1, code="OTHER")
+        arrivals.recalculate(flow.OPERATOR, start=True)
+        with connection.cursor() as cursor:
+            # 库存状态表千万不能补整表权限，否则又测不出按列授权的问题。
+            grant_columns(cursor, "inventory")
+            # 线上是部署脚本先授权、迁移 0024 后补群通知的列；清单里没有 plan_ids，这里照同样的顺序补。
+            cursor.execute(f"GRANT SELECT ({','.join(GROUP_DELIVERY_READ_COLUMNS)}) ON {GROUP_DELIVERY_TABLE} TO {READER}")
+            for table in {*health.REQUIRED_INVENTORY_COLUMNS, "sales_data_revisions"}:
+                if table not in {*ARRIVAL_TABLES, GROUP_DELIVERY_TABLE}:
+                    cursor.execute(f'GRANT SELECT ON "{table}" TO {READER}')
+
+    def as_reader(self, action):
+        with connection.cursor() as cursor:
+            cursor.execute(f"SET ROLE {READER}")
+        try:
+            return action()
+        finally:
+            with connection.cursor() as cursor:
+                cursor.execute("RESET ROLE")
+
+    def get(self, **query):
+        with patch("inventory.views.verify_principal", return_value=flow.OPERATOR):
+            return self.client.get("/api/inventory/replenishment/arrivals", query)
+
+    def test_every_arrival_view_works_for_the_reader(self):
+        def read():
+            # 先确认这个账号确实读不了整行，和线上一致。
+            with self.assertRaises(DatabaseError), transaction.atomic():
+                list(InventoryImportScopeHead.objects.all())
+            health._validate_inventory_arrival_read()
+            return [self.get(view="summary"), self.get(view="plans", planIds="A"), self.get(view="detail", planId="A")]
+
+        summary, plans, detail = self.as_reader(read)
+        self.assertEqual([item.status_code for item in (summary, plans, detail)], [200, 200, 200])
+        self.assertEqual((summary.json()["calculatedCount"], summary.json()["outdatedCount"]), (1, 0))
+        self.assertEqual(plans.json()["items"][0]["receivedQuantity"], 6)
+        self.assertTrue(detail.json()["segments"])
+        # 读账号也要能看出库存换过了。
+        self.publish(-8, 6)
+        self.assertEqual(self.as_reader(lambda: self.get(view="summary")).json()["outdatedCount"], 1)
+
+    def test_readiness_reports_a_column_the_reader_is_missing(self):
+        with connection.cursor() as cursor:
+            cursor.execute(f"REVOKE SELECT (generation) ON inventory_import_scope_heads FROM {READER}")
+
+        def check():
+            with self.assertRaises(health.ReadinessError) as caught, transaction.atomic():
+                health._validate_inventory_arrival_read()
+            return caught.exception.code
+
+        self.assertEqual(self.as_reader(check), "inventory_reader_arrival_read_denied")

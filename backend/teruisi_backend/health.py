@@ -10,7 +10,7 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from django.conf import settings
-from django.db import connection
+from django.db import DatabaseError, connection
 from django.http import JsonResponse
 from django.views.decorators.http import require_GET
 
@@ -1989,6 +1989,18 @@ def _validate_inventory_revision(cursor) -> None:
         raise ReadinessError("inventory_reader_revision_invalid")
 
 
+def _validate_inventory_arrival_read() -> None:
+    # 整表结构检查管不到只按列授权的表；到货汇总要读这样的表，所以照实读一遍。
+    if connection.vendor != "postgresql":
+        return
+    from inventory.arrivals import summary
+
+    try:
+        summary()
+    except DatabaseError as error:
+        raise ReadinessError("inventory_reader_arrival_read_denied") from error
+
+
 def _validate_bi_reader_state(cursor) -> None:
     tables = set(connection.introspection.table_names(cursor))
     for table, expected_columns in REQUIRED_BI_COLUMNS.items():
@@ -3069,6 +3081,7 @@ def ready(_request):
                 _validate_inventory_schema(cursor, writer=False)
                 _validate_inventory_revision(cursor)
                 _validate_reader_state(cursor)
+                _validate_inventory_arrival_read()
                 if settings.DJANGO_EXPECT_READ_ONLY:
                     if connection.vendor != "postgresql":
                         raise ReadinessError("database_role_not_read_only")

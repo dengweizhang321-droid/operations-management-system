@@ -186,11 +186,22 @@ def first_usable_day() -> date | None:
     return None
 
 
+def _stock_head() -> dict[str, object] | None:
+    # 读账号对这张表只有部分列的权限（没有 state_token、owner_token），整行读会被数据库拒绝。
+    return InventoryImportScopeHead.objects.filter(dataset="stock").values(
+        "status", "current_batch_id", "generation").first()
+
+
+def _stock_mark(head: dict[str, object]) -> str:
+    """库存换没换：每发布一份新库存，批次号和代数都会变。"""
+    return f"{head['current_batch_id']}:{head['generation']}"
+
+
 def _stock_token() -> str:
-    head = InventoryImportScopeHead.objects.filter(dataset="stock").first()
-    if head is None or head.status != "ready":
+    head = _stock_head()
+    if head is None or head["status"] != "ready":
         raise InventoryApiError(IMPORT_RUNNING, code="import_running", status=409)
-    return head.state_token
+    return _stock_mark(head)
 
 
 def _source_token(stock_token: str, sales_revision: str) -> str:
@@ -200,8 +211,8 @@ def _source_token(stock_token: str, sales_revision: str) -> str:
 
 
 def _current_source() -> str | None:
-    head = InventoryImportScopeHead.objects.filter(dataset="stock").first()
-    return None if head is None else _source_token(head.state_token, _sales_revision())
+    head = _stock_head()
+    return None if head is None else _source_token(_stock_mark(head), _sales_revision())
 
 
 # ───── 重算 ─────
