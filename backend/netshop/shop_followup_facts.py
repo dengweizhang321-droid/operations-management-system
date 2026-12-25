@@ -35,7 +35,15 @@ PLATFORMS = (PLATFORM, "天猫")
 TMALL = "天猫"
 TMALL_OVERVIEW_LABEL = "天猫商品支付合计"
 # 补差价、补运费、售后专拍这类链接不是在卖的商品。只认这些说法：标题里写“免运费”“运费险”
-# “售后无忧”“无需补差价”“买贵退差价”的是正常商品。
+# “售后无忧”“无需补差价”“买贵退差价”的是正常商品。正常商品标题里的价格承诺、直播专拍、运费
+# 到付先去掉再判断，去掉后还剩补差说法的仍算链接。
+PROMISE = re.compile(
+    r"(?:买贵|贵就|贵必|贵了|降价|保价|价保)[^\s，,、/|【】\[\]（）()]{0,6}?差价?"
+    r"|双倍(?:返|赔|退|补)?差价?"
+    r"|(?:中间商?赚?|赚(?:取)?(?:中间)?)差价"
+    r"|(?:直播间?|大客户|百亿补贴)(?:专享)?专拍"
+    r"|(?:运费|邮费)(?:到付|另(?:补|计|付|收|议|算))(?!链接|专拍|专链|专用)"
+    r"|另(?:补|计|付|收)(?:运费|邮费)(?!链接|专拍|专链|专用)")
 SERVICE_LINK = re.compile(
     r"(?<![免无需不])补(?:差|价|拍|款|邮费|运费)"
     r"|(?<![无零没退赔返补])差价(?![保补])"
@@ -43,6 +51,10 @@ SERVICE_LINK = re.compile(
     r"|(?:邮费|运费|售后)(?:专用|专链|链接)"
     r"|偏远(?:地区)?(?:邮费|运费)"
     r"|^\s*(?:邮费|运费)\s*$")
+
+
+def _is_service(name: str) -> bool:
+    return bool(SERVICE_LINK.search(PROMISE.sub(" ", name)))
 
 
 def _completed(queryset):
@@ -234,7 +246,7 @@ def _tmall_products(shop_name: str, as_of: date) -> tuple[list[dict], list[str],
         name = name or daily_names.get(row["spu_id"]) or ""
         products.append({
             "skuId": row["spu_id"], "productName": name, "merchantCode": None, "priceCents": price,
-            "productStatus": status, "isService": bool(SERVICE_LINK.search(name)),
+            "productStatus": status, "isService": _is_service(name),
             # 主数据只导出在售商品：有主数据却没有它，多半是下架了。
             "offSale": bool(master) and row["spu_id"] not in master,
             "amount30Cents": int(row["amount30"] or 0), "amountCurrentCents": int(row["current"] or 0),

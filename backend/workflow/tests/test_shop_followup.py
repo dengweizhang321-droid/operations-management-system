@@ -949,12 +949,17 @@ class NoDataYetTextTests(SimpleTestCase):
 class TmallServiceLinkTests(SimpleTestCase):
     def test_make_up_links_are_told_from_ordinary_titles(self):
         for name in ("补差价链接", "补差价专拍", "运费补差", "邮费专拍", "补运费 补邮费", "差价专用链接", "安装差价",
-                     "售后链接", "售后专拍 配件", "运费链接", "偏远地区运费", "补拍链接", "定制补款", "邮费"):
-            self.assertTrue(netshop_facts.SERVICE_LINK.search(name), name)
+                     "售后链接", "售后专拍 配件", "运费链接", "偏远地区运费", "补拍链接", "定制补款", "邮费",
+                     "直播间专拍补差价链接", "买贵退差价 补运费专拍", "偏远地区另补运费链接", "偏远地区运费另补专拍",
+                     "大客户补差价"):
+            self.assertTrue(netshop_facts._is_service(name), name)
         for name in ("商用开水器 免运费", "净水器 包邮 送运费险", "洗碗机 售后无忧 全国联保", "包邮包安装 无需补差价",
                      "切肉机 30天价保 买贵退差价", "厨房冰箱 全国包售后", "开水器 免邮费 不补差价", "无差价 绞肉机",
-                     "运费险赠送 制冰机", "商用电磁炉 差价补偿"):
-            self.assertIsNone(netshop_facts.SERVICE_LINK.search(name), name)
+                     "运费险赠送 制冰机", "商用电磁炉 差价补偿", "开水器 买贵补差价", "和面机 降价补差",
+                     "消毒柜 降价补差价", "冰柜 买贵双倍补差", "价保618补差 蒸饭柜", "绞肉机 双倍差价", "源头工厂 不赚差价",
+                     "无中间商赚差价 汤桶", "直播间专拍 商用电磁炉", "大客户专拍 四门冰箱", "制冰机 偏远地区运费到付",
+                     "开水器 偏远地区另补运费", "洗地机 偏远地区运费另议"):
+            self.assertFalse(netshop_facts._is_service(name), name)
 
 
 class TmallFlowTests(TestCase):
