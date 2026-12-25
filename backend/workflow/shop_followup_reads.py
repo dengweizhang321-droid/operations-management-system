@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
@@ -72,8 +73,14 @@ def inventory(principal, deadline: float) -> dict:
     for _attempt in range(2):
         items, page, first, consistent = [], 1, None, True
         while True:
-            payload = _signed_get("inventory", "/api/inventory/guangdong-monitor",
-                                  {"page": page, "pageSize": 100}, principal, deadline)
+            try:
+                payload = _signed_get("inventory", "/api/inventory/guangdong-monitor",
+                                      {"page": page, "pageSize": 100}, principal, deadline)
+            except urllib.error.HTTPError as error:
+                if error.code != 409:  # 409 是翻页途中数据变了，按版本变化整轮重来。
+                    raise
+                consistent = False
+                break
             first = first or payload
             if (payload.get("version"), payload.get("sourceSnapshot")) != (first.get("version"), first.get("sourceSnapshot")):
                 consistent = False

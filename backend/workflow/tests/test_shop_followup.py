@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import urllib.error
 from datetime import date, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -288,6 +289,20 @@ class FlowTests(TestCase):
             self.assertEqual(self.run_check(start + timedelta(days=offset), jd=falling)[1]["noticeCount"], 0)
         self.assertEqual(ShopFollowupIssue.objects.count(), 1)
 
+
+class InventoryReadTests(SimpleTestCase):
+    def test_conflict_between_pages_restarts_the_whole_round(self):
+        calls = []
+
+        def fake(_domain, _path, query, _principal, _deadline):
+            calls.append(query["page"])
+            if len(calls) == 2:
+                raise urllib.error.HTTPError("u", 409, "changed", {}, None)
+            return {"version": "1", "sourceSnapshot": "s", "items": [], "pagination": {"totalPages": 2}, "sync": {}}
+
+        with patch.object(shop_followup_reads, "_signed_get", fake):
+            self.assertEqual(shop_followup_reads.inventory(None, 0)["version"], "1")
+        self.assertEqual(calls, [1, 2, 1, 2])
 
 class PageTextTests(SimpleTestCase):
     def test_missing_and_calendar_rows(self):
