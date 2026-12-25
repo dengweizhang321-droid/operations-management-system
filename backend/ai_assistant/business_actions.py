@@ -170,12 +170,12 @@ def _plan_ids(payload: dict[str, Any], *, single: bool = True) -> list[str]:
     return values
 
 
-def _read(principal, base: str, path: str, query: str = "") -> dict[str, Any]:
+def _read(principal, base: str, path: str, query: str = "", *, timeout: int = 8) -> dict[str, Any]:
     from . import system_actions
 
     try:
         return system_actions._signed_get_json(
-            base, path, query, principal, timeout=8,
+            base, path, query, principal, timeout=timeout,
             error_code="business_target_read_failed", service_label="业务读取服务",
         )
     except AiError as error:
@@ -275,6 +275,136 @@ def _creation_lines(action: str, payload: dict[str, Any]) -> list[str]:
     return lines
 
 
+# The writers below replace a whole record or list. What the user did not mention is read
+# first and sent back unchanged, so a short request cannot wipe or remove anything.
+
+_MONITOR_FIELDS = (
+    ("leadDays", "leadDaysOverride", "生产周期天数"), ("bufferDays", "bufferDaysOverride", "安全缓冲天数"),
+    ("operatorName", "operatorNameOverride", "运营"), ("buyer", "buyerOverride", "采购"),
+    ("risk", "riskOverride", "风险标记"), ("riskReason", "riskReasonOverride", "风险原因"),
+)
+
+
+def _inventory_read(principal, path: str, query: str = "", *, timeout: int = 8) -> dict[str, Any]:
+    from . import system_actions
+
+    return _read(principal, system_actions._inventory_reader_base(), path, query, timeout=timeout)
+
+
+def _change(label: str, old: object, new: object) -> str:
+    return f"  {label}：{_show(new)}" + ("（不变）" if old == new else f"（原：{_show(old)}）")
+
+
+def _merge_monitor_item(payload: dict[str, Any], principal) -> list[str]:
+    code = _text(payload, "productCode")
+    result = _inventory_read(principal, "/api/inventory/guangdong-monitor",
+                             urlencode({"q": code[:100], "pageSize": 100}), timeout=20)
+    current = next((row for row in result.get("items") or []
+                    if isinstance(row, dict) and row.get("productCode") == code), None)
+    if current is None:
+        raise _bad("型号不在启用中的广东仓监控清单里；停用的型号请到页面修改")
+    lines, changed = [f"对象：广东仓监控型号 {_show(code)}"], False
+    for key, stored, label in _MONITOR_FIELDS:
+        old = current.get(stored)
+        if key not in ("leadDays", "bufferDays"):
+            old = old or ""
+        payload.setdefault(key, old)
+        changed = changed or payload[key] != old
+        lines.append(_change(label, old, payload[key]))
+    if not changed:
+        raise _bad("没有要改的内容")
+    if (payload["leadDays"] is None) != (payload["bufferDays"] is None):
+        raise _bad("生产周期和安全缓冲天数要一起给")
+    if bool(payload["risk"]) != bool(payload["riskReason"]):
+        raise _bad("风险标记和风险原因要一起填写或一起清空")
+    return [*lines, "影响：只改上面与原值不同的项"]
+
+
+def _merge_supplier(payload: dict[str, Any], principal) -> list[str]:
+    supplier = _text(payload, "supplier", 512)
+    result = _inventory_read(principal, "/api/inventory/guangdong-monitor/suppliers")
+    current = next((row for row in result.get("items") or []
+                    if isinstance(row, dict) and row.get("supplier") == supplier), None)
+    if current is None:
+        raise _bad("供应商不在当前广东仓监控清单里")
+    lines = [f"对象：广东仓监控供应商 {_show(supplier)}"]
+    for key, label in (("leadDays", "生产周期天数"), ("bufferDays", "安全缓冲天数")):
+        payload.setdefault(key, current.get(key))
+        lines.append(_change(label, current.get(key), payload[key]))
+    if payload["leadDays"] is None:
+        raise _bad("这个供应商还没有生产周期，请给出生产周期天数")
+    return [*lines, "影响：该供应商下型号的补货周期按此计算"]
+
+
+def _added_terms(value: object, label: str) -> list[str]:
+    if not isinstance(value, list) or not all(isinstance(item, str) and item.strip() for item in value):
+        raise _bad(f"{label} 必须是非空文字列表")
+    return list(dict.fromkeys(item.strip() for item in value))
+
+
+def _merge_categories(payload: dict[str, Any], principal) -> list[str]:
+    given = _added_terms(payload.get("supplementCategories"), "supplementCategories")
+    result = _inventory_read(principal, "/api/inventory/guangdong-monitor/category-rules")
+    current = [item for item in result.get("supplementCategories") or [] if isinstance(item, str)]
+    added = [item for item in given if item not in current]
+    if not added:
+        raise _bad("没有可新增的补充品类；要移除品类请到页面操作")
+    payload["supplementCategories"] = sorted({*current, *added})
+    return [f"新增补充品类：{_show('、'.join(added))}",
+            f"保留原有（{len(current)} 个）：{_show('、'.join(current)) if current else '无'}",
+            "影响：只新增，不移除原有品类；要移除请到页面操作"]
+
+
+def _merge_watchlist(payload: dict[str, Any], principal) -> list[str]:
+    from . import system_actions
+
+    rows = payload.get("rows")
+    if not isinstance(rows, list) or not rows or not all(isinstance(row, dict) for row in rows):
+        raise _bad("请提供监控清单 rows")
+    if len(rows) > MAX_ROWS:
+        raise _bad(f"钉钉一张草稿最多 {MAX_ROWS} 行监控清单，请分批下达或到网页导入")
+    try:
+        # The writer's own preview resolves names to codes and returns the current values.
+        preview = system_actions._signed_request_json(
+            "POST", system_actions._inventory_reader_base(), "/api/inventory/guangdong-monitor/preview",
+            principal, payload={"rows": rows}, timeout=20,
+            error_code="business_target_read_failed", service_label="库存读取服务",
+        )
+    except AiError as error:
+        raise AiError(f"暂时读不到现有清单，没有生成草稿：{error}", error.code, error.status) from error
+    if not preview.get("valid"):
+        errors = [str(item.get("error") or "") for item in preview.get("errors") or [] if isinstance(item, dict)]
+        raise _bad("监控清单校验未通过：" + "；".join(errors[:3]))
+    final, lines, changed = [], [], False
+    for item in preview.get("items") or []:
+        given: dict[str, Any] = {}
+        for row in rows:
+            token = next((str(row[key]).strip() for key in ("productInput", "productCode", "productName")
+                          if isinstance(row.get(key), str) and row[key].strip()), "")
+            if token == item.get("inputText"):
+                given.update({key: row[key] for key in ("active", "notes") if key in row})
+        before = item.get("before") or None
+        active = given["active"] if "active" in given else (before["active"] if before else True)
+        notes = given["notes"].strip() if "notes" in given else (before["notes"] if before else "")
+        final.append({"productCode": item["productCode"], "active": active, "notes": notes})
+        same = bool(before) and (before["active"], before["notes"]) == (active, notes)
+        changed = changed or not same
+        state = "启用" if active else "停用"
+        if before and before["active"] != active:
+            state += f"（原：{'启用' if before['active'] else '停用'}）"
+        remark = f"备注：{_show(notes)}"
+        if before and before["notes"] != notes:
+            remark += f"（原：{_show(before['notes'])}）"
+        kind = "不变" if same else ("修改" if before else "新增")
+        lines.append(f"  {_show(item['productCode'])} {_show(str(item.get('productName') or '')[:20])}"
+                     f"｜{kind}｜{state}｜{remark}")
+    if not changed:
+        raise _bad("清单没有任何变化")
+    payload["rows"] = final
+    return [f"数量：{len(final)} 个型号", *lines,
+            "影响：按这些行新增或更新监控清单；没提到的启用状态和备注保持原样"]
+
+
 def _inventory(action: str, payload: dict[str, Any], principal) -> list[str]:
     if action in {"batch_create_plans", "create_single_plan"}:
         return _creation_lines(action, payload)
@@ -306,34 +436,100 @@ def _inventory(action: str, payload: dict[str, Any], principal) -> list[str]:
         lines.append(f"影响：会由机器人「{robot}」向钉钉群「{group}」发消息并@采购员（发出后不能撤回）")
         return lines
     if action == "update_guangdong_item":
-        code = _text(payload, "productCode")
-        shown = {"生产周期天数": payload.get("leadDays"), "安全缓冲天数": payload.get("bufferDays"),
-                 "运营": payload.get("operatorName"), "采购": payload.get("buyer"),
-                 "风险标记": payload.get("risk"), "风险原因": payload.get("riskReason")}
-        return [f"对象：广东仓监控型号 {code}", *[f"  {key}：{_show(value)}" for key, value in shown.items()],
-                "影响：整体覆盖该型号的 6 项手工设置，上面显示（空）的项会被清掉"]
+        return _merge_monitor_item(payload, principal)
     if action == "update_guangdong_supplier":
-        supplier = _text(payload, "supplier", 512)
-        buffer = payload.get("bufferDays", 7)
-        return [f"对象：广东仓监控供应商 {supplier}", f"  生产周期天数：{_show(payload.get('leadDays'))}",
-                f"  安全缓冲天数：{_show(buffer)}", "影响：该供应商下型号的补货周期按此计算"]
+        return _merge_supplier(payload, principal)
     if action == "update_guangdong_category_rules":
-        categories = payload.get("supplementCategories")
-        if not isinstance(categories, list) or not all(isinstance(v, str) for v in categories):
-            raise _bad("supplementCategories 必须是品类名称列表")
-        return [f"新的补充品类（{len(categories)} 个）：{'、'.join(categories) or '（清空）'}",
-                "影响：整体替换原有补充品类列表"]
+        return _merge_categories(payload, principal)
     if action == "update_guangdong_watchlist":
-        rows = payload.get("rows")
-        if not isinstance(rows, list) or not rows or not all(isinstance(row, dict) for row in rows):
-            raise _bad("请提供监控清单 rows")
-        if len(rows) > MAX_ROWS:
-            raise _bad(f"钉钉一张草稿最多 {MAX_ROWS} 行监控清单，请分批下达或到网页导入")
-        return [f"数量：{len(rows)} 行", *[f"  {_show(row)}" for row in rows], "影响：按这些行新增或更新监控清单"]
+        return _merge_watchlist(payload, principal)
     settings = payload.get("settings")
     if not isinstance(settings, dict) or not settings:
         raise _bad("请提供 settings")
     return ["要改的设置：", _fields(settings), "影响：改动库存补货运营参数，只改列出的项"]
+
+
+_TARGET_KEYS = ("platform", "shopName", "channel", "listingSku", "listingUrl", "status")
+
+
+def _same_version(data: dict[str, Any], item: dict[str, Any]) -> None:
+    """A merge is only right against the version it was read from; the writer rechecks it."""
+    if data.get("expectedVersion") not in (None, item.get("version")):
+        raise _bad("内容已经有新版本，请重新查询后再下达")
+    data["expectedVersion"] = item.get("version")
+
+
+def _shop(row: dict[str, Any]) -> str:
+    return f"{_show(row['platform'])}/{_show(row['shopName'])}"
+
+
+def _merge_targets(data: dict[str, Any], item: dict[str, Any]) -> list[str]:
+    given = data.pop("targets")
+    if not isinstance(given, list) or not given or not all(
+            isinstance(row, dict) and set(row) <= set(_TARGET_KEYS)
+            and all(isinstance(value, str) for value in row.values())
+            and str(row.get("platform") or "").strip() and str(row.get("shopName") or "").strip()
+            for row in given):
+        raise _bad("targets 里每个店铺都要有 platform 和 shopName，且不能有其他字段")
+    _same_version(data, item)
+    merged = {(row["platform"], row["shopName"]): {key: row.get(key) or "" for key in _TARGET_KEYS}
+              for row in item.get("targets") or []}
+    lines, touched = [], set()
+    for row in given:
+        identity = (row["platform"].strip(), row["shopName"].strip())
+        old = merged.get(identity)
+        new = {**(old or {"channel": "", "listingSku": "", "listingUrl": "", "status": "pending"}), **row,
+               "platform": identity[0], "shopName": identity[1]}
+        merged[identity] = new
+        touched.add(identity)
+        if old is None:
+            detail = "；".join(f"{key} {_show(new[key])}" for key in _TARGET_KEYS[2:] if new[key])
+            lines.append(f"  新增店铺 {_shop(new)}（{detail}）")
+        else:
+            detail = "；".join(f"{key} {_show(old[key])}→{_show(new[key])}"
+                              for key in _TARGET_KEYS[2:] if old[key] != new[key])
+            lines.append(f"  店铺 {_shop(new)}：{detail or '不变'}")
+    if len(merged) > 20:
+        raise _bad("一个项目最多 20 个目标店铺")
+    kept = [_shop(row) for identity, row in merged.items() if identity not in touched]
+    lines.append(f"  其余店铺保留不动：{'、'.join(kept) if kept else '无'}（钉钉里不能移除店铺）")
+    data["targets"] = list(merged.values())
+    return lines
+
+
+def _merge_line_lists(data: dict[str, Any], item: dict[str, Any]) -> list[str]:
+    _same_version(data, item)
+    lines = []
+    if "matchTerms" in data:
+        given = _added_terms(data["matchTerms"], "matchTerms")
+        current = list(item.get("matchTerms") or [])
+        added = [term for term in given if term not in current]
+        data["matchTerms"] = [*current, *added]
+        lines.append(f"  新增匹配词：{_show('、'.join(added)) if added else '无'}；"
+                     f"保留原有：{_show('、'.join(current)) if current else '无'}")
+    if "codes" in data:
+        rows = data["codes"]
+        if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+            raise _bad("codes 必须是 {productCode} 列表")
+        given = _added_terms([row.get("productCode") for row in rows], "codes")
+        current = [row["productCode"] for row in item.get("codes") or [] if row.get("active")]
+        added = [code for code in given if code not in current]
+        data["codes"] = [{"productCode": code} for code in [*current, *added]]
+        lines.append(f"  新增代码：{_show('、'.join(added)) if added else '无'}；保留原有代码 {len(current)} 个")
+    lines.append("  钉钉里只新增匹配词和代码，不移除；要移除请到页面操作")
+    return lines
+
+
+def _merge_switches(data: dict[str, Any]) -> list[str]:
+    from . import customer_service_auto_analysis_settings as settings
+
+    current = settings._snapshot()
+    _same_version(data, current)
+    lines = []
+    for key in ("autoAnalysisEnabled", "backlogEnabled"):
+        data.setdefault(key, current[key])
+        lines.append(_change(_LABELS[key], current[key], data[key]))
+    return lines
 
 
 _TASK_FALLBACKS = {"title": "未命名工作项", "workContent": "未填写工作内容", "category": "工作计划",
@@ -407,7 +603,13 @@ def _workflow(action: str, payload: dict[str, Any], data: dict[str, Any], princi
             if (current.get("blocker") and "blocker" not in data
                     and data.get("status", current.get("status")) != "blocked"):
                 lines.append(f"同时清空原阻塞原因：{_show(current['blocker'])}")
-    lines += ["内容：", _fields(_effective(action, data))]
+    merged: list[str] = []
+    if action == "update_launch_project" and "targets" in data:
+        merged = ["目标店铺：", *_merge_targets(data, item)]
+    shown = _effective(action, data)
+    if merged:
+        shown.pop("targets", None)
+    lines += ["内容：", _fields(shown), *merged]
     effect = {
         "create_work_plan": "新增一条工作计划", "update_work_plan": "按上述字段修改该工作计划",
         "add_task_comment": "在该工作计划下新增评论", "add_task_reminder": "给该工作计划新增提醒",
@@ -437,7 +639,14 @@ def _auxiliary(action: str, payload: dict[str, Any], data: dict[str, Any], princ
         template_id = _text(payload, "templateId", 128)
         item = _listed(_read(principal, base(), "/api/workflow/templates", "includeInactive=true"), template_id)
         lines.append(f"对象：工作模板「{_name(item)}」（{template_id}）")
-    lines += ["内容：", _fields(_effective(action, data))]
+    merged: list[str] = []
+    hidden: tuple[str, ...] = ()
+    if action == "update_cs_auto_analysis_settings":
+        merged, hidden = _merge_switches(data), ("autoAnalysisEnabled", "backlogEnabled")
+    elif action == "update_product_line" and ("codes" in data or "matchTerms" in data):
+        merged, hidden = _merge_line_lists(data, item), ("codes", "matchTerms")
+    shown = {key: value for key, value in _effective(action, data).items() if key not in hidden}
+    lines += ["内容：", _fields(shown), *merged]
     effect = {
         "update_cs_auto_analysis_settings": "改变客服记录是否自动做 AI 分析",
         "update_new_product_weekly_report_config": "改变新品周报的配置",
