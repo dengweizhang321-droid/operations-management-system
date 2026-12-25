@@ -211,8 +211,7 @@ class FullAutoOutcomeTests(TestCase):
             return {"sync": {"inventoryAsOf": "2026-12-01", "inventoryStale": True}}
 
         with patch.object(system_actions, "_signed_get_json", read):
-            self.run_tool(self.operation(), {"subAction": "create_single_plan", "warehouse": "w",
-                                             "productCode": "A", "plannedQuantity": 1, "acknowledgeStale": True})
+            self.run_tool(self.operation(), acknowledgeStale=True)
         self.assertEqual(depths, [0])
 
     def test_stale_order_draft_starts_with_the_stock_date(self):
