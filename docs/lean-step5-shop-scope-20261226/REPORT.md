@@ -9,7 +9,8 @@
 - 账号范围多了第三种形状：`scope.stores`。新表 `access_control_staff_profiles` 存岗位、可看页面、能否看成本。
 - 店铺账号默认什么都打不开。本次没有任何接口对它放开。
 - 权限接口（`POST`、`PUT /api/access-control/users`）可带 `scope.stores`、`jobLabel`、`pages`、`canViewCost`。页面还没改。
-- 现有权限页不认识店铺，保存店铺账号时三项范围是空的；后端保留原绑定，所以在现有页面上停用账号、改名称不会清掉店铺。账号启用时，填仓库、渠道、平台或打开“不限制”都会被拒绝，只有停用状态才能改成其他范围。
+- 现有权限页不认识店铺，保存店铺账号时三项范围是空的；后端保留原绑定，所以在现有页面上停用账号、改名称不会清掉店铺。填仓库、渠道、平台或打开“不限制”都会被拒绝，停用状态下也一样。
+- 解除绑定要在权限接口里明确带 `unbindStores: true`，同一请求里账号必须是停用状态，且不能改成“不限制”。现有权限页发不出这个请求。
 - 改绑时账号版本加 1 并写权限审计，下一次请求生效。会话撤销随登录功能（5-2B）做。
 - 设计里“只验签、不解析身份”的函数只给会话接口用，留到 5-2B。
 
@@ -24,7 +25,24 @@
 旧代码读不懂带 `stores` 的范围，健康检查也不接受未知表上的授权，按顺序做：
 
 1. 还没有建过店铺账号：跳到第 3 步。
-2. 在现有权限页把每个店铺账号设为“停用”，并在“允许平台”里填“已停用”（“不限制数据范围”保持关闭）。这样即使有人在旧版上误点“启用”，账号也对不上任何平台。
+2. 解除每个店铺账号的绑定并停用，平台填“已停用”。这样即使有人在旧版上误点“启用”，账号也对不上任何平台。现有权限页做不了，在本机打开权限页，在浏览器控制台运行下面这段；每个账号应返回 200：
+
+   ```js
+   const { items } = await (await fetch("/api/access-control/users?pageSize=100")).json();
+   for (const user of items.filter((row) => row.scope?.stores)) {
+     const response = await fetch("/api/access-control/users/" + encodeURIComponent(user.email), {
+       method: "PUT",
+       headers: { "content-type": "application/json" },
+       body: JSON.stringify({
+         displayName: user.displayName, role: user.role, status: "disabled", unbindStores: true,
+         scope: { warehouses: [], channels: [], platforms: ["已停用"] },
+         expectedVersion: user.version, reason: "回退前解除店铺绑定",
+       }),
+     });
+     console.log(user.email, response.status, await response.text());
+   }
+   ```
+
 3. 对 `teruisi_access_control_reader`、`teruisi_access_control_writer` 执行 `REVOKE ALL ON access_control_staff_profiles`。
 4. 按正常发布入口发布回退提交。表可以留着。
 
@@ -54,4 +72,4 @@
 
 6 条意见都已修改，编号沿用反审：5-1-1 现有权限页不能放大店铺账号；5-1-2 账号和员工资料一条查询取齐；5-1-3 过滤说明；5-1-4 回退步骤；5-1-5 进 CI；5-1-6 遍历空档。对照和全量结果是改前那一版的；改后只复跑了权限测试、类型与代码检查、构建和文档引用检查。
 
-已知余项：账号停用时仍可改成“不限制”（回退步骤已不用它），之后再启用即为不限范围。
+复查时追加 5-1-7：绑店账号停用时也不能改成“不限制”或其他范围，解除绑定须明确提交。上面第 1 轮的 5-1-1、5-1-4 做法以本条为准。解除绑定并停用之后，它就是一个普通账号，管理员可以再另行修改。

@@ -122,6 +122,26 @@ def _check_store_binding(values: dict[str, Any], already_bound: list[str]) -> No
         raise AccessControlError(str(error)) from error
 
 
+def _apply_store_binding_rule(current: dict[str, list[str]] | None, values: dict[str, Any]) -> None:
+    """A store binding ends only when a request says so, and never into no limit."""
+    requested = values["scope"]
+    if values["unbind_stores"]:
+        if not _is_store_scope(current):
+            raise AccessControlError("这个账号没有绑定店铺，无需解除")
+        if _is_store_scope(requested):
+            raise AccessControlError("解除店铺绑定时不能同时填写店铺")
+        if values["status"] != "disabled":
+            raise AccessControlError("解除店铺绑定时必须同时停用账号")
+        if requested is None:
+            raise AccessControlError("解除店铺绑定时不能改成不限制")
+    elif _is_store_scope(current) and not _is_store_scope(requested):
+        # The existing management page knows only the three older dimensions and
+        # sends them empty for a store account: keep the binding.
+        if requested != EMPTY_SCOPE:
+            raise AccessControlError("这个账号绑定了店铺，不能直接改成其他范围。要改范围，须在停用账号的同时解除店铺绑定")
+        values["scope"] = current
+
+
 def _save_profile(email: str, values: dict[str, Any], before: dict[str, Any], *, actor_email: str, now: Any) -> None:
     if _is_store_scope(values["scope"]):
         grants = {key: before.get(key, default) for key, default in (("jobLabel", ""), ("pages", []), ("canViewCost", False))}
@@ -268,8 +288,12 @@ def list_audits(*, page: int, page_size: int, target_email: str = "", action: st
 
 def _validated_mutation(payload: dict[str, Any], *, creating: bool) -> dict[str, Any]:
     allowed = {"email", "displayName", "role", "status", "scope", "expectedVersion", "reason", *PROFILE_FIELDS}
+    if not creating:
+        allowed.add("unbindStores")
     if set(payload) - allowed:
         raise AccessControlError("用户权限请求包含未知字段")
+    if not isinstance(payload.get("unbindStores", False), bool):
+        raise AccessControlError("unbindStores 只能是 true 或 false")
     try:
         result = {
             "email": normalize_email(payload.get("email")),
@@ -279,6 +303,7 @@ def _validated_mutation(payload: dict[str, Any], *, creating: bool) -> dict[str,
             "scope": normalize_scope(payload.get("scope")),
             "reason": payload.get("reason", "").strip() if isinstance(payload.get("reason", ""), str) else "",
             "profile": _requested_profile(payload),
+            "unbind_stores": payload.get("unbindStores", False),
         }
     except PolicyError as error:
         raise AccessControlError(str(error)) from error
@@ -342,14 +367,7 @@ def update_user(target_email: str, payload: dict[str, Any], *, actor_email: str,
         if user.version != values["expected_version"]:
             raise AccessControlError("用户权限已被其他管理员修改，请刷新后重试", code="version_conflict", status=409)
         before = user_state(user)
-        # The existing management page knows only the three older dimensions. A request
-        # without stores must never widen a store account: three empty lists keep the
-        # binding, and any other range is accepted only for an account left disabled.
-        if _is_store_scope(before["scope"]) and not _is_store_scope(values["scope"]):
-            if values["scope"] == EMPTY_SCOPE:
-                values["scope"] = before["scope"]
-            elif values["status"] != "disabled":
-                raise AccessControlError("这个账号绑定了店铺。要改成其他范围，请先停用")
+        _apply_store_binding_rule(before["scope"], values)
         _check_store_binding(values, before["scope"]["stores"] if _is_store_scope(before["scope"]) else [])
         _assert_admin_invariant(user.email, values["role"], values["status"], values["scope"])
         if (

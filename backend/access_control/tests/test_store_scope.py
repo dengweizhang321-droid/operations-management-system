@@ -250,7 +250,7 @@ class StoreAccountRecordTests(TestCase):
 
     def test_unbinding_clears_grants_and_older_records_keep_their_fields(self):
         self.assertEqual(self.create().status_code, 201)
-        unbound = self.update(1, scope=None, status="disabled")
+        unbound = self.update(1, scope=NO_DIMENSIONS, status="disabled", unbindStores=True)
         self.assertEqual(unbound.status_code, 200, unbound.content)
         self.assertNotIn("pages", unbound.json()["user"])
         profile = StaffProfile.objects.get(user_id=STAFF)
@@ -261,21 +261,31 @@ class StoreAccountRecordTests(TestCase):
     def test_page_that_knows_no_stores_cannot_widen_a_store_account(self):
         self.assertEqual(self.create().status_code, 201)
         platform = {**NO_DIMENSIONS, "platforms": ["京东"]}
-        for scope in (platform, None):
-            with self.subTest(scope=scope):
-                response = self.update(1, scope=scope)
-                self.assertEqual(response.status_code, 400, response.content)
-                self.assertIn("请先停用", str(response.json()))
+        for status in ("active", "disabled"):
+            for scope in (platform, None):
+                with self.subTest(status=status, scope=scope):
+                    response = self.update(1, scope=scope, status=status)
+                    self.assertEqual(response.status_code, 400, response.content)
+                    self.assertIn("解除店铺绑定", str(response.json()))
         self.assertEqual(self.resolved()["scope"], bound(STORE_A))
-        # Enabling a disabled store account with a wider range is refused as well.
-        self.assertEqual(self.update(1, scope=NO_DIMENSIONS, status="disabled").status_code, 200)
-        self.assertEqual(self.update(2, scope=platform).status_code, 400)
-        self.assertEqual(AppUser.objects.get(email=STAFF).scope, bound(STORE_A))
-        # Rolling back: left disabled, the account may take a range older code reads.
+
+    def test_only_an_explicit_unbinding_of_a_disabled_account_changes_its_range(self):
+        self.assertEqual(self.create().status_code, 201)
         retired = {**NO_DIMENSIONS, "platforms": ["已停用"]}
-        response = self.update(2, scope=retired, status="disabled")
+        for changes in (
+            {"scope": retired, "unbindStores": True},  # still enabled
+            {"scope": None, "status": "disabled", "unbindStores": True},
+            {"scope": bound(STORE_B), "status": "disabled", "unbindStores": True},
+            {"scope": retired, "status": "disabled", "unbindStores": "true"},
+        ):
+            with self.subTest(changes=changes):
+                self.assertEqual(self.update(1, **changes).status_code, 400)
+        self.assertEqual(AppUser.objects.get(email=STAFF).scope, bound(STORE_A))
+        self.assertEqual(self.create(email="other@example.test", unbindStores=False).status_code, 400)
+        response = self.update(1, scope=retired, status="disabled", unbindStores=True)
         self.assertEqual(response.status_code, 200, response.content)
         self.assertEqual(response.json()["user"]["scope"], retired)
+        self.assertEqual(self.update(2, scope=retired, status="disabled", unbindStores=True).status_code, 400)
 
     def test_last_admin_cannot_become_a_store_account(self):
         response = self.send("PUT", USERS, {
