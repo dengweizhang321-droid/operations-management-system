@@ -99,6 +99,12 @@ class Migration(migrations.Migration):
             name="doubts",
             field=models.CharField(blank=True, default="", max_length=64),
         ),
+        # 人工记录表在 0022 已整表授权，新列自动可读写。
+        migrations.AddField(
+            model_name="planarrivaloverride",
+            name="ledger",
+            field=models.JSONField(blank=True, null=True),
+        ),
         # 回退时表和列整体删除；群通知的按列授权保留也无害。
         migrations.RunPython(grant, migrations.RunPython.noop),
     ]

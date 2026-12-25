@@ -1,4 +1,5 @@
 """到货核销：快照规则、公式、分摊、结单和接口。"""
+from dataclasses import replace
 from datetime import date, datetime, timedelta
 import hashlib
 import json
@@ -142,6 +143,44 @@ class ArrivalRulesTests(SimpleTestCase):
 
         self.assertEqual(run(None), [("a", 3)])
         self.assertEqual(run(rules.Override("set", 0, day(0))), [("a", 3)])
+
+    def test_completing_one_plan_leaves_every_other_plan_as_it_was(self):
+        # 2-2-14：两条改过数，第三条点“完成”后第一条曾从 10 变成 12。
+        stamp = timezone.now()
+        days = usable(0, 2, 6, 7)
+        segments = rules.build_segments(days, day(0), {"b2": 1, "b6": 144, "b7": 146}, {}, day(9))
+
+        def plan(name, offset, quantity, override=None, **extra):
+            order = rules.Override("set", override[0], day(override[1])) if override else None
+            return rules.Plan(name, extra.pop("status", "confirmed"), day(offset),
+                              stamp + timedelta(seconds=offset), quantity, order, day(90), **extra)
+
+        plans = [plan("a", 3, 28, (10, 3)), plan("b", 2, 18, (18, 5)), plan("c", 1, 365)]
+        allocations, _left = rules.allocate(plans, segments, days)
+        entries = rules.by_segment_end(allocations, segments)
+        got = sum(a.quantity for a in allocations if a.plan_id == "c")
+        closed = plan("c", 1, 365, status="completed", closed_received=got, closed_recognized=got,
+                      closed_through=day(6))
+        fixed = rules.freeze(segments, entries, ["a", "b", "c"])
+        again, _left = rules.allocate([plans[0], plans[1], closed], segments, days, fixed)
+        self.assertEqual(sorted(again, key=repr), sorted(allocations, key=repr))
+
+    def test_a_later_edit_only_reaches_arrivals_after_the_earlier_one(self):
+        # 先确认“到第 1 天为止没到”，后来改成“到第 3 天为止到 5 件”：第 1 天以前的不能翻出来补给它。
+        stamp = timezone.now()
+        days = usable(0, 2, 4)
+        segments = rules.build_segments(days, day(0), {"b2": 5, "b4": 7}, {}, day(9))
+        first = rules.Override("set", 0, day(1))
+        a = rules.Plan("a", "confirmed", day(0), stamp, 5, first)
+        b = rules.Plan("b", "confirmed", day(0), stamp + timedelta(seconds=1), 20)
+        entries = rules.by_segment_end(rules.allocate([a, b], segments, days)[0], segments)
+        later = replace(a, override=rules.Override("set", 5, day(3)))
+        result = rules.restate([later, b], segments, days, entries, "a", first)
+        self.assertEqual({end: [(e.plan_id, e.quantity) for e in items] for end, items in result.items()},
+                         {day(2): [("b", 5)], day(4): [("a", 2)]})
+        # 恢复自动是整个重新算。
+        cleared = rules.restate([replace(a, override=None), b], segments, days, result, "a", later.override)
+        self.assertEqual(sum(e.quantity for items in cleared.values() for e in items if e.plan_id == "a"), 5)
 
     def test_stock_that_drops_and_comes_back_is_marked_as_a_guess(self):
         days = usable(0, 1, 2)

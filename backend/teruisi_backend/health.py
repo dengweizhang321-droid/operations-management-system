@@ -605,7 +605,7 @@ REQUIRED_INVENTORY_COLUMNS = {
         "id", "plan_id", "kind", "active", "received_quantity", "through_date",
         "recognized_quantity", "manual_quantity", "manual_through_date",
         "planned_quantity", "cancelled_quantity", "previous_received", "previous_status",
-        "next_status", "reason", "actor", "created_at",
+        "next_status", "reason", "actor", "created_at", "ledger",
     },
     "inventory_arrival_states": {
         "id", "warehouse", "product_code", "status", "rule_version", "plans_digest", "plan_ids",

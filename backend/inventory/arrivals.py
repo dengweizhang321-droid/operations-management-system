@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 import hashlib
 import json
@@ -85,7 +85,7 @@ def effective_order_date(plan: ReplenishmentPlanItem) -> date:
 def active_overrides(plan_ids: list[str]) -> dict[str, PlanArrivalOverride]:
     return {
         item.plan_id: item
-        for item in PlanArrivalOverride.objects.filter(plan_id__in=plan_ids, active=True)
+        for item in PlanArrivalOverride.objects.filter(plan_id__in=plan_ids, active=True).defer("ledger")
     }
 
 
@@ -307,6 +307,81 @@ def _sync_rows(model, existing: dict, wanted: dict, now: datetime) -> bool:
     return bool(stale or created or updated)
 
 
+def _sync_allocations(
+    code: str, entries: dict[date, list[rules.Entry]], live: set[str], start: date | None, now: datetime,
+) -> bool:
+    existing = {
+        (row.plan_id, row.source, row.source_key): row
+        for row in PlanArrivalAllocation.objects.filter(product_code=code)
+        # 范围之外的历史分摊保留；不再参与的计划（取消、退回草稿）一律清掉。
+        if row.plan_id not in live or (start is not None and row.arrival_date >= start)
+    }
+    wanted = {}
+    for end, items in entries.items():
+        if start is None or end - timedelta(days=1) < start:
+            continue
+        for item in items:
+            if item.plan_id not in live:
+                continue
+            key = (item.plan_id, item.source, end.isoformat())
+            wanted[key] = {
+                "plan_id": item.plan_id, "product_code": code, "source": item.source, "source_key": key[2],
+                "arrival_date": end - timedelta(days=1), "quantity": item.quantity,
+                "basis": item.basis, "uncertain": bool(item.doubts), "doubts": item.doubts,
+            }
+    return _sync_rows(PlanArrivalAllocation, existing, wanted, now)
+
+
+def _stored_entries(code: str) -> dict[date, list[rules.Entry]]:
+    result: dict[date, list[rules.Entry]] = defaultdict(list)
+    for row in PlanArrivalAllocation.objects.filter(product_code=code).order_by("source_key", "plan_id", "source"):
+        result[date.fromisoformat(row.source_key)].append(rules.Entry(
+            row.plan_id, row.source, int(row.quantity), row.basis, row.doubts))
+    return dict(result)
+
+
+def _stored_segments(code: str, start: date | None = None) -> list[rules.Segment]:
+    """按上次算出的段还原，定分摊时不用再查销售。"""
+    query = InventoryArrivalSegment.objects.filter(warehouse=WAREHOUSE, product_code=code)
+    if start is not None:
+        query = query.filter(segment_start__gte=start)
+    result: list[rules.Segment] = []
+    for row in query.order_by("segment_end"):
+        received = int(row.received_quantity)
+        result.append(rules.Segment(
+            row.segment_start, row.segment_end, row.start_batch_id, row.end_batch_id,
+            int(row.opening_quantity), int(row.closing_quantity), int(row.outbound_quantity),
+            int(row.raw_quantity), received, row.status,
+            rules.looks_returned(result, row.segment_end, received),
+        ))
+    return result
+
+
+def _ledger_json(ledger: rules.Ledger) -> dict[str, object]:
+    return {
+        "held": sorted(ledger.held),
+        "blocks": [[
+            block.start.isoformat(), block.end.isoformat(), block.received,
+            [[item.plan_id, item.source, item.quantity, item.basis, item.doubts] for item in block.entries],
+        ] for block in ledger.blocks],
+    }
+
+
+def _load_ledger(code: str) -> rules.Ledger:
+    """这个货品最后一次定下的分摊。记在那次的人工记录上，只增不改。"""
+    value = PlanArrivalOverride.objects.filter(
+        plan_id__in=ReplenishmentPlanItem.objects.filter(product_code=code).values("id"), ledger__isnull=False,
+    ).order_by("-id").values_list("ledger", flat=True).first()
+    if not value:
+        return rules.NO_LEDGER
+    return rules.Ledger(tuple(
+        rules.Block(
+            date.fromisoformat(start), date.fromisoformat(end), int(received),
+            tuple(rules.Entry(*item) for item in entries),
+        ) for start, end, received, entries in value["blocks"]
+    ), frozenset(value["held"]), sealed=True)
+
+
 def _recalculate_product(context: Context, code: str, anchor_dates: tuple[date, ...] = ()) -> bool:
     with transaction.atomic():
         lock_active_authority()
@@ -327,6 +402,8 @@ def _recalculate_product(context: Context, code: str, anchor_dates: tuple[date, 
         if _stock_token() != context.token:
             raise InventoryApiError(IMPORT_RUNNING, code="import_running", status=409)
 
+        # 改到货数、完成、取消时定下的分摊，重算照原样用。
+        ledger = _load_ledger(code)
         # 缺应到日和门槛记录的计划在这里补上，只写记录表，不改计划。
         baselines = plan_evidence.ensure_baseline(plans)
         inputs = [_rule_plan(plan, overrides.get(plan.id), baselines[plan.id]) for plan in plans]
@@ -336,7 +413,7 @@ def _recalculate_product(context: Context, code: str, anchor_dates: tuple[date, 
         segments = rules.build_segments(
             context.usable, start, stock, context.outflows.get(code, {}), context.sales_as_of
         ) if start else []
-        allocations = rules.allocate(inputs, segments, context.usable)[0] if segments else []
+        allocations = rules.allocate(inputs, segments, context.usable, ledger)[0] if segments else []
         now = timezone.now()
         changed = False
 
@@ -356,23 +433,8 @@ def _recalculate_product(context: Context, code: str, anchor_dates: tuple[date, 
             }
             changed |= _sync_rows(InventoryArrivalSegment, existing, wanted, now)
 
-        live = {plan.id for plan in plans}
-        existing = {
-            (row.plan_id, row.source, row.source_key): row
-            for row in PlanArrivalAllocation.objects.filter(product_code=code)
-            # 范围之外的历史分摊保留；不再参与的计划（取消、退回草稿）一律清掉。
-            if row.plan_id not in live or (start is not None and row.arrival_date >= start)
-        }
-        wanted = {}
-        for item in allocations:
-            segment = segments[item.segment_index]
-            key = (item.plan_id, item.source, segment.end.isoformat())
-            wanted[key] = {
-                "plan_id": item.plan_id, "product_code": code, "source": item.source, "source_key": key[2],
-                "arrival_date": segment.end - timedelta(days=1), "quantity": item.quantity,
-                "basis": item.basis, "uncertain": item.uncertain, "doubts": item.doubts,
-            }
-        changed |= _sync_rows(PlanArrivalAllocation, existing, wanted, now)
+        changed |= _sync_allocations(
+            code, rules.by_segment_end(allocations, segments), {plan.id for plan in plans}, start, now)
 
         covered = [item.end - timedelta(days=1) for item in segments if item.status == "ok"]
         state.status = (
@@ -922,6 +984,46 @@ def _action_result(principal: Principal, plan: ReplenishmentPlanItem) -> dict[st
     return {"ok": True, "item": present([plan])[plan.id], "recalculated": recalculated}
 
 
+def _fix_allocations(
+    plan: ReplenishmentPlanItem, previous: PlanArrivalOverride | None, override: rules.Override | None,
+    same_number: bool,
+) -> dict[str, object] | None:
+    """改到货数、恢复自动时，当场把分摊改好并定下来，返回要记在这次人工记录上的内容。
+
+    在改人工记录的同一事务里做，用上次算出的段，所以销售暂时读不到也不影响。从没算过的返回空。
+    """
+    code = plan.product_code
+    state = InventoryArrivalState.objects.select_for_update().filter(
+        warehouse=WAREHOUSE, product_code=code).first()
+    if state is None:
+        return None
+    plans = list(participant_queryset().filter(product_code=code))
+    live = {item.id for item in plans}
+    entries = _stored_entries(code)
+    usable = load_usable()
+    baselines = plan_evidence.ensure_baseline(plans)
+    overrides = active_overrides([item.id for item in plans])
+    inputs = [_rule_plan(item, overrides.get(item.id), baselines[item.id]) for item in plans]
+    inputs = [replace(item, override=override) if item.id == plan.id else item for item in inputs]
+    start = _range_start(inputs, usable, ())
+    if same_number:
+        entries = rules.confirm_same(entries, plan.id)
+    elif start is not None:
+        before = _rule_plan(plan, previous, baselines[plan.id]).override
+        entries = rules.restate(inputs, _stored_segments(code, start), usable, entries, plan.id, before)
+    _sync_allocations(code, entries, live, start, timezone.now())
+    return _ledger_json(rules.freeze(_stored_segments(code), _stored_entries(code), live))
+
+
+def _count_override(plan: ReplenishmentPlanItem) -> None:
+    """分摊已经按这条人工记录改过了，读取时不用再当成“按改数前算的”。"""
+    current = active_overrides([plan.id]).get(plan.id)
+    state = InventoryArrivalState.objects.filter(warehouse=WAREHOUSE, product_code=plan.product_code).first()
+    if current is not None and state is not None:
+        state.override_ids = sorted({*state.override_ids, current.id})
+        state.save(update_fields=["override_ids"])
+
+
 def set_received(
     principal: Principal, plan_id: str, received: int, through: date | None, reason: str, expected: int | None,
 ) -> dict[str, object]:
@@ -933,10 +1035,15 @@ def set_received(
         reason = _require_reason(reason)
         current = describe([plan])[plan.id]["receivedQuantity"]
         _require_expected(current, expected)
+        previous = active_overrides([plan.id]).get(plan.id)
+        ledger = _fix_allocations(plan, previous, rules.Override("set", received, through), received == current)
         _replace_override(
             plan, kind="set", active=True, received_quantity=received, through_date=through,
             previous_received=current, next_status=plan.status, reason=reason, actor=principal.email,
+            ledger=ledger,
         )
+        if ledger is not None:
+            _count_override(plan)
     return _action_result(principal, plan)
 
 
@@ -949,15 +1056,18 @@ def clear_override(principal: Principal, plan_id: str, reason: str, expected: in
             raise InventoryApiError("这条计划没有人工记录", code="conflict", status=409)
         current = describe([plan])[plan.id]["receivedQuantity"]
         _require_expected(current, expected)
+        previous = active_overrides([plan.id]).get(plan.id)
+        ledger = _fix_allocations(plan, previous, None, False)
         _replace_override(
             plan, kind="clear", active=False, previous_received=current, next_status=plan.status,
-            reason=reason, actor=principal.email,
+            reason=reason, actor=principal.email, ledger=ledger,
         )
     return _action_result(principal, plan)
 
 
 def record_closing(plan: ReplenishmentPlanItem, actor: str, next_status: str) -> tuple[int | None, bool]:
     """点“完成”“取消”时记下当时的到货情况，返回当时的已到数、当时是否待重算。
+    同时把这个货品当时的分摊整个定下来，以后别的计划一件不变。
     在改状态之前、同一事务内调用。
 
     记下算到哪天和当时的人工数，之后重算时这条计划在那些段里照原样参与，别的计划不受影响。
@@ -986,5 +1096,8 @@ def record_closing(plan: ReplenishmentPlanItem, actor: str, next_status: str) ->
         cancelled_quantity=int(plan.planned_quantity) - current if current is not None else 0,
         previous_received=current, next_status=next_status, actor=str(actor or "")[:320],
         reason="当时待更新" if outdated else "",
+        ledger=_ledger_json(rules.freeze(
+            _stored_segments(plan.product_code), _stored_entries(plan.product_code),
+            state.plan_ids)) if state is not None else None,
     )
     return current, outdated

@@ -169,7 +169,7 @@ def timeline(plan_id: str) -> list[dict[str, object]]:
             "plannedBefore": event.planned_before, "plannedAfter": event.planned_after,
             "receivedQuantity": event.received_quantity, "detail": event.detail,
         }))
-    overrides = PlanArrivalOverride.objects.filter(plan_id=plan_id, kind__in=["set", "clear"])
+    overrides = PlanArrivalOverride.objects.filter(plan_id=plan_id, kind__in=["set", "clear"]).defer("ledger")
     for item in overrides.order_by("-created_at", "-id")[:50]:
         entries.append((item.created_at, {
             "action": "received_set" if item.kind == "set" else "received_cleared",

@@ -644,6 +644,8 @@ class PlanArrivalOverride(models.Model):
     reason = models.CharField(max_length=500, default="", blank=True)
     actor = models.CharField(max_length=320)
     created_at = models.DateTimeField(default=timezone.now)
+    # 做这次操作时定下的整个货品的分摊（见 arrival_rules.Ledger），重算照原样用。
+    ledger = models.JSONField(null=True, blank=True)
 
     class Meta:
         db_table = "replenishment_plan_arrival_overrides"
