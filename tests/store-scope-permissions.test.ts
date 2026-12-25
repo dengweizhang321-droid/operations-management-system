@@ -39,6 +39,7 @@ globalThis.fetch = async (input: string | URL | Request) => {
     state.outbound.push(url);
     return Response.json({ error: "unexpected" }, { status: 503 });
   }
+  state.identityChecks += 1;
   return Response.json({ user: state.user }, { headers: { "x-access-control-revision": "1:aaaaaaaaaaaa" } });
 };
 
@@ -147,7 +148,11 @@ function routeFiles(directory: string): string[] {
 }
 
 // Machine callbacks with their own credential: they never read a user identity.
-const OWN_CREDENTIAL = new Set(["app/mcp", "app/api/market/annotations/worker", "app/api/ai/webhooks/[channelId]"]);
+const OWN_CREDENTIAL = new Set(["app/mcp", "app/api/market/annotations/worker", "app/api/ai/webhooks/[channelId]", "app/api/ai/internal/edge"]);
+// Routes that check the shape of a parameter or a header first: a placeholder would
+// be turned away as malformed before anyone asked who is calling.
+const PARAMETERS: Record<string, string> = { ledgerId: "a".repeat(64), format: "html", volumeIndex: "0", seq: "0" };
+const HEADERS: Record<string, Record<string, string>> = { "app/api/market/maintenance": { "x-teruisi-market-maintenance": "1" } };
 // Routes that reject an unknown operation name before the identity; probe their real ones.
 const OPERATIONS: Record<string, string[]> = {
   "app/api/inventory/guangdong-monitor/[operation]": ["watchlist", "products", "suppliers", "category-rules", "export", "template", "preview", "import", "file-preview", "items"],
@@ -164,17 +169,22 @@ test("no route serves a store account or calls a backend for it", { timeout: 120
     const route = path.relative(root, path.dirname(file));
     const loaded = await import(pathToFileURL(file).href) as Record<string, unknown>;
     const template = `http://localhost:3000/${route.replace(/^app\//, "")}`;
+    const checksBefore = state.identityChecks;
     for (const operation of OPERATIONS[route] ?? ["x"]) {
       for (const method of ["GET", "POST", "PUT", "PATCH", "DELETE"]) {
         const handler = loaded[method] as ((request: Request, context: unknown) => Promise<Response>) | undefined;
         if (!handler) continue;
         state.outbound = [];
-        const request = new Request(template.replace(/\[[^\]]+\]/g, operation), {
+        const request = new Request(template.replace(/\[([^\]]+)\]/g, (_, name: string) => PARAMETERS[name] ?? operation), {
           method,
-          headers: { origin: "http://localhost:3000", "sec-fetch-site": "same-origin", "content-type": "application/json" },
+          headers: {
+            "content-type": "application/json",
+            // The maintenance tool is not a browser: that route refuses anything sent from a page.
+            ...(HEADERS[route] ?? { origin: "http://localhost:3000", "sec-fetch-site": "same-origin" }),
+          },
           ...(method === "GET" ? {} : { body: "{}" }),
         });
-        const params = Promise.resolve(new Proxy({}, { get: (_, key) => key === "then" ? undefined : operation }));
+        const params = Promise.resolve(new Proxy({}, { get: (_, key) => key === "then" ? undefined : PARAMETERS[String(key)] ?? operation }));
         const { status } = await handler(request, { params });
         const label = `${method} ${route} (${operation}) -> ${status}`;
         if (status === 403) refused += 1;
@@ -184,9 +194,38 @@ test("no route serves a store account or calls a backend for it", { timeout: 120
         else if (status !== 403 && status !== 404 && status !== 405 && !OWN_CREDENTIAL.has(route)) problems.push(label);
       }
     }
+    // A route that only ever answered "malformed" was never shown to check who is asking.
+    if (state.identityChecks === checksBefore && !OWN_CREDENTIAL.has(route)) problems.push(`${route} never checked the identity`);
   }
   assert.ok(refused > 300, `only ${refused} requests reached the identity check`);
   assert.deepEqual(problems, []);
+});
+
+test("the internal AI entry refuses a correctly signed store identity", async () => {
+  const { verifyAiEdgeEnvelope } = await import("../lib/ai/django-edge");
+  const secret = process.env.TERUISI_DJANGO_INTERNAL_SECRET!;
+  const hex = (bytes: ArrayBuffer) => Buffer.from(bytes).toString("hex");
+  const signed = async (principal: Record<string, unknown>) => {
+    const raw = "{}";
+    const sha = hex(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(raw)));
+    const encoded = Buffer.from(JSON.stringify(principal)).toString("base64url");
+    const timestamp = String(Math.floor(Date.now() / 1000));
+    const canonical = ["v1", timestamp, "r1", "POST", "/api/ai/internal/edge", "", sha, encoded].join("\n");
+    const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+    const request = new Request("http://localhost:3000/api/ai/internal/edge", {
+      method: "POST", body: raw,
+      headers: {
+        "x-teruisi-timestamp": timestamp, "x-teruisi-request-id": "r1", "x-teruisi-principal": encoded,
+        "x-teruisi-content-sha256": sha, "x-teruisi-signature": `v1=${hex(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(canonical)))}`,
+      },
+    });
+    return verifyAiEdgeEnvelope(request, raw, secret);
+  };
+  const identity = { email: state.email, displayName: "店员", role: "viewer" };
+  await signed({ ...identity, scope: null });
+  const store = { ...none, stores: [STORE_A] };
+  await assert.rejects(signed({ ...identity, scope: store }));
+  await assert.rejects(signed({ ...identity, scope: store, pages: ["store-panorama"], canViewCost: false }));
 });
 
 // Opening a page is a deliberate act: add the route here together with its own store filtering.
