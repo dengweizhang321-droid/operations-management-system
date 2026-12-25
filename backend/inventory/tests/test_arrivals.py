@@ -528,6 +528,27 @@ class ArrivalFlowTests(TestCase):
         value = arrivals.plans_view(["A"])["items"][0]
         self.assertEqual((value["progress"], value["unbackedQuantity"], value["lateDays"]), ("arrived", 1, None))
 
+    def test_completing_after_typing_todays_goods_does_not_hand_them_to_another_plan(self):
+        # -1 日到了 30 件，系统只算到前一天。当天填 30、日期当天，随后点完成或取消：
+        # 第二天零点快照里出现的这 30 件不能再算给另一条。
+        for status in ("completed", "cancelled"):
+            with self.subTest(status=status), transaction.atomic():
+                self.plan("a", -9, 40)
+                self.plan("b", -8, 40)
+                for offset in (-10, -9, -5, -4, -3, -2, -1):
+                    self.publish(offset, 60)
+                self.ship(1, 1, code="OTHER")
+                arrivals.recalculate(OPERATOR, start=True)
+                arrivals.set_received(OPERATOR, "a", 30, self.at(-1), "当天到的", 0)
+                arrivals.refresh_before_closing(OPERATOR, "a")
+                update_plan("a", status, None, actor_email="op@example.invalid")
+                self.publish(0, 90)
+                arrivals.recalculate(OPERATOR)
+                self.assertEqual(self.figures("b"), (0, 40))
+                record = PlanArrivalOverride.objects.get(plan_id="a", active=True)
+                self.assertEqual((record.received_quantity, record.through_date), (30, self.at(-1)))
+                transaction.set_rollback(True)
+
     def test_goods_near_a_plan_completed_before_counting_are_marked_as_a_guess(self):
         done = self.plan("done", -12, 500)
         done.status = "completed"

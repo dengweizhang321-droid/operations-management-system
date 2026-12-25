@@ -1141,7 +1141,8 @@ def record_closing(plan: ReplenishmentPlanItem, actor: str, next_status: str) ->
             recognized = min(recognized, current)
     _replace_override(
         plan, kind="close", active=True, received_quantity=current,
-        through_date=state.covered_through if counted else None, recognized_quantity=recognized,
+        through_date=max(filter(None, (state.covered_through, manual.through_date if manual else None)))
+        if counted else None, recognized_quantity=recognized,
         manual_quantity=manual.received_quantity if manual else None,
         manual_through_date=manual.through_date if manual else None,
         cancelled_quantity=int(plan.planned_quantity) - current if current is not None else 0,
