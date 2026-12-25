@@ -59,10 +59,8 @@ def _sales_summary(result: dict, skipped: list) -> dict:
     return {**result, "skipped": skipped, "checkedAt": timezone.now().isoformat()}
 
 
-def _sales_evidence(issue_kind: str, result: dict, facts: dict, config: dict, data_date: date,
-                    earlier_prices: dict) -> dict:
-    return {**result, "causes": rules.build_causes(issue_kind, facts, data_date, config["rules"]["topSkuCount"],
-                                                   earlier_prices)}
+def _sales_evidence(issue_kind: str, result: dict, facts: dict, data_date: date, earlier_prices: dict) -> dict:
+    return {**result, "causes": rules.build_causes(issue_kind, facts, data_date, earlier_prices)}
 
 
 def _recheck_correction(issue: ShopFollowupIssue, data: dict, today: dict, drop: int, check_date: date) -> None:
@@ -100,7 +98,7 @@ def _recheck_sales(issue, today: dict, data: dict, facts: dict, config: dict, ch
         if today["state"] == "done":
             keep = {key: issue.evidence[key] for key in ("recheckDigest", "pendingCorrection", "closedOn")
                     if key in issue.evidence}
-            issue.evidence = {**_sales_evidence(issue.kind, today, facts, config, data_date, earlier_prices), **keep}
+            issue.evidence = {**_sales_evidence(issue.kind, today, facts, data_date, earlier_prices), **keep}
             issue.clear_streak = rules.not_met_streak(issue.kind, data, data_date, drop)
         if outcome["recoveredOn"]:
             _close(issue, "recovered", f"连续 {recovery} 天没再低于门槛", check_date)
@@ -192,7 +190,7 @@ def _evaluate_shop(shop: dict, facts: dict, config: dict, check_date: date) -> t
             _recheck_sales(issue, today, data, facts, config, check_date, data_date, earlier_prices)
         elif today["state"] == "done" and today["met"] and not blocked[kind]:
             _open_issue(shop, kind, "", "", check_date, data_date,
-                        _sales_evidence(kind, today, facts, config, data_date, earlier_prices))
+                        _sales_evidence(kind, today, facts, data_date, earlier_prices))
         result[kind] = _sales_summary(today, blocked[kind])
 
     earlier = result.get("stock_out") or {}

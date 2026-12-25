@@ -148,10 +148,20 @@ class RuleTests(SimpleTestCase):
         day = date(2026, 8, 20)
         facts = make_facts(day)
         facts["netshop"]["skuDays"].remove("2026-08-19")
-        cause = next(item for item in rules.build_causes("sales_mom", facts, date(2026, 8, 19), 10, {})
+        cause = next(item for item in rules.build_causes("sales_mom", facts, date(2026, 8, 19), {})
                      if item["id"] == "products")
         self.assertEqual((cause["state"], cause["note"], cause["lines"]),
                          ("missing", "商品数据缺 8 月 19 日，没比", []))
+
+    def test_a_fall_outside_the_top_ten_sellers_is_still_reported(self):
+        facts = make_facts(date(2026, 8, 20))
+        facts["netshop"]["skus"] = [
+            {"skuId": str(i), "productName": f"商品{i}", "merchantCode": None, "priceCents": 100, "productStatus": "",
+             "amount30Cents": 1_000_000 - i, "amountCurrentCents": 100_000,
+             "amountPreviousCents": 900_000 if i == 11 else 100_000} for i in range(1, 15)]
+        cause = next(item for item in rules.build_causes("sales_mom", facts, date(2026, 8, 19), {})
+                     if item["id"] == "products")
+        self.assertEqual([line.split("，")[0] for line in cause["lines"]], ["商品11 少 8,000 元"])
 
     def test_model_sentences_must_match_direction_and_carry_no_number(self):
         narration = {"digest": "d", "facts": [

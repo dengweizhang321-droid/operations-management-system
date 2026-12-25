@@ -268,7 +268,7 @@ def _cause(identifier: str, label: str, state: str = "ok", **values) -> dict:
             "lines": values.get("lines", [])}
 
 
-def build_causes(kind: str, facts: dict, data_date: date, top_count: int, earlier_prices: dict) -> list[dict]:
+def build_causes(kind: str, facts: dict, data_date: date, earlier_prices: dict) -> list[dict]:
     """固定顺序：访客、转化率、推广花费、主力商品、竞品（同比再加大单）。缺数照样列出。"""
     netshop, inventory = facts.get("netshop") or {}, facts.get("inventory")
     days = {row["date"]: row for row in netshop.get("overview") or []}
@@ -314,7 +314,7 @@ def build_causes(kind: str, facts: dict, data_date: date, top_count: int, earlie
 
     skus = netshop.get("skus") or []
     watched = {item["productCode"]: item for item in (inventory or {}).get("items") or []}
-    fallen = sorted((sku for sku in skus[:top_count] if sku["amountCurrentCents"] < sku["amountPreviousCents"]),
+    fallen = sorted((sku for sku in skus if sku["amountCurrentCents"] < sku["amountPreviousCents"]),
                     key=lambda sku: sku["amountCurrentCents"] - sku["amountPreviousCents"])[:3]
     have = set(netshop.get("skuDays") or [])
     gaps = [day for day in _days(data_date, 14) if day.isoformat() not in have]
@@ -350,7 +350,7 @@ def build_causes(kind: str, facts: dict, data_date: date, top_count: int, earlie
                         "previousCents": sku["amountPreviousCents"], "priceCents": price, "earlierPriceCents": before,
                         "availableQuantity": item.get("availableQuantity") if item else None})
         causes.append(_cause("products", "少卖最多", trend="down" if fallen else "flat", lines=lines,
-                             note="" if fallen else f"近 30 天成交前 {min(top_count, len(skus))} 个商品没有下降的")
+                             note="" if fallen else "近 30 天有成交的商品里没有下降的")
                       | {"raw": {"items": raw}})
 
     causes.append(_cause("competitor", "竞品", "unavailable", note="还没配置竞品对标组，查不了"))
