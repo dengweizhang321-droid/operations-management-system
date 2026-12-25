@@ -896,9 +896,13 @@ def confirm_and_execute(
 
     pins: dict[str, Any] = {}
     if row.action_kind in business_actions.BUSINESS_KINDS:
-        changed = business_actions.changes_since_draft(row.action_kind, payload, principal, pins)
-        if changed:
+        message = ""
+        if not business_actions.has_basis(payload):
+            # Made before the system wrote the summaries: its wording is the model's and nothing can be compared.
+            message = "这张草稿是升级前生成的，内容没有经过系统核对。本次没有执行，请重新下达指令。"
+        elif changed := business_actions.changes_since_draft(row.action_kind, payload, principal, pins):
             message = f"内容刚被改过，请重新下指令。本次没有执行。\n{changed}"
+        if message:
             with mutation(principal):
                 AiConfirmedActionDraft.objects.filter(id=row.id, status="draft").update(
                     status="rejected", error_message=message, updated_at=now)

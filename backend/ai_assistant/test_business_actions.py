@@ -30,7 +30,7 @@ from workflow.models import (
 )
 
 from . import action_drafts, business_actions, dingtalk, dingtalk_settings, models as m, system_actions, tests
-from .policy import AiError
+from .policy import AiError, canonical, digest
 from .project_models import AiConfirmedActionDraft
 
 INV, WF, AUX = "inventory_plan_action", "workflow_operation_action", "auxiliary_config_action"
@@ -632,6 +632,25 @@ class ChangedSinceDraftTests(BusinessDraftCase):
         self.assertEqual(result["result"]["updatedCount"], 1)
         self.assertEqual([(item["planId"], "不能将completed状态" in item["error"])
                           for item in result["result"]["failures"]], [("done", True)])
+
+    def test_a_draft_from_before_the_upgrade_is_refused(self):
+        def old(kind, payload):
+            item = self.draft(INV, {"subAction": "sync_plan_to_dingtalk", "planIds": ["p1"]})
+            title = "查看品类"
+            AiConfirmedActionDraft.objects.filter(id=item.id).update(
+                action_kind=kind, title=title, summary="只读", source_channel="web", payload_json=canonical(payload),
+                payload_digest=digest({"actionKind": kind, "title": title, "payload": payload}))
+            return AiConfirmedActionDraft.objects.get(id=item.id)
+
+        row = old(INV, {"subAction": "update_guangdong_category_rules", "supplementCategories": ["净水"]})
+        with self.assertRaisesMessage(AiError, "请重新下达指令"):
+            self.confirm(row)
+        self.assertEqual(AiConfirmedActionDraft.objects.get(id=row.id).status, "rejected")
+        self.assertEqual(self.sent, [])
+        other = old("dingtalk_todo_draft", {"title": "a"})
+        with patch.object(action_drafts, "dispatch_action_payload", return_value=({"ok": True}, None)) as write:
+            self.confirm(other)
+        self.assertEqual(write.call_count, 1)
 
     def test_an_unreadable_value_keeps_the_draft(self):
         row = self.draft(INV, {"subAction": "sync_plan_to_dingtalk", "planIds": ["p1"]})

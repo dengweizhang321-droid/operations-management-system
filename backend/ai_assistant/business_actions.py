@@ -859,6 +859,12 @@ def _difference(before: dict[str, Any], after: dict[str, Any]) -> list[str]:
     return lines
 
 
+def has_basis(payload: dict[str, Any]) -> bool:
+    """Whether the draft was written by ``describe`` and can be checked again."""
+    basis = payload.get("basis")
+    return isinstance(basis, dict) and isinstance(basis.get("request"), dict) and isinstance(basis.get("summary"), str)
+
+
 def changes_since_draft(action_kind: str, payload: dict[str, Any], principal,
                         pins: dict[str, Any] | None = None) -> str:
     """Read everything again just before running; empty means the approved draft still holds.
@@ -866,9 +872,9 @@ def changes_since_draft(action_kind: str, payload: dict[str, Any], principal,
     Writers that replace whole records would otherwise put the draft-time values back.
     Call it outside the write lock: it reads other services.
     """
-    basis = payload.get("basis")
-    if not isinstance(basis, dict):
+    if not has_basis(payload):
         return ""
+    basis = payload["basis"]
     try:
         _title, summary, current = describe(
             action_kind, basis["request"], principal, web=basis.get("web") is True, pins=pins)
