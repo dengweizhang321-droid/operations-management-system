@@ -21,6 +21,13 @@ import { syncLatestInventoryProjection } from "@/lib/products/inventory-projecti
 function reject(status: number, message: string, extra: Record<string, unknown> = {}) {
   return Response.json({ ok: false, status: "rejected", message, ...extra }, { status, headers: { "cache-control": "no-store" } });
 }
+// 只有下载脚本会带导出时间；格式不对或晚于现在的值直接忽略，不因此拒绝导入。
+function exportedAtFromBody(body: Record<string, unknown>) {
+  const value = typeof body.sourceExportedAt === "string" ? Date.parse(body.sourceExportedAt) : Number.NaN;
+  if (!Number.isFinite(value) || value > Date.now() + 5 * 60_000) return undefined;
+  return new Date(value).toISOString();
+}
+
 function snapshotDateFromBody(body: Record<string, unknown>) {
   const value = typeof body.snapshotDate === "string" ? body.snapshotDate.trim() : "";
   const parsed = new Date(`${value}T00:00:00Z`);
@@ -73,6 +80,7 @@ export async function POST(request: Request) {
           fileName: claim.session.fileName,
           fileSizeBytes: claim.session.fileSizeBytes,
           snapshotDateOverride: snapshotDate,
+          sourceExportedAt: exportedAtFromBody(body),
           publicationGuard: { uploadId, ownerToken: claim.ownerToken, ownerGeneration: claim.session.ownerGeneration },
         }, { signal: request.signal });
         const result = imported.ok

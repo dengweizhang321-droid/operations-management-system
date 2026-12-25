@@ -13684,6 +13684,11 @@
           "column": "sales_30d_quantity",
           "unit": null
         },
+        "stock_in_quantity": {
+          "type": "BigIntegerField",
+          "column": "stock_in_quantity",
+          "unit": null
+        },
         "migration_generation": {
           "type": "CharField",
           "column": "migration_generation",

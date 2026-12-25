@@ -11,9 +11,10 @@ from django.utils import timezone
 from inventory import arrival_rules as rules
 from inventory import arrivals
 from inventory.errors import InventoryApiError
-from inventory.import_service import import_inventory_payload
-from inventory.models import (InventoryArrivalSegment, InventoryArrivalState, InventoryWriteAuthority,
-                              PlanArrivalAllocation, PlanArrivalOverride, ReplenishmentPlanItem)
+from inventory.import_service import _stored_content, import_inventory_payload
+from inventory.models import (InventoryArrivalSegment, InventoryArrivalState, InventoryImportBatch,
+                              InventoryStockLine, InventoryWriteAuthority, PlanArrivalAllocation,
+                              PlanArrivalOverride, ReplenishmentPlanItem)
 from inventory.plans import update_plan
 from inventory.revisions import revision_value
 from inventory.tests.test_imports import stock_payload, stock_row
@@ -84,13 +85,13 @@ class ArrivalFlowTests(TestCase):
     def at(self, offset):
         return self.today + timedelta(days=offset)
 
-    def publish(self, offset, quantity, code="P"):
+    def publish(self, offset, quantity, code="P", **extra):
         snapshot = self.at(offset).isoformat()
         mapping = classify_warehouse("广东仓")
         row = stock_row(code, 2, warehouse="广东仓", available=quantity)
         row.update(warehouseType=mapping.warehouse_type, warehouseCategory=mapping.category,
                    includeInInventory=mapping.include_in_inventory, onHandQuantity=quantity,
-                   lockedQuantity=0, snapshotDate=snapshot)
+                   lockedQuantity=0, snapshotDate=snapshot, **extra)
         payload = stock_payload(row, raw_seed=uuid.uuid4().hex)
         payload["snapshotDate"] = snapshot
         payload["totals"]["sourceExportedAt"] = f"{snapshot}T00:30:00+08:00"
@@ -214,6 +215,31 @@ class ArrivalFlowTests(TestCase):
         self.assertEqual((record.kind, record.received_quantity, record.cancelled_quantity,
                           record.through_date, record.reason), ("close", 4, 6, self.at(-10), "从状态按钮完成"))
         self.assertEqual(self.figures("A"), (4, 0))
+
+    def test_stock_in_column_is_stored_as_reference_only(self):
+        self.plan("A", -10, 10)
+        self.publish(-10, 0)
+        self.publish(-9, 4, stockInQuantity=500)
+        self.ship(-1, 1, code="OTHER")
+        arrivals.recalculate(OPERATOR, start=True)
+        self.assertEqual(arrivals.detail("A")["latestStockIn"], 500)
+        self.assertEqual(self.figures("A"), (4, 6))
+        batches = InventoryImportBatch.objects.filter(dataset="stock").order_by("snapshot_date")
+        self.assertEqual([batch.totals_json["canonicalFormatVersion"] for batch in batches],
+                         ["inventory-stock-pg-v3"] * 2)
+        self.assertEqual(
+            list(InventoryStockLine.objects.order_by("snapshot_date").values_list("stock_in_quantity", flat=True)),
+            [None, 500])
+
+    def test_import_works_after_an_older_format_batch_and_reads_it_back_unchanged(self):
+        self.publish(-10, 3)
+        batch = InventoryImportBatch.objects.get(dataset="stock")
+        rows_count, _digest = _stored_content(batch)
+        batch.totals_json = {**batch.totals_json, "canonicalFormatVersion": "inventory-stock-pg-v2"}
+        _rows, batch.content_hash = _stored_content(batch)
+        batch.save(update_fields=["totals_json", "content_hash"])
+        self.assertEqual(self.publish(-9, 5, stockInQuantity=2)["status"], "imported")
+        self.assertEqual(_stored_content(batch), (rows_count, batch.content_hash))
 
     def test_endpoint_checks_role_and_fields(self):
         self.plan("A", -10, 10)

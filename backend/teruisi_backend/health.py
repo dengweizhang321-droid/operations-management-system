@@ -559,7 +559,7 @@ REQUIRED_BI_INVENTORY_COLUMNS = {
     },
     "inventory_stock_lines": {
         "batch_id", "row_key", "snapshot_date", "warehouse", "product_code",
-        "available_quantity", "unit_cost_cents", "migration_generation",
+        "available_quantity", "unit_cost_cents", "migration_generation", "stock_in_quantity",
     },
     "inventory_age_lines": {
         "batch_id", "row_key", "snapshot_date", "warehouse", "product_code",

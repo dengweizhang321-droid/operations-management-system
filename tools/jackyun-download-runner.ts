@@ -589,6 +589,7 @@ async function performWorkbookUpload(options: CliOptions, module: JackyunWorkboo
       ...(source ? { source } : {}),
       uploadId: upload.id,
       ...(options.snapshotDate ? { snapshotDate: options.snapshotDate } : {}),
+      ...(isInventory && options.downloadProvenance?.completedAt ? { sourceExportedAt: options.downloadProvenance.completedAt } : {}),
     }),
   }, 10 * 60_000, options.assertOwned));
 }

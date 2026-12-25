@@ -143,6 +143,8 @@ class InventoryStockLine(models.Model):
     inventory_age_days = models.IntegerField(null=True, blank=True)
     sales_7d_quantity = models.BigIntegerField(null=True, blank=True)
     sales_30d_quantity = models.BigIntegerField(null=True, blank=True)
+    # 吉客云“入库申请”，仅作参考，不参与任何计算；列缺失时为空。
+    stock_in_quantity = models.BigIntegerField(null=True, blank=True)
     migration_generation = models.CharField(max_length=64, default="", db_index=True)
 
     class Meta:

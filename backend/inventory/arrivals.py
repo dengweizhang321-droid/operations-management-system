@@ -544,6 +544,17 @@ def plans_view(plan_ids: list[str]) -> dict[str, object]:
     return {"items": [values[plan_id] for plan_id in plan_ids if plan_id in values]}
 
 
+def latest_stock_in(product_codes: list[str]) -> dict[str, int]:
+    """最新一份库存里广东仓的“入库申请”件数；没有这一列的货品不返回。只用来提醒人核对。"""
+    from .guangdong import _stock
+
+    _latest, rows = _stock(product_codes)
+    return {
+        code: int(row.stock_in_quantity)
+        for code, row in rows.items() if row.stock_in_quantity is not None
+    }
+
+
 def detail(plan_id: str) -> dict[str, object]:
     plan = _require_plan(plan_id)
     segments: list[dict[str, object]] = []
@@ -573,6 +584,9 @@ def detail(plan_id: str) -> dict[str, object]:
             })
     return {
         "arrival": describe([plan])[plan.id],
+        "latestStockIn": (
+            latest_stock_in([plan.product_code]).get(plan.product_code) if is_tracked(plan.warehouse) else None
+        ),
         "segments": segments,
         "history": [
             {
