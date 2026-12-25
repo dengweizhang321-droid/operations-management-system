@@ -113,6 +113,16 @@ class ActionOutcomeTests(TestCase):
         self.assertEqual(failed.exception.code, action_outcomes.RESULT_UNKNOWN_CODE)
         self.assertNotIn("未执行", str(failed.exception))
 
+    def test_web_card_says_the_same_request_is_still_unresolved(self):
+        payload = {"subAction": "create_single_plan", "warehouse": "w", "productCode": "A", "plannedQuantity": 1}
+        first = self._interrupted("inventory_plan_action", payload)
+        self.assertNotIn("⚠️", first["summary"])
+        action_outcomes.close_stale_confirmed()
+        card = self.draft("inventory_plan_action", {**payload, "notes": "换了个说法"}, summary="模型写的摘要")
+        lines = card["summary"].split("\n")
+        self.assertIn("结果还不确定", lines[0])
+        self.assertEqual(lines[1], "模型写的摘要")
+
     def test_lookup_of_an_unknown_batch_records_what_happened(self):
         item = self._interrupted("inventory_plan_action", {
             "subAction": "batch_create_plans", "warehouse": "w", "items": [{"productCode": "A", "plannedQuantity": 1}]})

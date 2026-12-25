@@ -538,6 +538,10 @@ def create_draft(body: dict[str, Any], principal) -> dict[str, Any]:
         # The chat confirms from the summary alone: the server writes it, not the model.
         title, summary, requested = business_actions.describe(action_kind, requested, principal)
     clean_payload = _validate_kind_payload(action_kind, requested)
+    if source_channel == "web":
+        # DingTalk business drafts get the same line when bound to their conversation.
+        summary = action_outcomes.with_warning(
+            summary, action_outcomes.repeat_warning(principal.email.lower(), action_kind, clean_payload))
     warning = stale_stock_warning(action_kind, clean_payload, principal)
     if warning:
         # The person confirming must see it first.

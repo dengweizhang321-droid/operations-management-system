@@ -11,7 +11,9 @@ import json
 import logging
 from typing import Any
 from urllib.parse import urlencode
+from zoneinfo import ZoneInfo
 
+from django.db.models import Q
 from django.utils import timezone
 
 from .policy import AiError, canonical, digest, mutation
@@ -83,6 +85,36 @@ def row_content_digest(row) -> str:
 
 def row_family(row) -> str:
     return action_family(_payload(row))
+
+
+def repeat_warning(owner_email: str, action_kind: str, payload: dict[str, Any], *, exclude_id: str = "") -> str:
+    """Warning line when the same content ran within the last hour or is still unresolved."""
+    from .project_models import AiConfirmedActionDraft
+
+    content = content_digest(action_kind, payload)
+    recent = timezone.now() - timedelta(hours=1)
+    candidates = AiConfirmedActionDraft.objects.filter(
+        Q(status__in=["executed", "confirmed"], created_at__gte=recent)
+        | Q(status="failed", receipt_json__contains='"outcome":"unknown"'),
+        owner_email=owner_email, action_kind=action_kind,
+    ).exclude(id=exclude_id).order_by("-created_at")[:200]
+    prior = next((row for row in candidates if row_content_digest(row) == content), None)
+    if prior is None:
+        return ""
+    when = prior.created_at.astimezone(ZoneInfo("Asia/Shanghai")).strftime("%m-%d %H:%M")
+    state = "已执行过" if prior.status == "executed" else "结果还不确定"
+    return f"⚠️ 内容相同的操作在 {when} {state}，请先核对；确认会再执行一次。"
+
+
+def with_warning(summary: str, warning: str) -> str:
+    """Add a warning under any that already lead the summary."""
+    if not warning:
+        return summary
+    lines = summary.split("\n") if summary else []
+    at = 0
+    while at < len(lines) and lines[at].startswith("⚠️"):
+        at += 1
+    return "\n".join([*lines[:at], warning, *lines[at:]])[:2000]
 
 
 def stored_outcome(row) -> str:

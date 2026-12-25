@@ -7,16 +7,11 @@ A draft is bound to the DingTalk conversation that asked for it.
 """
 from __future__ import annotations
 
-from datetime import timedelta
 import json
 import re
 from typing import Any
 from urllib.parse import quote, urlencode
 import uuid
-from zoneinfo import ZoneInfo
-
-from django.db.models import Q
-from django.utils import timezone
 
 from . import action_outcomes
 from .policy import AiError, canonical, digest, mutation
@@ -428,16 +423,8 @@ def bind_conversation(draft_id: str, conversation_id: str, principal) -> None:
         replaced = [other.id for other in others.filter(status="draft")[:200]
                     if action_outcomes.row_content_digest(other) == content]
         others.filter(id__in=replaced).update(status="rejected", error_message="已被内容相同的新草稿取代")
-        recent = timezone.now() - timedelta(hours=1)
-        candidates = others.filter(
-            Q(status__in=["executed", "confirmed"], created_at__gte=recent)
-            | Q(status="failed", receipt_json__contains='"outcome":"unknown"'),
-        ).order_by("-created_at")[:200]
-        prior = next((other for other in candidates if action_outcomes.row_content_digest(other) == content), None)
-        if prior is not None:
-            when = prior.created_at.astimezone(ZoneInfo("Asia/Shanghai")).strftime("%H:%M")
-            state = "已执行过" if prior.status == "executed" else "结果还不确定"
-            row.summary = f"⚠️ 内容相同的操作在 {when} {state}，请先核对；确认会再执行一次。\n{row.summary}"
+        row.summary = action_outcomes.with_warning(row.summary, action_outcomes.repeat_warning(
+            row.owner_email, row.action_kind, payload, exclude_id=row.id))
         row.save(update_fields=["payload_json", "payload_digest", "summary", "updated_at"])
 
 
