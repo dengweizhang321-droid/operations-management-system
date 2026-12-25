@@ -482,9 +482,10 @@ export default function Home() {
   }, [active, activeModuleView, currentShopLocation, importSource, shopPresentationPrincipal]);
 
   const hrefForModule = useCallback((key: ModuleKey, requestedView?: ModuleViewKey) => {
-    const currentUrl = typeof window === "undefined" ? "/" : window.location.href;
+    // 服务端和浏览器首次渲染都不读地址栏，挂载并同步地址后再带上现有查询参数，避免两端链接不一致。
+    const currentUrl = shellLocationReady ? window.location.href : "/";
     return serializeShellLocation({ module: key, view: requestedView ?? getDefaultModuleView(key), period: shellPeriod }, currentUrl);
-  }, [shellPeriod]);
+  }, [shellLocationReady, shellPeriod]);
 
   const selectModule = useCallback((key: ModuleKey, nextImportSource?: ImportSourceKey, requestedView?: ModuleViewKey, options?: NavigationIntentOptions) => {
     const nextSource = key === "import" ? nextImportSource : undefined;
