@@ -11,7 +11,7 @@ from django.test import SimpleTestCase, TestCase
 
 from inventory import arrivals
 from inventory.arrival_permissions import GROUP_DELIVERY_READ_COLUMNS, GROUP_DELIVERY_TABLE
-from inventory.models import InventoryImportScopeHead
+from inventory.models import InventoryImportScopeHead, ReplenishmentPlanItem
 from inventory.tests import test_arrivals as flow
 from system_datasets.catalog import MANIFEST
 from system_datasets.permissions import grant_columns
@@ -114,6 +114,7 @@ class ArrivalReaderEndpointTests(TestCase):
         self.publish(-9, 6)
         self.plan("A", -10, 10)
         self.ship(-1, 1, code="OTHER")
+        ReplenishmentPlanItem.objects.filter(id="A").update(expected_arrival_date=self.at(-10))
         arrivals.recalculate(flow.OPERATOR, start=True)
         with connection.cursor() as cursor:
             # 库存状态表千万不能补整表权限，否则又测不出按列授权的问题。
@@ -151,6 +152,11 @@ class ArrivalReaderEndpointTests(TestCase):
         # 读账号也要能看出库存换过了。
         self.publish(-8, 6)
         self.assertEqual(self.as_reader(lambda: self.get(view="summary")).json()["outdatedCount"], 1)
+        # 晚到提醒只提数没落后的：补到昨天再读。
+        self.publish(-1, 6)
+        arrivals.recalculate(flow.OPERATOR)
+        late = self.as_reader(lambda: self.get(view="late", date=self.at(-9).isoformat()))
+        self.assertEqual((late.status_code, [item["outstandingQuantity"] for item in late.json()["items"]]), (200, [4]))
 
     def test_readiness_reports_a_column_the_reader_is_missing(self):
         with connection.cursor() as cursor:
