@@ -13,8 +13,10 @@ from inventory import arrival_rules as rules
 from inventory import arrivals
 from inventory import plan_evidence
 from inventory.errors import InventoryApiError
+from inventory.guangdong import _digest
 from inventory.import_service import _stored_content, import_inventory_payload
-from inventory.models import (GuangdongSupplierCycle, InventoryArrivalSegment, InventoryArrivalState,
+from inventory.models import (GuangdongMonitorAudit, GuangdongMonitorItem, GuangdongSupplierCycle,
+                              InventoryArrivalSegment, InventoryArrivalState,
                               InventoryImportBatch, InventoryStockLine, InventoryWriteAuthority,
                               PlanArrivalAllocation, PlanArrivalBaseline, PlanArrivalOverride,
                               ReplenishmentPlanItem)
@@ -376,6 +378,34 @@ class ArrivalFlowTests(TestCase):
         self.assertEqual((baseline.lead_days, baseline.lead_source, baseline.due_date, baseline.due_source,
                           baseline.grace_until),
                          (60, "supplier", self.at(50), "cycle", self.at(80)))
+
+    def test_cycle_set_date_is_when_the_days_changed_not_when_the_row_was_touched(self):
+        for supplier, saved_days in (("甲厂", 60), ("甲厂", 60), ("乙厂", 30)):
+            GuangdongSupplierCycle.objects.update_or_create(
+                supplier=supplier, defaults={"lead_days": saved_days, "updated_by": "x"})
+        changed_at = timezone.now() - timedelta(days=60)
+        for before, at in ((None, changed_at), ({"leadDays": 60, "bufferDays": 7}, timezone.now())):
+            # 第二条只改了缓冲天数。
+            GuangdongMonitorAudit.objects.create(
+                action="supplier", source="页面维护", actor="x", status="saved", created_at=at,
+                result={"before": before, "after": {"supplier": "甲厂", "leadDays": 60, "bufferDays": 9}})
+        item = GuangdongMonitorItem.objects.create(
+            product_code="P", lead_days_override=45, buffer_days_override=5, updated_by="x")
+        after = {"leadDays": 45, "bufferDays": 5, "operatorName": None}
+        GuangdongMonitorAudit.objects.create(
+            action="item", source="页面维护", actor="x", status="saved", created_at=changed_at,
+            content_hash=_digest({"productCode": "P", **after}),
+            result={"before": {"leadDays": None, "bufferDays": None}, "after": after})
+
+        def set_at(identifier, supplier):
+            plan = self.plan(identifier, -10, 5)
+            plan.supplier = supplier
+            return plan_evidence.ensure_baseline([plan])[identifier].lead_set_at
+
+        self.assertEqual(set_at("product", "甲厂"), changed_at)
+        item.delete()
+        self.assertEqual(set_at("supplier", "甲厂"), changed_at)
+        self.assertIsNone(set_at("unrecorded", "乙厂"))
 
     def test_cancel_records_what_had_arrived_and_the_due_date_never_moves(self):
         self.publish(-10, 0)

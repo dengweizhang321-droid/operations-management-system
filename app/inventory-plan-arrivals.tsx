@@ -313,7 +313,7 @@ function Facts({ plan, arrival }: { plan: ReplenishmentPlanItem; arrival: PlanAr
   const counted = !(arrival.calcStatus === "not_supported" && (plan.status === "confirmed" || plan.status === "completed"));
   const due = !arrival.dueDate ? NONE
     : arrival.dueSource === "plan" ? `${arrival.dueDate}（计划上填的预计到货日）`
-      : `${arrival.dueDate}（按 ${arrival.leadDays} 天周期推算${arrival.leadSetAt ? `，周期设于 ${monthDay(localTime(arrival.leadSetAt))}` : ""}；下单时没有约定日期）`;
+      : `${arrival.dueDate}（按 ${arrival.leadDays} 天周期推算，周期设定日期${arrival.leadSetAt ? ` ${monthDay(localTime(arrival.leadSetAt))}` : "没有记录"}；下单时没有约定日期）`;
   const synced = evidence.dingtalkSyncedAt
     ? `${localTime(evidence.dingtalkSyncedAt)} ${evidence.dingtalkSyncedBy ?? ""}` : NONE;
   const group = evidence.groupNotifiedAt

@@ -7,6 +7,7 @@ from django.utils import timezone
 
 from . import arrival_rules as rules
 from .models import (
+    GuangdongMonitorAudit,
     GuangdongMonitorItem,
     GuangdongSupplierCycle,
     PlanArrivalBaseline,
@@ -48,19 +49,65 @@ def record_event(plan_id: str, action: str, actor: str, **values: object) -> Non
     PlanEvent.objects.create(plan_id=plan_id, action=action, actor=str(actor or "")[:320], **values)
 
 
-def _cycle(plan: ReplenishmentPlanItem, products: dict, suppliers: dict) -> tuple[int | None, str, object]:
+def _cycle_set_times(products: dict, suppliers: dict) -> tuple[dict, dict]:
+    """周期最近一次真正改动的时间（型号的、供应商的），从广东仓监控的操作记录里找。
+
+    设置行的最后修改时间不能用：改备注、改负责人也会刷新它。记录里找不到、
+    或找到的值和现在的对不上时不给时间。
+    """
+    from .guangdong import _digest  # 在函数里引，避免和 plans 循环导入
+
+    codes = {
+        code for code, item in products.items()
+        if item.lead_days_override is not None and item.buffer_days_override is not None
+    }
+    names = set(suppliers)
+    by_product: dict = {}
+    by_supplier: dict = {}
+    if not codes and not names:
+        return by_product, by_supplier
+    rows = GuangdongMonitorAudit.objects.filter(action__in=["item", "supplier"], status="saved").order_by(
+        "-created_at"
+    ).values_list("action", "content_hash", "result", "created_at")
+    for action, content_hash, result, at in rows.iterator(chunk_size=500):
+        before, after = result.get("before") or {}, result.get("after") or {}
+        if before.get("leadDays") == after.get("leadDays"):
+            continue
+        if action == "supplier":
+            name = after.get("supplier")
+            if name in names:
+                names.discard(name)
+                if after.get("leadDays") == suppliers[name].lead_days:
+                    by_supplier[name] = at
+            continue
+        # 型号记录里没有货号，靠内容摘要认。
+        code = next((item for item in codes if _digest({"productCode": item, **after}) == content_hash), None)
+        if code is not None:
+            codes.discard(code)
+            if after.get("leadDays") == products[code].lead_days_override:
+                by_product[code] = at
+        if not codes and not names:
+            break
+    return by_product, by_supplier
+
+
+def _cycle(
+    plan: ReplenishmentPlanItem, products: dict, suppliers: dict, set_times: tuple[dict, dict],
+) -> tuple[int | None, str, object]:
     """和广东仓监控同一取法：型号设置（周期、缓冲都填了）优先，其次计划上供应商的周期。"""
     item = products.get(plan.product_code)
     if item is not None and item.lead_days_override is not None and item.buffer_days_override is not None:
-        return int(item.lead_days_override), "product", item.updated_at
+        return int(item.lead_days_override), "product", set_times[0].get(plan.product_code)
     cycle = suppliers.get(plan.supplier.strip())
     if cycle is not None:
-        return int(cycle.lead_days), "supplier", cycle.updated_at
+        return int(cycle.lead_days), "supplier", set_times[1].get(plan.supplier.strip())
     return None, "", None
 
 
-def build_baseline(plan: ReplenishmentPlanItem, products: dict, suppliers: dict) -> PlanArrivalBaseline:
-    lead_days, lead_source, lead_set_at = _cycle(plan, products, suppliers)
+def build_baseline(
+    plan: ReplenishmentPlanItem, products: dict, suppliers: dict, set_times: tuple[dict, dict],
+) -> PlanArrivalBaseline:
+    lead_days, lead_source, lead_set_at = _cycle(plan, products, suppliers, set_times)
     if plan.expected_arrival_date:
         due, due_source = plan.expected_arrival_date, "plan"
     elif plan.order_date and lead_days:
@@ -95,7 +142,8 @@ def ensure_baseline(plans: list[ReplenishmentPlanItem]) -> dict[str, PlanArrival
             item.supplier: item for item in
             GuangdongSupplierCycle.objects.filter(supplier__in={plan.supplier.strip() for plan in missing})
         }
-        created = [build_baseline(plan, products, suppliers) for plan in missing]
+        set_times = _cycle_set_times(products, suppliers)
+        created = [build_baseline(plan, products, suppliers, set_times) for plan in missing]
         PlanArrivalBaseline.objects.bulk_create(created, ignore_conflicts=True)
         result.update(baselines([plan.id for plan in missing]))
     return result
