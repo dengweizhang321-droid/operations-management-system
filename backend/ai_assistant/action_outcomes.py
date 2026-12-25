@@ -262,6 +262,8 @@ def result_summary(receipt: object) -> str:
                 lines.append("同步失败：" + _failure_text(failures, labels))
         if isinstance(result.get("groupNotification"), dict):
             lines.append(_group_text(result["groupNotification"]))
+            if result["groupNotification"].get("unnotifiedNote"):
+                lines.append(str(result["groupNotification"]["unnotifiedNote"]))
     if "importedCount" in result:
         lines.append(
             f"已新建备货计划 {result.get('importedCount')} 条（已确认 {result.get('confirmedCount', 0)}，草稿 {result.get('draftCount', 0)}）"

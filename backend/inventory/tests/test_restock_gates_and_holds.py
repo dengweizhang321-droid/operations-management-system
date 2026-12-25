@@ -10,7 +10,7 @@ from django.test import SimpleTestCase, TestCase, override_settings
 from django.utils import timezone
 
 from erp_reference.models import ErpProductMaster
-from inventory import bulk_hold, plans, selfop_restock_gates
+from inventory import bulk_hold, dingtalk_sync, plans, selfop_restock_gates
 from inventory.errors import InventoryApiError
 from inventory.jd_logistics import SELF_OPERATED_KIND
 from inventory.jd_logistics_models import JdLogisticsBatch, JdLogisticsDepartment, JdLogisticsFact
@@ -810,6 +810,37 @@ class SummaryAndDispatchConfirmTests(TestCase):
                 "hold_reason", "note", "active", "created_by", "created_at", "released_at",
             },
         )
+
+    def test_group_notice_lists_only_plans_that_reached_the_sheet(self) -> None:
+        _seed_three_snapshots(own_day=self.today, tmall_day=self.today, jd_day=self.today)
+        items = [
+            {**self._dispatch_row(3), "skuCode": code, "productCode": code, "productName": code, "warehouse": "广东仓",
+             "brand": "特睿思", "category": "净水设备", "operatorName": "胡博", "department": "志高项目组",
+             "planType": "常规", "currentStockQuantity": 3, "suggestedQuantity": 5, "plannedQuantity": 5,
+             "requiresInspection": False, "notes": "派单"}
+            for code in ("P-FAIL", "P-OK")
+        ]
+        fake_dws = FakeDws()
+        sync_gw = DingTalkReplenishmentGateway(fake_dws.target, DwsCli(fake_dws.target, fake_dws))
+        group_gw = FakeGroupGateway()
+        real_sync = dingtalk_sync.sync_replenishment_plan
+
+        def sync(plan_id, actor, **kwargs):
+            if ReplenishmentPlanItem.objects.get(id=plan_id).product_code == "P-FAIL":
+                raise InventoryApiError("限流", code="service_unavailable", status=503)
+            return real_sync(plan_id, actor, **kwargs)
+
+        with patch.object(dingtalk_sync, "sync_replenishment_plan", sync):
+            live = plans.commit_confirmed_dispatch_plans(
+                {"asOfDate": self.today.isoformat(), "items": items, "dryRun": False},
+                "admin@example.test", sync_gateway=sync_gw, group_gateway=group_gw,
+            )
+        self.assertEqual(live["committedCount"], 2)
+        self.assertEqual(len(group_gw.sends), 1)
+        self.assertIn("P-OK", group_gw.sends[0]["message"])
+        self.assertNotIn("P-FAIL", group_gw.sends[0]["message"])
+        self.assertEqual(live["groupNotification"]["planCount"], 1)
+        self.assertEqual(len(live["groupNotification"]["unnotifiedPlanIds"]), 1)
 
     def test_dispatch_confirm_chunks_group_notifications_above_max_plan_count(self) -> None:
         _seed_three_snapshots(own_day=self.today, tmall_day=self.today, jd_day=self.today)

@@ -1111,11 +1111,25 @@ def commit_confirmed_dispatch_plans(
             dry_run=dry_run,
         )
 
+    # The buyer looks each plan up in the DingTalk sheet: announce only those that got there.
+    unsynced_ids = [str(item.get("planId")) for item in sync_results if item.get("ok") is False]
+    notify_ids = [plan_id for plan_id in committed_ids if plan_id not in unsynced_ids]
     group_result: dict[str, object] | None = None
-    if notify_group and committed_ids:
+    if notify_group and committed_ids and not notify_ids:
+        group_result = {
+            "ok": False,
+            "status": "failed",
+            "error": "钉钉表全部同步失败，群通知没有发出",
+            "planIds": [],
+            "planCount": 0,
+            "targetGroupName": target_group,
+            "robotName": robot_name,
+            "buyerNames": [],
+        }
+    elif notify_group and notify_ids:
         chunks = [
-            committed_ids[offset : offset + MAX_PLAN_COUNT]
-            for offset in range(0, len(committed_ids), MAX_PLAN_COUNT)
+            notify_ids[offset : offset + MAX_PLAN_COUNT]
+            for offset in range(0, len(notify_ids), MAX_PLAN_COUNT)
         ]
         if len(chunks) == 1:
             group_result = dispatch_buyer_notification(
@@ -1149,8 +1163,8 @@ def commit_confirmed_dispatch_plans(
                 "dryRun": dry_run,
                 "chunked": True,
                 "chunkCount": total_chunks,
-                "planIds": committed_ids,
-                "planCount": len(committed_ids),
+                "planIds": notify_ids,
+                "planCount": len(notify_ids),
                 "targetGroupName": target_group,
                 "robotName": robot_name,
                 "buyerNames": sorted(
@@ -1166,6 +1180,9 @@ def commit_confirmed_dispatch_plans(
                 ),
                 "chunks": chunk_results,
             }
+    if group_result is not None and unsynced_ids:
+        group_result["unnotifiedPlanIds"] = unsynced_ids
+        group_result["unnotifiedNote"] = f"{len(unsynced_ids)} 条计划钉钉表同步失败，没有列入群通知"
 
     return {
         "ok": True,
