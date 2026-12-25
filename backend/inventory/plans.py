@@ -850,7 +850,11 @@ def commit_confirmed_dispatch_plans(
     sync_gateway=None,
     group_gateway=None,
 ) -> dict[str, object]:
-    """Commit confirmed replenishment plans, sync AITable marker, and notify @采购员."""
+    """Commit confirmed replenishment plans, sync AITable marker, and notify @采购员.
+
+    With dryRun every check still runs, but the call returns a preview before anything is
+    written: no plan, no revision bump, no DingTalk table sync and no group message.
+    """
     if not isinstance(payload, dict):
         raise InventoryApiError("派单确认载荷必须是 JSON 对象")
 
@@ -996,6 +1000,19 @@ def commit_confirmed_dispatch_plans(
         validated_items = _merge_dispatch_items(validated_items)
 
     committed_plans: list[ReplenishmentPlanItem] = []
+    preview_items: list[dict[str, object]] = []
+
+    def _preview(action: str, plan_id: str | None, warehouse: str, product_code: str, quantity: int) -> None:
+        preview_items.append(
+            {
+                "action": action,
+                "planId": plan_id,
+                "warehouse": warehouse,
+                "productCode": product_code,
+                "plannedQuantity": quantity,
+            }
+        )
+
     with transaction.atomic():
         lock_active_authority()
         locked_existing_plans: list[ReplenishmentPlanItem] = []
@@ -1031,6 +1048,12 @@ def commit_confirmed_dispatch_plans(
                 locked_existing_plans.append(plan)
 
             for plan in locked_existing_plans:
+                if dry_run:
+                    _preview(
+                        "confirm_draft" if plan.status == "draft" else "already_confirmed",
+                        plan.id, plan.warehouse, plan.product_code, int(plan.planned_quantity),
+                    )
+                    continue
                 if plan.status == "draft":
                     previous_qty = plan.planned_quantity
                     plan.status = "confirmed"
@@ -1079,7 +1102,10 @@ def commit_confirmed_dispatch_plans(
                     supplier=existing.supplier,
                     operator_name=existing.operator_name,
                 )
-                committed_plans.append(existing)
+                if dry_run:
+                    _preview("reuse", existing.id, warehouse, product_code, planned_qty)
+                else:
+                    committed_plans.append(existing)
                 continue
             open_qty = open_plans.get((warehouse, product_code), 0)
             if open_qty != int(item_data["openPlanQuantity"]):  # type: ignore[call-overload]
@@ -1089,6 +1115,9 @@ def commit_confirmed_dispatch_plans(
                     code="conflict",
                     status=409,
                 )
+            if dry_run:
+                _preview("create", None, warehouse, product_code, planned_qty)
+                continue
             plan = _upsert_plan_locked(item_data, actor_email)
             committed_plans.append(plan)
 
@@ -1101,6 +1130,20 @@ def commit_confirmed_dispatch_plans(
                 }
             )
 
+    if dry_run:
+        return {
+            "ok": True,
+            "dryRun": True,
+            "preview": True,
+            "committedCount": 0,
+            "planIds": [],
+            "plans": [],
+            "previewCount": len(preview_items),
+            "previewItems": preview_items,
+            "dingtalkSync": [],
+            "groupNotification": None,
+        }
+
     committed_ids = [plan.id for plan in committed_plans]
     sync_results: list[dict[str, object]] = []
     if sync_dingtalk and committed_ids:
@@ -1108,7 +1151,6 @@ def commit_confirmed_dispatch_plans(
             committed_ids,
             actor_email,
             gateway=sync_gateway,
-            dry_run=dry_run,
         )
 
     group_result: dict[str, object] | None = None
@@ -1124,7 +1166,6 @@ def commit_confirmed_dispatch_plans(
                 target_group_name=target_group,
                 robot_name=robot_name,
                 gateway=group_gateway,
-                dry_run=dry_run,
                 sync_already_done=True,
             )
         else:
@@ -1138,7 +1179,6 @@ def commit_confirmed_dispatch_plans(
                         target_group_name=target_group,
                         robot_name=robot_name,
                         gateway=group_gateway,
-                        dry_run=dry_run,
                         sync_already_done=True,
                         chunk_suffix=f"chunk-{idx}-of-{total_chunks}",
                     )
@@ -1146,7 +1186,7 @@ def commit_confirmed_dispatch_plans(
             group_result = {
                 "ok": all(bool(item.get("ok")) for item in chunk_results),
                 "status": chunk_results[-1].get("status"),
-                "dryRun": dry_run,
+                "dryRun": False,
                 "chunked": True,
                 "chunkCount": total_chunks,
                 "planIds": committed_ids,
@@ -1169,7 +1209,7 @@ def commit_confirmed_dispatch_plans(
 
     return {
         "ok": True,
-        "dryRun": dry_run,
+        "dryRun": False,
         "committedCount": len(committed_ids),
         "planIds": committed_ids,
         "plans": [plan_payload(p) for p in committed_plans],

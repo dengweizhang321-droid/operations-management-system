@@ -551,19 +551,22 @@ class SummaryAndDispatchConfirmTests(TestCase):
                 "notes": "09:15 自动派单",
             }
         ]
-        # 1. Dry-run mode (no external DWS subprocess!)
+        # 1. Dry-run mode: preview only, nothing written and nothing sent
         dry = plans.commit_confirmed_dispatch_plans(
             {"asOfDate": self.today.isoformat(), "items": items, "dryRun": True},
             "admin@example.test",
         )
         self.assertTrue(dry["ok"])
         self.assertTrue(dry["dryRun"])
-        self.assertEqual(dry["committedCount"], 1)
-        self.assertEqual(dry["dingtalkSync"][0]["outcome"], "dry_run")
-        self.assertIn("[运营管理系统备货计划ID:", dry["dingtalkSync"][0]["marker"])
-        self.assertEqual(dry["groupNotification"]["status"], "dry_run")
-        self.assertIn("@梁家明", dry["groupNotification"]["message"])
-        self.assertEqual(ReplenishmentPlanItem.objects.filter(status="confirmed").count(), 1)
+        self.assertTrue(dry["preview"])
+        self.assertEqual(dry["committedCount"], 0)
+        self.assertEqual(dry["planIds"], [])
+        self.assertEqual(dry["previewCount"], 1)
+        self.assertEqual(dry["previewItems"][0]["action"], "create")
+        self.assertEqual(dry["dingtalkSync"], [])
+        self.assertIsNone(dry["groupNotification"])
+        self.assertEqual(ReplenishmentPlanItem.objects.count(), 0)
+        self.assertEqual(ReplenishmentGroupDelivery.objects.count(), 0)
 
         # 2. Live dispatch with FakeDws + FakeGroupGateway
         fake_dws = FakeDws()
@@ -607,7 +610,9 @@ class SummaryAndDispatchConfirmTests(TestCase):
                 "asOfDate": day.isoformat(),
                 "items": summary["items"],
                 "payloadSha256": summary["payloadSha256"],
-                "dryRun": True,
+                "dryRun": False,
+                "syncDingTalk": False,
+                "notifyGroup": False,
             },
             "admin@example.test",
         )
@@ -787,7 +792,10 @@ class SummaryAndDispatchConfirmTests(TestCase):
         data = ok_confirm.json()
         self.assertTrue(data["ok"])
         self.assertTrue(data["dryRun"])
-        self.assertEqual(data["committedCount"], 1)
+        self.assertTrue(data["preview"])
+        self.assertEqual(data["committedCount"], 0)
+        self.assertEqual(data["previewCount"], 1)
+        self.assertFalse(ReplenishmentPlanItem.objects.filter(product_code="SKU-HTTP-OK").exists())
 
         # Summary GET endpoint works for reader
         summary_url = f"/api/inventory/replenishment/summary?asOfDate={self.today.isoformat()}"
@@ -841,13 +849,9 @@ class SummaryAndDispatchConfirmTests(TestCase):
             "admin@example.test",
         )
         self.assertTrue(dry["ok"])
-        self.assertEqual(dry["committedCount"], 55)
-        self.assertTrue(dry["groupNotification"]["chunked"])
-        self.assertEqual(dry["groupNotification"]["chunkCount"], 2)
-        chunks_dry = dry["groupNotification"]["chunks"]
-        self.assertEqual([c["planCount"] for c in chunks_dry], [50, 5])
-        self.assertEqual([c["chunkSuffix"] for c in chunks_dry], ["chunk-1-of-2", "chunk-2-of-2"])
-        self.assertNotEqual(chunks_dry[0]["previewToken"], chunks_dry[1]["previewToken"])
+        self.assertEqual(dry["committedCount"], 0)
+        self.assertEqual(dry["previewCount"], 55)
+        self.assertIsNone(dry["groupNotification"])
 
         fake_dws = FakeDws()
         sync_gw = DingTalkReplenishmentGateway(fake_dws.target, DwsCli(fake_dws.target, fake_dws))
@@ -865,6 +869,7 @@ class SummaryAndDispatchConfirmTests(TestCase):
         self.assertEqual(live["groupNotification"]["chunkCount"], 2)
         chunks_live = live["groupNotification"]["chunks"]
         self.assertEqual([c["planCount"] for c in chunks_live], [50, 5])
+        self.assertEqual([c["chunkSuffix"] for c in chunks_live], ["chunk-1-of-2", "chunk-2-of-2"])
         self.assertEqual(len(group_gw.sends), 2)
         self.assertEqual(ReplenishmentGroupDelivery.objects.filter(status="delivered").count(), 2)
         self.assertNotEqual(chunks_live[0]["previewToken"], chunks_live[1]["previewToken"])
@@ -1193,7 +1198,7 @@ class SummaryAndDispatchConfirmTests(TestCase):
             "admin@example.test",
         )
         self.assertTrue(dry["ok"])
-        self.assertEqual(dry["committedCount"], 1)
+        self.assertEqual(dry["previewCount"], 1)
 
     def test_dispatch_confirm_prevalidates_buyer_and_warehouse_before_any_db_write(self) -> None:
         _seed_three_snapshots(own_day=self.today, tmall_day=self.today, jd_day=self.today)
