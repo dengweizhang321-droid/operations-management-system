@@ -356,18 +356,20 @@ def run_command(name: str, args: dict[str, Any], operation: PiOperation, princip
                 "message": f"本轮已自动执行过相同动作「{rec['title']}」（幂等防重命中，未重复写入）。",
             }
         now = timezone.now()
-        # The same write still running, or with an unknown result, is never started again.
-        unfinished = (
-            AiConfirmedActionDraft.objects.filter(
-                Q(status="confirmed") | Q(status="failed", receipt_json__contains='"outcome":"unknown"'),
-                owner_email=owner_email,
-                action_kind=action_kind,
-                payload_digest=payload_digest,
-                created_at__gte=now - timedelta(minutes=action_drafts.DRAFT_TTL_MINUTES),
-            )
-            .order_by("-created_at")
-            .first()
-        )
+        # A write still running or with an unknown result is never started again, however it
+        # is worded: the same content at any age, or the same kind of action in this turn.
+        content = action_outcomes.content_digest(action_kind, clean_payload)
+        family = action_outcomes.action_family(clean_payload)
+        pending = AiConfirmedActionDraft.objects.filter(
+            Q(status="confirmed") | Q(status="failed", receipt_json__contains='"outcome":"unknown"'),
+            owner_email=owner_email,
+            action_kind=action_kind,
+        ).order_by("-created_at")[:200]
+        unfinished = next((
+            row for row in pending
+            if action_outcomes.row_content_digest(row) == content
+            or (f'"operationId":"{operation.id}"' in row.receipt_json and action_outcomes.row_family(row) == family)
+        ), None)
         if unfinished is not None:
             return {
                 "ok": False,
@@ -377,8 +379,8 @@ def run_command(name: str, args: dict[str, Any], operation: PiOperation, princip
                 "actionKind": action_kind,
                 "error": {
                     "code": action_outcomes.RESULT_UNKNOWN_CODE,
-                    "message": unfinished.error_message
-                    or "相同动作正在执行或结果还不确定，没有重复执行；请先到系统里核对。",
+                    "message": "相同动作正在执行或结果还不确定，本次没有执行。请先到系统里核对；"
+                    "确需再做一次，请关闭全程授权后用确认卡执行。" + unfinished.error_message,
                 },
             }
         # Within one user message nobody can have read the stale warning and agreed to it.

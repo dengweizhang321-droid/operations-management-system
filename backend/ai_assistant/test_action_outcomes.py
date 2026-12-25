@@ -127,3 +127,25 @@ class FullAutoOutcomeTests(TestCase):
             result = self.run_tool(self.operation())
         self.assertTrue(result["ok"])
         self.assertEqual(AiConfirmedActionDraft.objects.get(id=result["draftId"]).status, "executed")
+
+    def test_unknown_result_blocks_a_reworded_retry_at_any_age(self):
+        with patch.object(action_drafts, "dispatch_action_payload", side_effect=RuntimeError("timed out")) as write:
+            first = self.run_tool(self.operation())
+            AiConfirmedActionDraft.objects.filter(id=first["draftId"]).update(
+                created_at=timezone.now() - timedelta(days=1))
+            # Same content in a later turn, with a new title and remark.
+            again = self.run_tool(self.operation(), title="重试：新建备货 A", notes="再试一次", request_id="r2")
+            self.assertEqual(write.call_count, 1)
+        self.assertEqual((first["ok"], again["ok"]), (False, False))
+        self.assertEqual(again["error"]["code"], action_outcomes.RESULT_UNKNOWN_CODE)
+
+    def test_unknown_result_stops_other_creations_in_the_same_turn(self):
+        operation = self.operation()
+        with patch.object(action_drafts, "dispatch_action_payload", side_effect=RuntimeError("timed out")) as write:
+            self.run_tool(operation)
+            other = pi_full_auto.run_command("execute_inventory_plan_action", {
+                "subAction": "create_single_plan", "title": "x", "warehouse": "广东仓",
+                "productCode": "A", "plannedQuantity": 6,
+            }, operation, self.admin, "r3")
+            self.assertEqual(write.call_count, 1)
+        self.assertFalse(other["ok"])

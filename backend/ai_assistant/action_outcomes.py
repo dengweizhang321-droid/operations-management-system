@@ -14,7 +14,7 @@ from urllib.parse import urlencode
 
 from django.utils import timezone
 
-from .policy import AiError, canonical, mutation
+from .policy import AiError, canonical, digest, mutation
 
 logger = logging.getLogger(__name__)
 
@@ -52,6 +52,37 @@ def _payload(row) -> dict[str, Any]:
     except ValueError:
         return {}
     return value if isinstance(value, dict) else {}
+
+
+# Both restock creations order goods: a retry may switch from one to the other.
+_PLAN_CREATIONS = ("batch_create_plans", "create_single_plan")
+
+
+def action_family(payload: dict[str, Any]) -> str:
+    sub_action = str(payload.get("subAction") or "")
+    return "create_plans" if sub_action in _PLAN_CREATIONS else sub_action
+
+
+def content_digest(action_kind: str, payload: dict[str, Any]) -> str:
+    """Identity of what would be written: wording, confirmation flags and plan remarks do not count."""
+    content = {key: value for key, value in payload.items()
+               if key not in {"sourceConversationId", "acknowledgeStale", "skipFreshnessCheck"}}
+    if content.get("subAction") in _PLAN_CREATIONS:
+        content.pop("notes", None)
+        if isinstance(content.get("items"), list):
+            content["items"] = [
+                {key: value for key, value in item.items() if key != "notes"} if isinstance(item, dict) else item
+                for item in content["items"]
+            ]
+    return digest({"actionKind": action_kind, "payload": content})
+
+
+def row_content_digest(row) -> str:
+    return content_digest(row.action_kind, _payload(row))
+
+
+def row_family(row) -> str:
+    return action_family(_payload(row))
 
 
 def stored_outcome(row) -> str:

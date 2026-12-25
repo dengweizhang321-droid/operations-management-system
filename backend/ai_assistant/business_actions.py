@@ -18,6 +18,7 @@ from zoneinfo import ZoneInfo
 from django.db.models import Q
 from django.utils import timezone
 
+from . import action_outcomes
 from .policy import AiError, canonical, digest, mutation
 from .project_models import AiConfirmedActionDraft
 
@@ -421,15 +422,20 @@ def bind_conversation(draft_id: str, conversation_id: str, principal) -> None:
         payload["sourceConversationId"] = conversation_id
         row.payload_json = canonical(payload)
         row.payload_digest = digest({"actionKind": row.action_kind, "title": row.title, "payload": payload})
-        same = AiConfirmedActionDraft.objects.filter(
-            owner_email=row.owner_email, action_kind=row.action_kind, payload_digest=row.payload_digest,
+        content = action_outcomes.content_digest(row.action_kind, payload)
+        others = AiConfirmedActionDraft.objects.filter(
+            owner_email=row.owner_email, action_kind=row.action_kind,
         ).exclude(id=row.id)
-        # One live code per identical request, so a repeated tool call cannot run it twice.
-        same.filter(status="draft").update(status="rejected", error_message="已被内容相同的新草稿取代")
-        prior = same.filter(
-            Q(status__in=["executed", "confirmed"]) | Q(status="failed", receipt_json__contains='"outcome":"unknown"'),
-            created_at__gte=timezone.now() - timedelta(hours=1),
-        ).order_by("-created_at").first()
+        # One live code per request with the same content, so it cannot be run twice.
+        replaced = [other.id for other in others.filter(status="draft")[:200]
+                    if action_outcomes.row_content_digest(other) == content]
+        others.filter(id__in=replaced).update(status="rejected", error_message="已被内容相同的新草稿取代")
+        recent = timezone.now() - timedelta(hours=1)
+        candidates = others.filter(
+            Q(status__in=["executed", "confirmed"], created_at__gte=recent)
+            | Q(status="failed", receipt_json__contains='"outcome":"unknown"'),
+        ).order_by("-created_at")[:200]
+        prior = next((other for other in candidates if action_outcomes.row_content_digest(other) == content), None)
         if prior is not None:
             when = prior.created_at.astimezone(ZoneInfo("Asia/Shanghai")).strftime("%H:%M")
             state = "已执行过" if prior.status == "executed" else "结果还不确定"
