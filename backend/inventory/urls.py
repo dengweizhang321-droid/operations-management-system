@@ -2,7 +2,6 @@ from django.conf import settings
 from django.urls import path
 
 from . import views
-from . import arrival_views
 from . import guangdong_views as gd
 from . import bi_projection
 from . import jd_logistics_views
@@ -28,7 +27,6 @@ read_patterns = [
     path("imports", views.imports, name="inventory-imports"),
     path("replenishment", views.replenishment, name="inventory-replenishment"),
     path("replenishment/summary", views.replenishment_summary_view, name="inventory-replenishment-summary"),
-    path("replenishment/arrivals", arrival_views.endpoint, name="inventory-replenishment-arrivals"),
     path("bulk-holds", views.bulk_holds, name="inventory-bulk-holds"),
     path("settings", views.settings_view, name="inventory-settings"),
     path("warehouse-mappings", views.warehouse_mappings, name="inventory-warehouse-mappings"),
@@ -53,7 +51,6 @@ write_patterns = [
     path("replenishment/import", views.replenishment_import, name="inventory-replenishment-import"),
     path("replenishment/dingtalk", views.replenishment_dingtalk, name="inventory-replenishment-dingtalk"),
     path("replenishment/dingtalk/group", views.replenishment_dingtalk_group, name="inventory-replenishment-dingtalk-group"),
-    path("replenishment/arrivals", arrival_views.endpoint, name="inventory-replenishment-arrivals-write"),
     path("bulk-holds", views.bulk_holds, name="inventory-bulk-holds-write"),
     path("bulk-holds/age-lock", views.bulk_hold_age_lock, name="inventory-bulk-hold-age-lock"),
     path("settings", views.settings_view, name="inventory-settings"),

@@ -593,16 +593,22 @@ REQUIRED_INVENTORY_COLUMNS = {
         "released_at", "relock_exempt",
     },
     "inventory_arrival_segments": {
-        "id", "warehouse", "product_code", "start_date", "end_date", "start_quantity",
-        "end_quantity", "outbound_quantity", "quantity", "unallocated_quantity",
-        "outbound_complete", "computed_at",
+        "id", "warehouse", "product_code", "segment_start", "segment_end", "start_batch_id",
+        "end_batch_id", "opening_quantity", "closing_quantity", "outbound_quantity",
+        "raw_quantity", "received_quantity", "status", "computed_at",
     },
-    "inventory_plan_arrivals": {
-        "id", "plan_id", "source", "source_ref", "from_date", "to_date", "quantity", "computed_at",
+    "replenishment_plan_arrival_allocations": {
+        "id", "plan_id", "product_code", "source", "source_key", "arrival_date", "quantity",
+        "computed_at",
     },
-    "inventory_arrival_adjustments": {
-        "id", "plan_id", "kind", "quantity", "previous_quantity", "planned_quantity",
-        "as_of_date", "note", "actor_email", "active", "created_at", "superseded_at",
+    "replenishment_plan_arrival_overrides": {
+        "id", "plan_id", "kind", "active", "received_quantity", "through_date",
+        "planned_quantity", "cancelled_quantity", "previous_received", "previous_status",
+        "next_status", "reason", "actor", "created_at",
+    },
+    "inventory_arrival_states": {
+        "id", "warehouse", "product_code", "status", "rule_version", "plans_digest",
+        "covered_through", "sales_as_of", "error_code", "computed_at",
     },
 }
 REQUIRED_INVENTORY_WRITER_COLUMNS = {
@@ -695,15 +701,17 @@ INVENTORY_WRITER_TABLE_PRIVILEGES = {
     "inventory_operating_settings": ("SELECT", "UPDATE"),
     "inventory_bulk_holds": ("SELECT", "INSERT", "UPDATE"),
     "inventory_arrival_segments": ("SELECT", "INSERT", "UPDATE", "DELETE"),
-    "inventory_plan_arrivals": ("SELECT", "INSERT", "DELETE"),
-    "inventory_arrival_adjustments": ("SELECT", "INSERT", "UPDATE"),
+    "replenishment_plan_arrival_allocations": ("SELECT", "INSERT", "UPDATE", "DELETE"),
+    "replenishment_plan_arrival_overrides": ("SELECT", "INSERT", "UPDATE"),
+    "inventory_arrival_states": ("SELECT", "INSERT", "UPDATE"),
 }
 INVENTORY_WRITER_AUTO_ID_TABLES = (
     "inventory_tmall_warehouse_facts",
     "inventory_stock_lines", "inventory_age_lines", "inventory_import_fingerprints",
     "inventory_raw_upload_chunks",
     "inventory_bulk_holds",
-    "inventory_arrival_segments", "inventory_plan_arrivals",
+    "inventory_arrival_segments", "replenishment_plan_arrival_allocations",
+    "replenishment_plan_arrival_overrides", "inventory_arrival_states",
 )
 REQUIRED_WORKFLOW_COLUMNS = {
     "workflow_data_revisions": {"domain", "revision", "source_digest"},

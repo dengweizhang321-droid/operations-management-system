@@ -63,7 +63,6 @@ CONSUMER_OPERATIONS = frozenset(
         "freshness",
         "summary",
         "inventory_demand",
-        "inventory_daily_outbound",
         "inventory_inbound_windows",
         "product_performance",
         "customer_service_products",
@@ -340,9 +339,6 @@ def validate_consumer_request(payload: dict[str, object]) -> dict[str, object]:
             "platforms", "outlets", "categories",
         },
         "inventory_demand": {"operation", "startDate", "endDate", "productCodes", "limit"},
-        "inventory_daily_outbound": {
-            "operation", "startDate", "endDate", "productCodes", "warehouseKey", "limit",
-        },
         "inventory_inbound_windows": {"operation", "asOfDate", "productCodes", "limit"},
         "product_performance": {
             "operation", "startDate", "endDate", "platforms", "outlets",
@@ -402,19 +398,6 @@ def validate_consumer_request(payload: dict[str, object]) -> dict[str, object]:
             payload, "productCodes", maximum_items=500, maximum_length=200
         )
         normalized["limit"] = _integer(payload, "limit", default=10_000, maximum=10_000)
-        return normalized
-    if operation == "inventory_daily_outbound":
-        normalized["startDate"], normalized["endDate"] = _exclusive_range(payload, required=True)
-        normalized["productCodes"] = _strings(
-            payload, "productCodes", maximum_items=500, maximum_length=200, required=True
-        )
-        if not normalized["productCodes"]:
-            raise SalesRequestError("productCodes 不能为空")
-        warehouse_key = payload.get("warehouseKey")
-        if not isinstance(warehouse_key, str) or not warehouse_key or len(warehouse_key) > 100:
-            raise SalesRequestError("warehouseKey 无效")
-        normalized["warehouseKey"] = warehouse_key
-        normalized["limit"] = _integer(payload, "limit", default=100_000, maximum=200_000)
         return normalized
     if operation == "inventory_inbound_windows":
         normalized["asOfDate"] = _date_value(
@@ -738,39 +721,6 @@ def _inventory_demand(principal: Principal, request: dict[str, object]) -> dict[
         "dataCutoffDate": data_cutoff,
         "rows": [_row(row) for row in selected[:limit]],
         "truncated": truncated,
-    }
-
-
-def _inventory_daily_outbound(principal: Principal, request: dict[str, object]) -> dict[str, object]:
-    """Positive shipped quantity by product and shipping day for one warehouse; returns are not netted."""
-    base = _without_special_products(_scoped_business(principal)).exclude(product_code="")
-    _data_start, data_cutoff = _bounds(base)
-    grouped = (
-        base.filter(
-            business_date__gte=request["startDate"],
-            business_date__lt=request["endDate"],
-            product_code__in=request["productCodes"],
-            quantity__gt=0,
-        )
-        .annotate(warehouse_key=_warehouse_key_expression())
-        .filter(warehouse_key=request["warehouseKey"])
-        .values("product_code", "business_date")
-        .annotate(shipped=Sum("quantity"))
-        .order_by("product_code", "business_date")
-    )
-    limit = request["limit"]
-    selected = list(grouped[: limit + 1])
-    return {
-        "dataCutoffDate": data_cutoff,
-        "rows": [
-            {
-                "productCode": str(row["product_code"]),
-                "date": str(row["business_date"])[:10],
-                "quantity": int(row["shipped"] or 0),
-            }
-            for row in selected[:limit]
-        ],
-        "truncated": len(selected) > limit,
     }
 
 
@@ -1742,7 +1692,6 @@ HANDLERS: dict[str, OperationHandler] = {
     "freshness": _freshness,
     "summary": _summary,
     "inventory_demand": _inventory_demand,
-    "inventory_daily_outbound": _inventory_daily_outbound,
     "inventory_inbound_windows": _inventory_inbound_windows,
     "product_performance": _product_performance,
     "customer_service_products": _customer_service_products,

@@ -13684,11 +13684,6 @@
           "column": "sales_30d_quantity",
           "unit": null
         },
-        "inbound_request_quantity": {
-          "type": "BigIntegerField",
-          "column": "inbound_request_quantity",
-          "unit": null
-        },
         "migration_generation": {
           "type": "CharField",
           "column": "migration_generation",
@@ -18279,7 +18274,7 @@
     {
       "id": "rows_inventory_arrival_segments",
       "domain": "inventory",
-      "model": "ReplenishmentArrivalSegment",
+      "model": "InventoryArrivalSegment",
       "table": "inventory_arrival_segments",
       "title": "inventory_arrival_segments",
       "fields": {
@@ -18298,24 +18293,34 @@
           "column": "product_code",
           "unit": null
         },
-        "start_date": {
+        "segment_start": {
           "type": "DateField",
-          "column": "start_date",
+          "column": "segment_start",
           "unit": null
         },
-        "end_date": {
+        "segment_end": {
           "type": "DateField",
-          "column": "end_date",
+          "column": "segment_end",
           "unit": null
         },
-        "start_quantity": {
-          "type": "BigIntegerField",
-          "column": "start_quantity",
+        "start_batch_id": {
+          "type": "CharField",
+          "column": "start_batch_id",
           "unit": null
         },
-        "end_quantity": {
+        "end_batch_id": {
+          "type": "CharField",
+          "column": "end_batch_id",
+          "unit": null
+        },
+        "opening_quantity": {
           "type": "BigIntegerField",
-          "column": "end_quantity",
+          "column": "opening_quantity",
+          "unit": null
+        },
+        "closing_quantity": {
+          "type": "BigIntegerField",
+          "column": "closing_quantity",
           "unit": null
         },
         "outbound_quantity": {
@@ -18323,19 +18328,19 @@
           "column": "outbound_quantity",
           "unit": null
         },
-        "quantity": {
+        "raw_quantity": {
           "type": "BigIntegerField",
-          "column": "quantity",
+          "column": "raw_quantity",
           "unit": null
         },
-        "unallocated_quantity": {
+        "received_quantity": {
           "type": "BigIntegerField",
-          "column": "unallocated_quantity",
+          "column": "received_quantity",
           "unit": null
         },
-        "outbound_complete": {
-          "type": "BooleanField",
-          "column": "outbound_complete",
+        "status": {
+          "type": "CharField",
+          "column": "status",
           "unit": null
         },
         "computed_at": {
@@ -18355,11 +18360,11 @@
       "scopePolicy": "unscoped_only"
     },
     {
-      "id": "rows_inventory_plan_arrivals",
+      "id": "rows_replenishment_plan_arrival_allocations",
       "domain": "inventory",
-      "model": "ReplenishmentPlanArrival",
-      "table": "inventory_plan_arrivals",
-      "title": "inventory_plan_arrivals",
+      "model": "PlanArrivalAllocation",
+      "table": "replenishment_plan_arrival_allocations",
+      "title": "replenishment_plan_arrival_allocations",
       "fields": {
         "id": {
           "type": "BigAutoField",
@@ -18371,24 +18376,24 @@
           "column": "plan_id",
           "unit": null
         },
+        "product_code": {
+          "type": "CharField",
+          "column": "product_code",
+          "unit": null
+        },
         "source": {
           "type": "CharField",
           "column": "source",
           "unit": null
         },
-        "source_ref": {
+        "source_key": {
           "type": "CharField",
-          "column": "source_ref",
+          "column": "source_key",
           "unit": null
         },
-        "from_date": {
+        "arrival_date": {
           "type": "DateField",
-          "column": "from_date",
-          "unit": null
-        },
-        "to_date": {
-          "type": "DateField",
-          "column": "to_date",
+          "column": "arrival_date",
           "unit": null
         },
         "quantity": {
@@ -18413,14 +18418,14 @@
       "scopePolicy": "unscoped_only"
     },
     {
-      "id": "rows_inventory_arrival_adjustments",
+      "id": "rows_replenishment_plan_arrival_overrides",
       "domain": "inventory",
-      "model": "ReplenishmentArrivalAdjustment",
-      "table": "inventory_arrival_adjustments",
-      "title": "inventory_arrival_adjustments",
+      "model": "PlanArrivalOverride",
+      "table": "replenishment_plan_arrival_overrides",
+      "title": "replenishment_plan_arrival_overrides",
       "fields": {
         "id": {
-          "type": "UUIDField",
+          "type": "BigAutoField",
           "column": "id",
           "unit": null
         },
@@ -18434,14 +18439,19 @@
           "column": "kind",
           "unit": null
         },
-        "quantity": {
-          "type": "BigIntegerField",
-          "column": "quantity",
+        "active": {
+          "type": "BooleanField",
+          "column": "active",
           "unit": null
         },
-        "previous_quantity": {
+        "received_quantity": {
           "type": "BigIntegerField",
-          "column": "previous_quantity",
+          "column": "received_quantity",
+          "unit": null
+        },
+        "through_date": {
+          "type": "DateField",
+          "column": "through_date",
           "unit": null
         },
         "planned_quantity": {
@@ -18449,34 +18459,107 @@
           "column": "planned_quantity",
           "unit": null
         },
-        "as_of_date": {
-          "type": "DateField",
-          "column": "as_of_date",
+        "cancelled_quantity": {
+          "type": "BigIntegerField",
+          "column": "cancelled_quantity",
           "unit": null
         },
-        "note": {
+        "previous_received": {
+          "type": "BigIntegerField",
+          "column": "previous_received",
+          "unit": null
+        },
+        "previous_status": {
           "type": "CharField",
-          "column": "note",
+          "column": "previous_status",
           "unit": null
         },
-        "actor_email": {
+        "next_status": {
           "type": "CharField",
-          "column": "actor_email",
+          "column": "next_status",
           "unit": null
         },
-        "active": {
-          "type": "BooleanField",
-          "column": "active",
+        "reason": {
+          "type": "CharField",
+          "column": "reason",
+          "unit": null
+        },
+        "actor": {
+          "type": "CharField",
+          "column": "actor",
           "unit": null
         },
         "created_at": {
           "type": "DateTimeField",
           "column": "created_at",
           "unit": null
+        }
+      },
+      "excludedFields": {},
+      "keys": [
+        "id"
+      ],
+      "owner": null,
+      "roles": [
+        "admin"
+      ],
+      "scopePolicy": "unscoped_only"
+    },
+    {
+      "id": "rows_inventory_arrival_states",
+      "domain": "inventory",
+      "model": "InventoryArrivalState",
+      "table": "inventory_arrival_states",
+      "title": "inventory_arrival_states",
+      "fields": {
+        "id": {
+          "type": "BigAutoField",
+          "column": "id",
+          "unit": null
         },
-        "superseded_at": {
+        "warehouse": {
+          "type": "CharField",
+          "column": "warehouse",
+          "unit": null
+        },
+        "product_code": {
+          "type": "CharField",
+          "column": "product_code",
+          "unit": null
+        },
+        "status": {
+          "type": "CharField",
+          "column": "status",
+          "unit": null
+        },
+        "rule_version": {
+          "type": "CharField",
+          "column": "rule_version",
+          "unit": null
+        },
+        "plans_digest": {
+          "type": "CharField",
+          "column": "plans_digest",
+          "unit": null
+        },
+        "covered_through": {
+          "type": "DateField",
+          "column": "covered_through",
+          "unit": null
+        },
+        "sales_as_of": {
+          "type": "DateField",
+          "column": "sales_as_of",
+          "unit": null
+        },
+        "error_code": {
+          "type": "CharField",
+          "column": "error_code",
+          "unit": null
+        },
+        "computed_at": {
           "type": "DateTimeField",
-          "column": "superseded_at",
+          "column": "computed_at",
           "unit": null
         }
       },

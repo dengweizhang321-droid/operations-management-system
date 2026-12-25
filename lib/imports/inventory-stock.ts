@@ -38,8 +38,6 @@ export type InventoryStockRow = {
   inventoryAgeDays: number | null;
   sales7dQuantity: number;
   sales30dQuantity: number;
-  /** 吉客云“入库申请”，只做参考；导出表没有这一列时不带该字段。 */
-  inboundRequestQuantity?: number | null;
 };
 
 export type InventoryStockIssue = {
@@ -127,7 +125,6 @@ type CanonicalHeader =
   | "availableQuantity"
   | "lockedQuantity"
   | "inTransitQuantity"
-  | "inboundRequestQuantity"
   | "unitCost"
   | "inventoryAgeDays"
   | "sales7dQuantity"
@@ -154,8 +151,6 @@ const headerAliases: Record<CanonicalHeader, readonly string[]> = {
   availableQuantity: ["可用库存", "可售库存", "可配库存", "可配货库存", "可用数量", "可用数", "可销库存", "实际可用库存"],
   lockedQuantity: ["锁定数量", "锁定库存", "占用库存", "待出库数", "待发货数", "冻结库存"],
   inTransitQuantity: ["采购在途数", "在途数量", "在途库存", "采购在途", "调拨在途", "在途数"],
-  // 不并入在途：同一批货在备货计划里已经扣过一次。
-  inboundRequestQuantity: ["入库申请", "stockInQuantity"],
   unitCost: ["成本价", "单位成本", "库存成本价", "采购价", "含税成本价", "固定成本价"],
   inventoryAgeDays: ["吉客云库龄", "库龄(天)", "库龄天数", "库龄"],
   sales7dQuantity: ["前7天销量", "近7天销量", "7天销量"],
@@ -389,17 +384,7 @@ function parseRow(
     inventoryAgeDays,
     sales7dQuantity,
     sales30dQuantity,
-    ...(indexes.has("inboundRequestQuantity")
-      ? { inboundRequestQuantity: referenceQuantity(raw("inboundRequestQuantity")) }
-      : {}),
   };
-}
-
-/** 参考列：空值或看不懂的值记为空，不让它挡住库存导入。 */
-function referenceQuantity(value: XlsxCellValue): number | null {
-  if (isBlank(value)) return null;
-  const parsed = Number(cellToText(value).replace(/,/g, "").trim());
-  return Number.isFinite(parsed) && Math.abs(parsed) <= 10_000_000 ? Math.round(parsed) : null;
 }
 
 function requiredText(
