@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import re
 from typing import Any
+import unicodedata
 from urllib.parse import quote, urlencode
 import uuid
 
@@ -124,6 +125,24 @@ def _bad(message: str) -> AiError:
     return AiError(message, "invalid_request", 400)
 
 
+# Characters that DingTalk would render instead of showing: tags, links, images, emphasis.
+_MARKUP = str.maketrans("<>[]*#`~@", "＜＞［］＊＃｀～＠")
+
+
+def _clean(value: str) -> str:
+    """Make outside text harmless in the summary while keeping all of it visible.
+
+    It cannot add a line, hide characters, style itself or become a link.
+    """
+    lines = "".join(
+        "\n" if char in "\r\n\u0085\u2028\u2029" else " " if char == "\t" else char
+        for char in value.replace("\r\n", "\n")
+        if char in "\r\n\t\u0085\u2028\u2029" or unicodedata.category(char) not in {"Cc", "Cf"}
+    )
+    shown = lines.replace("\n", " ⏎ ").translate(_MARKUP).replace("://", "：//")
+    return re.sub(r"(?i)\bwww\.", "www．", shown)
+
+
 def _show(value: object) -> str:
     if value is True:
         return "是"
@@ -132,14 +151,14 @@ def _show(value: object) -> str:
     if value is None or value == "":
         return "（空）"
     if isinstance(value, str):
-        return value.replace("\n", " ⏎ ")
+        return _clean(value)
     if isinstance(value, (int, float)):
         return str(value)
-    return canonical(value)
+    return _clean(canonical(value))
 
 
 def _fields(values: dict[str, Any]) -> str:
-    return "\n".join(f"  {_LABELS.get(key, key)}：{_show(value)}" for key, value in values.items())
+    return "\n".join(f"  {_LABELS.get(key) or _clean(str(key))}：{_show(value)}" for key, value in values.items())
 
 
 def _text(payload: dict[str, Any], key: str, maximum: int = 200) -> str:
@@ -211,8 +230,8 @@ def _plan_lines(plan_ids: list[str], principal) -> tuple[list[str], int]:
                            "/api/inventory/replenishment", urlencode({"id": plan_id})))
         total += int(plan.get("plannedQuantity") or 0)
         lines.append(
-            f"  {plan.get('productCode')} {str(plan.get('productName') or '')[:24]}｜{plan.get('warehouse')}"
-            f"｜{plan.get('plannedQuantity')} 件｜现状态 {plan.get('status')}"
+            f"  {_show(plan.get('productCode'))} {_show(str(plan.get('productName') or '')[:24])}"
+            f"｜{_show(plan.get('warehouse'))}｜{_show(plan.get('plannedQuantity'))} 件｜现状态 {_show(plan.get('status'))}"
         )
     return lines, total
 
@@ -262,7 +281,7 @@ def _creation_lines(action: str, payload: dict[str, Any]) -> list[str]:
         detail = "".join(f"｜{_LABELS.get(key, key)} {_show(row.get(key))}" for key in shown if key not in common)
         if mixed:
             detail += "｜草稿" if row["status"] == "draft" else "｜已确认"
-        lines.append(f"  {row['productCode']}｜{row['warehouse']}｜{row['plannedQuantity']} 件{detail}")
+        lines.append(f"  {_show(row['productCode'])}｜{_show(row['warehouse'])}｜{row['plannedQuantity']} 件{detail}")
     if common:
         lines.append("每条相同：" + "；".join(f"{_LABELS.get(key, key)} {_show(rows[0].get(key))}" for key in common))
     if mixed:
@@ -640,18 +659,18 @@ def _workflow(action: str, payload: dict[str, Any], data: dict[str, Any], princi
     elif action in {"update_work_plan", "add_task_comment", "add_task_reminder"}:
         task_id = _text(payload, "taskId", 128)
         item = _item(_read(principal, base(), "/api/workflow/tasks", urlencode({"id": task_id})))
-        lines.append(f"对象：工作计划「{_name(item)}」（{task_id}）")
+        lines.append(f"对象：工作计划「{_show(_name(item))}」（{_show(task_id)}）")
     elif action == "update_operation_record":
         record_id = _text(payload, "recordId", 128)
         item = _item(_read(principal, base(), f"/api/workflow/operations-records/{quote(record_id, safe='')}"))
-        lines.append(f"对象：运营记录「{_name(item)}」（{record_id}）")
+        lines.append(f"对象：运营记录「{_show(_name(item))}」（{_show(record_id)}）")
     elif action in {"update_launch_project", "update_launch_stage"}:
         try:
             project_id = str(uuid.UUID(_text(payload, "projectId", 64)))
         except ValueError as error:
             raise _bad("projectId 必须是项目 UUID") from error
         item = _item(_read(principal, base(), f"/api/workflow/launch-projects/{project_id}"))
-        lines.append(f"对象：上新项目「{_name(item)}」（{project_id}）")
+        lines.append(f"对象：上新项目「{_show(_name(item))}」（{_show(project_id)}）")
         if action == "update_launch_stage":
             stage = str(payload.get("stageKey") or "")
             if stage not in _STAGES:
@@ -699,13 +718,13 @@ def _auxiliary(action: str, payload: dict[str, Any], data: dict[str, Any], princ
         except ValueError as error:
             raise _bad("lineId 必须是产品线 UUID") from error
         item = _listed(_read(principal, base(), "/api/workflow/new-product-lines"), line_id)
-        lines.append(f"对象：产品线「{_name(item)}」（{line_id}）")
+        lines.append(f"对象：产品线「{_show(_name(item))}」（{_show(line_id)}）")
         if "productImageUrl" in data and item.get("productImageFileName"):
             lines.append(f"同时清掉已上传的产品图：{_show(item['productImageFileName'])}")
     elif action == "update_work_template":
         template_id = _text(payload, "templateId", 128)
         item = _listed(_read(principal, base(), "/api/workflow/templates", "includeInactive=true"), template_id)
-        lines.append(f"对象：工作模板「{_name(item)}」（{template_id}）")
+        lines.append(f"对象：工作模板「{_show(_name(item))}」（{_show(template_id)}）")
     merged: list[str] = []
     hidden: tuple[str, ...] = ()
     if action == "update_cs_auto_analysis_settings":
