@@ -105,7 +105,7 @@ def closed_block(issue, age: int) -> list[str]:
     if issue.kind == "stock_out":
         subject += f" {issue.object_key} {short_name(issue.object_name)}"
     if issue.status == "out_of_scope":
-        return [f"{subject}：已移出监控清单，不再判断。"]
+        return [f"{subject}：{issue.close_reason}。"]
     reason = f"{issue.close_reason}，" if issue.close_reason else ""
     return [f"{subject}已恢复，结案。{reason}从发现到结案 {age} 天。"]
 

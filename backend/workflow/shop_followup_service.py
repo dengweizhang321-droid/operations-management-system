@@ -127,6 +127,8 @@ def _recheck_stock(issue, product: dict, previous: dict | None, data_date: date,
     issue.last_checked_date, issue.next_check_date = check_date, check_date + timedelta(days=1)
     if verdict == "removed":
         _close(issue, "out_of_scope", "已移出监控清单，不再判断", check_date)
+    elif verdict == "manual_healthy":
+        _close(issue, "out_of_scope", "清单里人工标为库存健康，不再判断", check_date)
     elif verdict != "unknown":
         newer = data_date > issue.last_data_date
         before = issue.evidence.get("verdict")

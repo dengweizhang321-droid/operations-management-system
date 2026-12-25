@@ -80,6 +80,9 @@ def _stock_row(stock: dict, calendar_day: bool) -> tuple[str, dict]:
         found.append(rules.unknown_text(unknown))
     if counts["planned"]:
         found.append(f"另有 {counts['planned']} 个已有备货计划，不提醒")
+    healthy = rules.codes_with(stock, "manual_healthy")
+    if healthy:
+        found.append(f"另有 {len(healthy)} 个人工标为健康，不判断：{'、'.join(healthy)}")
     if not problem:
         found.insert(0, "能判断的里面没有要处理的" if unknown else "清单内没有要处理的")
     if calendar_day and not problem:

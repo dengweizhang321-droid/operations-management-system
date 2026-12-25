@@ -145,7 +145,10 @@ def has_open_plan(item: dict) -> bool:
 
 
 def stock_verdict(item: dict) -> str:
-    """no_stock / urgent / planned（紧急但已有在办计划）/ normal / unknown."""
+    """no_stock / urgent / planned（紧急但已有在办计划）/ normal / unknown / manual_healthy."""
+    # 人工设为“库存健康”表示不再备货（库存总览同样不给补货建议），可用为 0 也不报。
+    if item.get("riskOverride") == "healthy":
+        return "manual_healthy"
     available = item.get("availableQuantity")
     if available is None:
         return "unknown"
@@ -161,8 +164,12 @@ def stock_verdict(item: dict) -> str:
     return "normal"
 
 
+def codes_with(stock: dict, verdict: str) -> list[str]:
+    return sorted(code for code, product in (stock.get("products") or {}).items() if product["verdict"] == verdict)
+
+
 def unknown_codes(stock: dict) -> list[str]:
-    return sorted(code for code, product in (stock.get("products") or {}).items() if product["verdict"] == "unknown")
+    return codes_with(stock, "unknown")
 
 
 def unknown_text(codes: list[str]) -> str:
@@ -219,8 +226,9 @@ def stock_window(facts: dict, check_date: date, data_date: date, tracked: set[st
             "amount30Cents": sum(sku["amount30Cents"] for sku in skus),
             "skuIds": [sku["skuId"] for sku in skus][:10],
         }
-    # 判断不了的货品不算覆盖到了。
-    judged = {code for code in set(sold) & set(watched) if products[code]["verdict"] != "unknown"}
+    # 判断不了的和人工标健康不判断的，都不算覆盖到了。
+    judged = {code for code in set(sold) & set(watched)
+              if products[code]["verdict"] not in ("unknown", "manual_healthy")}
     matched_skus = [sku for code in judged for sku in sold[code]]
     matched = sum(sku["amount30Cents"] for sku in matched_skus)
     return {

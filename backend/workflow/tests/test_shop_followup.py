@@ -377,6 +377,20 @@ class FlowTests(TestCase):
         self.assertEqual(rules.stock_verdict(
             {"availableQuantity": 3, "autoRisk": "unknown", "leadDays": 90, "outbound30dQuantity": 0}), "normal")
 
+    def test_manually_healthy_items_are_not_judged_and_close_as_out_of_scope(self):
+        start = date(2026, 8, 20)
+        first = self.stock_check(start, availableQuantity=0, riskOverride="healthy")
+        self.assertEqual((first["noticeCount"], ShopFollowupIssue.objects.count()), (0, 0))
+        row = service.overview(STORE, "open", 1, 20)["today"]["rows"][2]
+        self.assertIn("另有 1 个人工标为健康，不判断：A", row["text"])
+
+        self.stock_check(start + timedelta(days=1), availableQuantity=0)
+        closed = self.stock_check(start + timedelta(days=2), availableQuantity=0, riskOverride="healthy")
+        issue = ShopFollowupIssue.objects.get()
+        self.assertEqual((issue.status, issue.close_reason), ("out_of_scope", "清单里人工标为库存健康，不再判断"))
+        self.assertIn("清单里人工标为库存健康，不再判断。", closed["text"])
+        self.assertNotIn("已恢复", closed["text"])
+
     def test_missing_data_is_only_announced_by_the_evening_run(self):
         start = date(2026, 8, 20)
         _run, noon = self.run_check(start, stock_date=start - timedelta(days=1))
