@@ -264,7 +264,7 @@ def build_causes(kind: str, facts: dict, data_date: date, top_count: int, earlie
     else:
         causes.append(_cause("visitors", "访客", trend=trend(visitors, visitors_before), current=count_text(visitors),
                              previous=count_text(visitors_before), change=change_text(visitors, visitors_before),
-                             note="按天相加"))
+                             note="按天相加") | {"raw": {"current": visitors, "previous": visitors_before}})
 
     buyers, buyers_before = total(near, "buyers"), total(prior, "buyers")
     amount, amount_before = total(near, "amountCents"), total(prior, "amountCents")
@@ -276,7 +276,10 @@ def build_causes(kind: str, facts: dict, data_date: date, top_count: int, earlie
         if buyers and buyers_before:
             price = f"客单价 {money(amount // buyers)}，前 7 天 {money(amount_before // buyers_before)}"
         causes.append(_cause("conversion", "转化率", trend=trend(rate, rate_before), current=f"{rate * 100:.2f}%",
-                             previous=f"{rate_before * 100:.2f}%", change=change_text(rate, rate_before), note=price))
+                             previous=f"{rate_before * 100:.2f}%", change=change_text(rate, rate_before), note=price)
+                      | {"raw": {"buyers": buyers, "previousBuyers": buyers_before, "visitors": visitors,
+                                 "previousVisitors": visitors_before, "amountCents": amount,
+                                 "previousAmountCents": amount_before}})
 
     spend = {row["date"]: row for row in netshop.get("promotion") or []}
     now_spend, before_spend = total(near, "spendCents", spend), total(prior, "spendCents", spend)
@@ -284,7 +287,8 @@ def build_causes(kind: str, facts: dict, data_date: date, top_count: int, earlie
         causes.append(_cause("promotion", "推广花费", "missing", note="14 天没到齐，没比"))
     else:
         causes.append(_cause("promotion", "推广花费", trend=trend(now_spend, before_spend), current=money(now_spend),
-                             previous=money(before_spend), change=change_text(now_spend, before_spend)))
+                             previous=money(before_spend), change=change_text(now_spend, before_spend))
+                      | {"raw": {"currentCents": now_spend, "previousCents": before_spend}})
 
     skus = netshop.get("skus") or []
     watched = {item["productCode"]: item for item in (inventory or {}).get("items") or []}
@@ -293,7 +297,7 @@ def build_causes(kind: str, facts: dict, data_date: date, top_count: int, earlie
     if not skus:
         causes.append(_cause("products", "少卖最多", "missing", note="商品数据没到"))
     else:
-        lines = []
+        lines, raw = [], []
         for sku in fallen:
             item = watched.get((sku.get("merchantCode") or "").strip())
             parts = [f"{short_name(sku.get('productName') or sku['skuId'])} 少 "
@@ -316,8 +320,12 @@ def build_causes(kind: str, facts: dict, data_date: date, top_count: int, earlie
             else:
                 parts.append(f"广东仓可用 {item.get('availableQuantity')}")
             lines.append("，".join(parts))
+            raw.append({"skuId": sku["skuId"], "currentCents": sku["amountCurrentCents"],
+                        "previousCents": sku["amountPreviousCents"], "priceCents": price, "earlierPriceCents": before,
+                        "availableQuantity": item.get("availableQuantity") if item else None})
         causes.append(_cause("products", "少卖最多", trend="down" if fallen else "flat", lines=lines,
-                             note="" if fallen else f"近 30 天成交前 {min(top_count, len(skus))} 个商品没有下降的"))
+                             note="" if fallen else f"近 30 天成交前 {min(top_count, len(skus))} 个商品没有下降的")
+                      | {"raw": {"items": raw}})
 
     causes.append(_cause("competitor", "竞品", "unavailable", note="还没配置竞品对标组，查不了"))
 
@@ -330,7 +338,8 @@ def build_causes(kind: str, facts: dict, data_date: date, top_count: int, earlie
                             for item in sales.get(key) or []) or "无数据"
 
         causes.append(_cause("orders", "大单", lines=[f"今年最大：{orders('topOrders')}",
-                                                     f"去年最大：{orders('topOrdersPreviousYear')}"]))
+                                                     f"去年最大：{orders('topOrdersPreviousYear')}"])
+                      | {"raw": {key: sales.get(key) or [] for key in ("topOrders", "topOrdersPreviousYear")}})
     return causes
 
 

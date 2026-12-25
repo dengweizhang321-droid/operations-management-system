@@ -8,15 +8,18 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from datetime import date, datetime, timedelta
 
-from django.db import connection
+from django.db import connection, transaction
 from django.db.models import Count, Q
 from django.utils import timezone
 
 from . import shop_followup_config, shop_followup_rules as rules, shop_followup_text as text
 from .errors import WorkflowApiError
 from .models import ShopFollowupCheck, ShopFollowupIssue, ShopFollowupNotice
+
+logger = logging.getLogger(__name__)
 
 SHANGHAI = rules.SHANGHAI
 KIND_LABELS = {"sales_mom": "环比", "sales_yoy": "同比", "stock_out": "缺货"}
@@ -444,15 +447,23 @@ def check(run_id: str, scheduled: datetime, deliveries: list, sources: dict) -> 
     messages, stores, narration, fallback = [], [], None, ""
     budget = MESSAGE_BUDGET // max(1, len(config["shops"]))
     count = 0
+    failures = []
     for shop in config["shops"]:
         facts = sources.get(shop["storeKey"]) or {"netshop": None, "sales": None, "inventory": None}
-        result, met = _evaluate_shop(shop, facts, config, check_date)
+        try:
+            with transaction.atomic():  # 一家店出错只回退这家。
+                result, met = _evaluate_shop(shop, facts, config, check_date)
+                candidates = _candidates(shop, result, met, config, check_date, final)
+                message, chosen = _render(shop, result, candidates, scheduled, budget) if candidates else ("", [])
+        except Exception as error:
+            logger.exception("shop followup evaluation failed: %s", shop["storeKey"])
+            failures.append(error)
+            stores.append({"storeKey": shop["storeKey"], "complete": False, "failed": True})
+            continue
         stores.append({"storeKey": shop["storeKey"],
                        "complete": all(result[kind].get("state") != "missing" for kind in KIND_LABELS)})
-        candidates = _candidates(shop, result, met, config, check_date, final)
         if not candidates:
             continue
-        message, chosen = _render(shop, result, candidates, scheduled, budget)
         shop_narration, shop_fallback = _narration(chosen)
         if text.SUMMARY_SLOT in message:
             if fallback:  # 一条消息只放一段小结。
@@ -465,6 +476,8 @@ def check(run_id: str, scheduled: datetime, deliveries: list, sources: dict) -> 
                 store_key=shop["storeKey"], purpose=item["purpose"], check_date=check_date)
         count += len(chosen)
         messages.append(message)
+    if failures and len(failures) == len(config["shops"]):
+        raise failures[0]
     return {"noticeCount": count, "text": "\n\n".join(messages), "fallbackSummary": fallback,
             "narration": narration, "stores": stores}
 
