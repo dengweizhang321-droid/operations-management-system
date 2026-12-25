@@ -10,6 +10,7 @@ import {
   decideLocalDirectAccess,
   isLoopbackRequestHost,
 } from "@/lib/auth/local-direct-access";
+import { isPageId, type PageId } from "@/lib/auth/page-catalog";
 
 export const BOOTSTRAP_ADMIN_EMAIL = "dengweizhang321@gmail.com";
 
@@ -27,6 +28,8 @@ export type AppDataScope = {
   warehouses: string[];
   channels: string[];
   platforms: string[];
+  /** Present only on store-bound accounts, whose three other lists are empty. */
+  stores?: string[];
 } | null;
 
 export type AppPrincipal = {
@@ -34,6 +37,17 @@ export type AppPrincipal = {
   displayName: string;
   role: AppRole;
   scope: AppDataScope;
+  /** Set only on store-bound accounts; every other account is not limited by them. */
+  pages?: PageId[];
+  canViewCost?: boolean;
+};
+
+export type AppPrincipalRequirement = {
+  /**
+   * How a route opens itself to store-bound accounts. A route that sets it must
+   * also limit what it reads to the account's stores; without it they get 403.
+   */
+  storeScoped?: { page: PageId };
 };
 
 export class AuthorizationError extends Error {
@@ -54,6 +68,7 @@ export class AuthorizationError extends Error {
 
 export async function requireAppPrincipal(
   allowedRoles: readonly AppRole[] = appRoles,
+  requirement: AppPrincipalRequirement = {},
 ): Promise<AppPrincipal> {
   const viteEnvironment = (
     import.meta as ImportMeta & {
@@ -119,7 +134,7 @@ export async function requireAppPrincipal(
     role: "viewer",
     scope: null,
   };
-  let row: { email: string; displayName: string; role: string; status: string; scope: AppDataScope };
+  let row: ResolvedUser;
   try {
     const result = await createDjangoAccessControlService().request<{ user?: unknown }>(
       edgeIdentity,
@@ -150,12 +165,27 @@ export async function requireAppPrincipal(
     );
   }
 
-  return {
+  const principal: AppPrincipal = {
     email: row.email,
     displayName: row.displayName,
     role: row.role,
     scope: row.scope,
   };
+  if (!row.scope?.stores) return principal;
+
+  const page = requirement.storeScoped?.page;
+  if (row.role !== "viewer" || !page || !row.pages.includes(page)) {
+    throw new AuthorizationError(403, "access_denied", "当前账号只能访问已开放的本店页面");
+  }
+  // Loaded only for store accounts, so a registry problem cannot affect anyone else.
+  const { resolvePrincipalStores, StoreScopeError } = await import("@/lib/auth/store-scope");
+  try {
+    resolvePrincipalStores(row.scope.stores);
+  } catch (error) {
+    if (error instanceof StoreScopeError) throw new AuthorizationError(403, "access_denied", error.message);
+    throw new AuthorizationError(503, "service_unavailable", "店铺名单暂时不可用，请稍后重试");
+  }
+  return { ...principal, pages: row.pages, canViewCost: row.canViewCost };
 }
 
 /**
@@ -187,10 +217,17 @@ function isAppRole(value: string): value is AppRole {
   return appRoles.includes(value as AppRole);
 }
 
-function parseResolvedUser(
-  value: unknown,
-  expectedEmail: string,
-): { email: string; displayName: string; role: string; status: string; scope: AppDataScope } {
+type ResolvedUser = {
+  email: string;
+  displayName: string;
+  role: string;
+  status: string;
+  scope: AppDataScope;
+  pages: PageId[];
+  canViewCost: boolean;
+};
+
+function parseResolvedUser(value: unknown, expectedEmail: string): ResolvedUser {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     throw new Error("invalid access-control principal response");
   }
@@ -205,6 +242,9 @@ function parseResolvedUser(
     role: row.role,
     status: row.status,
     scope: parseScope(row.scope),
+    // Missing grants mean none.
+    pages: Array.isArray(row.pages) ? row.pages.filter(isPageId) : [],
+    canViewCost: row.canViewCost === true,
   };
 }
 
@@ -214,15 +254,22 @@ function parseScope(value: unknown): AppDataScope {
     throw new Error("invalid access-control scope response");
   }
   const record = value as Record<string, unknown>;
-  if (Object.keys(record).length !== 3
+  const storeBound = "stores" in record;
+  if (Object.keys(record).length !== (storeBound ? 4 : 3)
     || !("warehouses" in record) || !("channels" in record) || !("platforms" in record)) {
     throw new Error("invalid access-control scope response");
   }
-  return {
+  const dimensions = {
     warehouses: strictStringArray(record.warehouses),
     channels: strictStringArray(record.channels),
     platforms: strictStringArray(record.platforms),
   };
+  if (!storeBound) return dimensions;
+  const stores = strictStringArray(record.stores);
+  if (stores.length === 0 || Object.values(dimensions).some((items) => items.length > 0)) {
+    throw new Error("invalid access-control scope response");
+  }
+  return { ...dimensions, stores };
 }
 
 function strictStringArray(value: unknown): string[] {

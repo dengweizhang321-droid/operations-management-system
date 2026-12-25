@@ -435,6 +435,7 @@ function hex(bytes: ArrayBuffer): string {
 }
 
 function canonicalPrincipal(principal: AppPrincipal): string {
+  const stores = principal.scope?.stores;
   return JSON.stringify({
     email: principal.email,
     displayName: principal.displayName,
@@ -445,7 +446,10 @@ function canonicalPrincipal(principal: AppPrincipal): string {
           warehouses: principal.scope.warehouses,
           channels: principal.scope.channels,
           platforms: principal.scope.platforms,
+          ...(stores ? { stores } : {}),
         },
+    // Dropping these would turn a store account into one with no grants downstream.
+    ...(stores ? { pages: principal.pages ?? [], canViewCost: principal.canViewCost === true } : {}),
   });
 }
 
