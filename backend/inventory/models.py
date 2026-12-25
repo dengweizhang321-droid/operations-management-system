@@ -7,6 +7,7 @@ from django.utils import timezone
 
 from .jd_logistics_models import (JdLogisticsDepartment, JdLogisticsScope, JdLogisticsBatch, JdLogisticsFact, JdLogisticsProductMapping, JdLogisticsTransferManual, JdLogisticsAudit, JdLogisticsDelivery)
 from .tmall_warehouse_models import (TmallWarehouseScope, TmallWarehouseBatch, TmallWarehouseFact, TmallWarehouseAudit)
+from .arrival_models import (ReplenishmentArrivalSegment, ReplenishmentPlanArrival, ReplenishmentArrivalAdjustment)
 
 
 class GuangdongMonitorItem(models.Model):
@@ -143,6 +144,8 @@ class InventoryStockLine(models.Model):
     inventory_age_days = models.IntegerField(null=True, blank=True)
     sales_7d_quantity = models.BigIntegerField(null=True, blank=True)
     sales_30d_quantity = models.BigIntegerField(null=True, blank=True)
+    # 吉客云“入库申请”，只做参考显示，不并入在途、不参与任何计算。
+    inbound_request_quantity = models.BigIntegerField(null=True, blank=True)
     migration_generation = models.CharField(max_length=64, default="", db_index=True)
 
     class Meta:

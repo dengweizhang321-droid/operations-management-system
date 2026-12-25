@@ -592,6 +592,18 @@ REQUIRED_INVENTORY_COLUMNS = {
         "hold_reason", "note", "active", "created_by", "created_at",
         "released_at", "relock_exempt",
     },
+    "inventory_arrival_segments": {
+        "id", "warehouse", "product_code", "start_date", "end_date", "start_quantity",
+        "end_quantity", "outbound_quantity", "quantity", "unallocated_quantity",
+        "outbound_complete", "computed_at",
+    },
+    "inventory_plan_arrivals": {
+        "id", "plan_id", "source", "source_ref", "from_date", "to_date", "quantity", "computed_at",
+    },
+    "inventory_arrival_adjustments": {
+        "id", "plan_id", "kind", "quantity", "previous_quantity", "planned_quantity",
+        "as_of_date", "note", "actor_email", "active", "created_at", "superseded_at",
+    },
 }
 REQUIRED_INVENTORY_WRITER_COLUMNS = {
     "inventory_tmall_warehouse_audits": {"id", "owner", "batch_id", "actor", "status", "result", "created_at"},
@@ -682,12 +694,16 @@ INVENTORY_WRITER_TABLE_PRIVILEGES = {
     "inventory_replenishment_group_deliveries": ("SELECT", "INSERT", "UPDATE"),
     "inventory_operating_settings": ("SELECT", "UPDATE"),
     "inventory_bulk_holds": ("SELECT", "INSERT", "UPDATE"),
+    "inventory_arrival_segments": ("SELECT", "INSERT", "UPDATE", "DELETE"),
+    "inventory_plan_arrivals": ("SELECT", "INSERT", "DELETE"),
+    "inventory_arrival_adjustments": ("SELECT", "INSERT", "UPDATE"),
 }
 INVENTORY_WRITER_AUTO_ID_TABLES = (
     "inventory_tmall_warehouse_facts",
     "inventory_stock_lines", "inventory_age_lines", "inventory_import_fingerprints",
     "inventory_raw_upload_chunks",
     "inventory_bulk_holds",
+    "inventory_arrival_segments", "inventory_plan_arrivals",
 )
 REQUIRED_WORKFLOW_COLUMNS = {
     "workflow_data_revisions": {"domain", "revision", "source_digest"},
