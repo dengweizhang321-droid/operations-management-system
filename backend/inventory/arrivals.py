@@ -123,16 +123,20 @@ def _rule_plan(
 ) -> rules.Plan:
     manual, closed_through = _rule_override(override), None
     closed_received = closed_recognized = 0
+    uncounted_until = None
     if override is not None and override.kind == "close":
         closed_through = override.through_date
         closed_received = int(override.received_quantity or 0)
         closed_recognized = int(override.recognized_quantity or 0)
         if override.manual_quantity is not None:
             manual = rules.Override("set", int(override.manual_quantity), override.manual_through_date)
+    if plan.status == "completed" and closed_through is None:
+        # 完成时间没有单独记，用最后修改时间当上限。
+        uncounted_until = plan.updated_at.astimezone(rules.SHANGHAI).date()
     return rules.Plan(
         plan.id, plan.status, effective_order_date(plan), plan.created_at,
         max(0, int(plan.planned_quantity)), manual, baseline.grace_until,
-        closed_received, closed_recognized, closed_through,
+        closed_received, closed_recognized, closed_through, uncounted_until,
     )
 
 

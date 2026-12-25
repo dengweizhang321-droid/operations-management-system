@@ -128,6 +128,29 @@ class ArrivalRulesTests(SimpleTestCase):
         self.assertEqual(sum(a.quantity for a in allocations), 5)
         self.assertEqual(sum(left), 9)
 
+    def test_confirming_one_plan_as_nothing_does_not_swap_the_others(self):
+        stamp = timezone.now()
+        days = usable(0, 1)
+        segments = rules.build_segments(days, day(0), {"b1": 3}, {}, day(9))
+
+        def run(override):
+            plans = [rules.Plan(name, "confirmed", day(0), stamp + timedelta(seconds=index), size,
+                                override if name == "c" else None)
+                     for index, (name, size) in enumerate((("a", 4), ("b", 3), ("c", 3)))]
+            allocations, _left = rules.allocate(plans, segments, days)
+            return [(item.plan_id, item.quantity) for item in allocations]
+
+        self.assertEqual(run(None), [("a", 3)])
+        self.assertEqual(run(rules.Override("set", 0, day(0))), [("a", 3)])
+
+    def test_stock_that_drops_and_comes_back_is_marked_as_a_guess(self):
+        days = usable(0, 1, 2)
+        plan = rules.Plan("a", "confirmed", day(0), timezone.now(), 10)
+        for stock, expected in (({"b0": 100, "b1": 90, "b2": 100}, True), ({"b0": 100, "b1": 90, "b2": 190}, False)):
+            segments = rules.build_segments(days, day(0), stock, {}, day(9))
+            allocations, _left = rules.allocate([plan], segments, days)
+            self.assertEqual([item.uncertain for item in allocations], [expected])
+
     def test_quantity_match_tolerance(self):
         self.assertEqual([rules.match_tolerance(value) for value in (1, 19, 20, 99, 100, 350, 500)],
                          [0, 0, 1, 1, 2, 7, 10])

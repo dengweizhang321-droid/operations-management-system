@@ -15,6 +15,8 @@ EXPORT_HOUR_LIMIT = 6  # 只有当天 00:00（含）到 06:00（不含）导出�
 ROW_RATIO_PERCENT = 80  # 广东仓行数少于前一份可用快照的这个比例，视为可能残缺
 MATCH_FROM = 20  # 未到数达到这个件数才允许“几乎相等”
 MATCH_PERCENT = 2
+REBOUND_DAYS = 7  # 这些天内有过对不上的减少、数量又接近时，增加的部分可能不是到货
+REBOUND_PERCENT = 20
 
 
 @dataclass(frozen=True)
@@ -42,6 +44,7 @@ class Segment:
     raw: int
     received: int
     status: str  # ok / waiting_sales
+    rebound: bool = False  # 像是之前减掉的又回来了（盘点、借出归还），分出去的要标推算
 
 
 @dataclass(frozen=True)
@@ -63,6 +66,7 @@ class Plan:
     closed_received: int = 0  # 结束时记下的已到数：最多拿这么多
     closed_recognized: int = 0  # 结束时库存里认到的件数：没拿够就先拿
     closed_through: date | None = None  # 已完成、已取消的：结束时算到哪天
+    uncounted_until: date | None = None  # 没核算过就完成的：完成那天。在此之前到的货可能是它的
 
 
 @dataclass(frozen=True)
@@ -128,9 +132,15 @@ def build_segments(
         )
         raw = closing - opening + outbound
         waiting = sales_as_of is None or second.day - timedelta(days=1) > sales_as_of
+        received = 0 if waiting else max(0, raw)
+        rebound = received > 0 and any(
+            earlier.status == "ok" and earlier.raw < 0 and (second.day - earlier.end).days <= REBOUND_DAYS
+            and abs(received + earlier.raw) <= max(2, -earlier.raw * REBOUND_PERCENT // 100)
+            for earlier in segments
+        )
         segments.append(Segment(
             first.day, second.day, first.batch_id, second.batch_id, opening, closing, outbound, raw,
-            0 if waiting else max(0, raw), "waiting_sales" if waiting else "ok",
+            received, "waiting_sales" if waiting else "ok", rebound,
         ))
     return segments
 
@@ -139,15 +149,19 @@ def match_tolerance(outstanding: int) -> int:
     return 0 if outstanding < MATCH_FROM else max(1, outstanding * MATCH_PERCENT // 100)
 
 
+def _still_open(plan: Plan, segment: Segment) -> bool:
+    """已完成、已取消的计划只参与结束时算过的那些段（段初不晚于截止日）。"""
+    return plan.status == "confirmed" or (
+        plan.closed_through is not None and segment.start <= plan.closed_through)
+
+
 def _capacity(plan: Plan, segment: Segment, manual: int, estimated: int) -> tuple[int, int]:
     """这条计划在这一段最多还能拿几件：（算进人工数的，算系统分的）。
 
     已完成、已取消的计划在结束时算过的那些段里照原样参与，这样别的计划分到的一件不变；
     之后认到的货不再给它。
     """
-    if plan.status != "confirmed" and (
-        plan.closed_through is None or segment.start > plan.closed_through
-    ):
+    if not _still_open(plan, segment):
         return 0, 0
     outstanding = plan.planned - manual - estimated
     override = plan.override
@@ -192,6 +206,12 @@ def _allocate_once(
                 waiting.append((plan, confirmed, extra))
         # 不止一条在等、货又不够分：分给谁都是推断。
         uncertain = len(waiting) > 1 and left < sum(confirmed + extra for _plan, confirmed, extra in waiting)
+        # 库存先减后增，或者有没核算过就完成的计划（货可能是它的）时，分给谁也都不能当确定的。
+        uncertain = uncertain or segment.rebound or any(
+            plan.uncounted_until is not None and segment.start <= plan.uncounted_until
+            and (starts[plan.id] is None or segment.start >= starts[plan.id])
+            for plan in plans
+        )
 
         def give(plan: Plan, confirmed: int, extra: int, basis: str) -> int:
             nonlocal left
@@ -223,13 +243,24 @@ def _allocate_once(
                     rest.append((plan, 0, extra))
             else:
                 rest.append((plan, confirmed, extra))
-        matches = [item for item in rest if abs(left - item[1] - item[2]) <= match_tolerance(item[1] + item[2])]
+        # “对得上”按订货数减已分到的数判断，不受人工数影响：否则把一条确认成 0，
+        # 原来两条都对得上、按下单先后给的货会换给另一条。
+        outstanding = {
+            plan.id: plan.planned - manual[plan.id] - estimated[plan.id]
+            for plan in plans
+            if starts[plan.id] is not None and segment.start >= starts[plan.id] and _still_open(plan, segment)
+        }
+        close = [
+            plan_id for plan_id, value in outstanding.items()
+            if value > 0 and abs(left - value) <= match_tolerance(value)
+        ]
+        matches = [item for item in rest if close == [item[0].id]]
         served: set[str] = set()
         if left > 0 and len(matches) == 1:
             plan, confirmed, extra = matches[0]
             served.add(plan.id)
             # 对得上的那条一件没拿（已结束、数量拿满）时，照常往下分。
-            if give(plan, confirmed, extra, "matched") and left <= match_tolerance(confirmed + extra):
+            if give(plan, confirmed, extra, "matched") and left <= match_tolerance(outstanding[plan.id]):
                 left_by_segment[index] = left
                 continue
         for overdue in (False, True):
