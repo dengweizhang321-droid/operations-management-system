@@ -239,7 +239,7 @@ export default function ShopFollowupView({ currentUser }: { currentUser: Current
                                   onClick={() => void act(issue, "feedback", { value })}>{value === "useful" ? "有用" : "没用"}</button>
                               ))}
                               {view === "open" && (issue.ignored
-                                ? <button type="button" className="row-action" disabled={busy === issue.id} onClick={() => void act(issue, "resume", {}, "已恢复跟进，不会补发首次通知。")}>恢复跟进</button>
+                                ? <button type="button" className="row-action" disabled={busy === issue.id} onClick={() => void act(issue, "resume", {}, "已恢复跟进。")}>恢复跟进</button>
                                 : <button type="button" className="row-action" disabled={busy === issue.id} onClick={() => { setReason(""); setReasonError(""); setIgnoring(issue); }}>忽略</button>)}
                               {issue.markNote && <small>{issue.markNote}</small>}
                             </td>
