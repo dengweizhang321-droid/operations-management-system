@@ -54,6 +54,8 @@ def _sales_row(kind: str, result: dict, has_open: bool) -> tuple[str, dict]:
     skipped = result.get("skipped") or []
     # 日期表只挡新问题；已经在跟的问题照常显示有没有问题。
     if skipped and not has_open:
+        if rules.LIST_ONLY in skipped:
+            return f"{line}。{rules.LIST_ONLY}，不开新问题", _tag("只列数字", "pending")
         label = "春节前后（只列数字）" if any("春节" in name for name in skipped) else "大促回落期（只列数字）"
         return f"{line}。{'、'.join(skipped)}，只列数字，不开新问题", _tag(label, "pending")
     return line, _tag("有问题", "danger") if result.get("met") else _tag("正常", "success")
@@ -90,6 +92,9 @@ def _stock_row(stock: dict, calendar_day: bool) -> tuple[str, dict]:
         found.append("缺货不受日期表影响")
     tag = (_tag("有问题", "danger") if problem else
            _tag("部分判断不了", "neutral") if unknown else _tag("正常", "success"))
+    if stock.get("listOnly"):
+        found.append(f"{rules.LIST_ONLY}，不开新问题")
+        tag = _tag("只列数字", "pending")
     return f"{line}。{'；'.join(found)}", tag
 
 
@@ -100,7 +105,8 @@ def today_view(run_date: date, data_date: date, checked_at: datetime, result: di
         line, tag = _sales_row(kind, result.get(kind) or {}, kind in open_kinds)
         rows.append({"label": COMPARE[kind], "text": line, "tag": tag})
     stock = result.get("stock_out") or {}
-    calendar_day = any((result.get(kind) or {}).get("skipped") for kind in rules.SALES_KINDS)
+    calendar_day = any(set((result.get(kind) or {}).get("skipped") or []) - {rules.LIST_ONLY}
+                       for kind in rules.SALES_KINDS)
     line, tag = _stock_row(stock, calendar_day)
     rows.append({"label": "缺货", "text": line, "tag": tag})
 

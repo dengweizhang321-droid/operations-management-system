@@ -16,6 +16,7 @@ from .shop_followup_config import same_day_last_year
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 SALES_KINDS = ("sales_mom", "sales_yoy")
 CATCH_UP_DAYS = 7
+LIST_ONLY = "这家店这一项只列数字"
 
 
 def _parse_time(value: object) -> datetime | None:

@@ -43,6 +43,17 @@ def dip(day: date) -> int:
     return 700_000 if date(2026, 8, 13) <= day <= date(2026, 8, 19) else 1_000_000
 
 
+REAL_LOAD = shop_followup_config.load
+
+
+def only(*keys: str):
+    """让配置里只剩这几家店（顺序照配置）。"""
+    def load():
+        config = REAL_LOAD()
+        return {**config, "shops": [shop for shop in config["shops"] if shop["storeKey"] in keys]}
+    return patch("workflow.shop_followup_config.load", load)
+
+
 def make_facts(check_date: date, jd=flat, erp=flat, erp_previous=flat, available=50, stock_date=None) -> dict:
     data_date = check_date - timedelta(days=1)
 
@@ -110,6 +121,23 @@ class RuleTests(SimpleTestCase):
         result = rules.window("sales_yoy", data, date(2028, 2, 29), 20)
         self.assertEqual((result["state"], result["previousStart"], result["previousEnd"], result["met"]),
                          ("done", "2027-02-22", "2027-02-28", True))
+
+    def test_four_shops_resolve_with_distinct_names(self):
+        shops = shop_followup_config.load()["shops"]
+        self.assertEqual([shop["storeKey"] for shop in shops],
+                         [STORE, "jd-chudian-weizhang", "jd-yiyong-director", "jd-cuizhiwang-dengweizhang"])
+        self.assertEqual(len({shop["shopName"] for shop in shops}), 4)
+        self.assertEqual(len({(shop["erpShopName"], shop["erpChannel"]) for shop in shops}), 4)
+        self.assertEqual([shop["hasPromotion"] for shop in shops], [True, False, True, False])
+        self.assertEqual([shop["listOnly"] for shop in shops], [[], [], [], ["sales_mom"]])
+
+    def test_new_year_fallback_blocks_only_the_week_on_week_comparison(self):
+        calendar = shop_followup_config.load()["calendar"]
+        for day, blocked in ((date(2026, 12, 31), False), (date(2027, 1, 1), True), (date(2027, 1, 7), True),
+                             (date(2027, 1, 8), False)):
+            skips = shop_followup_config.calendar_skips(calendar, day)
+            self.assertEqual("元旦回落期" in skips["mom"], blocked, day)
+            self.assertNotIn("元旦回落期", skips["yoy"])
 
     def test_calendar(self):
         calendar = shop_followup_config.load()["calendar"]
@@ -182,6 +210,9 @@ class RuleTests(SimpleTestCase):
 
 
 class FlowTests(TestCase):
+    def setUp(self):
+        self.enterContext(only(STORE))
+
     def run_check(self, day: date, hour=13, sent=True, late=False, **facts):
         run_id = f"run-{uuid4()}"
         scheduled = datetime(day.year, day.month, day.day, hour, tzinfo=service.SHANGHAI)
@@ -427,6 +458,18 @@ class FlowTests(TestCase):
         self.assertIn("清单里人工标为库存健康，不再判断。", closed["text"])
         self.assertNotIn("已恢复", closed["text"])
 
+    def test_list_only_shows_the_numbers_without_opening_an_issue(self):
+        def load():
+            config = REAL_LOAD()
+            return {**config, "shops": [{**config["shops"][0], "listOnly": ["sales_mom", "stock_out"]}]}
+
+        with patch("workflow.shop_followup_config.load", load):
+            _run, result = self.run_check(date(2026, 8, 20), jd=falling, available=0)
+            rows = service.overview(STORE, "open", 1, 20)["today"]["rows"]
+        self.assertEqual((result["noticeCount"], ShopFollowupIssue.objects.count()), (0, 0))
+        self.assertEqual([(row["tag"]["label"]) for row in rows], ["只列数字", "正常", "只列数字"])
+        self.assertIn("少 25%。这家店这一项只列数字，不开新问题", rows[0]["text"])
+
     def test_missing_data_is_only_announced_by_the_evening_run(self):
         start = date(2026, 8, 20)
         _run, noon = self.run_check(start, stock_date=start - timedelta(days=1))
@@ -513,6 +556,7 @@ class PageTextTests(SimpleTestCase):
 @patch.dict("os.environ", {"TERUISI_DJANGO_INTERNAL_SECRET": TEST_SECRET})
 class ApiTests(TestCase):
     def setUp(self):
+        self.enterContext(only(STORE))
         WorkflowOperationsWriteAuthority.objects.filter(id=1).update(status="postgres")
 
     def post(self, url, payload, request_id, role="admin"):

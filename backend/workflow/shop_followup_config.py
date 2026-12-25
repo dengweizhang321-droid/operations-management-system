@@ -10,6 +10,7 @@ from datetime import date, timedelta
 from pathlib import Path
 
 CONFIG_DIR = Path(__file__).resolve().parents[2] / "config"
+KINDS = {"sales_mom", "sales_yoy", "stock_out"}
 
 
 class FollowupConfigError(ValueError):
@@ -39,12 +40,18 @@ def load() -> dict:
             raise FollowupConfigError(f"店铺 {item.get('storeKey')} 不在 jd-store-accounts.json")
         if not item.get("erpShopName") or not item.get("erpChannel"):
             raise FollowupConfigError(f"店铺 {item.get('storeKey')} 缺少吉客云店名或渠道名")
+        list_only = item.get("listOnly") or []
+        if not isinstance(list_only, list) or set(list_only) - KINDS:
+            raise FollowupConfigError(f"店铺 {item.get('storeKey')} 的 listOnly 只能写 {'、'.join(sorted(KINDS))}")
         shops.append({
             "storeKey": item["storeKey"],
             "platform": account["platform"],
             "shopName": account["shopName"],
             "erpShopName": item["erpShopName"],
             "erpChannel": item["erpChannel"],
+            # 这些项目照常算、照常显示数字，只是不开新问题。
+            "listOnly": list(list_only),
+            "hasPromotion": account.get("promotionStatus") != "not_applicable",
         })
     return {"rules": config["rules"], "shops": shops, "calendar": config["calendar"]}
 

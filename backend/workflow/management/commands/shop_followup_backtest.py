@@ -18,7 +18,8 @@ def load_series(rows: list) -> dict:
             for row in rows}
 
 
-def replay(kind: str, data: dict, start: date, end: date, config: dict, use_calendar: bool) -> list[dict]:
+def replay(kind: str, data: dict, start: date, end: date, config: dict, use_calendar: bool,
+           list_only: bool = False) -> list[dict]:
     drop, recovery = config["rules"]["dropPercent"], config["rules"]["recoveryDays"]
     segments, current, last = [], None, None
     day = start
@@ -26,7 +27,7 @@ def replay(kind: str, data: dict, start: date, end: date, config: dict, use_cale
         result = rules.window(kind, data, day, drop)
         if current is None:
             key = "mom" if kind == "sales_mom" else "yoy"
-            blocked = use_calendar and shop_followup_config.calendar_skips(config["calendar"], day)[key]
+            blocked = list_only or use_calendar and shop_followup_config.calendar_skips(config["calendar"], day)[key]
             if result["state"] == "done" and result["met"] and not blocked:
                 current = {"opened": day.isoformat(), "dropBp": result["dropBp"], "closed": None}
                 last = day
@@ -48,6 +49,7 @@ class Command(BaseCommand):
         parser.add_argument("--input", required=True)
         parser.add_argument("--from", dest="start", default="2026-07-14")
         parser.add_argument("--to", dest="end", default="2026-12-24")
+        parser.add_argument("--store", default="", help="按这家店的 listOnly 配置回测")
 
     def handle(self, *args, **options):
         try:
@@ -59,9 +61,13 @@ class Command(BaseCommand):
             raise CommandError(f"输入无法读取：{error}") from error
         config = shop_followup_config.load()
         data = {"jd": jd, "erp": erp, "erpPrevious": erp}
+        shop = next((item for item in config["shops"] if item["storeKey"] == options["store"]), None)
+        if options["store"] and not shop:
+            raise CommandError(f"配置里没有启用的店铺 {options['store']}")
+        list_only = set(shop["listOnly"]) if shop else set()
         for kind, label in (("sales_mom", "环比"), ("sales_yoy", "同比")):
             for use_calendar in (False, True):
-                segments = replay(kind, data, start, end, config, use_calendar)
+                segments = replay(kind, data, start, end, config, use_calendar, kind in list_only)
                 self.stdout.write(f"{label}{'（用日期表）' if use_calendar else '（不用日期表）'}：{len(segments)} 段")
                 for item in segments:
                     self.stdout.write(f"  数据日 {item['opened']} 起，跌 {item['dropBp'] / 100:.0f}%，"

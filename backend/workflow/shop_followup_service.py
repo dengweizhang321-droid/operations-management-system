@@ -194,7 +194,9 @@ def _evaluate_shop(shop: dict, facts: dict, config: dict, check_date: date) -> t
     data = rules.sales_series(facts)
     skips = shop_followup_config.calendar_skips(config["calendar"], data_date)
     earlier_prices = _earlier_prices(store_key, check_date)
-    blocked = {"sales_mom": skips["mom"], "sales_yoy": skips["yoy"]}
+    list_only = set(shop.get("listOnly") or [])
+    blocked = {kind: skips[key] + ([rules.LIST_ONLY] if kind in list_only else [])
+               for kind, key in (("sales_mom", "mom"), ("sales_yoy", "yoy"))}
 
     for kind in rules.SALES_KINDS:
         if (result.get(kind) or {}).get("state") in ("done", "not_comparable"):
@@ -225,10 +227,11 @@ def _evaluate_shop(shop: dict, facts: dict, config: dict, check_date: date) -> t
                 issue = active.get(("stock_out", code))
                 if issue:
                     _recheck_stock(issue, product, previous.get(code), current_date, check_date, config)
-                elif product["verdict"] in ("no_stock", "urgent"):
+                elif product["verdict"] in ("no_stock", "urgent") and "stock_out" not in list_only:
                     _open_issue(shop, "stock_out", code, product["name"], check_date, current_date,
                                 {**product, "dataDate": snapshot})
         if stock["state"] == "done" or earlier.get("state") != "done":
+            stock["listOnly"] = "stock_out" in list_only
             stock["checkedAt"] = timezone.now().isoformat()
             stock["netshopRevision"] = (facts.get("netshop") or {}).get("revision")
             result["stock_out"] = stock

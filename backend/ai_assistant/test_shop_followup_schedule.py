@@ -13,7 +13,7 @@ from django.utils import timezone
 
 from workflow import shop_followup_views
 from workflow.models import ShopFollowupIssue, ShopFollowupNotice, WorkflowOperationsWriteAuthority
-from workflow.tests.test_shop_followup import STORE, make_facts
+from workflow.tests.test_shop_followup import STORE, make_facts, only
 
 from . import dingtalk_schedules as schedules, dingtalk_settings, models as m, provider, shop_followup
 from . import test_stage2_3_drafts_and_schedules as stage  # 只借夹具，不重复收集它的用例。
@@ -37,6 +37,7 @@ class ShopFollowupScheduleTests(TestCase):
     def setUp(self):
         stage.Stage23DeterministicSchedulesTests.setUp(self)
         WorkflowOperationsWriteAuthority.objects.filter(id=1).update(status="postgres")
+        self.enterContext(only(STORE))
         self.enterContext(patch("workflow.shop_followup_reads.read_all", side_effect=_facts))
         # 运行日期是真实日期，日期表会随日期改变结果。
         self.enterContext(patch("workflow.shop_followup_config.calendar_skips",
