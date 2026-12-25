@@ -540,8 +540,15 @@ def refresh_before_closing(principal: Principal, plan_id: str) -> None:
     plan = ReplenishmentPlanItem.objects.filter(id=plan_id, status="confirmed").first()
     if plan is None or not is_tracked(plan.warehouse):
         return
-    if describe([plan])[plan.id]["calcStatus"] in {"stale", "failed"}:
+    if describe([plan])[plan.id]["calcStatus"] in {"stale", "failed"} or _source_changed(plan.product_code):
         _recalculate_after_action(principal, plan)
+
+
+def _source_changed(product_code: str) -> bool:
+    """这个货品上次计算之后，库存或销售换过。状态看不出这一点，结束时记数要单独比。"""
+    token = InventoryArrivalState.objects.filter(
+        warehouse=WAREHOUSE, product_code=product_code).values_list("source_token", flat=True).first()
+    return token is not None and token != _current_source()
 
 
 def _recalculate_after_action(principal: Principal, plan: ReplenishmentPlanItem) -> bool:
@@ -1096,7 +1103,9 @@ def record_closing(plan: ReplenishmentPlanItem, actor: str, next_status: str) ->
         warehouse=WAREHOUSE, product_code=plan.product_code
     ).first()
     value = describe([plan])[plan.id]
-    current, outdated = value["receivedQuantity"], value["calcStatus"] in {"stale", "failed"}
+    current = value["receivedQuantity"]
+    # 先算一次没算成时照样能结束，但要留下“当时待更新”，不能当成按最新库存记的。
+    outdated = value["calcStatus"] in {"stale", "failed"} or _source_changed(plan.product_code)
     previous = active_overrides([plan.id]).get(plan.id)
     manual = previous if previous is not None and previous.kind == "set" else None
     counted = state is not None and plan.id in state.plan_ids and state.covered_through is not None

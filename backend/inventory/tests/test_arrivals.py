@@ -798,6 +798,26 @@ class ArrivalFlowTests(TestCase):
         arrivals.recalculate(OPERATOR)
         self.assertEqual([self.figures("A"), self.figures("B")], [(30, 0), (0, 30)])
 
+    def test_closing_counts_stock_imported_since_the_last_calculation(self):
+        self.plan("A", -9, 30)
+        self.plan("B", -8, 30)
+        for offset, quantity in ((-10, 10), (-5, 10), (-4, 10)):
+            self.publish(offset, quantity)
+        self.ship(-1, 1, code="OTHER")
+        arrivals.recalculate(OPERATOR, start=True)
+        self.publish(-3, 40)
+        for sales_down, expected, reason in ((False, 30, ""), (True, 0, "当时待更新")):
+            with self.subTest(sales_down=sales_down), transaction.atomic():
+                if sales_down:
+                    with self.sales_down():
+                        arrivals.refresh_before_closing(OPERATOR, "A")
+                else:
+                    arrivals.refresh_before_closing(OPERATOR, "A")
+                update_plan("A", "completed", None, actor_email="op@example.invalid")
+                record = PlanArrivalOverride.objects.get(plan_id="A", active=True)
+                self.assertEqual((record.received_quantity, record.reason), (expected, reason))
+                transaction.set_rollback(True)
+
     def test_endpoint_checks_role_and_fields(self):
         self.plan("A", -10, 10)
         path = "/api/inventory/replenishment/arrivals"
