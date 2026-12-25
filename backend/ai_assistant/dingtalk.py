@@ -461,7 +461,7 @@ def _business_drafts_footer(principal, session, since_dt) -> str:
         heading, detail = _draft_heading(row)
         block = (
             f"\n\n{heading}\n{detail}\n"
-            f"回复「{prefix}确认 {row.confirm_code}」执行，「{prefix}取消 {row.confirm_code}」放弃（15 分钟内有效）。"
+            f"回复「{prefix}确认 {row.confirm_code}」执行，「{prefix}取消 {row.confirm_code}」放弃（只能由发起人本人回复，15 分钟内有效）。"
         )
         if len(text_out) + len(block) > _BUSINESS_FOOTER_LIMIT:
             # A draft whose summary was not shown must not stay confirmable.

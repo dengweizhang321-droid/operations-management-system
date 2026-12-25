@@ -624,6 +624,10 @@ def _authorize_draft_actor(
             and conversation_type and not business_actions.bound_to(row, conversation_id)):
         raise AiError("这张草稿只能在发起它的钉钉会话里确认或取消", "access_denied", 403)
 
+    # A business action is its requester's alone, even inside the same group.
+    if row.action_kind in business_actions.BUSINESS_KINDS and row.owner_email.lower() != principal.email.lower():
+        raise AiError("这张草稿只能由发起它的本人确认或取消", "access_denied", 403)
+
     if row.owner_email.lower() == principal.email.lower():
         authorize_owner(row, principal)
         return
