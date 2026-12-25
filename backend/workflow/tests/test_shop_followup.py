@@ -1077,7 +1077,7 @@ class ConfigErrorFlowTests(TestCase):
         line = f"{name}：配置写错，今天没查。店铺 {bad} 在账号文件里已停用，不能在这里打开"
         self.assertEqual(noon["text"].count(line), 1, noon["text"])
         self.assertNotIn(f"还没查完（18:00 再查）：{name}", noon["text"])
-        self.assertNotIn(name, evening["text"])  # 当天说一次。
+        self.assertNotIn("配置写错，今天没查", evening["text"])  # 原因只专门说一次。
         self.assertFalse(ShopFollowupIssue.objects.filter(store_key=bad).exists())
         self.assertEqual({row["tag"]["label"] for row in page["today"]["rows"]}, {"缺数"})
         self.assertIn(f"配置写错：店铺 {bad} 在账号文件里已停用", page["today"]["rows"][0]["text"])
@@ -1121,7 +1121,58 @@ class ConfigErrorFlowTests(TestCase):
         self.assertEqual(result["noticeCount"], 1)
         self.assertIn("今天没有检查任何店", result["text"])
         self.assertIn("配置写错：配置文件 shop-followup.json 读不出来", result["text"])
-        self.assertFalse(ShopFollowupNotice.objects.exists())
+
+    def test_one_reason_is_spelled_out_once_a_week_and_named_in_other_messages(self):
+        bad, name = SHOPS[1], NAMES[1]
+        line = f"{name}：配置写错，"
+
+        def check(day, hour=13, jd=flat):
+            run_id = f"run-{uuid4()}"
+            sources = four_shops(day, {key: [] for key in SHOPS}, jd=jd)
+            result = service.check(run_id, datetime(day.year, day.month, day.day, hour, tzinfo=service.SHANGHAI),
+                                   [], sources)
+            service.settle(run_id)
+            return result["text"]
+
+        monday = date(2026, 8, 17)
+        with disabled_accounts(bad):
+            self.assertIn(line, check(monday))
+            self.assertEqual(check(monday, hour=18), "")
+            self.assertEqual(check(monday + timedelta(days=1)), "")  # 没有别的事就不为它发消息。
+            other = check(monday + timedelta(days=2), jd=falling)  # 别的店有事时带一行。
+            self.assertIn(f"配置写错，没查：{name}", other)
+            self.assertNotIn(line, other)
+            self.assertNotIn(f"还没查完（18:00 再查）：{name}", other)
+            self.assertIn(line, check(monday + timedelta(days=7)))
+
+        read = shop_followup_config._read
+
+        def another_reason(file):
+            value = json.loads(json.dumps(read(file)))
+            if file == "shop-followup.json":
+                value["shops"][1]["erpChannel"] = ""
+            return value
+
+        with patch("workflow.shop_followup_config._read", another_reason):
+            self.assertIn(f"{line}今天没查。店铺 {bad} 缺少吉客云店名或渠道名", check(monday + timedelta(days=8)))
+
+    def test_unusable_shared_config_is_said_once_a_day_unless_the_reason_changes(self):
+        def check(day, hour, reason="读不出来", sent=True):
+            run_id = f"run-{uuid4()}"
+            error = shop_followup_config.FollowupConfigError(reason)
+            with patch("workflow.shop_followup_config.load", side_effect=error):
+                result = service.check(run_id, datetime(2026, 8, day, hour, tzinfo=service.SHANGHAI), [], {})
+            if sent:
+                service.settle(run_id)
+            else:
+                service.reconcile([{"runId": run_id, "status": "failed"}])
+            return result["noticeCount"]
+
+        self.assertEqual(check(20, 13, sent=False), 1)
+        self.assertEqual(check(20, 18), 1)  # 没发出去的补发。
+        self.assertEqual(check(20, 19), 0)
+        self.assertEqual(check(20, 20, reason="rules 写错了"), 1)
+        self.assertEqual(check(21, 13), 1)
 
 
 class ShopDifferenceTextTests(SimpleTestCase):

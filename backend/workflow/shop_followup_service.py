@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import logging
 from datetime import date, datetime, timedelta
 
@@ -399,11 +400,18 @@ def _failure_reason(shop: dict) -> str:
     return f"配置写错：{shop['configError']}" if "configError" in shop else FAILED_REASON
 
 
+def _config_key(scope: str, period: str, reason: str) -> str:
+    """配置错误的通知记录键：同一段时间里同一个原因只专门说一次，原因变了马上再说。"""
+    return f"config:{scope}:{period}:{hashlib.sha256(reason.encode('utf-8')).hexdigest()[:12]}"
+
+
 def _failure_items(shop: dict, result: dict, check_date: date, final: bool) -> list[dict]:
     """某家店没查成时消息里要看得见：检查出错在当天最后一次说，配置写错当天第一次检查就说。"""
     broken = shop.get("configError")
-    # 配置写错单独记，改好后当天的缺数提醒还能照发。
-    key = f"{'config' if broken else 'missing'}:{shop['storeKey']}:{check_date.isoformat()}"
+    key = f"missing:{shop['storeKey']}:{check_date.isoformat()}"
+    if broken:  # 每周专门说一次；单独记，改好后当天的缺数提醒还能照发。
+        year, week = _week(check_date)
+        key = _config_key(shop["storeKey"], f"{year}-W{week:02d}", broken)
     attempt = _attempt(key, "missing", check_date) if final or broken else None
     if not attempt:
         return []
@@ -517,9 +525,13 @@ def _message(entries: list, items: list, chosen: list, level: str, scheduled: da
         mentioned = {name for item in items for name in item["shops"]}
         others = [entry for entry in entries if entry["shop"]["shopName"] not in mentioned]
         quiet = [entry["shop"]["shopName"] for entry in others if entry["complete"]]
-        waiting = [entry["shop"]["shopName"] for entry in others if not entry["complete"]]
+        broken = [entry["shop"]["shopName"] for entry in others if "configError" in entry["shop"]]
+        waiting = [entry["shop"]["shopName"] for entry in others
+                   if not entry["complete"] and "configError" not in entry["shop"]]
         if quiet:
             lines += ["", f"没有新情况：{'、'.join(quiet)}"]
+        if broken:  # 这周已经说过原因的，别的消息里带一行。
+            lines += ["", f"配置写错，没查：{'、'.join(broken)}"]
         if waiting and not final:
             lines += ["", f"还没查完（18:00 再查）：{'、'.join(waiting)}"]
         lines += ["", f"{next_day}复查。明细、处理和标记：{NOTICE_PATH}"]
@@ -618,8 +630,14 @@ def check(run_id: str, scheduled: datetime, deliveries: list, sources: dict) -> 
     try:
         config = shop_followup_config.load()
     except shop_followup_config.FollowupConfigError as error:
-        # 一家都查不了时不能不出声：发一条只说原因的消息，改好前每次检查都发。
+        # 一家都查不了时不能不出声：发一条只说原因的消息，改好前每天发一次。
         reconcile(deliveries)
+        key = _config_key("all", check_date.isoformat(), str(error))
+        attempt = _attempt(key, "missing", check_date)
+        if not attempt:
+            return {"noticeCount": 0, "text": "", "stores": []}
+        ShopFollowupNotice.objects.create(item_key=key, attempt=attempt[0], run_id=run_id, store_key="all",
+                                          purpose="missing", check_date=check_date)
         return {"noticeCount": 1, "text": text.config_broken(local, str(error)), "stores": []}
     retry_hour, retry_minute = (int(part) for part in config["rules"]["retryTime"].split(":"))
     final = (local.hour, local.minute) >= (retry_hour, retry_minute)
