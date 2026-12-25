@@ -117,8 +117,6 @@ export async function importInventoryStockToDjango(
     fileName: string;
     fileSizeBytes: number;
     snapshotDateOverride?: string;
-    /** 吉客云导出完成时间；到货核销用它判断这份库存是不是夜间快照。 */
-    sourceExportedAt?: string;
   },
   options: Omit<DjangoInventoryServiceOptions, "config"> = {},
 ): Promise<InventoryImportExecution> {
@@ -250,7 +248,7 @@ export async function importInventoryStockToDjango(
       excludedCount: excludedBrushWarehouseRows,
       rows,
       warnings: boundedWarnings,
-      totals: { ...parsed.totals, ...summarize(rows, parsed.totals.sourceRowCount), coverage: parsed.coverage, excludedBrushWarehouseRows, excludedZeroCostRows: 0, retainedZeroCostRows, ...(input.sourceExportedAt ? { sourceExportedAt: input.sourceExportedAt } : {}) },
+      totals: { ...parsed.totals, ...summarize(rows, parsed.totals.sourceRowCount), coverage: parsed.coverage, excludedBrushWarehouseRows, excludedZeroCostRows: 0, retainedZeroCostRows },
     },
   }, options);
   return result.data;

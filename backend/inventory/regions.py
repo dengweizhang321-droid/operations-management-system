@@ -22,9 +22,7 @@ def regional_read(principal, kind, options, section, loader):
     before = snapshot()
     # All regions for an identical complete query reuse one full calculation,
     # including global statistics and sorting. No current-page statistics.
-    # “超期未到”取决于到货数：改到货数和重算都不升版本号，缓存认不出变化，所以不走缓存。
-    live = options.get("planStatus") == "overdue"
-    payload = loader() if live else cached_base("response:"+kind, principal, scope, loader)
+    payload = cached_base("response:"+kind, principal, scope, loader)
     if snapshot() != before:
         raise InventoryApiError("分区来源已变化，请刷新重试", status=503, code="service_unavailable")
     result = dict(payload)

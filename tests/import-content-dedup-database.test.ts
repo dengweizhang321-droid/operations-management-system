@@ -829,7 +829,6 @@ function inventoryRow(productCode: string, sourceRowNumber: number, quantity: nu
     inventoryAgeDays: 1,
     sales7dQuantity: 1,
     sales30dQuantity: 1,
-    stockInQuantity: null,
   };
 }
 

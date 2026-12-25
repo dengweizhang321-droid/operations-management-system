@@ -10,7 +10,7 @@ from django.utils import timezone
 
 from inventory.dingtalk_sync import DingTalkReplenishmentGateway, DwsCli, load_target, sync_replenishment_plan
 from inventory.errors import InventoryApiError
-from inventory.models import InventoryWriteAuthority, PlanEvent, ReplenishmentPlanItem
+from inventory.models import InventoryWriteAuthority, ReplenishmentPlanItem
 
 
 class FakeDws:
@@ -193,10 +193,6 @@ class ReplenishmentSyncStateTests(TestCase):
         self.assertEqual(plan.dingtalk_record_id, "record-1")
         self.assertEqual(plan.dingtalk_synced_by, "operator@example.test")
         self.assertIsNotNone(plan.dingtalk_synced_at)
-        # 提交钉钉表留一条凭据；已经同步过的不重复记。
-        self.assertEqual(
-            list(PlanEvent.objects.filter(plan_id=plan.id).values_list("action", "actor")),
-            [("dingtalk_synced", "operator@example.test")])
 
     def test_legacy_payload_digest_is_resynced_to_migrate_the_marker(self) -> None:
         plan = make_plan()
@@ -245,7 +241,6 @@ class ReplenishmentSyncStateTests(TestCase):
         self.assertEqual(plan.dingtalk_sync_status, "failed")
         self.assertEqual(plan.dingtalk_sync_error, "钉钉测试失败")
         self.assertEqual(plan.dingtalk_record_id, "")
-        self.assertFalse(PlanEvent.objects.filter(plan_id=plan.id).exists())
 
     def test_auth_failure_is_persisted_and_explicit_retry_can_succeed(self) -> None:
         plan = make_plan()

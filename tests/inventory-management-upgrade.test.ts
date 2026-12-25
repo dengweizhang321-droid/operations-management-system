@@ -90,7 +90,7 @@ function inventoryRow(overrides: Record<string, unknown> = {}) {
     unitCostCents: 100,
     inventoryAgeDays: 20,
     sales7dQuantity: 1,
-    sales30dQuantity: 3, stockInQuantity: null,
+    sales30dQuantity: 3,
     ...overrides,
   };
 }

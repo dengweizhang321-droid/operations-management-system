@@ -38,8 +38,6 @@ export type InventoryStockRow = {
   inventoryAgeDays: number | null;
   sales7dQuantity: number;
   sales30dQuantity: number;
-  /** 吉客云“入库申请”，仅作参考。整列缺失或值无效时为 null。 */
-  stockInQuantity: number | null;
 };
 
 export type InventoryStockIssue = {
@@ -50,7 +48,7 @@ export type InventoryStockIssue = {
 };
 
 export type InventoryStockWarning = {
-  code: "ROUNDED_DECIMAL_QUANTITY" | "INVALID_STOCK_IN_QUANTITY";
+  code: "ROUNDED_DECIMAL_QUANTITY";
   message: string;
   sourceRowNumber: number;
   field: string;
@@ -73,7 +71,6 @@ export type InventoryStockParseResult = {
     hasInventoryAgeDays: boolean;
     hasSales7dQuantity: boolean;
     hasSales30dQuantity: boolean;
-    hasStockInQuantity: boolean;
     hasSnapshotDate: boolean;
   };
   totals: {
@@ -132,7 +129,6 @@ type CanonicalHeader =
   | "inventoryAgeDays"
   | "sales7dQuantity"
   | "sales30dQuantity"
-  | "stockInQuantity"
   | "snapshotDate";
 
 type HeaderLocation = {
@@ -159,7 +155,6 @@ const headerAliases: Record<CanonicalHeader, readonly string[]> = {
   inventoryAgeDays: ["吉客云库龄", "库龄(天)", "库龄天数", "库龄"],
   sales7dQuantity: ["前7天销量", "近7天销量", "7天销量"],
   sales30dQuantity: ["前30天销量", "近30天销量", "30天销量"],
-  stockInQuantity: ["入库申请"],
   snapshotDate: ["库存日期", "快照日期", "统计日期", "数据日期", "日期"],
 };
 
@@ -267,7 +262,6 @@ export function parseInventoryStockXlsx(
     hasInventoryAgeDays: header.indexByCanonical.has("inventoryAgeDays"),
     hasSales7dQuantity: header.indexByCanonical.has("sales7dQuantity"),
     hasSales30dQuantity: header.indexByCanonical.has("sales30dQuantity"),
-    hasStockInQuantity: header.indexByCanonical.has("stockInQuantity"),
     hasSnapshotDate: header.indexByCanonical.has("snapshotDate"),
   };
 
@@ -365,10 +359,6 @@ function parseRow(
   const sales7dQuantity = optionalQuantity(raw("sales7dQuantity"), "sales7dQuantity", "前7天销量", row.rowNumber, errors, warnings);
   const sales30dQuantity = optionalQuantity(raw("sales30dQuantity"), "sales30dQuantity", "前30天销量", row.rowNumber, errors, warnings);
 
-  const stockInQuantity = indexes.has("stockInQuantity")
-    ? referenceQuantity(raw("stockInQuantity"), "stockInQuantity", "入库申请", row.rowNumber, warnings)
-    : null;
-
   if (errors.length > beforeErrors) return null;
   const classification = classifyInventoryWarehouse(warehouse, warehouseMapping);
   return {
@@ -394,7 +384,6 @@ function parseRow(
     inventoryAgeDays,
     sales7dQuantity,
     sales30dQuantity,
-    stockInQuantity,
   };
 }
 
@@ -469,24 +458,6 @@ function optionalQuantity(
     sourceRowNumber: rowNumber,
     field,
   });
-  return rounded;
-}
-
-// 只作参考的数量列：值有问题时记提示、置空，不能因此挡住整份库存导入。
-function referenceQuantity(
-  value: XlsxCellValue,
-  field: string,
-  label: string,
-  rowNumber: number,
-  warnings: InventoryStockWarning[],
-) {
-  if (isBlank(value)) return 0;
-  const parsed = parseDecimal(value);
-  const rounded = parsed === null || parsed < 0 ? Number.NaN : Math.round(parsed);
-  if (!Number.isSafeInteger(rounded) || rounded > 10_000_000) {
-    warnings.push({ code: "INVALID_STOCK_IN_QUANTITY", message: `${label}第${rowNumber}行不是有效数量，已按空处理`, sourceRowNumber: rowNumber, field });
-    return null;
-  }
   return rounded;
 }
 

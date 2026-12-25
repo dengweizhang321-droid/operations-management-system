@@ -247,7 +247,7 @@ def _overview_options(request: HttpRequest) -> dict[str, object]:
     if view not in {"full", "dashboard", "overview", "plan"}:
         raise InventoryApiError("view 必须是 full、dashboard、overview 或 plan")
     plan_status = _one(request, "planStatus")
-    if plan_status is not None and plan_status not in {"draft", "confirmed", "completed", "cancelled", "overdue"}:
+    if plan_status is not None and plan_status not in {"draft", "confirmed", "completed", "cancelled"}:
         raise InventoryApiError("planStatus 无效")
     include_cancelled = _one(request, "includeCancelledPlans")
     if include_cancelled not in {None, "true", "false"}:
@@ -531,23 +531,13 @@ def replenishment(request: HttpRequest) -> JsonResponse:
                 days = round(float(days), 1)
             draft_fields["expectedConsumptionDays"] = days
         def patch() -> tuple[dict[str, object], int]:
-            plan = update_plan(
-                str(body["id"]), str(body["status"]), quantity, draft_fields or None,
-                actor_email=principal.email)
+            plan = update_plan(str(body["id"]), str(body["status"]), quantity, draft_fields or None)
             if plan is None:
                 raise InventoryApiError("备货计划不存在", code="not_found", status=404)
             return {"ok": True, "item": plan_payload(plan)}, 200
-        def write() -> tuple[dict[str, object], int]:
-            # 结束前的到货重算要在改状态的事务之外：算不成不拦操作，也不占着库存锁。
-            if body["status"] in {"completed", "cancelled"}:
-                from .arrivals import refresh_before_closing
-
-                refresh_before_closing(principal, str(body["id"]))
-            if "expected" in body:
-                return with_unchanged_plan(str(body["id"]), body["expected"], patch)
-            return patch()
-
-        return _replay_write(request, principal, write)
+        if "expected" in body:
+            return _replay_write(request, principal, lambda: with_unchanged_plan(str(body["id"]), body["expected"], patch))
+        return _replay_write(request, principal, patch)
     except Exception as error:
         return _error(error, "备货计划处理失败")
 

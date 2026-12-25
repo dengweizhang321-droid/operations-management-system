@@ -22,7 +22,6 @@ from django.utils import timezone
 
 from .errors import InventoryApiError
 from .models import ReplenishmentPlanItem
-from .plan_evidence import record_event
 from .revisions import bump_revision
 from .write_requests import lock_active_authority
 
@@ -626,7 +625,6 @@ def sync_replenishment_plan(
                 "dingtalk_sync_status", "dingtalk_record_id", "dingtalk_sync_owner_token",
                 "dingtalk_sync_error", "dingtalk_synced_at", "dingtalk_synced_by", "updated_at",
             ])
-            record_event(current.id, "dingtalk_synced", actor_email)
             bump_revision({"kind": "replenishment_dingtalk_synced", "planId": current.id})
         return {
             "ok": True,

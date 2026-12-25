@@ -15,7 +15,6 @@ export const INVENTORY_IMPORTS_PATH = "/api/inventory/imports";
 export const INVENTORY_IMPORT_RECOVERY_PATH = "/api/inventory/imports/recovery";
 export const INVENTORY_REPLENISHMENT_PATH = "/api/inventory/replenishment";
 export const INVENTORY_REPLENISHMENT_SUMMARY_PATH = "/api/inventory/replenishment/summary";
-export const INVENTORY_REPLENISHMENT_ARRIVALS_PATH = "/api/inventory/replenishment/arrivals";
 export const INVENTORY_REPLENISHMENT_DISPATCH_CONFIRM_PATH = "/api/inventory/replenishment/dispatch-confirm";
 export const INVENTORY_REPLENISHMENT_IMPORT_PATH = "/api/inventory/replenishment/import";
 export const INVENTORY_REPLENISHMENT_DINGTALK_PATH = "/api/inventory/replenishment/dingtalk";
@@ -48,7 +47,6 @@ const readerMethods = new Set([
   `GET ${INVENTORY_IMPORTS_PATH}`,
   `GET ${INVENTORY_REPLENISHMENT_PATH}`,
   `GET ${INVENTORY_REPLENISHMENT_SUMMARY_PATH}`,
-  `GET ${INVENTORY_REPLENISHMENT_ARRIVALS_PATH}`,
   `GET ${INVENTORY_BULK_HOLDS_PATH}`,
   `GET ${INVENTORY_SETTINGS_PATH}`,
   `GET ${INVENTORY_WAREHOUSE_MAPPINGS_PATH}`,
@@ -71,7 +69,6 @@ const writerMethods = new Set([
   `PUT ${INVENTORY_UPLOAD_CHUNK_PATH}`,
   `POST ${INVENTORY_REPLENISHMENT_PATH}`,
   `PATCH ${INVENTORY_REPLENISHMENT_PATH}`,
-  `POST ${INVENTORY_REPLENISHMENT_ARRIVALS_PATH}`,
   `POST ${INVENTORY_REPLENISHMENT_SUMMARY_PATH}`,
   `POST ${INVENTORY_REPLENISHMENT_DISPATCH_CONFIRM_PATH}`,
   `POST ${INVENTORY_REPLENISHMENT_IMPORT_PATH}`,

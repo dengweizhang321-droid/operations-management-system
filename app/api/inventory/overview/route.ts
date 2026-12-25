@@ -48,9 +48,8 @@ export async function GET(request: Request) {
       label: "库存状态",
     });
     const planStatus = params.get("planStatus");
-    // overdue 不是计划状态：广东仓里过了门槛日还没到齐的已确认计划。
-    if (planStatus !== null && !["draft", "confirmed", "completed", "cancelled", "overdue"].includes(planStatus)) {
-      throw new InventoryQueryContractError("planStatus 必须是 draft、confirmed、completed、cancelled 或 overdue");
+    if (planStatus !== null && !["draft", "confirmed", "completed", "cancelled"].includes(planStatus)) {
+      throw new InventoryQueryContractError("planStatus 必须是 draft、confirmed、completed 或 cancelled");
     }
     const includeCancelled = params.get("includeCancelledPlans");
     if (includeCancelled !== null && includeCancelled !== "true" && includeCancelled !== "false") {

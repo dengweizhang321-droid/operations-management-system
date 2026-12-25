@@ -7,8 +7,7 @@ import type { InventoryAgeStatus, InventoryHealthStatus, ReplenishmentPlanItem }
 
 export type InventoryFilterTab = "overview" | "age" | "plan" | "stale" | "inbound" | "tmall_warehouse" | "guangdong";
 export type InventoryWarehouseType = "owned" | "jd_rdc" | "other";
-// “超期未到”只是列表筛选项，不是计划状态。
-export type InventoryPlanStatus = "" | ReplenishmentPlanItem["status"] | "overdue";
+export type InventoryPlanStatus = "" | ReplenishmentPlanItem["status"];
 
 export type InventorySharedFilters = {
   productQuery: string;
@@ -35,7 +34,7 @@ export type InventorySharedFilterOptions = {
 const inventoryWarehouseTypes = ["owned", "jd_rdc", "other"] as const;
 const inventoryHealthStatuses = ["no_stock", "urgent", "warning", "stale", "slow", "healthy"] as const;
 const inventoryAgeStatuses = ["healthy", "aged", "slow", "stagnant", "no_stock"] as const;
-const inventoryPlanStatuses = ["draft", "confirmed", "completed", "cancelled", "overdue"] as const;
+const inventoryPlanStatuses = ["draft", "confirmed", "completed", "cancelled"] as const;
 const defaultAgeBucketOptions = [
   { value: "0-7", label: "0–7 天" },
   { value: "8-15", label: "8–15 天" },
@@ -83,7 +82,6 @@ const planStatusOptions: SearchableSelectOption[] = [
   { value: "confirmed", label: "已确认" },
   { value: "completed", label: "已完成" },
   { value: "cancelled", label: "已取消" },
-  { value: "overdue", label: "超期未到" },
 ];
 
 const filterUrlKeys = [
@@ -142,8 +140,8 @@ export function readInventorySharedFilters(input?: string | URL): InventoryShare
     ageBuckets: boundedSelections(params, "inventoryAgeBucket", inventoryAgeBucketKeys.length, inventoryAgeBucketKeys),
     staleAgeBuckets: boundedSelections(params, "inventoryStaleAgeBucket", inventoryAgeBucketKeys.length, inventoryAgeBucketKeys),
     suppliers: boundedSelections(params, "inventorySupplier", 20),
-    planStatus: (inventoryPlanStatuses as readonly string[]).includes(planStatus)
-      ? planStatus as InventoryPlanStatus
+    planStatus: inventoryPlanStatuses.includes(planStatus as ReplenishmentPlanItem["status"])
+      ? planStatus as ReplenishmentPlanItem["status"]
       : "",
   };
 }

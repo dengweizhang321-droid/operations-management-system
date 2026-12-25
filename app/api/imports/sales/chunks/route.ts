@@ -15,7 +15,6 @@ import {
   requireUnrestrictedDataScope,
 } from "@/lib/auth/authorization";
 import { importExecutionHttpStatus, safeApiErrorResponse } from "@/lib/http/api-error";
-import { refreshPlanArrivals } from "@/lib/inventory/plan-arrivals";
 
 function reject(status: number, message: string, extra: Record<string, unknown> = {}) {
   return Response.json({ ok: false, status: "rejected", message, ...extra }, { status, headers: { "cache-control": "no-store" } });
@@ -167,7 +166,6 @@ export async function POST(request: Request) {
             result.batch.id,
           );
         }
-        if (result.ok && result.status === "imported") await refreshPlanArrivals(principal);
         return Response.json(result, { status: importExecutionHttpStatus(result), headers: { "cache-control": "no-store" } });
       } catch (error) {
         await finishSalesUpload(principal, uploadId, ownerToken, false).catch(() => undefined);

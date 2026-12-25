@@ -2,7 +2,6 @@ from django.conf import settings
 from django.urls import path
 
 from . import views
-from . import arrival_views
 from . import guangdong_views as gd
 from . import bi_projection
 from . import jd_logistics_views
@@ -28,7 +27,6 @@ read_patterns = [
     path("imports", views.imports, name="inventory-imports"),
     path("replenishment", views.replenishment, name="inventory-replenishment"),
     path("replenishment/summary", views.replenishment_summary_view, name="inventory-replenishment-summary"),
-    path("replenishment/arrivals", arrival_views.endpoint, name="inventory-replenishment-arrivals"),
     path("bulk-holds", views.bulk_holds, name="inventory-bulk-holds"),
     path("settings", views.settings_view, name="inventory-settings"),
     path("warehouse-mappings", views.warehouse_mappings, name="inventory-warehouse-mappings"),
@@ -49,7 +47,6 @@ write_patterns = [
     path("uploads/chunk", views.upload_chunk, name="inventory-upload-chunk"),
     path("replenishment", views.replenishment, name="inventory-replenishment"),
     path("replenishment/summary", views.replenishment_summary_view, name="inventory-replenishment-summary-write"),
-    path("replenishment/arrivals", arrival_views.endpoint, name="inventory-replenishment-arrivals-write"),
     path("replenishment/dispatch-confirm", views.replenishment_dispatch_confirm, name="inventory-replenishment-dispatch-confirm"),
     path("replenishment/write-receipt", views.replenishment_write_receipt, name="inventory-replenishment-write-receipt"),
     path("replenishment/import", views.replenishment_import, name="inventory-replenishment-import"),
