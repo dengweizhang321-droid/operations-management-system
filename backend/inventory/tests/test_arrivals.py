@@ -485,6 +485,34 @@ class ArrivalFlowTests(TestCase):
         value = arrivals.plans_view(["A"])["items"][0]
         self.assertEqual((value["progress"], value["unbackedQuantity"], value["lateDays"]), ("arrived", 1, None))
 
+    def test_goods_near_a_plan_completed_before_counting_are_marked_as_a_guess(self):
+        done = self.plan("done", -12, 500)
+        done.status = "completed"
+        done.save()
+        self.plan("old", -12, 350)
+        self.publish(-12, 0)
+        self.publish(-9, 500)
+        self.ship(-1, 1, code="OTHER")
+        arrivals.recalculate(OPERATOR, start=True)
+        self.assertTrue(arrivals.plans_view(["old"])["items"][0]["uncertain"])
+
+    def test_late_days_count_from_the_earliest_possible_day_and_a_recount_is_shown(self):
+        self.plan("A", -12, 7)
+        self.plan("B", -11, 9)  # 同货品还有没结束的计划，这个货品才会继续重算
+        self.publish(-12, 0)
+        self.publish(-9, 7)  # 缺 -11、-10：货在 -12 到 -10 之间到的
+        self.ship(-1, 1, code="OTHER")
+        arrivals.recalculate(OPERATOR, start=True)
+        PlanArrivalBaseline.objects.filter(plan_id="A").update(due_date=self.at(-13))
+        value = arrivals.plans_view(["A"])["items"][0]
+        self.assertEqual((value["lastArrivalFrom"], value["lastArrivalDate"], value["lateDays"]),
+                         (self.at(-12).isoformat(), self.at(-10).isoformat(), 1))
+        update_plan("A", "completed", None)
+        self.publish(-9, 5)  # 库存重导后只认到 5
+        arrivals.recalculate(OPERATOR)
+        value = arrivals.plans_view(["A"])["items"][0]
+        self.assertEqual((value["receivedQuantity"], value["recognizedNow"]), (7, 5))
+
     def test_completing_without_a_calculation_records_nothing_made_up(self):
         self.plan("early", -30, 5)
         self.publish(-10, 0)

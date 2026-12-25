@@ -16,6 +16,8 @@ export type PlanArrival = {
   cancelledQuantity: number;
   source: "estimated" | "manual" | "mixed" | null;
   lastArrivalDate: string | null;
+  lastArrivalFrom: string | null;
+  recognizedNow: number | null;
   coveredThrough: string | null;
   salesAsOf: string | null;
   orderDateAssumed: boolean;

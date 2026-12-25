@@ -178,6 +178,13 @@ export function usePlanArrivals(
 
 type Note = { text: string; tone?: "late" | "overdue" };
 
+/** 缺了几天快照时只知道货在哪几天里到的，写成区间。 */
+function arrivalDays(arrival: PlanArrival, format: (value: string) => string): string {
+  const { lastArrivalFrom: from, lastArrivalDate: to } = arrival;
+  if (!to) return "";
+  return from && from !== to ? `${format(from)}~${format(to)}` : format(to);
+}
+
 /** 这一列显示什么。大字是“已到 / 未到”，小字最多两条，超期、晚到和推算不能省。 */
 function cellOf(plan: ReplenishmentPlanItem, arrival: PlanArrival): { main: string; notes: Note[] } {
   const none = (text?: string) => ({ main: "—", notes: text ? [{ text }] : [] });
@@ -201,7 +208,7 @@ function cellOf(plan: ReplenishmentPlanItem, arrival: PlanArrival): { main: stri
   if (arrival.uncertain) notes.push({ text: "推算，可能属于另一条计划" });
   if (plan.status === "confirmed" && (arrival.calcStatus === "stale" || arrival.calcStatus === "waiting_sales")) notes.push({ text: "待更新" });
   if (arrival.override && (arrival.override.kind === "set" || arrival.override.throughDate)) notes.push({ text: "人工确认" });
-  if (!notes.length && arrival.lastArrivalDate) notes.push({ text: `最近 ${monthDay(arrival.lastArrivalDate)}` });
+  if (!notes.length && arrival.lastArrivalDate) notes.push({ text: `最近 ${arrivalDays(arrival, monthDay)}` });
   return { main: `${arrival.receivedQuantity} / ${arrival.outstandingQuantity ?? 0}`, notes: notes.slice(0, lagging ? 3 : 2) };
 }
 
@@ -273,7 +280,7 @@ export function planArrivalCsvCells(plan: ReplenishmentPlanItem, arrival: PlanAr
     only(known ? arrival.receivedQuantity ?? NONE : NONE),
     only(known ? arrival.outstandingQuantity ?? NONE : NONE),
     only(known ? (arrival.uncertain ? "是" : "否") : NONE),
-    only(arrival.lastArrivalDate ?? NONE),
+    only(arrivalDays(arrival, value => value) || NONE),
     localTime(evidence.dingtalkSyncedAt) || NONE,
     localTime(evidence.groupNotifiedAt) || NONE,
     evidence.cancelledBy ?? NONE,
@@ -284,6 +291,10 @@ export function planArrivalCsvCells(plan: ReplenishmentPlanItem, arrival: PlanAr
 
 /* ───── 明细 ───── */
 
+function recountText(arrival: PlanArrival): string {
+  return arrival.recognizedNow === null ? "" : `现在库存只对得上 ${arrival.recognizedNow} 件，和结束时记的不一样。`;
+}
+
 function conclusion(plan: ReplenishmentPlanItem, detail: PlanArrivalDetail): string {
   const { arrival, segments } = detail;
   const ordered = orderDayOf(plan);
@@ -291,13 +302,13 @@ function conclusion(plan: ReplenishmentPlanItem, detail: PlanArrivalDetail): str
   if (arrival.calcStatus === "not_supported" && (plan.status === "confirmed" || plan.status === "completed")) return `${head}。只核算广东仓。`;
   if (plan.status === "cancelled") {
     const got = arrival.evidence.receivedAtCancel;
-    return `${head}，已取消。${got ? `取消时已到 ${got} 件，这些货不会改分给别的计划。` : ""}`;
+    return `${head}，已取消。${got ? `取消时已到 ${got} 件，这些货不会改分给别的计划。` : ""}${recountText(arrival)}`;
   }
   let text = head + (arrival.dueDate ? `，应到 ${monthDay(arrival.dueDate)}` : "");
   const cell = cellOf(plan, arrival);
   if (cell.main === "—") return `${text}。${cell.notes.map(note => note.text).join("，")}。`;
   if (plan.status === "completed") {
-    return `${text}，已完成，已到 ${arrival.receivedQuantity} 件${arrival.cancelledQuantity ? `，完成时 ${arrival.cancelledQuantity} 件没到` : ""}。`;
+    return `${text}，已完成，已到 ${arrival.receivedQuantity} 件${arrival.cancelledQuantity ? `，完成时 ${arrival.cancelledQuantity} 件没到` : ""}。${recountText(arrival)}`;
   }
   const outstanding = arrival.outstandingQuantity ?? 0;
   const known = [arrival.coveredThrough, arrival.override?.throughDate].filter(Boolean).sort().pop();

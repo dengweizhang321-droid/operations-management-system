@@ -522,6 +522,11 @@ def describe(plans: list[ReplenishmentPlanItem]) -> dict[str, dict[str, object]]
     ).values_list("product_code", "segment_end"):
         waiting[code] = max(end, waiting.get(code, end))
     first_day = first_usable_day() if tracked else None
+    starts = {
+        (code, end - timedelta(days=1)): start for code, start, end in InventoryArrivalSegment.objects.filter(
+            warehouse=WAREHOUSE, product_code__in=codes
+        ).values_list("product_code", "segment_start", "segment_end")
+    }
     today = shanghai_today()
 
     result: dict[str, dict[str, object]] = {}
@@ -595,13 +600,24 @@ def describe(plans: list[ReplenishmentPlanItem]) -> dict[str, dict[str, object]]
             "cancelledQuantity": int(closed.cancelled_quantity) if closed else 0,
             "source": source,
             "lastArrivalDate": max((row.arrival_date for row in rows), default=None),
+            # 缺了几天快照时只知道货在这几天里到的：这是最早可能的那天。
+            "lastArrivalFrom": None,
+            "recognizedNow": None,
             "coveredThrough": state.covered_through if state else None,
             "salesAsOf": state.sales_as_of if state else None,
             "orderDateAssumed": plan.order_date is None,
             "unbackedQuantity": unbacked,
             "override": _override_payload(override) if override else None,
         }
-        for key in ("lastArrivalDate", "coveredThrough", "salesAsOf"):
+        last = result[plan.id]["lastArrivalDate"]
+        if last:
+            result[plan.id]["lastArrivalFrom"] = starts.get((plan.product_code, last), last)
+        # 结束时记的件数不改；现在库存对不上那么多时另外说明。
+        if closed is not None and closed.recognized_quantity is not None:
+            now_counted = estimated + manual
+            if now_counted < closed.recognized_quantity:
+                result[plan.id]["recognizedNow"] = now_counted
+        for key in ("lastArrivalDate", "lastArrivalFrom", "coveredThrough", "salesAsOf"):
             value = result[plan.id][key]
             result[plan.id][key] = value.isoformat() if value else None
     return result
@@ -707,7 +723,7 @@ def _progress(value: dict[str, object], due: date | None, grace: date | None) ->
     if outstanding == 0:
         progress = "arrived"
         # 晚几天只按库存里认到的到货日算；人工数算到哪天不是到货日。有没对上到货的部分就不算。
-        arrived = value["lastArrivalDate"]
+        arrived = value["lastArrivalFrom"]
         if due and arrived and not value["unbackedQuantity"] and received >= value["plannedQuantity"]:
             late = (date.fromisoformat(arrived) - due).days
     else:
