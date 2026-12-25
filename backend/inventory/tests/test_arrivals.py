@@ -742,6 +742,19 @@ class ArrivalFlowTests(TestCase):
         arrivals.recalculate(OPERATOR)
         self.assertEqual((self.figures("A"), self.figures("B")), ((9, 1), (20, 0)))
 
+    def test_moving_only_the_date_earlier_counts_what_arrived_after_it(self):
+        self.plan("A", -12, 100)
+        for offset, quantity in ((-12, 0), (-10, 5), (-5, 5), (-4, 45), (-3, 45)):
+            self.publish(offset, quantity)
+        self.ship(-1, 1, code="OTHER")
+        arrivals.recalculate(OPERATOR, start=True)
+        arrivals.set_received(OPERATOR, "A", 5, self.at(-3), "日期填晚了", 45)
+        self.assertEqual(self.figures("A"), (5, 95))
+        arrivals.set_received(OPERATOR, "A", 5, self.at(-6), "其实是到那天为止", 5)
+        self.assertEqual(self.figures("A"), (45, 55))
+        arrivals.recalculate(OPERATOR)
+        self.assertEqual(self.figures("A"), (45, 55))
+
     def test_endpoint_checks_role_and_fields(self):
         self.plan("A", -10, 10)
         path = "/api/inventory/replenishment/arrivals"

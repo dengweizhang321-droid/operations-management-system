@@ -1048,7 +1048,11 @@ def set_received(
         current = describe([plan])[plan.id]["receivedQuantity"]
         _require_expected(current, expected)
         previous = active_overrides([plan.id]).get(plan.id)
-        ledger = _fix_allocations(plan, previous, rules.Override("set", received, through), received == current)
+        # 数没变、日期往前改了，也按改数处理：新日期之后到的货要继续往上加，不能照原样定下。
+        earlier = previous is not None and previous.kind == "set" and previous.through_date is not None \
+            and through < previous.through_date
+        ledger = _fix_allocations(
+            plan, previous, rules.Override("set", received, through), received == current and not earlier)
         _replace_override(
             plan, kind="set", active=True, received_quantity=received, through_date=through,
             previous_received=current, next_status=plan.status, reason=reason, actor=principal.email,
