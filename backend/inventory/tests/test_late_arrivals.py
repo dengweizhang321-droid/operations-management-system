@@ -13,7 +13,7 @@ from inventory.models import (
     PlanArrivalBaseline,
     ReplenishmentPlanItem,
 )
-from inventory.plans import update_plan, upsert_plan
+from inventory.plans import commit_confirmed_dispatch_plans, update_plan, upsert_plan
 
 from . import test_arrivals as flow
 
@@ -56,6 +56,20 @@ class ExpectedArrivalTests(TestCase):
         confirmed = self.event(plan, "confirmed")
         self.assertEqual(confirmed["reason"], "自动填：按型号周期 45 天")
         self.assertEqual(confirmed["detail"]["expectedArrivalDate"], [None, self.at(35).isoformat()])
+
+    def test_a_draft_confirmed_from_dispatch_is_filled_too(self):
+        GuangdongSupplierCycle.objects.create(supplier="甲厂", lead_days=60, updated_by="x")
+        draft = self.save(status="draft", buyer="采购甲", operatorName="运营甲")
+        with patch("inventory.plans._validate_dispatch_buyer_and_supplier"):
+            commit_confirmed_dispatch_plans(
+                {"planIds": [draft.id], "syncDingTalk": False, "notifyGroup": False, "skipFreshnessCheck": True},
+                "boss@example.invalid")
+        draft.refresh_from_db()
+        self.assertEqual(draft.expected_arrival_date, self.at(50))
+        confirmed = self.event(draft, "confirmed")
+        self.assertEqual((confirmed["reason"], confirmed["detail"]["expectedArrivalDate"]),
+                         ("自动填：按供应商周期 60 天", [None, self.at(50).isoformat()]))
+        self.assertEqual(PlanArrivalBaseline.objects.get(plan_id=draft.id).due_source, "cycle")
 
     def test_a_date_someone_typed_is_kept_and_nothing_is_guessed(self):
         GuangdongSupplierCycle.objects.create(supplier="甲厂", lead_days=60, updated_by="x")
