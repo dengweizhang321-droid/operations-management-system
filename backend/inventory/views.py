@@ -31,6 +31,7 @@ from .plans import (
     plan_summary,
     query_plans,
     update_plan,
+    with_unchanged_plan,
     upsert_plan,
 )
 from .query import inventory_age_analysis, inventory_inbound_monitor, inventory_overview, replenishment_plan_sources
@@ -500,7 +501,7 @@ def replenishment(request: HttpRequest) -> JsonResponse:
             return _replay_write(request, principal, create)
         patch_allowed = {
             "id", "status", "plannedQuantity",
-            "expectedConsumptionDays", "planType", "department", "buyer", "operatorName",
+            "expectedConsumptionDays", "planType", "department", "buyer", "operatorName", "expected",
         }
         if set(body) - patch_allowed or not isinstance(body.get("id"), str) or body.get("status") not in {"draft", "confirmed", "completed", "cancelled"}:
             raise InventoryApiError("更新备货计划请求无效")
@@ -534,6 +535,8 @@ def replenishment(request: HttpRequest) -> JsonResponse:
             if plan is None:
                 raise InventoryApiError("备货计划不存在", code="not_found", status=404)
             return {"ok": True, "item": plan_payload(plan)}, 200
+        if "expected" in body:
+            return _replay_write(request, principal, lambda: with_unchanged_plan(str(body["id"]), body["expected"], patch))
         return _replay_write(request, principal, patch)
     except Exception as error:
         return _error(error, "备货计划处理失败")

@@ -14,6 +14,7 @@ from django.test import SimpleTestCase, TestCase, override_settings
 from django.utils import timezone
 
 from inventory import guangdong, settings_service
+from inventory.errors import InventoryApiError
 from inventory.models import (
     GuangdongMonitorItem, GuangdongSupplierCycle, InventoryOperatingSettings, InventoryWriteAuthority,
 )
@@ -71,6 +72,8 @@ class BusinessDraftCase(TestCase):
             return {"sync": {"inventoryAsOf": "2026-12-01", "inventoryStale": True}}
         if path == "/api/inventory/replenishment":
             return {"item": {**self.plan, "id": args["id"]}}
+        if path == "/api/inventory/guangdong-monitor/watchlist":
+            return guangdong.list_items()
         if path == "/api/inventory/guangdong-monitor":
             return {"items": [{
                 "productCode": row.product_code, "leadDaysOverride": row.lead_days_override,
@@ -106,7 +109,13 @@ class BusinessDraftCase(TestCase):
         args = {key: values[0] for key, values in parse_qs(query).items()}
         parts = path.strip("/").split("/")
         if path.startswith("/api/inventory/guangdong-monitor/"):
-            return guangdong.mutate(payload, principal.email)
+            try:
+                return guangdong.mutate(payload, principal.email)
+            except InventoryApiError as error:
+                raise AiError(str(error), error.code, error.status) from error
+        if path == "/api/inventory/replenishment" and method == "PATCH" and "expected" in payload:
+            if payload["expected"] != {key: self.plan[key] for key in ("status", "plannedQuantity")}:
+                raise AiError("备货计划刚被改过", "version_conflict", 409)
         if path == "/api/inventory/settings":
             return settings_service.update_settings(payload, principal.email)
         if path == "/api/inventory/replenishment/import":
@@ -199,8 +208,10 @@ class InventoryActionTests(BusinessDraftCase):
     def test_update_status(self):
         self.run_action(INV, {"subAction": "update_plan_status", "planIds": ["p1", "p2"], "status": "cancelled"},
                         "2 条备货计划", "状态改为「已取消」")
+        seen = {"status": "confirmed", "plannedQuantity": 5}
         self.assertEqual([body for _method, _path, body in self.sent],
-                         [{"id": "p1", "status": "cancelled"}, {"id": "p2", "status": "cancelled"}])
+                         [{"id": "p1", "status": "cancelled", "expected": seen},
+                          {"id": "p2", "status": "cancelled", "expected": seen}])
 
     def test_sync_to_sheet(self):
         self.run_action(INV, {"subAction": "sync_plan_to_dingtalk", "planIds": ["p1", "p2"]},
@@ -449,7 +460,51 @@ class ChangedSinceDraftTests(BusinessDraftCase):
         row = self.draft(AUX, {"subAction": "update_product_line", "lineId": line["id"],
                                "data": {"codes": [{"productCode": "B"}]}})
         followup.update_product_line(line["id"], {"expectedVersion": 1, "codes": [{"productCode": "C"}]}, self.a)
-        self.blocked(row, "现在：当前版本号：2", "产品代码：少了 A，多了 C")
+        self.blocked(row, "产品代码：少了 A，多了 C")
+        self.assertNotIn("版本号", AiConfirmedActionDraft.objects.get(id=row.id).error_message)
+
+    def test_an_edit_between_the_check_and_the_write_is_refused(self):
+        GuangdongMonitorItem.objects.create(product_code="A", operator_name_override="王五", updated_by="t")
+        GuangdongSupplierCycle.objects.create(supplier="供应商甲", lead_days=15, buffer_days=10, updated_by="t")
+        InventoryOperatingSettings.objects.filter(id=1).update(
+            guangdong_category_rules_json={"supplementCategories": ["滤芯"]})
+
+        def page(**body):
+            guangdong.mutate({"version": guangdong.version(), **body}, "page@example.invalid")
+
+        rows = [{"productCode": "A", "active": True, "notes": "页面刚写"}]
+        cases = (
+            ({"subAction": "update_guangdong_item", "productCode": "A", "buyer": "李四"},
+             lambda: page(action="item", productCode="A", leadDays=None, bufferDays=None, operatorName="张三",
+                          buyer="", risk="", riskReason=""),
+             lambda: GuangdongMonitorItem.objects.values_list("operator_name_override", "buyer_override").get(),
+             ("张三", None)),
+            ({"subAction": "update_guangdong_supplier", "supplier": "供应商甲", "leadDays": 25},
+             lambda: page(action="supplier", supplier="供应商甲", leadDays=15, bufferDays=12),
+             lambda: GuangdongSupplierCycle.objects.values_list("lead_days", "buffer_days").get(), (15, 12)),
+            ({"subAction": "update_guangdong_category_rules", "supplementCategories": ["净水"]},
+             lambda: page(action="category_rules", supplementCategories=["滤芯", "龙头"]),
+             lambda: tuple(guangdong.get_category_rules()["supplementCategories"]), ("滤芯", "龙头")),
+            ({"subAction": "update_guangdong_watchlist", "rows": [{"productCode": "A", "active": False}]},
+             lambda: page(action="import", rows=rows, contentHash=guangdong.preview(rows)["contentHash"]),
+             lambda: GuangdongMonitorItem.objects.values_list("active", "notes").get(), (True, "页面刚写")),
+            ({"subAction": "update_plan_status", "planId": "p1", "status": "completed"},
+             lambda: self.plan.update(plannedQuantity=999),
+             lambda: self.plan["status"], "confirmed"),
+        )
+        real = action_drafts.dispatch_action_payload
+        for body, edit, stored, expected in cases:
+            with self.subTest(body["subAction"]):
+                row = self.draft(INV, body)
+
+                def late(*args, **kwargs):
+                    edit()
+                    return real(*args, **kwargs)
+
+                with patch.object(action_drafts, "dispatch_action_payload", late):
+                    with self.assertRaisesMessage(AiError, "内容刚被改过"):
+                        self.confirm(row)
+                self.assertEqual(stored(), expected)
 
     def test_an_unreadable_value_keeps_the_draft(self):
         row = self.draft(INV, {"subAction": "sync_plan_to_dingtalk", "planIds": ["p1"]})

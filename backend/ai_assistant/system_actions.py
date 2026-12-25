@@ -916,6 +916,7 @@ def execute_inventory_plan_action(
     principal,
     *,
     request_id: str | None = None,
+    pins: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Execute non-underlying-fact inventory planning & Guangdong monitor config actions via inventory writer (8052).
 
@@ -923,6 +924,16 @@ def execute_inventory_plan_action(
     """
     _require_l1_admin(principal)
     sub_action = str(payload.get("subAction") or "").strip()
+    # ``pins``: what a confirmation read just before this write. The write only lands on that state.
+    pins = pins or {}
+
+    def pinned(*args, **kwargs) -> dict[str, Any]:
+        try:
+            return _signed_request_json(*args, **kwargs)
+        except AiError as error:
+            if pins and error.status == 409:
+                raise AiError("内容刚被改过，请重新下指令。本次没有执行。", "conflict", 409) from error
+            raise
 
     if sub_action == "batch_create_plans":
         rows = batch_plan_rows(payload)
@@ -1012,7 +1023,9 @@ def execute_inventory_plan_action(
             patch_body: dict[str, Any] = {"id": pid, "status": status}
             if payload.get("plannedQuantity") is not None and len(plan_ids) == 1:
                 patch_body["plannedQuantity"] = payload["plannedQuantity"]
-            res = _signed_request_json(
+            if pid in pins.get("plans", {}):
+                patch_body["expected"] = pins["plans"][pid]
+            res = pinned(
                 "PATCH",
                 _inventory_writer_base(),
                 "/api/inventory/replenishment",
@@ -1089,6 +1102,13 @@ def execute_inventory_plan_action(
         token = str(preview_res.get("previewToken") or "").strip()
         if not token:
             raise AiError("备货群消息预览未返回 previewToken，无法发送", "inventory_group_preview_failed", 502)
+        for pid, approved in pins.get("plans", {}).items():
+            current = _signed_get_json(
+                _inventory_reader_base(), "/api/inventory/replenishment", urlencode({"id": pid}), principal,
+                timeout=8, error_code="inventory_plan_read_failed", service_label="库存读取服务",
+            ).get("item") or {}
+            if any(current.get(key) != value for key, value in approved.items()):
+                raise AiError("内容刚被改过，请重新下指令。本次没有执行。", "conflict", 409)
         send_res = _signed_request_json(
             "POST",
             _inventory_writer_base(),
@@ -1113,7 +1133,7 @@ def execute_inventory_plan_action(
         )
         body = {
             "action": "item",
-            "version": watch.get("version"),
+            "version": pins.get("version", watch.get("version")),
             "productCode": text(str(payload.get("productCode") or ""), "productCode", 200),
             "leadDays": payload.get("leadDays"),
             "bufferDays": payload.get("bufferDays"),
@@ -1123,7 +1143,7 @@ def execute_inventory_plan_action(
             "riskReason": text(str(payload.get("riskReason") or ""), "riskReason", 1000, empty=True),
             "source": "AI全程授权维护",
         }
-        res = _signed_request_json(
+        res = pinned(
             "PATCH",
             _inventory_writer_base(),
             "/api/inventory/guangdong-monitor/items",
@@ -1146,13 +1166,13 @@ def execute_inventory_plan_action(
         )
         body = {
             "action": "supplier",
-            "version": watch.get("version"),
+            "version": pins.get("version", watch.get("version")),
             "supplier": text(str(payload.get("supplier") or ""), "supplier", 512),
             "leadDays": payload.get("leadDays"),
             "bufferDays": payload.get("bufferDays", 7),
             "source": "AI全程授权维护",
         }
-        res = _signed_request_json(
+        res = pinned(
             "PATCH",
             _inventory_writer_base(),
             "/api/inventory/guangdong-monitor/suppliers",
@@ -1175,11 +1195,11 @@ def execute_inventory_plan_action(
         )
         body = {
             "action": "category_rules",
-            "version": cur.get("version"),
+            "version": pins.get("version", cur.get("version")),
             "supplementCategories": payload.get("supplementCategories") or [],
             "source": "AI全程授权维护",
         }
-        res = _signed_request_json(
+        res = pinned(
             "PATCH",
             _inventory_writer_base(),
             "/api/inventory/guangdong-monitor/category-rules",
@@ -1206,7 +1226,7 @@ def execute_inventory_plan_action(
         )
         if not preview.get("valid"):
             raise AiError("广东仓监控清单预校验未通过，请检查货品编码与格式", "invalid_request", 400)
-        res = _signed_request_json(
+        res = pinned(
             "POST",
             _inventory_writer_base(),
             "/api/inventory/guangdong-monitor/import",
@@ -1214,7 +1234,7 @@ def execute_inventory_plan_action(
             payload={
                 "action": "import",
                 "rows": raw_rows,
-                "version": preview.get("version"),
+                "version": pins.get("version", preview.get("version")),
                 "contentHash": preview.get("contentHash"),
                 "source": "AI全程授权维护",
             },

@@ -761,6 +761,7 @@ def dispatch_action_payload(
     *,
     draft_id: str = "",
     config_reader=None,
+    pins: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
     """Execute a validated action payload against its owning service/bridge.
 
@@ -794,7 +795,7 @@ def dispatch_action_payload(
             "result": res,
         }
     elif action_kind == "inventory_plan_action":
-        res = system_actions.execute_inventory_plan_action(payload, principal, request_id=req_id)
+        res = system_actions.execute_inventory_plan_action(payload, principal, request_id=req_id, pins=pins)
         receipt = {"channel": "inventory_writer_hmac", "actionKind": action_kind, "confirmedBy": confirmed_by, "result": res}
     elif action_kind == "workflow_operation_action":
         res = system_actions.execute_workflow_operation_action(payload, principal, request_id=req_id)
@@ -884,8 +885,9 @@ def confirm_and_execute(
     if digest({"actionKind": row.action_kind, "title": row.title, "payload": payload}) != row.payload_digest:
         raise AiError("草稿载荷完整性校验失败，请重新生成后再确认", "digest_mismatch", 409)
 
+    pins: dict[str, Any] = {}
     if row.action_kind in business_actions.BUSINESS_KINDS:
-        changed = business_actions.changes_since_draft(row.action_kind, payload, principal)
+        changed = business_actions.changes_since_draft(row.action_kind, payload, principal, pins)
         if changed:
             message = f"内容刚被改过，请重新下指令。本次没有执行。\n{changed}"
             with mutation(principal):
@@ -918,6 +920,7 @@ def confirm_and_execute(
             principal,
             draft_id=row.id,
             config_reader=config_reader,
+            pins=pins,
         )
         if row.action_kind in DOMAIN_DISPATCH_KINDS and isinstance(receipt.get("result"), dict):
             clean_res, delivery_attachments = _extract_reconciliation_deliveries(

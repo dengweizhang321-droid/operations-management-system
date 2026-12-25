@@ -265,7 +265,7 @@ def _name(item: dict[str, Any]) -> str:
     return str(item.get("name") or item.get("title") or item.get("productName") or item.get("id") or "")
 
 
-def _plan_lines(plan_ids: list[str], principal) -> tuple[list[str], int]:
+def _plan_lines(plan_ids: list[str], principal, pins: dict[str, Any] | None) -> tuple[list[str], int]:
     from . import system_actions
 
     lines, total = [], 0
@@ -273,6 +273,9 @@ def _plan_lines(plan_ids: list[str], principal) -> tuple[list[str], int]:
         plan = _item(_read(principal, system_actions._inventory_reader_base(),
                            "/api/inventory/replenishment", urlencode({"id": plan_id})))
         total += int(plan.get("plannedQuantity") or 0)
+        if pins is not None:
+            pins.setdefault("plans", {})[plan_id] = {
+                "status": plan.get("status"), "plannedQuantity": plan.get("plannedQuantity")}
         lines.append(
             f"  {_show(plan.get('productCode'))} {_show(str(plan.get('productName') or '')[:24])}"
             f"｜{_show(plan.get('warehouse'))}｜{_show(plan.get('plannedQuantity'))} 件｜现状态 {_show(plan.get('status'))}"
@@ -468,7 +471,11 @@ def _merge_watchlist(payload: dict[str, Any], principal) -> list[str]:
             "影响：按这些行新增或更新监控清单；没提到的启用状态和备注保持原样"]
 
 
-def _inventory(action: str, payload: dict[str, Any], principal) -> list[str]:
+def _inventory(action: str, payload: dict[str, Any], principal, pins: dict[str, Any] | None) -> list[str]:
+    if pins is not None and action.startswith("update_guangdong"):
+        # Read before the values below, so any later change makes the writer refuse.
+        pins["version"] = _inventory_read(
+            principal, "/api/inventory/guangdong-monitor/watchlist", timeout=20).get("version")
     if action in {"batch_create_plans", "create_single_plan"}:
         return _creation_lines(action, payload)
     if action == "update_plan_status":
@@ -476,7 +483,7 @@ def _inventory(action: str, payload: dict[str, Any], principal) -> list[str]:
         if status not in {"draft", "confirmed", "completed", "cancelled"}:
             raise _bad("status 必须是 draft/confirmed/completed/cancelled")
         ids = _plan_ids(payload)
-        rows, total = _plan_lines(ids, principal)
+        rows, total = _plan_lines(ids, principal, pins)
         lines = [f"对象：{len(ids)} 条备货计划，共 {total} 件", *rows]
         label = {"draft": "草稿", "confirmed": "已确认", "completed": "已完成", "cancelled": "已取消"}[status]
         lines.append(f"影响：状态改为「{label}」")
@@ -487,7 +494,7 @@ def _inventory(action: str, payload: dict[str, Any], principal) -> list[str]:
         return lines
     if action in {"sync_plan_to_dingtalk", "notify_replenishment_group"}:
         ids = _plan_ids(payload, single=action == "sync_plan_to_dingtalk")
-        rows, total = _plan_lines(ids, principal)
+        rows, total = _plan_lines(ids, principal, pins)
         lines = [f"对象：{len(ids)} 条备货计划，共 {total} 件", *rows]
         if action == "sync_plan_to_dingtalk":
             lines.append("影响：逐条写入或更新钉钉备货计划表")
@@ -785,7 +792,8 @@ def _auxiliary(action: str, payload: dict[str, Any], data: dict[str, Any], princ
     return [*lines, f"影响：{effect}"]
 
 
-def describe(action_kind: str, payload: object, principal) -> tuple[str, str, dict[str, Any]]:
+def describe(action_kind: str, payload: object, principal, *,
+             pins: dict[str, Any] | None = None) -> tuple[str, str, dict[str, Any]]:
     """Validate one DingTalk request and return (title, summary, payload that will run)."""
     if not isinstance(payload, dict):
         raise _bad("草稿载荷必须为对象")
@@ -800,7 +808,7 @@ def describe(action_kind: str, payload: object, principal) -> tuple[str, str, di
     if unknown:
         raise _bad(f"{_TITLES[action]}不支持字段：{'、'.join(unknown)}")
     if action_kind == "inventory_plan_action":
-        lines = _inventory(action, clean, principal)
+        lines = _inventory(action, clean, principal, pins)
     else:
         data = clean.get("data")
         if not isinstance(data, dict) or not data:
@@ -818,7 +826,7 @@ def _difference(before: dict[str, Any], after: dict[str, Any]) -> list[str]:
     lines = []
     for key in sorted(set(old) | set(new)):
         was, now = old.get(key), new.get(key)
-        if key == "data" or canonical(was) == canonical(now):
+        if key in {"data", "expectedVersion"} or canonical(was) == canonical(now):
             continue
         label = _LABELS.get(key) or _clean(key)
         if isinstance(was, list) and isinstance(now, list):
@@ -833,7 +841,8 @@ def _difference(before: dict[str, Any], after: dict[str, Any]) -> list[str]:
     return lines
 
 
-def changes_since_draft(action_kind: str, payload: dict[str, Any], principal) -> str:
+def changes_since_draft(action_kind: str, payload: dict[str, Any], principal,
+                        pins: dict[str, Any] | None = None) -> str:
     """Read everything again just before running; empty means the approved draft still holds.
 
     Writers that replace whole records would otherwise put the draft-time values back.
@@ -843,7 +852,7 @@ def changes_since_draft(action_kind: str, payload: dict[str, Any], principal) ->
     if not isinstance(basis, dict):
         return ""
     try:
-        _title, summary, current = describe(action_kind, basis["request"], principal)
+        _title, summary, current = describe(action_kind, basis["request"], principal, pins=pins)
     except AiError as error:
         if error.status not in {400, 409}:
             raise AiError(f"暂时读不到现值，本次没有执行，请稍后再回复确认：{error}", error.code, error.status) from error
@@ -857,7 +866,9 @@ def changes_since_draft(action_kind: str, payload: dict[str, Any], principal) ->
              + [f"现在：{line.strip()}" for line in after if line not in before])
     # A list the summary only counts (product codes) is spelled out.
     lines += [line for line in _difference(approved, current) if "少了" in line or not lines]
-    lines = lines or ["要写入的内容和草稿时不一样"]
+    # A version number tells the reader nothing by itself.
+    lines = [line for line in lines if _LABELS["expectedVersion"] not in line]
+    lines = lines or ["内容已经有了新版本（改动的部分不在摘要里），请重新查询"]
     shown = "\n".join(lines[:20])[:1200]
     return shown + ("\n（还有更多变化，请重新查询）" if len(lines) > 20 else "")
 

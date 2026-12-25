@@ -234,6 +234,20 @@ def get_plan(plan_id: str) -> ReplenishmentPlanItem | None:
     return ReplenishmentPlanItem.objects.filter(id=plan_id).first()
 
 
+def with_unchanged_plan(plan_id: str, expected: object, write):
+    """Run a write only while the plan is still what the caller last read, holding its lock."""
+    if not isinstance(expected, dict) or set(expected) != {"status", "plannedQuantity"}:
+        raise InventoryApiError("更新备货计划请求无效")
+    with transaction.atomic():
+        lock_active_authority()
+        if ReplenishmentPlanItem.objects.filter(id=plan_id, warehouse="广东仓").exists():
+            lock_stock_scope()
+        plan = ReplenishmentPlanItem.objects.select_for_update().filter(id=plan_id).first()
+        if plan is None or {"status": plan.status, "plannedQuantity": int(plan.planned_quantity)} != expected:
+            raise InventoryApiError("备货计划刚被改过", code="version_conflict", status=409)
+        return write()
+
+
 def _upsert_plan_locked(data: dict[str, object], actor_email: str) -> ReplenishmentPlanItem:
     requested_status = str(data.get("status") or "draft")
     if requested_status not in {"draft", "confirmed"}:

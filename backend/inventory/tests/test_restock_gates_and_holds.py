@@ -442,6 +442,17 @@ class SummaryAndDispatchConfirmTests(TestCase):
         clock.start()
         self.addCleanup(clock.stop)
 
+    def test_a_write_pinned_to_old_values_is_refused(self) -> None:
+        plan = ReplenishmentPlanItem.objects.create(
+            id="pinned-1", source_batch_id="b", warehouse="京东仓", product_code="P", product_name="p",
+            status="draft", planned_quantity=30, suggested_quantity=30, current_stock_quantity=0,
+            created_by="t@example.test")
+        seen = {"status": "draft", "plannedQuantity": 30}
+        self.assertEqual(plans.with_unchanged_plan(plan.id, seen, lambda: "written"), "written")
+        ReplenishmentPlanItem.objects.filter(id=plan.id).update(planned_quantity=999)
+        with self.assertRaisesMessage(InventoryApiError, "刚被改过"):
+            plans.with_unchanged_plan(plan.id, seen, lambda: self.fail("must not write"))
+
     def test_dispatch_gate_ignores_the_date_the_caller_names(self) -> None:
         old = self.today - timedelta(days=30)
         _seed_three_snapshots(own_day=old, tmall_day=old, jd_day=old)
