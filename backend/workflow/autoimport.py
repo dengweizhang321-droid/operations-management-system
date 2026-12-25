@@ -650,6 +650,43 @@ def _retry_budget_exhausted(run: AutomationLogicalRun, rules_by_key: dict[str, d
     return _attempt_limit_reached(rule, _counted_attempts(run.logical_run_id).count())
 
 
+def next_retry_at(
+    run: AutomationLogicalRun, rule: dict[str, object] | None, now: datetime,
+) -> datetime | None:
+    """Beijing time the queue is scheduled to fetch this run's unfinished
+    sources again, or None when nothing is scheduled ahead of ``now`` (running,
+    needs_human, paused, out of attempts, past retry.until, already due).
+    Read-only counterpart of _requeue_due_retries and the claim's notBeforeAt
+    check, for messages that announce a retry."""
+    summary = run.plan_summary if isinstance(run.plan_summary, dict) else {}
+    if rule is None or summary.get("trialPausedToday"):
+        return None
+    if run.overall_status == "pending_claim":
+        due = _not_before_at(run)
+    elif run.overall_status == "failed" or (
+        run.overall_status == "finished" and summary.get("finalOutcome") == "partial"
+    ):
+        if _attempt_limit_reached(rule, _counted_attempts(run.logical_run_id).count()):
+            return None
+        last_attempt = (
+            AutomationAttempt.objects.filter(logical_run_id=run.logical_run_id, finished_at__isnull=False)
+            .order_by("-finished_at")
+            .first()
+        )
+        due = (
+            last_attempt.finished_at + timedelta(minutes=rule["retry"]["intervalMinutes"])
+            if last_attempt else None
+        )
+    else:
+        return None
+    if due is None or due <= now:
+        return None
+    local = due.astimezone(BEIJING)
+    if local.date() != run.plan_date or local.time() >= _parse_hhmm(rule["retry"]["until"]):
+        return None
+    return local
+
+
 def _reclaim_stale_running(now: datetime, rules_by_key: dict[str, dict[str, object]]) -> None:
     """Recovery step (方案.md §5.2 item 5): a running task whose heartbeat is
     stale for >15 minutes has its current attempt marked result_unknown and the

@@ -155,15 +155,15 @@ const DETERMINISTIC_PRESETS: readonly DeterministicPreset[] = [
   },
   {
     mode: "ops_daily_gap_reconcile",
-    optionLabel: "全店自动导入缺口指纹对账（建议每日 12:30）",
-    badgeLabel: "12:30 抓数缺口对账",
-    defaultName: "12:30 全店应导 vs 实入缺口指纹对账",
+    optionLabel: "全店自动导入缺口指纹对账（建议每日 13:10）",
+    badgeLabel: "13:10 抓数缺口对账",
+    defaultName: "13:10 全店应导 vs 实入缺口指纹对账",
     defaultPrompt: "比对 autoimport_rules 启用规则与各业务库实际落库批次，区分真缺失、平台未出数、不适用与今日停试；仅当缺口指纹变化时告警，投递成功后落盘指纹。",
     cadence: "daily",
     day: 1,
-    hour: 12,
-    minute: 30,
-    timeHint: "建议每日 12:30（上午天猫/京东日常采集轮次结束后）",
+    hour: 13,
+    minute: 10,
+    timeHint: "建议每日 13:10（上午天猫/京东日常采集轮次结束后，避开 12:50 的流程）",
     description: "全量核对各店铺昨日应导与实入批次覆盖；同一缺口指纹不重复刷屏，钉钉投递成功后才写入状态指纹。",
   },
   {
@@ -512,7 +512,7 @@ export default function AiDingTalkSchedulesView() {
       <div className="section-header"><h3>{draft.id ? "编辑定时任务" : "新增定时任务"}</h3><button type="button" className="text-button" onClick={() => setEditing(false)} aria-label="关闭">×</button></div>
       <form className="ai-config-form" onSubmit={event => void save(event)}>
         <label className="ai-form-wide"><span>任务名称</span><input required maxLength={100} value={draft.name} onChange={e => setDraft({ ...draft, name: e.target.value })} /></label>
-        <label><span>发送内容</span><select value={draft.contentType} onChange={e => setDraft({ ...draft, contentType: e.target.value as Draft["contentType"], sourceRef: "", prompt: "", modelId: "", executionMode: "open_analysis", thinkingLevel: "" })}><option value="text">文本巡检 / 只读 AI 文字 / 确定性日报</option><option value="screenshot">运营系统页面截图（可附文案）</option><option value="report_file">已复核的 Excel 报告</option></select></label>
+        <label><span>发送内容</span><select value={draft.contentType} onChange={e => setDraft({ ...draft, contentType: e.target.value as Draft["contentType"], sourceRef: "", prompt: "", modelId: "", executionMode: "open_analysis", thinkingLevel: "" })}><option value="text">文本巡检 / 只读 AI 文字 / 确定性日报</option><option value="screenshot">智能管理系统页面截图（可附文案）</option><option value="report_file">已复核的 Excel 报告</option></select></label>
         {draft.contentType === "text" && <>
           <label className={activePreset ? "ai-form-wide" : undefined}>
             <span>执行模式</span>
@@ -550,7 +550,7 @@ export default function AiDingTalkSchedulesView() {
           )}
           {draft.executionMode === "guangdong_monitor" && <p className="ai-form-wide">只覆盖广东仓人工启用监控清单：自动剔除已备货（含备货跟进及仍有未到货剩余备货量）的商品，仅推送待处理缺货/急补/预警明细。沿用库存已有过期规则，并展示真实销售及库龄日期；AI不重算指标。来源、权限或配置变化时停止投递；不会自动发送基础简报。</p>}
         </>}
-        {draft.contentType === "text" && <label className="ai-form-wide"><span>{activePreset ? "任务说明 / 附加参数（如财报轮询可填 folderId=目录ID）" : "执行内容（只读 AI 指令）"}</span><textarea required maxLength={4000} rows={activePreset ? 3 : 5} value={draft.prompt} onChange={e => setDraft({ ...draft, prompt: e.target.value })} /><small>{activePreset ? "确定性模式不调用大语言模型，由后端按系统固定口径执行；产生待确认草稿时可在群内回复「@志高助手 确认 XXXX」执行。" : "此类型生成文字回复。要发送表格截图，请将“发送内容”改为“运营系统页面截图”，再选择对应表格。"}</small></label>}
+        {draft.contentType === "text" && <label className="ai-form-wide"><span>{activePreset ? "任务说明 / 附加参数（如财报轮询可填 folderId=目录ID）" : "执行内容（只读 AI 指令）"}</span><textarea required maxLength={4000} rows={activePreset ? 3 : 5} value={draft.prompt} onChange={e => setDraft({ ...draft, prompt: e.target.value })} /><small>{activePreset ? "确定性模式不调用大语言模型，由后端按系统固定口径执行；产生待确认草稿时可在群内回复「@志高助手 确认 XXXX」执行。" : "此类型生成文字回复。要发送表格截图，请将“发送内容”改为“智能管理系统页面截图”，再选择对应表格。"}</small></label>}
         {draft.contentType === "screenshot" && <label className="ai-form-wide"><span>截图页面</span><select required value={draft.sourceRef} onChange={e => setDraft({ ...draft, sourceRef: e.target.value })}><option value="">选择页面</option>{pages.map(([key, label]) => <option key={key} value={key}>{label}</option>)}</select><small>{draft.sourceRef === "workflow:launch-followup" ? "按上海时间取最近一个完整周（周一至周日），截取周报标题、产品图、趋势、全部行和累计周列；超出图片上限会报错，不会截掉内容。" : "使用专用已登录浏览器截取该页面当前内容。"} 登录账号必须与任务创建人一致。</small></label>}
         {draft.contentType === "screenshot" && <label className="ai-form-wide"><span>附带文案（可选）</span><textarea maxLength={4000} rows={4} placeholder="例如：新品周销量趋势数据" value={draft.prompt} onChange={e => setDraft({ ...draft, prompt: e.target.value })} /><small>每次将这段原文和最新完整截图合并为一条图文消息，标题在上、图片在下；留空只发图片。这里填写要发送的文案，不执行 AI 分析指令。编辑保存后从下一次执行生效。</small></label>}
         {draft.contentType === "report_file" && <label className="ai-form-wide"><span>报告文件</span><select required value={draft.sourceRef} onChange={e => setDraft({ ...draft, sourceRef: e.target.value })}><option value="">选择已复核报告</option>{draft.sourceRef && !reports.some(r => r.id === draft.sourceRef) && <option value={draft.sourceRef}>{draft.sourceRef}（不在最近 50 条列表中）</option>}{reports.map(report => <option key={report.id} value={report.id}>{report.name} · {report.id}</option>)}</select><small>每次发送从该报告已保存的证据生成 Excel；报告必须仍归任务创建人所有。</small></label>}

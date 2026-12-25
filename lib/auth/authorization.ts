@@ -139,7 +139,7 @@ export async function requireAppPrincipal(
   }
 
   if (row.status !== "active" || !isAppRole(row.role)) {
-    throw new AuthorizationError(403, "access_denied", "当前账号未获得运营管理系统访问权限");
+    throw new AuthorizationError(403, "access_denied", "当前账号未获得智能管理系统访问权限");
   }
 
   if (!allowedRoles.includes(row.role)) {

@@ -75,7 +75,7 @@ def _error(error: Exception, fallback: str, *, import_shape: bool = False) -> Js
     if isinstance(error, FinanceApiError):
         if import_shape:
             return _json(
-                {"ok": False, "status": "rejected", "message": str(error), "code": error.code},
+                {**error.payload, "ok": False, "status": "rejected", "message": str(error), "code": error.code},
                 error.status,
             )
         return _json({"error": str(error), "code": error.code, **error.payload}, error.status)

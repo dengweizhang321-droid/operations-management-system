@@ -1,4 +1,4 @@
-"""Daily autoimport reconciliation (12:30) and Jackyun post-import link check (00:10).
+"""Daily autoimport reconciliation and Jackyun post-import link check (00:10).
 
 Provides:
 - ``run_daily_gap_reconcile``: compares enabled rules in ``autoimport_rules.json``
@@ -54,6 +54,13 @@ from .automation_models import AutomationLogicalRun, AutomationModuleResult
 
 BEIJING = ZoneInfo("Asia/Shanghai")
 STATE_KEEP_DAYS = 45
+# jd_products' cs_manager source fetches three datasets; each one is judged on its own.
+CS_MANAGER_PARTS: dict[str, tuple[str, str, str]] = {
+    # part: (netshop import source, dataset, name shown to people)
+    "reception": ("jd_cs_reception", "cs_reception_daily", "客服接待数据"),
+    "promoted_orders": ("jd_cs_promoted_orders", "cs_promoted_order_daily", "客服促成订单"),
+    "recommended_orders": ("jd_cs_recommended_orders", "cs_recommended_order_daily", "客服推荐订单"),
+}
 ZERO_FP = "ok"
 
 READER_SERVICES: dict[str, tuple[str, int, str]] = {
@@ -441,21 +448,28 @@ def _get_reader_json(domain: str, path: str, query_params: dict[str, str] | None
     return payload if isinstance(payload, dict) else {}
 
 
-def _load_raw_rules() -> list[dict[str, object]]:
+def _load_rules_checked() -> tuple[list[dict[str, object]], str]:
+    """(valid rules, why the list is incomplete or ""). An unreadable file or a
+    skipped entry must not read as "nothing is missing"."""
     try:
         raw = json.loads(autoimport._rules_path().read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return []
+        return [], "取数规则读取失败"
     rules = raw.get("rules") if isinstance(raw, dict) else None
     if not isinstance(rules, list):
-        return []
+        return [], "取数规则读取失败"
     validated: list[dict[str, object]] = []
     for entry in rules:
         try:
             validated.append(autoimport._validate_rule(entry))
         except Exception:
             continue
-    return validated
+    skipped = len(rules) - len(validated)
+    return validated, f"有 {skipped} 条规则无效，没有检查" if skipped else ""
+
+
+def _load_raw_rules() -> list[dict[str, object]]:
+    return _load_rules_checked()[0]
 
 
 def _store_registries() -> tuple[dict[str, dict[str, object]], dict[str, dict[str, object]], dict[str, dict[str, object]]]:
@@ -594,8 +608,9 @@ def _check_source_batch_imported(
     tmall_stores: dict,
     selfop_accounts: dict,
     market_categories: dict[str, str],
+    part: str = "",
 ) -> tuple[bool, bool]:
-    """Return (has_batch, is_not_applicable) for one (rule, source)."""
+    """Return (has_batch, is_not_applicable) for one (rule, source[, part])."""
     chain = str(rule["chain"])
     account_key = str(rule["accountKey"])
     data_day_str = data_day.isoformat()
@@ -1012,16 +1027,32 @@ def _check_source_batch_imported(
                 check_date=check_date,
                 snapshot=True,
             ), False
+        if source == "cs_manager":
+            def _cs_batch(name: str) -> bool:
+                batch_source, dataset, _ = CS_MANAGER_PARTS[name]
+                return _netshop_batch_exists(
+                    sources=[batch_source],
+                    datasets=[dataset],
+                    shop_candidates=shop_candidates,
+                    data_day=data_day,
+                    check_date=check_date,
+                    snapshot=False,
+                )
+
+            if part == "reception":
+                return _cs_batch(part), False
+            # A day without any 促成/推荐 order leaves no order batch covering it (an empty
+            # export is not imported, and a batch only spans its own rows' dates). The
+            # collector imports the two order files before the reception file
+            # (tools/jd-cs-manager-export.ts, jdCsManagerImportPlan), so a reception batch
+            # covering the day means that day's orders were fetched and there were none.
+            return _cs_batch(part) or _cs_batch("reception"), False
         jd_map: dict[str, tuple[list[str], list[str]]] = {
             "sku_daily": (["jd_sku_daily"], ["sku_daily"]),
             "spu_daily": (["jd_sku_daily"], ["spu_daily"]),
             "trade_overview": (["jd_shop_overview"], ["trade_overview"]),
             "traffic_source": (["jd_traffic_source"], ["traffic_source_daily"]),
             "search_words": (["jd_search_words"], ["search_words_daily"]),
-            "cs_manager": (
-                ["jd_cs_reception", "jd_cs_promoted_orders", "jd_cs_recommended_orders"],
-                ["cs_reception_daily", "cs_promoted_order_daily", "cs_recommended_order_daily"],
-            ),
             "rank_locate": (["jd_rank_locate"], ["rank_locate_daily"]),
             "hot_keywords": (["jd_hot_keywords"], ["hot_keywords_daily"]),
         }
@@ -1140,14 +1171,127 @@ def _gap_fingerprint(items: list[dict[str, object]]) -> str:
     canonical = "|".join(
         sorted(
             f"{item['ruleKey']}:{item['source']}:{item['verdict']}:{item.get('errorClass', '')}"
+            + (f":{item['part']}" if item.get("part") else "")
             for item in items
         )
     )
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
 
 
+def _checked_pairs(chain: str, sources: list[object]) -> list[tuple[object, dict[str, str]]]:
+    """(source, extra item fields) for every thing judged on its own."""
+    pairs: list[tuple[object, dict[str, str]]] = []
+    for source in sources:
+        if chain == "jd_products" and source == "cs_manager":
+            pairs.extend((source, {"part": part}) for part in CS_MANAGER_PARTS)
+        else:
+            pairs.append((source, {}))
+    return pairs
+
+
+DAILY_TEXT_MAX_NAMES = 20
+_DAILY_DATA_NAMES = {
+    "jd_promotion": "推广数据",
+    "jd_customer_service": "客服对话数据",
+}
+
+
+def _daily_item_name(
+    item: dict[str, object],
+    stores: dict[str, dict[str, object]],
+    market_categories: dict[str, str],
+) -> str:
+    """Chinese store and data name for one checked item, without internal keys."""
+    chain = str(item.get("chain") or "")
+    source = str(item.get("source") or "")
+    if item.get("part"):
+        data = CS_MANAGER_PARTS[str(item["part"])][2]
+    else:
+        data = _DAILY_DATA_NAMES.get(chain) or SOURCE_LABELS.get(source) or "数据"
+    if chain == "jackyun_daily":
+        return f"吉客云的{data}"
+    if chain == "jd_logistics":
+        return f"京东物流的{data}"
+    if chain == "jd_self_operated":
+        return f"京东自营的{data}"
+    if chain == "jd_market":
+        return f"京东市场榜单的{market_categories.get(source) or '某个类目'}"
+    if chain == "tmall_warehouse":
+        return "天猫入仓实时库存"
+    platform = "天猫" if chain.startswith("tmall") else "京东"
+    store = stores.get(str(item.get("accountKey") or "")) or {}
+    shop = str(store.get("shopName") or "").strip().removeprefix("天猫-")
+    return f"{platform}{shop or '未登记店铺'}的{data}"
+
+
+def _daily_check_text(
+    *,
+    beijing_now: datetime,
+    target_day: date,
+    corrected: bool,
+    ok_count: int,
+    missing: list[dict[str, object]],
+    not_published: list[dict[str, object]],
+    trial_paused: list[dict[str, object]],
+    not_applicable_count: int,
+    not_due_count: int,
+    stores: dict[str, dict[str, object]],
+    market_categories: dict[str, str],
+    incomplete: str = "",
+) -> str:
+    """The one message sent every day, also when nothing is missing.
+    ``incomplete`` says why the check could not be finished; then the message
+    never claims that nothing is missing."""
+
+    def _names(items: list[dict[str, object]]) -> str:
+        names = [_daily_item_name(i, stores, market_categories) for i in items]
+        shown = "、".join(names[:DAILY_TEXT_MAX_NAMES])
+        return shown if len(names) <= DAILY_TEXT_MAX_NAMES else f"{shown}等 {len(names)} 项"
+
+    expected = ok_count + len(missing)
+    # Missing permission does not fix itself, so it is named apart from data that is just late.
+    no_permission = [i for i in not_published if i.get("noPermission")]
+    waiting = [i for i in not_published if not i.get("noPermission")]
+    text = f"【每日数据检查】{target_day.month} 月 {target_day.day} 日 {beijing_now:%H:%M}。"
+    if incomplete:
+        text += f"今天的检查没能完成：{incomplete}。"
+    else:
+        text += f"昨天的数据应到 {expected} 项，已到 {ok_count} 项"
+        text += "，" if missing or not not_published else "。"
+    if missing:
+        text += f"{'其余规则里' if incomplete else ''}缺 {len(missing)} 项：{_names(missing)}。"
+        fetching = [i for i in missing if i.get("fetching")]
+        if fetching:
+            text += f"正在取：{_names(fetching)}。"
+        # Only a retry the queue really holds is announced, with its real time.
+        retrying = [i for i in missing if i.get("retryAt")]
+        times = sorted({str(i["retryAt"]) for i in retrying})
+        if retrying and len(retrying) == len(missing) and len(times) == 1:
+            text += f"系统 {times[0]} 会再取一次。"
+        else:
+            for at in times:
+                text += f"系统 {at} 会再取一次：{_names([i for i in retrying if i['retryAt'] == at])}。"
+    elif not incomplete and not not_published:
+        text += "没有缺的。"
+    if no_permission:
+        text += f"有 {len(no_permission)} 项没有权限，需要处理：{_names(no_permission)}。"
+    if corrected:
+        text += "之前报缺的数据已经补齐。"
+    if waiting:
+        text += f"另有 {len(waiting)} 项平台还没出数或暂时取不到：{_names(waiting)}。"
+    if trial_paused:
+        text += f"另有 {len(trial_paused)} 项今天停试：{_names(trial_paused)}。"
+    if not_applicable_count:
+        text += f"另有 {not_applicable_count} 项今天不适用。"
+    if not_due_count:
+        text += f"另有 {not_due_count} 项还没到取数时间。"
+    return text
+
+
 def _load_schedule_runs_for_day(
     target_day: date,
+    *,
+    now: datetime | None = None,
 ) -> tuple[dict[tuple[str, str], dict[str, Any]], dict[tuple[str, str], str]]:
     """Load schedule AutomationLogicalRun & AutomationModuleResult via ORM (workflow roles) or HTTP (workflow_reader:8061)."""
     day_str = target_day.isoformat()
@@ -1161,6 +1305,8 @@ def _load_schedule_runs_for_day(
         )
         runs_map: dict[tuple[str, str], dict[str, Any]] = {}
         evidence_map: dict[tuple[str, str], str] = {}
+        rules_by_key = {rule["ruleKey"]: rule for rule in _load_raw_rules()}
+        current = _as_beijing_now(now)
         for r in runs:
             summary = r.plan_summary if isinstance(r.plan_summary, dict) else {}
             source_errors = summary.get("sourceErrors") if isinstance(summary.get("sourceErrors"), dict) else {}
@@ -1170,10 +1316,17 @@ def _load_schedule_runs_for_day(
                 "final_outcome": str(summary.get("finalOutcome") or ""),
                 "source_errors": {str(k): str(v or "") for k, v in source_errors.items()},
                 "last_error_class": str(summary.get("needsHumanReason") or summary.get("lastErrorClass") or ""),
+                "next_retry_at": autoimport.next_retry_at(r, rules_by_key.get(summary.get("ruleKey")), current),
+                "retry_sources": set(),
             }
         if runs:
+            by_id = {str(run["logical_run_id"]): run for run in runs_map.values()}
             for res in AutomationModuleResult.objects.filter(logical_run_id__in=[r.logical_run_id for r in runs]):
                 evidence_map[(str(res.logical_run_id), str(res.dataset))] = str(res.evidence_source or "")
+                # Same test tick_and_claim uses: these sources are still offered to a retry.
+                run_entry = by_id.get(str(res.logical_run_id))
+                if run_entry and res.import_status != "succeeded" and res.business_state != "verified":
+                    run_entry["retry_sources"].add(str(res.dataset))
         return runs_map, evidence_map
 
     def _http() -> tuple[dict[tuple[str, str], dict[str, Any]], dict[tuple[str, str], str]]:
@@ -1308,11 +1461,11 @@ def run_daily_gap_reconcile(
     force: bool = False,
     commit_digest: bool = True,
 ) -> dict[str, object]:
-    """12:30 daily gap reconciliation comparing enabled rules vs DB import batches."""
+    """Daily gap reconciliation comparing enabled rules vs DB import batches."""
     beijing_now = _as_beijing_now(now)
     target_day = _as_date(check_date, now=beijing_now)
     data_day = target_day - timedelta(days=1)
-    rules = _load_raw_rules()
+    rules, rule_problem = _load_rules_checked()
     paused_trial_rules = autoimport.load_paused_trial_rules(target_day)
     jd_stores, tmall_stores, selfop_accounts = _store_registries()
     market_categories = _market_category_names()
@@ -1320,7 +1473,7 @@ def run_daily_gap_reconcile(
     runs_by_pair: dict[tuple[str, str], dict[str, Any]] = {}
     evidence_by_run_source: dict[tuple[str, str], str] = {}
     if rules:
-        runs_by_pair, evidence_by_run_source = _load_schedule_runs_for_day(target_day)
+        runs_by_pair, evidence_by_run_source = _load_schedule_runs_for_day(target_day, now=beijing_now)
 
     ok_items: list[dict[str, object]] = []
     missing_items: list[dict[str, object]] = []
@@ -1340,8 +1493,9 @@ def run_daily_gap_reconcile(
         )
         if not rule["enabled"] or store_disabled or rule_key in paused_trial_rules:
             reason = "trial_paused_today" if rule_key in paused_trial_rules else "rule_or_store_disabled"
-            for src in rule["sources"]:
+            for src, part in _checked_pairs(chain, rule["sources"]):
                 disabled_items.append({
+                    **part,
                     "ruleKey": rule_key,
                     "chain": chain,
                     "accountKey": account_key,
@@ -1353,8 +1507,9 @@ def run_daily_gap_reconcile(
 
         sched_time = autoimport._parse_hhmm(str(rule["schedule"]["at"]))
         if target_day > beijing_now.date() or (target_day == beijing_now.date() and beijing_now.time() < sched_time):
-            for src in rule["sources"]:
+            for src, part in _checked_pairs(chain, rule["sources"]):
                 not_due_items.append({
+                    **part,
                     "ruleKey": rule_key,
                     "chain": chain,
                     "accountKey": account_key,
@@ -1367,7 +1522,7 @@ def run_daily_gap_reconcile(
         run = runs_by_pair.get((chain, account_key))
         source_errors = run["source_errors"] if run else {}
 
-        for src in rule["sources"]:
+        for src, part in _checked_pairs(chain, rule["sources"]):
             src_str = str(src)
             evidence_src = (
                 evidence_by_run_source.get((run["logical_run_id"], src_str), "")
@@ -1385,9 +1540,11 @@ def run_daily_gap_reconcile(
                 tmall_stores=tmall_stores,
                 selfop_accounts=selfop_accounts,
                 market_categories=market_categories,
+                part=part.get("part", ""),
             )
             if has_batch:
                 ok_items.append({
+                    **part,
                     "ruleKey": rule_key,
                     "chain": chain,
                     "accountKey": account_key,
@@ -1398,6 +1555,7 @@ def run_daily_gap_reconcile(
 
             if cfg_na or evidence_src == "not_applicable":
                 not_applicable_items.append({
+                    **part,
                     "ruleKey": rule_key,
                     "chain": chain,
                     "accountKey": account_key,
@@ -1413,12 +1571,14 @@ def run_daily_gap_reconcile(
             )
             if is_not_published:
                 not_published_items.append({
+                    **part,
                     "ruleKey": rule_key,
                     "chain": chain,
                     "accountKey": account_key,
                     "source": src_str,
                     "verdict": "source_not_published",
                     "errorClass": err_cls or evidence_src,
+                    "noPermission": evidence_src == "no_permission" or "NO_PERMISSION" in err_cls,
                     "reason": f"来源未出数或受限（{evidence_src or err_cls}）",
                 })
                 continue
@@ -1429,7 +1589,20 @@ def run_daily_gap_reconcile(
                 else f"库中无 {data_day.isoformat()} 完整导入批次"
                 + (f"（任务报错 {err_cls}）" if err_cls else f"（任务状态 {run['overall_status']}）")
             )
+            retry_at = (
+                run.get("next_retry_at")
+                if run and src_str in run.get("retry_sources", set())
+                else None
+            )
+            # Running, or queued with no later start time: it is being fetched now.
+            fetching = bool(run) and (
+                run["overall_status"] == "running"
+                or (run["overall_status"] == "pending_claim" and "next_retry_at" in run and run["next_retry_at"] is None)
+            )
             missing_items.append({
+                **part,
+                "fetching": fetching,
+                "retryAt": retry_at.strftime("%H:%M") if retry_at and not fetching else "",
                 "ruleKey": rule_key,
                 "chain": chain,
                 "accountKey": account_key,
@@ -1454,6 +1627,9 @@ def run_daily_gap_reconcile(
                     "reason": "promotionStatus=not_applicable",
                 })
 
+    # Nothing expected at all means the check saw nothing, not that all data arrived.
+    incomplete = rule_problem or ("" if ok_items or missing_items else "没有一项应到的数据")
+
     actionable_gaps = [*missing_items, *not_published_items]
     gap_digest = _gap_fingerprint(actionable_gaps)
 
@@ -1464,7 +1640,12 @@ def run_daily_gap_reconcile(
         state = _read_state_file(state_path)
         prev_entry = state["days"].get(day_key) or {}
         previous_digest = prev_entry.get("gap_digest") if isinstance(prev_entry.get("gap_digest"), str) else None
-        if not actionable_gaps and previous_digest in {None, ZERO_FP}:
+        if incomplete:
+            # An unfinished check is never recorded as a result that was reported.
+            should_notify = False
+            deduplicated = False
+            status = "check_incomplete"
+        elif not actionable_gaps and previous_digest in {None, ZERO_FP}:
             should_notify = False
             deduplicated = False
             status = "ok_no_gap"
@@ -1488,10 +1669,12 @@ def run_daily_gap_reconcile(
 
     def _format_gap_line(item: dict[str, object]) -> str:
         src_name = SOURCE_LABELS.get(str(item["source"]), str(item["source"]))
+        if item.get("part"):
+            src_name = CS_MANAGER_PARTS[str(item["part"])][2]
         return f"· {item['ruleKey']} / {src_name}（{item['accountKey']}）：{item['reason']}"
 
     header = (
-        f"【12:30 自动导入日对账】检查日 {day_key}（数据日 {data_day.isoformat()}）"
+        f"【自动导入日对账】检查日 {day_key}（数据日 {data_day.isoformat()}）"
         f" | 正常 {len(ok_items)} | 真缺失 {len(missing_items)} | 未出数 {len(not_published_items)}"
         f" | 不适用 {len(not_applicable_items)} | 停用/停试 {len(disabled_items)}"
     )
@@ -1514,6 +1697,8 @@ def run_daily_gap_reconcile(
         max_bytes=alert_digest.DEFAULT_MAX_BYTES,
         overflow_hint="（另有 {omitted} 条已折叠，请查看任务队列运行记录）",
     )
+    if incomplete:
+        digest_text = f"【自动导入日对账】检查日 {day_key}：今天的检查没能完成：{incomplete}。"
 
     return {
         "date": day_key,
@@ -1538,6 +1723,20 @@ def run_daily_gap_reconcile(
         "disabled": disabled_items,
         "notDue": not_due_items,
         "digestText": digest_text,
+        "dailyText": _daily_check_text(
+            beijing_now=beijing_now,
+            target_day=target_day,
+            corrected=status == "corrected_zero_gap",
+            ok_count=len(ok_items),
+            missing=missing_items,
+            not_published=not_published_items,
+            trial_paused=[i for i in disabled_items if i.get("reason") == "trial_paused_today"],
+            not_applicable_count=len(not_applicable_items),
+            not_due_count=len(not_due_items),
+            stores={**selfop_accounts, **tmall_stores, **jd_stores},
+            market_categories=market_categories,
+            incomplete=incomplete,
+        ),
     }
 
 

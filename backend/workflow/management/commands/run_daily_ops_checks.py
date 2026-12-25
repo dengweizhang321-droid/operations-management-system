@@ -1,4 +1,4 @@
-"""Run scheduled daily operations checks (12:30 gap reconcile & 00:10 Jackyun link check)."""
+"""Run scheduled daily operations checks (daily gap reconcile & 00:10 Jackyun link check)."""
 
 from __future__ import annotations
 
@@ -11,14 +11,14 @@ from workflow import autoimport_daily_gap as gap_checks
 
 
 class Command(BaseCommand):
-    help = "运行日常运营自动化巡检（12:30 自动导入日对账 gap 与 00:10 吉客云跨表断链核查 jackyun-links）。"
+    help = "运行日常运营自动化巡检（每日自动导入对账 gap 与 00:10 吉客云跨表断链核查 jackyun-links）。"
 
     def add_arguments(self, parser) -> None:
         parser.add_argument(
             "--check",
             choices=("gap", "jackyun-links", "all"),
             default="all",
-            help="要运行的核查项：gap（12:30 日对账）、jackyun-links（00:10 跨表断链）或 all（全部）",
+            help="要运行的核查项：gap（每日对账）、jackyun-links（00:10 跨表断链）或 all（全部）",
         )
         parser.add_argument(
             "--date",

@@ -366,7 +366,7 @@ tr:nth-child(even) {{ background: #f8fafc; }}
 </head>
 <body>
 <h1>{html_lib.escape(title)}</h1>
-<div class="meta">生成时间：{now_str} · TERUISI 运营管理系统 AI 助手</div>
+<div class="meta">生成时间：{now_str} · 智能管理系统 AI 助手</div>
 {raw_html or ''.join(blocks)}
 </body>
 </html>"""

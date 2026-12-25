@@ -29,7 +29,7 @@ import zipfile
 from django.conf import settings
 
 from .errors import FinanceApiError
-from .import_service import import_finance_payload, validate_import_payload
+from .import_service import import_finance_payload, removed_scope_check, validate_import_payload
 from .models import FinanceImportBatch
 from .reconcile_service import generate_post_import_reconciliations
 
@@ -40,6 +40,7 @@ MAX_ZIP_UNCOMPRESSED_BYTES = 20 * 1024 * 1024
 MAX_XML_MEMBER_BYTES = 8 * 1024 * 1024
 MAX_ROWS_PER_SHEET = 25_000
 MAX_POLL_FILES = 25
+MAX_DRAFT_SUMMARY = 800
 
 ALLOWED_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 HEX_64_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -949,6 +950,9 @@ def _build_draft_payload(
     node_id: str,
     folder_id: str,
 ) -> dict[str, Any]:
+    removal = None
+    if dry_run["workbookKind"] == "monthly_finance":
+        removal = removed_scope_check(dry_run["normalizedPayload"]["months"])
     kind = str(dry_run["workbookKind"])
     file_name = str(dry_run["fileName"])
     raw_hash = str(dry_run["rawFileHash"])
@@ -967,10 +971,24 @@ def _build_draft_payload(
         )
         title = f"钉盘快递费率导入确认：{file_name}"
 
+    confirm_fields: dict[str, str] = {}
+    summary_text = summary_text[:500]
+    if removal:
+        # Confirming the draft is the approval to delete, so the token travels with it only
+        # when every removed name fits into what the person reads before confirming.
+        warned = f"注意：比系统已有数据少：{removal['text']}。确认导入会删掉这些数据。{summary_text}"
+        if len(warned) <= MAX_DRAFT_SUMMARY:
+            summary_text = warned
+            confirm_fields = {"confirmRemovalToken": str(removal["token"])}
+        else:
+            summary_text = (
+                f"注意：《{file_name}》比系统已有数据少 {len(removal['removedScopes'])} 个核算主体/店铺，"
+                "名单过长无法在此完整列出，本草稿确认后不会入库，请到数据导入页上传该文件核对。"
+            )[:MAX_DRAFT_SUMMARY]
     return {
         "actionKind": "finance_workbook_import_draft",
         "title": title[:160],
-        "summary": summary_text[:500],
+        "summary": summary_text,
         "fileDigest": raw_hash,
         "workbookKind": kind,
         "nodeId": node_id,
@@ -989,6 +1007,7 @@ def _build_draft_payload(
             "dryRunSummary": summary_info,
             "warnings": dry_run.get("warnings", []),
             "normalizedPayload": dry_run["normalizedPayload"],
+            **confirm_fields,
         },
     }
 
@@ -1230,7 +1249,12 @@ def confirm_drive_import(
         normalized = dry_run["normalizedPayload"]
 
     if workbook_kind == "monthly_finance":
-        import_res = import_finance_payload(normalized, actor_email)
+        # Only the draft's own marker counts; one inside the workbook payload is ignored.
+        import_res = import_finance_payload(
+            {k: v for k, v in normalized.items() if k != "confirmRemovalToken"},
+            actor_email,
+            confirm_removal_token=str(payload.get("confirmRemovalToken") or ""),
+        )
         if not import_res.get("ok"):
             raise FinanceApiError(
                 str(import_res.get("message") or "财报导入被拒绝"),

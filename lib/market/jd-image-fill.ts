@@ -49,7 +49,7 @@ const JD_MARKET_IMAGE_FILL_DEADLINE_MS = 10 * 60_000;
 export function normalizeBaseUrl(value: string) {
   const url = new URL(value);
   if (url.protocol !== "http:" || !["127.0.0.1", "localhost"].includes(url.hostname) || (url.pathname !== "/" && url.pathname !== "")) {
-    throw new Error("市场图片修复只允许访问本机运营系统根地址");
+    throw new Error("市场图片修复只允许访问本机智能管理系统根地址");
   }
   return url.toString().replace(/\/$/, "");
 }
@@ -59,7 +59,7 @@ export async function jsonRequest<T>(url: string, init?: RequestInit, request: M
   const signal = init?.signal ? AbortSignal.any([init.signal, timeoutSignal]) : timeoutSignal;
   const response = await request(url, { ...init, signal });
   const body = await response.json().catch(() => null) as (T & { error?: string }) | null;
-  if (!response.ok || !body) throw new Error(body?.error || `运营系统请求失败：HTTP ${response.status}`);
+  if (!response.ok || !body) throw new Error(body?.error || `智能管理系统请求失败：HTTP ${response.status}`);
   return body;
 }
 

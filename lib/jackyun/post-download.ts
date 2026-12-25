@@ -90,7 +90,7 @@ export function assertComboRelationBaseline(
 ) {
   if (!previous) {
     throw new JackyunValidationError(
-      "运营管理系统没有可用的组合装成功批次基线；替换性导入已停止。",
+      "智能管理系统没有可用的组合装成功批次基线；替换性导入已停止。",
       { currentRowCount, previousBatchId: null, previousRowCount: null },
     );
   }

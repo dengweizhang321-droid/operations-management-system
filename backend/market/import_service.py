@@ -511,7 +511,7 @@ def refresh_superseded_sku_totals(payload: dict[str, object], principal: Princip
     """Recalculate the stored totals of every product of a replaced category; dryRun is the default."""
     dry_run = payload.get("dryRun", True)
     if not set(payload) <= {"action", "dryRun"} or not isinstance(dry_run, bool):
-        raise _error("刷新 SKU 累计参数无效")
+        raise MarketApiError("刷新 SKU 累计参数无效")
     codes = sorted(set(MarketRankingEntry.objects.filter(
         category__in=SUPERSEDED_CATEGORIES).order_by().values_list("sku_code", flat=True).distinct()))
     stored = MarketSkuGmvTotal.objects.in_bulk(codes)

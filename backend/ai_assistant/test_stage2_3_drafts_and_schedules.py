@@ -1022,15 +1022,18 @@ class Stage23DeterministicSchedulesTests(TestCase):
             ("GET", "/api/market/benchmark-groups"): market_views.benchmark_groups,
         }
 
-        # 1) ops_daily_gap_reconcile via HMAC HTTP: no alerts -> denied/schedule_no_alerts, then gap -> sent
+        # 1) ops_daily_gap_reconcile via HMAC HTTP: no gap -> daily check still sent, then gap -> sent
         _, q1 = self._create_and_queue("ops_daily_gap_reconcile", hour=12, minute=30)
         sender = Mock(side_effect=_accepted_delivery)
-        with patch("workflow.autoimport_daily_gap.run_daily_gap_reconcile", return_value={"date": "2026-12-23", "status": "ok_no_gap", "shouldNotify": False, "gapDigest": "ok", "counts": {"missing": 0}, "digestText": ""}), \
+        with patch("workflow.autoimport_daily_gap.run_daily_gap_reconcile", return_value={"date": "2026-12-23", "status": "ok_no_gap", "shouldNotify": False, "gapDigest": "ok", "counts": {"missing": 0}, "digestText": "", "dailyText": "【每日数据检查】昨天的数据应到 24 项，已到 24 项，没有缺的。"}), \
+                patch("workflow.autoimport_daily_gap.ack_daily_gap_digest") as mock_ack_none, \
                 patch("ai_assistant.system_actions.urllib.request.urlopen", side_effect=_route_map(self.rf, routes)) as mock_open:
             schedules.step(reader, sender)
-        sender.assert_not_called()
+        self.assertIn("没有缺的", sender.call_args.args[1])
+        self.assertEqual(mock_open.call_count, 1)
         self.assertEqual(mock_open.call_args.args[0].full_url, "http://127.0.0.1:8062/api/workflow/ops-checks/gap")
-        self.assertEqual(m.AiDingTalkScheduleRun.objects.get(pk=q1["id"]).error_code, "schedule_no_alerts")
+        self.assertEqual(m.AiDingTalkScheduleRun.objects.get(pk=q1["id"]).status, "sent")
+        mock_ack_none.assert_not_called()
 
         _, q2 = self._create_and_queue("ops_daily_gap_reconcile", hour=12, minute=31)
         with patch("workflow.autoimport_daily_gap.run_daily_gap_reconcile", return_value={"date": "2026-12-23", "status": "gaps_found", "shouldNotify": True, "gapDigest": "abc123", "counts": {"missing": 1}, "digestText": "【12:30 自动导入日对账】真缺失 1 项"}), \
@@ -1249,6 +1252,45 @@ class Stage23DeterministicSchedulesTests(TestCase):
         self.assertEqual(m.AiDingTalkScheduleRun.objects.get(pk=q_inv["id"]).status, "sent")
         inv_draft = AiConfirmedActionDraft.objects.get(action_kind="replenishment_dispatch_draft")
         self.assertIn(f"确认 {inv_draft.confirm_code}", sender.call_args.args[1])
+
+    def test_finance_drive_poll_gives_no_code_when_removal_list_would_be_cut(self):
+        reader = lambda: dingtalk_settings.effective(self.config)
+        sender = Mock(side_effect=_accepted_delivery)
+        routes = {("POST", "/api/finance/drive-ingest/poll"): finance_views.drive_ingest_poll}
+
+        def candidate(index):
+            raw_hash = str(index) * 64
+            name = f"财报{index}.xlsx"
+            return {
+                "title": f"钉盘财报导入确认：{name}",
+                "summary": "注意：比系统已有数据少：" + f"店铺{index}、" * 140,
+                "fileName": name,
+                "payload": {
+                    "workbookKind": "monthly_finance",
+                    "nodeId": f"node-{index}",
+                    "fileName": name,
+                    "rawFileHash": raw_hash,
+                    "normalizedPayload": {"rawFileHash": raw_hash, "months": []},
+                    "confirmRemovalToken": raw_hash,
+                },
+            }
+
+        _, queued = self._create_and_queue("finance_drive_poll", hour=10, minute=0)
+        poll_resp = {"ok": True, "polledCount": 5, "drafts": [candidate(i) for i in range(1, 6)], "rejectedFiles": []}
+        with patch("finance.drive_ingest.poll_drive_folder", return_value=poll_resp), \
+                patch("ai_assistant.system_actions.urllib.request.urlopen", side_effect=_route_map(self.rf, routes)):
+            schedules.step(reader, sender)
+        self.assertEqual(m.AiDingTalkScheduleRun.objects.get(pk=queued["id"]).status, "sent")
+        text = sender.call_args.args[1]
+        drafts = list(AiConfirmedActionDraft.objects.filter(action_kind="finance_workbook_import_draft"))
+        self.assertTrue(0 < len(drafts) < 5)
+        # Every draft that has a code shows its whole removal list in the delivered text.
+        for draft in drafts:
+            self.assertIn(f"确认 {draft.confirm_code}", text)
+            self.assertIn(draft.summary, text)
+        self.assertIn(f"以下 {5 - len(drafts)} 份比系统已有数据少", text)
+        self.assertIn("请到数据导入页上传核对：", text)
+        self.assertIn("《财报5.xlsx》", text)
 
     def test_jzt_daily_patrol_shadow_vs_pending_confirm(self):
         reader = lambda: dingtalk_settings.effective(self.config)
