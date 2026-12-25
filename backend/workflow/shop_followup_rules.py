@@ -20,6 +20,9 @@ CATCH_UP_DAYS = 7
 CHECKED_STATES = ("done", "not_comparable", "not_covered")
 NOT_COVERED_LINE = "在卖的货都不在广东仓监控清单里，缺货没查"
 LIST_ONLY = "这家店这一项只列数字"
+TMALL = "天猫"
+# 环比用的全店成交从哪里来；天猫没有全店概况，是各商品相加。
+OVERVIEW_LABELS = {"京东": "京东交易概况", TMALL: "天猫商品支付合计"}
 
 
 def _parse_time(value: object) -> datetime | None:
@@ -47,13 +50,17 @@ def series(rows: list | None, amount_key: str) -> dict[date, dict]:
 
 
 def sales_series(facts: dict) -> dict:
-    """``facts`` = {"netshop", "sales"}; an unreadable source is ``None``."""
+    """``facts`` = {"netshop", "sales", "platform"}; an unreadable source is ``None``.
+
+    ``jd`` 是网店侧逐日成交，天猫店也放在这个键里。
+    """
     netshop, sales = facts.get("netshop"), facts.get("sales")
     return {
         "jd": None if netshop is None else series(netshop.get("overview"), "amountCents"),
         "erp": None if sales is None else series(sales.get("current"), "positiveCents"),
         "erpPrevious": None if sales is None else series(sales.get("previousYear"), "positiveCents"),
         "erpShopMissing": sales is not None and sales.get("shopFound") is False,
+        "label": OVERVIEW_LABELS[facts.get("platform") or "京东"],
     }
 
 
@@ -86,7 +93,8 @@ def _erp_went_quiet(data: dict, day: date) -> bool:
 def window(kind: str, data: dict, day: date, drop_percent: int) -> dict:
     """``state``: done / missing / not_comparable. ``met`` is only meaningful when done."""
     if kind == "sales_mom":
-        current_source, previous_source, label = data["jd"], data["jd"], "京东交易概况"
+        current_source, previous_source = data["jd"], data["jd"]
+        label = data.get("label") or OVERVIEW_LABELS["京东"]
         current_days = _days(day, 7)
         previous_days = _days(day - timedelta(days=7), 7)
     else:
@@ -207,9 +215,23 @@ def unknown_codes(stock: dict) -> list[str]:
 
 
 
-def stock_window(facts: dict, check_date: date, data_date: date, tracked: set[str]) -> dict:
-    """广东仓监控清单与近 30 天有成交 SKU 按货品编码对应；清单外不判断。
+def _shipment_gaps(sales: dict | None, data_date: date) -> list[str]:
+    if sales is None or "products" not in sales:
+        return ["吉客云发货数据没读到"]
+    if sales.get("shopFound") is False:
+        return ["吉客云里没找到这家店"]
+    cutoff = sales.get("dataCutoffDate") or ""
+    if cutoff <= (data_date - timedelta(days=2)).isoformat():
+        return [f"吉客云发货数据只到 {cutoff or '无'}"]
+    if not sales["products"]:
+        return ["吉客云近 30 天没有这家店的发货，请核对店名"]
+    return []
 
+
+def stock_window(facts: dict, check_date: date, data_date: date, tracked: set[str]) -> dict:
+    """广东仓监控清单与在卖的货按货品编码对应；清单外不判断。
+
+    京东用近 30 天有成交 SKU 的商家编码；天猫对不到商家编码，用吉客云这家店近 30 天发过的货。
     ``tracked`` 是已有未结缺货问题的货品编码：断货久了会掉出“有成交”名单，仍须复查。
     """
     netshop, inventory = facts.get("netshop"), facts.get("inventory")
@@ -222,7 +244,10 @@ def stock_window(facts: dict, check_date: date, data_date: date, tracked: set[st
         if not snapshot or snapshot < check_date.isoformat():
             missing.append(f"缺 {check_date.month} 月 {check_date.day} 日库存快照（最新 {snapshot or '无'}）")
     covered = []
-    if netshop is None:
+    tmall = facts.get("platform") == TMALL
+    if tmall:
+        missing += _shipment_gaps(facts.get("sales"), data_date)
+    elif netshop is None:
         missing.append("京东商品数据读取失败")
     else:
         covered = netshop.get("skuDays") or []
@@ -235,18 +260,21 @@ def stock_window(facts: dict, check_date: date, data_date: date, tracked: set[st
         return {"state": "missing", "dataDate": snapshot, "missing": missing, "products": {}, "coverage": None}
 
     watched = {item["productCode"].strip(): item for item in inventory.get("items") or []}
+    # (货品编码, 近 30 天金额, SKU 编号)
+    goods = ([(item["productCode"], item["positiveCents30"], None) for item in facts["sales"]["products"]] if tmall
+             else [(sku.get("merchantCode"), sku["amount30Cents"], sku["skuId"]) for sku in netshop["skus"]])
     sold: dict[str, list] = {}
     total = 0
-    for sku in netshop["skus"]:
-        total += sku["amount30Cents"]
-        code = (sku.get("merchantCode") or "").strip()
+    for code, cents, sku_id in goods:
+        total += cents
+        code = (code or "").strip()
         if code:
-            sold.setdefault(code, []).append(sku)
+            sold.setdefault(code, []).append((cents, sku_id))
     if not (set(sold) & set(watched)) and not tracked:
         return {"state": "not_covered", "dataDate": snapshot, "missing": [], "products": {}, "coverage": None}
     products = {}
     for code in sorted((set(sold) & set(watched)) | tracked):
-        item, skus = watched.get(code), sold.get(code, [])
+        item, rows = watched.get(code), sold.get(code, [])
         if item is None:
             products[code] = {"verdict": "removed", "name": ""}
             continue
@@ -257,19 +285,20 @@ def stock_window(facts: dict, check_date: date, data_date: date, tracked: set[st
             "planQuantity": item.get("replenishmentQuantity"),
             "planOrderDate": item.get("latestReplenishmentOrderDate"),
             "unknownReason": unknown_reason(item),
-            "amount30Cents": sum(sku["amount30Cents"] for sku in skus),
-            "skuCount": len(skus), "skuIds": [sku["skuId"] for sku in skus][:10],
+            "amount30Cents": sum(cents for cents, _sku_id in rows),
+            **({"basis": "shipment"} if tmall else
+               {"skuCount": len(rows), "skuIds": [sku_id for _cents, sku_id in rows][:10]}),
         }
     # 判断不了的和人工标健康不判断的，都不算覆盖到了。
     judged = {code for code in set(sold) & set(watched)
               if products[code]["verdict"] not in ("unknown", "manual_healthy")}
-    matched_skus = [sku for code in judged for sku in sold[code]]
-    matched = sum(sku["amount30Cents"] for sku in matched_skus)
+    matched_rows = [row for code in judged for row in sold[code]]
+    matched = sum(cents for cents, _sku_id in matched_rows)
     return {
         "state": "done", "dataDate": snapshot, "missing": [], "products": products,
-        "coverage": {"bp": matched * 10_000 // total if total else 0, "skuCount": len(netshop["skus"]),
-                     "matchedCodes": len(judged), "matchedSkuCount": len(matched_skus),
-                     "days": len(covered)},
+        "coverage": {"bp": matched * 10_000 // total if total else 0, "skuCount": len(goods),
+                     "matchedCodes": len(judged), "matchedSkuCount": len(matched_rows),
+                     **({"basis": "shipment"} if tmall else {"days": len(covered)})},
         "version": inventory.get("version"), "sourceSnapshot": inventory.get("sourceSnapshot"),
     }
 
@@ -313,6 +342,8 @@ def _cause(identifier: str, label: str, state: str = "ok", **values) -> dict:
 def build_causes(kind: str, facts: dict, data_date: date, earlier_prices: dict) -> list[dict]:
     """固定顺序：访客、转化率、推广花费、主力商品、竞品（同比再加大单）。缺数照样列出。"""
     netshop, inventory = facts.get("netshop") or {}, facts.get("inventory")
+    tmall = facts.get("platform") == TMALL
+    visitor_label, rate_label = ("商品访客", "购买率（估）") if tmall else ("访客", "转化率")
     days = {row["date"]: row for row in netshop.get("overview") or []}
     near = [day.isoformat() for day in _days(data_date, 7)]
     prior = [day.isoformat() for day in _days(data_date - timedelta(days=7), 7)]
@@ -324,26 +355,32 @@ def build_causes(kind: str, facts: dict, data_date: date, earlier_prices: dict) 
     causes = []
     visitors, visitors_before = total(near, "visitors"), total(prior, "visitors")
     if visitors is None or visitors_before is None:
-        causes.append(_cause("visitors", "访客", "missing", note="缺天，没算"))
+        causes.append(_cause("visitors", visitor_label, "missing", note="缺天，没算"))
     else:
-        causes.append(_cause("visitors", "访客", trend=trend(visitors, visitors_before), current=count_text(visitors),
-                             previous=count_text(visitors_before), change=change_text(visitors, visitors_before),
-                             note="按天相加") | {"raw": {"current": visitors, "previous": visitors_before}})
+        causes.append(_cause("visitors", visitor_label, trend=trend(visitors, visitors_before),
+                             current=count_text(visitors), previous=count_text(visitors_before),
+                             change=change_text(visitors, visitors_before),
+                             note="按商品相加，有重复" if tmall else "按天相加")
+                      | {"raw": {"current": visitors, "previous": visitors_before}})
 
     buyers, buyers_before = total(near, "buyers"), total(prior, "buyers")
     amount, amount_before = total(near, "amountCents"), total(prior, "amountCents")
     if None in (buyers, buyers_before, amount, amount_before) or not visitors or not visitors_before:
-        causes.append(_cause("conversion", "转化率", "missing", note="缺天或访客为 0，没算"))
+        causes.append(_cause("conversion", rate_label, "missing", note="缺天或访客为 0，没算"))
     else:
         rate, rate_before = buyers / visitors, buyers_before / visitors_before
         price = ""
-        if buyers and buyers_before:
-            price = f"客单价 {money(amount // buyers)}，前 7 天 {money(amount_before // buyers_before)}"
-        causes.append(_cause("conversion", "转化率", trend=trend(rate, rate_before), current=f"{rate * 100:.2f}%",
+        raw = {"buyers": buyers, "previousBuyers": buyers_before, "visitors": visitors,
+               "previousVisitors": visitors_before}
+        if tmall:  # 买家按商品相加有重复，算不出客单价。
+            price = "按商品相加算的，只看涨跌"
+        else:
+            raw |= {"amountCents": amount, "previousAmountCents": amount_before}
+            if buyers and buyers_before:
+                price = f"客单价 {money(amount // buyers)}，前 7 天 {money(amount_before // buyers_before)}"
+        causes.append(_cause("conversion", rate_label, trend=trend(rate, rate_before), current=f"{rate * 100:.2f}%",
                              previous=f"{rate_before * 100:.2f}%", change=change_text(rate, rate_before), note=price)
-                      | {"raw": {"buyers": buyers, "previousBuyers": buyers_before, "visitors": visitors,
-                                 "previousVisitors": visitors_before, "amountCents": amount,
-                                 "previousAmountCents": amount_before}})
+                      | {"raw": raw})
 
     spend = {row["date"]: row for row in netshop.get("promotion") or []}
     now_spend, before_spend = total(near, "spendCents", spend), total(prior, "spendCents", spend)
@@ -358,7 +395,8 @@ def build_causes(kind: str, facts: dict, data_date: date, earlier_prices: dict) 
 
     skus = netshop.get("skus") or []
     watched = {item["productCode"]: item for item in (inventory or {}).get("items") or []}
-    fallen = sorted((sku for sku in skus if sku["amountCurrentCents"] < sku["amountPreviousCents"]),
+    fallen = sorted((sku for sku in skus
+                     if sku["amountCurrentCents"] < sku["amountPreviousCents"] and not sku.get("isService")),
                     key=lambda sku: sku["amountCurrentCents"] - sku["amountPreviousCents"])[:3]
     have = set(netshop.get("skuDays") or [])
     gaps = [day for day in _days(data_date, 14) if day.isoformat() not in have]
@@ -383,7 +421,9 @@ def build_causes(kind: str, facts: dict, data_date: date, earlier_prices: dict) 
                 parts.append(f"挂牌价 {price / 100:,.0f} 元（和 7 天前一样）")
             if sku.get("productStatus") == "下架":
                 parts.append("已下架")
-            if inventory is None:
+            if tmall:
+                pass  # 商品对不到货品编码，不写库存。
+            elif inventory is None:
                 parts.append("库存没读到")
             elif item is None:
                 parts.append("库存没查")

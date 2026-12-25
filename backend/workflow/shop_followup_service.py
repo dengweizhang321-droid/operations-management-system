@@ -188,7 +188,7 @@ def _evaluate_shop(shop: dict, facts: dict, config: dict, check_date: date) -> t
     data_date = check_date - timedelta(days=1)
     drop = config["rules"]["dropPercent"]
     store_key = shop["storeKey"]
-    facts = {**facts, "hasPromotion": shop.get("hasPromotion", True)}
+    facts = {**facts, "hasPromotion": shop.get("hasPromotion", True), "platform": shop["platform"]}
     row = ShopFollowupCheck.objects.select_for_update().filter(store_key=store_key, run_date=check_date).first()
     result = dict(row.result) if row else {}
     active = {(issue.kind, issue.object_key): issue for issue in ShopFollowupIssue.objects.select_for_update()
