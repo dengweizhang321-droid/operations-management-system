@@ -248,6 +248,7 @@ def _allocate_once(
 
     # 已经定下的先全部原样放回去，再按规则分剩下的。不然前面新冒出来的货会被已经拿够的计划先拿走。
     exact_segments: set[int] = set()
+    changed_segments: list[int] = []  # 定过分摊、后来起止或认到数变了的段
     for index in order:
         segment = segments[index]
         covering = [
@@ -259,6 +260,8 @@ def _allocate_once(
         ) == (segment.start, segment.end, segment.received)
         if exact:
             exact_segments.add(index)
+        elif covering:
+            changed_segments.append(index)
         left = left_by_segment[index]
         # 认到的件数变少、不够照原样放时：先给已结束的，再给人工数，最后才是系统分的。不能看计划编号的先后。
         claimed = sorted(
@@ -301,6 +304,31 @@ def _allocate_once(
                 allocations.append(Allocation(
                     plan.id, index, "estimated", quantity - counted, basis, bool(doubts), doubts))
         left_by_segment[index] = left
+
+    # 原段放不下的人工数（重导后货挪到了旁边的段），先从同样变过的段里补回来，挪过去的货不能当新到的再加一次。
+    lost: dict[str, int] = {}
+    for number, block in enumerate(ledger.blocks):
+        for position, entry in enumerate(block.entries):
+            if entry.source == "manual" and entry.plan_id in by_id:
+                lost[entry.plan_id] = lost.get(entry.plan_id, 0) + claims[number][position]
+    short_of = sorted(
+        (by_id[plan_id] for plan_id, quantity in lost.items() if quantity > 0 and by_id[plan_id].override is not None),
+        key=lambda plan: (plan.status == "confirmed", plan.order_date, plan.created_at, plan.id))
+    for plan in short_of:
+        for index in changed_segments:
+            if not started(plan, segments[index]) or not _still_open(plan, segments[index]):
+                continue
+            quantity = min(
+                lost[plan.id], left_by_segment[index], int(plan.override.received or 0) - manual[plan.id],
+                plan.planned - manual[plan.id] - estimated[plan.id])
+            if plan.status != "confirmed":
+                quantity = min(quantity, plan.closed_received - manual[plan.id] - estimated[plan.id])
+            if quantity <= 0:
+                continue
+            lost[plan.id] -= quantity
+            left_by_segment[index] -= quantity
+            manual[plan.id] += quantity
+            allocations.append(Allocation(plan.id, index, "manual", quantity, "manual", False))
 
     for index in order:
         segment = segments[index]

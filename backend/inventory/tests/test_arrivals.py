@@ -798,6 +798,22 @@ class ArrivalFlowTests(TestCase):
         arrivals.recalculate(OPERATOR)
         self.assertEqual([self.figures("A"), self.figures("B")], [(30, 0), (0, 30)])
 
+    def test_confirmed_goods_that_a_reimport_moves_are_not_counted_as_new(self):
+        # 中间那天库存重导，已确认的 5 件从后一段挪到前一段。第二个数是重导后那天的库存，78 表示还多认到 3 件。
+        for stock, expected in ((75, (15, 5)), (78, (18, 2))):
+            with self.subTest(stock=stock), transaction.atomic():
+                self.plan("A", -9, 20)
+                self.plan("B", -8, 20)
+                for offset, quantity in ((-10, 60), (-5, 60), (-4, 70), (-3, 75)):
+                    self.publish(offset, quantity)
+                self.ship(-1, 1, code="OTHER")
+                arrivals.recalculate(OPERATOR, start=True)
+                self.fill("A", 15, -7)
+                self.publish(-4, stock)
+                arrivals.recalculate(OPERATOR)
+                self.assertEqual([self.figures("A"), self.figures("B")], [expected, (0, 20)])
+                transaction.set_rollback(True)
+
     def test_closing_counts_stock_imported_since_the_last_calculation(self):
         self.plan("A", -9, 30)
         self.plan("B", -8, 30)
