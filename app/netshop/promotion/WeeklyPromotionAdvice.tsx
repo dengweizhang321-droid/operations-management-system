@@ -21,6 +21,7 @@ type ShopReport = {
   total: { spendCents: number; roi: number | null } | null;
   breakeven: { low: number | null; high: number | null; months: string[] } | null;
   unassigned: { note: string } | null;
+  nextDayDates: number | null;
 };
 type Advice = { shops: ShopReport[]; peakNote: string; stockDate: string | null; stockUsable: boolean };
 type Loaded = Omit<Advice, "shops"> & { shops: Record<string, ShopReport> };
@@ -42,6 +43,17 @@ function monthsText(months: string[]) {
   const month = (value: string) => Number(value.slice(5, 7));
   if (first === last) return `${month(first)} 月`;
   return first.slice(0, 4) === last.slice(0, 4) ? `${month(first)}–${month(last)} 月` : `${month(first)} 月–${month(last)} 月`;
+}
+
+/** 看的是哪 30 天、其中几天的数据是第二天取的；和群消息的说法一致。 */
+function windowNote(computed: ShopReport[]) {
+  const span = computed[0].window!;
+  const text = `这里看的是 ${day(span.start)}–${day(span.end)}`;
+  const counts = computed.map(report => report.nextDayDates ?? 0);
+  if (!counts.some(Boolean)) return `${text}。`;
+  const parts = new Set(counts).size === 1 ? `其中 ${counts[0]} 天`
+    : computed.map((report, index) => `${report.shopName} ${counts[index]} 天`).join("、");
+  return `${text}，${parts}的数据是第二天取的，之后补上的成交没算进来，ROI 可能偏低。`;
 }
 
 function ShopCard({ report }: { report: ShopReport }) {
@@ -84,7 +96,8 @@ function ShopCard({ report }: { report: ShopReport }) {
 
 function Body({ loaded, names }: { loaded: Loaded; names: string[] }) {
   const reports = names.map(name => loaded.shops[name]).filter(Boolean);
-  const span = reports.find(report => report.state !== "missing" && report.window)?.window ?? null;
+  const computed = reports.filter(report => report.state !== "missing" && report.window);
+  const span = computed[0]?.window ?? null;
   const months = [...new Set(reports.flatMap(report => report.breakeven?.months ?? []))].sort();
   const stock = loaded.stockUsable && loaded.stockDate
     ? `仓库数据：广东仓监控，${day(loaded.stockDate)}，不是平台数据。`
@@ -96,7 +109,7 @@ function Body({ loaded, names }: { loaded: Loaded; names: string[] }) {
       <div className="is-outside"><b>库存</b>{stock}</div>
     </div>
     {reports.map(report => <ShopCard report={report} key={report.shopName}/>)}
-    {span && <div className="promotion-caption">{names.length > 1 && "每家店分开算，不加总。"}最近 15 天的成交还没算全，所以只看到 {day(span.end)}。{loaded.peakNote}</div>}
+    {span && <div className="promotion-caption">{names.length > 1 && "每家店分开算，不加总。"}{windowNote(computed)}{loaded.peakNote}</div>}
   </div>;
 }
 

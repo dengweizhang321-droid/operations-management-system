@@ -38,11 +38,11 @@ def three(metrics, months=("2026-09", "2026-10", "2026-11")):
 
 
 def product(spu="P1", spend=100_000, gmv=0, orders=0, recent=5_000, on_sale=True, codes=("A",), name="切菜机",
-            days=30):
+            days=30, price=100_000):
     return {
         "spuId": spu, "productName": name, "skuCount": 1, "merchantCodes": list(codes), "codeMissing": False,
         "onSale": on_sale, "spendCents": spend, "gmvCents": gmv, "orders": orders, "recentSpendCents": recent,
-        "spendDays": days,
+        "spendDays": days, "minPriceCents": price,
     }
 
 
@@ -56,11 +56,11 @@ def stock(*items, day="2026-12-28"):
     return jzt_advice.stock_view({"sync": {"inventoryAsOf": day}, "items": list(items)}, AS_OF)
 
 
-def facts(products=(), missing=(), recent_missing=(), master="2026-12-28", unassigned=0):
+def facts(products=(), missing=(), recent_missing=(), master="2026-12-28", unassigned=0, next_day=29):
     return {
         "window": {"start": "2026-11-14", "end": "2026-12-13", "missingDays": list(missing)},
         "recent": {"start": "2026-12-21", "end": "2026-12-27", "missingDays": list(recent_missing)},
-        "masterSnapshotDate": master, "products": list(products),
+        "masterSnapshotDate": master, "products": list(products), "nextDayDates": next_day,
         "unassigned": {"spendCents": unassigned, "gmvCents": 0, "orders": 0, "recentSpendCents": 0,
                        "unmappedSkuCount": 0, "unmappedSpendCents": 0},
     }
@@ -186,6 +186,36 @@ class ClassifyTests(SimpleTestCase):
         self.assertIsNone(self.kind(product(spend=19_999, days=2)))
         self.assertEqual(self.kind(product(spend=1_000, on_sale=False, days=1)), "reduce")
 
+    def test_losing_needs_room_for_late_orders(self):
+        def verdict(item, code="normal", line=LINE):
+            return jzt_advice.classify(item, code, 5_000, line, VALUES)
+
+        watch = ("unclear", "ROI 5.0，低于保本线 7.2，可能在亏，先观察")
+        self.assertEqual(verdict(product(spend=100_000, gmv=500_000, orders=9)), watch)
+        # ROI 4.5 乘 1.6 正好是 7.2，不算“仍低于”；4.4 才减。
+        self.assertEqual(verdict(product(spend=100_000, gmv=450_000, orders=9))[0], "unclear")
+        self.assertEqual(verdict(product(spend=100_000, gmv=440_000, orders=9)), ("reduce", "ROI 4.4，保本要 7.2"))
+        # 乘 1.6 不够，但再多一单就过线：单数少的先观察。
+        self.assertEqual(verdict(product(spend=30_000, gmv=120_000, orders=1))[0], "unclear")
+        self.assertEqual(verdict(product(spend=100_000, gmv=500_000, orders=9), "hold"),
+                         ("stock_hold", "快断货，补货到之前先别加"))
+
+    def test_zero_orders_also_needs_a_fifth_of_the_lowest_price(self):
+        def verdict(item, code="normal", line=LINE):
+            return jzt_advice.classify(item, code, 5_000, line, VALUES)
+
+        cheap = product(spend=21_100, price=209_900)
+        short = ("unclear", "没有成交，花费还不到最低售价的 20%，可能在亏，先观察")
+        self.assertEqual(verdict(cheap), short)
+        self.assertEqual(verdict(product(spend=41_979, price=209_900)), short)
+        self.assertEqual(verdict(product(spend=41_980, price=209_900)), ("reduce", "花了 420 元，没有成交"))
+        self.assertEqual(verdict(product(spend=90_000, price=None)),
+                         ("unclear", "没有成交，查不到售价，可能在亏，先观察"))
+        self.assertEqual(verdict(cheap, "hold"), ("stock_hold", "快断货，补货到之前先别加"))
+        # 没有保本线时这些商品也不能直接消失；本来就亏的店仍只列快断货的。
+        self.assertEqual(verdict(cheap, line=NO_LINE), short)
+        self.assertIsNone(verdict(cheap, line=LOSING))
+
     def test_without_a_high_line_nothing_is_added(self):
         line = {**LINE, "high": None}
         self.assertEqual(self.kind(product(spend=20_000, gmv=900_000, orders=9), line=line), "unclear")
@@ -296,8 +326,19 @@ class MessageTests(SimpleTestCase):
         self.assertIn(f"{EQUIPMENT}\n", text)
         self.assertIn("这周没有要调整的。", text)
         self.assertTrue(text.endswith(
-            "保本线用 9–11 月财报的全店平均算，单个商品会有高低。最近 15 天的成交还没算全，所以只看到 12 月 13 日。"
-            "这 30 天含双 12，ROI 会比平时高。"), text[-120:])
+            "保本线用 9–11 月财报的全店平均算，单个商品会有高低。这里看的是 11 月 14 日–12 月 13 日，"
+            "其中 29 天的数据是第二天取的，之后补上的成交没算进来，ROI 可能偏低。这 30 天含双 12，ROI 会比平时高。"),
+            text[-160:])
+        self.assertNotRegex(text, "成熟|算全")
+
+    def test_the_footer_names_each_shop_when_the_next_day_counts_differ(self):
+        reports = [jzt_advice.shop_report(name, facts(next_day=days), LINE, stock(), VALUES)
+                   for name, days in ((CUT, 29), (EQUIPMENT, 28))]
+        self.assertIn(f"这里看的是 11 月 14 日–12 月 13 日，{CUT} 29 天、{EQUIPMENT} 28 天的数据是第二天取的，",
+                      jzt_advice.message(reports, "", VALUES["messageTop"]))
+        reports = [jzt_advice.shop_report(CUT, facts(next_day=0), LINE, stock(), VALUES)]
+        text = jzt_advice.message(reports, "", VALUES["messageTop"])
+        self.assertTrue(text.endswith("这里看的是 11 月 14 日–12 月 13 日。"), text[-80:])
 
     def test_a_long_text_lists_fewer_products_but_keeps_every_count(self):
         reports = self.reports(count=40)

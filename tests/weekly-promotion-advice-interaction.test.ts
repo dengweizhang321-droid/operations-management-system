@@ -23,6 +23,7 @@ const item = (kind: string, name: string, extra: Record<string, unknown> = {}) =
 const report = (shopName: string) => ({
   shopName, state: "done", notes: [], unassigned: { note: shopName === EQUIPMENT ? "有 12,130 元（54%）京东没有分到具体商品，没法判断。" : "" },
   window: { start: "2026-11-14", end: "2026-12-13" }, total: { spendCents: 3_390_500, roi: 11.6 },
+  nextDayDates: shopName === CUT ? 29 : 28,
   breakeven: { low: 7.2, high: 9.9, months: ["2026-09", "2026-10", "2026-11"] },
   items: shopName === CUT ? [item("reduce", "切菜机"), item("stock_hold", "绞切机", { stockText: "可用 12 台，够卖 6 天" }),
     item("add", "切片机", { roi: 13.8 }), item("unclear", "灌肠机")] : [],
@@ -115,6 +116,8 @@ test("weekly advice block: permission, shop selection, expand, retry and account
       "可用 12 台，够卖 6 天", "这周没有要调整的。", "有 12,130 元（54%）", "每家店分开算，不加总。", "这 30 天含双 12"]) {
       assert.ok(body.includes(expected), expected);
     }
+    assert.ok(body.includes(`这里看的是 11 月 14 日–12 月 13 日，${CUT} 29 天、${EQUIPMENT} 28 天的数据是第二天取的，之后补上的成交没算进来，ROI 可能偏低。`), body);
+    assert.ok(!/成熟|算全/.test(body), body);
     assert.ok(!body.includes("灌肠机"));
     await button("还有 1 个看不准，展开看").click();
     assert.ok((await text()).includes("灌肠机"));

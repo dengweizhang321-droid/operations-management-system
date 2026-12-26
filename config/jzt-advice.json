@@ -7,6 +7,7 @@
     "minSpendCents": 20000,
     "minSpendWithOrdersCents": 30000,
     "zeroOrderCostMultiple": 3,
+    "zeroOrderPricePercent": 20,
     "activeSpend7dCents": 2000,
     "addMinOrders": 5,
     "addHeadroom": 1.2,

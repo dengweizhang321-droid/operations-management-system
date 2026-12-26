@@ -1,7 +1,7 @@
 """每周推广建议：哪些商品的推广在亏、哪些可以考虑加、哪些快断货先别加。
 
-只给建议，系统不改预算、出价和关键词；每次现算，不存表、不缓存。花费成交来自京准通 30 天成熟
-窗口，保本线来自财报最近几个月的全店平均，缺货看广东仓监控，都走各域的签名只读接口。
+只给建议，系统不改预算、出价和关键词；每次现算，不存表、不缓存。花费成交来自京准通 15 天以前的
+那 30 天，保本线来自财报最近几个月的全店平均，缺货看广东仓监控，都走各域的签名只读接口。
 
 调用方必须先过 ``can_view``：看不到成本的账号整份都不能看（结论和 ROI 放在一起能反推保本线）。
 """
@@ -27,10 +27,14 @@ RECENT_DAYS = 7
 UNASSIGNED_NOTICE_SHARE = 0.2
 # 钉钉单条上限 3000 字（超了会被截断），还要给前面的巡检结果留位置。
 MESSAGE_LIMIT = 2500
+# 京准通每天只在第二天取一次，之后补记的成交看不到，实际 ROI 可能比看到的高。
+# 1.6 是有意放宽的安全余量，不是测出来的补记幅度；核对完补记后按结果改。
+BACKFILL_MARGIN = 1.6
 PEAKS = {"6·18": "6·18", "双11": "双 11", "双12": "双 12"}
 INTEGER_RULES = (
     "windowDays", "minSpendCents", "minSpendWithOrdersCents", "zeroOrderCostMultiple", "activeSpend7dCents",
     "addMinOrders", "financeMonths", "financeMaxAgeMonths", "messageTop", "minSpendDays",
+    "zeroOrderPricePercent",
 )
 TITLE = "【每周推广建议】"
 NO_CHANGE = "只是建议，系统不会改京准通"
@@ -260,9 +264,15 @@ def classify(product: dict, stock: str, average_cents: float | None, line: dict,
     roi = round(product["gmvCents"] / spend, 1) if spend else None
     low, high = line["low"], line["high"]
     big = spend >= values["minSpendCents"]
-    zero = orders == 0 and big and (
+    price, price_share = product["minPriceCents"], values["zeroOrderPricePercent"]
+    no_orders = orders == 0 and big and (
         average_cents is None or spend >= values["zeroOrderCostMultiple"] * average_cents)
-    losing_money = (orders > 0 and spend >= values["minSpendWithOrdersCents"] and low is not None and roi < low)
+    # 花费离一件货的价钱还远时，补记来一单就翻过来了。
+    zero = no_orders and price is not None and spend * 100 >= price_share * price
+    below = orders > 0 and spend >= values["minSpendWithOrdersCents"] and low is not None and roi < low
+    # 补记上来也够不着低线才算在亏：成交放大安全余量仍不够，再多一单也不够。
+    losing_money = (below and round(product["gmvCents"] * BACKFILL_MARGIN) < round(low * spend)
+                    and product["gmvCents"] * (orders + 1) < round(low * spend) * orders)
     may_reduce = line["state"] != "losing"
     # 推广没开几天时花费和成交还看不出好坏，不下减和加的结论。
     settled = product["spendDays"] >= values["minSpendDays"]
@@ -291,12 +301,22 @@ def classify(product: dict, stock: str, average_cents: float | None, line: dict,
             "normal": "ROI 高出保本线不少，库存也够",
             "unread": "库存没读到，加之前先看库存",
         }.get(stock, "库存没查到，加之前先看库存")
-    if not big or low is None:  # 没有保本线时只列没成交的和快断货的。
+    # 没有保本线时只列没成交的和快断货的；没过售价门槛的没成交商品仍要看得见。
+    if not big or (low is None and not (active and no_orders and may_reduce)):
         return None
     if orders == 0:
-        reason = "没有成交，还没到建议减的线" if not zero else "没有成交，近 7 天几乎没花"
+        if not no_orders:
+            reason = "没有成交，还没到建议减的线"
+        elif not active:
+            reason = "没有成交，近 7 天几乎没花"
+        elif price is None:
+            reason = "没有成交，查不到售价，可能在亏，先观察"
+        else:
+            reason = f"没有成交，花费还不到最低售价的 {price_share}%，可能在亏，先观察"
     elif not active:
         reason = "近 7 天几乎没花，先不动"
+    elif below:
+        reason = f"ROI {roi}，低于保本线 {low}，可能在亏，先观察"
     elif roi < low:
         reason = f"ROI {roi} 低于保本线，花费还不到 {_yuan(values['minSpendWithOrdersCents'])}"
     elif strong:
@@ -328,7 +348,7 @@ def _empty_report(shop_name: str, facts: dict | None, reason: str) -> dict:
     return {
         "shopName": shop_name, "state": "missing", "missing": [reason], "notes": [reason],
         "window": (facts or {}).get("window"), "recent": (facts or {}).get("recent"),
-        "total": None, "breakeven": None, "items": [], "unclearCount": 0, "unassigned": None,
+        "total": None, "breakeven": None, "items": [], "unclearCount": 0, "unassigned": None, "nextDayDates": None,
     }
 
 
@@ -378,7 +398,7 @@ def shop_report(shop_name: str, facts: dict | None, line: dict, stock: dict, val
     share = unassigned["spendCents"] / total["spendCents"] if total["spendCents"] else 0
     return {
         "shopName": shop_name, "state": "partial" if missing else "done", "missing": missing, "notes": notes,
-        "window": facts["window"], "recent": facts["recent"],
+        "window": facts["window"], "recent": facts["recent"], "nextDayDates": facts["nextDayDates"],
         "total": {"spendCents": total["spendCents"], "orders": total["orders"],
                   "roi": round(total["gmvCents"] / total["spendCents"], 1) if total["spendCents"] else None},
         "breakeven": {key: line[key] for key in ("low", "high", "months", "note")},
@@ -410,6 +430,19 @@ def peak_note(window: dict | None) -> str:
         logger.warning("jzt advice peak calendar unreadable", exc_info=True)
         return ""
     return f"这 30 天含{'、'.join(names)}，ROI 会比平时高。" if names else ""
+
+
+def window_note(computed: list[dict]) -> str:
+    """看的是哪 30 天、其中几天的数据是第二天取的。"""
+    window = computed[0]["window"]
+    text = (f"这里看的是 {_day(date.fromisoformat(window['start']))}–"
+            f"{_day(date.fromisoformat(window['end']))}")
+    days = [(report["shopName"], report["nextDayDates"]) for report in computed]
+    if not any(count for _name, count in days):
+        return f"{text}。"
+    counts = (f"其中 {days[0][1]} 天" if len({count for _name, count in days}) == 1
+              else "、".join(f"{name} {count} 天" for name, count in days))
+    return f"{text}，{counts}的数据是第二天取的，之后补上的成交没算进来，ROI 可能偏低。"
 
 
 def _item_line(item: dict) -> str:
@@ -473,8 +506,7 @@ def message(reports: list[dict], peak: str, top: int) -> str:
         months = sorted({month for report in computed for month in report["breakeven"]["months"]})
         if months:
             footer.append(f"保本线用 {_months(months)}财报的全店平均算，单个商品会有高低。")
-        end = date.fromisoformat(computed[0]["window"]["end"])
-        footer.append(f"最近 15 天的成交还没算全，所以只看到 {_day(end)}。")
+        footer.append(window_note(computed))
         if peak:
             footer.append(peak)
     for limit in (top, 2, 1):

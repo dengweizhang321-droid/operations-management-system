@@ -30,12 +30,12 @@ def row(key: str, batch_id: str, source: str, dataset: str, shop_name: str = SHO
         created_at="2026-12-28", updated_at="2026-12-28", **extra)
 
 
-def sku(sku_id: str, spu_id: str, code: str | None, name: str = "", status: str = "上架"):
+def sku(sku_id: str, spu_id: str, code: str | None, name: str = "", status: str = "上架", price: int | None = None):
     raw = {"商品状态": status}
     if code is not None:
         raw["SKU商家编码"] = code
     row(f"m-{sku_id}", "master", "jd_product_master", "product_master", sku_id=sku_id, spu_id=spu_id,
-        product_name=name or sku_id, raw_json=raw)
+        product_name=name or sku_id, raw_json=raw, price_cents=price)
 
 
 def ad(key: str, day: str, sku_id: str, spend: int, amount: int = 0, orders: int = 0, shop_name: str = SHOP):
@@ -100,6 +100,33 @@ class JztAdviceFactsTests(TestCase):
         (product,) = self.read()["products"]
 
         self.assertEqual(product["spendDays"], 2)
+
+    def test_lowest_price_is_taken_from_specs_still_on_sale(self):
+        sku("100", "P1", "A", price=209_900)
+        sku("101", "P1", "B", price=259_900)
+        sku("102", "P1", "C", price=9_900, status="下架")
+        sku("200", "P2", "D")
+        ad("a1", "2026-12-01", "100", 900)
+        ad("a2", "2026-12-01", "200", 800)
+
+        first, second = self.read()["products"]
+
+        self.assertEqual((first["minPriceCents"], second["minPriceCents"]), (209_900, None))
+
+    def test_days_fetched_the_next_day_are_counted_in_beijing_time(self):
+        sku("100", "P1", "A")
+        for index, (day, completed_at) in enumerate((
+                ("2026-12-01", "2026-12-01T18:00:00.000Z"),   # 北京 12-02：第二天。
+                ("2026-12-02", "2026-12-09T02:00:00.000Z"),   # 隔一周才取。
+                ("2026-12-03", "2026-12-03T16:30:00.000Z"),   # 北京 12-04 凌晨：第二天。
+                ("2026-12-04", "2026-12-05T16:30:00.000Z"),   # 北京 12-06：第三天。
+                ("2026-12-27", "2026-12-28T02:00:00.000Z"),   # 不在 30 天窗口里。
+        )):
+            batch(f"d{index}", "jd_promotion", "ad")
+            NetshopImportBatch.objects.filter(id=f"d{index}").update(completed_at=completed_at)
+            row(f"x{index}", f"d{index}", "jd_promotion", "ad", business_date=day, sku_id="100", spend_cents=100)
+
+        self.assertEqual(self.read()["nextDayDates"], 2)
 
     def test_unassigned_and_unmapped_spend_is_never_a_product(self):
         sku("100", "P1", "A")
