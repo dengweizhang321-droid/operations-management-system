@@ -17,7 +17,7 @@ from zoneinfo import ZoneInfo
 from django.conf import settings
 from django.core.cache import cache
 from django.db import IntegrityError, connection, transaction
-from django.db.models import Count, Max
+from django.db.models import Count, Max, Q, Sum
 from django.utils import timezone
 
 from erp_reference.locking import lock_erp_reference_for_sales_read
@@ -57,6 +57,9 @@ MAX_ROWS_PER_STAGED_CHUNK = 1_000
 UPLOAD_TTL = timedelta(hours=24)
 STALE_OWNER_AGE = timedelta(minutes=30)
 JS_SAFE_INTEGER = 9_007_199_254_740_991
+REMOVAL_UNCONFIRMED_CODE = "sales_scope_removal_unconfirmed"
+MAX_REMOVED_LINES = 12
+MAX_REMOVED_DAYS_PER_LINE = 6
 HEX_64_RE = re.compile(r"^[a-f0-9]{64}$")
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
@@ -69,11 +72,13 @@ class SalesImportServiceError(Exception):
         code: str = "invalid_request",
         status: int = 422,
         issues: Sequence[Mapping[str, object]] | None = None,
+        details: Mapping[str, object] | None = None,
     ) -> None:
         super().__init__(message)
         self.code = code
         self.status = status
         self.issues = list(issues or [])[:200]
+        self.details = dict(details or {})
 
 
 @dataclass(frozen=True)
@@ -1241,7 +1246,7 @@ def begin_staged_import(payload: Mapping[str, object], actor_email: str) -> dict
             .first()
         )
         if existing:
-            if (
+            metadata_changed = (
                 existing.chunk_count != chunk_count
                 or existing.file_size_bytes != file_size
                 or existing.file_name != file_name
@@ -1253,10 +1258,22 @@ def begin_staged_import(payload: Mapping[str, object], actor_email: str) -> dict
                 != _canonical_json(warnings)
                 or _canonical_json(existing.system_cost_snapshot)
                 != _canonical_json(system_cost_snapshot)
-            ):
-                raise SalesImportServiceError(
-                    "规范化导入指纹已绑定不同元数据", code="conflict", status=409
-                )
+            )
+            if metadata_changed:
+                # A session kept after a removal refusal must not block the next
+                # upload: the person may wait, rename the file or cancel first,
+                # and the system cost snapshot may move meanwhile.
+                if existing.status != "ready" or not SalesImportAttempt.objects.filter(
+                    session_id=str(existing.id), error_code=REMOVAL_UNCONFIRMED_CODE
+                ).exists():
+                    raise SalesImportServiceError(
+                        "规范化导入指纹已绑定不同元数据", code="conflict", status=409
+                    )
+                existing.status = "rejected"
+                existing.save(update_fields=["status", "updated_at"])
+                existing.chunks.all().delete()
+                existing = None
+        if existing:
             if existing.status == "completed":
                 return _staged_session_payload(existing)
             if raw_upload is not None:
@@ -1899,6 +1916,107 @@ def _stored_line_content_row(line: SalesOrderLine) -> dict[str, object]:
     }
 
 
+def _money_text(cents: int) -> str:
+    # Below 100 yuan the 万元 form would read 0.00.
+    if abs(cents) < 10_000:
+        return f"{cents / 100:,.2f} 元"
+    return f"{cents / 1_000_000:,.2f} 万元"
+
+
+def _removed_sales_check(prepared: PreparedImport) -> dict[str, object] | None:
+    """(shop, day) pairs that have data now and none at all in the file.
+
+    A pair with merely fewer rows is normal (refunds, cancelled orders).
+    The confirmation token is bound to this content and to exactly these pairs.
+    """
+    present = {(str(row["channel"]), _business_date_from_row(row)) for row in prepared.rows}
+    stored = (
+        _scope_rows(prepared)
+        .filter(is_business_row=True)
+        .values("channel", "business_date")
+        .annotate(
+            row_count=Count("id"),
+            net_cents=Sum("allocated_amount_cents", filter=Q(is_net_sales_row=True)),
+        )
+        .order_by("channel", "business_date")
+    )
+    lost = [item for item in stored if (item["channel"], item["business_date"]) not in present]
+    if not lost:
+        return None
+    token = _sha256_text(
+        _canonical_json(
+            {
+                "content": prepared.content_hash,
+                "removed": [[item["channel"], item["business_date"]] for item in lost],
+            }
+        )
+    )
+    return {
+        "confirmRemovalToken": token,
+        "removedLines": _removed_lines(prepared, present, lost),
+    }
+
+
+def _removed_lines(
+    prepared: PreparedImport,
+    present: set[tuple[str, date]],
+    lost: list[dict[str, Any]],
+) -> list[str]:
+    """Each lost row is counted in exactly one line: whole days, then absent shops, then the rest."""
+    day_format = "%m-%d" if prepared.start_date.year == prepared.end_date.year else "%Y-%m-%d"
+    file_shops = {channel for channel, _day in present}
+    file_days = {day for _channel, day in present}
+
+    def total(items: list[dict[str, Any]]) -> tuple[int, str]:
+        cents = sum(int(item["net_cents"] or 0) for item in items)
+        return sum(item["row_count"] for item in items), _money_text(cents)
+
+    def by_shop(items: list[dict[str, Any]]) -> list[tuple[str, list[dict[str, Any]]]]:
+        shops: dict[str, list[dict[str, Any]]] = {}
+        for item in items:
+            shops.setdefault(item["channel"], []).append(item)
+        return sorted(shops.items(), key=lambda entry: (-total(entry[1])[0], entry[0]))
+
+    lines: list[tuple[str, list[dict[str, Any]]]] = []
+    runs: list[list[date]] = []
+    for day in sorted({item["business_date"] for item in lost} - file_days):
+        if runs and not any(runs[-1][-1] < other < day for other in file_days):
+            runs[-1].append(day)
+        else:
+            runs.append([day])
+    for run in runs:
+        items = [item for item in lost if item["business_date"] in run]
+        label = run[0].strftime(day_format)
+        if len(run) > 1:
+            label += f" 至 {run[-1].strftime(day_format)}"
+        rows, money = total(items)
+        lines.append((f"{label} 整天没有数据：系统里已有 {len(run)} 天、{rows:,} 行，净销售额 {money}", items))
+
+    remaining = [item for item in lost if item["business_date"] in file_days]
+    absent = [item for item in remaining if item["channel"] not in file_shops]
+    if absent:
+        names = []
+        for shop, items in by_shop(absent):
+            rows, money = total(items)
+            names.append(f"{shop}（{rows:,} 行，{money}）")
+        lines.append((f"整个范围都没有的店铺：{'、'.join(names)}", absent))
+    for shop, items in by_shop([item for item in remaining if item["channel"] in file_shops]):
+        days = "、".join(
+            item["business_date"].strftime(day_format) for item in items[:MAX_REMOVED_DAYS_PER_LINE]
+        )
+        if len(items) > MAX_REMOVED_DAYS_PER_LINE:
+            days += f" 等 {len(items)} 天"
+        rows, money = total(items)
+        lines.append((f"{shop} 少了 {len(items)} 天：{days}（{rows:,} 行，{money}）", items))
+
+    texts = [text for text, _items in lines[:MAX_REMOVED_LINES]]
+    hidden = [item for _text, items in lines[MAX_REMOVED_LINES:] for item in items]
+    if hidden:
+        shop_count = len({item["channel"] for item in hidden})
+        texts.append(f"另有 {shop_count} 个店铺、{total(hidden)[0]:,} 行没有逐一列出")
+    return texts
+
+
 def _prepared_upload_trace(prepared: PreparedImport):
     session = SalesStagedImportSession.objects.select_related("raw_upload").get(id=prepared.session_id)
     raw = session.raw_upload
@@ -1925,7 +2043,9 @@ def _locked_scope_head(scope_key: str) -> SalesImportScopeHead:
     return SalesImportScopeHead.objects.select_for_update().get(scope_key=scope_key)
 
 
-def _reserve_scope(prepared: PreparedImport, session_owner: str) -> ScopeReservation | dict[str, object]:
+def _reserve_scope(
+    prepared: PreparedImport, session_owner: str, confirm_removal_token: str | None = None
+) -> ScopeReservation | dict[str, object]:
     with transaction.atomic():
         lock_active_write_authority()
         session = SalesStagedImportSession.objects.select_for_update().get(id=prepared.session_id)
@@ -2170,6 +2290,17 @@ def _reserve_scope(prepared: PreparedImport, session_owner: str) -> ScopeReserva
                 "batch": batch_payload(current_batch),
                 "warnings": json.loads(current_batch.warnings_json or "[]"),
             }
+        # None means the caller did not ask for the check (automatic imports).
+        # The scope head stays locked until the reservation below commits.
+        if confirm_removal_token is not None:
+            removal = _removed_sales_check(prepared)
+            if removal and confirm_removal_token != removal["confirmRemovalToken"]:
+                raise SalesImportServiceError(
+                    "本次文件比系统里已有的数据少，本次未写入任何内容；核对无误后需确认才能导入。",
+                    code=REMOVAL_UNCONFIRMED_CODE,
+                    status=409,
+                    details=removal,
+                )
         attempt_id = uuid.uuid4().hex
         batch_id = _attempt_hash(prepared.scope_key, prepared.content_hash, head.state_token)
         SalesImportAttempt.objects.create(
@@ -2345,7 +2476,11 @@ def _bump_sales_revision(content_hash: str) -> int:
 
 
 def _publish_import(
-    prepared: PreparedImport, reservation: ScopeReservation, session_owner: str
+    prepared: PreparedImport,
+    reservation: ScopeReservation,
+    session_owner: str,
+    *,
+    removal_confirmed: bool = False,
 ) -> SalesImportBatch:
     with transaction.atomic():
         lock_active_write_authority()
@@ -2358,7 +2493,9 @@ def _publish_import(
             raw = SalesRawUploadSession.objects.select_for_update().get(id=session.raw_upload_id, actor_email=session.actor_email)
             try:
                 expected = fingerprint_baseline(raw.client_fingerprint, "sales", prepared.raw_file_hash)
-                if expected is None:
+                # A confirmed person has just judged the current data; the baseline
+                # from upload creation would fail every retry of this upload.
+                if expected is None and not removal_confirmed:
                     expected = raw.publication_baseline.get("stateToken", "unproven")
                 assert_scope_baseline(expected, reservation.previous_state_token)
             except ValueError as error:
@@ -2396,7 +2533,7 @@ def _publish_import(
         )
         _upsert_rows(prepared, reservation.batch_id)
         stale_rows = _scope_rows(prepared).exclude(last_import_batch_id=reservation.batch_id)
-        stale_rows.delete()
+        deleted_rows = stale_rows.delete()[0]
         ownership = _scope_rows(prepared)
         if ownership.count() != len(prepared.rows) or ownership.exclude(
             last_import_batch_id=reservation.batch_id
@@ -2479,6 +2616,7 @@ def _publish_import(
         )
         session.chunks.all().delete()
         transaction.on_commit(cache.clear)
+        batch.deleted_row_count = deleted_rows  # response only, not a column
         return batch
 
 
@@ -2558,6 +2696,9 @@ def complete_staged_import(
     session_id: object,
     actor_email: str,
     raw_upload_owner_token: object | None = None,
+    *,
+    check_removal: bool = False,
+    confirm_removal_token: str = "",
 ) -> dict[str, object]:
     claimed, session_owner = _claim_staged_session(
         session_id, actor_email, raw_upload_owner_token
@@ -2572,8 +2713,10 @@ def complete_staged_import(
         _reject_claimed_session(session, session_owner, error)
         raise
     try:
-        reservation = _reserve_scope(prepared, session_owner)
-    except SalesImportServiceError:
+        reservation = _reserve_scope(
+            prepared, session_owner, confirm_removal_token if check_removal else None
+        )
+    except SalesImportServiceError as error:
         with transaction.atomic():
             lock_active_write_authority()
             SalesStagedImportSession.objects.filter(
@@ -2581,11 +2724,23 @@ def complete_staged_import(
                 status="processing",
                 owner_token=session_owner,
             ).update(status="ready", owner_token="")
+            if error.code == REMOVAL_UNCONFIRMED_CODE:
+                _record_prevalidation_rejection(
+                    actor_email=prepared.actor_email,
+                    raw_file_hash=prepared.raw_file_hash,
+                    file_name=prepared.file_name,
+                    file_size_bytes=prepared.file_size_bytes,
+                    issues=[{"code": error.code, "message": str(error)}],
+                    session_id=prepared.session_id,
+                )
         raise
     if isinstance(reservation, dict):
         return reservation
+    removal_confirmed = check_removal and bool(confirm_removal_token)
     try:
-        batch = _publish_import(prepared, reservation, session_owner)
+        batch = _publish_import(
+            prepared, reservation, session_owner, removal_confirmed=removal_confirmed
+        )
     except Exception as error:
         _release_failed_reservation(
             prepared,
@@ -2600,6 +2755,7 @@ def complete_staged_import(
         "message": "销售单明细账导入成功",
         "batch": batch_payload(batch),
         "warnings": prepared.warnings,
+        **({"deletedRowCount": batch.deleted_row_count} if removal_confirmed else {}),
     }
 
 

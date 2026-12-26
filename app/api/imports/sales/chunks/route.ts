@@ -155,6 +155,10 @@ export async function POST(request: Request) {
           rawUploadId: uploadId,
           rawUploadOwnerToken: ownerToken,
           fingerprint: assembled.session.fingerprint,
+          ...(body.checkRemoval === true ? { checkRemoval: true } : {}),
+          ...(typeof body.confirmRemovalToken === "string" && body.confirmRemovalToken
+            ? { confirmRemovalToken: body.confirmRemovalToken }
+            : {}),
         });
         if (!result.ok || !result.batch?.id) {
           await finishSalesUpload(principal, uploadId, ownerToken, false);
