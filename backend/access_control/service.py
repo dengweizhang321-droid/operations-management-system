@@ -300,6 +300,9 @@ def _validated_mutation(payload: dict[str, Any], *, creating: bool) -> dict[str,
         allowed.add("unbindStores")
     if set(payload) - allowed:
         raise AccessControlError("用户权限请求包含未知字段")
+    # A missing range must never read as null, which means unrestricted.
+    if "scope" not in payload:
+        raise AccessControlError("必须明确填写数据范围（scope）；只有明确传 null 才表示不限范围")
     if not isinstance(payload.get("unbindStores", False), bool):
         raise AccessControlError("unbindStores 只能是 true 或 false")
     try:
@@ -308,7 +311,7 @@ def _validated_mutation(payload: dict[str, Any], *, creating: bool) -> dict[str,
             "display_name": normalize_display_name(payload.get("displayName")),
             "role": payload.get("role") if isinstance(payload.get("role"), str) else "",
             "status": payload.get("status") if isinstance(payload.get("status"), str) else "",
-            "scope": normalize_scope(payload.get("scope")),
+            "scope": normalize_scope(payload["scope"]),
             "reason": payload.get("reason", "").strip() if isinstance(payload.get("reason", ""), str) else "",
             "profile": _requested_profile(payload),
             "unbind_stores": payload.get("unbindStores", False),

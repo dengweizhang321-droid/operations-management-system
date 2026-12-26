@@ -310,6 +310,35 @@ class StoreAccountRecordTests(TestCase):
         self.assertFalse(StaffProfile.objects.filter(user_id=STAFF, can_view_cost=True).exists())
         self.assertEqual(PermissionAuditEvent.objects.filter(target_email=STAFF).count(), audits + 1)
 
+    def test_leaving_scope_out_is_refused_and_only_an_explicit_null_is_unrestricted(self):
+        def snapshot():
+            return (list(AppUser.objects.order_by("email").values_list("email", "role", "status", "scope", "version")),
+                    PermissionAuditEvent.objects.count(), AccessControlDataRevision.objects.get(domain="access-control").revision)
+
+        def assert_refused(method, payload):
+            before = snapshot()
+            response = self.send(method, USERS, payload)
+            self.assertEqual(response.status_code, 400, response.content)
+            self.assertIn("scope", str(response.json()))
+            self.assertEqual(snapshot(), before)
+
+        limited = {**NO_DIMENSIONS, "platforms": ["京东"]}
+        base = {"email": STAFF, "displayName": "店员", "role": "viewer", "status": "active", "reason": "测试"}
+        for role in ("viewer", "admin"):
+            with self.subTest(way="create", role=role):
+                assert_refused("POST", {**base, "role": role})
+        self.assertEqual(self.send("POST", USERS, {**base, "scope": limited}).status_code, 201)
+        for changes in ({}, {"role": "admin"}, {"displayName": "改名"}):
+            with self.subTest(way="update", changes=changes):
+                assert_refused("PUT", {**base, **changes, "expectedVersion": 1})
+
+        widened = self.send("PUT", USERS, {**base, "scope": None, "expectedVersion": 1})
+        self.assertEqual(widened.status_code, 200, widened.content)
+        self.assertIsNone(widened.json()["user"]["scope"])
+        created = self.send("POST", USERS, {**base, "email": "second@example.test", "scope": None})
+        self.assertEqual(created.status_code, 201, created.content)
+        self.assertIsNone(created.json()["user"]["scope"])
+
     def test_promotion_and_service_jobs_can_never_see_cost(self):
         def snapshot():
             return (list(AppUser.objects.order_by("email").values_list("email", "role", "status", "version")),

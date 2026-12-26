@@ -43,6 +43,8 @@ function samplePayloads() {
 }
 
 test("page payloads are the ones the server test replays", () => {
+  // The server refuses a request that leaves the range out: null has to be said.
+  for (const [name, sent] of Object.entries(samplePayloads())) assert.ok("scope" in sent, name);
   assert.deepEqual(JSON.parse(JSON.stringify(samplePayloads())), JSON.parse(read("tests/fixtures/access-form-payloads.json")));
 });
 
