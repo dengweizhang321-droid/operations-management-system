@@ -26,7 +26,7 @@ from urllib.parse import urlencode
 
 from django.utils import timezone
 
-from . import action_outcomes, business_actions
+from . import action_cards, action_outcomes, business_actions
 from . import dingtalk, dingtalk_settings, dingtalk_transport, dws_bridge, file_generator, system_actions
 from .policy import (
     AiError,
@@ -358,6 +358,7 @@ def _validate_kind_payload(action_kind: str, payload: dict[str, Any]) -> dict[st
         )
         out = dict(payload)
         out["target"] = target
+        action_cards.check_switch(out)
         return out
     if action_kind == "finance_workbook_import_draft":
         workbook_kind = choice(str(payload.get("workbookKind") or ""), ["monthly_finance", "shipping_rate"], "workbookKind")
@@ -524,7 +525,7 @@ def reads_before_saving(body: dict[str, Any]) -> bool:
     """Creating this draft asks another service first, so no write lock may be held around it."""
     inner = body.get("payload") if isinstance(body.get("payload"), dict) else {}
     return (inner.get("acknowledgeStale") is True or inner.get("skipFreshnessCheck") is True
-            or body.get("actionKind") in business_actions.BUSINESS_KINDS)
+            or body.get("actionKind") in business_actions.BUSINESS_KINDS | action_cards.READING_KINDS)
 
 
 def create_draft(body: dict[str, Any], principal, *, stock_warning: str | None = None,
@@ -556,16 +557,21 @@ def create_draft(body: dict[str, Any], principal, *, stock_warning: str | None =
         # What it was written from, so that confirming can tell whether anything moved.
         requested = {**payload, "basis": {"request": requested, "summary": summary, "web": web}}
     clean_payload = _validate_kind_payload(action_kind, requested)
+    if action_kind in action_cards.CARD_KINDS:
+        if source_channel == "web":
+            note = business_actions.ai_note(title, summary)
+        title, summary = described[:2] if described else action_cards.describe(action_kind, clean_payload, principal)
+    server_written = action_kind in business_actions.BUSINESS_KINDS | action_cards.CARD_KINDS
     if source_channel == "web":
         # DingTalk business drafts get the same line when bound to their conversation.
         summary = action_outcomes.with_warning(
             summary, action_outcomes.repeat_warning(principal.email.lower(), action_kind, clean_payload),
-            limit=None if action_kind in business_actions.BUSINESS_KINDS else 2000)
+            limit=None if server_written else 2000)
     warning = stale_stock_warning(action_kind, clean_payload, principal) if stock_warning is None else stock_warning
     if warning:
         # The person confirming must see it first. A system summary is never cut.
         summary = f"{warning}\n{summary}"
-        if action_kind not in business_actions.BUSINESS_KINDS:
+        if not server_written:
             summary = summary[:2000]
     if note:
         summary = f"{summary}\n{note}"

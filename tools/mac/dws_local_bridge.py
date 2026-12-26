@@ -698,6 +698,12 @@ def build_command_invocation(command: str, p: dict[str, Any]) -> tuple[list[str]
         in_days = _clamp_int(p.get("inDays"), 0, 0, 30)
         return ["calendar", "+conflicts", "--in-days", str(in_days), "--format", "json"], None
 
+    if command == "calendar.get":
+        event_id = _clean_str(p.get("eventId"), 200)
+        if not event_id:
+            raise ValueError("calendar.get requires eventId")
+        return ["calendar", "+get", "--event", event_id, "--format", "json"], None
+
     if command == "todo.list":
         query = _clean_str(p.get("query"), 200)
         if query:
@@ -1000,7 +1006,7 @@ def build_command_invocation(command: str, p: dict[str, Any]) -> tuple[list[str]
 ALLOWLISTED_COMMANDS = frozenset({
     "doc.recent", "doc.search", "drive.search", "drive.list", "doc.read", "wiki.list",
     "chat.recent", "chat.messages", "chat.search", "chat.at_me", "chat.unread",
-    "calendar.list", "calendar.free_slots", "calendar.conflicts",
+    "calendar.list", "calendar.free_slots", "calendar.conflicts", "calendar.get",
     "todo.list",
     "minutes.latest", "minutes.search", "minutes.read",
     "oa.list", "oa.detail", "report.list", "report.latest",

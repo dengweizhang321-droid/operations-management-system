@@ -1,0 +1,149 @@
+"""A confirm card says what will really happen, not only what the model called it."""
+from __future__ import annotations
+
+from unittest.mock import patch
+
+from django.test import TestCase, override_settings
+from django.utils import timezone
+
+from . import action_drafts, dingtalk, dingtalk_settings, dws_bridge, models as m, tests
+from .dingtalk_models import AiDingTalkSession
+from .policy import AiError
+from .project_models import AiConfirmedActionDraft
+
+APPROVAL = {"ok": True, "result": {"result": {
+    "title": "张三提交的采购付款申请", "originatorUserName": "张三",
+    "formComponentValues": [{"name": "付款金额", "value": "88,000 元"}, {"name": "收款方", "value": "某供应商"}],
+}}}
+EVENT = {"ok": True, "result": {"result": {
+    "eventId": "evt-9", "summary": "月度经营复盘会",
+    "start": {"dateTime": "2026-12-28T14:00:00+08:00"}, "end": {"dateTime": "2026-12-28T15:00:00+08:00"},
+    "attendees": [{"displayName": "李四"}, {"displayName": "王五"}],
+}}}
+
+
+@override_settings(DJANGO_PROCESS_ROLE="development", DJANGO_ENVIRONMENT="test")
+class ActionCardTests(TestCase):
+    user = tests.AiDomainTests.user
+
+    def setUp(self):
+        tests.AiDomainTests.setUp(self)
+        self.admin = self.user("boss@example.invalid", "admin", None)
+        self.config = {
+            "enabled": True, "profile": "corp:operator", "corpId": "corp", "unifiedAppId": "app",
+            "robotCode": "robot", "robotName": "志高助手", "groups": [{"id": "cid-ops", "name": "运营备货群"}],
+            "bindings": [{"senderId": "staff-boss", "ownerEmail": "boss@example.invalid", "role": "admin", "scope": None}],
+        }
+        patcher = patch.object(action_drafts, "_default_dingtalk_config_reader", lambda: lambda: self.config)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def draft(self, action_kind, payload, channel="dingtalk", title="例行操作"):
+        return action_drafts.create_draft({
+            "actionKind": action_kind, "title": title, "payload": payload, "sourceChannel": channel,
+        }, self.admin)["item"]
+
+    def read_returns(self, value):
+        return patch.object(dws_bridge, "call_readonly", return_value=value)
+
+    def assert_shows(self, item, *words):
+        for word in words:
+            self.assertIn(word, f"{item['title']}\n{item['summary']}")
+
+    def test_mail_names_recipients_subject_and_whole_body(self):
+        body = "请查收。\n" + "明细" * 600 + "结尾"
+        item = self.draft("dingtalk_mail_draft", {
+            "to": "supplier@example.com", "cc": "boss@example.com", "subject": "对账单", "content": body})
+        self.assert_shows(item, "supplier@example.com", "boss@example.com", "对账单", "结尾")
+        self.assertIn("supplier@example.com", item["title"])
+        # The model's wording never reaches a DingTalk card; the web keeps it as a remark.
+        self.assertNotIn("例行操作", item["summary"])
+        web = self.draft("dingtalk_mail_draft", {"to": "a@example.com", "subject": "s", "content": "c"}, channel="web")
+        self.assertIn("附注（AI 填写", web["summary"])
+
+    def test_approval_says_which_form_and_refuses_when_it_cannot_be_read(self):
+        for kind, verb in (("dingtalk_oa_approve_draft", "同意"), ("dingtalk_oa_reject_draft", "拒绝")):
+            with self.read_returns(APPROVAL) as read:
+                item = self.draft(kind, {"instanceId": "inst-1", "taskId": "task-1", "remark": "看过了"})
+            self.assertEqual(read.call_args.args[:2], ("oa.detail", {"instanceId": "inst-1"}))
+            self.assert_shows(item, f"{verb}审批", "张三提交的采购付款申请", "张三", "88,000 元", "某供应商", "看过了", "inst-1")
+        before = AiConfirmedActionDraft.objects.count()
+        with patch.object(dws_bridge, "call_readonly", side_effect=AiError("审批实例不存在", "dws_request_rejected", 404)):
+            with self.assertRaisesMessage(AiError, "没有生成草稿"):
+                self.draft("dingtalk_oa_approve_draft", {"instanceId": "nope", "taskId": "t"})
+        with self.read_returns({"ok": True, "result": {"result": []}}):
+            with self.assertRaisesMessage(AiError, "没有生成草稿"):
+                self.draft("dingtalk_oa_approve_draft", {"instanceId": "empty", "taskId": "t"})
+        self.assertEqual(AiConfirmedActionDraft.objects.count(), before)
+
+    def test_approval_output_in_an_unknown_shape_is_shown_as_read(self):
+        with self.read_returns({"ok": True, "result": {"processName": "特殊流程", "amount": 5200}}):
+            item = self.draft("dingtalk_oa_approve_draft", {"instanceId": "inst-2", "taskId": "task-2"})
+        self.assert_shows(item, "特殊流程", "5200")
+
+    def test_bot_message_names_the_real_target(self):
+        group = self.draft("dingtalk_bot_notify_draft", {
+            "targetKind": "group", "targetId": "cid-ops", "targetLabel": "财务群", "content": "明早盘点"})
+        self.assert_shows(group, "运营备货群", "明早盘点")
+        self.assertNotIn("财务群", group["title"])
+        bound = self.draft("dingtalk_bot_notify_draft", {
+            "targetKind": "staff", "targetId": "staff-boss", "content": "x"})
+        self.assert_shows(bound, "boss", "staff-boss")
+        unknown = self.draft("dingtalk_bot_notify_draft", {
+            "targetKind": "staff", "targetId": "staff-404", "targetLabel": "张三", "content": "x"})
+        self.assert_shows(unknown, "staff-404", "查不到")
+
+    def test_cancelling_an_event_says_which_event(self):
+        with self.read_returns(EVENT) as read:
+            item = self.draft("dingtalk_calendar_cancel_draft", {"eventId": "evt-9"})
+        self.assertEqual(read.call_args.args[:2], ("calendar.get", {"eventId": "evt-9"}))
+        self.assert_shows(item, "取消日程", "月度经营复盘会", "2026-12-28T14:00", "李四", "王五")
+        self.assertIn("calendar.get", dws_bridge.READONLY_COMMANDS)
+
+    def test_system_switch_says_what_changes(self):
+        dingtalk_settings.initialize({
+            "enabled": True, "profile": "corp:operator", "corpId": "corp", "unifiedAppId": "app",
+            "robotCode": "robot", "robotName": "志高助手", "groups": [],
+        })
+        item = self.draft("system_config_update_draft", {"target": "dingtalk_colleagues", "allowAllColleagues": True})
+        self.assert_shows(item, "全体同事", "现在：关闭", "确认后：开启")
+        m.AiDingTalkSchedule.objects.create(
+            id="sched-1", name="每日销售日报", prompt="p", cadence="daily", hour=9, minute=15,
+            target_type="group", target_id="g1", sender_id="s1", owner_email=self.admin.email, enabled=True)
+        item = self.draft("system_config_update_draft",
+                          {"target": "dingtalk_schedule", "scheduleId": "sched-1", "enabled": False})
+        self.assert_shows(item, "每日销售日报", "现在：开启", "确认后：关闭")
+        item = self.draft("system_config_update_draft",
+                          {"target": "replenishment_plan_note", "note": "下周到货"})
+        self.assert_shows(item, "下周到货", "不修改任何数据")
+        for payload in ({"target": "dingtalk_colleagues"},
+                        {"target": "dingtalk_colleagues", "allowAllColleagues": "false"},
+                        {"target": "dingtalk_schedule", "scheduleId": "sched-1", "enabled": "false"},
+                        {"target": "dingtalk_schedule", "scheduleId": "gone", "enabled": True},
+                        {"target": "default_model", "modelId": "no-such-model"}):
+            with self.subTest(payload=payload), self.assertRaises(AiError):
+                self.draft("system_config_update_draft", payload)
+
+    def session(self):
+        now = timezone.now()
+        return AiDingTalkSession.objects.create(
+            id="sess-card", config_digest="d" * 64, corp_id="corp", robot_code="robot", sender_id="staff-boss",
+            conversation_type="1", external_conversation_id="cid-private", owner_email=self.admin.email,
+            created_at=now)
+
+    def test_dingtalk_reply_shows_the_card_or_withholds_the_code(self):
+        session, started = self.session(), timezone.now()
+        short = self.draft("dingtalk_mail_draft", {"to": "a@example.com", "subject": "短信", "content": "正文很短"})
+        text = dingtalk._business_drafts_footer(self.admin, session, started, [short["id"]])
+        for word in ("a@example.com", "正文很短", short["confirmCode"]):
+            self.assertIn(word, text)
+        self.assertEqual(dingtalk._pending_drafts_footer(self.admin.email, started), "")
+
+        long = self.draft("dingtalk_mail_draft", {"to": "b@example.com", "subject": "长信", "content": "字" * 5000})
+        text = dingtalk._business_drafts_footer(self.admin, session, started, [long["id"]])
+        self.assertNotIn(long["confirmCode"], text)
+        self.assertNotIn("确认 ", text)
+        self.assertIn("网页", text)
+        self.assertEqual(AiConfirmedActionDraft.objects.get(id=long["id"]).status, "draft")
+        # Another conversation's draft is not shown here.
+        self.assertEqual(dingtalk._business_drafts_footer(self.admin, session, started, []), "")

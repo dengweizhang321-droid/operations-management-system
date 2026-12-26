@@ -402,7 +402,8 @@ class DingTalkFullIntegrationTests(TestCase):
             ("dingtalk_oa_approve_draft", "oa.approve", {"instanceId": "inst-1", "taskId": "task-1", "remark": "同意"}),
             ("dingtalk_mail_draft", "mail.send", {"to": "colleague@example.com", "subject": "周报", "content": "请查收"}),
         ):
-            d = action_drafts.create_draft({"actionKind": kind, "title": kind, "payload": payload}, self.l1_admin)["item"]
+            with patch.object(dws_bridge, "call_readonly", return_value={"ok": True, "result": {"title": "审批单"}}):
+                d = action_drafts.create_draft({"actionKind": kind, "title": kind, "payload": payload}, self.l1_admin)["item"]
             with patch.object(dws_bridge, "execute_confirmed_write", return_value={"ok": True}) as dws_exec:
                 done = action_drafts.confirm_by_code(d["confirmCode"], self.l1_admin)
             self.assertEqual(done["item"]["status"], "executed")

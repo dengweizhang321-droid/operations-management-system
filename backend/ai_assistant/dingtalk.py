@@ -468,16 +468,21 @@ _BUSINESS_FOOTER_LIMIT = 2600
 _REPLY_LIMIT = 2900
 
 
-def _business_drafts_footer(principal, session, since_dt) -> str:
-    """Full server-written summaries of the drafts this conversation just asked for."""
-    from . import action_drafts, business_actions
+def _business_drafts_footer(principal, session, since_dt, draft_ids=None) -> str:
+    """Full server-written summaries of the drafts this conversation just asked for.
+
+    Business drafts are tied to their conversation; the other cards are picked by
+    ``draft_ids``, the drafts this answer created.
+    """
+    from . import action_cards, action_drafts, business_actions
     from .project_models import AiConfirmedActionDraft
     drafts = [
         row for row in AiConfirmedActionDraft.objects.filter(
             owner_email=principal.email.lower(), status="draft", source_channel="dingtalk",
-            action_kind__in=business_actions.BUSINESS_KINDS, created_at__gte=since_dt,
+            action_kind__in=business_actions.BUSINESS_KINDS | action_cards.CARD_KINDS, created_at__gte=since_dt,
         ).order_by("created_at")
-        if business_actions.bound_to(row, session.external_conversation_id)
+        if (row.action_kind in action_cards.CARD_KINDS and (draft_ids is None or row.id in draft_ids))
+        or business_actions.bound_to(row, session.external_conversation_id)
     ]
     prefix = "@志高助手 " if session.conversation_type == "2" else ""
     text_out, dropped = "", 0
@@ -485,7 +490,12 @@ def _business_drafts_footer(principal, session, since_dt) -> str:
         one_word = len(drafts) == 1 and dingtalk_confirm.offers_one_word(row, session, principal.email)
         # Laid out before measuring: the limit is about what is actually sent.
         block = dingtalk_display.business_block(row, prefix, one_word)
-        if len(text_out) + len(block) > _BUSINESS_FOOTER_LIMIT:
+        if len(text_out) + len(block) > _BUSINESS_FOOTER_LIMIT and row.action_kind in action_cards.CARD_KINDS:
+            # Never a code under a shortened summary; the whole text is on the web card.
+            text_out += "\n\n" + dingtalk_display.chat_lines(
+                f"【{row.title}】内容太长，钉钉里放不下全文，这里不给确认码。"
+                "请在 15 分钟内到网页 AI 助手的待确认动作里看完全文再确认。")
+        elif len(text_out) + len(block) > _BUSINESS_FOOTER_LIMIT:
             # A draft whose summary was not shown must not stay confirmable.
             action_drafts.reject_draft(
                 {"action": "reject", "id": row.id, "reason": "摘要放不进同一条钉钉消息，未展示"}, principal,
@@ -500,6 +510,7 @@ def _business_drafts_footer(principal, session, since_dt) -> str:
 
 
 def _pending_drafts_footer(owner_email: str, since_dt) -> str:
+    from .action_cards import CARD_KINDS
     from .business_actions import BUSINESS_KINDS
     from .project_models import AiConfirmedActionDraft
     drafts = list(
@@ -508,7 +519,7 @@ def _pending_drafts_footer(owner_email: str, since_dt) -> str:
             status="draft",
             created_at__gte=since_dt,
         ).exclude(action_kind="browser_action_draft")
-        .exclude(source_channel="dingtalk", action_kind__in=BUSINESS_KINDS)
+        .exclude(source_channel="dingtalk", action_kind__in=BUSINESS_KINDS | CARD_KINDS)
         .order_by("created_at")[:5]
     )
     if not drafts:
@@ -717,7 +728,7 @@ def _step_authorized(
         formatted_reply, final_deliveries = _format_and_render_reply(reply_full, principal, deliveries)
         if principal.role == "admin" and principal.scope is None:
             # Appended after formatting so the summaries are never rewritten or cut.
-            business = _business_drafts_footer(principal, session, turn_started)
+            business = _business_drafts_footer(principal, session, turn_started, answer.get("draftIds"))
             if business:
                 if len(formatted_reply) + len(business) > _REPLY_LIMIT:
                     formatted_reply = formatted_reply[:max(0, _REPLY_LIMIT - len(business) - 12)] + "\n\n（正文已缩短）"

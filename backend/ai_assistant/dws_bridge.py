@@ -47,6 +47,7 @@ READONLY_COMMANDS = frozenset({
     # OA approvals & Work Reports
     "oa.list",
     "oa.detail",
+    "calendar.get",
     "report.list",
     "report.latest",
     # Mail & Contacts

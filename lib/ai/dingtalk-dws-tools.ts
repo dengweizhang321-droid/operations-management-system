@@ -485,14 +485,17 @@ export async function prepareDingtalkActionDraftForAi(
     );
     requireNotCancelled(context.signal);
     const confirmCode = String(res.data.item?.confirmCode ?? "");
+    // In DingTalk the reply's card carries the code; a long one is withheld, so the model gets none.
+    const { confirmCode: _code, ...draft } = res.data.item ?? {};
+    void _code;
     return {
       status: "pending_user_confirmation",
       executedExternally: false,
-      confirmCode,
-      draft: res.data.item,
+      draftId: String(res.data.item?.id ?? ""),
+      ...(sourceChannel === "dingtalk" ? { draft } : { confirmCode, draft: res.data.item }),
       instructionForAssistant:
         sourceChannel === "dingtalk"
-          ? `已生成待确认动作草稿（确认码 ${confirmCode}，15 分钟内有效，尚未执行写入）。请告知管理员核对摘要后直接回复「确认 ${confirmCode}」执行或「取消 ${confirmCode}」驳回。`
+          ? "草稿已生成、尚未执行。系统会在回复末尾附上要做什么和回复方式；你只需简短说明已生成草稿，不要复述确认码，也不要让对方回复确认。"
           : `已成功生成待确认卡片（确认码 ${confirmCode}，尚未向钉钉或系统写入）。请告知用户核对摘要无误后，在对话上方点击【确认执行】即可生效。`,
     };
   } catch (error) {

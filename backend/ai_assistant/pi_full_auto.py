@@ -24,7 +24,7 @@ from typing import Any
 from django.db.models import Q
 from django.utils import timezone
 
-from . import action_drafts, action_outcomes, business_actions, dws_bridge, pi_service as service
+from . import action_cards, action_drafts, action_outcomes, business_actions, dws_bridge, pi_service as service
 from .chat import audit
 from .pi_models import PiOperation, PiSession, PiWorkspace
 from .policy import AiError, canonical, choice, current_principal, digest, mutation, text, uid
@@ -294,9 +294,13 @@ def run_command(name: str, args: dict[str, Any], operation: PiOperation, princip
         # Read before the lock: it is the one row every AI write waits on.
         stock_warning = action_drafts.stale_stock_warning(action_kind, clean_payload, principal)
         described = None
-        if action_kind in business_actions.BUSINESS_KINDS:
+        if action_kind in business_actions.BUSINESS_KINDS | action_cards.CARD_KINDS:
             try:
-                described = business_actions.describe(action_kind, clean_payload, principal, web=True)
+                described = (
+                    business_actions.describe(action_kind, clean_payload, principal, web=True)
+                    if action_kind in business_actions.BUSINESS_KINDS
+                    else action_cards.describe(action_kind, clean_payload, principal)
+                )
             except AiError as err:
                 err.pre_dispatch = True
                 raise

@@ -2164,6 +2164,8 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
             streamed_any_text = False
             lead_segments = []
             tool_steps = []
+            # Drafts this answer created: the DingTalk reply shows exactly these cards.
+            draft_ids: list[str] = []
             chat_transient_retries = 0
             fallback_model_used = False
             primary_model_cfg = generation_options(model)
@@ -2613,6 +2615,9 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
                     results.append((call["name"], result))
                     execution["toolCalls"] += 1
                     used_guidance_domains.update(prompt_settings.tool_domains([entry]))
+                    drafted_id = (result.get("data") or {}).get("draftId") if ok and isinstance(result.get("data"), dict) else None
+                    if drafted_id:
+                        draft_ids.append(str(drafted_id))
                     if ok and dingtalk_session is not None and call["name"] in business_actions.DRAFT_TOOL_NAMES:
                         drafted = result.get("data") if isinstance(result.get("data"), dict) else {}
                         business_actions.bind_conversation(
@@ -2733,6 +2738,8 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
                 "artifacts": assets,
                 "execution": execution,
             }
+            if dingtalk_session is not None:
+                result["draftIds"] = draft_ids
             if generated_deliveries:
                 result["deliveries"] = generated_deliveries[:5]
             if scheduled_thinking_level:
