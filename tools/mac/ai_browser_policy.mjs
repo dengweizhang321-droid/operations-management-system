@@ -276,6 +276,13 @@ export function sliceText(text, offset, size = 24_000) {
   return { text: text.slice(offset, end), offset, nextOffset: end < text.length ? end : null, totalCharacters: text.length };
 }
 
+/**
+ * Only for a headless test run on a throwaway profile: the real profile holds saved logins,
+ * which Chrome cannot read with a mock keychain.
+ */
+export const testKeychainArguments = (env, headless) =>
+  headless && env.TERUISI_AI_BROWSER_TEST_MOCK_KEYCHAIN === "1" ? ["--use-mock-keychain"] : [];
+
 /** True when `command` is the main Chrome process of exactly this data dir and CDP port. */
 export function isOwnBrowserCommand(command, dataDir, cdpPort) {
   const line = String(command).normalize("NFC");

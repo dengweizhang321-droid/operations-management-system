@@ -211,7 +211,8 @@ def render_html_to_png(
         raise CommandError(f"{error_label} 缩放倍率无效")
     html_path = output_path.with_suffix(".html")
     html_path.write_text(document, encoding="utf-8", newline="\n")
-    with tempfile.TemporaryDirectory(prefix="teruisi-chrome-profile-") as profile_dir:
+    # A helper process of Chrome may still be writing into the profile when it has exited.
+    with tempfile.TemporaryDirectory(prefix="teruisi-chrome-profile-", ignore_cleanup_errors=True) as profile_dir:
         command = [
             str(chrome_executable()),
             "--headless=new",

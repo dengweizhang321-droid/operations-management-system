@@ -245,6 +245,7 @@ describe("AI browser operations (headless Chrome)", { skip: !existsSync(CHROME) 
       TERUISI_AI_BROWSER_STATE: path.join(dir, "state.json"), TERUISI_AI_BROWSER_CDP_PORT: String(cdpPort), TERUISI_AI_BROWSER_HEADLESS: "1",
       TERUISI_AI_BROWSER_TEST_ALLOW_ORIGIN: origin, TERUISI_AI_BROWSER_TEST_TIMEOUT_MS: "8000",
       TERUISI_AI_BROWSER_TEST_PROPOSAL_MS: String(PROPOSAL_MS),
+      TERUISI_AI_BROWSER_TEST_MOCK_KEYCHAIN: "1", // a throwaway profile under dir
     } as unknown as NodeJS.ProcessEnv });
     service.stdout?.on("data", (chunk) => { output += chunk; });
     service.stderr?.on("data", (chunk) => { output += chunk; });

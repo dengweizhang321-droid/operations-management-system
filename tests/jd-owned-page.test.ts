@@ -43,7 +43,7 @@ test("tabs Chromium restores from the last session are closed before a JD run co
   const profile = await mkdtemp(path.join(os.tmpdir(), "jd-owned-page-"));
   const port = 9790 + Math.floor(Math.random() * 100);
   const start = async (...extra: string[]) => {
-    spawn(chrome, ["--headless=new", `--remote-debugging-port=${port}`, `--user-data-dir=${profile}`, "--no-first-run", ...extra, "about:blank"], { stdio: "ignore" });
+    spawn(chrome, ["--headless=new", `--remote-debugging-port=${port}`, `--user-data-dir=${profile}`, "--use-mock-keychain", "--no-first-run", ...extra, "about:blank"], { stdio: "ignore" });
     await waitForChrome(port);
     return connectPlaywrightBrowser(port);
   };
