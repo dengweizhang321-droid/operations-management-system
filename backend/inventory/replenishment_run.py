@@ -1127,15 +1127,20 @@ def resubmit_header(replaces: dict, engine: Engine) -> str:
     records = {approval.id: items_of(approval)[0].record_id for _item, approval in latest
                if approval.status == "launched" and _alive(approval)}
     states = engine.table.approval_states(list(records.values())) if records else {}
-    standing, dropped = [], []
+    standing, coming, dropped = [], [], []
     for item, approval in latest:
         status = states.get(records.get(approval.id), (approval.approval_status, ""))[0]
         if not _alive(approval) or status in engine.table.config.rejected:
             dropped.append(main_no(approval))
         elif approval.id == item.id:
             standing.append(main_no(item))
+        elif ReplenishmentSubmission.objects.filter(id=approval.submission_id).exclude(
+                group_status__in=["sent", "skipped"]).exists():  # 重报了，它那条新消息还没发
+            coming.append(main_no(item))
     where = f"{sent_at} 那条" if sent_at else "之前那条"
     notes = [f"{'、'.join(standing)} 不变"] if standing else []
+    if coming:
+        notes.append(f"{'、'.join(coming)} 也在重新提交，等新消息")
     if dropped:  # 不点名的话，采购会当成照旧
         notes.append(f"{'、'.join(dropped)} 没通过或不要了，先不要下单")
     head = f"{number} 重新提交，以这条为准"

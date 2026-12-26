@@ -8,6 +8,8 @@ from datetime import time, timedelta
 import logging
 import re
 
+from django.utils import timezone
+
 from sales.auth import Principal
 
 from . import replenishment_run as run
@@ -22,6 +24,7 @@ from .replenishment_submit import names
 PENDING = "审批中"
 APPROVED = "审批通过"
 CHECK_EVERY = timedelta(minutes=30)
+_SENDING = timedelta(minutes=2)  # 发一条群消息最多半分钟；超过这么久还写着发送中，就是发的那次没做完
 OPENS, CLOSES = time(9), time(21)
 GIVE_UP = timedelta(days=60)
 WORDS = ("notify", "resubmit", "cancel_plans")
@@ -386,6 +389,8 @@ def _notify(approval, actor_email: str, engine) -> str:
         record = ReplenishmentGroupDelivery.objects.filter(idempotency_key=key).first()
         if record is None:
             raise
+        if record.status == "sending" and timezone.now() - record.updated_at < _SENDING:
+            return "群里那条正在发，请稍等。"  # 不记“已经通知过”，等它有了结果再说
         logger.warning("replenishment_purchase_notice_unclear", exc_info=error)
         run._save(approval, purchase_notice_delivery_id=str(record.id))
         if record.status != "delivered":

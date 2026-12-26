@@ -109,6 +109,46 @@ NOT_ASKING_AGAIN = (
     '张三叫再备一次',
 )
 
+# 反审第 18 轮：逗号隔开的问句、收回、条件和转述。
+TAKEN_BACK_AFTER_A_COMMA = (
+    "再备一次，可以吗",
+    "再备一次，行不行",
+    "再备一次，好吗",
+    "再备一次，会怎样",
+    "再备一次，是什么意思",
+    "再备一次，说错了",
+    "再备一次，我再想想",
+    "再备一次，等我确认",
+    "再备一次，老板说的",
+    "再备一次，等到货",
+    "再备一次，还是等等",
+    "要再备一次，还是算了",
+    "再备一次，这句话什么意思",
+    "再备一次，开玩笑的",
+    "再备一次，你觉得呢",
+    "再备一次，先不急",
+    "再备一次，但先别提交",
+    "老板的意思，再备一次",
+    "采购原话，再备一次",
+    "老板说，再备一次",
+    "他让我，再备一次",
+    "要是不够，再备一次",
+    "到货以后，再备一次",
+    "下个月，再备一次",
+    "要不，再备一次",
+    "再备一次，不对",
+    "再备一次，不行",
+    "不能，再备一次",
+    "别，再备一次",
+    "不，再备一次",
+    "没说要，再备一次",
+    "再备一批，不需要",
+    "别给 P1，再备一次",
+    "是要再备一次还是不要",
+    "再备一次、或者重新提交",
+)
+
+
 class FakeWriter:
     """库存写入服务的提交接口：只记下收到了什么。"""
 
@@ -252,6 +292,17 @@ class SummaryTests(SubmitCase):
         for words in NOT_ASKING_AGAIN:
             with self.subTest(words=words):
                 self.assertFalse(replenishment_actions.said_again(words))
+
+    def test_a_question_or_condition_beside_it_takes_it_back(self):
+        for words in TAKEN_BACK_AFTER_A_COMMA:
+            with self.subTest(words=words):
+                self.assertFalse(replenishment_actions.said_again(words))
+
+    def test_the_wider_block_list_keeps_ordinary_ones(self):
+        for words in ("好的，再备一次", "不用管之前那次，再备一次", "前面那次照旧，再备一次", "没问题，再备一次",
+                      "我知道，再备一次", "麻烦再备一次 P1，等会儿我去点"):
+            with self.subTest(words=words):
+                self.assertTrue(replenishment_actions.said_again(words))
 
     def test_without_being_asked_the_flag_is_off(self):
         self.ordered()
