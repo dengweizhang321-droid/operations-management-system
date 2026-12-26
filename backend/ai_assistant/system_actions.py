@@ -373,6 +373,13 @@ def run_space_image_generation(payload: dict[str, Any], principal) -> dict[str, 
     created = space.create(job_body, principal)["item"]
     tick_res = space.tick()
     asset = m.AiSpaceAssets.objects.filter(job_id=created["id"]).first()
+    # One worker step may run another job first, so this job's own state decides.
+    item = None if asset else m.AiSpaceJobItems.objects.filter(job_id=created["id"]).first()
+    if item is not None and item.status in ("failed", "cancelled"):
+        error = AiError(f"图片没有生成：{item.error_message or item.error_code or '未知原因'}", "image_generation_failed", 502)
+        if item.error_code == "dispatch_unknown":
+            raise mark_unknown(error)
+        raise error
     delivery = None
     if asset:
         dl = space.download(asset.id, principal)
@@ -385,7 +392,8 @@ def run_space_image_generation(payload: dict[str, Any], principal) -> dict[str, 
             "height": asset.height,
         }
     return {
-        "ok": tick_res.get("status") == "succeeded",
+        "ok": asset is not None,
+        "pending": asset is None,
         "jobId": created["id"],
         "tickStatus": tick_res.get("status"),
         "assetId": asset.id if asset else None,

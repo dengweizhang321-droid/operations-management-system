@@ -2313,8 +2313,8 @@ export const aiToolRegistry = [
   {
     name: GENERATE_BUSINESS_FILE_TOOL_NAME,
     title: "生成业务文件（Excel/Word/PDF/HTML/CSV/MD）并可选归档钉盘",
-    shortDescription: "按结构化数据或章节生成多格式文件，在钉钉内自动回传文件消息，并支持一键归档到钉盘 AI生成归档目录。",
-    description: "L1 超级管理员专用：根据系统分析结果生成 .xlsx（多 Sheet 工作簿）、.docx（Word 文档）、.pdf（Chrome 排版 PDF）、.html（独立网页报告）、.csv 或 .md 文件。在钉钉对话中调用成功后系统会自动把文件上传并回传到当前聊天；若设置 autoArchive=true 则同步归档到钉盘 /AI生成归档-YYYY-MM/ 目录。",
+    shortDescription: "按结构化数据或章节生成多格式文件，在钉钉内自动回传文件消息；归档到钉盘要本人确认草稿后才写入。",
+    description: "L1 超级管理员专用：根据系统分析结果生成 .xlsx（多 Sheet 工作簿）、.docx（Word 文档）、.pdf（Chrome 排版 PDF）、.html（独立网页报告）、.csv 或 .md 文件。在钉钉对话中调用成功后系统会自动把文件上传并回传到当前聊天；autoArchive=true 时另生成一张归档确认草稿（钉盘 /AI生成归档-YYYY-MM/），确认前不写钉盘；不要声称已经归档，也不要复述确认码。",
     inputSchema: generateBusinessFileInputSchema,
     annotations: { ...readOnlyAnnotations, idempotentHint: false },
     risk: "read_only",

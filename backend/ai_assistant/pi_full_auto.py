@@ -24,7 +24,7 @@ from typing import Any
 from django.db.models import Q
 from django.utils import timezone
 
-from . import action_drafts, action_outcomes, business_actions, dws_bridge, pi_service as service
+from . import action_cards, action_drafts, action_outcomes, business_actions, dws_bridge, pi_service as service
 from . import replenishment_actions
 from .chat import audit
 from .pi_models import PiOperation, PiSession, PiWorkspace
@@ -278,6 +278,7 @@ def run_command(name: str, args: dict[str, Any], operation: PiOperation, princip
                 403,
             )
         dws_bridge.require_l1_admin(principal)
+        action_drafts.refuse_ignored(action_kind, raw_payload, title)
         clean_payload = action_drafts._validate_kind_payload(action_kind, raw_payload)
     except AiError as err:
         err.pre_dispatch = True
@@ -297,9 +298,13 @@ def run_command(name: str, args: dict[str, Any], operation: PiOperation, princip
         # Read before the lock: it is the one row every AI write waits on.
         stock_warning = action_drafts.stale_stock_warning(action_kind, clean_payload, principal)
         described = None
-        if action_kind in business_actions.BUSINESS_KINDS:
+        if action_kind in business_actions.BUSINESS_KINDS | action_cards.CARD_KINDS:
             try:
-                described = business_actions.describe(action_kind, clean_payload, principal, web=True)
+                described = (
+                    business_actions.describe(action_kind, clean_payload, principal, web=True)
+                    if action_kind in business_actions.BUSINESS_KINDS
+                    else action_cards.describe(action_kind, clean_payload, principal)
+                )
             except AiError as err:
                 err.pre_dispatch = True
                 raise
@@ -348,17 +353,18 @@ def run_command(name: str, args: dict[str, Any], operation: PiOperation, princip
 
     # Full-auto path: Phase 1 (inside mutation) — idempotency check + reserve confirmed ledger row
     with mutation(principal):
-        existing = (
-            AiConfirmedActionDraft.objects.filter(
-                owner_email=owner_email,
-                action_kind=action_kind,
-                payload_digest=payload_digest,
-                status="executed",
-                receipt_json__contains=f'"operationId":"{operation.id}"',
-            )
-            .order_by("-created_at")
-            .first()
-        )
+        # By what would be written, not by its wording: a retry after a timeout renames it.
+        content = action_outcomes.content_digest(action_kind, clean_payload)
+        ran = AiConfirmedActionDraft.objects.filter(
+            owner_email=owner_email,
+            action_kind=action_kind,
+            status="executed",
+            receipt_json__contains=f'"operationId":"{operation.id}"',
+        ).order_by("-created_at")[:200]
+        sets_value = action_outcomes.sets_a_value(action_kind, clean_payload)
+        # A value is already at its target only if nothing of this kind was written since.
+        existing = next((row for row in ran[:1 if sets_value else 200]
+                         if action_outcomes.row_content_digest(row) == content), None)
         if existing is not None:
             rec = action_drafts.draft_record(existing)
             return {
@@ -371,12 +377,15 @@ def run_command(name: str, args: dict[str, Any], operation: PiOperation, princip
                 "title": rec["title"],
                 "summary": rec["summary"],
                 "receipt": rec["receipt"],
-                "message": f"本轮已自动执行过相同动作「{rec['title']}」（幂等防重命中，未重复写入）。",
+                "complete": not rec["shortfall"],
+                "message": (f"已经是这个状态：本轮刚执行过「{rec['title']}」，这次没有重复写入。" if sets_value
+                            else f"本轮已执行过内容相同的动作「{rec['title']}」，这次没有重复写入。")
+                + (f"上次没有全部成功：{rec['shortfall']}。" if rec["shortfall"] else "")
+                + ("" if sets_value else "用户确实要再建一份时，请他在新消息里说明。"),
             }
         now = timezone.now()
         # A write still running or with an unknown result is never started again, however it
         # is worded: the same content at any age, or the same kind of action in this turn.
-        content = action_outcomes.content_digest(action_kind, clean_payload)
         family = action_outcomes.action_family(clean_payload)
         pending = AiConfirmedActionDraft.objects.filter(
             Q(status="confirmed") | Q(status="failed", receipt_json__contains='"outcome":"unknown"'),
@@ -465,6 +474,9 @@ def run_command(name: str, args: dict[str, Any], operation: PiOperation, princip
         "requestId": request_id,
     }
     receipt_summary = _extract_receipt_summary(action_kind, clean_payload, receipt_with_meta)
+    missed = action_outcomes.shortfall(receipt_with_meta)
+    if missed:
+        receipt_summary["shortfall"] = missed
     elapsed_ms = int((timezone.now() - started).total_seconds() * 1000)
     # The write has happened: record that first, so a failing audit or chat event
     # cannot leave the draft looking unfinished.
@@ -509,8 +521,15 @@ def run_command(name: str, args: dict[str, Any], operation: PiOperation, princip
     except Exception as error:
         logger.error("full_auto_record_failed draft=%s error=%s", draft_id, type(error).__name__)
 
+    message = (
+        f"已按当前会话【全程自动授权】处理「{title}」，但没有全部成功：{missed}。"
+        "请如实告诉用户哪些没有成功；不要自行重试，先核对。"
+        if missed else
+        f"已按当前会话【全程自动授权】直接落库执行成功：「{title}」。请向用户准确汇报回执中的单号、数量及链接。"
+    )
     return {
         "ok": True,
+        "complete": not missed,
         "mode": "full_auto",
         "autoExecuted": True,
         "replayed": False,
@@ -520,5 +539,5 @@ def run_command(name: str, args: dict[str, Any], operation: PiOperation, princip
         "summary": summary,
         "objectUrl": receipt_summary.get("objectUrl", ""),
         "receipt": receipt_with_meta,
-        "message": f"已按当前会话【全程自动授权】直接落库执行成功：「{title}」。请向用户准确汇报回执中的单号、数量及链接。",
+        "message": message,
     }

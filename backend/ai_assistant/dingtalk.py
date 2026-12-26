@@ -271,13 +271,16 @@ def guard(session, config):
     return principal
 
 
-def plain_reply(value, *, truncate=True):
+def defuse(value):
     # Do not cause clients to fetch model-controlled images or links.
-    value = text(value, "回复", 48000)
     value = re.sub(r"!\[[^\]]*\]\([^)]*\)", "[图片未外发]", value)
     value = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", value)
     value = re.sub(r"(?:https?://|www\.)\S+", "[链接未外发]", value, flags=re.I)
-    value = value.replace("@", "＠").replace("<", "＜").replace(">", "＞")
+    return value.replace("@", "＠").replace("<", "＜").replace(">", "＞")
+
+
+def plain_reply(value, *, truncate=True):
+    value = defuse(text(value, "回复", 48000))
     if len(value) > 3000:
         if not truncate:
             raise AiError("已校验的监控内容超过渠道容量，未截断投递", "schedule_content_too_large", 409)
@@ -430,10 +433,16 @@ def _handle_confirm_shortcut(
                 if deliveries
                 else ""
             )
+            missed = item.get("shortfall") or ""
+            headline = (
+                f"⚠️ 已确认【{item['title']}】（确认码 {code}）{status_note}，但没有全部成功：{missed}。"
+                if missed else f"已确认并执行【{item['title']}】（确认码 {code}）{status_note}。"
+            )
+            state = "部分完成" if missed else dingtalk_display.status_name(item['status'])
             reply = (
-                f"已确认并执行【{item['title']}】（确认码 {code}）{status_note}。\n"
+                f"{headline}\n"
                 f"动作类型：{dingtalk_display.kind_name(item['actionKind'])}\n"
-                f"执行状态：{dingtalk_display.status_name(item['status'])}\n"
+                f"执行状态：{state}\n"
                 f"确认人：{principal.email}。{attach_note}"
             )
             summary = action_outcomes.result_summary(item.get("receipt"))
@@ -471,16 +480,21 @@ _BUSINESS_FOOTER_LIMIT = 2600
 _REPLY_LIMIT = 2900
 
 
-def _business_drafts_footer(principal, session, since_dt) -> str:
-    """Full server-written summaries of the drafts this conversation just asked for."""
-    from . import action_drafts, business_actions
+def _business_drafts_footer(principal, session, since_dt, draft_ids=None) -> str:
+    """Full server-written summaries of the drafts this conversation just asked for.
+
+    Business drafts are tied to their conversation; the other cards are picked by
+    ``draft_ids``, the drafts this answer created.
+    """
+    from . import action_cards, action_drafts, business_actions
     from .project_models import AiConfirmedActionDraft
     drafts = [
         row for row in AiConfirmedActionDraft.objects.filter(
             owner_email=principal.email.lower(), status="draft", source_channel="dingtalk",
-            action_kind__in=business_actions.BUSINESS_KINDS, created_at__gte=since_dt,
+            action_kind__in=business_actions.BUSINESS_KINDS | action_cards.CARD_KINDS, created_at__gte=since_dt,
         ).order_by("created_at")
-        if business_actions.bound_to(row, session.external_conversation_id)
+        if (row.action_kind in action_cards.CARD_KINDS and (draft_ids is None or row.id in draft_ids))
+        or business_actions.bound_to(row, session.external_conversation_id)
     ]
     prefix = "@志高助手 " if session.conversation_type == "2" else ""
     text_out, dropped = "", 0
@@ -488,7 +502,12 @@ def _business_drafts_footer(principal, session, since_dt) -> str:
         one_word = len(drafts) == 1 and dingtalk_confirm.offers_one_word(row, session, principal.email)
         # Laid out before measuring: the limit is about what is actually sent.
         block = dingtalk_display.business_block(row, prefix, one_word)
-        if len(text_out) + len(block) > _BUSINESS_FOOTER_LIMIT:
+        if len(text_out) + len(block) > _BUSINESS_FOOTER_LIMIT and row.action_kind in action_cards.CARD_KINDS:
+            # Never a code under a shortened summary; the whole text is on the web card.
+            text_out += "\n\n" + dingtalk_display.chat_lines(
+                f"【{row.title}】内容太长，钉钉里放不下全文，这里不给确认码。"
+                "请在 15 分钟内到网页 AI 助手的待确认动作里看完全文再确认。")
+        elif len(text_out) + len(block) > _BUSINESS_FOOTER_LIMIT:
             # A draft whose summary was not shown must not stay confirmable.
             action_drafts.reject_draft(
                 {"action": "reject", "id": row.id, "reason": "摘要放不进同一条钉钉消息，未展示"}, principal,
@@ -502,30 +521,104 @@ def _business_drafts_footer(principal, session, since_dt) -> str:
     return text_out
 
 
-def _pending_drafts_footer(owner_email: str, since_dt) -> str:
+def _pending_drafts_footer(owner_email: str, since_dt, draft_ids=None, room: int | None = None) -> str:
+    """The other drafts this DingTalk answer created; web drafts belong to the web page.
+
+    Laid out as it is sent and appended after the model's text is formatted, so
+    that shortening the text never loses a code. A draft that does not fit in
+    ``room`` is named without one.
+    """
+    from .action_cards import CARD_KINDS
     from .business_actions import BUSINESS_KINDS
     from .project_models import AiConfirmedActionDraft
-    drafts = list(
-        AiConfirmedActionDraft.objects.filter(
-            owner_email=owner_email.lower(),
-            status="draft",
-            created_at__gte=since_dt,
-        ).exclude(action_kind="browser_action_draft")
-        .exclude(source_channel="dingtalk", action_kind__in=BUSINESS_KINDS)
-        .order_by("created_at")[:5]
-    )
+    pending = AiConfirmedActionDraft.objects.filter(
+        owner_email=owner_email.lower(),
+        status="draft",
+        source_channel="dingtalk",
+        created_at__gte=since_dt,
+    ).exclude(action_kind__in=BUSINESS_KINDS | CARD_KINDS)
+    if draft_ids is not None:
+        pending = pending.filter(id__in=draft_ids)
+    drafts = list(pending.order_by("created_at"))
+    hidden, drafts = max(0, len(drafts) - 5), drafts[:5]
     if not drafts:
         return ""
-    lines = ["", "【待确认动作（15 分钟内有效）】"]
+    text_out = (f'\n\n---\n\n#### <font color="{dingtalk_format._COLOR_NAVY}">'
+                '🔐 待确认动作（15 分钟内有效）</font>')
+    # Room for the line about the drafts that are not listed.
+    limit = None if room is None else room - 60
     for d in drafts:
-        code = d.confirm_code or d.id[-6:]
+        code = d.confirm_code
+        title = " ".join(d.title.split())
+        lines = []
         if d.action_kind in {"replenishment_dispatch_draft", "inventory_plan_action"}:
             # Orders: the system shows the whole summary itself (a stale-stock warning is its first line).
             lines.append(dingtalk_display.chat_lines(d.summary))
-        lines.append(f"- {d.title}（确认码：{code}）")
+        lines.append(f"- {title}（确认码：{code}）")
         lines.append(f"**群内请回复「@志高助手 确认 {code}」（私聊直接回复「确认 {code}」）；取消请回复「@志高助手 取消 {code}」。**")
-    # Paragraphs: DingTalk joins single newlines.
-    return "\n\n".join(lines)
+        # Paragraphs: DingTalk joins single newlines.
+        block = "\n\n" + defuse("\n\n".join(lines))
+        if limit is not None and len(text_out) + len(block) > limit:
+            block = "\n\n" + defuse(f"- 【{title[:60]}】内容太长，钉钉里放不下，这里不给确认码。"
+                                    "请在 15 分钟内到网页 AI 助手的待确认动作里处理。")
+            if len(text_out) + len(block) > limit:
+                hidden += 1
+                continue
+        text_out += block
+    if hidden:
+        text_out += f"\n\n另有 {hidden} 条待确认没有列出，请在 15 分钟内到网页 AI 助手的待确认动作里查看。"
+    return text_out
+
+
+_BODY_CUT = "\n\n（正文已缩短）"
+
+
+def _shortened_body(body: str, room: int) -> str:
+    """The model's text cut to ``room``, never inside a tag. What the system appends is not cut."""
+    if len(body) <= room:
+        return body
+    head = body[:max(0, room - len(_BODY_CUT))]
+    if head.rfind("<") > head.rfind(">"):
+        head = head[:head.rfind("<")]
+    if head.rfind("<font") > head.rfind("</font>"):
+        head = head[:head.rfind("<font")]
+    return head.rstrip() + _BODY_CUT
+
+
+# A receipt or run in one of these states may have put its text in front of the person.
+_MAY_HAVE_ARRIVED = ("ready", "sending", "sent", "unknown")
+
+
+def _withhold_unshown_codes(owner_email: str, conversation_id: str, since_dt, draft_ids, shown: str,
+                            *, receipt_id: str = "", run_id: str = "") -> None:
+    """A draft made in this turn whose code the system did not put in what it sends was never given one.
+
+    ``shown`` is what the system wrote; a code the model repeats does not count. A non-business
+    draft does not say which chat asked for it: while another turn of this person is running, one
+    the answer does not name may be that turn's, so it is left (the listing hides an unsent code).
+    """
+    from . import action_drafts, business_actions
+    from .project_models import AiConfirmedActionDraft
+    owner = owner_email.lower()
+    rows = AiConfirmedActionDraft.objects.filter(
+        owner_email=owner, status="draft", source_channel="dingtalk", created_at__gte=since_dt,
+    ).exclude(confirm_code="")
+    others_running = (
+        m.AiDingTalkReceipt.objects.filter(session__owner_email__iexact=owner, status="running")
+        .exclude(pk=receipt_id).exists()
+        or m.AiDingTalkScheduleRun.objects.filter(schedule__owner_email__iexact=owner, status="running")
+        .exclude(pk=run_id).exists())
+
+    def of_this_turn(row) -> bool:
+        if business_actions.bound_to(row, conversation_id) or row.id in (draft_ids or ()):
+            return True
+        # Never a business draft another chat asked for meanwhile.
+        return row.action_kind not in business_actions.BUSINESS_KINDS and not others_running
+
+    action_drafts.withhold_codes([
+        row.id for row in rows
+        if of_this_turn(row) and f"确认 {row.confirm_code}" not in shown
+        and not dingtalk_confirm.code_was_sent(row, _MAY_HAVE_ARRIVED)])
 
 
 def _deliver_queued_attachments(session, deliveries_json: str, principal, media_sender) -> None:
@@ -645,6 +738,53 @@ def _shortcut_reply(receipt, principal, config_reader, session):
     return dingtalk_display.paragraphs(formatted), deliveries
 
 
+def _answer_turn(row, session, config_reader, principal, turn_started, images, documents) -> None:
+    """Ask the model and save the finished reply on the receipt, ready to be sent."""
+    check = lambda: guard(session, config_reader())
+    chat_body = {
+        "clientRequestId": "ding-" + row.id,
+        "message": row.prompt,
+        "conversationId": session.conversation_id,
+        "workspaceModule": "ai",
+        "title": "志高助手 · 钉钉问数",
+    }
+    if images:
+        chat_body["images"] = images
+    if documents:
+        chat_body["documents"] = documents
+    with transport.request_budget(DINGTALK_REQUEST_BUDGET_SECONDS):
+        answer = chat.answer(
+            chat_body,
+            principal,
+            "ding-" + row.id,
+            dingtalk_session=session,
+            dingtalk_unbounded_total=True,
+            channel_guard=check,
+            channel_time=row.created_at,
+        )
+    check()
+    deliveries = answer.get("deliveries") or []
+    formatted_reply, final_deliveries = _format_and_render_reply(answer["reply"], principal, deliveries)
+    pending = business = ""
+    if principal.role == "admin" and principal.scope is None:
+        business = _business_drafts_footer(principal, session, turn_started, answer.get("draftIds"))
+    if principal.role in {"admin", "operator"} and principal.scope is None:
+        pending = _pending_drafts_footer(principal.email, turn_started, answer.get("draftIds"),
+                                         room=_REPLY_LIMIT - len(business) - len(_BODY_CUT))
+    # Appended after formatting so the drafts are never rewritten or cut.
+    footers = pending + business
+    if footers:
+        formatted_reply = _shortened_body(formatted_reply, _REPLY_LIMIT - len(footers)) + footers
+    _withhold_unshown_codes(principal.email, session.external_conversation_id, turn_started,
+                            answer.get("draftIds"), footers, receipt_id=row.id)
+    with mutation(principal):
+        row.reply = formatted_reply
+        row.prompt = ""  # Canonical user message is now in the AI conversation.
+        row.deliveries_json = canonical(final_deliveries) if final_deliveries else "[]"
+        row.status = "ready"
+        row.save(update_fields=["reply", "prompt", "deliveries_json", "status"])
+
+
 def _step_authorized(
     row,
     session,
@@ -694,47 +834,16 @@ def _step_authorized(
 
         images, documents = _load_inbound_attachments(config, getattr(row, "attachments_json", "[]"), media_downloader)
         turn_started = timezone.now()
-        check = lambda: guard(session, config_reader())
-        chat_body = {
-            "clientRequestId": "ding-" + row.id,
-            "message": row.prompt,
-            "conversationId": session.conversation_id,
-            "workspaceModule": "ai",
-            "title": "志高助手 · 钉钉问数",
-        }
-        if images:
-            chat_body["images"] = images
-        if documents:
-            chat_body["documents"] = documents
-        with transport.request_budget(DINGTALK_REQUEST_BUDGET_SECONDS):
-            answer = chat.answer(
-                chat_body,
-                principal,
-                "ding-" + row.id,
-                dingtalk_session=session,
-                dingtalk_unbounded_total=True,
-                channel_guard=check,
-                channel_time=row.created_at,
-            )
-        check()
-        reply_full = answer["reply"]
-        if principal.role in {"admin", "operator"} and principal.scope is None:
-            reply_full += _pending_drafts_footer(principal.email, turn_started)
-        deliveries = answer.get("deliveries") or []
-        formatted_reply, final_deliveries = _format_and_render_reply(reply_full, principal, deliveries)
-        if principal.role == "admin" and principal.scope is None:
-            # Appended after formatting so the summaries are never rewritten or cut.
-            business = _business_drafts_footer(principal, session, turn_started)
-            if business:
-                if len(formatted_reply) + len(business) > _REPLY_LIMIT:
-                    formatted_reply = formatted_reply[:max(0, _REPLY_LIMIT - len(business) - 12)] + "\n\n（正文已缩短）"
-                formatted_reply += business
-        with mutation(principal):
-            row.reply = formatted_reply
-            row.prompt = ""  # Canonical user message is now in the AI conversation.
-            row.deliveries_json = canonical(final_deliveries) if final_deliveries else "[]"
-            row.status = "ready"
-            row.save(update_fields=["reply", "prompt", "deliveries_json", "status"])
+        try:
+            _answer_turn(row, session, config_reader, principal, turn_started, images, documents)
+        except Exception:
+            # No reply of this turn will carry a code, so none was given.
+            try:
+                _withhold_unshown_codes(principal.email, session.external_conversation_id, turn_started,
+                                        None, "", receipt_id=row.id)
+            except Exception as error:
+                logger.warning("dingtalk_code_withhold_failed error=%s", type(error).__name__)
+            raise
         return True
     # Sending was durably reserved before the external effect. No retry on ambiguity.
     if markdown_sender is not None:

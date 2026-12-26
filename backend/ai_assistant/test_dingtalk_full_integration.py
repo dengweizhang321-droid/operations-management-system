@@ -359,16 +359,16 @@ class DingTalkFullIntegrationTests(TestCase):
         md_out = file_generator.generate_business_file(fmt="md", title="Markdown报告", sections=sections)
         self.assertIn("核心结论", base64.b64decode(md_out["contentBase64"]).decode("utf-8"))
 
-        # Action handler stores lightweight metadata (no base64 bloat) and auto-archives when requested
-        with patch.object(dws_bridge, "execute_confirmed_write", return_value={"ok": True, "folderName": "AI生成归档-2026-12"}) as arch:
+        # Action handler stores lightweight metadata (no base64 bloat); archiving only prepares a draft
+        with patch.object(dws_bridge, "execute_confirmed_write") as arch:
             res = action_drafts.generate_file_action(
                 {"action": "generate_file", "format": "xlsx", "title": "归档测试", "sheets": sheets, "autoArchive": True},
                 self.l1_admin,
             )
         self.assertNotIn("contentBase64", res["file"])
         self.assertTrue(res["file"]["fileId"].startswith("ai-file-"))
-        self.assertEqual(res["archive"]["folderName"], "AI生成归档-2026-12")
-        arch.assert_called_once()
+        self.assertTrue(res["archive"]["pending"])
+        arch.assert_not_called()
 
         # Owner can load file; L2 colleague cannot
         meta, raw = action_drafts.load_generated_file(res["file"]["fileId"], self.l1_admin)
@@ -402,7 +402,8 @@ class DingTalkFullIntegrationTests(TestCase):
             ("dingtalk_oa_approve_draft", "oa.approve", {"instanceId": "inst-1", "taskId": "task-1", "remark": "同意"}),
             ("dingtalk_mail_draft", "mail.send", {"to": "colleague@example.com", "subject": "周报", "content": "请查收"}),
         ):
-            d = action_drafts.create_draft({"actionKind": kind, "title": kind, "payload": payload}, self.l1_admin)["item"]
+            with patch.object(dws_bridge, "call_readonly", return_value={"ok": True, "result": {"title": "审批单"}}):
+                d = action_drafts.create_draft({"actionKind": kind, "title": kind, "payload": payload}, self.l1_admin)["item"]
             with patch.object(dws_bridge, "execute_confirmed_write", return_value={"ok": True}) as dws_exec:
                 done = action_drafts.confirm_by_code(d["confirmCode"], self.l1_admin)
             self.assertEqual(done["item"]["status"], "executed")

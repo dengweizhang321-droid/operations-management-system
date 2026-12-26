@@ -20,7 +20,7 @@ import re
 from django.db.models import Q
 from django.utils import timezone
 
-from . import action_outcomes, business_actions, dingtalk_display, models as m
+from . import action_outcomes, business_actions, dingtalk_display, models as m, replenishment_actions
 from .pi_models import PiBusinessAudit
 from .policy import AiError
 from .project_models import AiConfirmedActionDraft
@@ -34,6 +34,8 @@ _IN_PROGRESS = ("queued", "running", "ready", "sending")
 _IN_FLIGHT = timedelta(minutes=10)
 # The alert record is written before its send; dws is given 25 seconds.
 _ALERT_SEND = timedelta(seconds=60)
+# How far back a message that carried a draft's code is looked for.
+_CODE_SEARCH = timedelta(hours=1)
 # How long after a draft is closed the word still gets the system's own answer.
 _EXPIRED_NOTE = timedelta(minutes=30)
 _CLOSED_NOTE = timedelta(minutes=15)
@@ -69,8 +71,27 @@ def listable(session, owner_email: str) -> list:
     return found
 
 
+def code_was_sent(row, statuses: tuple[str, ...] = ("sent",)) -> bool:
+    """Whether a reply or scheduled push that went out carried this draft's code."""
+    if not row.confirm_code:
+        return False
+    marker, since = f"确认 {row.confirm_code}", row.created_at - _CODE_SEARCH
+    return (m.AiDingTalkReceipt.objects.filter(
+        status__in=statuses, updated_at__gte=since, reply__contains=marker).exists()
+        or m.AiDingTalkScheduleRun.objects.filter(
+            status__in=statuses, created_at__gte=since, content_text__contains=marker).exists())
+
+
+def _elsewhere(row, web: str, chat_only: str) -> str:
+    """没有确认码可用时怎么办：备货提交和后续处理只能在钉钉私聊确认，网页上处理不了。"""
+    payload = json.loads(row.payload_json or "{}")
+    return chat_only if payload.get("subAction") in replenishment_actions.ACTIONS else web
+
+
 def _why_not(row, session) -> str:
     """What about the draft itself rules out a one-word reply."""
+    if not row.confirm_code and row.action_kind != "browser_action_draft":
+        return f"这条草稿的全文钉钉里放不下，没给确认码，{_elsewhere(row, '要到网页上处理', '要重新下指令')}"
     if row.action_kind not in business_actions.BUSINESS_KINDS:
         return "这是审批、发邮件这类非业务动作"
     if row.source_channel != "dingtalk" or not business_actions.bound_to(row, session.external_conversation_id):
@@ -208,11 +229,15 @@ def closed_note(word: str, session, owner_email: str) -> str:
     if state == "handled" and action_outcomes.stored_outcome(row) == "unknown":
         # It may well have run: never called a failure, or it gets ordered twice.
         prefix = "@志高助手 " if group else ""
-        return (f"⚠️ 上一条「{row.title}」的结果还不确定，请先核对，不要重做；"
-                f"回复「{prefix}确认 {row.confirm_code}」可以查询结果。")
+        # Only an action whose writer keeps receipts can be looked up.
+        lookup = (f"回复「{prefix}确认 {row.confirm_code}」可以查询结果。"
+                  if row.confirm_code and action_outcomes.can_look_up(row) else "")
+        return f"⚠️ 上一条「{row.title}」的结果还不确定，请先核对，不要重做；{lookup}".rstrip("；")
     if state == "handled":
+        missed = action_outcomes.row_shortfall(row)
+        state = f"部分完成，{missed}" if missed else dingtalk_display.status_name(row.status)
         return (f"⚠️ 这次没有{verb}：上一条「{row.title}」刚才已经确认过了"
-                f"（状态：{dingtalk_display.status_name(row.status)}），不会再处理一次。")
+                f"（状态：{state}），不会再处理一次。")
     if state == "expired":
         return f"⚠️ 这次没有{verb}：上一条「{row.title}」已过期，没有执行。需要的话请重新下指令。"
     icon = "⚠️" if word == "确认" else "📌"
@@ -224,8 +249,17 @@ def refusal_reply(word: str, reason: str, rows: list, prefix: str) -> str:
     lines = [f"⚠️ 这次没有{'执行' if word == '确认' else '取消'}：{reason}。"]
     if rows:
         lines.append("待确认的有：")
+        answerable = False
         for row in rows:
-            web_only = "，只能在网页上确认" if row.action_kind == "browser_action_draft" else ""
-            lines.append(f"- {row.title}（确认码 {row.confirm_code}{web_only}）")
-        lines.append(f"回复「{prefix}确认 XXXX」执行，「{prefix}取消 XXXX」放弃。")
+            if row.action_kind == "browser_action_draft":
+                how = "只能在网页上确认"
+            elif code_was_sent(row):
+                how, answerable = f"确认码 {row.confirm_code}", True
+            elif row.confirm_code:
+                how = f"确认码没有成功发到钉钉，{_elsewhere(row, '请到网页看完全文再确认', '请重新下指令')}"
+            else:
+                how = f"没给确认码，{_elsewhere(row, '请到网页看完全文再确认', '请重新下指令')}"
+            lines.append(f"- {row.title}（{how}）")
+        if answerable:
+            lines.append(f"回复「{prefix}确认 XXXX」执行，「{prefix}取消 XXXX」放弃。")
     return "\n".join(lines)

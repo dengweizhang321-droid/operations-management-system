@@ -9,6 +9,7 @@ from __future__ import annotations
 from datetime import timedelta
 import json
 import logging
+import re
 from typing import Any
 from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
@@ -58,11 +59,29 @@ def _payload(row) -> dict[str, Any]:
 
 # Both restock creations order goods: a retry may switch from one to the other.
 _PLAN_CREATIONS = ("batch_create_plans", "create_single_plan")
+# What a creation writes when the field is left out.
+_PLAN_DEFAULTS = {"status": "confirmed", "planType": "常规", "requiresInspection": False}
+_PEOPLE_FIELDS = {
+    "dingtalk_mail_draft": ("to", "cc"), "dingtalk_calendar_draft": ("with",),
+    "dingtalk_todo_draft": ("assignTo",),
+}
+# Here the title is what gets written; elsewhere it is only the model's name for the action.
+_TITLE_IS_CONTENT = frozenset({
+    "dingtalk_calendar_draft", "dingtalk_todo_draft", "dingtalk_reminder_draft", "dingtalk_doc_draft",
+    "dingtalk_sheet_draft", "system_knowledge_ingest_draft",
+})
 
 
 def action_family(payload: dict[str, Any]) -> str:
     sub_action = str(payload.get("subAction") or "")
     return "create_plans" if sub_action in _PLAN_CREATIONS else sub_action
+
+
+def sets_a_value(action_kind: str, payload: dict[str, Any]) -> bool:
+    """A state or switch change, which may rightly run again later (on, off, on). The rest add or send."""
+    if action_kind == "system_config_update_draft":
+        return str(payload.get("target") or "") in {"dingtalk_colleagues", "dingtalk_schedule", "default_model"}
+    return action_kind == "dingtalk_calendar_reschedule_draft" or str(payload.get("subAction") or "").startswith("update_")
 
 
 def content_digest(action_kind: str, payload: dict[str, Any]) -> str:
@@ -71,17 +90,49 @@ def content_digest(action_kind: str, payload: dict[str, Any]) -> str:
     basis = payload.get("basis")
     if isinstance(basis, dict) and isinstance(basis.get("request"), dict):
         payload = {key: value for key, value in basis["request"].items() if value is not None}
-    content = {key: value for key, value in payload.items()
-               if key not in {"sourceConversationId", "acknowledgeStale", "allowRepeat", "skipFreshnessCheck",
-                              "title", "summary"}}
-    if content.get("subAction") in _PLAN_CREATIONS:
-        content.pop("notes", None)
-        if isinstance(content.get("items"), list):
-            content["items"] = [
-                {key: value for key, value in item.items() if key != "notes"} if isinstance(item, dict) else item
-                for item in content["items"]
-            ]
+    ignored = {"sourceConversationId", "acknowledgeStale", "allowRepeat", "skipFreshnessCheck", "title", "summary",
+               # What the model calls the group or person; the message goes by the id.
+               "targetLabel"}
+    if action_kind in _TITLE_IS_CONTENT:
+        ignored.discard("title")
+    content = {key: value for key, value in payload.items() if key not in ignored}
+    if action_kind == "inventory_plan_action":
+        content = _inventory_content(content)
+    for key in _PEOPLE_FIELDS.get(action_kind, ()):
+        if key in content:
+            content[key] = _people(content[key])
     return digest({"actionKind": action_kind, "payload": content})
+
+
+def _people(value: Any) -> list[str]:
+    """Who gets it, however the list was typed. Only for telling repeats apart; sending uses the text."""
+    names = re.split(r"[,;，；、]", str(value or ""))
+    return sorted({name.strip().casefold() for name in names if name.strip()})
+
+
+def _inventory_content(content: dict[str, Any]) -> dict[str, Any]:
+    """One spelling per inventory write: the order of a list, the product's name, one plan or a batch of one."""
+    sub_action = content.get("subAction")
+    if sub_action in _PLAN_CREATIONS or sub_action == "submit_replenishment":
+        shared = {key: value for key, value in content.items() if key not in {"subAction", "items"}}
+        items = content.get("items") if isinstance(content.get("items"), list) else [{}]
+        # 建计划并提交审批是另一件事，只是明细按同一套写法比。
+        content = {"subAction": "create_plans" if sub_action in _PLAN_CREATIONS else sub_action, "items": [
+            {
+                key: value
+                for key, value in {**shared, **{k: v for k, v in item.items() if v not in (None, "")}}.items()
+                if key not in {"notes", "productName"} and value not in (None, "")
+                and not (key in _PLAN_DEFAULTS and value == _PLAN_DEFAULTS[key])
+            } if isinstance(item, dict) else item
+            for item in items
+        ]}
+    elif content.get("planId") and not content.get("planIds"):
+        content = {**content, "planIds": [content["planId"]]}
+        del content["planId"]
+    return {
+        key: sorted(value, key=canonical) if isinstance(value, list) else value
+        for key, value in content.items() if key != "productName"
+    }
 
 
 def row_content_digest(row) -> str:
@@ -184,10 +235,15 @@ def receipt_ids(row) -> list[str]:
     return [_sub_request_id(base, suffix)] if suffix else []
 
 
+def can_look_up(row) -> bool:
+    """回同一个确认码能不能只查不做：库存写入服务留着回执，或按来源标识查得到备货提交。"""
+    return bool(receipt_ids(row)) or _payload(row).get("subAction") == "submit_replenishment"
+
+
 def _unknown_message(row, detail: str) -> str:
     hint = (
         f"稍后在钉钉回复“确认 {row.confirm_code}”可查询实际结果（只查询，不会重做）。"
-        if row.confirm_code and receipt_ids(row) else ""
+        if row.confirm_code and can_look_up(row) else ""
     )
     return f"结果不确定：请先到系统里核对，不要直接重做。{hint}原因：{detail}"[:500]
 
@@ -259,7 +315,7 @@ def _reconcile_submission(row, principal) -> None:
         _store(row, "failed", error_message=message, receipt={"outcome": "failed"})
         raise AiError(message, "action_failed", 409)
     raise mark_unknown(AiError(
-        _unknown_message(row, "库存服务还没有这次提交的记录，过一会儿回同一个确认码查"), RESULT_UNKNOWN_CODE, 503))
+        _unknown_message(row, "库存服务还没有这次提交的记录"), RESULT_UNKNOWN_CODE, 503))
 
 
 def reconcile(row, principal) -> None:
@@ -333,6 +389,48 @@ def _group_text(group: dict[str, Any]) -> str:
         return f"群通知（{name}）：{state}。{str(group.get('error') or '')[:200]}".rstrip("。")
     state = {"delivered": "已发送", "already_delivered": "此前已发送，没有重复发送", "dry_run": "仅预演未发送"}.get(status, status or "已提交")
     return f"群通知（{name}）：{state}"
+
+
+def shortfall(receipt: object) -> str:
+    """What an accepted run left undone, or "": a receipt stored as executed does not say it all worked."""
+    bridge = receipt.get("bridgeResult") if isinstance(receipt, dict) else None
+    if isinstance(bridge, dict):
+        inner = bridge.get("result")
+        if bridge.get("missed"):
+            return str(bridge["missed"])[:200]
+        failed = bridge.get("ok") is False or (isinstance(inner, dict) and inner.get("ok") is False)
+        return "钉钉返回没有成功" if failed else ""
+    result = receipt.get("result") if isinstance(receipt, dict) else None
+    if not isinstance(result, dict):
+        return ""
+
+    def missed_rows(key: str) -> int:
+        return len([item for item in result.get(key) or [] if isinstance(item, dict) and item.get("ok") is not True])
+
+    missed: list[str] = []
+    if result.get("failures") and missed_rows("failures"):
+        missed.append(f"{missed_rows('failures')} 条失败或结果不确定")
+    if result.get("dingtalkSync") and missed_rows("dingtalkSync"):
+        missed.append(f"钉钉表同步失败 {missed_rows('dingtalkSync')} 条")
+    group = result.get("groupNotification")
+    if not isinstance(group, dict) and result.get("targetGroupName"):
+        group = result.get("result")
+    if isinstance(group, dict) and group.get("ok") is False:
+        missed.append("群通知结果不确定" if group.get("status") == "uncertain" else "群通知没有发出")
+    if result.get("pending"):
+        missed.append("图片还在排队或生成中，现在还没有结果")
+    if not missed and result.get("ok") is False:
+        missed.append("写入方报告没有成功")
+    return "；".join(missed)
+
+
+def row_shortfall(row) -> str:
+    if row.status != "executed":
+        return ""
+    try:
+        return shortfall(json.loads(row.receipt_json or "{}"))
+    except ValueError:
+        return ""
 
 
 def result_summary(receipt: object) -> str:

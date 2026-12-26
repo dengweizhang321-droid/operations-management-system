@@ -6,7 +6,7 @@ Supports:
 - SHA-256 payload digest binding + 4-char unambiguous `confirm_code` (for direct in-DingTalk `确认 XXXX` / `取消 XXXX`)
 - 15-minute expiry (`expires_at`) on pending drafts
 - Strict L1 unscoped admin enforcement on all DWS writes, proactive bot notifications, and system operations
-- Stage C file generation (`generate_file`) with optional DingTalk Drive `/AI生成归档-YYYY-MM/` auto-archive
+- Stage C file generation (`generate_file`) with an optional DingTalk Drive `/AI生成归档-YYYY-MM/` archive draft
 - Stage D 5791 autoimport status inspection (`autoimport_status`)
 """
 from __future__ import annotations
@@ -23,10 +23,11 @@ import tempfile
 import time
 from typing import Any
 from urllib.parse import urlencode
+from zoneinfo import ZoneInfo
 
 from django.utils import timezone
 
-from . import action_outcomes, business_actions, replenishment_actions
+from . import action_cards, action_outcomes, business_actions, replenishment_actions
 from . import dingtalk, dingtalk_settings, dingtalk_transport, dws_bridge, file_generator, system_actions
 from .policy import (
     AiError,
@@ -134,6 +135,15 @@ _BROWSER_NOT_EXECUTED = frozenset({
 })
 
 
+def withhold_codes(draft_ids) -> None:
+    """No DingTalk message carried these codes: the drafts can only be confirmed on the web page."""
+    wanted = [str(item) for item in draft_ids if item]
+    if not wanted:
+        return
+    with mutation():
+        AiConfirmedActionDraft.objects.filter(id__in=wanted, status="draft").update(confirm_code="")
+
+
 def _generate_confirm_code(owner_email: str) -> str:
     active_codes = set(
         AiConfirmedActionDraft.objects.filter(
@@ -193,12 +203,28 @@ def draft_record(row: AiConfirmedActionDraft) -> dict[str, Any]:
         "riskLevel": row.risk_level,
         "status": row.status,
         "receipt": receipt,
+        "shortfall": action_outcomes.shortfall(receipt) if row.status == "executed" else "",
         "errorMessage": row.error_message,
         "confirmedAt": row.confirmed_at.isoformat() if row.confirmed_at else None,
         "executedAt": row.executed_at.isoformat() if row.executed_at else None,
         "createdAt": row.created_at.isoformat(),
         "updatedAt": row.updated_at.isoformat(),
     }
+
+
+def refuse_ignored(action_kind: str, payload: Any, title: str) -> None:
+    """An argument the write does not take is refused, not accepted and then dropped."""
+    if not isinstance(payload, dict):
+        return
+    if action_kind == "dingtalk_calendar_reschedule_draft":
+        # The tools copy the draft's own title into the payload; anything else there is a new name.
+        name = str(payload.get("title") or "").strip()
+        if name and name != str(title).strip():
+            raise AiError("改期日程只能改时间，不支持改名称。要改名称请到钉钉日历里改；只改时间请去掉 payload 里的 title。",
+                          "invalid_request", 400)
+    if action_kind == "dingtalk_aitable_upsert_draft" and payload.get("keyField"):
+        raise AiError("AI 表格写入不支持 keyField（按某一列匹配已有记录）。去掉它再试，记录按 records 原样写入。",
+                      "invalid_request", 400)
 
 
 def _validate_kind_payload(action_kind: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -245,14 +271,12 @@ def _validate_kind_payload(action_kind: str, payload: dict[str, Any]) -> dict[st
                 out[k] = text(str(payload[k]), k, limit, empty=True)
         return out
     if action_kind == "dingtalk_calendar_reschedule_draft":
-        out = {
+        # Only the time changes: see refuse_ignored for a new name.
+        return {
             "eventId": text(str(payload.get("eventId") or ""), "eventId", 200),
             "start": text(str(payload.get("start") or ""), "start", 64),
             "end": text(str(payload.get("end") or ""), "end", 64),
         }
-        if payload.get("title"):
-            out["title"] = text(str(payload["title"]), "title", 200, empty=True)
-        return out
     if action_kind == "dingtalk_calendar_cancel_draft":
         return {"eventId": text(str(payload.get("eventId") or ""), "eventId", 200)}
     if action_kind == "dingtalk_todo_draft":
@@ -277,11 +301,16 @@ def _validate_kind_payload(action_kind: str, payload: dict[str, Any]) -> dict[st
         if payload.get("sheetName"):
             out["sheetName"] = text(str(payload["sheetName"]), "sheetName", 60, empty=True)
         headers = payload.get("headers") or []
-        rows = payload.get("rows") or []
-        if not isinstance(headers, list) or not isinstance(rows, list):
+        rows = payload.get("rows") or payload.get("values") or []
+        if not isinstance(headers, list) or not isinstance(rows, list) or not all(isinstance(r, list) for r in rows):
             raise AiError("在线表格草稿的 headers 和 rows 必须为数组", "invalid_request", 400)
-        out["headers"] = [str(h)[:120] for h in headers[:60]]
-        out["rows"] = [[str(c)[:500] for c in r[:60]] for r in rows[:500] if isinstance(r, list)]
+        if not headers and not rows:
+            raise AiError("在线表格草稿必须提供 headers 或 rows", "invalid_request", 400)
+        # Refused, never cut: a shortened sheet would read as the whole one.
+        if len(rows) > 500 or any(len(r) > 60 for r in [headers, *rows]):
+            raise AiError("在线表格草稿最多 500 行、60 列，请分次生成", "payload_too_large", 413)
+        out["headers"] = ["" if h is None else text(str(h), "headers", 120, empty=True) for h in headers]
+        out["rows"] = [["" if c is None else text(str(c), "rows", 500, empty=True) for c in r] for r in rows]
         return out
     if action_kind == "dingtalk_aitable_upsert_draft":
         base_id = text(str(payload.get("baseId") or ""), "baseId", 160)
@@ -290,16 +319,17 @@ def _validate_kind_payload(action_kind: str, payload: dict[str, Any]) -> dict[st
         if not isinstance(records, list) or not records or len(records) > 100:
             raise AiError("AI 表格写入草稿必须包含 1-100 条 records", "invalid_request", 400)
         out = {"baseId": base_id, "tableId": table_id, "records": records}
-        if payload.get("keyField"):
-            out["keyField"] = text(str(payload["keyField"]), "keyField", 120, empty=True)
         return out
     if action_kind == "dingtalk_drive_archive_draft":
-        file_name = text(str(payload.get("fileName") or ""), "fileName", 120)
-        content_b64 = text(str(payload.get("contentBase64") or ""), "contentBase64", 12_000_000)
-        out = {"fileName": file_name, "contentBase64": content_b64}
-        if payload.get("folderName"):
-            out["folderName"] = text(str(payload["folderName"]), "folderName", 120, empty=True)
-        return out
+        # A reference to the generated file, never its bytes: drafts are listed on the web.
+        month = timezone.now().astimezone(ZoneInfo("Asia/Shanghai")).strftime("%Y-%m")
+        return {
+            "generatedFileId": identifier(payload.get("generatedFileId"), "generatedFileId"),
+            "fileName": text(str(payload.get("fileName") or ""), "fileName", 200),
+            "sha256": text(str(payload.get("sha256") or ""), "sha256", 64),
+            "folderName": text(str(payload.get("folderName") or ""), "folderName", 120, empty=True)
+            or f"AI生成归档-{month}",
+        }
     if action_kind == "dingtalk_oa_approve_draft" or action_kind == "dingtalk_oa_reject_draft":
         out = {
             "instanceId": text(str(payload.get("instanceId") or ""), "instanceId", 200),
@@ -358,6 +388,7 @@ def _validate_kind_payload(action_kind: str, payload: dict[str, Any]) -> dict[st
         )
         out = dict(payload)
         out["target"] = target
+        action_cards.check_switch(out)
         return out
     if action_kind == "finance_workbook_import_draft":
         workbook_kind = choice(str(payload.get("workbookKind") or ""), ["monthly_finance", "shipping_rate"], "workbookKind")
@@ -526,11 +557,11 @@ def reads_before_saving(body: dict[str, Any]) -> bool:
     """Creating this draft asks another service first, so no write lock may be held around it."""
     inner = body.get("payload") if isinstance(body.get("payload"), dict) else {}
     return (inner.get("acknowledgeStale") is True or inner.get("skipFreshnessCheck") is True
-            or body.get("actionKind") in business_actions.BUSINESS_KINDS)
+            or body.get("actionKind") in business_actions.BUSINESS_KINDS | action_cards.READING_KINDS)
 
 
 def create_draft(body: dict[str, Any], principal, *, stock_warning: str | None = None,
-                 described: tuple[str, str, dict[str, Any]] | None = None) -> dict[str, Any]:
+                 described: tuple[str, str, dict[str, Any]] | None = None, summary_limit: int = 800) -> dict[str, Any]:
     """A caller that holds the write lock reads ``stock_warning`` and ``described`` before taking it."""
     current_principal(principal, write=True)
     fields(
@@ -544,7 +575,8 @@ def create_draft(body: dict[str, Any], principal, *, stock_warning: str | None =
     elif action_kind in UNSCOPED_OPERATOR_OR_ADMIN_KINDS:
         system_actions.require_unscoped_operator_or_admin(principal, "创建该业务确认草稿")
     title = text(body["title"], "title", 200)
-    summary = text(body.get("summary", ""), "summary", 800, empty=True)
+    # A schedule's summary is what the person approves, so its pushes may store all of it.
+    summary = text(body.get("summary", ""), "summary", summary_limit, empty=True)
     project_id = identifier(body["projectId"], "projectId") if body.get("projectId") else None
     source_channel = choice(str(body.get("sourceChannel") or "web"), ["web", "dingtalk"], "sourceChannel")
     requested = body["payload"]
@@ -559,18 +591,24 @@ def create_draft(body: dict[str, Any], principal, *, stock_warning: str | None =
         title, summary, payload = described or business_actions.describe(action_kind, requested, principal, web=web)
         # What it was written from, so that confirming can tell whether anything moved.
         requested = {**payload, "basis": {"request": requested, "summary": summary, "web": web}}
+    refuse_ignored(action_kind, requested, title)
     clean_payload = _validate_kind_payload(action_kind, requested)
+    if action_kind in action_cards.CARD_KINDS:
+        if source_channel == "web":
+            note = business_actions.ai_note(title, summary)
+        title, summary = described[:2] if described else action_cards.describe(action_kind, clean_payload, principal)
+    server_written = action_kind in business_actions.BUSINESS_KINDS | action_cards.CARD_KINDS
     if source_channel == "web":
         # DingTalk business drafts get the same line when bound to their conversation.
         summary = action_outcomes.with_warning(
             summary, action_outcomes.repeat_warning(principal.email.lower(), action_kind, clean_payload),
-            limit=None if action_kind in business_actions.BUSINESS_KINDS else 2000)
+            limit=None if server_written else max(2000, summary_limit))
     warning = stale_stock_warning(action_kind, clean_payload, principal) if stock_warning is None else stock_warning
     if warning:
         # The person confirming must see it first. A system summary is never cut.
         summary = f"{warning}\n{summary}"
-        if action_kind not in business_actions.BUSINESS_KINDS:
-            summary = summary[:2000]
+        if not server_written:
+            summary = summary[:max(2000, summary_limit)]
     if note:
         summary = f"{summary}\n{note}"
     payload_json = canonical(clean_payload)
@@ -769,6 +807,20 @@ def _extract_reconciliation_deliveries(
     return (sanitized if isinstance(sanitized, dict) else result_payload), deliveries
 
 
+def _bridge_params(action_kind: str, payload: dict[str, Any], principal) -> dict[str, Any]:
+    if action_kind != "dingtalk_drive_archive_draft":
+        return payload
+    try:
+        meta, raw = load_generated_file(payload["generatedFileId"], principal)
+        if meta["sha256"] != payload["sha256"]:
+            raise AiError("文件内容已经变化，请重新生成", "integrity_error", 409)
+    except AiError as err:
+        err.pre_dispatch = True
+        raise
+    return {"fileName": payload["fileName"], "folderName": payload["folderName"],
+            "contentBase64": base64.b64encode(raw).decode("ascii")}
+
+
 def dispatch_action_payload(
     action_kind: str,
     payload: dict[str, Any],
@@ -789,7 +841,9 @@ def dispatch_action_payload(
     req_id = f"ai-act-{draft_id[:96]}" if draft_id else None
     if action_kind in DWS_KIND_TO_COMMAND:
         cmd = DWS_KIND_TO_COMMAND[action_kind]
-        bridge_res = dws_bridge.execute_confirmed_write(cmd, payload, payload_digest, principal)
+        bridge_res = dws_bridge.execute_confirmed_write(
+            cmd, _bridge_params(action_kind, payload, principal), payload_digest, principal)
+        dws_bridge.check_write_answer(bridge_res)
         receipt = {
             "channel": "dws_loopback_bridge",
             "command": cmd,
@@ -1277,7 +1331,8 @@ def generate_file_action(payload: dict[str, Any], principal) -> dict[str, Any]:
     dws_bridge.require_l1_admin(principal)
     fields(
         payload,
-        {"action", "format", "title", "fileName", "sheets", "sections", "markdown", "html", "autoArchive", "folderName"},
+        {"action", "format", "title", "fileName", "sheets", "sections", "markdown", "html", "autoArchive", "folderName",
+         "sourceChannel"},
         {"format", "title"},
     )
     generated = file_generator.generate_business_file(
@@ -1290,28 +1345,21 @@ def generate_file_action(payload: dict[str, Any], principal) -> dict[str, Any]:
         html_content=str(payload.get("html") or ""),
     )
     stored_meta = save_generated_file(generated, principal.email)
-    archive_result = None
+    result: dict[str, Any] = {"ok": True, "file": stored_meta, "archive": None}
     if payload.get("autoArchive") is True:
-        archive_params: dict[str, Any] = {
-            "fileName": generated["fileName"],
-            "contentBase64": generated["contentBase64"],
-        }
-        if payload.get("folderName"):
-            archive_params["folderName"] = text(str(payload["folderName"]), "folderName", 120, empty=True)
+        # Writing to the drive takes the person's confirmation; the file itself is returned either way.
         try:
-            archive_result = dws_bridge.execute_confirmed_write(
-                "drive.archive_file",
-                archive_params,
-                generated["sha256"],
-                principal,
-            )
+            draft = create_draft({
+                "actionKind": "dingtalk_drive_archive_draft", "title": "归档到钉盘",
+                "payload": {"generatedFileId": stored_meta["fileId"], "fileName": stored_meta["fileName"],
+                            "sha256": stored_meta["sha256"], "folderName": str(payload.get("folderName") or "")},
+                "sourceChannel": payload.get("sourceChannel") or "web",
+            }, principal)["item"]
+            result["draftId"] = draft["id"]
+            result["archive"] = {"pending": True, "message": "归档草稿已生成，还没有写入钉盘；本人确认后才写。"}
         except AiError as err:
-            archive_result = {"ok": False, "error": str(err)}
-    return {
-        "ok": True,
-        "file": stored_meta,
-        "archive": archive_result,
-    }
+            result["archive"] = {"ok": False, "error": str(err)}
+    return result
 
 
 def handle_get(params: dict[str, Any], principal) -> dict[str, Any]:
