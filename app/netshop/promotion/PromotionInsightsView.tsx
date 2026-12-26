@@ -19,6 +19,7 @@ import { validatePromotionQuery } from "@/lib/netshop/promotion-insights-query";
 import { CapabilityGap, ComparisonCell, MetricCard, MetricCell, PromotionSection, StoreLevelPromotionNote } from "./presentation";
 import { readPromotion } from "./read";
 import { useNetshopIntegratedLayout } from "../shared/integrated-layout";
+import { IntegratedPromotionView } from "./IntegratedPromotionView";
 import "./promotion.css";
 import "./integrated-promotion.css";
 
@@ -115,7 +116,6 @@ export default function PromotionInsightsView(props: NetshopColumnProps) {
   const [chosen, setChosen] = useState<{ response: PromotionInsightsResponse; item: ObjectSelection } | null>(null);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [trendMetric, setTrendMetric] = useState<"amount" | "roas" | "clicks" | "cpc">("amount");
-  const [integratedEfficiencyTrend, setIntegratedEfficiencyTrend] = useState<"clicks" | "cpc">("clicks");
   const [readGeneration, setReadGeneration] = useState(0);
   const [blocked, setBlocked] = useState<{ baseScope: string; code: string; message: string } | null>(null);
   const binding = useRef<{ baseScope: string; sectionToken: string; snapshotToken: string } | null>(null);
@@ -212,63 +212,59 @@ export default function PromotionInsightsView(props: NetshopColumnProps) {
       </PromotionSection>
   ) : null;
   const objectDetail = data && selectedObject && <ObjectDetail key={`${requestScope}:${selectedObject.rowKey}`} selected={selectedObject} data={data} query={encoded} onClose={() => setChosen(null)} onChoose={choose} onDrill={props.onDrill} onInvalidate={invalidate}/>;
-  if (integrated) return <div className="promotion-insights promotion-integrated">
-    {pageHeading}
-    {scopeFilters}
-    {productFocusBanner}
-    {readStateNotice}
-    {!data && <PromotionSection title="推广经营与对象明细"><p className="promotion-caption">{read.status === "loading" && !isBlocked ? "正在读取当前店铺与期间的可信来源…" : "尚未取得当前范围的可信结果；店铺、期间与商品焦点已保留，可重新读取。"}</p></PromotionSection>}
-    {data && s && <>
-      <div className="promotion-integrated-scope"><span><strong>{platform}</strong> · {data.context.effectiveScope.shopKeys.length} 家店铺 · {startDate}—{endDate}</span><span>摘要与趋势为整期范围；搜索仅筛对象明细</span></div>
-      <div className="promotion-integrated-kpis" id="promotion-overview">
-        {(["spend", "attributedPayment", "roas", "clicks"] as const).map((key, index) => <MetricCard key={key} label={["推广花费", amountLabel, "推广 ROI", "广告点击"][index]} metric={s.summary[key]} previous={s.comparisons[key].previous} yearAgo={s.comparisons[key].yearAgo} showPrevious={context.previous} showYearAgo={context.yearAgo} previousChange={key === "spend" || key === "attributedPayment" ? s.changes[key].previous : undefined} yearAgoChange={key === "spend" || key === "attributedPayment" ? s.changes[key].yearAgo : undefined} note={key === "roas" ? "归因成交 ÷ 花费 · 倍" : undefined}/>)}
-        <article className="promotion-kpi"><InsightDerivedMoneyMetric label="点击成本 CPC" metric={s.summary.cpc}/><div className="promotion-comparisons">{context.previous && <span>环比 <ComparisonCell value={s.comparisons.cpc.previous}/></span>}{context.yearAgo && <span>同比 <ComparisonCell value={s.comparisons.cpc.yearAgo}/></span>}</div></article>
-        <MetricCard label="广告点击率 CTR" metric={s.summary.ctr} previous={s.comparisons.ctr.previous} yearAgo={s.comparisons.ctr.yearAgo} showPrevious={context.previous} showYearAgo={context.yearAgo}/>
-      </div>
-      <StoreLevelPromotionNote storeLevel={s.storeLevel}/>
-      <nav className="promotion-integrated-nav" aria-label="推广经营章节">{[["trend", "归因趋势"], ["objects", "投放对象"], ["more", "其他分析"], ["sources", "数据与口径"]].map(([key, label]) => <button type="button" key={key} onClick={() => scrollChapter(key)}>{label}</button>)}</nav>
-      <div className="promotion-integrated-overview">
-        <PromotionSection id="promotion-trend" title="广告归因成交趋势" note="沿用推广来源归因口径。点击日期定位对象期间，整期摘要保持不变。">
-          <MetricTrend key={`${requestScope}:integrated-attribution`} points={s.trend.items.map(point => ({ ...point, values: [point.metrics.attributedPayment] }))} labels={[`${amountLabel} / 元`]} onSelect={selectTrend}/>
-        </PromotionSection>
-        <PromotionSection className="promotion-integrated-facts" title="投入与效率一起看" note="事实变化与来源条件分别呈现">
-          <div className="promotion-fact-list">
-            <div className="promotion-fact-row"><span>花费变化</span><div>{context.previous ? <ComparisonCell value={s.comparisons.spend.previous}/> : <span className="promotion-caption">环比未开启</span>}{context.yearAgo && <small>同比 <ComparisonCell value={s.comparisons.spend.yearAgo}/></small>}</div></div>
-            <div className="promotion-fact-row"><span>归因成交变化</span><div>{context.previous ? <ComparisonCell value={s.comparisons.attributedPayment.previous}/> : <span className="promotion-caption">环比未开启</span>}{context.yearAgo && <small>同比 <ComparisonCell value={s.comparisons.attributedPayment.yearAgo}/></small>}</div></div>
-            <div className="promotion-fact-row"><span>推广费率（含店铺级推广花费）</span><MetricCell metric={s.summary.spendRate}/></div>
-          </div>
-          <p className="promotion-caption">归因窗口：{s.attribution.window ?? "来源尚未核验"}。归因成交不等于平台成交，不推算自然成交或增量利润。</p>
-          <p className="promotion-caption">保本判断：当前页面未提供已核验成本与到手价；ROI 不能单独判断亏损。</p>
-          <button type="button" className="row-action" onClick={() => scrollChapter("sources")}>查看覆盖、比较条件与来源 →</button>
-        </PromotionSection>
-      </div>
-      <PromotionSection id="promotion-objects" title="投放结构与对象明细" note="同一来源的商品、计划、单元与词视角分别阅读，不能重复相加。" tools={<span className="promotion-caption">当前：{objectLabels[objectKind]}</span>}>
-        <div className="promotion-integrated-object-tabs" role="group" aria-label="推广对象视角">{(["plan", "unit", "keyword", "search_term", "product"] as const).map(kind => <button type="button" key={kind} disabled={!s.objectCapabilities[kind].canQuery} title={s.objectCapabilities[kind].message} aria-pressed={objectKind === kind} onClick={() => changeObjectKind(kind)}>{objectLabels[kind]}</button>)}</div>
-        <div className="promotion-integrated-object-scope"><span>{focus ? `已定位对象期间 ${focus.startDate}—${focus.endDate}` : `整期对象 ${startDate}—${endDate}`}</span>{focus && <button type="button" className="row-action" onClick={() => { setChosen(null); onContextChange({ promotionPrefs: { schemaVersion: "promotion-ui-v1", sort, objectDateFocus: null }, page: 1 }); }}>返回整期对象</button>}</div>
-        {objectKind === "product" && <p className="promotion-caption">{platform === "京东" ? "跟单 SKU 分摊视角，不能等同独立投放效果；商品关联按平台、店铺、维度和 ID 核验。" : "推广商品 ID 视角，身份映射须有唯一来源证据。"}</p>}
-        {sectionTable}
-        <details className="promotion-integrated-capabilities"><summary>对象来源能力与缺口</summary><div className="promotion-fact-list">{PROMOTION_OBJECT_KINDS.map(kind => <div className="promotion-fact-row" key={kind}><span>{objectLabels[kind]}</span><p>{s.objectCapabilities[kind].message}</p></div>)}</div></details>
-      </PromotionSection>
-      {objectDetail}
-      <details className="promotion-integrated-fold" id="promotion-more"><summary><strong>其他趋势、贡献与店铺对比</strong><span>展开花费、ROI、流量成本与贡献证据</span></summary><div className="promotion-integrated-fold-body">
-        <div className="promotion-integrated-two">
-          <PromotionSection title="推广花费趋势" note="同一推广来源与完整期间"><MetricTrend key={`${requestScope}:integrated-spend`} points={s.trend.items.map(point => ({ ...point, values: [point.metrics.spend] }))} labels={["推广花费 / 元"]} onSelect={selectTrend}/></PromotionSection>
-          <PromotionSection title="推广 ROI 趋势" note="归因成交 ÷ 花费，单位倍数；缺数不补零"><MetricTrend key={`${requestScope}:integrated-roi`} points={s.trend.items.map(point => ({ ...point, values: [point.metrics.roas] }))} labels={["ROI / 倍"]} onSelect={selectTrend}/></PromotionSection>
-        </div>
-        <PromotionSection title="流量与成本趋势" tools={<div className="promotion-trend-tabs">{([["clicks", "点击"], ["cpc", "CPC"]] as const).map(([key, label]) => <button type="button" key={key} aria-pressed={integratedEfficiencyTrend === key} onClick={() => setIntegratedEfficiencyTrend(key)}>{label}</button>)}</div>}><MetricTrend key={`${requestScope}:integrated-efficiency:${integratedEfficiencyTrend}`} points={s.trend.items.map(point => ({ ...point, values: [point.metrics[integratedEfficiencyTrend]] }))} labels={[integratedEfficiencyTrend === "cpc" ? "CPC / 元/次" : "点击 / 次"]} onSelect={selectTrend}/></PromotionSection>
-        <PromotionSection title="对象贡献与变化" note="按原来源完整集合计算，保留精确对象身份"><PromotionContributions data={data} showPrevious={context.previous} onChoose={choose}/></PromotionSection>
-        <div className="promotion-integrated-two">{efficiencyFacts}{observationGuidance}</div>
-        {shopComparison}
-        {shopDistribution}
-      </div></details>
-      <details className="promotion-integrated-fold"><summary><strong>诊断与复盘</strong><span>查看原报告范围、资格与导出</span></summary><div className="promotion-integrated-fold-body">{diagnosticPanel}</div></details>
-      <details className="promotion-integrated-fold"><summary><strong>数据范围与口径</strong><span>展开覆盖、归因、字段能力与来源版本</span></summary><div className="promotion-integrated-fold-body">
-        {rangeSummary}
-        {coverageConditions}
-        {sourcePanel}
-      </div></details>
-    </>}
-  </div>;
+  if (integrated) {
+    return (
+      <IntegratedPromotionView
+        props={props}
+        platform={platform}
+        objectKind={objectKind}
+        selectedShopKeys={selectedShopKeys}
+        focus={focus}
+        sort={sort}
+        data={data}
+        readStateNotice={readStateNotice}
+        productFocusBanner={productFocusBanner}
+        selectedObject={selectedObject}
+        objectDetailNode={objectDetail}
+        diagnosticNode={diagnosticPanel}
+        onSelectPlatform={(name) => {
+          setChosen(null);
+          onContextChange({
+            platforms: [name],
+            outlets: [],
+            dimension: name === "京东" ? "sku" : "spu",
+            section: "product",
+            q: "",
+            page: 1,
+            product: null,
+          });
+        }}
+        onSelectShopKeys={(outlets) => {
+          setChosen(null);
+          onContextChange({ outlets, page: 1, product: null });
+        }}
+        onSelectObjectKind={changeObjectKind}
+        onSelectSort={(next) => {
+          setChosen(null);
+          onContextChange({
+            promotionPrefs: { schemaVersion: "promotion-ui-v1", sort: next, objectDateFocus: focus },
+            page: 1,
+          });
+        }}
+        onSelectTrendDate={selectTrend}
+        onClearDateFocus={() => {
+          setChosen(null);
+          onContextChange({
+            promotionPrefs: { schemaVersion: "promotion-ui-v1", sort, objectDateFocus: null },
+            page: 1,
+          });
+        }}
+        onChooseObject={choose}
+        onCloseDrawer={() => setChosen(null)}
+        onRefresh={retry}
+      />
+    );
+  }
   return <div className="promotion-insights">
     {pageHeading}
     <nav className="promotion-chapters" aria-label="推广分析分区">{chapters.map(([key, label]) => <button type="button" key={key} onClick={() => scrollChapter(key)}>{label}</button>)}</nav>

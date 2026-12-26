@@ -175,7 +175,14 @@ def _promotion_scope(principal, context, platform, deadline):
     params.update({"dimension": "sku" if platform == "京东" else "spu", "startDate": context["periods"]["current"]["startDate"], "endDate": context["periods"]["current"]["endDate"], "periodKind": context["effectiveScope"]["periodKind"]})
     spec, _ = A._validate(params)
     owning_context = read_context(principal, spec, deadline=deadline)
-    facts = A._read_facts(platform, names, owning_context["periods"], deadline)
+    facts = A._read_facts(
+        platform,
+        names,
+        owning_context["periods"],
+        deadline,
+        window_kinds=("current",),
+        include_product_objects=False,
+    )
     return A._Reader(owning_context, facts, platform)
 
 

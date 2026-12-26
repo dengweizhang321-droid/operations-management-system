@@ -276,3 +276,157 @@ test("platform member omission, wrong platform, source tuple and false completen
   await rejectsMutation(dto=>{dto.sections.trends.items[0].current[0].metric.coverageRef=dto.sections.trends.items[1].current[0].metric.coverageRef;},fixture);
   await rejectsMutation(dto=>{const m=dto.sections.trends.items[0].current[0].metric;m.status="available";m.reasonCode=null;},fixture);
 });
+
+test("dual-platform metricSource=platform preserves unmapped reason on incomplete ERP platform cohort without platformSeries", async () => {
+  const fixture = erpPlatformFixtures.cases[0];
+  const dto = structuredClone(fixture.response) as ComparisonResponse;
+  const params = new URLSearchParams(fixture.request.query);
+  const scope = { ...dto.comparisonScope, metricSource: "platform" as const };
+  params.set("comparisonScope", JSON.stringify(scope));
+  params.set("metricKey", "payment");
+  dto.comparisonScope = scope;
+  dto.metricKey = "payment";
+  dto.sections.scale.metricKey = "payment";
+  const makePaymentDelta = (cur: typeof dto.sections.scale.summary.current.payment, base: typeof dto.sections.scale.summary.baseline.payment) => {
+    const ok = cur.status === "available" && base.status === "available";
+    return {
+      ...cur,
+      value: ok ? Number(cur.value) - Number(base.value) : null,
+      status: ok ? ("available" as const) : ("unavailable" as const),
+      reasonCode: ok ? null : ("incomplete_baseline" as const),
+    };
+  };
+  dto.sections.scale.summary.delta = makePaymentDelta(
+    dto.sections.scale.summary.current.payment,
+    dto.sections.scale.summary.baseline.payment,
+  );
+  for (const row of dto.sections.scale.items) {
+    row.delta = makePaymentDelta(row.current.payment, row.baseline.payment);
+    const curOk = row.current.payment.status === "available";
+    const baseOk = row.baseline.payment.status === "available";
+    row.qualification = { currentComplete: curOk, baselineComplete: baseOk, comparable: curOk && baseOk };
+    const pop = dto.sections.comparability.items.find(p => p.objectKey === row.objectKey)!;
+    pop.qualification = { ...row.qualification };
+  }
+  const popItems = dto.sections.comparability.items;
+  const comparableCount = popItems.filter(r => r.qualification.comparable).length;
+  dto.sections.comparability.counts = {
+    candidates: popItems.length,
+    currentComplete: popItems.filter(r => r.qualification.currentComplete).length,
+    baselineComplete: popItems.filter(r => r.qualification.baselineComplete).length,
+    comparable: comparableCount,
+    excluded: popItems.length - comparableCount,
+  };
+  dto.sections.scale.contributions = {
+    status: "unavailable",
+    reasonCode: "not_applicable",
+    continuousCurrent: { ...dto.sections.scale.summary.current.payment, value: null, status: "unavailable", reasonCode: "not_applicable" },
+    continuousBaseline: { ...dto.sections.scale.summary.baseline.payment, value: null, status: "unavailable", reasonCode: "not_applicable" },
+    continuousDelta: { ...dto.sections.scale.summary.current.payment, value: null, status: "unavailable", reasonCode: "not_applicable" },
+    scopeDelta: { ...dto.sections.scale.summary.current.payment, value: null, status: "unavailable", reasonCode: "not_applicable" },
+  };
+  const evidence = dto.sections.comparability.erpEvidence;
+  const tmallCarrier = structuredClone(evidence.platformPeriods!.find(p => p.platform === "天猫")!);
+  for (const m of evidence.mappings) {
+    if (m.shopKey.startsWith("京东\u001f")) {
+      m.status = "unmapped";
+      m.rawIdentity = null;
+      m.reasonCode = "unmapped";
+    }
+  }
+  evidence.temporalState = { state: "unavailable", code: "not_requested" };
+  delete tmallCarrier.request.expectedRevision;
+  evidence.request = tmallCarrier.request;
+  evidence.source = tmallCarrier.source;
+  delete evidence.platformPeriods;
+  dto.joinedSourceRevisions = [
+    ...dto.joinedSourceRevisions.filter(member => member.domain !== "sales"),
+    ...tmallCarrier.source.sourceRevisions,
+  ];
+  for (const [ref, obs] of Object.entries(evidence.observations)) {
+    if (ref.includes(":trend:")) {
+      delete evidence.observations[ref];
+      continue;
+    }
+    if (obs.objectKey === "platform:京东" || obs.objectKey === "summary") {
+      obs.observedShopDatePairs = null;
+      obs.observedByShop = [];
+    }
+  }
+  const erpKeys = ["erpNetSales", "erpNetQuantity", "orderMargin", "largeMargin", "largeMarginAmount", "erpOrderCount", "averageOrderValue", "returnQuantity", "returnRate"] as const;
+  const jdRow = dto.sections.scale.items.find(r => r.objectKey === "platform:京东")!;
+  const tmallRow = dto.sections.scale.items.find(r => r.objectKey === "platform:天猫")!;
+  for (const period of ["current", "baseline"] as const) {
+    for (const key of erpKeys) {
+      dto.sections.scale.summary[period][key] = {
+        ...tmallRow[period][key],
+        coverageRef: dto.sections.scale.summary[period][key].coverageRef,
+      };
+      jdRow[period][key] = {
+        ...jdRow[period][key],
+        value: null,
+        status: "unavailable",
+        reasonCode: "unmapped",
+        sourceIds: ["erp_sales"],
+      };
+    }
+    dto.sections.scale.summary.comparisons = Object.fromEntries(
+      Object.entries(dto.sections.scale.summary.comparisons).map(([k, v]) => [
+        k,
+        erpKeys.includes(k as (typeof erpKeys)[number]) ? tmallRow.comparisons[k as (typeof erpKeys)[number]] : v,
+      ]),
+    ) as typeof dto.sections.scale.summary.comparisons;
+    jdRow.comparisons = Object.fromEntries(
+      Object.entries(jdRow.comparisons).map(([k, v]) => [
+        k,
+        erpKeys.includes(k as (typeof erpKeys)[number])
+          ? { value: null, method: v.method, status: "unavailable", reasonCode: "incomplete_baseline" }
+          : v,
+      ]),
+    ) as typeof jdRow.comparisons;
+  }
+  dto.sections.efficiency.distribution = dto.sections.scale.items.map(row => ({
+    objectKey: row.objectKey,
+    qualification: row.qualification,
+    metric: row.current.payment,
+    shareOfSummary: null,
+    shareStatus: "unavailable",
+    shareReasonCode: "incomplete_coverage",
+  }));
+  for (const trend of dto.sections.trends.items) {
+    const ownerRow = dto.sections.scale.items.find(r => r.objectKey === trend.objectKey)!;
+    for (const period of ["current", "baseline"] as const) {
+      const refBase = ownerRow[period].payment.coverageRef;
+      for (const point of trend[period]) {
+        const ref = `${refBase}:trend:${point.date}`;
+        dto.sections.comparability.coverage[ref] = {
+          expectedShopDatePairs: ownerRow.shopKeys.length,
+          coveredShopDatePairs: ownerRow.shopKeys.length,
+          complete: true,
+          missingByShop: [],
+          truncated: false,
+        };
+        point.metric = {
+          ...ownerRow[period].payment,
+          value: 100,
+          status: "available",
+          reasonCode: null,
+          sourceIds: [trend.objectKey === "platform:京东" ? "jd_sku_daily" : "tmall_product_daily"],
+          coverageRef: ref,
+        };
+      }
+    }
+    trend.indexBasis = {
+      current: trend.current[0].metric,
+      baseline: trend.baseline[0].metric,
+      status: "available",
+      reasonCode: null,
+    };
+  }
+  const decoded = await decodeComparisonInsights(dto, params, fixture.request.headerRevision);
+  const decodedJd = decoded.sections.scale.items.find(r => r.objectKey === "platform:京东")!;
+  assert.equal(decodedJd.current.erpNetSales.reasonCode, "unmapped");
+  const bad = structuredClone(dto);
+  bad.sections.scale.items.find(r => r.objectKey === "platform:京东")!.current.erpNetSales.reasonCode = "not_applicable";
+  await assert.rejects(() => decodeComparisonInsights(bad, params, fixture.request.headerRevision), ComparisonResponseError);
+});
