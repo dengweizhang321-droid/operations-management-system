@@ -126,6 +126,10 @@ def _months(values: list[str]) -> str:
 
 # ---- 保本线 ----
 
+# 财报接口把缺的行当成 0；这几项在这几家店正常不会是 0。
+COST_ROWS = (("sellingExpenseCents", "销售费用"), ("promotionExpenseCents", "推广费"),
+             ("otherExpenseCents", "其他费用"), ("returnAmountCents", "退货额"))
+
 def breakeven(months: list[tuple[str, dict | None]] | None, values: dict, as_of: date) -> dict:
     """``months`` 是最近几个财报月的（月份, 这家店当月指标或 ``None``），读财报失败传 ``None``。
 
@@ -145,6 +149,13 @@ def breakeven(months: list[tuple[str, dict | None]] | None, values: dict, as_of:
         return none(f"财报只到 {_month(latest)}，没算保本线")
     if len(have) < values["financeMonths"]:
         return none(f"这家店的财报不足 {values['financeMonths']} 个月，没算保本线")
+    gaps = []
+    for month, metrics in sorted(have, key=lambda item: item[0]):
+        absent = [label for key, label in COST_ROWS if not metrics.get(key)]
+        if absent:
+            gaps.append(f"{_month(month)}的{'、'.join(absent)}")
+    if gaps:
+        return none(f"财报缺 {'；'.join(gaps)}，数据不足，没算保本线")
     total = {key: sum(int(metrics.get(key) or 0) for _month_key, metrics in have) for key in (
         "grossSalesCents", "returnAmountCents", "netSalesCents", "grossProfitCents", "sellingExpenseCents",
         "promotionExpenseCents", "otherExpenseCents")}

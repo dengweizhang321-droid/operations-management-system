@@ -75,10 +75,10 @@ class BreakevenTests(SimpleTestCase):
         self.assertEqual((equipment["low"], equipment["high"]), (6.8, 9.3))
         self.assertEqual(cut["months"], ["2026-09", "2026-10", "2026-11"])
         # 合计算，不是各月比率的平均：大月的毛利率说了算。
-        uneven = self.line([("2026-09", month_metrics(0.6, 0, 0.2, 0, net=9_000_000_00)),
-                            ("2026-10", month_metrics(0.4, 0, 0.2, 0, net=500_000_00)),
-                            ("2026-11", month_metrics(0.4, 0, 0.2, 0, net=500_000_00))])
-        self.assertEqual(uneven["low"], round(1 / 0.38, 1))
+        uneven = self.line([("2026-09", month_metrics(0.6, 0.1, 0.2, 0.01, net=9_000_000_00)),
+                            ("2026-10", month_metrics(0.4, 0.1, 0.2, 0.01, net=500_000_00)),
+                            ("2026-11", month_metrics(0.4, 0.1, 0.2, 0.01, net=500_000_00))])
+        self.assertEqual(uneven["low"], round(1 / (0.9 * 0.38), 1))
 
     def test_no_line_is_guessed_when_the_finance_data_cannot_support_one(self):
         good = month_metrics(0.468, 0.174, 0.301, 0.045)
@@ -92,6 +92,18 @@ class BreakevenTests(SimpleTestCase):
             self.assertEqual((line["low"], line["high"], line["state"], line["note"]), (None, None, "missing", note))
         # 9 月距 12 月正好 3 个月，还能用。
         self.assertEqual(self.line(three(good, ("2026-07", "2026-08", "2026-09")))["state"], "ok")
+
+    def test_a_month_missing_a_cost_row_gives_no_line(self):
+        # 财报接口把缺的行当成 0：照算的话保本线会偏低或偏高，结论能反过来。
+        good = month_metrics(0.468, 0.174, 0.301, 0.045)
+        for field, label in (("sellingExpenseCents", "销售费用"), ("promotionExpenseCents", "推广费"),
+                             ("otherExpenseCents", "其他费用"), ("returnAmountCents", "退货额")):
+            line = self.line([("2026-09", good), ("2026-10", good), ("2026-11", {**good, field: 0})])
+            self.assertEqual((line["low"], line["high"], line["state"], line["note"]),
+                             (None, None, "missing", f"财报缺 11 月的{label}，数据不足，没算保本线"))
+        line = self.line([("2026-09", {**good, "otherExpenseCents": 0}), ("2026-10", good),
+                          ("2026-11", {**good, "sellingExpenseCents": 0, "promotionExpenseCents": 0})])
+        self.assertEqual(line["note"], "财报缺 9 月的其他费用；11 月的销售费用、推广费，数据不足，没算保本线")
 
     def test_losing_before_promotion_and_no_room_for_other_costs(self):
         losing = self.line(three(month_metrics(0.3, 0.1, 0.35, 0.02)))
