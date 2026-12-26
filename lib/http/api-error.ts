@@ -39,6 +39,8 @@ export type PublicApiErrorCode =
   | "processing_lease_expired"
   | "model_version_changed"
   | "tool_limit_exceeded"
+  | "blocked_by_emergency_stop"
+  | "blocked_by_quota"
   | "service_unavailable";
 
 export const PUBLIC_AI_ERROR_CODES = new Set<string>([
@@ -58,11 +60,13 @@ export const PUBLIC_AI_ERROR_CODES = new Set<string>([
   "processing_lease_expired",
   "model_version_changed",
   "tool_limit_exceeded",
+  "blocked_by_emergency_stop",
+  "blocked_by_quota",
   "service_unavailable",
 ]);
 
 export class PublicApiError extends Error {
-  readonly status: 400 | 401 | 403 | 404 | 409 | 413 | 415 | 422 | 429 | 499 | 503;
+  readonly status: 400 | 401 | 403 | 404 | 409 | 413 | 415 | 422 | 423 | 429 | 499 | 503;
   readonly code: PublicApiErrorCode;
 
   constructor(

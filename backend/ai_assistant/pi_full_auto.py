@@ -454,6 +454,12 @@ def run_command(name: str, args: dict[str, Any], operation: PiOperation, princip
             expires_at=now + timedelta(minutes=action_drafts.DRAFT_TTL_MINUTES),
             risk_level=action_drafts.RISK_BY_KIND.get(action_kind, "medium"),
             status="confirmed",
+            receipt_json=canonical({
+                "operationId": operation.id,
+                "requestId": request_id,
+                "executionMode": exec_mode,
+                "lowRiskAutoApproved": bool(low_risk_auto),
+            }),
             confirmed_at=now,
             created_at=now,
             updated_at=now,
@@ -480,7 +486,7 @@ def run_command(name: str, args: dict[str, Any], operation: PiOperation, princip
                 operation.id,
                 name,
                 "failed",
-                arguments={"actionKind": action_kind, "subAction": clean_payload.get("subAction"), "mode": "full_auto"},
+                arguments={"actionKind": action_kind, "subAction": clean_payload.get("subAction"), "mode": exec_mode},
                 provider_call_id=request_id,
                 error_code=failure.code,
                 duration=elapsed_ms,
@@ -488,7 +494,7 @@ def run_command(name: str, args: dict[str, Any], operation: PiOperation, princip
             )
         return {
             "ok": False,
-            "mode": "full_auto",
+            "mode": exec_mode,
             "autoExecuted": False,
             "draftId": draft_id,
             "actionKind": action_kind,
@@ -526,7 +532,7 @@ def run_command(name: str, args: dict[str, Any], operation: PiOperation, princip
                 operation.id,
                 name,
                 "succeeded",
-                arguments={"actionKind": action_kind, "subAction": clean_payload.get("subAction"), "mode": "full_auto"},
+                arguments={"actionKind": action_kind, "subAction": clean_payload.get("subAction"), "mode": exec_mode},
                 result={"draftId": draft_id, **receipt_summary},
                 provider_call_id=request_id,
                 duration=elapsed_ms,
@@ -552,11 +558,12 @@ def run_command(name: str, args: dict[str, Any], operation: PiOperation, princip
     except Exception as error:
         logger.error("full_auto_record_failed draft=%s error=%s", draft_id, type(error).__name__)
 
+    mode_label = "低风险自动执行" if low_risk_auto else "全程自动授权"
     message = (
-        f"已按当前会话【全程自动授权】处理「{title}」，但没有全部成功：{missed}。"
+        f"已按当前会话【{mode_label}】处理「{title}」，但没有全部成功：{missed}。"
         "请如实告诉用户哪些没有成功；不要自行重试，先核对。"
         if missed else
-        f"已按当前会话【全程自动授权】直接落库执行成功：「{title}」。请向用户准确汇报回执中的单号、数量及链接。"
+        f"已按当前会话【{mode_label}】直接落库执行成功：「{title}」。请向用户准确汇报回执中的单号、数量及链接。"
     )
     return {
         "ok": True,

@@ -130,7 +130,10 @@ def build_purchase_sheet_from_records(
 
     if not suppressed:
         candidates = overview.get("recommendations") if isinstance(overview.get("recommendations"), list) else []
-        raw_reviews = overview.get("reviewItems") if isinstance(overview.get("reviewItems"), list) else []
+        raw_reviews = overview.get("reviewItems")
+        if not isinstance(raw_reviews, list):
+            mr = overview.get("manualReview")
+            raw_reviews = mr.get("items") if isinstance(mr, dict) and isinstance(mr.get("items"), list) else []
         for rev in raw_reviews:
             if isinstance(rev, dict) and rev.get("productCode"):
                 excluded_manual_review.append({
@@ -221,12 +224,16 @@ def build_purchase_sheet_from_records(
         known_amount_cents += grp_known_cents
         missing_price_items += missing
 
+    rec_count = _safe_int(metrics.get("recommendationCount"))
+    candidates_list = overview.get("recommendations") if isinstance(overview.get("recommendations"), list) else []
+    truncated = (not suppressed) and rec_count is not None and rec_count > len(candidates_list)
     sheet = {
         "generatedDate": generated_date,
         "inventoryAsOf": sync.get("inventoryAsOf"),
         "salesThrough": sync.get("salesThrough"),
         "suppressed": suppressed,
         "suppressedReason": suppressed_reason,
+        "truncated": truncated,
         "legacyPlansModified": False,
         "groups": groups,
         "excluded": {
@@ -254,18 +261,50 @@ def build_purchase_sheet_from_records(
 
 def build_purchase_sheet(principal: Principal, options: dict[str, Any] | None = None) -> dict[str, Any]:
     """Build a read-only supplier-grouped purchase sheet from live overview + Guangdong risks."""
-    from .guangdong import monitor as gd_monitor
-    from .query import inventory_overview
+    from .errors import InventoryApiError
+    from .guangdong import MAX_ITEMS as GD_MAX_ITEMS, monitor as gd_monitor
+    from .query import _filtered_overview, _overview_items, _quality, inventory_overview
+    from django.utils import timezone as dj_tz
 
     opts = dict(options or {})
     supplier_filter = str(opts.pop("supplier", "") or "").strip()
-    overview = inventory_overview(principal, {"page": "1", "pageSize": "50", **opts})
+    warehouse_raw = opts.pop("warehouse", None)
+    overview_opts: dict[str, Any] = {"page": 1, "pageSize": 50, **opts}
+    if isinstance(warehouse_raw, str) and warehouse_raw.strip():
+        overview_opts["warehouses"] = [warehouse_raw.strip()]
+    overview = inventory_overview(principal, overview_opts)
+
+    # Avoid silent [:50] truncation from inventory_overview when recommendationCount > len(recommendations).
+    metrics = overview.get("metrics") if isinstance(overview.get("metrics"), dict) else {}
+    suppressed = bool(metrics.get("recommendationsSuppressed"))
+    rec_count = _safe_int(metrics.get("recommendationCount")) or 0
+    recs = overview.get("recommendations") if isinstance(overview.get("recommendations"), list) else []
+    if not suppressed and rec_count > len(recs):
+        latest, all_items, inv_settings, _sales_start, _sales_end, _rev = _overview_items(principal, overview_opts)
+        stale = bool(latest and (dj_tz.localdate() - latest.snapshot_date).days > 3)
+        included = [item for item in all_items if bool(item.get("includedInInventory", True))]
+        quality = _quality(included, stale, bool(inv_settings["autoReplenishment"]))
+        if not quality["recommendationsSuppressed"]:
+            filtered = _filtered_overview(all_items, overview_opts)
+            overview = {
+                **overview,
+                "recommendations": sorted(
+                    [dict(item) for item in filtered if int(item["suggestedQuantity"] or 0) > 0],
+                    key=lambda item: (-int(item["suggestedQuantity"] or 0), str(item["productCode"]), str(item["warehouse"])),
+                ),
+                "reviewItems": [
+                    dict(item) for item in filtered if item.get("suggestionHold") == "manual_review"
+                ],
+            }
+
     gd_rows: list[dict[str, Any]] = []
     try:
-        gd_payload = gd_monitor(principal, {"page": "1", "pageSize": "200"})
+        gd_payload = gd_monitor(principal, {"page": 1, "pageSize": GD_MAX_ITEMS})
         if isinstance(gd_payload.get("items"), list):
             gd_rows = gd_payload["items"]
-    except Exception:
+    except InventoryApiError as err:
+        if err.code not in {"not_found", "not_configured"}:
+            raise
         gd_rows = []
     return build_purchase_sheet_from_records(
         overview,

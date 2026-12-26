@@ -262,8 +262,17 @@ def extract_quantity(action_kind: str, payload: dict[str, Any] | None = None) ->
     """Compute item quantity for quota enforcement without guessing strings/booleans."""
     if not isinstance(payload, dict):
         return 0
+    # Unwrap basis.request when nested by business_actions.describe()
+    source = payload
+    basis = payload.get("basis")
+    if (
+        not payload.get("items")
+        and isinstance(basis, dict)
+        and isinstance(basis.get("request"), dict)
+    ):
+        source = basis["request"]
     if action_kind in {"inventory_plan_action", "replenishment_dispatch_draft", "replenishment_draft"}:
-        items = payload.get("items")
+        items = source.get("items")
         if isinstance(items, list) and items:
             total = 0
             for item in items:
@@ -277,9 +286,9 @@ def extract_quantity(action_kind: str, payload: dict[str, Any] | None = None) ->
             if total > 0:
                 return total
         return (
-            _positive_int(payload.get("totalQuantity"))
-            or _positive_int(payload.get("plannedQuantity"))
-            or _positive_int(payload.get("quantity"))
+            _positive_int(source.get("totalQuantity"))
+            or _positive_int(source.get("plannedQuantity"))
+            or _positive_int(source.get("quantity"))
         )
     return 0
 
@@ -355,7 +364,7 @@ def _counted_drafts_queryset(start_at: datetime, end_at: datetime):
     )
 
 
-def usage_today(*, now: datetime | None = None) -> dict[str, Any]:
+def usage_today(*, now: datetime | None = None, exclude_run_id: str = "") -> dict[str, Any]:
     business_date, start_at, end_at = _shanghai_day_bounds(now)
     by_category: dict[str, dict[str, int]] = {
         cat: {"count": 0, "quantity": 0} for cat in QUOTA_CATEGORIES
@@ -375,12 +384,14 @@ def usage_today(*, now: datetime | None = None) -> dict[str, Any]:
         by_category[cat]["quantity"] += extract_quantity(row.action_kind, payload)
 
     from .task_models import TaskRun
-    task_run_count = TaskRun.objects.filter(
+    task_qs = TaskRun.objects.filter(
         updated_at__gte=start_at,
         updated_at__lt=end_at,
         status__in=COUNTED_TASK_RUN_STATUSES,
-    ).count()
-    by_category["task_executor"]["count"] += task_run_count
+    )
+    if exclude_run_id:
+        task_qs = task_qs.exclude(pk=exclude_run_id)
+    by_category["task_executor"]["count"] += task_qs.count()
 
     return {"businessDate": business_date, "timezone": "Asia/Shanghai", "categories": by_category}
 
@@ -506,12 +517,13 @@ def check_quota(
     source: str = "auto",
     config: dict[str, Any] | None = None,
     now: datetime | None = None,
+    exclude_run_id: str = "",
 ) -> dict[str, Any]:
     cfg = config if config is not None else current_config()
     cat = action_category(action_kind, payload)
     limits = cfg["dailyQuotas"].get(cat) or DEFAULT_DAILY_QUOTAS["domain_write"]
     qty = extract_quantity(action_kind, payload)
-    today = usage_today(now=now)
+    today = usage_today(now=now, exclude_run_id=exclude_run_id)
     used = today["categories"].get(cat, {"count": 0, "quantity": 0})
 
     max_count = int(limits.get("dailyCountLimit") or 0)
@@ -572,6 +584,7 @@ def guard_automated_action(
     request_id: str = "",
     source: str = "auto",
     now: datetime | None = None,
+    exclude_run_id: str = "",
 ) -> dict[str, Any]:
     """Run all Step 6-2 guardrails in strict order: emergency stop -> per-turn cap -> daily quota."""
     cfg = check_emergency_stop(
@@ -597,6 +610,7 @@ def guard_automated_action(
         source=source,
         config=cfg,
         now=now,
+        exclude_run_id=exclude_run_id,
     )
     return {"config": cfg, "operationWritesUsed": op_used, "quota": quota}
 
@@ -749,9 +763,12 @@ def save_settings(body: dict[str, Any], principal, *, request_id: str = "") -> d
             if "dailyQuotas" in body:
                 nxt["dailyQuotas"] = _validate_update_quotas(body["dailyQuotas"], prev["dailyQuotas"])
 
+        snapshot_json = canonical(nxt)
+        if len(snapshot_json.encode("utf-8")) > 65536:
+            raise AiError("执行护栏配置快照超过 64 KiB 上限", "payload_too_large", 413)
         m.AiExecutionGuidance.objects.create(
             entity_id=_revision_key(nxt["version"]),
-            snapshot_json=canonical(nxt),
+            snapshot_json=snapshot_json,
             created_at=timezone.now(),
         )
         audit(

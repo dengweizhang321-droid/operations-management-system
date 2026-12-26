@@ -1050,7 +1050,7 @@ def purchase_sheet_view(request: HttpRequest) -> JsonResponse:
     """Step 6-3: Read-only supplier-grouped purchase sheet (never mutates plans)."""
     try:
         from .purchase_sheet import build_purchase_sheet
-        principal = _principal(request, {"viewer", "analyst", "operator", "admin"})
+        principal = _principal(request, {"operator", "admin"}, require_unrestricted=True)
         _unknown(request, {"supplier", "warehouse"}, "采购清单汇总")
         options: dict[str, object] = {}
         supplier = _one(request, "supplier")

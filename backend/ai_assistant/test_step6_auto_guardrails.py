@@ -566,3 +566,208 @@ class Step6AutoGuardrailsTests(TestCase):
         with self.assertRaises(AiError) as err:
             task_connectors.guard_execution(self.admin, task_id="t-1")
         self.assertEqual(err.exception.code, "task_executor_not_adopted")
+
+    def test_handoff_checks_executor_and_lease_before_guardrails_and_never_self_kills(self):
+        # 1) Executor disabled: handoff MUST NOT cancel the queued/leased run
+        run_closed = self._create_task_run(status="queued", tag="ho-closed")
+        with self.assertRaises(AiError) as err_exec:
+            task_dispatch.handoff(run_closed.id, "w-1", 1, "op-missing")
+        self.assertEqual(err_exec.exception.code, "task_executor_not_adopted")
+        run_closed.refresh_from_db()
+        self.assertEqual(run_closed.status, "queued")
+
+        # 2) Invalid lease: handoff MUST NOT cancel the run even during emergency stop
+        run_lease = self._create_task_run(status="queued", tag="ho-lease")
+        execution_guardrails.save_settings(
+            {"action": "emergency_stop", "expectedVersion": 0, "emergencyStopReason": "测试"},
+            self.admin,
+        )
+        with mock.patch("ai_assistant.task_dispatch.require_executor", return_value=None):
+            with self.assertRaises(AiError) as err_lease:
+                task_dispatch.handoff(run_lease.id, "wrong-worker", 99, "op-missing")
+        self.assertEqual(err_lease.exception.code, "version_conflict")
+        run_lease.refresh_from_db()
+        self.assertEqual(run_lease.status, "queued")
+
+        # 3) dailyCountLimit=1: claim() + handoff() for the SAME run succeeds without self-counting!
+        execution_guardrails.save_settings(
+            {
+                "action": "update",
+                "expectedVersion": 1,
+                "emergencyStop": False,
+                "dailyQuotas": {
+                    "task_executor": {"dailyCountLimit": 1, "maxQuantityPerRun": 0, "maxDailyQuantity": 0},
+                },
+            },
+            self.admin,
+        )
+        run_one = self._create_task_run(status="queued", tag="ho-one")
+        with (
+            mock.patch("ai_assistant.task_dispatch.require_executor", return_value=None),
+            mock.patch("ai_assistant.task_dispatch.authorized", return_value=True),
+        ):
+            claimed = task_dispatch.claim(run_one.id, "worker-a")
+        self.assertIsNotNone(claimed)
+        self.assertEqual(claimed.status, "leased")
+        # Create matching PiSession / PiOperation
+        session = PiSession.objects.create(
+            id="pi-sess-ho-one",
+            owner_email=run_one.task.owner_email,
+            actor_role=run_one.task.actor_role,
+            scope_json=run_one.task.scope_json,
+            selection_json=canonical(json.loads(run_one.revision.spec_json)["shopSelection"]),
+            client_request_id="task-session-" + run_one.id,
+            epoch=1,
+            generation=1,
+        )
+        spec = json.loads(run_one.revision.spec_json)
+        op = PiOperation.objects.create(
+            id="pi-op-ho-one",
+            session=session,
+            client_request_id=run_one.id,
+            request_digest="d-ho-one",
+            epoch=1,
+            generation=1,
+            seq=1,
+            kind="prompt",
+            actor_role=run_one.task.actor_role,
+            scope_json=run_one.task.scope_json,
+            model_id=spec["modelId"],
+            model_version=spec["modelVersion"],
+            payload_json=canonical({"message": "ok"}),
+        )
+        with (
+            mock.patch("ai_assistant.task_dispatch.require_executor", return_value=None),
+            mock.patch("ai_assistant.task_dispatch.authorized", return_value=True),
+            mock.patch("ai_assistant.task_dispatch.check_operation_binding", return_value=None),
+        ):
+            handed = task_dispatch.handoff(run_one.id, "worker-a", claimed.fence, op.id)
+        self.assertEqual(handed.status, "delegated")
+        self.assertEqual(handed.operation_id, op.id)
+
+        # 4) claim(..., now=...) honors passed timestamp day boundary
+        run_future_day = self._create_task_run(status="queued", tag="ho-future")
+        future_now = timezone.now() + timedelta(days=2)
+        run_future_day.scheduled_at = future_now - timedelta(seconds=10)
+        run_future_day.deadline_at = future_now + timedelta(hours=1)
+        run_future_day.save(update_fields=["scheduled_at", "deadline_at"])
+        with (
+            mock.patch("ai_assistant.task_dispatch.require_executor", return_value=None),
+            mock.patch("ai_assistant.task_dispatch.authorized", return_value=True),
+        ):
+            claimed_future = task_dispatch.claim(run_future_day.id, "worker-b", now=future_now)
+        self.assertIsNotNone(claimed_future)
+        self.assertEqual(claimed_future.status, "leased")
+
+    def test_in_flight_confirmed_draft_records_operation_id_and_counts_toward_a10(self):
+        execution_guardrails.save_settings(
+            {"action": "update", "expectedVersion": 0, "maxWritesPerOperation": 1},
+            self.admin,
+        )
+        _, op = self._create_session_and_op(full_auto=True, tag="inflight-a10")
+        captured_receipt = {}
+
+        def _inspect_mid_dispatch(*args, **kwargs):
+            row = AiConfirmedActionDraft.objects.get(id=kwargs["draft_id"])
+            captured_receipt.update(json.loads(row.receipt_json))
+            self.assertEqual(row.status, "confirmed")
+            self.assertEqual(captured_receipt.get("operationId"), op.id)
+            self.assertEqual(execution_guardrails.operation_write_count(op.id), 1)
+            return ({"channel": "workflow_writer_hmac", "result": {"ok": True}}, None)
+
+        with mock.patch("ai_assistant.action_drafts.dispatch_action_payload", side_effect=_inspect_mid_dispatch):
+            res = pi_full_auto.run_command(
+                "execute_workflow_operation_action",
+                {"subAction": "add_task_comment", "title": "第1次", "content": "c1"},
+                op,
+                self.admin,
+                "req-inflight-1",
+            )
+        self.assertTrue(res["ok"])
+        self.assertEqual(captured_receipt["operationId"], op.id)
+
+        # Second write in same operation is blocked by A10
+        with self.assertRaises(AiError) as err:
+            pi_full_auto.run_command(
+                "execute_workflow_operation_action",
+                {"subAction": "add_task_comment", "title": "第2次", "content": "c2"},
+                op,
+                self.admin,
+                "req-inflight-2",
+            )
+        self.assertEqual(err.exception.code, "blocked_by_quota")
+
+    def test_purchase_sheet_draft_default_config_reader_fails_closed(self):
+        fake_sheet = {
+            "generatedDate": "2026-12-26",
+            "suppressed": False,
+            "summary": {"supplierCount": 1, "itemCount": 1, "totalQuantity": 5},
+            "text": "【待确认采购清单】",
+        }
+        with mock.patch(
+            "ai_assistant.action_drafts._default_dingtalk_config_reader",
+            return_value=lambda: {"groups": [{"id": "grp-allowed", "name": "允许群"}]},
+        ):
+            with self.assertRaises(AiError) as err:
+                purchase_sheet_draft.stage_purchase_sheet_group_draft(
+                    fake_sheet,
+                    target_group_id="grp-not-allowed",
+                    principal=self.admin,
+                )
+            self.assertEqual(err.exception.status, 403)
+
+    def test_extract_quantity_reads_basis_request_items_and_low_risk_wording(self):
+        qty = execution_guardrails.extract_quantity(
+            "inventory_plan_action",
+            {"basis": {"request": {"items": [{"plannedQuantity": 12}, {"plannedQuantity": 8}]}}},
+        )
+        self.assertEqual(qty, 20)
+
+        # Low-risk auto-approve wording (success + failure mode)
+        execution_guardrails.save_settings(
+            {
+                "action": "update",
+                "expectedVersion": 0,
+                "lowRiskAutoApproveEnabled": True,
+                "lowRiskAllowlist": ["system_autoimport_trigger_draft"],
+            },
+            self.admin,
+        )
+        _, op = self._create_session_and_op(full_auto=False, tag="lr-wording")
+        with mock.patch(
+            "ai_assistant.action_drafts.dispatch_action_payload",
+            return_value=({"channel": "system_autoimport_requeue", "result": {"ok": True}}, None),
+        ):
+            ok_res = pi_full_auto.run_command(
+                "prepare_dingtalk_action_draft",
+                {"actionKind": "system_autoimport_trigger_draft", "title": "重跑1", "ruleKey": "r1"},
+                op,
+                self.admin,
+                "req-lr-w1",
+            )
+        self.assertIn("低风险自动执行", ok_res["message"])
+        self.assertNotIn("全程自动授权", ok_res["message"])
+
+        with mock.patch(
+            "ai_assistant.action_drafts.dispatch_action_payload",
+            side_effect=AiError("模拟失败", "failed", 400),
+        ):
+            fail_res = pi_full_auto.run_command(
+                "prepare_dingtalk_action_draft",
+                {"actionKind": "system_autoimport_trigger_draft", "title": "重跑2", "ruleKey": "r2"},
+                op,
+                self.admin,
+                "req-lr-w2",
+            )
+        self.assertFalse(fail_res["ok"])
+        self.assertEqual(fail_res["mode"], "low_risk_auto_approve")
+
+    def test_save_settings_rejects_snapshot_over_64kib(self):
+        with mock.patch("ai_assistant.execution_guardrails.canonical", return_value="x" * 65537):
+            with self.assertRaises(AiError) as err:
+                execution_guardrails.save_settings(
+                    {"action": "emergency_stop", "expectedVersion": 0, "emergencyStopReason": "超限测试"},
+                    self.admin,
+                )
+            self.assertEqual(err.exception.code, "payload_too_large")
+            self.assertEqual(err.exception.status, 413)

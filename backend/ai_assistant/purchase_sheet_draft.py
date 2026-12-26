@@ -36,19 +36,6 @@ def stage_purchase_sheet_group_draft(
     group_label = text(str(target_group_name or "").strip(), "targetGroupName", 120, empty=True)
     content = text(str(sheet.get("text") or "").strip(), "content", 6000)
 
-    # Verify target group against approved DingTalk group policy when config reader is available.
-    if config_reader is not None:
-        cfg = config_reader()
-        approved = {
-            str(g.get("id")): str(g.get("name") or "")
-            for g in (cfg.get("groups") or [])
-            if isinstance(g, dict) and g.get("id")
-        }
-        if group_id not in approved:
-            raise AiError("目标钉钉群未在已批准群白名单内，拒绝生成采购清单发群草稿", "access_denied", 403)
-        if not group_label:
-            group_label = approved[group_id]
-
     summary_meta = sheet.get("summary") if isinstance(sheet.get("summary"), dict) else {}
     total_qty = int(summary_meta.get("totalQuantity") or 0)
     supplier_count = int(summary_meta.get("supplierCount") or 0)
@@ -80,6 +67,20 @@ def stage_purchase_sheet_group_draft(
             request_id=request_id,
             source="purchase_sheet_auto_draft",
         )
+
+    # Fail-closed: always validate target group against approved DingTalk group policy.
+    reader = config_reader or action_drafts._default_dingtalk_config_reader()
+    cfg = reader()
+    approved = {
+        str(g.get("id")): str(g.get("name") or "")
+        for g in (cfg.get("groups") or [])
+        if isinstance(g, dict) and g.get("id")
+    }
+    if group_id not in approved:
+        raise AiError("目标钉钉群未在已批准群白名单内，拒绝生成采购清单发群草稿", "access_denied", 403)
+    if not group_label:
+        group_label = approved[group_id]
+        payload["targetLabel"] = group_label
 
     res = action_drafts.create_draft(
         {
