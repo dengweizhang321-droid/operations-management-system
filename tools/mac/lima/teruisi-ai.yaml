@@ -10,7 +10,7 @@ base:
 vmType: vz
 arch: aarch64
 cpus: 4
-memory: 12GiB
+memory: 6GiB
 disk: 80GiB
 # Never share any host directory with the VM (Lima mounts $HOME by default).
 mounts: []
