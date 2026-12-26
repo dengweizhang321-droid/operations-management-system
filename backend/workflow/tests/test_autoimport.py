@@ -423,6 +423,14 @@ class BrowserGroupParallelSchedulingTests(TestCase):
         self.assertIsNone(twice)  # The second waits for the rule's retry interval (60 minutes).
         self.assertEqual(later["logicalRunId"], first["logicalRunId"])
 
+    def test_second_heartbeat_loss_in_the_evening_keeps_the_rules_until(self):
+        rules = {"rules": [MARKET_RULE]}
+        claimed = []
+        for hour, minute in ((21, 50), (22, 10), (22, 30), (23, 31)):
+            with _rules_file(rules), _frozen_beijing_time(_beijing(2026, 12, 4, hour, minute)):
+                claimed.append(autoimport.tick_and_claim("helper-5791"))
+        self.assertEqual([item is not None for item in claimed], [True, True, False, False])
+
     def test_claimed_task_carries_its_rules_browser_group(self):
         with _rules_file({"rules": [MARKET_RULE]}), _frozen_beijing_time(_beijing(2026, 12, 4, 10, 30)):
             claimed = autoimport.tick_and_claim("helper-5791")

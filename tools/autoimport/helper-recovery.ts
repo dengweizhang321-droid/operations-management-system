@@ -101,7 +101,17 @@ export function createHelperRecovery(deps: HelperRecoveryDependencies): HelperRe
     } catch { return null; }
   }
 
+  /** Never waits for good: claiming is on hold meanwhile. */
   async function endChildren() {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      endChildrenNow().catch(() => log("helper recovery could not end child processes")),
+      new Promise<void>(resolve => { timer = setTimeout(resolve, 20_000); }),
+    ]);
+    clearTimeout(timer);
+  }
+
+  async function endChildrenNow() {
     const signal = (pid: number, name: NodeJS.Signals) => { try { kill(pid, name); } catch { /* already gone */ } };
     const children = projectChildProcesses(await (deps.listProcesses ?? listProcesses)(), process.pid, deps.root);
     for (const pid of children) signal(pid, "SIGTERM");
@@ -118,12 +128,7 @@ export function createHelperRecovery(deps: HelperRecoveryDependencies): HelperRe
       restarting = false;
       return false;
     }
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    await Promise.race([
-      endChildren().catch(() => log("helper recovery could not end child processes")),
-      new Promise<void>(resolve => { timer = setTimeout(resolve, 20_000); }), // Claiming is on hold: never wait for good.
-    ]);
-    clearTimeout(timer);
+    await endChildren();
     log("restarting the helper to clear the stuck slot");
     (deps.exit ?? endThisProcess)();
     return true;
@@ -160,7 +165,7 @@ export function createHelperRecovery(deps: HelperRecoveryDependencies): HelperRe
     // A leftover child can hold the browser lock with its own process id, also across a restart by hand.
     if (!allowed && !childrenEnded && idle()) {
       childrenEnded = true;
-      await endChildren().catch(() => log("helper recovery could not end child processes"));
+      await endChildren();
     }
     if (allowed) {
       const windowOpen = await (deps.signInWindowOpen ?? (() => hasOpenTmallLoginRequest(deps.root, deps.signInStoreKeys)))();
