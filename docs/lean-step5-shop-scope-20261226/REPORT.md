@@ -89,3 +89,7 @@
 
 检查：`access_control` 38 个通过；`tests/access-form.test.ts`、`tests/store-scope-permissions.test.ts`、`tests/permission-settings-name.test.ts` 通过。`vinext build`、改动文件 ESLint 通过，`tsc` 错误数 171 与基线一致。页面用真实组件加假数据在无界面 Chrome 里走了 29 项操作（含解除绑定取消不发请求、确认只发一次），都符合；没有连真实后端，也没在完整系统里打开过。
 
+### 反审后修改（2026-12-26）
+
+合入 `origin/main` 的 `4b08b83d`。反审编号 5-1B-1（必须改）：点过“只看指定店铺”再点回来，角色不再变成查看者。建议 5-1B-2 至 5-1B-5：没改过的平台、渠道、仓库原样提交；店铺名单读取失败只影响选店并可重试，审计里的“刷新”同时重读账号；只有版本冲突才提示刷新账号；换店时成本设置保留。页面布局未改。
+

@@ -24,7 +24,7 @@ type Prompt =
   | { kind: "unbind" };
 
 class SaveError extends Error {
-  constructor(message: string, readonly status: number) { super(message); }
+  constructor(message: string, readonly code: string) { super(message); }
 }
 
 function errorMessage(payload: unknown, fallback: string) {
@@ -37,7 +37,10 @@ async function sendUser(method: "POST" | "PUT", email: string, payload: Record<s
   const url = method === "POST" ? "/api/access-control/users" : `/api/access-control/users/${encodeURIComponent(email)}`;
   const response = await fetch(url, { method, headers: { "content-type": "application/json" }, body: JSON.stringify(payload) });
   const result: unknown = await response.json().catch(() => null);
-  if (!response.ok) throw new SaveError(errorMessage(result, "用户权限保存失败"), response.status);
+  if (!response.ok) {
+    const code = (result as { code?: unknown } | null)?.code;
+    throw new SaveError(errorMessage(result, "用户权限保存失败"), typeof code === "string" ? code : "");
+  }
   const saved = (result as { user?: AccessUser }).user;
   if (!saved) throw new Error("权限服务未返回已保存用户");
   return saved;
@@ -47,6 +50,8 @@ export default function AccessControlManagement({ canManage }: { canManage: bool
   const [roles, setRoles] = useState<Role[]>([]);
   const [users, setUsers] = useState<AccessUser[]>([]);
   const [stores, setStores] = useState<StoreOption[]>([]);
+  const [storeError, setStoreError] = useState("");
+  const storeController = useRef<AbortController | null>(null);
   const [form, setForm] = useState<AccessForm>(EMPTY_FORM);
   // The account as last saved; null while a new one is being entered.
   const [saved, setSaved] = useState<AccessUser | null>(null);
@@ -72,17 +77,16 @@ export default function AccessControlManagement({ canManage }: { canManage: bool
     requestController.current = controller;
     try {
       const responses = await Promise.all([
-        "/api/access-control/roles", "/api/access-control/users?page=1&pageSize=100", "/api/access-control/stores",
+        "/api/access-control/roles", "/api/access-control/users?page=1&pageSize=100",
       ].map((url) => fetch(url, { cache: "no-store", signal: controller.signal })));
       const payloads = await Promise.all(responses.map((response) => response.json().catch(() => null))) as unknown[];
       const failed = responses.findIndex((response) => !response.ok);
       if (failed >= 0) throw new Error(errorMessage(payloads[failed], "权限数据加载失败"));
       if (current !== generation.current) return null;
-      const [roleItems, userItems, storeItems] = payloads.map((payload) => (payload as { items?: unknown }).items);
-      if (!Array.isArray(roleItems) || !Array.isArray(userItems) || !Array.isArray(storeItems)) throw new Error("权限服务返回格式无效");
+      const [roleItems, userItems] = payloads.map((payload) => (payload as { items?: unknown }).items);
+      if (!Array.isArray(roleItems) || !Array.isArray(userItems)) throw new Error("权限服务返回格式无效");
       setRoles(roleItems as Role[]);
       setUsers(userItems as AccessUser[]);
-      setStores(storeItems as StoreOption[]);
       setState("ready");
       return userItems as AccessUser[];
     } catch (reason) {
@@ -95,10 +99,28 @@ export default function AccessControlManagement({ canManage }: { canManage: bool
     }
   }, [canManage]);
 
+  // Read on its own: without the store names everything else on the page still works.
+  const loadStores = useCallback(async () => {
+    if (!canManage) return;
+    storeController.current?.abort();
+    const controller = new AbortController();
+    storeController.current = controller;
+    setStoreError("");
+    try {
+      const response = await fetch("/api/access-control/stores", { cache: "no-store", signal: controller.signal });
+      const payload = await response.json().catch(() => null) as { items?: unknown } | null;
+      if (!response.ok) throw new Error(errorMessage(payload, "店铺名单读取失败"));
+      if (!Array.isArray(payload?.items)) throw new Error("权限服务返回格式无效");
+      if (!controller.signal.aborted) setStores(payload.items as StoreOption[]);
+    } catch (reason) {
+      if (!controller.signal.aborted) setStoreError(reason instanceof Error ? reason.message : "店铺名单读取失败");
+    }
+  }, [canManage]);
+
   useEffect(() => {
-    const timer = window.setTimeout(() => void load(), 0);
-    return () => { window.clearTimeout(timer); generation.current += 1; requestController.current?.abort(); };
-  }, [load]);
+    const timer = window.setTimeout(() => { void load(); void loadStores(); }, 0);
+    return () => { window.clearTimeout(timer); generation.current += 1; requestController.current?.abort(); storeController.current?.abort(); };
+  }, [load, loadStores]);
 
   const visibleUsers = useMemo(() => {
     const needle = query.trim().toLowerCase();
@@ -132,7 +154,8 @@ export default function AccessControlManagement({ canManage }: { canManage: bool
       await action();
       setPrompt(null);
     } catch (reason) {
-      const conflict = reason instanceof SaveError && reason.status === 409 && saved !== null;
+      // Only a newer version is cured by reading again; other refusals keep what was typed.
+      const conflict = reason instanceof SaveError && reason.code === "version_conflict" && saved !== null;
       setPrompt({ kind: "blocked", message: reason instanceof Error ? reason.message : "用户权限保存失败", ...(conflict ? { conflictEmail: email } : {}) });
     } finally {
       setSaving(false);
@@ -199,6 +222,11 @@ export default function AccessControlManagement({ canManage }: { canManage: bool
     <div className="access-control-layout" role="tabpanel" aria-labelledby={`access-tab-${pane}`}>
       {(error || notice) && <section className={`inventory-feedback ${error ? "inventory-feedback-error" : "inventory-feedback-success"}`} role={error ? "alert" : "status"}>
         <span>{error ? "!" : "✓"}</span><div><strong>{error ? "处理失败" : "已完成"}</strong><p>{error || notice}</p></div>
+        {error && state === "error" && <button type="button" className="secondary-button" onClick={() => void load()}>重试</button>}
+      </section>}
+      {storeError && <section className="inventory-feedback inventory-feedback-error" role="alert">
+        <span>!</span><div><strong>店铺名单读取失败</strong><p>{storeError}。账号照常可看可改，暂时不能按店名选店。</p></div>
+        <button type="button" className="secondary-button" onClick={() => void loadStores()}>重试</button>
       </section>}
 
       {pane === "users" && <>
@@ -228,6 +256,7 @@ export default function AccessControlManagement({ canManage }: { canManage: bool
             </div>
           </article>
           <AccessUserForm form={form} saved={saved} roles={roles} stores={stores} saving={saving} onChange={setForm} onSave={submit}
+            storesFailed={Boolean(storeError)} onRetryStores={() => void loadStores()}
             onUnbind={() => setPrompt({ kind: "unbind" })}
             onGenerateEmail={() => setForm((value) => ({ ...value, email: newStaffEmail(new Set(users.map((user) => user.email)), (length) => crypto.getRandomValues(new Uint8Array(length))) }))} />
         </section>
@@ -241,7 +270,7 @@ export default function AccessControlManagement({ canManage }: { canManage: bool
         </table>
       </section>}
 
-      {pane === "audit" && <AuditPane key={auditVersion} accounts={users} roleName={roleName} storeName={storeName} />}
+      {pane === "audit" && <AuditPane key={auditVersion} accounts={users} roleName={roleName} storeName={storeName} onRefresh={() => void load()} />}
     </div>
 
     {prompt?.kind === "blocked" && <Dialog open onClose={() => setPrompt(null)} dialogId="access-blocked-dialog" ariaLabel="还不能保存" className="perm-dialog">

@@ -13,10 +13,12 @@ function formatTime(value: string) {
   }).format(date);
 }
 
-export default function AuditPane({ accounts, roleName, storeName }: {
+export default function AuditPane({ accounts, roleName, storeName, onRefresh }: {
   accounts: Array<{ email: string; displayName: string }>;
   roleName: (code: string) => string;
   storeName: (storeKey: string) => string;
+  /** The accounts are read again together with the audits, as the earlier page did. */
+  onRefresh: () => void;
 }) {
   const [target, setTarget] = useState("");
   const [reload, setReload] = useState(0);
@@ -50,7 +52,7 @@ export default function AuditPane({ accounts, roleName, storeName }: {
             <option value="">全部账号</option>
             {accounts.map((account) => <option key={account.email} value={account.email}>{account.displayName}</option>)}
           </select>
-          <button type="button" className="secondary-button" disabled={loading} onClick={() => setReload((value) => value + 1)}>刷新</button>
+          <button type="button" className="secondary-button" disabled={loading} onClick={() => { setReload((value) => value + 1); onRefresh(); }}>刷新</button>
         </div>
       </div>
       <div className="access-control-audit-list">

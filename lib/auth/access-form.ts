@@ -38,7 +38,10 @@ export type AccessForm = {
   cost: boolean;
   reason: string;
   expectedVersion?: number;
+  savedLists?: Record<ListKey, string[]>;
 };
+
+type ListKey = "platforms" | "channels" | "warehouses";
 
 // A new account starts with stores only and none chosen: saved as it is, it sees nothing.
 export const EMPTY_FORM: AccessForm = {
@@ -68,6 +71,12 @@ export function listValue(value: string): string[] {
   return [...new Set(value.split(/[，,\n]/).map((item) => item.trim()).filter(Boolean))];
 }
 
+/** A saved name may itself contain a comma or a line break, so untouched text is not split again. */
+export function formList(form: AccessForm, key: ListKey): string[] {
+  const saved = form.savedLists?.[key];
+  return saved && form[key] === saved.join("，") ? saved : listValue(form[key]);
+}
+
 export function boundStores(user: AccessUser | null): string[] {
   return user?.scope?.stores ?? [];
 }
@@ -92,6 +101,7 @@ export function formFromUser(user: AccessUser): AccessForm {
     cost: user.canViewCost === true,
     reason: "",
     expectedVersion: user.version,
+    savedLists: { platforms: [...(scope?.platforms ?? [])], channels: [...(scope?.channels ?? [])], warehouses: [...(scope?.warehouses ?? [])] },
   };
 }
 
@@ -104,12 +114,13 @@ export function chooseJob(form: AccessForm, job: string): AccessForm {
   const preset = JOB_PRESETS[job];
   if (!preset) return { ...form, job };
   const hasStore = form.stores.length > 0;
-  return { ...form, job, pages: hasStore ? [...preset.pages] : form.pages, cost: preset.cost && hasStore };
+  return { ...form, job, pages: hasStore ? [...preset.pages] : form.pages, cost: preset.cost };
 }
 
 export function toggleStore(form: AccessForm, storeKey: string, checked: boolean): AccessForm {
   const stores = checked ? [...form.stores, storeKey] : form.stores.filter((key) => key !== storeKey);
-  if (!stores.length) return { ...form, stores, cost: false };
+  // Swapping stores passes through "none ticked"; the cost choice survives it.
+  if (!stores.length) return { ...form, stores };
   const preset = !form.pages.length ? JOB_PRESETS[form.job] : undefined;
   return preset ? { ...form, stores, pages: [...preset.pages], cost: preset.cost } : { ...form, stores };
 }
@@ -134,7 +145,7 @@ export function buildSubmission(form: AccessForm, saved: AccessUser | null): Sub
   const withStores = store && form.stores.length > 0;
   const scope = form.mode === "all" ? null
     : form.mode === "scope"
-      ? { warehouses: listValue(form.warehouses), channels: listValue(form.channels), platforms: listValue(form.platforms) }
+      ? { warehouses: formList(form, "warehouses"), channels: formList(form, "channels"), platforms: formList(form, "platforms") }
       : { ...emptyScope(), ...(withStores ? { stores: [...form.stores] } : {}) };
   return {
     payload: {
@@ -173,11 +184,8 @@ type NameOf = (storeKey: string) => string;
 export function dataText(form: AccessForm, storeName: NameOf): string {
   if (form.mode === "all") return "全部数据";
   if (form.mode === "scope") {
-    const parts = [
-      listValue(form.platforms).length ? `平台 ${listValue(form.platforms).join("、")}` : "",
-      listValue(form.channels).length ? `渠道 ${listValue(form.channels).join("、")}` : "",
-      listValue(form.warehouses).length ? `仓库 ${listValue(form.warehouses).join("、")}` : "",
-    ].filter(Boolean);
+    const parts = ([["平台", "platforms"], ["渠道", "channels"], ["仓库", "warehouses"]] as const)
+      .map(([label, key]) => formList(form, key).length ? `${label} ${formList(form, key).join("、")}` : "").filter(Boolean);
     return parts.length ? `只看${parts.join("、")}` : "什么都看不到";
   }
   return form.stores.length ? `只看 ${form.stores.map(storeName).join("、")}` : "还没分配店铺";

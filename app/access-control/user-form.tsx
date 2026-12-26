@@ -12,7 +12,8 @@ export type StoreOption = { storeKey: string; platform: string; name: string; en
 export function storeNamer(stores: StoreOption[]) {
   return (storeKey: string) => {
     const store = stores.find((item) => item.storeKey === storeKey);
-    if (!store) return `${storeKey}（名单里没有）`;
+    // With no list at all there is nothing to compare against.
+    if (!store) return stores.length ? `${storeKey}（名单里没有）` : storeKey;
     return store.enabled ? store.name : `${store.name}（已停用）`;
   };
 }
@@ -25,12 +26,14 @@ const DATA_MODES: ReadonlyArray<{ mode: DataMode; title: string; note: string }>
   { mode: "store", title: "只看指定店铺", note: "只读，其他店和全公司数据都看不到" },
 ];
 
-export default function AccessUserForm({ form, saved, roles, stores, saving, onChange, onSave, onUnbind, onGenerateEmail }: {
+export default function AccessUserForm({ form, saved, roles, stores, saving, storesFailed, onChange, onSave, onUnbind, onGenerateEmail, onRetryStores }: {
   form: AccessForm;
   saved: AccessUser | null;
   roles: Role[];
   stores: StoreOption[];
   saving: boolean;
+  storesFailed: boolean;
+  onRetryStores: () => void;
   onChange: (update: (value: AccessForm) => AccessForm) => void;
   onSave: () => void;
   onUnbind: () => void;
@@ -94,6 +97,7 @@ export default function AccessUserForm({ form, saved, roles, stores, saving, onC
         <p className="hint">某一项留空，表示这一项无权访问。</p>
       </>}
       {store && <div className="perm-block">
+        {storesFailed && <p className="hint">店铺名单没读到。<button type="button" className="secondary-button" onClick={onRetryStores}>重试</button></p>}
         <div className="perm-stores">
           {platforms.map((platform) => <fieldset key={platform}><legend>{platform}</legend>
             {listed.filter((item) => item.platform === platform).map((item) => <label className="perm-pick" key={item.storeKey}>
@@ -125,7 +129,7 @@ export default function AccessUserForm({ form, saved, roles, stores, saving, onC
       <h3>成本和毛利{store && <Later />}</h3>
       {store ? <div className="toggle-row">
         <div><strong>可以看本店成本和毛利</strong><small>{NO_COST_JOBS.includes(form.job) ? `${form.job}不看成本，不能打开。` : "只看本店的。第二批开放品类分析后才有内容。"}</small></div>
-        <button type="button" role="switch" aria-label="可以看本店成本和毛利" aria-checked={form.cost} className={`toggle ${form.cost ? "on" : ""}`} disabled={!canToggleCost(form)} onClick={() => onChange((value) => ({ ...value, cost: !value.cost }))}><i /></button>
+        <button type="button" role="switch" aria-label="可以看本店成本和毛利" aria-checked={form.cost && hasStore} className={`toggle ${form.cost && hasStore ? "on" : ""}`} disabled={!canToggleCost(form)} onClick={() => onChange((value) => ({ ...value, cost: !value.cost }))}><i /></button>
       </div> : <p>{form.mode === "all" ? "能看。" : "随数据范围一起开放，不能单独关。"}单独的成本开关只用于“只看指定店铺”的账号。</p>}
     </div>
 

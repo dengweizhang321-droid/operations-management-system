@@ -78,7 +78,6 @@ test("a bound account cannot be widened or emptied by saving", () => {
     assert.ok("problem" in buildSubmission({ ...chooseMode(formFromUser(saved), mode), reason: "改" }, saved));
   }
   const emptied = toggleStore(formFromUser(saved), STORE_A, false);
-  assert.equal(emptied.cost, false);
   assert.deepEqual(buildSubmission(emptied, saved), { problem: KEEP_ONE_STORE });
   const moved = toggleStore(toggleStore(formFromUser(saved), STORE_B, true), STORE_A, false);
   assert.deepEqual((payload({ ...moved, reason: "换店" }, saved).scope as { stores: string[] }).stores, [STORE_B]);
@@ -153,4 +152,26 @@ test("looking at stores only and going back changes neither role nor range", () 
     }
   }
   assert.match(read("app/access-control/user-form.tsx"), /value=\{store \? "viewer" : form\.role\}/);
+});
+
+test("names containing a comma or a line break are not split unless that field is edited", () => {
+  const scope = { warehouses: ["仓库一\n二号库"], channels: ["切肉机，旗舰店"], platforms: ["京东", "a,b"] };
+  const user = account({ role: "analyst", scope });
+  const form = { ...formFromUser(user), reason: "不改" };
+  assert.deepEqual(payload(form, user).scope, scope);
+  assert.match(resultText(form, names), /渠道 切肉机，旗舰店/);
+  const edited = payload({ ...form, platforms: "天猫，拼多多" }, user).scope;
+  assert.deepEqual(edited, { ...scope, platforms: ["天猫", "拼多多"] });
+});
+
+test("swapping a shop manager's store keeps the cost choice either way round", () => {
+  for (const cost of [true, false]) {
+    const saved = { ...manager(), canViewCost: cost };
+    const removeFirst = toggleStore(toggleStore(formFromUser(saved), STORE_A, false), STORE_B, true);
+    const addFirst = toggleStore(toggleStore(formFromUser(saved), STORE_B, true), STORE_A, false);
+    for (const form of [removeFirst, addFirst]) assert.equal(payload({ ...form, reason: "换店" }, saved).canViewCost, cost);
+  }
+  // A job picked before any store still gets its usual setting once one is ticked.
+  assert.equal(toggleStore(chooseJob(filled({}), "店长"), STORE_A, true).cost, true);
+  assert.match(read("app/access-control/user-form.tsx"), /aria-checked=\{form\.cost && hasStore\}/);
 });
