@@ -23,7 +23,7 @@ from . import replenishment_image as image
 from .dingtalk_group_message import (
     APPROVED_GROUP_NAME, APPROVED_ROBOT_NAME, DingTalkGroupGateway, _deliver_preview, build_group_preview,
 )
-from .dingtalk_sync import load_target, sync_replenishment_plan
+from .dingtalk_sync import DingTalkReplenishmentGateway, load_target, sync_replenishment_plan
 from .errors import InventoryApiError
 from .models import (
     ReplenishmentApproval,
@@ -33,8 +33,8 @@ from .models import (
     ReplenishmentSubmission,
 )
 from .plan_evidence import record_event
-from .plans import plan_payload
-from .replenishment_submit import MAX_ROWS, DingTalkDirectory, group_rows, names
+from .plans import import_plans, plan_payload
+from .replenishment_submit import MAX_ROWS, DingTalkDirectory, check_rows, group_rows, names
 from .replenishment_table import ApprovalTable, FlowRejected, RowChanged, switches
 from .revisions import bump_revision
 from .write_requests import lock_active_authority
@@ -92,8 +92,130 @@ def content_digest(rows: list[dict]) -> str:
     """认“同样的内容又下了一次指令”。"""
     keys = ("productCode", "warehouse", "plannedQuantity", "supplier", "buyer", "operatorName",
             "department", "planType", "orderDate", "requiresInspection")
-    canonical = sorted(json.dumps([row.get(key) for key in keys], ensure_ascii=False) for row in rows)
+    # 日期可能是 date，也可能已经是字符串，两种写法摘要要一样。
+    canonical = sorted(json.dumps([row.get(key) for key in keys], ensure_ascii=False, default=str) for row in rows)
     return hashlib.sha256("\n".join(canonical).encode("utf-8")).hexdigest()
+
+
+def _system_operators(groups, system_launch, confirmer_user_id, bound_user_id=None, resolve=None) -> set[str]:
+    """哪些“对应运营”的那张由系统发起：开关开着、运营是绑定账号本人、确认的也是这个人。"""
+    if not system_launch or not confirmer_user_id:
+        return set()
+    bound_user_id = bound_user_id or load_target().profile.split(":", 1)[1]
+    if confirmer_user_id != bound_user_id:
+        return set()
+    resolve = resolve or DingTalkDirectory().user
+    return {
+        group.operator for group in groups
+        if len(names(group.operator)) == 1 and resolve(group.operator) == bound_user_id
+    }
+
+
+def approval_table() -> ApprovalTable:
+    return ApprovalTable(DingTalkReplenishmentGateway())
+
+
+def _require_enabled() -> None:
+    if not switches()["enabled"]:
+        raise InventoryApiError("备货自动提交审批还没有开启", code="conflict", status=409)
+
+
+def _duplicate(digest: str, source_key: str = "") -> str:
+    """同样的内容是不是已经提交过。那批计划全取消了就不算。"""
+    earlier = ReplenishmentSubmission.objects.filter(content_sha256=digest).exclude(status="cancelled")
+    for previous in earlier.exclude(source_key=source_key).order_by("-created_at")[:20]:
+        approvals = approvals_of(previous.id)
+        plan_ids = [item.plan_id for approval in approvals for item in items_of(approval)]
+        if not ReplenishmentPlanItem.objects.filter(id__in=plan_ids).exclude(status="cancelled").exists():
+            continue
+        when = previous.created_at.astimezone(SHANGHAI).strftime("%m-%d %H:%M")
+        numbers = "、".join(main_no(approval) for approval in approvals if main_no(approval))
+        return f"同样的内容 {when} " + (f"已经随 {numbers} 提交过" if numbers else "已经提交过")
+    return ""
+
+
+def examine(payloads: list[dict], *, confirmer_user_id: str = "", source_key: str = "") -> dict[str, object]:
+    """提交前把会发生什么、为什么不能提交一次说清。只读：不建计划，不写钉钉。"""
+    _require_enabled()
+    table = approval_table()
+    table.verify_schema()
+    directory = DingTalkDirectory(table.gateway)
+    rows = [{**payload, "id": str(index)} for index, payload in enumerate(payloads)]
+    problems = check_rows(rows, directory)
+    digest = content_digest(rows)
+    if not problems and (repeated := _duplicate(digest, source_key)):
+        problems = [repeated]
+    groups = group_rows(rows) if rows else []
+    system_operators = (
+        set() if problems else _system_operators(
+            groups, switches()["systemLaunch"], confirmer_user_id, resolve=directory.user))
+    return {
+        "ok": not problems,
+        "problems": problems,
+        "contentSha256": digest,
+        "totalQuantity": sum(int(row["plannedQuantity"]) for row in rows),
+        "rows": [
+            {key: row[key] for key in (
+                "productCode", "productName", "supplier", "warehouse", "buyer", "operatorName", "plannedQuantity")}
+            for row in rows
+        ],
+        "approvals": [
+            {
+                "buyer": group.buyer, "operator": group.operator, "warehouse": group.warehouse,
+                "supplier": group.supplier, "department": group.department,
+                "requiresInspection": group.requires_inspection, "count": len(group.rows),
+                "quantity": sum(int(row["plannedQuantity"]) for row in group.rows),
+                "mode": "system" if group.operator in system_operators else "click",
+                "mainProductCode": group.rows[0]["productCode"],
+            }
+            for group in groups
+        ],
+        "group": {
+            "name": APPROVED_GROUP_NAME, "robot": APPROVED_ROBOT_NAME,
+            "mentions": list(dict.fromkeys(name for row in rows for name in names(row.get("buyer")))),
+        },
+    }
+
+
+def submit(
+    payloads: list[dict], *, source_key: str, actor_email: str, content_sha256: str, source_batch_id: str,
+    confirmer_name: str = "", confirmer_user_id: str = "",
+) -> dict[str, object]:
+    """确认之后：建计划并登记这次备货，一起成功或一起不建。同一个来源只建一次。"""
+    _require_enabled()
+    existing = ReplenishmentSubmission.objects.filter(source_key=source_key).first()
+    if existing is not None:
+        return _submitted(existing)
+    facts = examine(payloads, confirmer_user_id=confirmer_user_id, source_key=source_key)
+    if facts["contentSha256"] != content_sha256:
+        raise InventoryApiError("内容变了，没有建计划，请重新下指令", code="conflict", status=409)
+    if facts["problems"]:
+        raise InventoryApiError("不能提交：" + "；".join(facts["problems"]), code="conflict", status=409)
+    operators = {item["operator"] for item in facts["approvals"] if item["mode"] == "system"}
+    with _write():  # 写入串行：同时确认两次，第二次在这里看到第一次建好的
+        existing = ReplenishmentSubmission.objects.filter(source_key=source_key).first()
+        if existing is None:
+            if repeated := _duplicate(content_sha256, source_key):
+                raise InventoryApiError(repeated, code="conflict", status=409)
+            plans = import_plans(payloads, actor_email, content_sha256, source_batch_id)
+            bound = load_target().profile.split(":", 1)[1] if operators else ""
+            existing = create_submission(
+                source_key, actor_email, [plan.id for plan in plans], confirmer_name=confirmer_name,
+                confirmer_user_id=confirmer_user_id, system_launch=bool(operators), bound_user_id=bound or None,
+                # 钉钉上查过的结果直接用，事务里不再发请求。
+                operator_user_id=lambda name: bound if name in operators else "")
+    return _submitted(existing)
+
+
+def _submitted(submission) -> dict[str, object]:
+    approvals = approvals_of(submission.id)
+    items = [items_of(approval) for approval in approvals]
+    plan_ids = [item.plan_id for group in items for item in group]
+    return {
+        "ok": True, "submissionId": submission.id, "planIds": plan_ids, "importedCount": len(plan_ids),
+        "approvals": [{"sequence": approval.sequence, "mode": approval.mode, "count": len(group)}
+                      for approval, group in zip(approvals, items)],
+    }
 
 
 def create_submission(
@@ -126,15 +248,8 @@ def create_submission(
     groups = group_rows(rows)
 
     system_launch = switches()["systemLaunch"] if system_launch is None else system_launch
-    system_operators: set[str] = set()
-    if system_launch and confirmer_user_id:
-        bound_user_id = bound_user_id or load_target().profile.split(":", 1)[1]
-        if confirmer_user_id == bound_user_id:
-            resolve = operator_user_id or DingTalkDirectory().user
-            system_operators = {
-                group.operator for group in groups
-                if len(names(group.operator)) == 1 and resolve(group.operator) == bound_user_id
-            }
+    system_operators = _system_operators(
+        groups, system_launch, confirmer_user_id, bound_user_id, operator_user_id)
 
     try:
         with _write():
@@ -264,9 +379,7 @@ class Engine:
     @property
     def table(self) -> ApprovalTable:
         if self._table is None:
-            from .dingtalk_sync import DingTalkReplenishmentGateway
-
-            self._table = ApprovalTable(DingTalkReplenishmentGateway())
+            self._table = approval_table()
         return self._table
 
     @property

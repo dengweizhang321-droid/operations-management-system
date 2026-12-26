@@ -552,6 +552,97 @@ def replenishment(request: HttpRequest) -> JsonResponse:
         return _error(error, "备货计划处理失败")
 
 
+def _unique_import_rows(raw_rows: list) -> list[dict[str, object]]:
+    rows = [_replenishment_import_row(value, index + 2) for index, value in enumerate(raw_rows)]
+    seen: set[str] = set()
+    for index, row in enumerate(rows, start=2):
+        key = f"{row['warehouse']}\x1f{row['productCode']}"
+        if key in seen:
+            raise InventoryApiError(f"第{index}行与前面行重复：同一货品编码和入库库房只能出现一次")
+        seen.add(key)
+    return rows
+
+
+def _import_payloads(
+    principal: Principal, rows: list[dict[str, object]], acknowledge_stale: bool, reason: str
+) -> tuple[dict[str, object], list[dict[str, object]]]:
+    """按最新库存快照补齐每一行。返回（快照来源, 可以直接建计划的数据）。"""
+    sources = replenishment_plan_sources(principal)
+    if not sources["latestBatchId"]:
+        raise InventoryApiError("当前没有可用于创建备货计划的库存快照", code="conflict", status=409)
+    if sources["inventoryStale"] and not acknowledge_stale:
+        raise InventoryApiError(
+            f"库存快照已过期（快照日期 {sources.get('inventoryAsOf') or '未知'}），请先同步或明确确认继续",
+            code="conflict", status=409)
+    by_key = sources["itemsByKey"]
+    if not isinstance(by_key, dict):
+        raise InventoryApiError("当前库存快照无法生成备货计划", code="service_unavailable", status=503)
+    payloads: list[dict[str, object]] = []
+    for index, row in enumerate(rows, start=2):
+        key = f"{row['warehouse']}\x1f{row['productCode']}"
+        item = by_key.get(key)
+        if not isinstance(item, dict):
+            raise InventoryApiError(
+                f"第{index}行在最新库存快照中未找到该货品编码与入库库房",
+                code="not_found",
+                status=404,
+            )
+        coverage = row["expectedConsumptionDays"] if row["expectedConsumptionDays"] is not None else item.get("coverageDays")
+        payloads.append({
+            "sourceBatchId": sources["latestBatchId"],
+            "productCode": item["productCode"],
+            "productName": item["productName"],
+            "brand": item["brand"],
+            "category": item["category"],
+            "supplier": item["supplier"],
+            "warehouse": item["warehouse"],
+            "buyer": row["buyer"],
+            "operatorName": row["operatorName"],
+            "department": row["department"],
+            "planType": row["planType"],
+            "orderDate": row["orderDate"],
+            "expectedArrivalDate": row["expectedArrivalDate"],
+            "requiresInspection": row["requiresInspection"],
+            "currentStockQuantity": item["availableQuantity"],
+            "sales30dQuantity": item.get("productSales30d"),
+            "suggestedQuantity": item.get("suggestedQuantity") or 0,
+            "plannedQuantity": row["plannedQuantity"],
+            "coverageDays": coverage,
+            "reason": f"{reason}；{item['reason']}",
+            "notes": row["notes"],
+            "status": row["status"],
+        })
+    return sources, payloads
+
+
+def _submission_request(principal: Principal, body: dict) -> dict[str, object]:
+    """提交审批的预览和确认。行的格式和导入接口一样。"""
+    action = body.get("action")
+    common = {"action", "rows", "acknowledgeStale", "confirmerUserId"}
+    extra = {"sourceKey", "contentSha256", "confirmerName"} if action == "submit" else set()
+    if set(body) != common | extra:
+        raise InventoryApiError("备货提交请求无效")
+    raw_rows = body["rows"]
+    if not isinstance(raw_rows, list) or not 1 <= len(raw_rows) <= 20:
+        raise InventoryApiError("一次提交 1 到 20 条备货计划")
+    if not isinstance(body["acknowledgeStale"], bool):
+        raise InventoryApiError("acknowledgeStale 必须是布尔值")
+    confirmer = _body_text(body, "confirmerUserId", "确认人", 128)
+    sources, payloads = _import_payloads(
+        principal, _unique_import_rows(raw_rows), body["acknowledgeStale"], "钉钉下单提交审批")
+    if action == "preview":
+        return {**replenishment_run.examine(payloads, confirmer_user_id=confirmer),
+                "inventoryAsOf": sources["inventoryAsOf"]}
+    source_key = _body_text(body, "sourceKey", "来源标识", 128)
+    digest = body["contentSha256"]
+    if not source_key or not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest):
+        raise InventoryApiError("备货提交请求无效")
+    return replenishment_run.submit(
+        payloads, source_key=source_key, actor_email=principal.email.strip().lower(), content_sha256=digest,
+        source_batch_id=str(sources["latestBatchId"]), confirmer_user_id=confirmer,
+        confirmer_name=_body_text(body, "confirmerName", "确认人姓名", 200))
+
+
 @require_POST
 def replenishment_import(request: HttpRequest) -> JsonResponse:
     try:
@@ -568,60 +659,10 @@ def replenishment_import(request: HttpRequest) -> JsonResponse:
         file_sha256 = body.get("fileSha256")
         if not isinstance(file_sha256, str) or not re.fullmatch(r"[a-f0-9]{64}", file_sha256):
             raise InventoryApiError("备货计划导入文件摘要无效")
-        rows = [_replenishment_import_row(value, index + 2) for index, value in enumerate(raw_rows)]
-        seen: set[str] = set()
-        for index, row in enumerate(rows, start=2):
-            key = f"{row['warehouse']}\x1f{row['productCode']}"
-            if key in seen:
-                raise InventoryApiError(f"第{index}行与前面行重复：同一货品编码和入库库房只能出现一次")
-            seen.add(key)
+        rows = _unique_import_rows(raw_rows)
 
         def create() -> tuple[dict[str, object], int]:
-            sources = replenishment_plan_sources(principal)
-            if not sources["latestBatchId"]:
-                raise InventoryApiError("当前没有可用于创建备货计划的库存快照", code="conflict", status=409)
-            if sources["inventoryStale"] and not acknowledge_stale:
-                raise InventoryApiError(
-                    f"库存快照已过期（快照日期 {sources.get('inventoryAsOf') or '未知'}），请先同步或明确确认继续",
-                    code="conflict", status=409)
-            by_key = sources["itemsByKey"]
-            if not isinstance(by_key, dict):
-                raise InventoryApiError("当前库存快照无法生成备货计划", code="service_unavailable", status=503)
-            payloads: list[dict[str, object]] = []
-            for index, row in enumerate(rows, start=2):
-                key = f"{row['warehouse']}\x1f{row['productCode']}"
-                item = by_key.get(key)
-                if not isinstance(item, dict):
-                    raise InventoryApiError(
-                        f"第{index}行在最新库存快照中未找到该货品编码与入库库房",
-                        code="not_found",
-                        status=404,
-                    )
-                coverage = row["expectedConsumptionDays"] if row["expectedConsumptionDays"] is not None else item.get("coverageDays")
-                payloads.append({
-                    "sourceBatchId": sources["latestBatchId"],
-                    "productCode": item["productCode"],
-                    "productName": item["productName"],
-                    "brand": item["brand"],
-                    "category": item["category"],
-                    "supplier": item["supplier"],
-                    "warehouse": item["warehouse"],
-                    "buyer": row["buyer"],
-                    "operatorName": row["operatorName"],
-                    "department": row["department"],
-                    "planType": row["planType"],
-                    "orderDate": row["orderDate"],
-                    "expectedArrivalDate": row["expectedArrivalDate"],
-                    "requiresInspection": row["requiresInspection"],
-                    "currentStockQuantity": item["availableQuantity"],
-                    "sales30dQuantity": item.get("productSales30d"),
-                    "suggestedQuantity": item.get("suggestedQuantity") or 0,
-                    "plannedQuantity": row["plannedQuantity"],
-                    "coverageDays": coverage,
-                    "reason": f"表格导入备货计划；{item['reason']}",
-                    "notes": row["notes"],
-                    "status": row["status"],
-                })
+            sources, payloads = _import_payloads(principal, rows, acknowledge_stale, "表格导入备货计划")
             plans = import_plans(payloads, principal.email, file_sha256, str(sources["latestBatchId"]))
             confirmed_ids = [plan.id for plan in plans if plan.status == "confirmed"]
             return {
@@ -661,10 +702,12 @@ def replenishment_dingtalk(request: HttpRequest) -> JsonResponse:
 
 @require_POST
 def replenishment_submissions(request: HttpRequest) -> JsonResponse:
-    """提交审批的后台执行，只给本机定时进程调用。开关关着时什么都不做。"""
+    """提交审批：预览、确认、后台执行。只给本机 AI 服务和定时进程调用，开关默认关。"""
     try:
-        _principal(request, {"operator", "admin"})
+        principal = _principal(request, {"operator", "admin"})
         body = _body(request)
+        if body.get("action") in {"preview", "submit"}:
+            return _json(_submission_request(principal, body), revision=revision_value())
         if body == {"action": "tick"}:
             return _json(replenishment_run.tick(), revision=revision_value())
         if (body.get("action") == "ack" and set(body) == {"action", "submissionId", "seq"}
