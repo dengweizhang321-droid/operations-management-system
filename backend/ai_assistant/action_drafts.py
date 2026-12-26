@@ -193,6 +193,7 @@ def draft_record(row: AiConfirmedActionDraft) -> dict[str, Any]:
         "riskLevel": row.risk_level,
         "status": row.status,
         "receipt": receipt,
+        "shortfall": action_outcomes.shortfall(receipt) if row.status == "executed" else "",
         "errorMessage": row.error_message,
         "confirmedAt": row.confirmed_at.isoformat() if row.confirmed_at else None,
         "executedAt": row.executed_at.isoformat() if row.executed_at else None,

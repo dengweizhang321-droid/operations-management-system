@@ -784,7 +784,9 @@ class DingTalkLayoutTests(BusinessDraftCase):
         parts = self.paragraphs(self.shortcut(f"确认 {self.draft(INV, body).confirm_code}"))
         text = "\n".join(parts)
         self.assertIn("动作类型：库存备货与监控操作", parts)
-        self.assertIn("执行状态：已执行", parts)
+        # One of the two was refused: no line may read as a plain success.
+        self.assertIn("执行状态：部分完成", parts)
+        self.assertIn("没有全部成功", parts[0])
         self.assertIn("已更新 1 条备货计划状态为 已取消", text)
         self.assertIn("不能将已完成状态的备货计划更新为已取消", text)
         for raw in ("inventory_plan_action", "executed", "cancelled", "completed"):

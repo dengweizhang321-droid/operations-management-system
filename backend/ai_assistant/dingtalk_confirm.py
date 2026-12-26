@@ -20,7 +20,7 @@ import re
 from django.db.models import Q
 from django.utils import timezone
 
-from . import business_actions, dingtalk_display, models as m
+from . import action_outcomes, business_actions, dingtalk_display, models as m
 from .pi_models import PiBusinessAudit
 from .policy import AiError
 from .project_models import AiConfirmedActionDraft
@@ -206,8 +206,10 @@ def closed_note(word: str, session, owner_email: str) -> str:
     _, state, row = latest
     verb = "执行" if word == "确认" else "取消"
     if state == "handled":
+        missed = action_outcomes.row_shortfall(row)
+        state = f"部分完成，{missed}" if missed else dingtalk_display.status_name(row.status)
         return (f"⚠️ 这次没有{verb}：上一条「{row.title}」刚才已经确认过了"
-                f"（状态：{dingtalk_display.status_name(row.status)}），不会再处理一次。")
+                f"（状态：{state}），不会再处理一次。")
     if state == "expired":
         return f"⚠️ 这次没有{verb}：上一条「{row.title}」已过期，没有执行。需要的话请重新下指令。"
     icon = "⚠️" if word == "确认" else "📌"

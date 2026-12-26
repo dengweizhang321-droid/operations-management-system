@@ -3,7 +3,8 @@ from __future__ import annotations
 
 from datetime import timedelta
 import json
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 from django.test import TestCase, override_settings
 from django.utils import timezone
@@ -250,3 +251,43 @@ class FullAutoOutcomeTests(TestCase):
             result = self.run_tool(self.operation(), acknowledgeStale=True)
         row = AiConfirmedActionDraft.objects.get(id=result["draftId"])
         self.assertEqual(row.summary.splitlines()[0], "⚠️ 库存数据是 2026-12-01 的，已过期；确认后仍按这份数据建单。")
+
+    def image_run(self, job_status, error_code=""):
+        backend = MagicMock()
+        backend.AiSpaceTemplates.objects.filter.return_value.order_by.return_value.first.return_value = \
+            SimpleNamespace(id="tpl", size="1024x1024")
+        backend.AiSpaceModelProfiles.objects.filter.return_value.order_by.return_value = [SimpleNamespace(id="prof")]
+        backend.AiSpaceAssets.objects.filter.return_value.first.return_value = None
+        backend.AiSpaceJobItems.objects.filter.return_value.first.return_value = SimpleNamespace(
+            status=job_status, error_code=error_code, error_message="模型拒绝了请求")
+        space = MagicMock()
+        space.image_admissions.return_value = [{"scene": "product_main", "size": "1024x1024"}]
+        space.create.return_value = {"item": {"id": "job-1"}}
+        # The one worker step may run somebody else's job and report success.
+        space.tick.return_value = {"status": "succeeded"}
+        with patch.object(system_actions, "m", backend), patch.object(system_actions, "space", space):
+            return system_actions.run_space_image_generation({"productName": "直饮机"}, self.admin)
+
+    def test_an_image_that_was_not_made_is_not_a_success(self):
+        for job_status, code, unknown in (("failed", "provider_rejected", False), ("failed", "dispatch_unknown", True)):
+            with self.subTest(code=code):
+                with self.assertRaises(AiError) as raised:
+                    self.image_run(job_status, code)
+            self.assertEqual(action_outcomes.is_unknown(raised.exception), unknown)
+        waiting = self.image_run("queued")
+        self.assertFalse(waiting["ok"])
+        self.assertIn("还没有结果", action_outcomes.shortfall({"result": waiting}))
+
+    def test_shortfall_names_what_was_left_undone(self):
+        for result, word in (
+            ({"ok": False, "failures": [{"planId": "p", "outcome": "failed"}]}, "1 条"),
+            ({"committedCount": 2, "dingtalkSync": [{"ok": True}, {"ok": False}]}, "钉钉表同步失败 1 条"),
+            ({"importedCount": 1, "groupNotification": {"ok": False, "status": "uncertain"}}, "群通知结果不确定"),
+            ({"ok": True, "targetGroupName": "备货群", "result": {"ok": False}}, "群通知没有发出"),
+            ({"ok": False}, "没有成功"),
+        ):
+            with self.subTest(result=result):
+                self.assertIn(word, action_outcomes.shortfall({"result": result}))
+        for receipt in ({"result": {"ok": True, "failures": []}}, {"result": {"planId": "p"}}, {}, None):
+            self.assertEqual(action_outcomes.shortfall(receipt), "")
+

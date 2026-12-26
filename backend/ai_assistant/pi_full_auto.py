@@ -370,8 +370,10 @@ def run_command(name: str, args: dict[str, Any], operation: PiOperation, princip
                 "title": rec["title"],
                 "summary": rec["summary"],
                 "receipt": rec["receipt"],
+                "complete": not rec["shortfall"],
                 "message": f"本轮已执行过内容相同的动作「{rec['title']}」，这次没有重复写入。"
-                "用户确实要再建一份时，请他在新消息里说明。",
+                + (f"上次没有全部成功：{rec['shortfall']}。" if rec["shortfall"] else "")
+                + "用户确实要再建一份时，请他在新消息里说明。",
             }
         now = timezone.now()
         # A write still running or with an unknown result is never started again, however it
@@ -464,6 +466,9 @@ def run_command(name: str, args: dict[str, Any], operation: PiOperation, princip
         "requestId": request_id,
     }
     receipt_summary = _extract_receipt_summary(action_kind, clean_payload, receipt_with_meta)
+    missed = action_outcomes.shortfall(receipt_with_meta)
+    if missed:
+        receipt_summary["shortfall"] = missed
     elapsed_ms = int((timezone.now() - started).total_seconds() * 1000)
     # The write has happened: record that first, so a failing audit or chat event
     # cannot leave the draft looking unfinished.
@@ -508,8 +513,15 @@ def run_command(name: str, args: dict[str, Any], operation: PiOperation, princip
     except Exception as error:
         logger.error("full_auto_record_failed draft=%s error=%s", draft_id, type(error).__name__)
 
+    message = (
+        f"已按当前会话【全程自动授权】处理「{title}」，但没有全部成功：{missed}。"
+        "请如实告诉用户哪些没有成功；不要自行重试，先核对。"
+        if missed else
+        f"已按当前会话【全程自动授权】直接落库执行成功：「{title}」。请向用户准确汇报回执中的单号、数量及链接。"
+    )
     return {
         "ok": True,
+        "complete": not missed,
         "mode": "full_auto",
         "autoExecuted": True,
         "replayed": False,
@@ -519,5 +531,5 @@ def run_command(name: str, args: dict[str, Any], operation: PiOperation, princip
         "summary": summary,
         "objectUrl": receipt_summary.get("objectUrl", ""),
         "receipt": receipt_with_meta,
-        "message": f"已按当前会话【全程自动授权】直接落库执行成功：「{title}」。请向用户准确汇报回执中的单号、数量及链接。",
+        "message": message,
     }

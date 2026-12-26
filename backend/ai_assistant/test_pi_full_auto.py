@@ -178,6 +178,22 @@ class PiFullAutoAuthorizationTests(TestCase):
             self.assertEqual(dispatch.call_count, 2)
             self.assertFalse(again["replayed"])
 
+    def test_a_partly_failed_batch_is_not_reported_as_success(self):
+        session, _ = self._create_codex_session(self.admin, tag="partial", executionAuthorization="full_auto")
+        operation = self._full_auto_operation(session, 4)
+        result = {"ok": False, "updatedCount": 1, "failures": [{"planId": "p2", "outcome": "failed", "error": "状态不符"}]}
+        receipt = ({"channel": "inventory_writer_hmac", "result": result}, None)
+        args = {"subAction": "update_plan_status", "title": "改状态", "planIds": ["p1", "p2"], "status": "cancelled"}
+        with mock.patch("ai_assistant.action_drafts.dispatch_action_payload", return_value=receipt):
+            first = pi_full_auto.run_command("execute_inventory_plan_action", args, operation, self.admin, "req-p1")
+            again = pi_full_auto.run_command("execute_inventory_plan_action", args, operation, self.admin, "req-p2")
+        for reply in (first, again):
+            self.assertFalse(reply["complete"])
+            self.assertIn("没有全部成功", reply["message"])
+            self.assertNotIn("执行成功", reply["message"])
+        event = PiEvent.objects.get(session=session, event_type="auto_action_executed")
+        self.assertIn("1 条", json.loads(event.data_json)["receiptSummary"]["shortfall"])
+
     def test_todos_that_differ_in_title_are_both_written(self):
         session, _ = self._create_codex_session(self.admin, tag="todo", executionAuthorization="full_auto")
         operation = self._full_auto_operation(session, 3)

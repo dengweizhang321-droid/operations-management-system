@@ -427,10 +427,16 @@ def _handle_confirm_shortcut(
                 if deliveries
                 else ""
             )
+            missed = item.get("shortfall") or ""
+            headline = (
+                f"⚠️ 已确认【{item['title']}】（确认码 {code}）{status_note}，但没有全部成功：{missed}。"
+                if missed else f"已确认并执行【{item['title']}】（确认码 {code}）{status_note}。"
+            )
+            state = "部分完成" if missed else dingtalk_display.status_name(item['status'])
             reply = (
-                f"已确认并执行【{item['title']}】（确认码 {code}）{status_note}。\n"
+                f"{headline}\n"
                 f"动作类型：{dingtalk_display.kind_name(item['actionKind'])}\n"
-                f"执行状态：{dingtalk_display.status_name(item['status'])}\n"
+                f"执行状态：{state}\n"
                 f"确认人：{principal.email}。{attach_note}"
             )
             summary = action_outcomes.result_summary(item.get("receipt"))

@@ -314,6 +314,41 @@ def _group_text(group: dict[str, Any]) -> str:
     return f"群通知（{name}）：{state}"
 
 
+def shortfall(receipt: object) -> str:
+    """What an accepted run left undone, or "": a receipt stored as executed does not say it all worked."""
+    result = receipt.get("result") if isinstance(receipt, dict) else None
+    if not isinstance(result, dict):
+        return ""
+
+    def missed_rows(key: str) -> int:
+        return len([item for item in result.get(key) or [] if isinstance(item, dict) and item.get("ok") is not True])
+
+    missed: list[str] = []
+    if result.get("failures") and missed_rows("failures"):
+        missed.append(f"{missed_rows('failures')} 条失败或结果不确定")
+    if result.get("dingtalkSync") and missed_rows("dingtalkSync"):
+        missed.append(f"钉钉表同步失败 {missed_rows('dingtalkSync')} 条")
+    group = result.get("groupNotification")
+    if not isinstance(group, dict) and result.get("targetGroupName"):
+        group = result.get("result")
+    if isinstance(group, dict) and group.get("ok") is False:
+        missed.append("群通知结果不确定" if group.get("status") == "uncertain" else "群通知没有发出")
+    if result.get("pending"):
+        missed.append("图片还在排队或生成中，现在还没有结果")
+    if not missed and result.get("ok") is False:
+        missed.append("写入方报告没有成功")
+    return "；".join(missed)
+
+
+def row_shortfall(row) -> str:
+    if row.status != "executed":
+        return ""
+    try:
+        return shortfall(json.loads(row.receipt_json or "{}"))
+    except ValueError:
+        return ""
+
+
 def result_summary(receipt: object) -> str:
     """A short Chinese account of a stored receipt for the chat reply."""
     if not isinstance(receipt, dict):
