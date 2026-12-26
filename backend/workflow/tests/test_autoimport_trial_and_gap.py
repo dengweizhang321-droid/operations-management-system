@@ -415,7 +415,7 @@ class DailyGapReconcileTests(TestCase):
                 scope_key="s1",
                 status="completed",
                 row_count=10,
-                snapshot_date="2026-12-22",
+                snapshot_date="2026-12-23",
                 created_at="2026-12-23T02:00:00Z",
                 completed_at="2026-12-23T02:01:00Z",
             )
@@ -863,7 +863,7 @@ class SplitRoleCrossDomainHttpReaderTests(TestCase):
             if "/api/inventory/jd-logistics" in url:
                 return _FakeResp({
                     "success": True,
-                    "data": {"items": [{"status": "completed", "rangeStart": "2026-12-22", "rangeEnd": "2026-12-22"}]},
+                    "data": {"items": [{"status": "completed", "rangeStart": "2026-11-23", "rangeEnd": "2026-12-23"}]},
                 })
             if url.endswith("/api/netshop/consumers/query"):
                 req_body = json.loads(req.data.decode("utf-8"))
@@ -909,7 +909,7 @@ class SplitRoleCrossDomainHttpReaderTests(TestCase):
                 if ds == "rows_netshop_import_batches":
                     srcs = next((f["value"] for f in q["filters"] if f["field"] == "source"), [])
                     if "jd_product_master" in srcs:
-                        return _FakeResp({"rows": [{"id": "nb-pm", "snapshot_date": "2026-12-22"}], "hasMore": False, "nextCursor": None})
+                        return _FakeResp({"rows": [{"id": "nb-pm", "snapshot_date": "2026-12-23"}], "hasMore": False, "nextCursor": None})
                     return _FakeResp({"rows": [], "hasMore": False, "nextCursor": None})
                 return _FakeResp({"rows": [], "hasMore": False, "nextCursor": None})
             raise AssertionError(f"Unexpected URL: {url}")
@@ -1039,8 +1039,9 @@ class SplitRoleCrossDomainHttpReaderTests(TestCase):
                 id=f"jdl-imp-{idx}",
                 department=dept,
                 source_kind=sk,
-                range_start=data_day,
-                range_end=data_day,
+                # Product master is a same-day snapshot; the flow range end is exclusive.
+                range_start=check_day if sk == "self_operated_product_master" else data_day,
+                range_end=check_day if sk in {"self_operated_product_master", "flow"} else data_day,
                 raw_file_hash=f"{idx:064x}",
                 content_hash=f"{idx + 100:064x}",
                 file_name=f"{sk}.xlsx",
@@ -1094,19 +1095,19 @@ class SplitRoleCrossDomainHttpReaderTests(TestCase):
                     seen_ops.append("selfop_batches")
                     return _FakeResp({
                         "success": True,
-                        "data": {"items": [{"status": "imported", "rangeEnd": "2026-12-22"}]},
+                        "data": {"items": [{"status": "imported", "businessDate": "2026-12-22", "collectedAt": now.isoformat()}]},
                     })
                 if "operation=purchase_orders" in url or "operation=reconciliation" in url:
                     seen_ops.append("po_or_recon")
                     return _FakeResp({
                         "success": True,
-                        "data": {"snapshot": {"rangeEnd": "2026-12-22"}},
+                        "data": {"snapshot": {"rangeEnd": "2026-12-22", "collectedAt": now.isoformat()}},
                     })
                 if "/api/inventory/jd-logistics" in url:
                     seen_ops.append("jd_logistics")
                     return _FakeResp({
                         "success": True,
-                        "data": {"items": [{"status": "imported", "rangeStart": "2026-12-22", "rangeEnd": "2026-12-22"}]},
+                        "data": {"items": [{"status": "imported", "rangeStart": "2026-12-22", "rangeEnd": "2026-12-23"}]},
                     })
                 raise AssertionError(f"Unexpected URL: {url}")
 
@@ -1122,3 +1123,354 @@ class SplitRoleCrossDomainHttpReaderTests(TestCase):
                 self.assertEqual(http_res["counts"]["ok"], 5)
                 self.assertEqual(http_res["counts"]["missing"], 0)
                 self.assertIn("product_master", seen_ops)
+
+
+class _JsonResp:
+    def __init__(self, payload: dict):
+        self._raw = json.dumps(payload, ensure_ascii=False, default=str).encode("utf-8")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        return False
+
+    def read(self, _limit=None):
+        return self._raw
+
+
+def _filtered(rows: list[dict], filters: list[dict]) -> list[dict]:
+    """Honour the dataset filters, so a missing date bound shows up in the HTTP tests."""
+    ops = {
+        "eq": lambda a, b: a == b,
+        "in": lambda a, b: a in b,
+        "gte": lambda a, b: a >= b,
+        "lte": lambda a, b: a <= b,
+        "lt": lambda a, b: a < b,
+    }
+    return [r for r in rows if all(ops[f["op"]](r.get(f["field"]) or "", f["value"]) for f in filters)]
+
+
+@contextmanager
+def _split_role(*, datasets=None, items=None, runs=None, modules=None, hasEndDaySales=False):
+    def _urlopen(req, timeout=15):
+        url = req.full_url
+        if url.endswith("/api/ai/dataset-records"):
+            body = json.loads(req.data.decode("utf-8"))
+            rows = _filtered((datasets or {}).get(body["dataset"], []), body["query"]["filters"])
+            return _JsonResp({"rows": rows, "hasMore": False})
+        if url.endswith("/api/sales/consumers/query"):
+            return _JsonResp({"data": {"hasEndDaySales": hasEndDaySales}})
+        if "/module-results" in url:
+            return _JsonResp({"items": modules or []})
+        if "/attempts" in url:
+            return _JsonResp({"items": []})
+        if "/api/workflow/automation-runs" in url:
+            return _JsonResp({"items": runs or []})
+        if "/api/inventory/" in url:
+            if "operation=batches" in url:
+                return _JsonResp({"data": {"items": items or []}})
+            return _JsonResp({"data": {"snapshot": items[0] if items else None}})
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    with override_settings(DJANGO_PROCESS_ROLE="workflow_writer"), patch.dict(
+        os.environ, {"TERUISI_DJANGO_INTERNAL_SECRET": TEST_SECRET}
+    ), patch("urllib.request.urlopen", side_effect=_urlopen):
+        yield
+
+
+class DailyGapArrivalDateTests(TestCase):
+    """Check day 2026-12-23: yesterday's batch alone must not count as arrived today."""
+
+    CHECK = date(2026, 12, 23)
+    DATA = date(2026, 12, 22)
+    SHOP = "志高商用设备旗舰店"
+
+    def tearDown(self):
+        NetshopImportBatch.objects.all().delete()
+        _bump_netshop_revision("daily-gap-arrival-teardown")
+        super().tearDown()
+
+    def _arrived(self, chain: str, source: str, account: str = "jd-yiyong-director") -> bool:
+        has_batch, _not_applicable = autoimport_daily_gap._check_source_batch_imported(
+            {"chain": chain, "accountKey": account},
+            source,
+            check_date=self.CHECK,
+            data_day=self.DATA,
+            jd_stores={"jd-yiyong-director": {"shopName": self.SHOP}},
+            tmall_stores={},
+            selfop_accounts={},
+            market_categories={},
+        )
+        return has_batch
+
+    def _netshop_batch(self, key: str, source: str, dataset: str, **fields) -> None:
+        NetshopImportBatch.objects.create(
+            id=key,
+            source=source,
+            dataset=dataset,
+            platform="京东",
+            shop_name=self.SHOP,
+            file_name=f"{key}.xlsx",
+            file_size_bytes=1,
+            file_hash=f"f-{key}",
+            raw_file_hash=f"r-{key}",
+            content_hash=f"c-{key}",
+            scope_key=f"s-{key}",
+            status="completed",
+            **{"created_at": "2026-12-23T02:00:00Z", "completed_at": "2026-12-23T02:00:00Z", **fields},
+        )
+        _bump_netshop_revision(f"arrival:{key}")
+
+    def _logistics_batch(self, key: str, kind: str, start: date, end: date, collected_at: datetime) -> None:
+        from inventory.jd_logistics_models import JdLogisticsBatch, JdLogisticsDepartment
+
+        department, _ = JdLogisticsDepartment.objects.get_or_create(
+            id="selfop_masitu",
+            defaults={"name": "测试供应商", "business_unit_code": "selfop_masitu", "updated_by": "t@example.test"},
+        )
+        digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
+        JdLogisticsBatch.objects.create(
+            id=key,
+            department=department,
+            source_kind=kind,
+            range_start=start,
+            range_end=end,
+            raw_file_hash=digest,
+            content_hash=digest,
+            file_name=f"{key}.xlsx",
+            row_count=1,
+            status="imported",
+            scope_revision=1,
+            origin="manual",
+            identity_evidence={},
+            collected_at=collected_at,
+            source_as_of=start.isoformat(),
+            actor="t@example.test",
+        )
+
+    def test_jd_logistics_ranges_orm_and_http(self):
+        # source: (yesterday's range, today's range); the end date is exclusive.
+        table = {
+            "realtime_inventory": ((date(2026, 12, 22), date(2026, 12, 23)), (date(2026, 12, 23), date(2026, 12, 24))),
+            "shop_products": ((date(2026, 12, 22), date(2026, 12, 23)), (date(2026, 12, 23), date(2026, 12, 24))),
+            "inventory_snapshot": ((date(2026, 12, 21), date(2026, 12, 22)), (date(2026, 12, 22), date(2026, 12, 23))),
+            "flow": ((date(2026, 11, 22), date(2026, 12, 22)), (date(2026, 11, 23), date(2026, 12, 23))),
+        }
+        for source, ranges in table.items():
+            for label, (start, end), expected in zip(("yesterday", "today"), ranges, (False, True)):
+                with self.subTest(source=source, batch=label):
+                    self._logistics_batch(f"{source}-{label}", source, start, end, _beijing(2026, 12, 23, 9, 0))
+                    self.assertEqual(self._arrived("jd_logistics", source), expected)
+                    item = {"status": "duplicate", "rangeStart": start.isoformat(), "rangeEnd": end.isoformat(),
+                            "collectedAt": "2026-12-23T01:00:00+00:00"}
+                    with _split_role(items=[item]):
+                        self.assertEqual(self._arrived("jd_logistics", source), expected)
+
+    def test_supply_chain_orders_and_vc_master_orm_and_http(self):
+        # (source, batch kind, business date, collected day, expected)
+        table = [
+            ("supply_chain_inventory", "self_operated", self.DATA, 22, False),
+            ("supply_chain_inventory", "self_operated", date(2026, 12, 21), 23, False),
+            ("supply_chain_inventory", "self_operated", self.DATA, 23, True),
+            ("purchase_orders", "self_operated_po", self.DATA, 22, False),
+            ("purchase_orders", "self_operated_po", self.DATA, 23, True),
+            ("reconciliation", "self_operated_recon", date(2026, 12, 21), 23, False),
+            ("reconciliation", "self_operated_recon", self.DATA, 23, True),
+            ("vc_product_master", "self_operated_product_master", self.DATA, 22, False),
+            ("vc_product_master", "self_operated_product_master", self.CHECK, 23, True),
+        ]
+        from inventory.jd_logistics_models import JdLogisticsBatch
+
+        for index, (source, kind, business_date, collected_day, expected) in enumerate(table):
+            with self.subTest(source=source, business_date=business_date, collected_day=collected_day):
+                JdLogisticsBatch.objects.all().delete()
+                collected = _beijing(2026, 12, collected_day, 9, 0)
+                self._logistics_batch(f"so-{index}", kind, business_date, business_date, collected)
+                self.assertEqual(self._arrived("jd_self_operated", source), expected)
+                day = business_date.isoformat()
+                item = {"status": "imported", "businessDate": day, "rangeEnd": day, "snapshotDate": day,
+                        "collectedAt": collected.isoformat()}
+                with _split_role(items=[item]):
+                    self.assertEqual(self._arrived("jd_self_operated", source), expected)
+
+    def test_jackyun_inventory_needs_todays_snapshot_orm_and_http(self):
+        from inventory.models import InventoryImportBatch
+
+        completed = _beijing(2026, 12, 23, 9, 0)
+        # A backfill of an old date that finishes today comes first and must not count.
+        for snapshot, expected in ((self.DATA, False), (self.CHECK, True)):
+            for source, dataset in (("inventory", "stock"), ("inventory_age", "age")):
+                with self.subTest(source=source, snapshot=snapshot):
+                    key = f"{dataset}-{snapshot.day}"
+                    InventoryImportBatch.objects.create(
+                        id=key,
+                        dataset=dataset,
+                        source="jackyun",
+                        file_name=f"{key}.xlsx",
+                        file_size_bytes=1,
+                        file_hash=f"f-{key}",
+                        raw_file_hash=f"r-{key}",
+                        content_hash=f"c-{key}",
+                        scope_key=f"s-{key}",
+                        sheet_name="s",
+                        snapshot_date=snapshot,
+                        status="completed",
+                        completed_at=completed,
+                    )
+                    self.assertEqual(self._arrived("jackyun_daily", source), expected)
+                    row = {"id": key, "dataset": dataset, "status": "completed", "snapshot_date": snapshot.isoformat(),
+                           "completed_at": completed.isoformat()}
+                    with _split_role(datasets={"rows_inventory_import_batches": [row]}):
+                        self.assertEqual(self._arrived("jackyun_daily", source), expected)
+
+    def test_netshop_snapshots_and_sku_assets_orm_and_http(self):
+        yesterday = {"snapshot_date": "2026-12-22"}
+        yesterday_done = {"completed_at": "2026-12-22T02:00:00Z", "created_at": "2026-12-22T02:00:00Z"}
+        # (chain, source, batch source, dataset, batch fields, expected)
+        table = [
+            ("jd_products", "product_master", "jd_product_master", "product_master", yesterday, False),
+            ("jd_products", "product_master", "jd_product_master", "product_master",
+             {"snapshot_date": "2026-12-23"}, True),
+            ("jackyun_daily", "shop_goods", "jackyun_shop_goods", "shop_goods_mapping", yesterday, False),
+            ("jackyun_daily", "shop_goods", "jackyun_shop_goods", "shop_goods_mapping",
+             {"snapshot_date": "2026-12-23"}, True),
+            ("jd_products", "sku_assets", "jd_yimei_sku", "yimei_sku", yesterday_done, False),
+            ("jd_products", "sku_assets", "jd_yimei_sku", "yimei_sku", {}, True),
+        ]
+        for index, (chain, source, batch_source, dataset, fields, expected) in enumerate(table):
+            with self.subTest(source=source, fields=fields):
+                NetshopImportBatch.objects.all().delete()
+                self._netshop_batch(f"ns-{index}", batch_source, dataset, **fields)
+                self.assertEqual(self._arrived(chain, source), expected)
+                row = NetshopImportBatch.objects.values(
+                    "id", "source", "dataset", "shop_name", "status", "snapshot_date", "completed_at", "created_at"
+                ).get()
+                with _split_role(datasets={"rows_netshop_import_batches": [row]}):
+                    self.assertEqual(self._arrived(chain, source), expected)
+
+    def test_tmall_master_and_warehouse_need_todays_snapshot(self):
+        for snapshot, expected in (("2026-12-22", False), ("2026-12-23", True)):
+            with self.subTest(snapshot=snapshot):
+                NetshopImportBatch.objects.all().delete()
+                self._netshop_batch(f"tm-{snapshot}", "tmall_product_master", "product_master", snapshot_date=snapshot)
+                self.assertEqual(self._arrived("tmall_daily", "product_master"), expected)
+                item = {"status": "completed", "snapshotDate": snapshot, "collectedAt": "2026-12-23T01:00:00+00:00"}
+                with _split_role(items=[item]):
+                    self.assertEqual(self._arrived("tmall_warehouse", "warehouse_inventory"), expected)
+
+    def test_sales_and_customer_service_ignore_batches_completed_today(self):
+        from customer_service.models import CustomerServiceImportBatch
+
+        SalesImportBatch.objects.create(
+            id="sb-today", source="erp_sales", file_name="s.xlsx", file_size_bytes=1, file_hash="4" * 64,
+            sheet_name="s", status="completed", created_at="2026-12-23T01:00:00Z", completed_at="2026-12-23T01:00:00Z",
+        )
+        CustomerServiceImportBatch.objects.create(
+            id="cs-today", shop_name=self.SHOP, session_file_name="a", chat_file_name="b", raw_file_hash="r",
+            import_hash="i", content_hash="c", identity_set_hash="s", scope_key="k", status="completed",
+            completed_at=_beijing(2026, 12, 23, 9, 0),
+        )
+        self.assertFalse(self._arrived("jackyun_daily", "sales"))
+        self.assertFalse(self._arrived("jd_customer_service", "rolling_window"))
+        batches = {"rows_sales_import_batches": [{"id": "sb-today", "status": "completed",
+                                                  "completed_at": "2026-12-23T01:00:00Z"}]}
+        with _split_role(datasets=batches):
+            self.assertFalse(self._arrived("jackyun_daily", "sales"))
+        with _split_role(hasEndDaySales=True):
+            self.assertTrue(self._arrived("jackyun_daily", "sales"))
+        # Conversations of the check day itself are not yesterday's data.
+        for consulted_at, expected in (("2026-12-23 08:00:00", False), ("2026-12-22 23:59:59", True)):
+            row = {"shop_name": self.SHOP, "consulted_at": consulted_at}
+            with _split_role(datasets={"rows_customer_service_conversations": [row]}):
+                self.assertEqual(self._arrived("jd_customer_service", "rolling_window"), expected)
+
+    # --- succeeded tasks without a new dated batch ---
+
+    def _reconcile_both(self, rules: list[tuple[str, str, list[str]]], results: dict[tuple[str, str], tuple]):
+        """results: (chain, source) -> (import_status, evidence_source); returns ORM and HTTP results."""
+        entries = [
+            {
+                "ruleKey": f"rule-{chain.replace('_', '-')}",
+                "chain": chain,
+                "accountKey": account,
+                "browserGroup": "jd",
+                "sources": sources,
+                "schedule": {"kind": "daily", "at": "08:00"},
+                "retry": {"intervalMinutes": 60, "until": "23:00", "maxAttempts": 6},
+                "enabled": True,
+                "trial": False,
+            }
+            for chain, account, sources in rules
+        ]
+        now = _beijing(2026, 12, 23, 13, 10)
+        runs: list[dict] = []
+        modules: dict[str, list[dict]] = {}
+        AutomationLogicalRun.objects.all().delete()
+        for chain, account, sources in rules:
+            run = AutomationLogicalRun.objects.create(
+                chain_key=chain, subject_key=account, plan_date=self.CHECK,
+                trigger_source="schedule", overall_status="finished",
+            )
+            run_id = str(run.logical_run_id)
+            runs.append({"logicalRunId": run_id, "chainKey": chain, "subjectKey": account,
+                         "triggerSource": "schedule", "overallStatus": "finished", "moduleResultCount": len(sources)})
+            for source in sources:
+                import_status, evidence = results[(chain, source)]
+                AutomationModuleResult.objects.create(
+                    logical_run=run, module_key=f"{chain}.{source}", subject_key=account, dataset=source,
+                    date_range=self.CHECK.isoformat(), import_status=import_status, evidence_source=evidence,
+                )
+                modules.setdefault(run_id, []).append(
+                    {"dataset": source, "phaseStatus": {"import": import_status},
+                     "evidence": {"evidenceSource": evidence}}
+                )
+
+        def _run_http_modules(req_url: str) -> list[dict]:
+            return next((rows for run_id, rows in modules.items() if run_id in req_url), [])
+
+        with _isolated_rules_and_states(entries):
+            orm = autoimport_daily_gap.run_daily_gap_reconcile(self.CHECK, now=now, dry_run=True)
+            with _split_role(runs=runs):
+                get_json = autoimport_daily_gap._get_reader_json
+
+                def _get(domain, path, query_params=None):
+                    if path.endswith("/module-results"):
+                        return {"items": _run_http_modules(path)}
+                    return get_json(domain, path, query_params)
+
+                with patch.object(autoimport_daily_gap, "_get_reader_json", side_effect=_get):
+                    http = autoimport_daily_gap.run_daily_gap_reconcile(self.CHECK, now=now, dry_run=True)
+        return orm, http
+
+    DUPLICATE_RULES = [
+        ("jackyun_daily", "jackyun-main", ["products"]),
+        ("jd_self_operated", "jd-self-operated-masitu", ["vc_product_master", "purchase_orders"]),
+        ("jd_products", "jd-yiyong-director", ["sku_assets"]),
+    ]
+
+    def test_succeeded_task_counts_for_duplicate_only_sources(self):
+        results = {(chain, src): ("succeeded", "ok") for chain, _a, srcs in self.DUPLICATE_RULES for src in srcs}
+        for result in self._reconcile_both(self.DUPLICATE_RULES, results):
+            self.assertEqual((result["counts"]["ok"], result["counts"]["missing"]), (4, 0), result["gaps"])
+
+    def test_not_published_evidence_never_counts_as_succeeded(self):
+        results = {(chain, src): ("succeeded", "not_ready") for chain, _a, srcs in self.DUPLICATE_RULES for src in srcs}
+        for result in self._reconcile_both(self.DUPLICATE_RULES, results):
+            self.assertEqual((result["counts"]["ok"], result["counts"]["sourceNotPublished"]), (0, 4))
+
+    def test_failed_sku_assets_is_missing_although_product_master_succeeded(self):
+        self._netshop_batch("pm", "jd_product_master", "product_master", snapshot_date="2026-12-23")
+        rules = [("jd_products", "jd-yiyong-director", ["product_master", "sku_assets"])]
+        results = {("jd_products", "product_master"): ("succeeded", "ok"),
+                   ("jd_products", "sku_assets"): ("failed", "error")}
+        orm = self._reconcile_both(rules, results)[0]
+        self.assertEqual([item["source"] for item in orm["gaps"]], ["sku_assets"])
+        self.assertEqual(orm["counts"]["ok"], 1)
+
+    def test_customer_service_needs_a_succeeded_task_without_conversations(self):
+        rules = [("jd_customer_service", "jd-yiyong-director", ["rolling_window"])]
+        for import_status, ok in (("failed", 0), ("succeeded", 1)):
+            results = {("jd_customer_service", "rolling_window"): (import_status, "stage")}
+            for result in self._reconcile_both(rules, results):
+                self.assertEqual(result["counts"]["ok"], ok, import_status)
