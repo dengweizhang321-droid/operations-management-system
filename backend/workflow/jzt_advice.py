@@ -27,6 +27,7 @@ RECENT_DAYS = 7
 UNASSIGNED_NOTICE_SHARE = 0.2
 # 钉钉单条上限 3000 字（超了会被截断），还要给前面的巡检结果留位置。
 MESSAGE_LIMIT = 2500
+RECENT_GAP_DAYS = 3  # 近 7 天缺这么多天就不说“几乎没花”。
 # 京准通每天只在第二天取一次，之后补记的成交看不到，实际 ROI 可能比看到的高。
 # 1.6 是有意放宽的安全余量，不是测出来的补记幅度；核对完补记后按结果改。
 BACKFILL_MARGIN = 1.6
@@ -257,7 +258,9 @@ def stock_of(product: dict, stock: dict) -> tuple[str, str]:
 
 # ---- 分类 ----
 
-def classify(product: dict, stock: str, average_cents: float | None, line: dict, values: dict) -> tuple | None:
+def classify(
+    product: dict, stock: str, average_cents: float | None, line: dict, values: dict, recent_gap: int = 0,
+) -> tuple | None:
     """从上往下命中第一条就停，返回 ``(类别, 原因)``；不够门槛的商品返回 ``None``。"""
     spend, orders = product["spendCents"], product["orders"]
     active = product["recentSpendCents"] >= values["activeSpend7dCents"]
@@ -265,7 +268,10 @@ def classify(product: dict, stock: str, average_cents: float | None, line: dict,
     low, high = line["low"], line["high"]
     big = spend >= values["minSpendCents"]
     price, price_share = product["minPriceCents"], values["zeroOrderPricePercent"]
-    no_orders = orders == 0 and big and (
+    sold_without_order = orders == 0 and product["gmvCents"] > 0
+    # 近 7 天缺了好几天时，花得少可能只是没数。
+    idle = f"近 7 天缺 {recent_gap} 天数据，看不准" if recent_gap >= RECENT_GAP_DAYS else ""
+    no_orders = orders == 0 and not sold_without_order and big and (
         average_cents is None or spend >= values["zeroOrderCostMultiple"] * average_cents)
     # 花费离一件货的价钱还远时，补记来一单就翻过来了。
     zero = no_orders and price is not None and spend * 100 >= price_share * price
@@ -279,7 +285,7 @@ def classify(product: dict, stock: str, average_cents: float | None, line: dict,
     if not product["onSale"]:
         if active and may_reduce:
             return "reduce", "已下架，还在花钱"
-        return ("unclear", "已下架，近 7 天几乎没花") if big and low is not None else None
+        return ("unclear", f"已下架，{idle or '近 7 天几乎没花'}") if big and low is not None else None
     if active and stock == "hold":
         reason = "快断货，补货到之前先别加"
         if settled and losing_money:
@@ -302,19 +308,21 @@ def classify(product: dict, stock: str, average_cents: float | None, line: dict,
             "unread": "库存没读到，加之前先看库存",
         }.get(stock, "库存没查到，加之前先看库存")
     # 没有保本线时只列没成交的和快断货的；没过售价门槛的没成交商品仍要看得见。
-    if not big or (low is None and not (active and no_orders and may_reduce)):
+    if not big or (low is None and not (active and may_reduce and (no_orders or sold_without_order))):
         return None
-    if orders == 0:
+    if sold_without_order:
+        reason = "有成交额，成交单却是 0，看不准"
+    elif orders == 0:
         if not no_orders:
             reason = "没有成交，还没到建议减的线"
         elif not active:
-            reason = "没有成交，近 7 天几乎没花"
+            reason = f"没有成交，{idle or '近 7 天几乎没花'}"
         elif price is None:
             reason = "没有成交，查不到售价，可能在亏，先观察"
         else:
             reason = f"没有成交，花费还不到最低售价的 {price_share}%，可能在亏，先观察"
     elif not active:
-        reason = "近 7 天几乎没花，先不动"
+        reason = idle or "近 7 天几乎没花，先不动"
     elif below:
         reason = f"ROI {roi}，低于保本线 {low}，可能在亏，先观察"
     elif roi < low:
@@ -363,7 +371,7 @@ def shop_report(shop_name: str, facts: dict | None, line: dict, stock: dict, val
     items = []
     for product in facts["products"]:
         code, text = stock_of(product, stock)
-        verdict = classify(product, code, average, line, values)
+        verdict = classify(product, code, average, line, values, len(facts["recent"]["missingDays"]))
         if verdict is None:
             continue
         spend = product["spendCents"]

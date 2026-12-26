@@ -216,6 +216,33 @@ class ClassifyTests(SimpleTestCase):
         self.assertEqual(verdict(cheap, line=NO_LINE), short)
         self.assertIsNone(verdict(cheap, line=LOSING))
 
+    def test_missing_recent_days_are_not_read_as_hardly_spending(self):
+        def verdict(item, gap, line=LINE):
+            return jzt_advice.classify(item, "normal", 5_000, line, VALUES, gap)
+
+        idle = product(spend=100_000, gmv=100_000, orders=9, recent=0)
+        self.assertEqual(verdict(idle, 2), ("unclear", "近 7 天几乎没花，先不动"))
+        self.assertEqual(verdict(idle, 3), ("unclear", "近 7 天缺 3 天数据，看不准"))
+        self.assertEqual(verdict(product(spend=100_000, recent=0), 6),
+                         ("unclear", "没有成交，近 7 天缺 6 天数据，看不准"))
+        self.assertEqual(verdict(product(spend=100_000, recent=0, on_sale=False), 6),
+                         ("unclear", "已下架，近 7 天缺 6 天数据，看不准"))
+        # 有数的几天已经花够了的，照常判断。
+        self.assertEqual(verdict(product(spend=100_000, gmv=100_000, orders=9), 6)[0], "reduce")
+        report = jzt_advice.shop_report(
+            CUT, facts([idle], recent_missing=[f"2026-12-{day}" for day in range(10, 16)]), LINE, stock(), VALUES)
+        self.assertEqual([item["reason"] for item in report["items"]], ["近 7 天缺 6 天数据，看不准"])
+
+    def test_sales_without_an_order_line_are_not_called_no_sales(self):
+        def verdict(item, code="normal", line=LINE):
+            return jzt_advice.classify(item, code, 5_000, line, VALUES)
+
+        odd = product(spend=100_000, gmv=500_000, orders=0)
+        watch = ("unclear", "有成交额，成交单却是 0，看不准")
+        self.assertEqual(verdict(odd), watch)
+        self.assertEqual(verdict(odd, line=NO_LINE), watch)
+        self.assertEqual(verdict(odd, "hold"), ("stock_hold", "快断货，补货到之前先别加"))
+
     def test_without_a_high_line_nothing_is_added(self):
         line = {**LINE, "high": None}
         self.assertEqual(self.kind(product(spend=20_000, gmv=900_000, orders=9), line=line), "unclear")
