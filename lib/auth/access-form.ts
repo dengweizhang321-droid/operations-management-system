@@ -96,7 +96,8 @@ export function formFromUser(user: AccessUser): AccessForm {
 }
 
 export function chooseMode(form: AccessForm, mode: DataMode): AccessForm {
-  return { ...form, mode, role: mode === "store" ? "viewer" : form.role };
+  // The role is left alone: store mode shows and sends viewer, so looking and going back changes nothing.
+  return { ...form, mode };
 }
 
 export function chooseJob(form: AccessForm, job: string): AccessForm {

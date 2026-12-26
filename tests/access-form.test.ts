@@ -104,7 +104,7 @@ test("promotion and customer service never get cost from the page", () => {
 });
 
 test("choosing stores only forces the viewer role, and widening to all asks first", () => {
-  assert.equal(chooseMode(filled({ role: "admin", mode: "all" }), "store").role, "viewer");
+  assert.equal(payload(chooseMode(filled({ role: "admin", mode: "all" }), "store"), null).role, "viewer");
   assert.equal(needsUnrestrictedConfirm(filled({ mode: "all" }), null), true);
   assert.equal(needsUnrestrictedConfirm(filled({ mode: "all" }), account({ scope: { ...NONE, platforms: ["京东"] } })), true);
   assert.equal(needsUnrestrictedConfirm(filled({ mode: "all" }), account({ scope: null })), false);
@@ -137,4 +137,20 @@ test("a generated account name is new and has no real mailbox", () => {
   assert.match(first, /^staff-[a-z2-9]{8}@staff\.teruisi\.local$/);
   call = 0;
   assert.notEqual(newStaffEmail(new Set([first]), bytes), first);
+});
+
+test("looking at stores only and going back changes neither role nor range", () => {
+  const ranges = [null, { ...NONE, platforms: ["京东"], channels: ["渠道甲"] }];
+  for (const role of ["admin", "operator", "analyst"]) {
+    for (const scope of ranges) {
+      const user = account({ role, scope });
+      const opened = formFromUser(user);
+      const looked = chooseMode(opened, "store");
+      assert.equal(payload({ ...looked, reason: "看一眼" }, user).role, "viewer");
+      const back = chooseMode(looked, opened.mode);
+      const sent = payload({ ...back, displayName: "改名", reason: "只改名" }, user);
+      assert.deepEqual([sent.role, sent.scope], [role, scope], `${role} ${opened.mode}`);
+    }
+  }
+  assert.match(read("app/access-control/user-form.tsx"), /value=\{store \? "viewer" : form\.role\}/);
 });

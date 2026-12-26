@@ -61,7 +61,7 @@ export default function AccessUserForm({ form, saved, roles, stores, saving, onC
       <div className="form-grid">
         <label><span>账号邮箱</span><input type="email" value={form.email} disabled={Boolean(saved)} onChange={(event) => set({ email: event.target.value })} /></label>
         <label><span>显示名称</span><input type="text" value={form.displayName} onChange={(event) => set({ displayName: event.target.value })} /></label>
-        <label><span>应用角色{store ? "（绑定店铺的只能是查看者）" : ""}</span><select value={form.role} disabled={store} onChange={(event) => set({ role: event.target.value })}>{roles.map((role) => <option key={role.code} value={role.code}>{role.label}</option>)}</select></label>
+        <label><span>应用角色{store ? "（绑定店铺的只能是查看者）" : ""}</span><select value={store ? "viewer" : form.role} disabled={store} onChange={(event) => set({ role: event.target.value })}>{roles.map((role) => <option key={role.code} value={role.code}>{role.label}</option>)}</select></label>
         <label><span>账号状态</span><select value={form.status} onChange={(event) => set({ status: event.target.value as AccessForm["status"] })}><option value="active">启用</option><option value="disabled">停用</option></select></label>
         <label className="perm-later"><span>钉钉工号<Later /></span><input type="text" disabled placeholder="钉钉登录做好后，在这里填员工 UserID" /></label>
       </div>
