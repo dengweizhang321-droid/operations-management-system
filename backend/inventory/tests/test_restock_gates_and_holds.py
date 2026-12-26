@@ -10,7 +10,7 @@ from django.test import SimpleTestCase, TestCase, override_settings
 from django.utils import timezone
 
 from erp_reference.models import ErpProductMaster
-from inventory import bulk_hold, plans, selfop_restock_gates
+from inventory import bulk_hold, dingtalk_sync, plans, selfop_restock_gates
 from inventory.errors import InventoryApiError
 from inventory.jd_logistics import SELF_OPERATED_KIND
 from inventory.jd_logistics_models import JdLogisticsBatch, JdLogisticsDepartment, JdLogisticsFact
@@ -437,6 +437,29 @@ class SummaryAndDispatchConfirmTests(TestCase):
     def setUp(self) -> None:
         _activate_authority()
         self.today = date(2026, 12, 23)
+        # The dispatch gate judges snapshots against the real today: pin it.
+        clock = patch("inventory.plans._shanghai_today", lambda day=None: day or self.today)
+        clock.start()
+        self.addCleanup(clock.stop)
+
+    def test_a_write_pinned_to_old_values_is_refused(self) -> None:
+        plan = ReplenishmentPlanItem.objects.create(
+            id="pinned-1", source_batch_id="b", warehouse="京东仓", product_code="P", product_name="p",
+            status="draft", planned_quantity=30, suggested_quantity=30, current_stock_quantity=0,
+            created_by="t@example.test")
+        seen = {"status": "draft", "plannedQuantity": 30}
+        self.assertEqual(plans.with_unchanged_plan(plan.id, seen, lambda: "written"), "written")
+        ReplenishmentPlanItem.objects.filter(id=plan.id).update(planned_quantity=999)
+        with self.assertRaisesMessage(InventoryApiError, "刚被改过") as caught:
+            plans.with_unchanged_plan(plan.id, seen, lambda: self.fail("must not write"))
+        self.assertEqual(caught.exception.code, "plan_changed")
+
+    def test_dispatch_gate_ignores_the_date_the_caller_names(self) -> None:
+        old = self.today - timedelta(days=30)
+        _seed_three_snapshots(own_day=old, tmall_day=old, jd_day=old)
+        with self.assertRaisesMessage(InventoryApiError, "快照未更新至今日/昨日"):
+            plans.commit_confirmed_dispatch_plans(
+                {"asOfDate": old.isoformat(), "items": [], "dryRun": True}, "admin@example.test")
 
     def test_0915_summary_fails_closed_when_any_warehouse_snapshot_is_stale(self) -> None:
         # Own & Tmall fresh (yesterday), JD stale (2 days old) -> fail-closed lock!
@@ -818,6 +841,37 @@ class SummaryAndDispatchConfirmTests(TestCase):
                 "hold_reason", "note", "active", "created_by", "created_at", "released_at",
             },
         )
+
+    def test_group_notice_lists_only_plans_that_reached_the_sheet(self) -> None:
+        _seed_three_snapshots(own_day=self.today, tmall_day=self.today, jd_day=self.today)
+        items = [
+            {**self._dispatch_row(3), "skuCode": code, "productCode": code, "productName": code, "warehouse": "广东仓",
+             "brand": "特睿思", "category": "净水设备", "operatorName": "胡博", "department": "志高项目组",
+             "planType": "常规", "currentStockQuantity": 3, "suggestedQuantity": 5, "plannedQuantity": 5,
+             "requiresInspection": False, "notes": "派单"}
+            for code in ("P-FAIL", "P-OK")
+        ]
+        fake_dws = FakeDws()
+        sync_gw = DingTalkReplenishmentGateway(fake_dws.target, DwsCli(fake_dws.target, fake_dws))
+        group_gw = FakeGroupGateway()
+        real_sync = dingtalk_sync.sync_replenishment_plan
+
+        def sync(plan_id, actor, **kwargs):
+            if ReplenishmentPlanItem.objects.get(id=plan_id).product_code == "P-FAIL":
+                raise InventoryApiError("限流", code="service_unavailable", status=503)
+            return real_sync(plan_id, actor, **kwargs)
+
+        with patch.object(dingtalk_sync, "sync_replenishment_plan", sync):
+            live = plans.commit_confirmed_dispatch_plans(
+                {"asOfDate": self.today.isoformat(), "items": items, "dryRun": False},
+                "admin@example.test", sync_gateway=sync_gw, group_gateway=group_gw,
+            )
+        self.assertEqual(live["committedCount"], 2)
+        self.assertEqual(len(group_gw.sends), 1)
+        self.assertIn("P-OK", group_gw.sends[0]["message"])
+        self.assertNotIn("P-FAIL", group_gw.sends[0]["message"])
+        self.assertEqual(live["groupNotification"]["planCount"], 1)
+        self.assertEqual(len(live["groupNotification"]["unnotifiedPlanIds"]), 1)
 
     def test_dispatch_confirm_chunks_group_notifications_above_max_plan_count(self) -> None:
         _seed_three_snapshots(own_day=self.today, tmall_day=self.today, jd_day=self.today)
