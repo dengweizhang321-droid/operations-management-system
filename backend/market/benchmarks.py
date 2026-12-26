@@ -167,18 +167,27 @@ def _latest_two_periods(
     return curr, prev
 
 
-def _effective_price_cents(entry: MarketRankingEntry, snapshot: MarketPriceSnapshot | None) -> int | None:
+# 定位价按下面的顺序取；来源要跟着数值走，没确认的 AI 识别价可能只是定金。
+PRICE_SOURCE_LABELS = {
+    "manual_confirmed": "人工确认", "unconfirmed": "未确认", "ai_suggestion": "AI 识别，未确认",
+    "source_table": "源表标价", "source_estimated": "源表估算价", "price_range": "价格区间中值", "missing": "",
+}
+
+
+def _effective_price(entry: MarketRankingEntry, snapshot: MarketPriceSnapshot | None) -> tuple[int | None, str]:
+    """``(定位价, 来源)``。"""
     if snapshot and snapshot.confirmed_market_price_cents is not None:
-        return int(snapshot.confirmed_market_price_cents)
+        source = "manual_confirmed" if snapshot.confirmation_status == "confirmed" else "unconfirmed"
+        return int(snapshot.confirmed_market_price_cents), source
     if snapshot and snapshot.ai_image_price_cents is not None:
-        return int(snapshot.ai_image_price_cents)
+        return int(snapshot.ai_image_price_cents), "ai_suggestion"
     if snapshot and snapshot.source_price_cents is not None:
-        return int(snapshot.source_price_cents)
+        return int(snapshot.source_price_cents), "source_table"
     if entry.price_cents is not None:
-        return int(entry.price_cents)
+        return int(entry.price_cents), "source_estimated" if entry.price_estimated else "source_table"
     if entry.price_low_cents is not None and entry.price_high_cents is not None:
-        return int((entry.price_low_cents + entry.price_high_cents) // 2)
-    return None
+        return int((entry.price_low_cents + entry.price_high_cents) // 2), "price_range"
+    return None, "missing"
 
 
 def _entry_map_for_period(
@@ -235,7 +244,7 @@ def _serialize_member_with_metrics(
     rank_now = int(curr_entry.rank) if curr_entry and curr_entry.rank is not None else None
     rank_prev = int(prev_entry.rank) if prev_entry and prev_entry.rank is not None else None
     rank_change = (rank_prev - rank_now) if (rank_now is not None and rank_prev is not None) else None
-    market_price = _effective_price_cents(curr_entry, curr_snap) if curr_entry else None
+    market_price, price_source = _effective_price(curr_entry, curr_snap) if curr_entry else (None, "missing")
     image_url = curr_entry.image_url if curr_entry else ""
     cache = cache_by_url.get(image_url) if image_url else None
     return {
@@ -252,6 +261,8 @@ def _serialize_member_with_metrics(
         "rankChange": rank_change,
         "priceCents": curr_entry.price_cents if curr_entry else None,
         "marketPriceCents": market_price,
+        "marketPriceSource": price_source,
+        "marketPriceSourceLabel": PRICE_SOURCE_LABELS[price_source],
         "gmvCents": int(curr_entry.gmv_cents) if curr_entry else None,
         "previousGmvCents": int(prev_entry.gmv_cents) if prev_entry else None,
         "quantity": int(curr_entry.quantity) if curr_entry else None,
@@ -542,7 +553,7 @@ def _build_benchmark_xlsx_bytes(
     """Build benchmark comparison workbook with optional embedded PNG/JPEG thumbnails in col A (pure stdlib OOXML)."""
     headers = [
         "主图", "类型", "SKU编码", "商品名称", "品牌", "类目", "榜单范围", "维度",
-        "最新排名", "上期排名", "排名变化", "源表标价(元)", "主图定位价(元)",
+        "最新排名", "上期排名", "排名变化", "源表标价(元)", "主图定位价(元)", "定位价来源",
         "估算销售额(元)", "成交件数", "访客数", "转化率", "备注",
     ]
 
@@ -593,6 +604,7 @@ def _build_benchmark_xlsx_bytes(
             delta_str,
             price_yuan,
             mkt_price_yuan,
+            m.get("marketPriceSourceLabel") or "—",
             gmv_yuan,
             m.get("quantity") if m.get("quantity") is not None else "—",
             m.get("visitors") if m.get("visitors") is not None else "—",

@@ -6,6 +6,7 @@ from decimal import Decimal
 import io
 import json
 from unittest.mock import MagicMock, patch
+from xml.etree import ElementTree
 import zipfile
 
 from django.db import connection
@@ -483,6 +484,48 @@ class WeeklySentinelTests(TestCase):
             self.assertIn(f"· 商品 {name}：换了类目，没比", result["digest"])
         for word in ("掉出榜单", "新上榜", "新冒出来", "没比的"):
             self.assertNotIn(word, result["digest"])
+
+    def test_every_member_price_says_where_it_came_from(self):
+        # 没确认的 AI 识别价可能是定金：数值保留，来源必须跟着走。
+        cases = {
+            "CONFIRMED": ({"confirmed_market_price_cents": 300_000, "ai_image_price_cents": 1_000,
+                           "confirmation_status": "confirmed"}, {}, 300_000, "manual_confirmed", "人工确认"),
+            "AI": ({"ai_image_price_cents": 9_900, "source_price_cents": 280_000,
+                    "confirmation_status": "ai_pending"}, {}, 9_900, "ai_suggestion", "AI 识别，未确认"),
+            "SNAP": ({"source_price_cents": 250_000}, {}, 250_000, "source_table", "源表标价"),
+            "BOARD": (None, {"price_cents": 240_000}, 240_000, "source_table", "源表标价"),
+            "GUESS": (None, {"price_cents": 230_000, "price_estimated": True}, 230_000, "source_estimated",
+                      "源表估算价"),
+            "RANGE": (None, {"price_low_cents": 100_000, "price_high_cents": 300_000}, 200_000, "price_range",
+                      "价格区间中值"),
+            "NONE": (None, {}, None, "missing", ""),
+        }
+        for sku, (snapshot, entry, *_expected) in cases.items():
+            _board(sku, 0, 1)
+            MarketRankingEntry.objects.filter(sku_code=sku).update(**entry)
+            if snapshot is not None:
+                MarketPriceSnapshot.objects.create(
+                    id=sku, category=CATEGORY, scope="pop", ranking_dimension="SKU", month="2026-12",
+                    sku_code=sku, **snapshot)
+        group = _group(own=(), competitors=list(cases))
+
+        members = {m["skuCode"]: m for m in benchmarks.get_benchmark_group(group.id)["item"]["members"]}
+
+        for sku, (_snapshot, _entry, cents, source, _label) in cases.items():
+            self.assertEqual((members[sku]["marketPriceCents"], members[sku]["marketPriceSource"]), (cents, source), sku)
+
+        exported = benchmarks.export_benchmark_group_xlsx(group.id, image_loader=lambda _m: None)
+        with zipfile.ZipFile(io.BytesIO(base64.b64decode(exported["base64"])), "r") as zf:
+            sheet = ElementTree.fromstring(zf.read("xl/worksheets/sheet1.xml"))
+        ns = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+        rows = [["".join(cell.itertext()) for cell in row.findall(f"{ns}c")] for row in sheet.iter(f"{ns}row")]
+        header = rows[1]
+        price, source = header.index("主图定位价(元)"), header.index("定位价来源")
+        self.assertEqual(source, price + 1)
+        by_sku = {row[header.index("SKU编码")]: row for row in rows[2:]}
+        for sku, (*_given, label) in cases.items():
+            self.assertEqual(by_sku[sku][source], label or "—", sku)
+        self.assertEqual(by_sku["AI"][price], "99.0")
 
     def test_a_stale_or_thin_board_is_not_judged_and_is_said(self):
         _two_weeks("OWN", (30, 100_000), (10, 900_000))

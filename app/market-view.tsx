@@ -662,6 +662,7 @@ type BenchmarkMemberItem = {
   rankChange: number | null;
   priceCents: number | null;
   marketPriceCents: number | null;
+  marketPriceSourceLabel?: string;
   gmvCents: number | null;
   quantity: number | null;
   visitors: number | null;
@@ -1036,7 +1037,7 @@ function MarketBenchmarkGroupsPanel({
             <td>{m.rank ? `#${m.rank}` : "未上榜"}</td>
             <td>{m.previousRank ? `#${m.previousRank}` : "-"}</td>
             <td>{m.rankChange === null ? "-" : m.rankChange > 0 ? `↑${m.rankChange}` : m.rankChange < 0 ? `↓${Math.abs(m.rankChange)}` : "持平"}</td>
-            <td>{money(m.marketPriceCents)}</td>
+            <td>{money(m.marketPriceCents)}{m.marketPriceSourceLabel && <small className="bench-hint">{m.marketPriceSourceLabel}</small>}</td>
             <td>{money(m.gmvCents)}</td>
             <td>{m.quantity === null ? "-" : count(m.quantity)}</td>
             <td>{percent(m.conversionBps)}</td>
