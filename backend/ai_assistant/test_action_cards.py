@@ -302,3 +302,36 @@ class ActionCardTests(TestCase):
                 "organizer": {"title": "总监"}}}}}):
             named = self.draft("dingtalk_calendar_cancel_draft", {"eventId": "e"})
         self.assertEqual(named["title"], "取消日程：复盘会")
+
+    def event_cards(self, extra, **wrap):
+        """The cancel card and the reschedule card for an event carrying ``extra``."""
+        event = {"eventId": "e", "summary": "每周例会", "start": {"dateTime": "2026-01-05T10:00:00+08:00"},
+                 "end": {"dateTime": "2026-01-05T11:00:00+08:00"}, **extra}
+        with self.read_returns({"ok": True, "result": {"result": {**event, **wrap}}}):
+            return (self.draft("dingtalk_calendar_cancel_draft", {"eventId": "e"}),
+                    self.draft("dingtalk_calendar_reschedule_draft", {
+                        "eventId": "e", "start": "2026-01-06T10:00:00+08:00", "end": "2026-01-06T11:00:00+08:00"}))
+
+    def assert_opens_with(self, items, *words):
+        for item in items:
+            first = item["summary"].split("\n", 1)[0]
+            for word in words:
+                self.assertIn(word, first)
+
+    def test_a_recurring_event_says_the_whole_series_is_affected(self):
+        weekly = {"pattern": {"type": "weekly"}, "range": {"type": "noEnd"}}
+        self.assert_opens_with(self.event_cards({"recurrence": weekly}), "⚠️ 这是重复日程，会影响整个系列")
+
+    def test_one_occurrence_of_a_recurring_event_is_named_as_such(self):
+        items = self.event_cards({"seriesMasterId": "master"})
+        self.assert_opens_with(items, "⚠️ 这是重复日程中的一次")
+        self.assertNotIn("没有读到重复规则", items[0]["summary"])
+
+    def test_an_event_with_no_recurrence_read_says_it_may_still_be_one(self):
+        for extra in ({}, {"recurrence": None}, {"recurrence": {}, "seriesMasterId": ""}):
+            self.assert_opens_with(self.event_cards(extra), "没有读到重复规则", "可能影响整个系列")
+
+    def test_an_event_with_no_name_still_says_it_recurs(self):
+        with self.read_returns({"ok": True, "result": {"result": {"eventId": "e", "recurrence": {"pattern": {}}}}}):
+            item = self.draft("dingtalk_calendar_cancel_draft", {"eventId": "e"})
+        self.assert_opens_with((item,), "⚠️ 这是重复日程，会影响整个系列")

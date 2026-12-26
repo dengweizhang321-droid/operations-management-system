@@ -175,19 +175,29 @@ def _bot(payload: dict[str, Any], principal) -> tuple[str, list[str]]:
     ]
 
 
-def _event(payload: dict[str, Any], principal) -> tuple[str, list[str]]:
-    """Name (or the raw answer when it has none) and lines describing the event as it is now."""
+def _recurrence_note(found: Any) -> str:
+    """A recurring event's id stands for the series, so the card must say what may be affected."""
+    if _find(found, "recurrence"):
+        return "⚠️ 这是重复日程，会影响整个系列。"
+    if _find(found, "seriesMasterId"):
+        return "⚠️ 这是重复日程中的一次。"
+    return "没有读到重复规则；如果它是重复日程，可能影响整个系列。"
+
+
+def _event(payload: dict[str, Any], principal) -> tuple[str, str, list[str]]:
+    """Name (or the raw answer when it has none), the recurrence note, and lines describing it now."""
     found = _read("calendar.get", {"eventId": payload["eventId"]}, principal, "这个日程")
+    note = _recurrence_note(found)
     # Only the event's own name: an attendee also has a "title", their job.
     event = _level(found, "start", "startTime", "eventId")
     name = event.get("summary") or event.get("title")
     if not name:
-        return "", [f"钉钉返回的内容：{_clean(canonical(found))[:1500]}"]
+        return "", note, [f"钉钉返回的内容：{_clean(canonical(found))[:1500]}"]
     people = _find(found, "attendees", "participants")
     names = [str(p.get("displayName") or p.get("name") or "") for p in people if isinstance(p, dict)] \
         if isinstance(people, list) else []
     when = f"{_time(_find(found, 'start', 'startTime'))} 至 {_time(_find(found, 'end', 'endTime'))}"
-    return str(name), [
+    return str(name), note, [
         f"日程：{_clean(str(name))}",
         f"原时间：{when}",
         f"参与人：{_clean('、'.join(n for n in names if n)) or '（未读到）'}",
@@ -195,15 +205,15 @@ def _event(payload: dict[str, Any], principal) -> tuple[str, list[str]]:
 
 
 def _cancel(payload: dict[str, Any], principal) -> tuple[str, list[str]]:
-    name, lines = _event(payload, principal)
+    name, note, lines = _event(payload, principal)
     return f"取消日程：{_clean(name or payload['eventId'])}", [
-        "确认后取消这个日程。", *lines, f"日程 ID：{_clean(payload['eventId'])}"]
+        note, "确认后取消这个日程。", *lines, f"日程 ID：{_clean(payload['eventId'])}"]
 
 
 def _reschedule(payload: dict[str, Any], principal) -> tuple[str, list[str]]:
-    name, lines = _event(payload, principal)
+    name, note, lines = _event(payload, principal)
     return f"改期日程：{_clean(name or payload['eventId'])}", [
-        "确认后把这个日程改到新时间。", *lines,
+        note, "确认后把这个日程改到新时间。", *lines,
         f"改为：{_time(payload['start'])} 至 {_time(payload['end'])}",
         f"日程 ID：{_clean(payload['eventId'])}"]
 
