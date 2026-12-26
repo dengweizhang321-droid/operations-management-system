@@ -367,7 +367,7 @@ export function IntegratedPromotionView({
           )}
         </div>
 
-        <div className="nr-date-wrap" ref={dateWrapRef}>
+        <div className="nr-date-wrap date-selector" ref={dateWrapRef}>
           <button
             type="button"
             className="nr-date-btn"

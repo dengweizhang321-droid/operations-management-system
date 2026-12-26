@@ -2,7 +2,7 @@
 
 import { useEffect, useMemo, useState } from "react";
 import type { ShopKeywordRankGroup, ShopKeywordRanks } from "@/lib/netshop/jd-batch3-contract";
-import { loadStorePanorama } from "../panorama/data";
+import { loadPanoramaContext, loadStorePanorama } from "../panorama/data";
 import type { NetshopColumnProps } from "../shared/module-slots";
 import { NetshopSlideDrawer, NetshopSparkline } from "../shared/redesign-primitives";
 import { ProductPicture } from "./ProductsPrimitives";
@@ -31,12 +31,48 @@ export function ProductsRankingTab({
   props: NetshopColumnProps;
   jdShops: string[];
 }) {
+  const [loadedJdShops, setLoadedJdShops] = useState<{ key: string; loading: boolean; shops: string[] }>({
+    key: "",
+    loading: false,
+    shops: [],
+  });
+  const dirKey = `${props.startDate}|${props.endDate}|${props.periodKind}`;
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setLoadedJdShops((prev) => (prev.key === dirKey ? prev : { key: dirKey, loading: true, shops: prev.shops }));
+    const params = new URLSearchParams({
+      platform: "京东",
+      dimension: "spu",
+      startDate: props.startDate,
+      endDate: props.endDate,
+      periodKind: props.periodKind,
+    });
+    void loadPanoramaContext(params, controller.signal)
+      .then((ctx) => {
+        if (controller.signal.aborted) return;
+        const found = ctx.effectiveScope.shopKeys.filter((k) => k.startsWith("京东\u001f"));
+        setLoadedJdShops({ key: dirKey, loading: false, shops: found });
+      })
+      .catch(() => {
+        if (controller.signal.aborted) return;
+        setLoadedJdShops({ key: dirKey, loading: false, shops: [] });
+      });
+    return () => controller.abort();
+  }, [dirKey, props.endDate, props.periodKind, props.startDate]);
+
+  const effectiveJdShops = useMemo(
+    () => [...new Set([...jdShops, ...loadedJdShops.shops])],
+    [jdShops, loadedJdShops.shops],
+  );
+  const directoryLoading = effectiveJdShops.length === 0 && (loadedJdShops.key !== dirKey || loadedJdShops.loading);
+
   const selectedFromContext = props.context.outlets.find((k) => k.startsWith("京东\u001f")) ?? null;
   const [pickedShop, setPickedShop] = useState<string>("");
   const activeShopKey =
-    (pickedShop && jdShops.includes(pickedShop) ? pickedShop : null) ??
+    (pickedShop && effectiveJdShops.includes(pickedShop) ? pickedShop : null) ??
     selectedFromContext ??
-    jdShops[0] ??
+    effectiveJdShops[0] ??
     "";
   const activeShopName = activeShopKey ? activeShopKey.split("\u001f")[1] ?? "" : "";
 
@@ -103,6 +139,18 @@ export function ProductsRankingTab({
     });
   }, [ranks, queryText, onlyMovers]);
 
+  if (directoryLoading) {
+    return (
+      <DashboardGridSkeleton
+        title="正在读取京东授权店铺目录"
+        note="同步当前权限内的京东店铺以加载商智排名定位…"
+        kpiCount={4}
+        tableRows={5}
+        showChart={false}
+      />
+    );
+  }
+
   if (!activeShopKey) {
     return (
       <div className="nr-card">
@@ -116,11 +164,11 @@ export function ProductsRankingTab({
 
   return (
     <div className="nr-root">
-      {jdShops.length > 1 && (
+      {effectiveJdShops.length > 1 && (
         <section className="nr-context-bar" aria-label="排名定位店铺选择">
           <span className="nr-control-label">京东店铺</span>
           <div className="nr-chip-wrap">
-            {jdShops.map((key) => {
+            {effectiveJdShops.map((key) => {
               const name = key.split("\u001f")[1] ?? key;
               return (
                 <button

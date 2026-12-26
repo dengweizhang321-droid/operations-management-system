@@ -688,7 +688,7 @@ export default function BalancedOverview({
           ))}
         </div>
 
-        <div className="nr-date-wrap" ref={pickerRef}>
+        <div className="nr-date-wrap date-selector" ref={pickerRef}>
           <button
             type="button"
             className="nr-date-btn"

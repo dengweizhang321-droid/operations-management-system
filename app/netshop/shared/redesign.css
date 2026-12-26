@@ -495,7 +495,7 @@
   flex-direction: column;
   justify-content: space-between;
   gap: 6px;
-  padding: 13px 14px 12px;
+  padding: 12px 13px 11px;
   background: var(--nr-surface);
   border: 1px solid var(--nr-line);
   border-radius: var(--nr-radius);
@@ -553,13 +553,15 @@ button.nr-kpi-card:hover {
 }
 
 .nr-kpi-value {
-  font-size: 22px;
+  font-size: 20px;
   font-weight: 700;
   line-height: 1.2;
   letter-spacing: -0.02em;
   color: var(--nr-ink);
   font-variant-numeric: tabular-nums;
-  overflow-wrap: anywhere;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .nr-kpi-value small {
@@ -947,7 +949,7 @@ button.nr-kpi-card:hover {
 
 .nr-table th {
   text-align: right;
-  padding: 10px 12px;
+  padding: 8px 9px;
   background: var(--nr-subtle);
   border-bottom: 1px solid var(--nr-line);
   font-size: 11px;
@@ -957,7 +959,7 @@ button.nr-kpi-card:hover {
 
 .nr-table td {
   text-align: right;
-  padding: 10px 12px;
+  padding: 8px 9px;
   border-bottom: 1px solid var(--nr-line);
   vertical-align: middle;
   color: var(--nr-ink);
@@ -1051,9 +1053,9 @@ button.nr-kpi-card:hover {
 .nr-product-cell {
   display: flex;
   align-items: center;
-  gap: 10px;
-  min-width: 220px;
-  max-width: 340px;
+  gap: 8px;
+  min-width: 190px;
+  max-width: 280px;
   text-align: left;
 }
 
@@ -1092,7 +1094,7 @@ button.nr-kpi-card:hover {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  max-width: 260px;
+  max-width: 215px;
 }
 
 .nr-product-title:hover {
@@ -1315,6 +1317,7 @@ button.nr-kpi-card:hover {
 .nr-sharebar-seg {
   height: 100%;
   min-width: 4px;
+  padding: 0 5px;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1325,6 +1328,7 @@ button.nr-kpi-card:hover {
   transition: opacity 0.15s ease, filter 0.15s ease;
   cursor: pointer;
   overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 
@@ -1412,8 +1416,35 @@ button.nr-kpi-card:hover {
 .nr-popover-panel.wide {
   width: 500px;
   max-width: calc(100vw - 28px);
-  left: 0;
-  right: auto;
+  right: 0;
+  left: auto;
+}
+
+.nr-shop-strip .nr-chip {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.nr-cutoff-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 28px;
+  padding: 0 9px;
+  border: 1px solid var(--nr-warn-border);
+  border-radius: 999px;
+  background: var(--nr-warn-soft);
+  color: var(--nr-warn);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.nr-cutoff-chip:hover {
+  background: #fdebd3;
+  border-color: #dfb47e;
 }
 
 .nr-chip-wrap {
@@ -1524,13 +1555,13 @@ button.nr-kpi-card:hover {
 }
 
 /* Responsive */
-@media (max-width: 1240px) {
+@media (max-width: 1080px) {
   .nr-kpi-grid {
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }
 }
 
-@media (max-width: 960px) {
+@media (max-width: 820px) {
   .nr-grid-2,
   .nr-synergy-strip {
     grid-template-columns: 1fr;

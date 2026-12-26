@@ -280,10 +280,15 @@ export function IntegratedProductsPerformance({
       tone: entry.delta > 0 ? "up" : "down",
       onClick: () => setDrawerRow(entry.row),
     });
+    const risersTotal = risers.reduce((acc, x) => acc + x.delta, 0);
+    const declinersTotal = decliners.reduce((acc, x) => acc + x.delta, 0);
     return {
       bars: [...risers.map(toBar), ...decliners.map(toBar)],
       shownCount: risers.length + decliners.length,
       totalCount: sections.growth.state === "ready" ? sections.growth.data.pagination.total : 0,
+      risersTotal,
+      declinersTotal,
+      sampleNet: risersTotal + declinersTotal,
     };
   }, [sections.growth]);
 
@@ -380,9 +385,23 @@ export function IntegratedProductsPerformance({
             <span className="nr-kpi-label">UV 价值</span>
             <span className="nr-kpi-tag">成交额 / 访客</span>
           </div>
-          <strong className="nr-kpi-value">
-            {sections.efficiency ? fmtAny(sections.efficiency.visitorValue) : "—"}
-          </strong>
+          {(() => {
+            const uvMetric = sections.efficiency?.visitorValue;
+            const uvVal = metricNum(uvMetric);
+            const fullText = uvMetric ? fmtAny(uvMetric) : "—";
+            return (
+              <strong className="nr-kpi-value" title={fullText}>
+                {uvVal !== null ? (
+                  <>
+                    ¥{(uvVal / 100).toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                    <small>元/访客</small>
+                  </>
+                ) : (
+                  "—"
+                )}
+              </strong>
+            );
+          })()}
           <div className="nr-kpi-foot">
             {props.context.previous && <NetshopDeltaPill label="环比" value={uvPrev.value} kind={uvPrev.kind} />}
             {props.context.yearAgo && <NetshopDeltaPill label="同比" value={uvYoy.value} kind={uvYoy.kind} />}
@@ -443,29 +462,75 @@ export function IntegratedProductsPerformance({
               </p>
             </div>
             {changes && (
-              <span className="nr-context-badge">净增 {fmtAny(changes.netChange)}</span>
+              metricNum(changes.netChange) !== null ? (
+                <span className="nr-context-badge">净增 {fmtAny(changes.netChange)}</span>
+              ) : deltaDrivers.shownCount > 0 ? (
+                <span className="nr-context-badge" title="所选周期内全集基期覆盖不足，仅展示已配对商品 TOP 异动合计">
+                  已展示异动 {deltaDrivers.sampleNet > 0 ? "+" : ""}{fmtCnyCompact(deltaDrivers.sampleNet)}
+                </span>
+              ) : (
+                <span className="nr-context-badge">净增 —</span>
+              )
             )}
           </header>
           <div className="nr-card-body">
             {changes && (
-              <div className="np-delta-banner">
-                <div>
-                  <span>可比上期</span>
-                  <strong>{fmtCnyCompact(metricNum(changes.pairedPreviousPayment))}</strong>
+              metricNum(changes.netChange) !== null ? (
+                <div className="np-delta-banner">
+                  <div>
+                    <span>可比上期</span>
+                    <strong>{fmtCnyCompact(metricNum(changes.pairedPreviousPayment))}</strong>
+                  </div>
+                  <div>
+                    <span>可比本期</span>
+                    <strong>{fmtCnyCompact(metricNum(changes.pairedCurrentPayment))}</strong>
+                  </div>
+                  <div>
+                    <span>正向拉动</span>
+                    <strong style={{ color: "var(--nr-up)" }}>{fmtCnyCompact(metricNum(changes.growthPayment))}</strong>
+                  </div>
+                  <div>
+                    <span>负向拖累</span>
+                    <strong style={{ color: "var(--nr-down)" }}>{fmtCnyCompact(metricNum(changes.declinePayment))}</strong>
+                  </div>
                 </div>
-                <div>
-                  <span>可比本期</span>
-                  <strong>{fmtCnyCompact(metricNum(changes.pairedCurrentPayment))}</strong>
+              ) : deltaDrivers.shownCount > 0 ? (
+                <div className="np-delta-banner">
+                  <div>
+                    <span>已展示拉动（TOP5）</span>
+                    <strong style={{ color: "var(--nr-up)" }}>+{fmtCnyCompact(deltaDrivers.risersTotal)}</strong>
+                  </div>
+                  <div>
+                    <span>已展示拖累（TOP3）</span>
+                    <strong style={{ color: "var(--nr-down)" }}>{fmtCnyCompact(deltaDrivers.declinersTotal)}</strong>
+                  </div>
+                  <div style={{ gridColumn: "span 2" }}>
+                    <span>口径提示</span>
+                    <strong style={{ fontSize: 11, fontWeight: 500, color: "var(--nr-muted)" }}>
+                      全集基期局部缺日，暂不合并全店净增；以下为已配对 TOP 异动
+                    </strong>
+                  </div>
                 </div>
-                <div>
-                  <span>正向拉动</span>
-                  <strong style={{ color: "var(--nr-up)" }}>{fmtCnyCompact(metricNum(changes.growthPayment))}</strong>
+              ) : (
+                <div className="np-delta-banner">
+                  <div>
+                    <span>可比上期</span>
+                    <strong>—</strong>
+                  </div>
+                  <div>
+                    <span>可比本期</span>
+                    <strong>—</strong>
+                  </div>
+                  <div>
+                    <span>正向拉动</span>
+                    <strong>—</strong>
+                  </div>
+                  <div>
+                    <span>负向拖累</span>
+                    <strong>—</strong>
+                  </div>
                 </div>
-                <div>
-                  <span>负向拖累</span>
-                  <strong style={{ color: "var(--nr-down)" }}>{fmtCnyCompact(metricNum(changes.declinePayment))}</strong>
-                </div>
-              </div>
+              )
             )}
 
             <NetshopHorizontalBars
@@ -553,42 +618,55 @@ export function IntegratedProductsPerformance({
                 </tr>
               </thead>
               <tbody>
-                {(sections.structure?.categories ?? []).map((cat, idx) => {
-                  const shareNum = metricNum(cat.share);
-                  return (
-                    <tr
-                      key={`${cat.label}:${idx}`}
-                      className="clickable"
-                      onClick={() => props.onContextChange({ category: cat.categoryEvidence?.label ?? cat.label, page: 1 })}
-                    >
-                      <td className="left"><strong>{cat.label}</strong></td>
-                      <td><strong>{fmtAny(cat.payment)}</strong></td>
-                      <td>
-                        <div className="nr-share-mini">
-                          <span>{fmtAny(cat.share)}</span>
-                          {shareNum !== null && (
-                            <span className="nr-share-track" aria-hidden="true">
-                              <span style={{ width: `${Math.min(100, Math.max(4, shareNum * 100)).toFixed(0)}%` }} />
+                {(() => {
+                  const catRows = sections.structure?.categories ?? [];
+                  const totalCatPay = catRows.reduce((acc, c) => acc + Math.max(0, metricNum(c.payment) ?? 0), 0);
+                  return catRows.map((cat, idx) => {
+                    const shareNum = metricNum(cat.share);
+                    const payVal = metricNum(cat.payment);
+                    const approxShare = shareNum === null && payVal !== null && totalCatPay > 0 ? payVal / totalCatPay : null;
+                    const barPct = shareNum ?? approxShare;
+                    return (
+                      <tr
+                        key={`${cat.label}:${idx}`}
+                        className="clickable"
+                        onClick={() => props.onContextChange({ category: cat.categoryEvidence?.label ?? cat.label, page: 1 })}
+                      >
+                        <td className="left"><strong>{cat.label}</strong></td>
+                        <td><strong>{fmtAny(cat.payment)}</strong></td>
+                        <td>
+                          <div className="nr-share-mini" title={approxShare !== null ? "所选周期存在缺日，此处按已覆盖成交额估算相对比重" : undefined}>
+                            <span>
+                              {shareNum !== null
+                                ? fmtAny(cat.share)
+                                : approxShare !== null
+                                  ? `约 ${(approxShare * 100).toFixed(1)}%`
+                                  : "—"}
                             </span>
-                          )}
-                        </div>
-                      </td>
-                      <td>{fmtAny(cat.products)}</td>
-                      <td>
-                        <button
-                          type="button"
-                          className="nr-btn-ghost"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            props.onContextChange({ category: cat.categoryEvidence?.label ?? cat.label, page: 1 });
-                          }}
-                        >
-                          筛此品类 →
-                        </button>
-                      </td>
-                    </tr>
-                  );
-                })}
+                            {barPct !== null && (
+                              <span className="nr-share-track" aria-hidden="true">
+                                <span style={{ width: `${Math.min(100, Math.max(4, barPct * 100)).toFixed(0)}%` }} />
+                              </span>
+                            )}
+                          </div>
+                        </td>
+                        <td>{fmtAny(cat.products)}</td>
+                        <td>
+                          <button
+                            type="button"
+                            className="nr-btn-ghost"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              props.onContextChange({ category: cat.categoryEvidence?.label ?? cat.label, page: 1 });
+                            }}
+                          >
+                            筛此品类 →
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  });
+                })()}
                 {(!sections.structure?.categories || sections.structure.categories.length === 0) && (
                   <tr>
                     <td colSpan={5}><div className="nr-empty-box">当前范围暂无来源类目结构汇总。</div></td>
@@ -717,7 +795,7 @@ export function IntegratedProductsPerformance({
                             className="nr-btn-ghost"
                             onClick={(e) => {
                               e.stopPropagation();
-                              onSelect(row);
+                              setDrawerRow(row);
                             }}
                           >
                             详情 →

@@ -432,8 +432,11 @@ export default function ComparisonColumn(props: NetshopColumnProps) {
     if (structureTab === "distribution") return [];
     const bucketNames: string[] = [];
     const seen = new Set<string>();
+    const objectPayTotals = new Map<string, number>();
     structureItems.forEach((item) => {
       const list = structureTab === "priceBands" ? item[structurePeriod].priceBands : item[structurePeriod].categories;
+      const sumPay = list.reduce((acc, b) => acc + Math.max(0, metricNumeric(b.payment) ?? 0), 0);
+      objectPayTotals.set(item.objectKey, sumPay);
       list.slice(0, 8).forEach((b) => {
         if (!seen.has(b.label)) {
           seen.add(b.label);
@@ -441,22 +444,41 @@ export default function ComparisonColumn(props: NetshopColumnProps) {
         }
       });
     });
-    return bucketNames.slice(0, 8).map((bucketLabel) => {
+    const built = bucketNames.slice(0, 8).map((bucketLabel) => {
+      let maxPay = 0;
       const entries = structureItems.map((item, idx) => {
         const list = structureTab === "priceBands" ? item[structurePeriod].priceBands : item[structurePeriod].categories;
         const found = list.find((b) => b.label === bucketLabel);
         const share = found ? metricNumeric(found.share) : null;
         const pay = found ? metricNumeric(found.payment) : null;
+        if (pay !== null && pay > maxPay) maxPay = pay;
+        const totalPay = objectPayTotals.get(item.objectKey) ?? 0;
+        const fallbackRatio = share === null && pay !== null && pay > 0 && totalPay > 0 ? pay / totalPay : 0;
+        const payText = fmtCnyCompact(pay);
+        const barRatio = share !== null ? share : fallbackRatio;
+        const displayText = share !== null ? `${(share * 100).toFixed(1)}%` : pay !== null && pay > 0 ? payText : "—";
+        const tooltip =
+          share !== null
+            ? `${payText}（占比 ${(share * 100).toFixed(1)}%）`
+            : pay !== null && pay > 0 && totalPay > 0
+              ? `已覆盖成交 ${payText}（约占已覆盖 ${((pay / totalPay) * 100).toFixed(1)}%）`
+              : payText;
         return {
           objectKey: item.objectKey,
           objectName: objectLabel(item.objectKey),
           color: NETSHOP_SERIES_PALETTE[idx % NETSHOP_SERIES_PALETTE.length],
-          share: share ?? 0,
-          shareText: share !== null ? `${(share * 100).toFixed(1)}%` : "—",
-          payText: fmtCnyCompact(pay),
+          barRatio,
+          displayText,
+          tooltip,
         };
       });
-      return { label: bucketLabel, entries };
+      return { label: bucketLabel, maxPay, entries };
+    });
+    return built.sort((a, b) => {
+      const aUnknown = a.label.includes("未知") ? 1 : 0;
+      const bUnknown = b.label.includes("未知") ? 1 : 0;
+      if (aUnknown !== bUnknown) return aUnknown - bUnknown;
+      return b.maxPay - a.maxPay;
     });
   })();
 
@@ -481,6 +503,7 @@ export default function ComparisonColumn(props: NetshopColumnProps) {
             aria-selected={intent.mode === "platform"}
             onClick={() =>
               change({
+                outlets: [],
                 comparisonIntent: { ...intent, mode: "platform" },
                 comparisonPrefs: publicPrefs({ ...prefs, chartObjectKeys: [] }),
                 page: 1,
@@ -517,7 +540,10 @@ export default function ComparisonColumn(props: NetshopColumnProps) {
             onChange={(values) =>
               change({
                 platforms: values.filter((v): v is "京东" | "天猫" => v === "京东" || v === "天猫"),
-                outlets: context.outlets.filter((key) => !values.length || values.includes(key.split("\u001f")[0])),
+                outlets:
+                  intent.mode === "platform"
+                    ? []
+                    : context.outlets.filter((key) => !values.length || values.includes(key.split("\u001f")[0])),
                 dimension: !values.length || values.includes("天猫") ? "spu" : context.dimension,
                 comparisonIntent: { ...intent, category: { mode: "all" } },
                 comparisonPrefs: publicPrefs({ ...prefs, chartObjectKeys: [] }),
@@ -540,7 +566,7 @@ export default function ComparisonColumn(props: NetshopColumnProps) {
         </div>
 
         <div className="nr-control-group" ref={dateContainerRef}>
-          <div className="nr-date-wrap">
+          <div className="nr-date-wrap date-selector">
             <button
               type="button"
               className="nr-date-btn"
@@ -590,7 +616,7 @@ export default function ComparisonColumn(props: NetshopColumnProps) {
           </select>
 
           {intent.selectedBaseline.kind === "custom" && baselineWindow && (
-            <div className="nr-date-wrap">
+            <div className="nr-date-wrap date-selector">
               <button
                 type="button"
                 className="nr-date-btn"
@@ -724,6 +750,17 @@ export default function ComparisonColumn(props: NetshopColumnProps) {
           </NetshopScopePopover>
         </div>
       </section>
+
+      {intent.mode === "platform" && context.outlets.length > 0 && (
+        <div className="nr-alert-banner" role="status">
+          <span>
+            当前沿用了前序页面的店铺筛选（仅含 {context.outlets.length} 家店），平台对比将只汇总已选店铺；多平台同时对比时请先恢复全店。
+          </span>
+          <button type="button" className="nr-btn" onClick={() => change({ outlets: [], page: 1 })}>
+            恢复全平台全部店铺
+          </button>
+        </div>
+      )}
 
       {intent.category.mode !== "all" && (
         <div className="nr-alert-banner" role="status">
@@ -1030,13 +1067,13 @@ export default function ComparisonColumn(props: NetshopColumnProps) {
                                   <div
                                     className="nr-gbar-fill"
                                     style={{
-                                      width: `${Math.min(100, Math.max(entry.share > 0 ? 3 : 0, entry.share * 100)).toFixed(1)}%`,
+                                      width: `${Math.min(100, Math.max(entry.barRatio > 0 ? 3 : 0, entry.barRatio * 100)).toFixed(1)}%`,
                                       background: entry.color,
                                     }}
                                   />
                                 </div>
-                                <span className="nr-gbar-val" title={entry.payText}>
-                                  {entry.shareText}
+                                <span className="nr-gbar-val" title={entry.tooltip}>
+                                  {entry.displayText}
                                 </span>
                               </div>
                             ))}

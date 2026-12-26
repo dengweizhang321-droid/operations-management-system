@@ -697,7 +697,7 @@ export default function StorePanoramaView(props: NetshopColumnProps) {
             </select>
           </div>
 
-          <div className="nr-date-wrap" ref={dateWrapRef}>
+          <div className="nr-date-wrap date-selector" ref={dateWrapRef}>
             <button
               type="button"
               className="nr-date-btn"
@@ -755,6 +755,23 @@ export default function StorePanoramaView(props: NetshopColumnProps) {
           </div>
 
           <div className="nr-context-spacer">
+            {(() => {
+              const latestCutoff = metaFreshness
+                .map((f) => f.dataThrough)
+                .filter((d): d is string => Boolean(d))
+                .sort()
+                .at(-1);
+              return latestCutoff && props.endDate > latestCutoff && props.startDate <= latestCutoff && props.onApplyPeriod ? (
+                <button
+                  type="button"
+                  className="nr-cutoff-chip"
+                  title={`当前所选截止日 ${props.endDate} 晚于最新数据日 ${latestCutoff}，对齐后可恢复完整转化率与环比`}
+                  onClick={() => props.onApplyPeriod?.(props.startDate, latestCutoff)}
+                >
+                  数据截至 {latestCutoff.slice(5)} · 对齐
+                </button>
+              ) : null;
+            })()}
             <button type="button" className="nr-btn" onClick={refresh}>↻ 刷新</button>
             <NetshopScopePopover label="平台口径" title="店铺分析 · 纯平台数据口径与覆盖">
               <div className="nr-popover-section">

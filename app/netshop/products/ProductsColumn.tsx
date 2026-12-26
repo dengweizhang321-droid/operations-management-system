@@ -313,6 +313,16 @@ export function ProductsColumn(props: NetshopColumnProps) {
                 商智 / 生意参谋数据截至 {latestFreshnessDate}
               </span>
             )}
+            {latestFreshnessDate && props.endDate > latestFreshnessDate && props.startDate <= latestFreshnessDate && props.onApplyPeriod && (
+              <button
+                type="button"
+                className="nr-cutoff-chip"
+                title={`当前所选截止日 ${props.endDate} 晚于最新数据日 ${latestFreshnessDate}，对齐后可恢复完整转化率与环比`}
+                onClick={() => props.onApplyPeriod?.(props.startDate, latestFreshnessDate)}
+              >
+                对齐至 {latestFreshnessDate.slice(5)}
+              </button>
+            )}
             <button type="button" className="nr-btn" onClick={handleCopyLink}>
               {copiedLink ? "✓ 已复制链接" : "🔗 复制带筛选的链接"}
             </button>
@@ -403,7 +413,7 @@ export function ProductsColumn(props: NetshopColumnProps) {
         {view !== "catalog" && (
           <section className="nr-context-bar" aria-label="商品表现核心筛选栏">
             {/* Red Box 1: 日期区间 | 粒度 | 对比 | 口径 | 表 */}
-            <div className="nr-date-wrap" ref={dateWrapRef}>
+            <div className="nr-date-wrap date-selector" ref={dateWrapRef}>
               <button
                 type="button"
                 className="nr-date-btn"

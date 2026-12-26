@@ -372,6 +372,20 @@ export default function IntegratedStoreOverview({
     });
   }, [growthItems]);
 
+  const growthSampleStats = useMemo(() => {
+    let pos = 0;
+    let neg = 0;
+    let count = 0;
+    for (const row of growthItems) {
+      const delta = metricNum(row.paymentDelta);
+      if (delta === null || delta === 0) continue;
+      count += 1;
+      if (delta > 0) pos += delta;
+      else neg += delta;
+    }
+    return { pos, neg, net: pos + neg, count };
+  }, [growthItems]);
+
   const seriesDetailRows = useMemo(
     () => (series ? panoramaSeriesRows(series, "current", SERIES_TABLE_COLUMNS, "payment") : []),
     [series],
@@ -768,7 +782,11 @@ export default function IntegratedStoreOverview({
               <p className="nr-card-sub">
                 {rightTabChoice === "changes"
                   ? product
-                    ? `全集配对 ${product.sections.structure.qualification.paired} 款 · 净变化 ${changes ? formatMetric(changes.netChange) : "—"}`
+                    ? metricNum(changes?.netChange) !== null
+                      ? `全集配对 ${product.sections.structure.qualification.paired} 款 · 净变化 ${changes ? formatMetric(changes.netChange) : "—"}`
+                      : growthSampleStats.count > 0
+                        ? `全集基期局部缺日，已展示 ${growthSampleStats.count} 款核心涨跌贡献（非全店净增）`
+                        : `全集配对 ${product.sections.structure.qualification.paired} 款 · 净变化 —`
                     : "等待平台商品比较数据"
                   : rightTabChoice === "watchlist"
                     ? efficiency
@@ -810,20 +828,55 @@ export default function IntegratedStoreOverview({
             {rightTabChoice === "changes" && (
               <>
                 {changes && (
-                  <div className="si-change-summary">
-                    <div>
-                      <span>正向拉动</span>
-                      <strong className="si-tone-up">{formatMetric(changes.growthPayment)}</strong>
+                  metricNum(changes.netChange) !== null ? (
+                    <div className="si-change-summary">
+                      <div>
+                        <span>正向拉动</span>
+                        <strong className="si-tone-up">{formatMetric(changes.growthPayment)}</strong>
+                      </div>
+                      <div>
+                        <span>负向拖累</span>
+                        <strong className="si-tone-down">{formatMetric(changes.declinePayment)}</strong>
+                      </div>
+                      <div>
+                        <span>可比净增</span>
+                        <strong>{formatMetric(changes.netChange)}</strong>
+                      </div>
                     </div>
-                    <div>
-                      <span>负向拖累</span>
-                      <strong className="si-tone-down">{formatMetric(changes.declinePayment)}</strong>
+                  ) : growthSampleStats.count > 0 ? (
+                    <div className="si-change-summary">
+                      <div>
+                        <span>已展示拉动</span>
+                        <strong className="si-tone-up">+{fmtCny(growthSampleStats.pos, true)}</strong>
+                      </div>
+                      <div>
+                        <span>已展示拖累</span>
+                        <strong className="si-tone-down">{fmtCny(growthSampleStats.neg, true)}</strong>
+                      </div>
+                      <div>
+                        <span>已展示合计</span>
+                        <strong title="因全集基期局部缺日，此处仅合计下方已配对异动商品">
+                          {growthSampleStats.net > 0 ? "+" : ""}
+                          {fmtCny(growthSampleStats.net, true)}
+                        </strong>
+                      </div>
                     </div>
-                    <div>
-                      <span>可比净增</span>
-                      <strong>{formatMetric(changes.netChange)}</strong>
+                  ) : (
+                    <div className="si-change-summary">
+                      <div>
+                        <span>正向拉动</span>
+                        <strong className="si-tone-up">—</strong>
+                      </div>
+                      <div>
+                        <span>负向拖累</span>
+                        <strong className="si-tone-down">—</strong>
+                      </div>
+                      <div>
+                        <span>可比净增</span>
+                        <strong>—</strong>
+                      </div>
                     </div>
-                  </div>
+                  )
                 )}
                 <NetshopHorizontalBars
                   items={growthBars}
@@ -1097,7 +1150,7 @@ export default function IntegratedStoreOverview({
                         className="nr-btn-ghost"
                         onClick={(event) => {
                           event.stopPropagation();
-                          onSelect(row);
+                          setDrawer({ kind: "product", row });
                         }}
                       >
                         详情 →

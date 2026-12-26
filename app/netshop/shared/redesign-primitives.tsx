@@ -153,6 +153,13 @@ export function NetshopSlideDrawer({
   );
 }
 
+function shouldShowXTick(index: number, total: number, step: number): boolean {
+  if (total <= 1) return true;
+  if (index === total - 1) return true;
+  if (index % step !== 0) return false;
+  return total - 1 - index >= Math.max(1, Math.ceil(step * 0.65));
+}
+
 function buildSegmentedPath(
   values: Array<number | null | undefined>,
   xAt: (index: number) => number,
@@ -537,7 +544,7 @@ export function NetshopDualAxisChart({
 
           {/* X-axis labels */}
           {points.map((p, i) =>
-            i % xStep === 0 || i === points.length - 1 ? (
+            shouldShowXTick(i, points.length, xStep) ? (
               <text key={`x-${p.key}`} x={cx(i)} y={height - 8} textAnchor="middle">
                 {p.shortLabel}
               </text>
@@ -716,7 +723,7 @@ export function NetshopStackedShareBar({
               title={`${seg.label}：${seg.amountText}（${pct.toFixed(1)}%）`}
               onClick={seg.onClick}
             >
-              {pct >= 11 ? `${seg.label} ${pct.toFixed(1)}%` : pct >= 6 ? `${pct.toFixed(0)}%` : ""}
+              {pct >= 14 ? `${seg.label} ${pct.toFixed(1)}%` : pct >= 7 ? `${pct.toFixed(0)}%` : ""}
             </div>
           );
         })}
@@ -894,7 +901,7 @@ export function NetshopMultiSeriesChart({
           )}
 
           {longest.points.map((pt, i) =>
-            i % xStep === 0 || i === longest.points.length - 1 ? (
+            shouldShowXTick(i, longest.points.length, xStep) ? (
               <text key={`x-${i}`} x={cx(i)} y={height - 8} textAnchor="middle">
                 {pt.label.length > 5 ? pt.label.slice(5) : pt.label}
               </text>
