@@ -120,7 +120,7 @@ class LateDeliveryTests(TestCase):
                 run, _generated, sent = self.run_once(True, payload, count=100)
                 self.assertEqual((run.status, sent), ("sent", 1))
                 self.assertLessEqual(len(run.content_text), monitor.MAX_CONTENT_LENGTH)
-                self.assertRegex(run.content_text, r"还有 \d+ 个没列出，见广东仓监控页\n来源：")
+                self.assertRegex(run.content_text, r"还有 \d+ 个没列出（紧急 \d+ 个），见广东仓监控页\n来源：")
                 self.assertEqual(run.content_text.splitlines()[-1], tail)
                 if payload:
                     self.assertIn("晚到计划：共 60 条没到齐", run.content_text)

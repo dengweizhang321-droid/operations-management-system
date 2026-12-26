@@ -141,7 +141,7 @@ class MonitorContractTests(SimpleTestCase):
                 listed = sum(line.startswith("商品名称：") for line in lines)
                 self.assertLessEqual(len(content), monitor.MAX_CONTENT_LENGTH - keep_free)
                 self.assertGreater(len(content), monitor.MAX_CONTENT_LENGTH - keep_free - 100)
-                self.assertEqual(lines[-2], f"还有 {100 - listed} 个没列出，见广东仓监控页")
+                self.assertEqual(lines[-2], f"还有 {100 - listed} 个没列出（紧急 {100 - listed} 个），见广东仓监控页")
                 self.assertTrue(lines[-1].startswith("来源："))
                 self.assertIn("紧急补货：100 个", content)
 
@@ -162,8 +162,9 @@ class MonitorContractTests(SimpleTestCase):
         self.assertLessEqual(len(content), monitor.MAX_CONTENT_LENGTH)
         self.assertEqual([number for number in range(40, 60) if f"| P{number} |" not in content], [])
         self.assertIn("补货预警", content)
-        self.assertRegex(content, r"还有 \d+ 个没列出，见广东仓监控页\n来源：")
+        self.assertRegex(content, r"还有 \d+ 个没列出（补货 \d+ 个），见广东仓监控页\n来源：")
         content = monitor.render(facts, reply, monitor.MAX_CONTENT_LENGTH - 700)
+        self.assertRegex(content, r"没列出（无库存 \d+ 个、补货 40 个），见广东仓监控页")
         self.assertNotIn("补货预警", content)
         self.assertIn("无库存可用\n商品名称 | 规格编码", content)
 
