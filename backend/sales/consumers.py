@@ -969,6 +969,7 @@ def _product_performance(principal: Principal, request: dict[str, object]) -> di
         truncated = True
         outlet_options = outlet_options[:500]
 
+    hide_cost = not bool(getattr(principal, "can_view_cost", True))
     return {
         **({"dataStartDate": data_start, "dataCutoffDate": data_cutoff}
            if request.get("includeBounds", True) else {}),
@@ -979,22 +980,23 @@ def _product_performance(principal: Principal, request: dict[str, object]) -> di
                 "productName": str(row["product_name"] or row["product_code"])[:300],
                 "specification": str(row["specification_value"] or "")[:300],
                 "category": str(row["category_value"] or "未分类")[:200],
-                "supplier": str(row["supplier_value"] or "")[:300],
+                "supplier": None if hide_cost else str(row["supplier_value"] or "")[:300],
                 "netQuantity": int(row["net_quantity"] or 0),
                 "grossSalesCents": int(row["gross_sales_cents"] or 0),
                 "refundAmountCents": int(row["refund_amount_cents"] or 0),
                 "netSalesCents": int(row["net_sales_cents"] or 0),
-                "costCents": int(row["cost_cents"] or 0),
+                "costCents": None if hide_cost else int(row["cost_cents"] or 0),
                 "feeCents": int(row["fee_cents"] or 0),
-                "grossProfitCents": int(row["gross_profit_cents"] or 0),
+                "grossProfitCents": None if hide_cost else int(row["gross_profit_cents"] or 0),
                 "absoluteQuantity": int(row["absolute_quantity"] or 0),
-                "absoluteCostCents": int(row["absolute_cost_cents"] or 0),
+                "absoluteCostCents": None if hide_cost else int(row["absolute_cost_cents"] or 0),
                 "outlets": outlets_by_product.get(str(row["product_code"]), []),
             }
             for row in returned_rows
         ],
         "outletOptions": outlet_options,
         "truncated": truncated,
+        **({"costHidden": True} if hide_cost else {}),
     }
 
 
@@ -1072,8 +1074,14 @@ def _netshop_product_metrics(principal: Principal, request: dict[str, object]) -
         str(item["platform"]) for item in [*identities, *scopes]
     }
     platform = next(iter(platforms)) if len(platforms) == 1 else ""
+    hide_cost = not bool(getattr(principal, "can_view_cost", True))
     if allowed_channels == []:
-        return {"dataCutoffDate": None, "platform": platform, "rows": []}
+        return {
+            "dataCutoffDate": None,
+            "platform": platform,
+            "rows": [],
+            **({"costHidden": True} if hide_cost else {}),
+        }
 
     base = _netshop_base(principal)
     if allowed_channels is not None:
@@ -1085,7 +1093,12 @@ def _netshop_product_metrics(principal: Principal, request: dict[str, object]) -
         )["value"]
         data_cutoff = cutoff.isoformat() if cutoff is not None else None
     if request["startDate"] is None or not identities:
-        return {"dataCutoffDate": data_cutoff, "platform": platform, "rows": []}
+        return {
+            "dataCutoffDate": data_cutoff,
+            "platform": platform,
+            "rows": [],
+            **({"costHidden": True} if hide_cost else {}),
+        }
 
     facts = _without_special_products(base).filter(
         business_date__gte=request["startDate"],
@@ -1175,6 +1188,11 @@ def _netshop_product_metrics(principal: Principal, request: dict[str, object]) -
             binary_text_key(item["salesProductCode"]),
         ),
     )
+    if hide_cost:
+        for row in rows:
+            row["grossProfitCents"] = None
+            row["absoluteCostCents"] = None
+        return {"dataCutoffDate": data_cutoff, "platform": platform, "rows": rows, "costHidden": True}
     return {"dataCutoffDate": data_cutoff, "platform": platform, "rows": rows}
 
 

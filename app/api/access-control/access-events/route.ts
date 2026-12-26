@@ -4,6 +4,7 @@ import { isPageId } from "@/lib/auth/page-catalog";
 import {
   STAFF_IP_HEADER,
   STAFF_SESSION_COOKIE_NAME,
+  getStaffPublicOrigin,
   isStaffEntryMisconfigured,
   isStaffEntryMode,
   readCookieValue,
@@ -48,7 +49,11 @@ export async function POST(request: Request) {
   if (isStaffEntryMisconfigured(runtimeEnv)) {
     return Response.json({ error: "员工入口配置不安全" }, { status: 503, headers: { "cache-control": "no-store" } });
   }
-  if (!isSameOriginWriteRequest(request)) {
+  const publicOrigin = getStaffPublicOrigin(runtimeEnv);
+  if (!publicOrigin) {
+    return Response.json({ error: "员工入口来源地址未配置" }, { status: 503, headers: { "cache-control": "no-store" } });
+  }
+  if (!isSameOriginWriteRequest(request, { expectedOrigin: publicOrigin })) {
     return Response.json({ error: "非法来源请求" }, { status: 403, headers: { "cache-control": "no-store" } });
   }
   const token = readCookieValue(request.headers.get("cookie"), STAFF_SESSION_COOKIE_NAME);

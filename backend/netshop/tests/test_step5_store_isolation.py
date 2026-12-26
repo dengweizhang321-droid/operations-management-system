@@ -135,20 +135,22 @@ class Step5StoreIsolationTests(TestCase):
         self._seed_store(self.store_b, sku="SKU-B-2002", spu="SPU-B-2002", amt=999000, spend=88800, waiter="客服小乙")
 
         # Seed workflow records: one for Store A, one for Store B, one with blank shop_name.
+        from datetime import datetime, timedelta, timezone as dt_timezone
+        wf_occurred = datetime(2026, 12, 20, 10, 0, tzinfo=dt_timezone(timedelta(hours=8)))
         WorkflowOperationRecord.objects.create(
             id="wf-a", record_type="inspection", title="A店巡店", status="正常", priority="normal",
             platform=self.store_a.platform, channel=self.store_a.sales_channel, shop_name=self.store_a.netshop_shop_name,
-            occurred_at=now, created_by=ADMIN_EMAIL, updated_by=ADMIN_EMAIL,
+            occurred_at=wf_occurred, created_by=ADMIN_EMAIL, updated_by=ADMIN_EMAIL,
         )
         WorkflowOperationRecord.objects.create(
             id="wf-b", record_type="inspection", title="B店巡店", status="正常", priority="normal",
             platform=self.store_b.platform, channel=self.store_b.sales_channel, shop_name=self.store_b.netshop_shop_name,
-            occurred_at=now, created_by=ADMIN_EMAIL, updated_by=ADMIN_EMAIL,
+            occurred_at=wf_occurred, created_by=ADMIN_EMAIL, updated_by=ADMIN_EMAIL,
         )
         WorkflowOperationRecord.objects.create(
             id="wf-blank", record_type="inspection", title="无店名事项", status="正常", priority="normal",
             platform=self.store_a.platform, channel="", shop_name="",
-            occurred_at=now, created_by=ADMIN_EMAIL, updated_by=ADMIN_EMAIL,
+            occurred_at=wf_occurred, created_by=ADMIN_EMAIL, updated_by=ADMIN_EMAIL,
         )
 
     def _seed_store(self, store, *, sku: str, spu: str, amt: int, spend: int, waiter: str):
@@ -454,14 +456,194 @@ class Step5StoreIsolationTests(TestCase):
                 target_dir.mkdir(parents=True, exist_ok=True)
                 (target_dir / "ok.txt").write_text("ok", encoding="utf-8")
 
-            with patch.object(os, "killpg") as mock_killpg:
-                ok, msg = staff_entry_control.update_after_publish(
-                    layout, "abcdef1234567890",
-                    export_fn=fake_export,
-                    ensure_fn=lambda l: (ensure_calls.append(l), (True, "ensured"))[1],
-                )
+            killed = []
+            cmds = iter(["node staff-entry --port 3100", "", ""])
+            ok, msg = staff_entry_control.update_after_publish(
+                layout, "abcdef1234567890",
+                export_fn=fake_export,
+                ensure_fn=lambda l: (ensure_calls.append(l), (True, "ensured"))[1],
+                command_line_fn=lambda _pid: next(cmds, ""),
+                killpg_fn=lambda pid, sig: killed.append((pid, sig)),
+                sleep_fn=lambda _s: None,
+            )
             self.assertTrue(ok, msg)
             self.assertEqual(len(ensure_calls), 1)
-            mock_killpg.assert_called_once()
+            self.assertEqual(len(killed), 1)
             saved = json.loads(pid_file.read_text(encoding="utf-8"))
             self.assertEqual(saved["entry"], {})
+
+    def test_staff_entry_control_refuses_pid_reuse_and_waits_for_exit(self):
+        repo_root = str(Path(__file__).resolve().parents[3])
+        if repo_root not in sys.path:
+            sys.path.insert(0, repo_root)
+        from tools.mac.stack import staff_entry_control, stack_layout
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            layout = stack_layout.Layout(app_root=root, pg_root=root / "pg", source_repo=root, support_dir=root / "support", home=root)
+            runtime = layout.runtime_dir
+            runtime.mkdir(parents=True, exist_ok=True)
+            gw_cfg = runtime / "gw.json"
+            env_file = runtime / "entry.env"
+            gw_cfg.write_text("{}", encoding="utf-8")
+            env_file.write_text("TERUISI_ENTRY_MODE=staff\n", encoding="utf-8")
+            os.chmod(env_file, 0o600)
+            (runtime / "staff-entry-enabled.json").write_text(
+                json.dumps({"enabled": True, "gatewayConfigPath": str(gw_cfg), "entryEnvPath": str(env_file)}),
+                encoding="utf-8",
+            )
+            old_rel = root / ".runtime/staff-entry/releases/old123"
+            old_rel.mkdir(parents=True)
+            pid_file = runtime / "staff-entry.pids.json"
+            pid_file.write_text(json.dumps({"entry": {"pid": 42424, "release": str(old_rel)}}), encoding="utf-8")
+
+            def fake_export(_repo, _commit, target_dir):
+                target_dir.mkdir(parents=True, exist_ok=True)
+                (target_dir / "ok.txt").write_text("ok", encoding="utf-8")
+
+            # 1. Foreign PID reuse -> refuse to kill, do NOT call ensure_fn
+            killed = []
+            ensured = []
+            ok, msg = staff_entry_control.update_after_publish(
+                layout, "1111111111111111",
+                export_fn=fake_export,
+                ensure_fn=lambda l: (ensured.append(l), (True, "ensured"))[1],
+                command_line_fn=lambda _pid: "python3 unrelated-daemon",
+                killpg_fn=lambda pid, sig: killed.append((pid, sig)),
+                kill_fn=lambda pid, sig: killed.append((pid, sig)),
+                sleep_fn=lambda _s: None,
+            )
+            self.assertFalse(ok)
+            self.assertIn("staff_entry_pid_mismatch", msg)
+            self.assertEqual(killed, [])
+            self.assertEqual(ensured, [])
+
+            # 2. Matching PID waits for SIGTERM exit before calling ensure_fn
+            import signal
+            events = []
+            state = {"polls": 0}
+            def fake_cmd(_pid):
+                state["polls"] += 1
+                # alive on initial check, alive twice during poll, exited on 4th
+                return "node staff-entry" if state["polls"] <= 3 else ""
+            def fake_killpg(pid, sig):
+                events.append(("killpg", pid, sig))
+            def fake_sleep(_s):
+                events.append(("sleep",))
+            def fake_ensure(_layout):
+                events.append(("ensure",))
+                return True, "ensured"
+            clock = {"t": 0.0}
+            def fake_mono():
+                clock["t"] += 0.2
+                return clock["t"]
+            ok, msg = staff_entry_control.update_after_publish(
+                layout, "2222222222222222",
+                export_fn=fake_export,
+                ensure_fn=fake_ensure,
+                command_line_fn=fake_cmd,
+                killpg_fn=fake_killpg,
+                sleep_fn=fake_sleep,
+                monotonic_fn=fake_mono,
+                stop_timeout_seconds=5.0,
+            )
+            self.assertTrue(ok, msg)
+            self.assertEqual(events[0], ("killpg", 42424, signal.SIGTERM))
+            self.assertEqual(events[-1], ("ensure",))
+            self.assertIn(("sleep",), events)
+
+    def test_workflow_operations_records_get_allowed_for_store_panorama_post_and_tasks_denied(self):
+        # GET /api/workflow/operations-records succeeds for store-panorama with scoped records only
+        path = f"/api/workflow/operations-records?{urlencode({'shopName': self.store_a.netshop_shop_name, 'from': f'{DAY}T00:00:00+08:00', 'to': '2026-12-21T00:00:00+08:00'})}"
+        resp = self._get(path, pages=["store-panorama"], staff_key=True, req_id="wf-get-a")
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self._assert_zero_sibling_leak(resp.content.decode("utf-8"))
+        ids = [item["id"] for item in resp.json()["items"]]
+        self.assertEqual(ids, ["wf-a"])
+
+        # Same endpoint through panorama_workflow_client with configured reader base URL
+        import io
+        from netshop.panorama_workflow_client import read_panorama_workflow
+        from urllib.parse import urlsplit as _split
+
+        class _Headers:
+            def __init__(self, mapping: dict[str, str]):
+                self._m = {k.lower(): v for k, v in mapping.items()}
+            def get(self, key: str, default: str = "") -> str:
+                return self._m.get(key.lower(), default)
+            def get_all(self, key: str, default=None):
+                v = self._m.get(key.lower())
+                return [v] if v is not None else (default if default is not None else [])
+
+        class _FakeResp(io.BytesIO):
+            def __init__(self, body: bytes, status: int, headers: dict[str, str]):
+                super().__init__(body)
+                self.status = status
+                self.headers = _Headers(headers)
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+
+        def fake_open(req, deadline=None, timeout_cap=None):
+            parsed = _split(req.full_url)
+            rel = parsed.path + ("?" + parsed.query if parsed.query else "")
+            django_headers = {f"HTTP_{k.upper().replace('-', '_')}": v for k, v in req.header_items()}
+            r = self.client.get(rel, **django_headers)
+            hdrs = {k: v for k, v in r.items()}
+            return _FakeResp(r.content, r.status_code, hdrs)
+
+        principal = Principal(
+            email=STAFF_EMAIL, display_name="StaffA", role="viewer",
+            scope=self.scope_a, pages=("store-panorama",), can_view_cost=False,
+        )
+        with patch.dict(os.environ, {"TERUISI_DJANGO_WORKFLOW_READER_BASE_URL": "http://127.0.0.1:8004"}), \
+             patch("netshop.panorama_workflow_client.open_bounded_consumer_request", side_effect=fake_open):
+            wf_data = read_panorama_workflow(
+                principal,
+                {"platform": self.store_a.platform, "shopName": self.store_a.netshop_shop_name, "startDate": DAY, "endDate": DAY},
+                deadline=time.monotonic() + 10,
+            )
+        self.assertEqual([item["id"] for item in wf_data["items"]], ["wf-a"])
+
+        # POST /api/workflow/operations-records stays 403
+        post_path = "/api/workflow/operations-records"
+        post_body = json.dumps({"type": "note", "title": "x", "shopName": self.store_a.netshop_shop_name}).encode("utf-8")
+        claims = {"email": STAFF_EMAIL, "displayName": "StaffA", "role": "viewer", "scope": self.scope_a, "pages": ["store-panorama"], "canViewCost": False}
+        encoded = base64.urlsafe_b64encode(json.dumps(claims, ensure_ascii=False).encode("utf-8")).decode("ascii").rstrip("=")
+        ts = str(int(time.time()))
+        digest = hashlib.sha256(post_body).hexdigest()
+        canonical = "\n".join(["v1", ts, "wf-post", "POST", post_path, "", digest, encoded])
+        sig = "v1=" + hmac.new(STAFF_SECRET.encode("utf-8"), canonical.encode("utf-8"), hashlib.sha256).hexdigest()
+        r_post = self.client.post(
+            post_path, data=post_body, content_type="application/json",
+            HTTP_X_TERUISI_PRINCIPAL=encoded, HTTP_X_TERUISI_TIMESTAMP=ts,
+            HTTP_X_TERUISI_REQUEST_ID="wf-post", HTTP_X_TERUISI_CONTENT_SHA256=digest,
+            HTTP_X_TERUISI_SIGNATURE=sig, HTTP_X_TERUISI_KEY="staff",
+        )
+        self.assertEqual(r_post.status_code, 403, r_post.content)
+
+        # GET /api/workflow/tasks stays 403
+        r_tasks = self._get("/api/workflow/tasks", pages=["store-panorama"], staff_key=True, req_id="wf-tasks")
+        self.assertEqual(r_tasks.status_code, 403, r_tasks.content)
+
+    def test_access_control_development_urls_dispatch_get_and_post(self):
+        import importlib
+        import access_control.urls as ac_urls
+
+        with override_settings(DJANGO_PROCESS_ROLE="development"):
+            reloaded = importlib.reload(ac_urls)
+            matches = [p for p in reloaded.urlpatterns if getattr(p, "pattern", None) and str(p.pattern) == "access-events"]
+            self.assertEqual(len(matches), 1)
+            dispatcher = matches[0].callback
+            from django.http import JsonResponse
+            from django.test import RequestFactory
+            rf = RequestFactory()
+            with patch.object(reloaded.views, "access_events_read", return_value=JsonResponse({"ok": "get"}, status=200)) as mock_get, \
+                 patch.object(reloaded.views, "access_events_write", return_value=JsonResponse({"ok": "post"}, status=201)) as mock_post:
+                self.assertEqual(dispatcher(rf.get("/api/access-control/access-events")).status_code, 200)
+                self.assertEqual(dispatcher(rf.post("/api/access-control/access-events")).status_code, 201)
+                self.assertEqual(dispatcher(rf.delete("/api/access-control/access-events")).status_code, 405)
+                mock_get.assert_called_once()
+                mock_post.assert_called_once()
+        importlib.reload(ac_urls)

@@ -29,6 +29,7 @@ class Store:
     platform: str
     netshop_shop_name: str
     sales_channel: str
+    sales_shop_name: str = ""
 
 
 def registered_stores() -> dict[str, dict[str, Any]]:
@@ -59,10 +60,12 @@ def _store(row: dict[str, Any]) -> Store:
         alias = CONTROLLED_JD_ALIASES.get(shop_name)
         if alias is None:
             raise StoreScopeError(f"京东店铺缺少吉客云渠道对照：{row['storeKey']}")
+        sales_shop_name = alias[0]
         sales_channel = alias[1]
     else:
+        sales_shop_name = shop_name
         sales_channel = shop_name
-    return Store(row["storeKey"], platform, shop_name, sales_channel)
+    return Store(row["storeKey"], platform, shop_name, sales_channel, sales_shop_name)
 
 
 def resolve_store(store_key: object) -> Store:

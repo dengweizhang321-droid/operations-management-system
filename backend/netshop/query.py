@@ -515,10 +515,16 @@ def product_catalog(
             code="service_unavailable",
             status=503,
         )
+    hide_cost = not bool(getattr(principal, "can_view_cost", True)) or bool(sales_data.get("costHidden"))
     items: list[dict[str, object]] = []
     for item, sales_code in internal_items:
         if item["platform"] == "京东":
             item.update(metrics.get((str(item["platform"]), str(item["shopName"]), sales_code), _empty_sales()))
+        if hide_cost:
+            item["costPriceCents"] = None
+            item["grossMarginRate"] = None
+            if isinstance(item.get("erpMapping"), dict) and "costPriceCents" in item["erpMapping"]:
+                item["erpMapping"] = {**item["erpMapping"], "costPriceCents": None}
         items.append(item)
     closing_freshness, closing_sales_revision = read_sales_consumer(
         principal, {"operation": "freshness"}
@@ -539,6 +545,7 @@ def product_catalog(
             "returned": len(items),
             "truncated": offset + len(items) < total,
         },
+        **({"costHidden": True} if hide_cost else {}),
     }
     if filter_binding is not None:
         erp_supported = filter_capabilities["fields"].get("erp_mapping_lookup") is True

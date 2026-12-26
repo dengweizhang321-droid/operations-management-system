@@ -53,8 +53,14 @@ READ_ROLES = {"viewer", "analyst", "operator", "admin"}
 WRITE_ROLES = {"operator", "admin"}
 
 
-def _operations_principal(request: HttpRequest, roles: set[str], *, unrestricted: bool = False) -> Principal:
-    principal = verify_principal(request)
+def _operations_principal(
+    request: HttpRequest,
+    roles: set[str],
+    *,
+    unrestricted: bool = False,
+    store_page: str | tuple[str, ...] | None = None,
+) -> Principal:
+    principal = verify_principal(request, store_page=store_page)
     if principal.role not in roles:
         raise PrincipalEnvelopeError("当前角色无权访问", status=403, code="insufficient_role")
     if unrestricted and principal.scope is not None:
@@ -329,7 +335,7 @@ def templates(request: HttpRequest) -> JsonResponse:
 def operation_records(request: HttpRequest) -> JsonResponse:
     try:
         if request.method == "GET":
-            principal = _operations_principal(request, READ_ROLES)
+            principal = _operations_principal(request, READ_ROLES, store_page="store-panorama")
             payload, revision = _consistent_read(lambda: list_records(_record_options(request), principal))
             return _json(payload, revision=revision)
         principal = _operations_principal(request, WRITE_ROLES); payload = _body(request)

@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import scan_staff_bundle  # noqa: E402
@@ -224,6 +225,12 @@ def update_after_publish(
     *,
     export_fn=_export_clean_release,
     ensure_fn=ensure_running,
+    command_line_fn=stack_process.command_line,
+    killpg_fn=os.killpg,
+    kill_fn=os.kill,
+    sleep_fn=time.sleep,
+    monotonic_fn=time.monotonic,
+    stop_timeout_seconds: float = 10.0,
 ) -> tuple[bool, str]:
     """Export clean release, run optional build, scan for secrets, keep last 2, never fail main publish."""
     cfg = enabled_config(layout)
@@ -245,7 +252,7 @@ def update_after_publish(
         pointer.parent.mkdir(parents=True, exist_ok=True)
         pointer.write_text(json.dumps({"commit": commit, "path": str(release_dir)}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         _prune_old_releases(layout, keep=2)
-        # If the running 3100 entry worker points at a previous release, stop it so ensure_fn starts the new release.
+        # If the running 3100 entry worker points at a previous release, verify ownership and wait for clean exit before restarting.
         pid_file = layout.runtime_dir / "staff-entry.pids.json"
         if pid_file.is_file():
             try:
@@ -255,13 +262,40 @@ def update_after_publish(
                 running_release = str((entry or {}).get("release") or "")
                 if entry_pid > 1 and running_release and running_release != str(release_dir):
                     import signal
-                    try:
-                        os.killpg(entry_pid, signal.SIGTERM)
-                    except OSError:
+                    cmd = command_line_fn(entry_pid)
+                    if cmd and "staff-entry" not in cmd:
+                        return False, f"staff_entry_pid_mismatch:{entry_pid}"
+                    if cmd and "staff-entry" in cmd:
                         try:
-                            os.kill(entry_pid, signal.SIGTERM)
-                        except OSError:
+                            killpg_fn(entry_pid, signal.SIGTERM)
+                        except ProcessLookupError:
                             pass
+                        except OSError:
+                            try:
+                                kill_fn(entry_pid, signal.SIGTERM)
+                            except OSError:
+                                pass
+                        deadline = monotonic_fn() + max(0.0, stop_timeout_seconds)
+                        while command_line_fn(entry_pid) and monotonic_fn() < deadline:
+                            sleep_fn(0.1)
+                        still_cmd = command_line_fn(entry_pid)
+                        if still_cmd and "staff-entry" in still_cmd:
+                            try:
+                                killpg_fn(entry_pid, signal.SIGKILL)
+                            except ProcessLookupError:
+                                pass
+                            except OSError:
+                                try:
+                                    kill_fn(entry_pid, signal.SIGKILL)
+                                except OSError:
+                                    pass
+                            kill_deadline = monotonic_fn() + 2.0
+                            while command_line_fn(entry_pid) and monotonic_fn() < kill_deadline:
+                                sleep_fn(0.1)
+                            if command_line_fn(entry_pid):
+                                return False, f"staff_entry_stop_timeout:{entry_pid}"
+                        elif still_cmd:
+                            return False, f"staff_entry_pid_mismatch:{entry_pid}"
                     records["entry"] = {}
                     pid_file.write_text(json.dumps(records, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
                     os.chmod(pid_file, 0o600)

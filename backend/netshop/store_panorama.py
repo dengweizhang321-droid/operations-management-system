@@ -952,6 +952,10 @@ def read_store_panorama(principal, params: QueryDict):
         )
         if shop_insights is not None:
             payload["shopInsights"] = shop_insights
+        if not bool(getattr(principal, "can_view_cost", True)) or (
+            sources["sales"]["state"] == "ready" and bool(sources["sales"]["data"].get("costHidden"))
+        ):
+            payload["costHidden"] = True
         if len(_encode_response(payload)) > MAX_RESPONSE_BYTES:
             raise NetshopApiError("全景完整信封超过2MiB，请缩小范围", code="quality_incomplete", status=422)
         _budget(deadline)

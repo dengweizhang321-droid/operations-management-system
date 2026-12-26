@@ -860,8 +860,8 @@ export default function Home() {
               onRetry={() => { resetReloadableLazyScope(active); }}
               onOpenDashboard={() => selectModule("dashboard")}
             >
-              {!shellLocationReady ? (
-                <ModuleLoadingState title="正在打开目标工作区">正在读取当前页面位置与统计周期…</ModuleLoadingState>
+              {!authReady || !shellLocationReady ? (
+                <ModuleLoadingState title="正在打开目标工作区">正在读取当前页面位置与登录状态…</ModuleLoadingState>
               ) : isStaffMode && !isStaffRouteAllowed ? (
                 <section className="panel" role="alert" style={{ maxWidth: 480, margin: "72px auto", padding: 28, textAlign: "center" }}>
                   <h2 style={{ margin: "0 0 8px", fontSize: 18 }}>没有权限</h2>

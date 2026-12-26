@@ -53,6 +53,16 @@ COST_EXACT_KEYS = frozenset({
     "grossMarginBps",
     "gross_margin_bps",
     "cost",
+    "costCents",
+    "cost_cents",
+    "costPriceCents",
+    "cost_price_cents",
+    "absoluteCostCents",
+    "absolute_cost_cents",
+    "reportedGrossProfitCents",
+    "reported_gross_profit_cents",
+    "netCostCents",
+    "net_cost_cents",
     "orderMargin",
     "largeMargin",
     "largeMarginRate",
@@ -62,6 +72,11 @@ _COST_KEY_RE = re.compile(
     r"(?:cost_?amount|gross_?profit|gross_?margin|untaxed_?gross|break_?even_?roi|"
     r"after_?margin_?profit|post_?margin_?profit|estimated_?gross_?margin|"
     r"purchase_?price|settlement_?price|inventory_?value|supplier_?name)",
+    re.IGNORECASE,
+)
+
+_COST_SORT_RE = re.compile(
+    r"(?:cost|profit|margin|break_?even|supplier|purchase|settlement|inventory_?value)",
     re.IGNORECASE,
 )
 
@@ -96,7 +111,8 @@ def assert_cost_sort_allowed(sort_by: str | None, principal: Any) -> None:
     """Reject sorting by cost/margin/profit fields when cost visibility is off."""
     if not should_hide_cost(principal) or not sort_by:
         return
-    if sort_by in COST_SORT_KEYS or _COST_KEY_RE.search(sort_by):
+    normalized = sort_by.strip().lstrip("+-").strip()
+    if normalized in COST_SORT_KEYS or _COST_KEY_RE.search(normalized) or _COST_SORT_RE.search(normalized):
         raise SalesAccessError("当前账号无权按成本或毛利排序")
 
 

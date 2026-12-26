@@ -188,7 +188,11 @@ def _assert_sales_store_filters(principal, request: HttpRequest, params: dict[st
         raise SalesAccessError(str(error)) from error
     allowed_platforms = {s.platform for s in stores}
     allowed_channels = {s.sales_channel for s in stores}
-    allowed_shops = {(s.platform, s.sales_channel) for s in stores} | {(s.platform, s.netshop_shop_name) for s in stores}
+    allowed_shops = (
+        {(s.platform, s.sales_channel) for s in stores}
+        | {(s.platform, s.netshop_shop_name) for s in stores}
+        | {(s.platform, s.sales_shop_name) for s in stores if s.sales_shop_name}
+    )
     # Reject raw whitespace/case/foreign variants before splitting/trimming.
     for raw_key in ("channel", "channels"):
         for raw in request.GET.getlist(raw_key):
@@ -384,7 +388,11 @@ def shop_detail(request: HttpRequest) -> JsonResponse:
         if principal.store_keys:
             from access_control.store_scope import resolve_principal_stores
             stores = resolve_principal_stores(principal.store_keys)
-            allowed_targets = {(s.platform, s.sales_channel) for s in stores} | {(s.platform, s.netshop_shop_name) for s in stores}
+            allowed_targets = (
+                {(s.platform, s.sales_channel) for s in stores}
+                | {(s.platform, s.netshop_shop_name) for s in stores}
+                | {(s.platform, s.sales_shop_name) for s in stores if s.sales_shop_name}
+            )
             if (params["targetPlatform"], params["targetShop"]) not in allowed_targets:
                 raise SalesAccessError("请求包含当前账号无权读取的店铺")
         payload, revision, _ = _consistent_read(lambda: apply_cost_visibility({

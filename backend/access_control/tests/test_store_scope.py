@@ -457,6 +457,7 @@ class EveryRouteRefusesStoreAccountsTests(TestCase):
         "/api/sales/category-analysis/detail",
         "/api/sales/category-analysis/subdivisions",
         "/api/sales/shop-detail",
+        "/api/workflow/operations-records",  # GET only for store-panorama; POST explicitly tested as 403
     }
     # One upload endpoint checks its binary content type before it reads the identity.
     ATTEMPTS = [("GET", "application/json"), *((method, "application/json") for method in ("POST", "PUT", "PATCH", "DELETE")),

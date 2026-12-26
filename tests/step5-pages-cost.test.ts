@@ -211,3 +211,148 @@ test("category-response and detail-response accept costHidden:true with null cos
   assert.equal(validSalesDetail(shopDetail, { kind: "shop", platform: "京东", shop: STORE_A_NAME }, "2026-12-20", "2026-12-20"), true);
   assert.equal(validSalesDetail({ ...shopDetail, costHidden: false }, { kind: "shop", platform: "京东", shop: STORE_A_NAME }, "2026-12-20", "2026-12-20"), false);
 });
+
+test("sales-periods-contract accepts costHidden:true with null cost fields and rejects leaks", async () => {
+  const { decodeSalesPeriodsForRequest, salesPeriodMetrics, salesPeriodMetricMetadata } = await import("@/lib/netshop/sales-periods-contract");
+  const day = "2026-12-20";
+  const win = { startDate: day, endExclusive: "2026-12-21", endDate: day, days: 1 };
+  const outlet = { platform: "京东", rawShopName: "志高商用设备旗舰店（亿用）", rawChannel: "京东-志高商用设备旗舰店（亿用）" };
+  const identityKey = JSON.stringify([outlet.platform, outlet.rawShopName, outlet.rawChannel]);
+  const makeValues = () => ({
+    netSalesCents: 100000,
+    positiveSalesCents: 100000,
+    refundCents: 0,
+    costCents: null,
+    grossProfitCents: null,
+    reportedGrossProfitCents: null,
+    feeCents: 0,
+    netQuantity: 2,
+    positiveQuantity: 2,
+    returnQuantity: 0,
+    netSalesExcludingAccessoriesCents: 100000,
+  });
+  const makePeriod = () => ({
+    values: makeValues(),
+    rowCount: 1,
+    rowPresence: true,
+    orders: {
+      basis: "ERP_order_no_only_within_exact_raw_source_identity",
+      trustedOrderCount: 1,
+      missingOrderNoRows: 0,
+      netAmountPerOrder: { unit: "CNY_CENT_PER_ORDER", value: 100000, numerator: 100000, denominator: 1, status: "available", reasonCode: null },
+    },
+    observations: {
+      basis: "imported_business_date_records",
+      requestedDays: 1,
+      observedDateCount: 1,
+      observedDateRanges: [{ startDate: day, endDate: day }],
+      completeness: "unknown",
+      absenceMeaning: "无记录日期不能判为店日缺源、真实零或完整结算",
+    },
+  });
+  const point = [
+    [win.startDate, win.endDate, win.endExclusive, win.days],
+    salesPeriodMetrics.map((k) => makeValues()[k]),
+    1,
+    1,
+    0,
+    100000,
+    1,
+    [[day, day]],
+  ];
+  const req = {
+    operation: "netshop_periods_v1" as const,
+    current: { startDate: day, endExclusive: "2026-12-21" },
+    baseline: { startDate: day, endExclusive: "2026-12-21" },
+    rawOutlets: [outlet],
+    seriesGrain: "day" as const,
+    seriesOutlets: [outlet],
+  };
+  const payload = {
+    schemaVersion: "netshop-sales-periods-v1",
+    operation: "netshop_periods_v1",
+    scopeKey: "a".repeat(64),
+    snapshotToken: "b".repeat(64),
+    requestedScope: { current: win, baseline: win, rawOutlets: [outlet], categories: [], seriesIntent: { grain: "day", rawOutlets: [outlet] } },
+    scopeMode: "restricted",
+    periods: { current: win, baseline: win },
+    periodTotals: { current: makePeriod(), baseline: makePeriod() },
+    items: [{ identity: outlet, identityKey, current: makePeriod(), baseline: makePeriod() }],
+    candidatePagination: { collection: "authorized_two_period_union_before_search_pagination", candidateCount: 1, filteredCount: 1, q: "", page: 1, pageSize: 20, returned: 1, hasMore: false, truncated: false },
+    latestRelevantBatch: null,
+    sourceRevisions: [{ domain: "sales", kind: "sales_erp_revision_pair", scopeKey: "a".repeat(64), revision: "5:3" }],
+    metricSemantics: { date: "d", netSalesCents: "n", costCents: "c", grossProfitCents: "g", reportedGrossProfitCents: "r", quantity: "q", orders: "o", category: "cat" },
+    metricMetadata: salesPeriodMetricMetadata,
+    series: {
+      schemaVersion: "netshop-sales-period-series-v1",
+      projection: "native-period-tuples-v1",
+      windowColumns: ["startDate", "endDate", "endExclusive", "days"],
+      metricColumns: [...salesPeriodMetrics],
+      pointColumns: ["window", "values", "rowCount", "trustedOrderCount", "missingOrderNoRows", "netAmountPerOrderValue", "observedDateCount", "observedDateRanges"],
+      scopeKey: "a".repeat(64),
+      intent: { grain: "day", rawOutlets: [outlet] },
+      periods: { current: win, baseline: win },
+      basis: { date: "imported_business_date", bucket: "clipped_calendar_day_week_monday_sunday_month", orders: "distinct_ERP_order_no_within_exact_raw_identity_and_bucket", category: "native_resolved_category_cohort", completeness: "unknown" },
+      metricMetadata: salesPeriodMetricMetadata,
+      sourceRevisions: [{ domain: "sales", kind: "sales_erp_revision_pair", scopeKey: "a".repeat(64), revision: "5:3" }],
+      items: [{ identity: outlet, identityKey, current: [point], baseline: [structuredClone(point)] }],
+      costHidden: true,
+    },
+    costHidden: true,
+  };
+  const decoded = decodeSalesPeriodsForRequest(payload, req, "5:3");
+  assert.equal(decoded.costHidden, true);
+  assert.equal(decoded.periodTotals.current.values.costCents, null);
+
+  const leaked = structuredClone(payload) as Record<string, any>;
+  leaked.periodTotals.current.values.costCents = 0;
+  assert.throws(() => decodeSalesPeriodsForRequest(leaked, req, "5:3"));
+  assert.throws(() => decodeSalesPeriodsForRequest({ ...payload, costHidden: false }, req, "5:3"));
+});
+
+test("access-events POST checks expectedOrigin from staff public origin for HTTPS gateway", async () => {
+  const { env } = await import("cloudflare:workers") as { env: Record<string, unknown> };
+  const route = await import("@/app/api/access-control/access-events/route");
+  const prevEnv = { ...env };
+  try {
+    Object.keys(env).forEach((k) => delete env[k]);
+    Object.assign(env, {
+      TERUISI_ENTRY_MODE: "staff",
+      TERUISI_STAFF_PUBLIC_ORIGIN: "https://staff.teruisi.example",
+      TERUISI_DJANGO_STAFF_SECRET: "s".repeat(32),
+      TERUISI_DJANGO_ACCESS_CONTROL_READER_BASE_URL: "http://127.0.0.1:8006",
+      TERUISI_DJANGO_ACCESS_CONTROL_WRITER_BASE_URL: "http://127.0.0.1:8007",
+    });
+
+    // Matching HTTPS public origin passes origin check even though request URL is HTTP 127.0.0.1 (reaches 401 no cookie)
+    const okOriginReq = new Request("http://127.0.0.1:3100/api/access-control/access-events", {
+      method: "POST",
+      headers: { origin: "https://staff.teruisi.example", "content-type": "application/json" },
+      body: JSON.stringify({ page: "store-panorama" }),
+    });
+    const rOk = await route.POST(okOriginReq);
+    assert.equal(rOk.status, 401);
+
+    // Wrong origin rejected with 403
+    const badOriginReq = new Request("http://127.0.0.1:3100/api/access-control/access-events", {
+      method: "POST",
+      headers: { origin: "https://evil.example", "content-type": "application/json" },
+      body: JSON.stringify({ page: "store-panorama" }),
+    });
+    const rBad = await route.POST(badOriginReq);
+    assert.equal(rBad.status, 403);
+
+    // Missing public origin rejected with 503
+    delete env.TERUISI_STAFF_PUBLIC_ORIGIN;
+    const missingReq = new Request("http://127.0.0.1:3100/api/access-control/access-events", {
+      method: "POST",
+      headers: { origin: "https://staff.teruisi.example", "content-type": "application/json" },
+      body: JSON.stringify({ page: "store-panorama" }),
+    });
+    const rMissing = await route.POST(missingReq);
+    assert.equal(rMissing.status, 503);
+  } finally {
+    Object.keys(env).forEach((k) => delete env[k]);
+    Object.assign(env, prevEnv);
+  }
+});

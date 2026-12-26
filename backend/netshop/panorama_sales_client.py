@@ -123,8 +123,10 @@ def read_panorama_sales(principal, context, *, deadline, grain="day"):
         periods[kind] = {"startDate": window["startDate"], "endDate": window["endDate"], "metrics": {key: _metric(key, row, ref) for key in KEYS}}
     platform, name = context["effectiveScope"]["shopKeys"][0].split("\x1f", 1)
     _budget(deadline)
+    cost_hidden = not bool(getattr(principal, "can_view_cost", True)) or bool(previous.get("costHidden"))
     return {"schemaVersion": SCHEMA_VERSION, "scope": {"platform": platform, "shopName": name, "startDate": context["periods"]["current"]["startDate"], "endDate": context["periods"]["current"]["endDate"]},
             "channel": identity["rawChannel"], "rawOutlets": [identity], "owning": owning, "sourceRevisions": _references(owning), "periods": periods,
+            **({"costHidden": True} if cost_hidden else {}),
             "comparisons": {key: {kind: {"value": None, "method": "percentage_points" if key == "largeMarginRate" else "relative_change", "status": "unavailable", "reasonCode": "incomplete_baseline"} for kind in ("previous", "yearAgo")} for key in KEYS},
             "daily": [], "items": [], "pagination": {"page": 1, "pageSize": 20, "total": 0, "returned": 0, "truncated": False, "hasMore": False},
             "limitations": [

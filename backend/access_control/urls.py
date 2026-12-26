@@ -1,8 +1,19 @@
 from django.conf import settings
+from django.http import JsonResponse
 from django.urls import path
 
 from . import views
 from system_backups.views import backups
+
+
+def _access_events_dispatch(request):
+    if request.method == "GET":
+        return views.access_events_read(request)
+    if request.method == "POST":
+        return views.access_events_write(request)
+    response = JsonResponse({"error": "Method not allowed"}, status=405)
+    response["Allow"] = "GET, POST"
+    return response
 
 
 reader_patterns = [
@@ -31,4 +42,8 @@ if settings.DJANGO_PROCESS_ROLE == "access_control_reader":
 elif settings.DJANGO_PROCESS_ROLE == "access_control_writer":
     urlpatterns.extend(writer_patterns)
 elif settings.DJANGO_PROCESS_ROLE == "development":
-    urlpatterns.extend(reader_patterns + writer_patterns)
+    urlpatterns.extend([
+        *(p for p in reader_patterns if p.name != "access-events-read"),
+        *(p for p in writer_patterns if p.name != "access-events-write"),
+        path("access-events", _access_events_dispatch, name="access-events-dispatch"),
+    ])

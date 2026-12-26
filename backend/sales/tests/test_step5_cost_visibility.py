@@ -234,3 +234,193 @@ class Step5CostVisibilityTests(TestCase):
         self.assertEqual(v1, {"cost": 100})
         self.assertEqual(v2, {"cost": None})
         self.assertEqual(calls, ["yes", "no"])
+
+    def test_netshop_product_metrics_and_sales_client_redact_cost_as_none(self):
+        from netshop.sales_client import sales_product_metrics
+        from sales.consumers import _netshop_product_metrics
+
+        p_no = Principal(email=MARKETER_EMAIL, display_name="M", role="viewer", scope=self.scope_a, pages=("product-performance",), can_view_cost=False)
+        p_yes = Principal(email=MANAGER_EMAIL, display_name="M", role="viewer", scope=self.scope_a, pages=("product-performance",), can_view_cost=True)
+        req = {
+            "identities": [{
+                "platform": self.store_a.platform,
+                "rawShopName": self.store_a.netshop_shop_name,
+                "canonicalShopName": self.store_a.netshop_shop_name,
+                "rawChannel": self.store_a.sales_channel,
+                "salesProductCode": "SKU-COST-A",
+            }],
+            "outletScopes": [{
+                "platform": self.store_a.platform,
+                "rawShopName": self.store_a.netshop_shop_name,
+                "canonicalShopName": self.store_a.netshop_shop_name,
+                "rawChannel": self.store_a.sales_channel,
+            }],
+            "allowedChannels": [self.store_a.sales_channel],
+            "startDate": DAY,
+            "endDate": "2026-12-21",
+        }
+        redacted = _netshop_product_metrics(p_no, req)
+        self.assertTrue(redacted.get("costHidden"))
+        self.assertEqual(len(redacted["rows"]), 1)
+        row_no = redacted["rows"][0]
+        self.assertIsNone(row_no["grossProfitCents"])
+        self.assertIsNone(row_no["absoluteCostCents"])
+        self.assertEqual(row_no["netSalesCents"], 100_000)
+
+        full = _netshop_product_metrics(p_yes, req)
+        self.assertNotIn("costHidden", full)
+        self.assertEqual(full["rows"][0]["grossProfitCents"], 38_000)
+        self.assertEqual(full["rows"][0]["absoluteCostCents"], 62_000)
+
+        with patch("netshop.sales_client.read_sales_consumer", return_value=(redacted, "5:3")):
+            mapped, payload, rev = sales_product_metrics(
+                p_no,
+                identities=[{"platform": self.store_a.platform, "shopName": self.store_a.netshop_shop_name, "salesProductCode": "SKU-COST-A"}],
+                outlets=[{"platform": self.store_a.platform, "shopName": self.store_a.netshop_shop_name}],
+                start_date=DAY,
+                end_exclusive="2026-12-21",
+                allowed_channels=[self.store_a.sales_channel],
+            )
+        self.assertEqual(rev, "5:3")
+        self.assertTrue(payload.get("costHidden"))
+        key = (self.store_a.platform, self.store_a.netshop_shop_name, "SKU-COST-A")
+        self.assertIsNone(mapped[key]["costPriceCents"])
+        self.assertIsNone(mapped[key]["grossMarginRate"])
+        self.assertEqual(mapped[key]["netSalesCents"], 100_000)
+
+    def test_netshop_periods_redaction_and_decoder_contract(self):
+        from netshop.errors import NetshopApiError
+        from netshop.sales_periods_client import _decode_response
+        from sales.netshop_period_series import pack_period_point
+        from sales.netshop_periods import (
+            COST_METRICS,
+            METRICS,
+            METRIC_METADATA,
+            OPERATION,
+            SCHEMA,
+            _redact_period_cost,
+            _redact_series_cost,
+            validate_netshop_periods,
+        )
+
+        win = {"startDate": DAY, "endExclusive": "2026-12-21", "endDate": DAY, "days": 1}
+        raw_outlet = {"platform": self.store_a.platform, "rawShopName": self.store_a.sales_shop_name, "rawChannel": self.store_a.sales_channel}
+        raw_key = json.dumps([raw_outlet["platform"], raw_outlet["rawShopName"], raw_outlet["rawChannel"]], ensure_ascii=False, separators=(",", ":"))
+        spec = validate_netshop_periods({
+            "operation": OPERATION,
+            "current": {"startDate": DAY, "endExclusive": "2026-12-21"},
+            "baseline": {"startDate": DAY, "endExclusive": "2026-12-21"},
+            "rawOutlets": [raw_outlet],
+            "seriesGrain": "day",
+            "seriesOutlets": [raw_outlet],
+        })
+
+        def make_period():
+            vals = {k: 0 for k in METRICS}
+            vals.update({
+                "netSalesCents": 100_000, "positiveSalesCents": 100_000, "refundCents": 0,
+                "costCents": 62_000, "grossProfitCents": 38_000, "reportedGrossProfitCents": 38_000,
+                "feeCents": 0, "netQuantity": 2, "positiveQuantity": 2, "returnQuantity": 0,
+                "netSalesExcludingAccessoriesCents": 100_000,
+            })
+            return {
+                "values": vals, "rowCount": 1, "rowPresence": True,
+                "orders": {
+                    "basis": "ERP_order_no_only_within_exact_raw_source_identity",
+                    "trustedOrderCount": 1, "missingOrderNoRows": 0,
+                    "netAmountPerOrder": {"unit": "CNY_CENT_PER_ORDER", "value": 100_000.0, "numerator": 100_000, "denominator": 1, "status": "available", "reasonCode": None},
+                },
+                "observations": {
+                    "basis": "imported_business_date_records", "requestedDays": 1, "observedDateCount": 1,
+                    "observedDateRanges": [{"startDate": DAY, "endDate": DAY}],
+                    "completeness": "unknown", "absenceMeaning": "无记录日期不能判为店日缺源、真实零或完整结算",
+                },
+            }
+
+        p_cur = _redact_period_cost(make_period())
+        p_base = _redact_period_cost(make_period())
+        point = pack_period_point(win, make_period())
+        series = {
+            "schemaVersion": "netshop-sales-period-series-v1",
+            "projection": "native-period-tuples-v1",
+            "windowColumns": ["startDate", "endDate", "endExclusive", "days"],
+            "metricColumns": list(METRICS),
+            "pointColumns": ["window", "values", "rowCount", "trustedOrderCount", "missingOrderNoRows", "netAmountPerOrderValue", "observedDateCount", "observedDateRanges"],
+            "scopeKey": "a" * 64,
+            "intent": {"grain": "day", "rawOutlets": [raw_outlet]},
+            "periods": {"current": win, "baseline": win},
+            "basis": {"date": "imported_business_date", "bucket": "clipped_calendar_day_week_monday_sunday_month", "orders": "distinct_ERP_order_no_within_exact_raw_identity_and_bucket", "category": "native_resolved_category_cohort", "completeness": "unknown"},
+            "metricMetadata": {k: dict(v) for k, v in METRIC_METADATA.items()},
+            "sourceRevisions": [{"domain": "sales", "kind": "sales_erp_revision_pair", "scopeKey": "a" * 64, "revision": "5:3"}],
+            "items": [{"identity": raw_outlet, "identityKey": raw_key, "current": [point], "baseline": [json.loads(json.dumps(point))]}],
+        }
+        _redact_series_cost(series)
+        data = {
+            "schemaVersion": SCHEMA,
+            "operation": OPERATION,
+            "scopeKey": "a" * 64,
+            "snapshotToken": "b" * 64,
+            "requestedScope": {"current": win, "baseline": win, "rawOutlets": [raw_outlet], "categories": [], "seriesIntent": {"grain": "day", "rawOutlets": [raw_outlet]}},
+            "scopeMode": "restricted",
+            "periods": {"current": win, "baseline": win},
+            "periodTotals": {"current": p_cur, "baseline": p_base},
+            "items": [{"identity": raw_outlet, "identityKey": raw_key, "current": json.loads(json.dumps(p_cur)), "baseline": json.loads(json.dumps(p_base))}],
+            "candidatePagination": {"collection": "authorized_two_period_union_before_search_pagination", "candidateCount": 1, "filteredCount": 1, "q": "", "page": 1, "pageSize": 20, "returned": 1, "hasMore": False, "truncated": False},
+            "latestRelevantBatch": None,
+            "sourceRevisions": [{"domain": "sales", "kind": "sales_erp_revision_pair", "scopeKey": "a" * 64, "revision": "5:3"}],
+            "metricSemantics": {k: "ok" for k in ("date", "netSalesCents", "costCents", "grossProfitCents", "reportedGrossProfitCents", "quantity", "orders", "category")},
+            "metricMetadata": {k: dict(v) for k, v in METRIC_METADATA.items()},
+            "series": series,
+            "costHidden": True,
+        }
+        # Clean redacted response passes strict decoder
+        _decode_response(data, "5:3", spec)
+        for cost_key in COST_METRICS:
+            self.assertIsNone(data["periodTotals"]["current"]["values"][cost_key])
+        cost_indices = [idx for idx, key in enumerate(METRICS) if key in COST_METRICS]
+        for idx in cost_indices:
+            self.assertIsNone(data["series"]["items"][0]["current"][0][1][idx])
+
+        # Tampered non-null cost inside hidden response MUST be rejected
+        tampered = json.loads(json.dumps(data))
+        tampered["periodTotals"]["current"]["values"]["costCents"] = 0
+        with self.assertRaises(NetshopApiError):
+            _decode_response(tampered, "5:3", spec)
+
+    def test_jd_sales_shop_name_allowed_and_sibling_denied(self):
+        self.assertTrue(self.store_a.sales_shop_name)
+        self.assertNotEqual(self.store_a.sales_shop_name, self.store_a.netshop_shop_name)
+        own_outlet = urlencode({"outlet": f"{self.store_a.platform}\x1f{self.store_a.sales_shop_name}"})
+        cat_resp = self._get(
+            f"/api/sales/category-analysis?startDate={DAY}&endDate={DAY}&{own_outlet}",
+            email=MANAGER_EMAIL, role="viewer", scope=self.scope_a, can_view_cost=True, staff_key=True, req_id="jd-own-cat",
+        )
+        self.assertEqual(cat_resp.status_code, 200, cat_resp.content)
+        detail_resp = self._get(
+            f"/api/sales/shop-detail?{urlencode({'startDate': DAY, 'endDate': DAY, 'targetPlatform': self.store_a.platform, 'targetShop': self.store_a.sales_shop_name})}",
+            email=MANAGER_EMAIL, role="viewer", scope=self.scope_a, can_view_cost=True, staff_key=True, req_id="jd-own-dtl",
+        )
+        self.assertEqual(detail_resp.status_code, 200, detail_resp.content)
+
+        # Sibling sales_shop_name still 403
+        bad_resp = self._get(
+            f"/api/sales/shop-detail?{urlencode({'startDate': DAY, 'endDate': DAY, 'targetPlatform': self.store_b.platform, 'targetShop': self.store_b.sales_shop_name})}",
+            email=MANAGER_EMAIL, role="viewer", scope=self.scope_a, can_view_cost=True, staff_key=True, req_id="jd-bad-dtl",
+        )
+        self.assertEqual(bad_resp.status_code, 403)
+
+    def test_cost_sort_variants_all_return_403_not_400(self):
+        variants = (
+            "margin", "-margin", "+margin", "MARGIN",
+            "profit", "-profit", "PROFIT",
+            "cost", "-cost", "costAmountCents", "-costAmountCents",
+            "grossMarginRate", "breakEvenRoi", "supplierName",
+            "purchasePrice", "settlementPrice", "inventoryValue",
+        )
+        for sort_key in variants:
+            url = f"/api/sales/category-analysis?startDate={DAY}&endDate={DAY}&granularity=day&{urlencode({'sortBy': sort_key})}&direction=desc&page=1&pageSize=20"
+            r = self._get(url, email=MARKETER_EMAIL, role="viewer", scope=self.scope_a, can_view_cost=False, staff_key=True, req_id="sv")
+            self.assertEqual(r.status_code, 403, f"Expected 403 for category sortBy={sort_key!r}, got {r.status_code}: {r.content}")
+            sub_url = f"/api/sales/category-analysis/subdivisions?startDate={DAY}&endDate={DAY}&{urlencode({'sortBy': sort_key})}&direction=desc&page=1&pageSize=20"
+            rs = self._get(sub_url, email=MARKETER_EMAIL, role="viewer", scope=self.scope_a, can_view_cost=False, staff_key=True, req_id="ssv")
+            self.assertEqual(rs.status_code, 403, f"Expected 403 for subdivisions sortBy={sort_key!r}, got {rs.status_code}: {rs.content}")
