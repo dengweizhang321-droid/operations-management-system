@@ -108,6 +108,51 @@ class ListenAuditTests(unittest.TestCase):
         self.assertFalse(report_wildcard_cfg.ok)
         self.assertEqual(len(report_wildcard_cfg.violations), 2)
 
+    def test_ipv6_canonicalization_and_unspecified_wildcards(self):
+        # Wildcard IPv6 variants must be detected on both internal and gateway ports.
+        wildcard_sample = "\n".join([
+            "p4001", "cnode", "n[::0]:3000",
+            "p4002", "cnode", "n[0:0:0:0:0:0:0:0]:3100",
+            "p4003", "ccaddy", "n[::ffff:0:0]:8443",
+            "p4004", "ccaddy", "n[::0]:8443",
+        ]) + "\n"
+        report = listen_audit.audit_lsof_output(
+            wildcard_sample,
+            gateway_enabled=True,
+            allowed_gateway_ips=("fd00::1",),
+        )
+        self.assertFalse(report.ok)
+        self.assertEqual(len(report.violations), 4)
+        for v in report.violations:
+            self.assertIn("严禁", v.reason)
+        self.assertEqual(
+            {(v.port, v.host) for v in report.violations},
+            {
+                (3000, "::"),
+                (3100, "::"),
+                (8443, "::ffff:0.0.0.0"),
+                (8443, "::"),
+            },
+        )
+
+        # Uncompressed IPv6 address must match its canonical allowed gateway IP without false positive.
+        equiv_report = listen_audit.audit_lsof_output(
+            "p4005\nccaddy\nn[fd00:0000::1]:8443\n",
+            gateway_enabled=True,
+            allowed_gateway_ips=("fd00::1",),
+        )
+        self.assertTrue(equiv_report.ok, equiv_report.format_lines())
+
+        # Wildcard IPv6 variants in allowed_gateway_ips config must be rejected.
+        cfg_report = listen_audit.audit_lsof_output(
+            "",
+            gateway_enabled=True,
+            allowed_gateway_ips=("::0", "0:0:0:0:0:0:0:0", "::ffff:0:0"),
+        )
+        self.assertFalse(cfg_report.ok)
+        self.assertEqual(len(cfg_report.violations), 3)
+        self.assertTrue(all(v.rule == "gateway_config" for v in cfg_report.violations))
+
     def test_parses_fpn_without_command_and_propagates_lsof_errors(self):
         report = listen_audit.audit_lsof_output("p41\nf12\nn127.0.0.1:3000\nn*:3000\n")
         self.assertEqual(report.checked_sockets, 2)
@@ -214,6 +259,58 @@ class RecoverLocalAccessTests(unittest.TestCase):
         self.assertEqual(prev3, [])
         self.assertEqual(updated3, "FOO=bar\nTERUISI_PROXY_HEADER_GUARD=off\n")
 
+        # UTF-8 BOM on first line + quoted value with inline comment are handled and BOM is preserved.
+        bom_content = '\ufeffTERUISI_PROXY_HEADER_GUARD="enforce" # temporary\nFOO=bar\n'
+        updated4, prev4, changed4 = recover_local_access.plan_guard_off(bom_content)
+        self.assertTrue(changed4)
+        self.assertEqual(prev4, ["enforce"])
+        self.assertEqual(updated4, "\ufeffTERUISI_PROXY_HEADER_GUARD=off\nFOO=bar\n")
+
+        quoted_comment = "TERUISI_PROXY_HEADER_GUARD='observe' # note\n"
+        updated5, prev5, changed5 = recover_local_access.plan_guard_off(quoted_comment)
+        self.assertTrue(changed5)
+        self.assertEqual(prev5, ["observe"])
+        self.assertEqual(updated5, "TERUISI_PROXY_HEADER_GUARD=off\n")
+
+    def test_missing_file_returns_2_even_with_dry_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            missing = root / "does-not-exist.dev.vars"
+            err_buf = io.StringIO()
+            with contextlib.redirect_stderr(err_buf):
+                rc = recover_local_access.main(["--env-file", str(missing), "--dry-run", "--yes"])
+            self.assertEqual(rc, 2)
+            self.assertFalse(missing.exists())
+            self.assertIn("未找到配置文件", err_buf.getvalue())
+
+    def test_main_rejects_trailing_symlink_env_file_without_touching_target(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            target = root / "real.dev.vars"
+            target.write_text("TERUISI_PROXY_HEADER_GUARD=enforce\nKEEP=1\n", encoding="utf-8")
+            link = root / "link.dev.vars"
+            link.symlink_to(target)
+            err_buf = io.StringIO()
+            with contextlib.redirect_stderr(err_buf):
+                rc = recover_local_access.main(["--env-file", str(link), "--skip-restart", "--yes"])
+            self.assertEqual(rc, 2)
+            self.assertIn("符号链接", err_buf.getvalue())
+            self.assertEqual(
+                target.read_text(encoding="utf-8"),
+                "TERUISI_PROXY_HEADER_GUARD=enforce\nKEEP=1\n",
+            )
+
+    def test_write_tightens_loose_permissions_to_0600(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            env_file = root / "loose.dev.vars"
+            env_file.write_text("TERUISI_PROXY_HEADER_GUARD=enforce\n", encoding="utf-8")
+            os.chmod(env_file, 0o644)
+            rc = recover_local_access.main(["--env-file", str(env_file), "--skip-restart", "--yes"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(stat.S_IMODE(env_file.lstat().st_mode), 0o600)
+            self.assertEqual(env_file.read_text(encoding="utf-8"), "TERUISI_PROXY_HEADER_GUARD=off\n")
+
     def test_isolated_rehearsal_updates_only_guard_preserves_mode_and_hides_secrets(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
@@ -308,6 +405,20 @@ class RecoverLocalAccessTests(unittest.TestCase):
             )
             self.assertRegex(real.stdout, r"用时 \d+\.\d{2} 秒")
             self.assertLess(elapsed, 5.0)
+
+            # Invoking via a symlink (e.g., symlinked onto Desktop) must still resolve the real repo root.
+            env_file.write_text("TERUISI_PROXY_HEADER_GUARD=observe\nKEEP_ME=1\n", encoding="utf-8")
+            desktop_link = root / "恢复本机访问.command"
+            desktop_link.symlink_to(RECOVER_COMMAND)
+            via_link = subprocess.run(
+                [str(desktop_link), "--env-file", str(env_file), "--skip-restart", "--yes"],
+                capture_output=True, text=True, check=False, timeout=15,
+            )
+            self.assertEqual(via_link.returncode, 0, via_link.stderr)
+            self.assertEqual(
+                env_file.read_text(encoding="utf-8"),
+                "TERUISI_PROXY_HEADER_GUARD=off\nKEEP_ME=1\n",
+            )
 
     def test_refuses_real_recovery_on_dev_checkout_without_venv(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -11,7 +11,6 @@ import argparse
 import os
 from pathlib import Path
 import re
-import stat
 import subprocess
 import sys
 import tempfile
@@ -25,10 +24,27 @@ GUARD_LINE_RE = re.compile(r"^([ \t]*(?:export[ \t]+)?)" + re.escape(GUARD_ENV_K
 KNOWN_MODES = frozenset({"off", "observe", "enforce"})
 
 
+def _strip_inline_comment(raw: str) -> str:
+    quote: str | None = None
+    for idx, ch in enumerate(raw):
+        if quote is not None:
+            if ch == quote:
+                quote = None
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+        elif ch == "#":
+            return raw[:idx]
+    return raw
+
+
 def _describe_mode(raw: str | None) -> str:
     if raw is None:
         return "未设置"
-    normalized = raw.strip().lower()
+    cleaned = _strip_inline_comment(raw).strip()
+    if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in ('"', "'"):
+        cleaned = cleaned[1:-1].strip()
+    normalized = cleaned.lower()
     if normalized == "":
         return "空"
     if normalized in KNOWN_MODES:
@@ -53,10 +69,12 @@ def plan_guard_off(content: str) -> tuple[str, list[str], bool]:
     If the key appears multiple times, every occurrence is updated to off so no
     later line can re-enable observe/enforce.
     """
-    if not content:
-        return f"{GUARD_ENV_KEY}=off\n", [], True
+    bom = "\ufeff" if content.startswith("\ufeff") else ""
+    body_content = content[1:] if bom else content
+    if not body_content:
+        return f"{bom}{GUARD_ENV_KEY}=off\n", [], True
 
-    lines = content.splitlines(keepends=True)
+    lines = body_content.splitlines(keepends=True)
     dominant_eol = "\r\n" if any(line.endswith("\r\n") for line in lines) else "\n"
     updated: list[str] = []
     previous_labels: list[str] = []
@@ -84,20 +102,17 @@ def plan_guard_off(content: str) -> tuple[str, list[str], bool]:
         updated.append(f"{GUARD_ENV_KEY}=off{dominant_eol}")
         changed = True
 
-    return "".join(updated), previous_labels, changed
+    return bom + "".join(updated), previous_labels, changed
 
 
 def write_env_file_atomic(path: Path, content: str) -> None:
-    """Atomically replace env file while preserving existing mode (or 0o600)."""
-    mode = 0o600
-    if path.exists():
-        mode = stat.S_IMODE(path.lstat().st_mode)
+    """Atomically replace env file with strict 0o600 permissions."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=".dev-vars-recover-", dir=str(path.parent))
     tmp_path = Path(tmp_name)
     try:
-        os.chmod(tmp_path, mode)
         with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
+            os.fchmod(handle.fileno(), 0o600)
             handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
@@ -151,9 +166,6 @@ def run_recovery(
         original = env_file.read_text(encoding="utf-8")
         updated, previous_labels, changed = plan_guard_off(original)
         prev_desc = "、".join(previous_labels) if previous_labels else "未设置"
-    elif dry_run:
-        updated, prev_desc, changed = plan_guard_off("")
-        print(f"演练提示：配置文件当前不存在，实际运行时将新建并写入 {GUARD_ENV_KEY}=off。", flush=True)
     else:
         print(f"错误：未找到配置文件 {env_file}，已拒绝新建（请先核对运行目录）。", file=sys.stderr, flush=True)
         return 2
@@ -210,7 +222,9 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     layout = stack_layout.load()
     custom_env_file = args.env_file is not None
-    env_file = args.env_file.expanduser().resolve() if custom_env_file else (layout.app_root / ".dev.vars")
+    # Use os.path.abspath (not Path.resolve) so a trailing symlink is preserved
+    # and caught by run_recovery()'s env_file.is_symlink() guard.
+    env_file = Path(os.path.abspath(args.env_file.expanduser())) if custom_env_file else (layout.app_root / ".dev.vars")
     return run_recovery(
         env_file=env_file,
         dry_run=args.dry_run,

@@ -6,6 +6,7 @@ import {
   detectProxyForwardingHeaders,
   evaluateProxyHeaderGuard,
   isProxyForwardingHeader,
+  resetProxyHeaderGuardWarningsForTests,
   resolveProxyHeaderGuardMode,
   type ProxyHeaderGuardLogger,
 } from "../worker/proxy-header-guard.ts";
@@ -25,7 +26,8 @@ function makeRequest(pathname: string, headers: Record<string, string> = {}) {
   return new Request(`http://127.0.0.1:3000${pathname}`, { headers });
 }
 
-test("mode resolution defaults to off and safely falls back with warning on invalid values", () => {
+test("mode resolution defaults to off and safely falls back with deduplicated warning on invalid values", () => {
+  resetProxyHeaderGuardWarningsForTests();
   const { entries, logger } = createCaptureLogger();
   assert.equal(resolveProxyHeaderGuardMode(undefined, logger), "off");
   assert.equal(resolveProxyHeaderGuardMode("", logger), "off");
@@ -38,9 +40,10 @@ test("mode resolution defaults to off and safely falls back with warning on inva
   for (const invalid of ["invalid", "true", "1", "enfoce", "secret-token-value-123"]) {
     const cap = createCaptureLogger();
     assert.equal(resolveProxyHeaderGuardMode(invalid, cap.logger), "off", invalid);
-    assert.equal(cap.entries.length, 1, `expected warning for ${invalid}`);
+    assert.equal(resolveProxyHeaderGuardMode(` ${invalid.toUpperCase()} `, cap.logger), "off", `${invalid} repeat`);
+    assert.equal(cap.entries.length, 1, `expected deduplicated single warning for ${invalid}`);
     const combined = `${cap.entries[0].message} ${cap.entries[0].detail ?? ""}`;
-    assert.doesNotMatch(combined, /secret-token-value-123/);
+    assert.doesNotMatch(combined, /secret-token-value-123/i);
     assert.match(combined, /off/);
   }
 });

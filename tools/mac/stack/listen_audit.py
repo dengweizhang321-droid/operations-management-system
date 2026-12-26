@@ -113,12 +113,33 @@ def normalize_host(raw_host: str) -> str:
     host = raw_host.strip()
     if host.startswith("[") and host.endswith("]"):
         host = host[1:-1]
-    return host.lower()
+    host = host.lower()
+    if host and "%" not in host:
+        try:
+            return str(ipaddress.ip_address(host))
+        except ValueError:
+            pass
+    return host
+
+
+def _is_wildcard_host(value: str) -> bool:
+    normalized = normalize_host(value)
+    if normalized in WILDCARD_HOSTS:
+        return True
+    try:
+        ip = ipaddress.ip_address(normalized)
+    except ValueError:
+        return False
+    if ip.is_unspecified:
+        return True
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None and ip.ipv4_mapped.is_unspecified:
+        return True
+    return False
 
 
 def _is_valid_non_wildcard_ip(value: str) -> bool:
     normalized = normalize_host(value)
-    if normalized in WILDCARD_HOSTS:
+    if _is_wildcard_host(normalized):
         return False
     try:
         ipaddress.ip_address(normalized)
@@ -232,7 +253,7 @@ def audit_listeners(
             if host not in ALLOWED_LOOPBACK_HOSTS:
                 reason = (
                     "内部服务严禁监听通配地址，只能监听 127.0.0.1 或 ::1"
-                    if host in WILDCARD_HOSTS
+                    if _is_wildcard_host(host)
                     else "内部服务只能监听 127.0.0.1 或 ::1"
                 )
                 violations.append(ListenViolation(
@@ -244,7 +265,7 @@ def audit_listeners(
                     command=sock.command,
                 ))
         elif sock.port == gateway_port:
-            if host in WILDCARD_HOSTS:
+            if _is_wildcard_host(host):
                 violations.append(ListenViolation(
                     port=sock.port,
                     host=host,
