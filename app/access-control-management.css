@@ -1,0 +1,59 @@
+/* 权限设置页。样式照 2026-12-26 的效果预览，只作用于本页和本页弹窗。 */
+.perm-tag{display:inline-block;margin-left:6px;padding:0 6px;border-radius:4px;font-size:11px;line-height:18px;font-style:normal;font-weight:500;vertical-align:1px;white-space:nowrap}
+.perm-tag.later{background:#eceff1;color:#5b6770}
+.perm-tag.warn{background:var(--color-warning-soft);color:var(--color-warning)}
+.perm-tag.job{background:var(--color-brand-tint);color:var(--color-brand-active)}
+.settings-permissions-panel .access-control-summary article{padding:14px 16px}
+.settings-permissions-panel .access-control-users{padding:14px}
+.settings-permissions-panel .access-control-users>.section-header{padding:0 0 6px;border:0}
+.settings-permissions-panel input[type=email],.settings-permissions-panel input[type=text],.settings-permissions-panel input[type=search],.settings-permissions-panel select,.settings-permissions-panel textarea,.perm-dialog textarea{box-sizing:border-box;width:100%;min-height:36px;padding:7px 10px;border:1px solid var(--color-border-strong);border-radius:7px;background:#fff;color:var(--color-text-primary);font:inherit;font-size:13px}
+.settings-permissions-panel input:disabled,.settings-permissions-panel select:disabled{background:#f2f4f3;color:var(--color-text-muted)}
+.perm-form{overflow:visible}
+.perm-form .form-grid label{display:grid;gap:5px;font-size:13px}
+.perm-form .form-grid{display:grid;grid-template-columns:1fr 1fr;gap:14px;padding:0;margin:0}
+.perm-sec{padding:18px 20px;border-top:1px solid var(--color-border-default)}
+.perm-sec>h3{margin:0 0 3px;font-size:14px;color:var(--color-text-primary)}
+.perm-sec>p{margin:0 0 12px;color:var(--color-text-muted);font-size:12px;line-height:1.6}
+.perm-sec .hint{margin:10px 0 0;color:var(--color-text-muted);font-size:12px;line-height:1.6}
+.settings-permissions-panel .settings-master-subnav{margin:14px 0 16px}
+.settings-permissions-panel .access-control-user-list{max-height:660px}
+.perm-result{margin:16px 20px 18px;padding:11px 14px;border:1px solid var(--color-brand-border);border-radius:8px;background:var(--color-brand-soft);font-size:13px;line-height:1.7}
+.perm-result b{margin-right:6px}
+.perm-choice{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
+.perm-choice label{display:flex;gap:9px;align-items:flex-start;padding:11px 12px;border:1px solid var(--color-border-strong);border-radius:8px;cursor:pointer;font-size:13px}
+.perm-choice label.on{border-color:var(--color-brand);background:var(--color-brand-soft)}
+.perm-choice label.off{opacity:.55;cursor:not-allowed}
+.perm-choice strong,.perm-choice small{display:block}.perm-choice small{margin-top:2px;color:var(--color-text-muted);font-size:12px;line-height:1.5}
+.settings-permissions-panel input[type=radio],.settings-permissions-panel input[type=checkbox],.perm-dialog input[type=checkbox]{appearance:auto;flex:none;width:16px;height:16px;margin:2px 0 0;padding:0;accent-color:var(--color-brand)}
+.perm-block{margin-top:14px}
+.perm-stores{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+.perm-stores fieldset{margin:0;padding:10px 14px 12px;border:1px solid var(--color-border-default);border-radius:8px}
+.perm-stores legend{padding:0 5px;font-size:12px;color:var(--color-text-muted)}
+.perm-pick{display:flex;gap:8px;align-items:flex-start;padding:4px 0;font-size:13px;cursor:pointer}
+.perm-pick small{display:block;color:var(--color-text-muted);font-size:12px}
+.perm-pick.off{opacity:.55;cursor:not-allowed}
+.perm-jobs{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:10px;font-size:13px}
+.perm-jobs button.on{background:var(--color-brand);border-color:var(--color-brand);color:#fff}
+.perm-note{margin:12px 0 0;padding:9px 12px;border-radius:7px;font-size:13px;line-height:1.6}
+.perm-note.warn{background:var(--color-warning-soft);border:1px solid var(--color-warning-border);color:#7a470e}
+.perm-note.lock{display:flex;gap:14px;align-items:center;justify-content:space-between;background:#f6f8f7;border:1px solid var(--color-border-default)}
+.perm-danger{border-color:#e3aeb5!important;color:#a92d3d!important;white-space:nowrap}
+.perm-later{opacity:.62}
+.perm-form .form-actions{border-top:1px solid var(--color-border-default)}
+.perm-user em.disabled{color:#a92d3d}
+.perm-user .sub{color:var(--color-text-secondary)}
+.settings-permissions-panel .access-control-audit-list article{padding:11px 18px}
+.settings-permissions-panel .perm-toolbar{display:flex;gap:10px;align-items:center}
+.settings-permissions-panel .perm-toolbar select{width:200px}
+.perm-table{width:100%;border-collapse:collapse;font-size:13px}
+.perm-table th,.perm-table td{padding:10px 18px;border-top:1px solid var(--color-border-default);text-align:left}
+.perm-table th{color:var(--color-text-muted);font-weight:500;font-size:12px}
+.perm-dialog{width:min(520px,100%);padding:22px 24px;border-radius:12px;background:#fff;box-shadow:0 18px 50px rgba(16,24,39,.3);font-size:14px;line-height:1.7}
+.perm-dialog h2{margin:0 0 8px;font-size:17px}.perm-dialog ul{margin:8px 0 12px;padding-left:20px;list-style:disc}
+.perm-dialog .acts{display:flex;justify-content:flex-end;gap:10px;margin-top:18px}
+.perm-dialog .perm-kill{height:36px;padding:0 16px;border:0;border-radius:7px;background:#b8323f;color:#fff;font-weight:600;cursor:pointer}
+.perm-dialog button:disabled{opacity:.45;cursor:not-allowed}
+@media(max-width:900px){.settings-permissions-panel .access-control-users{display:block}.perm-choice,.perm-stores,.perm-form .form-grid{grid-template-columns:1fr}}
+.perm-reason{display:grid;gap:5px;margin-top:12px;font-size:13px}
+.settings-permissions-panel .toggle:disabled{opacity:.45;cursor:not-allowed}
+.modal-backdrop:has(.perm-dialog){align-items:center;padding:20px}

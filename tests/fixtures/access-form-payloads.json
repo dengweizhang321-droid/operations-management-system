@@ -1,0 +1,91 @@
+{
+  "createNothingChosen": {
+    "email": "clerk@example.test",
+    "displayName": "店员",
+    "role": "viewer",
+    "status": "active",
+    "scope": {
+      "warehouses": [],
+      "channels": [],
+      "platforms": []
+    },
+    "reason": "开账号"
+  },
+  "createShopManager": {
+    "email": "manager@example.test",
+    "displayName": "店员",
+    "role": "viewer",
+    "status": "active",
+    "scope": {
+      "warehouses": [],
+      "channels": [],
+      "platforms": [],
+      "stores": [
+        "jd-maidehao-operator1"
+      ]
+    },
+    "reason": "开账号",
+    "jobLabel": "店长",
+    "pages": [
+      "store-panorama",
+      "cs-manager"
+    ],
+    "canViewCost": true
+  },
+  "switchToService": {
+    "email": "clerk@example.test",
+    "displayName": "店员",
+    "role": "viewer",
+    "status": "active",
+    "scope": {
+      "warehouses": [],
+      "channels": [],
+      "platforms": [],
+      "stores": [
+        "jd-maidehao-operator1"
+      ]
+    },
+    "reason": "换岗",
+    "jobLabel": "客服",
+    "pages": [
+      "cs-manager"
+    ],
+    "canViewCost": false,
+    "expectedVersion": 3
+  },
+  "disable": {
+    "email": "clerk@example.test",
+    "displayName": "店员",
+    "role": "viewer",
+    "status": "disabled",
+    "scope": {
+      "warehouses": [],
+      "channels": [],
+      "platforms": [],
+      "stores": [
+        "jd-maidehao-operator1"
+      ]
+    },
+    "reason": "停用",
+    "jobLabel": "店长",
+    "pages": [
+      "store-panorama",
+      "cs-manager"
+    ],
+    "canViewCost": true,
+    "expectedVersion": 3
+  },
+  "unbind": {
+    "displayName": "店员",
+    "role": "viewer",
+    "status": "disabled",
+    "scope": {
+      "warehouses": [],
+      "channels": [],
+      "platforms": []
+    },
+    "unbindStores": true,
+    "expectedVersion": 3,
+    "reason": "离岗"
+  }
+}

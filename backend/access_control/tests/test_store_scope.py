@@ -33,6 +33,8 @@ STORE_B = "jd-chudian-weizhang"
 EXPECTED = json.loads((Path(__file__).resolve().parents[3] / "tests/fixtures/store-scope.json").read_text(encoding="utf-8"))
 SECRETS = {"TERUISI_DJANGO_INTERNAL_SECRET": TEST_SECRET, "TERUISI_DJANGO_STAFF_SECRET": STAFF_SECRET}
 NO_DIMENSIONS = {"warehouses": [], "channels": [], "platforms": []}
+# What the permission settings page sends; tests/access-form.test.ts builds the same payloads.
+PAGE = json.loads((Path(__file__).resolve().parents[3] / "tests/fixtures/access-form-payloads.json").read_text(encoding="utf-8"))
 
 
 def bound(*stores):
@@ -286,6 +288,27 @@ class StoreAccountRecordTests(TestCase):
         self.assertEqual(response.status_code, 200, response.content)
         self.assertEqual(response.json()["user"]["scope"], retired)
         self.assertEqual(self.update(2, scope=retired, status="disabled", unbindStores=True).status_code, 400)
+
+    def test_payloads_built_by_the_settings_page_are_accepted(self):
+        self.assertEqual(self.send("POST", USERS, PAGE["createNothingChosen"]).status_code, 201)
+        self.assertEqual(self.resolved()["scope"], NO_DIMENSIONS)
+        self.assertEqual(self.send("POST", USERS, PAGE["createShopManager"]).status_code, 201)
+        self.assertEqual(self.update(1).status_code, 200)
+
+        def put(name, version):
+            # The page route adds the address from its URL.
+            response = self.send("PUT", USERS, {**PAGE[name], "email": STAFF, "expectedVersion": version})
+            self.assertEqual(response.status_code, 200, response.content)
+            return response.json()["user"]
+
+        saved = put("switchToService", 2)
+        self.assertEqual((saved["jobLabel"], saved["canViewCost"], saved["scope"]), ("客服", False, bound(STORE_A)))
+        self.assertEqual(put("disable", 3)["status"], "disabled")
+        audits = PermissionAuditEvent.objects.filter(target_email=STAFF).count()
+        saved = put("unbind", 4)
+        self.assertEqual((saved["status"], saved["scope"]), ("disabled", NO_DIMENSIONS))
+        self.assertFalse(StaffProfile.objects.filter(user_id=STAFF, can_view_cost=True).exists())
+        self.assertEqual(PermissionAuditEvent.objects.filter(target_email=STAFF).count(), audits + 1)
 
     def test_promotion_and_service_jobs_can_never_see_cost(self):
         def snapshot():

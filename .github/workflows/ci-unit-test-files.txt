@@ -20,9 +20,11 @@
 # --test-timeout=30000 tests/<file>`, confirm it passes in well under the
 # job timeout, then add its path here.
 
+tests/access-form.test.ts
 tests/dialog.test.ts
 tests/ai-crypto.test.ts
 tests/api-client.test.ts
+tests/permission-settings-name.test.ts
 tests/sales-ledger-parser.test.ts
 tests/xlsx-write.test.ts
 tests/xlsx-self-closing.test.ts

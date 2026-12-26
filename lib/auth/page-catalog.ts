@@ -10,3 +10,6 @@ export type PageId = (typeof STORE_PAGES)[number];
 export function isPageId(value: unknown): value is PageId {
   return STORE_PAGES.includes(value as PageId);
 }
+
+/** These jobs never see cost or margin. Keep in step with backend/access_control/page_catalog.py. */
+export const NO_COST_JOBS: readonly string[] = ["推广", "客服"];
