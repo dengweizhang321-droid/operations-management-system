@@ -5,6 +5,7 @@ from django.views.decorators.http import require_GET, require_POST
 from . import views
 from .analysis_continuation import continuation
 from . import bi_flow
+from . import jzt_advice_facts
 from . import shop_followup_facts
 
 
@@ -39,6 +40,7 @@ read_patterns = [
     path("exclusions", views.exclusions, name="netshop-exclusions"),
     path("jzt/status", views.jzt_status, name="netshop-jzt-status"),
     path("shop-followup-facts", shop_followup_facts.view, name="netshop-shop-followup-facts"),
+    path("jzt-advice-facts", jzt_advice_facts.view, name="netshop-jzt-advice-facts"),
 ]
 write_patterns = [
     path("imports", require_POST(views.imports), name="netshop-imports"),
