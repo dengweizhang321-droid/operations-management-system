@@ -1,6 +1,6 @@
 # 天猫/京东登录滑块与图标点选接入
 
-状态：2026-12-26/27 在独立开发分支 `codex/tmall-login-slider-20261226` 完成；未合并到 `main`，未上线。
+状态：2026-12-27 00:49:46 已合并到 `main` 并上线（提交 `f3735a60`）；发布回执见运行副本 `.runtime/mac-pg-runtime/MAC-PUBLISHED.json`。
 
 ## 来源与范围
 
@@ -81,9 +81,11 @@
 - 保管工具报 `challenge_present` 后不再二次调用保管工具；若滑块/拼图实际出现在凭据提交之前且保管工具因此未提交，本次只清除验证，不重新提交密码，任务仍转人工。
 - 天猫最新滑块依赖本地 Python 与 `patchright` 连接店铺 Chrome；京东图像识别依赖本地 Python 与 `ddddocr`。若运行环境缺少依赖或 runner/worker 超时，按验证未通过转人工，不会绕过。
 
-## 上线影响（尚未执行）
+## 上线影响与执行结果
 
 - 改动范围：`tools/`、`backend/requirements.txt`、`tests/`、`docs/`；无前端、无 Django 业务代码、无迁移、无 npm 依赖变化。
 - 依赖变化：`backend/requirements.txt` 新增 `patchright==1.62.3` 与 `ddddocr==1.6.1`。按 Mac 发布脚本范围规则，`backend/requirements*` 会触发 Python 依赖更新并重启全部 Django 服务；同时 `tools/` 改动需要重启 5791 自动导入辅助服务（需空闲）。发布时会在运行副本 venv 安装 patchright（greenlet、pyee 等）与 ddddocr 及其依赖（onnxruntime、opencv-python、numpy、Pillow），体积较大；patchright 仅用于 CDP 连接，不需要下载浏览器。
 - 新增约 4.6 MB 的 `u2netp.onnx` 模型二进制；来源与 Apache-2.0 许可见 `tools/slider_vision/jd_icon_assets/README.md`。
-- 未执行：合并到 `main`、推送 `origin/main`、前移本机外层仓库 `main`、`mac_publish.py publish`、重启任何服务、安装运行副本依赖。
+- 已执行：合并并推送 `origin/main`、前移本机外层仓库 `main`、执行 `mac_publish.py publish`、重启 Django/钉钉进程/5791 辅助服务、在运行副本 venv 安装依赖。
+- 发布回执：`status=deployed_and_ready`，`commit=f3735a6097070680fc97ee2c4f3cb539dd4e8e9e`，`publishedAt=2026-12-27T00:49:46+08:00`，`syncedFilesCount=33`，`restarted=["django","dingtalk_if_enabled","helper_5791"]`，`restartSkipped=[]`。
+- 运行副本 venv 已安装 `patchright==1.62.3`、`ddddocr==1.6.1` 及 onnxruntime/opencv-python/numpy/Pillow；5791 辅助服务健康检查 `ok=true, stage=ready, busy=false`。
