@@ -8,6 +8,7 @@ import {
   buildTrack,
   isTmallVaultChallengeError,
   runTmallVaultLoginWithSlider,
+  tmallSliderErrorCode,
   tmallSliderOutcomeText,
   trySolve,
   type TmallSliderOptions,
@@ -157,6 +158,26 @@ test("滑块结果只按成功/失败文案和类名判定，失败优先", () =
   assert.equal(tmallSliderOutcomeText("加载中..."), "pending");
 });
 
+test("滑块失败码只提取短标签并去重追加到 detail", async () => {
+  assert.equal(tmallSliderErrorCode("验证失败，点击框体重试(error:abc_123)"), "abc_123");
+  assert.equal(tmallSliderErrorCode("验证失败（error：X-1）"), "X-1");
+  assert.equal(tmallSliderErrorCode("验证失败"), "");
+  const world = makeWorld({
+    onUp: (target) => {
+      target.bodyText = "验证失败，点击框体重试(error:rate_limited)";
+      if (target.widget) target.widget.cls = "";
+    },
+    onClick: (target) => {
+      target.bodyText = "";
+      if (target.widget) target.widget.cls = "";
+    },
+  });
+  const clock = fakeClock();
+  const result = await trySolve(world.page, { waitS: 0, maxAttempts: 2, rng: seededRng(23), now: clock.now, sleep: clock.sleep });
+  assert.equal(result.status, "failed");
+  assert.equal(result.detail, "天猫向右滑动验证未通过 (error:rate_limited)");
+});
+
 test("没有滑块时返回 not_found，等待窗口内出现则继续处理", async () => {
   const none = makeWorld({ widget: null });
   const clock = fakeClock();
@@ -295,54 +316,51 @@ test("保管工具登录：提交后滑块通过不再调用保管工具，避�
   };
 
   let signs = 0;
-  const ok = sequence([{ status: "not_found", attempts: 0, detail: "" }]);
+  // Even a solver that would report success must not be called before the vault reports a challenge.
+  const ok = sequence([{ status: "solved", attempts: 1, detail: "must not be called" }]);
   const okAttempt = await runTmallVaultLoginWithSlider(page, "tmall-yijiu", {
     vaultOptions: { launchIfNeeded: false }, signIn: async () => { signs += 1; return vaultOk; }, solveSlider: ok.solve,
   });
   assert.equal(okAttempt.status, "vault_ok");
   assert.equal(signs, 1);
-  assert.deepEqual(ok.calls, [{ waitS: 0, maxAttempts: 2 }]);
+  assert.deepEqual(ok.calls, []);
 
   signs = 0;
-  const postSolved = sequence([
-    { status: "not_found", attempts: 0, detail: "" },
-    { status: "solved", attempts: 1, detail: "ok" },
-  ]);
+  const postSolved = sequence([{ status: "solved", attempts: 1, detail: "ok" }]);
   const solvedAttempt = await runTmallVaultLoginWithSlider(page, "tmall-yijiu", {
     vaultOptions: { launchIfNeeded: false }, signIn: async () => { signs += 1; throw challenge; }, solveSlider: postSolved.solve,
   });
   assert.equal(solvedAttempt.status, "slider_solved");
   assert.equal(signs, 1);
-  assert.deepEqual(postSolved.calls, [{ waitS: 0, maxAttempts: 2 }, { waitS: 2, maxAttempts: 2 }]);
+  assert.deepEqual(postSolved.calls, [{ waitS: 2, maxAttempts: 2 }]);
 
   signs = 0;
-  const postFailed = sequence([
-    { status: "not_found", attempts: 0, detail: "" },
-    { status: "failed", attempts: 2, detail: "no" },
-  ]);
+  const postFailed = sequence([{ status: "failed", attempts: 2, detail: "no" }]);
   const failedAttempt = await runTmallVaultLoginWithSlider(page, "tmall-yijiu", {
     vaultOptions: { launchIfNeeded: false }, signIn: async () => { signs += 1; throw challenge; }, solveSlider: postFailed.solve,
   });
   assert.equal(failedAttempt.status, "slider_failed");
   assert.equal(signs, 1);
+  assert.deepEqual(postFailed.calls, [{ waitS: 2, maxAttempts: 2 }]);
 
   signs = 0;
-  const otherChallenge = sequence([
-    { status: "not_found", attempts: 0, detail: "" },
-    { status: "not_found", attempts: 0, detail: "" },
-  ]);
+  const otherChallenge = sequence([{ status: "not_found", attempts: 0, detail: "" }]);
   const other = await runTmallVaultLoginWithSlider(page, "tmall-yijiu", {
     vaultOptions: { launchIfNeeded: false }, signIn: async () => { signs += 1; throw challenge; }, solveSlider: otherChallenge.solve,
   });
   assert.equal(other.status, "vault_failed");
   assert.equal(signs, 1);
   if (other.status === "vault_failed") assert.equal(other.error, challenge);
+  assert.deepEqual(otherChallenge.calls, [{ waitS: 2, maxAttempts: 2 }]);
 
   signs = 0;
-  const preFailed = sequence([{ status: "failed", attempts: 2, detail: "no" }]);
-  const pre = await runTmallVaultLoginWithSlider(page, "tmall-yijiu", {
-    vaultOptions: { launchIfNeeded: false }, signIn: async () => { signs += 1; return vaultOk; }, solveSlider: preFailed.solve,
+  const nonChallenge = sequence([{ status: "solved", attempts: 1, detail: "must not be called" }]);
+  const rejected = await runTmallVaultLoginWithSlider(page, "tmall-yijiu", {
+    vaultOptions: { launchIfNeeded: false },
+    signIn: async () => { signs += 1; throw new Error("waiting_login：x（needs_human:credential_rejected）"); },
+    solveSlider: nonChallenge.solve,
   });
-  assert.equal(pre.status, "slider_failed");
-  assert.equal(signs, 0);
+  assert.equal(rejected.status, "vault_failed");
+  assert.equal(signs, 1);
+  assert.deepEqual(nonChallenge.calls, []);
 });

@@ -450,7 +450,7 @@ test("Mac vault: a failed slider stops for a person and never submits credential
     waitForLoginSettled: async () => "settled",
     macVaultLogin: async (key) => { vaultCalls += 1; challenge = true; return vaultSubmitted(key); },
     solveSlider: async () => { sliderCalls += 1; return { status: "failed", attempts: 2, detail: "no" }; },
-  }), /滑动验证且未通过/);
+  }), /滑块验证且未通过/);
   assert.deepEqual([vaultCalls, sliderCalls], [1, 1]);
 });
 
@@ -472,6 +472,32 @@ test("Mac vault: a slider already showing is solved before the single credential
     solveSlider: async () => { sliderCalls += 1; challenge = false; return { status: "solved", attempts: 1, detail: "ok" }; },
   });
   assert.deepEqual([vaultCalls, sliderCalls], [1, 1]);
+});
+
+test("Mac vault: a second slider after submission is handled once, with at most two episodes", async () => {
+  const f = fixture("https://login.taobao.com/member/login.jhtml");
+  let challenge = true, vaultCalls = 0, sliderCalls = 0;
+  await ensureAlimamaLogin(f.page, macStore, f.identity, {
+    inspect: async () => ({ ...clean, challengePresent: challenge }),
+    wait: async () => {},
+    challengeSettleMs: 0,
+    waitForLoginSettled: async () => "settled",
+    macVaultLogin: async (key) => {
+      vaultCalls += 1;
+      challenge = true; // a second slider appears after submission
+      return vaultSubmitted(key);
+    },
+    solveSlider: async () => {
+      sliderCalls += 1;
+      challenge = false;
+      if (sliderCalls === 2) {
+        f.state.url = "https://one.alimama.com/index.html";
+        f.state.authenticated = true;
+      }
+      return { status: "solved", attempts: 1, detail: "ok" };
+    },
+  });
+  assert.deepEqual([vaultCalls, sliderCalls], [1, 2]);
 });
 
 test("Mac vault: a slider that reports success but leaves the challenge visible is not dragged again", async () => {

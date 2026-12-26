@@ -4,6 +4,7 @@ import { authenticateMacVaultSession } from "../lib/jackyun/mac-vault";
 import type { JdStore } from "../lib/jd/store-registry";
 import { readJdRuntimeCredential, type JdRuntimeCredential } from "./jd-secure-credential";
 import { captureJdLoginFailure, waitForJdLoginPageReady } from "./jd-login-page";
+import { hasJdCaptcha, solveJdLoginCaptcha } from "./jd-captcha-assist";
 
 export type JdAutomatedLoginResult = {
   attempted: boolean;
@@ -304,6 +305,29 @@ export async function isJdLoginSurface(page: Page) {
   return await readJdSessionSurface(page) === "login";
 }
 
+/** After a JD captcha passes, residual success text can linger briefly; wait for it to clear. */
+export async function waitForJdLoginCaptchaCleared(page: Page, timeoutMs = 15_000) {
+  const deadline = Date.now() + Math.max(0, timeoutMs);
+  do {
+    const state = await inspectJdLoginPageState(page);
+    if (!state.challengePresent) return true;
+    if (Date.now() >= deadline) break;
+    await page.waitForTimeout(Math.min(250, Math.max(0, deadline - Date.now())));
+  } while (Date.now() <= deadline);
+  return false;
+}
+
+async function waitForJdAuthenticatedAfterCaptcha(page: Page, timeoutMs = 15_000) {
+  const deadline = Date.now() + Math.max(0, timeoutMs);
+  do {
+    const state = await inspectJdLoginPageState(page);
+    if (!state.challengePresent && await readJdSessionSurface(page) === "authenticated") return true;
+    if (Date.now() >= deadline) break;
+    await page.waitForTimeout(Math.min(250, Math.max(0, deadline - Date.now())));
+  } while (Date.now() <= deadline);
+  return false;
+}
+
 /** Sanitized frame topology for query diagnosis; never returns URLs, names or body text. */
 export async function inspectJdSessionSurfaceCounts(page: Pick<Page, "frames" | "mainFrame">) {
   const main = page.mainFrame();
@@ -326,8 +350,10 @@ export async function ensureJdStoreAuthenticatedSession(
     vaultLogin?: typeof authenticateMacVaultSession;
     loginPageReady?: typeof waitForJdLoginPageReady;
     captureFailure?: typeof captureJdLoginFailure;
+    solveCaptcha?: typeof solveJdLoginCaptcha;
   } = {},
 ) {
+  const solveCaptcha = dependencies.solveCaptcha ?? solveJdLoginCaptcha;
   const initialState = await inspectJdLoginPageState(page);
   if (initialState.challengePresent) {
     throw new JdLoginGateError(`waiting_login：${store.shopName} 出现验证码或安全验证，需要人工处理`, "challenge_present");
@@ -354,6 +380,14 @@ export async function ensureJdStoreAuthenticatedSession(
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
       if (msg.includes("needs_human:challenge_present")) {
+        // Only the JD jcap puzzle/icon DOM is handled here; SMS, QR and other challenges stay fail-closed.
+        if (await hasJdCaptcha(page)) {
+          const captcha = await solveCaptcha(page, { waitS: 0, iconWaitS: 2 }).catch(() => null);
+          if (captcha?.status === "solved" && await waitForJdAuthenticatedAfterCaptcha(page).catch(() => false)) {
+            return { status: "authenticated" as const, authentication: "macos_workflow_vault" as const };
+          }
+          throw new JdLoginGateError(`waiting_login：${store.shopName} 京东登录滑块或图标验证未通过，需要人工处理`, "challenge_present");
+        }
         throw new JdLoginGateError(`waiting_login：${store.shopName} 出现验证码或安全验证，需要人工处理`, "challenge_present");
       }
       if (msg.includes("needs_human:credential_rejected")) {
@@ -373,9 +407,18 @@ export async function ensureJdStoreAuthenticatedSession(
       // If JD redirect is still settling after submit, fall through to the bounded surface verification loop below.
     }
     const deadline = Date.now() + timeoutMs;
+    let captchaAttempted = false;
     while (Date.now() < deadline) {
       const state = await inspectJdLoginPageState(page);
       if (state.challengePresent) {
+        if (!captchaAttempted && await hasJdCaptcha(page)) {
+          captchaAttempted = true;
+          const captcha = await solveCaptcha(page, { waitS: 0, iconWaitS: 2 }).catch(() => null);
+          if (captcha?.status === "solved" && await waitForJdAuthenticatedAfterCaptcha(page).catch(() => false)) {
+            return { status: "authenticated" as const, authentication: "macos_workflow_vault" as const };
+          }
+          throw new JdLoginGateError(`waiting_login：${store.shopName} 京东登录滑块或图标验证未通过，需要人工处理`, "challenge_present");
+        }
         throw new JdLoginGateError(`waiting_login：${store.shopName} 自动登录后出现验证码或安全验证，需要人工处理`, "challenge_present");
       }
       if (state.credentialRejected) {

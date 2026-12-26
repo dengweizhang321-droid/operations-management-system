@@ -1,0 +1,2 @@
+# Standalone vision worker dependencies (also listed in backend/requirements.txt).
+ddddocr==1.6.1

@@ -27,7 +27,7 @@ import {
   hasExactTmallImportVerification,
   type TmallImportVerificationProof,
 } from "./tmall-import-verification";
-import { runTmallVaultLoginWithSlider } from "./tmall-slider-assist";
+import { runTmallVaultLoginWithSlider, tmallSliderFailureMessage, tmallSliderUnconfirmedMessage } from "./tmall-slider-assist";
 
 export const TMALL_SELLER_ON_SALE_URL = "https://myseller.taobao.com/home.htm/SellManage/on_sale?current=1&pageSize=20";
 export const TMALL_MASTER_EXPORT_PROMPT = "导出全部商品";
@@ -59,6 +59,11 @@ const exportRecordTimeoutMs = 3 * 60 * 1000;
 const exportRecordRefreshIntervalMs = 8_000;
 export const productManagerChatOpenTimeoutMs = 60_000;
 export const tmallSellerLoginRedirectGraceMs = 15_000;
+/** Login/challenge wording that must stop the seller surface wait. Includes the full-slider instructions. */
+const tmallLoginChallengeTextPattern = /扫码登录|密码登录|账户登录|安全验证|人机验证|短信验证码|动态验证码|滑块验证|向右滑动验证|请按住滑块|拖动到最右边/;
+export function isTmallLoginChallengeText(text: string) {
+  return tmallLoginChallengeTextPattern.test(text);
+}
 let retainedTmallSessionBrowser: Browser | null = null;
 
 type MasterImportBatch = {
@@ -1821,11 +1826,11 @@ export async function ensureTmallSellerSession(page: Page, store: TmallStore) {
   await waitForTmallSellerSurface(page, async () => {
     const text = await combinedPageText(page);
     return text.includes("出售中") || isTmallSellerLoginUrl(page.url())
-      || /扫码登录|密码登录|账户登录|安全验证|人机验证|短信验证码|滑块验证/.test(text);
+      || isTmallLoginChallengeText(text);
   });
   const initialText = await combinedPageText(page);
   const loginRequired = isTmallSellerLoginUrl(page.url())
-    || /扫码登录|密码登录|账户登录|安全验证|人机验证|短信验证码|滑块验证/.test(initialText)
+    || isTmallLoginChallengeText(initialText)
       && !initialText.includes("出售中");
   if (loginRequired) {
     if (store.loginMode === "macos_workflow_vault") {
@@ -1833,12 +1838,12 @@ export async function ensureTmallSellerSession(page: Page, store: TmallStore) {
         vaultOptions: { launchIfNeeded: false, waitSeconds: 20, afterSubmitWaitSeconds: 30 },
       });
       if (attempt.status === "slider_failed") {
-        throw new Error(`waiting_login：${store.shopName} 天猫向右滑动验证未通过，需要人工处理`);
+        throw new Error(tmallSliderFailureMessage(store.shopName));
       }
       if (attempt.status === "slider_solved") {
         authentication = "macos_workflow_vault";
         if (!await waitForTmallSellerBusinessUrl(page, 15_000)) {
-          throw new Error(`waiting_login：${store.shopName} 天猫向右滑动验证已通过但登录尚未确认，需要人工处理`);
+          throw new Error(tmallSliderUnconfirmedMessage(store.shopName));
         }
       } else if (attempt.status === "vault_ok") {
         authentication = attempt.vault.authentication === "existing_session" ? "existing_session" : "macos_workflow_vault";
@@ -1892,7 +1897,7 @@ export async function ensureTmallSellerSession(page: Page, store: TmallStore) {
           throw new Error(`waiting_login：${store.shopName} 本机加密凭据未被平台接受，请重新配置凭据并人工核验`);
         }
         if (challengePersisted(loginState.challengePresent)
-          || /安全验证|人机验证|短信验证码|动态验证码|滑块验证/.test(text)) {
+          || isTmallLoginChallengeText(text)) {
           throw new Error(`waiting_login：${store.shopName} 自动登录后出现验证码或安全验证，需要人工处理`);
         }
       }

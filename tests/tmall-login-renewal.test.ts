@@ -11,10 +11,10 @@ import type { TmallStore } from "../lib/netshop/tmall-store-registry";
 import { classifyTmallDailyFailure } from "../tools/autoimport/tmall-daily-runner";
 import { createTmallLoginAssistTick, requestTmallLoginAssist, withTmallLoginAssist } from "../tools/autoimport/tmall-login-assist";
 import { buildTaskQueueAlert } from "../tools/needs-human-alert-mac.mjs";
-import { waitForTmallSellerBusinessUrl, waitForTmallSellerSurface } from "../tools/tmall-product-master-export";
+import { isTmallLoginChallengeText, waitForTmallSellerBusinessUrl, waitForTmallSellerSurface } from "../tools/tmall-product-master-export";
 import { tmallLoginWindowOpenCode } from "../tools/tmall-login-window";
 import { renewTmallSellerSession } from "../tools/tmall-session-renewal";
-import type { TmallSliderOptions, TmallSliderResult } from "../tools/tmall-slider-assist";
+import { tmallAlimamaSliderFailureMessage, tmallSliderFailureMessage, tmallSliderUnconfirmedMessage, type TmallSliderOptions, type TmallSliderResult } from "../tools/tmall-slider-assist";
 import { describeTmallLoginRefusal, observeTmallSession, readTmallSessionState, tmallRefusalMessage, tmallSessionRenewalDue } from "../tools/tmall-session-state";
 
 const store = { storeKey: "tmall-lili", shopName: "天猫-志高丽力专卖店", loginMode: "macos_workflow_vault", browser: { debugPort: 9411 } } as unknown as TmallStore;
@@ -40,6 +40,13 @@ test("a slow list inside Qianniu reloads once and stays retryable; leaving Qiann
   const away = await waitForTmallSellerSurface(page("https://login.taobao.com/x"), async () => false, wait(2)).then(() => null, error => error);
   assert.equal(classifyTmallDailyFailure(away).needsHuman, true);
   assert.equal(reloads, 0);
+});
+
+test("seller login recognises the full-slider wording as a challenge surface", () => {
+  for (const text of ["请按住滑块，拖动到最右边", "向右滑动验证", "请完成安全验证", "动态验证码"]) {
+    assert.equal(isTmallLoginChallengeText(text), true, text);
+  }
+  assert.equal(isTmallLoginChallengeText("出售中 商品管理"), false);
 });
 
 test("a passed slider only counts once the seller origin is reached", async () => {
@@ -111,15 +118,14 @@ test("a slider shown after the vault submits is solved once and renewal continue
     formVisible: async () => true,
     open: async () => ({ page, context: { cookies: async () => [{ name: "csg", value: csg }] } as never }),
   });
-  const solved = await renewTmallSellerSession(store, options(async (_target, sliderOptions) => {
-    if (sliderOptions?.waitS === 0) return { status: "not_found", attempts: 0, detail: "" };
+  const solved = await renewTmallSellerSession(store, options(async () => {
     url = seller;
     csg = "cookie-value";
     return { status: "solved", attempts: 1, detail: "ok" };
   }));
   assert.equal(solved.status, "renewed");
   assert.deepEqual([submits, closes, confirms], [1, 1, 1]);
-  assert.deepEqual(waits, [0, 2]); // pre-check, then only after the vault reported the challenge
+  assert.deepEqual(waits, [2]); // only after the vault reported the challenge; never pre-dragged
   assert.equal((await readTmallSessionState(root, store.storeKey))?.loginAt, at(48).toISOString());
 }));
 
@@ -137,21 +143,38 @@ test("a failed slider or a slider that passes without a seller page stops renewa
     formVisible: async () => true,
     open: async () => ({ page, context: { cookies: async () => [{ name: "csg", value: "old" }] } as never }),
   });
-  const failed = await renewTmallSellerSession(store, options(async (_target, sliderOptions) => (
-    sliderOptions?.waitS === 0 ? { status: "not_found", attempts: 0, detail: "" } : { status: "failed", attempts: 2, detail: "no" }
-  )));
+  const failed = await renewTmallSellerSession(store, options(async () => ({ status: "failed", attempts: 2, detail: "no" })));
   assert.equal(failed.status, "needs_human");
-  assert.match(failed.status === "needs_human" ? String(failed.error) : "", /滑动验证未通过/);
+  assert.match(failed.status === "needs_human" ? String(failed.error) : "", /滑块验证未通过/);
   assert.deepEqual([submits, closes, confirms], [1, 1, 0]);
+  if (failed.status === "needs_human") {
+    const classified = classifyTmallDailyFailure(failed.error);
+    assert.deepEqual([classified.errorClass, classified.needsHuman], ["MANUAL_ACTION_CHALLENGE", true]);
+  }
 
   await observeTmallSession(root, store.storeKey, "b", true, at(0));
-  const stuck = await renewTmallSellerSession(store, options(async (_target, sliderOptions) => (
-    sliderOptions?.waitS === 0 ? { status: "not_found", attempts: 0, detail: "" } : { status: "solved", attempts: 1, detail: "ok" }
-  )));
+  const stuck = await renewTmallSellerSession(store, options(async () => ({ status: "solved", attempts: 1, detail: "ok" })));
   assert.equal(stuck.status, "needs_human");
   assert.match(stuck.status === "needs_human" ? String(stuck.error) : "", /已通过但登录尚未确认/);
   assert.deepEqual([submits, closes, confirms], [2, 2, 0]);
+  if (stuck.status === "needs_human") {
+    const classified = classifyTmallDailyFailure(stuck.error);
+    assert.deepEqual([classified.errorClass, classified.needsHuman], ["MANUAL_ACTION_CHALLENGE", true]);
+  }
 }));
+
+test("slider failure wording is classified as a challenge, not ordinary login pending", () => {
+  for (const message of [
+    tmallSliderFailureMessage("天猫-志高丽力专卖店"),
+    tmallSliderUnconfirmedMessage("天猫-志高丽力专卖店"),
+    tmallSliderFailureMessage(),
+    tmallSliderUnconfirmedMessage(),
+    tmallAlimamaSliderFailureMessage,
+  ]) {
+    const classified = classifyTmallDailyFailure(new Error(message));
+    assert.deepEqual([classified.errorClass, classified.needsHuman], ["MANUAL_ACTION_CHALLENGE", true], message);
+  }
+});
 
 function assist(root: string) {
   const world = { targets: null as null | Array<{ type: string; url: string }>, agent: "Chrome", running: false, session: null as string | null, signIn: [] as boolean[], opened: 0, closed: 0, requeued: [] as string[], now: at(0) };

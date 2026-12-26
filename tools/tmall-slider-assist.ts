@@ -54,6 +54,12 @@ const BODY_TEXT_JS = "document.body ? document.body.innerText.slice(0, 400) : ''
 
 const TMALL_SUCCESS_TEXT = ["验证通过", "验证成功", "验证完成"] as const;
 const TMALL_FAIL_TEXT = ["验证失败", "点击框体重试", "点击重试", "click to retry", "something's wrong"] as const;
+const TMALL_ERROR_CODE_RE = /error\s*[:：]\s*([A-Za-z0-9_-]+)/i;
+
+/** 从「验证失败…(error:xxx)」里取失败码；没有就回空串。只取这个短标签，不回传整段文案。 */
+export function tmallSliderErrorCode(text: string): string {
+  return TMALL_ERROR_CODE_RE.exec(String(text ?? ""))?.[1] ?? "";
+}
 
 export type TmallSliderStatus = "solved" | "failed" | "not_found";
 export type TmallSliderOutcome = "solved" | "failed" | "pending";
@@ -207,11 +213,11 @@ function outcomeOf(state: WidgetState): TmallSliderOutcome {
   return tmallSliderOutcomeText(state.text, state.cls);
 }
 
-async function frameOutcome(frame: Frame): Promise<TmallSliderOutcome> {
+async function frameOutcomeWithCode(frame: Frame): Promise<{ outcome: TmallSliderOutcome; code: string }> {
   const state = await readWidget(frame);
   if (state) {
     const out = outcomeOf(state);
-    if (out !== "pending") return out;
+    if (out !== "pending") return { outcome: out, code: tmallSliderErrorCode(state.text) };
   }
   let text = "";
   try {
@@ -219,7 +225,11 @@ async function frameOutcome(frame: Frame): Promise<TmallSliderOutcome> {
   } catch {
     text = "";
   }
-  return tmallSliderOutcomeText(text);
+  return { outcome: tmallSliderOutcomeText(text), code: tmallSliderErrorCode(text) };
+}
+
+async function frameOutcome(frame: Frame): Promise<TmallSliderOutcome> {
+  return (await frameOutcomeWithCode(frame)).outcome;
 }
 
 export type SliderTrackPoint = readonly [dx: number, dy: number, delaySeconds: number];
@@ -286,7 +296,7 @@ async function waitAfter(
   urlBefore: string | null,
   now: Clock,
   sleep: Sleep,
-): Promise<TmallSliderOutcome> {
+): Promise<{ outcome: TmallSliderOutcome; code: string }> {
   // 松手后等判定。真页先显示「加载中...」，随后可能把 #nc_1_n1z 等节点整块换掉；
   // 控件暂时不见不能当成功，要靠文字/成功类认。frame 被销毁或页面回跳时由调用方
   // 再核验真实登录态，不能只凭这里的 solved 就认为已登录。
@@ -294,23 +304,23 @@ async function waitAfter(
   const end = Math.min(deadline, now() + TMALL_SLIDER_RESULT_WAIT_SEC * 1000);
   while (now() < end) {
     await sleep(250);
-    let out = await frameOutcome(frame);
-    if (out !== "pending") return out;
+    const out = await frameOutcomeWithCode(frame);
+    if (out.outcome !== "pending") return out;
     const found = await findWidget(page);
     if (found) {
       frame = found.frame;
-      out = outcomeOf(found.state);
-      if (out !== "pending") return out;
+      const foundOutcome = outcomeOf(found.state);
+      if (foundOutcome !== "pending") return { outcome: foundOutcome, code: tmallSliderErrorCode(found.state.text) };
       continue;
     }
     try {
-      if (frame.isDetached()) return "solved";
+      if (frame.isDetached()) return { outcome: "solved", code: "" };
     } catch {
       // 忽略：下一轮继续看页面状态。
     }
-    if (urlBefore !== null && safePageUrl(page) !== urlBefore) return "solved";
+    if (urlBefore !== null && safePageUrl(page) !== urlBefore) return { outcome: "solved", code: "" };
   }
-  return "pending";
+  return { outcome: "pending", code: "" };
 }
 
 async function attempt(
@@ -321,18 +331,18 @@ async function attempt(
   rng: TmallSliderRng,
   now: Clock,
   sleep: Sleep,
-): Promise<TmallSliderOutcome> {
+): Promise<{ outcome: TmallSliderOutcome; code: string }> {
   const distance = state.track_w - state.w;
   const sx = state.x + state.w / 2.0;
   const sy = state.y + state.h / 2.0;
   await approach(page, sx, sy, rng, sleep);
   const track = buildTrack(distance, rng);
-  if (!track.length || now() >= deadline) return "pending";
+  if (!track.length || now() >= deadline) return { outcome: "pending", code: "" };
   await page.mouse.down();
   try {
     await sleep(rng.uniform(0.04, 0.12) * 1000);
     for (const [dx, dy, delay] of track) {
-      if (now() >= deadline) return "pending";
+      if (now() >= deadline) return { outcome: "pending", code: "" };
       await page.mouse.move(sx + dx, sy + dy);
       if (delay > 0) await sleep(delay * 1000);
     }
@@ -392,20 +402,27 @@ export async function trySolve(page: TmallSliderPage, options: TmallSliderOption
   if (!found) return { status: "not_found", attempts: 0, detail: "" };
 
   let attempts = 0;
+  const codes: string[] = [];
   let frame = found.frame;
   let state = found.state;
   while (attempts < Math.max(1, maxAttempts) && now() < deadline) {
     attempts += 1;
     const result = await attempt(page, frame, state, deadline, rng, now, sleep);
-    if (result === "solved") return { status: "solved", attempts, detail: "天猫向右滑动验证已通过" };
-    if (result === "pending") break;
+    if (result.code) codes.push(result.code);
+    if (result.outcome === "solved") return { status: "solved", attempts, detail: "天猫向右滑动验证已通过" };
+    if (result.outcome === "pending") break;
     if (attempts >= maxAttempts) break;
     const next = await retry(page, state, deadline, now, sleep);
     if (!next) break;
     frame = next.frame;
     state = next.state;
   }
-  return { status: "failed", attempts, detail: "天猫向右滑动验证未通过" };
+  let detail = "天猫向右滑动验证未通过";
+  if (codes.length) {
+    const seen = [...new Set(codes)];
+    detail += " (" + seen.map((code) => `error:${code}`).join(", ") + ")";
+  }
+  return { status: "failed", attempts, detail };
 }
 
 /** 保管工具返回的 challenge_present 才是滑块可能出现的信号；其他错误原样保留。 */
@@ -436,17 +453,30 @@ export async function assistTmallSliderAfterVaultChallenge(
 }
 
 export type TmallVaultLoginAttempt =
-  | { status: "vault_ok"; vault: MacVaultAutoLoginResult; slider?: TmallSliderResult }
+  | { status: "vault_ok"; vault: MacVaultAutoLoginResult }
   | { status: "slider_solved"; slider: TmallSliderResult }
   | { status: "slider_failed"; slider: TmallSliderResult }
   | { status: "vault_failed"; error: unknown; slider?: TmallSliderResult };
 
 export type TmallVaultLoginOptions = NonNullable<Parameters<typeof authenticateMacVaultSession>[1]>;
 
+/** 文案必须保留「滑块」二字：每日任务执行器据此归为 MANUAL_ACTION_CHALLENGE，而不是普通登录未确认。 */
+export function tmallSliderFailureMessage(shopName?: string) {
+  return `waiting_login：${shopName ? `${shopName} ` : ""}天猫登录滑块验证未通过，需要人工处理`;
+}
+
+export function tmallSliderUnconfirmedMessage(shopName?: string) {
+  return `waiting_login：${shopName ? `${shopName} ` : ""}天猫登录滑块验证已通过但登录尚未确认，需要人工处理`;
+}
+
+export const tmallAlimamaSliderFailureMessage = "waiting_login：阿里妈妈登录出现天猫滑块验证且未通过，需要人工处理";
+
 /**
- * 天猫千牛登录：先处理页面上已经出现的全文滑块，再交给保管工具提交；
- * 保管工具提交后报 challenge_present 时再尝试滑块，但绝不再调用保管工具，
- * 避免密码被二次提交。调用方必须继续核验真实登录态（进入千牛/店铺身份）。
+ * 天猫千牛登录：先交给保管工具提交并判断登录态；只有它明确报 challenge_present
+ * 时才尝试这一种全文滑块。不在调用保管工具前预拖动，避免干扰淘宝的静默风控判断。
+ * 保管工具报 challenge_present 后绝不再调用保管工具，避免密码被二次提交；若滑块
+ * 出现在凭据提交之前、保管工具因此没有提交，本次只清除滑块，不重新提交密码。
+ * 调用方必须继续核验真实登录态（进入千牛/店铺身份）。
  */
 export async function runTmallVaultLoginWithSlider(
   page: TmallSliderPage,
@@ -458,11 +488,9 @@ export async function runTmallVaultLoginWithSlider(
   },
 ): Promise<TmallVaultLoginAttempt> {
   const solve = options.solveSlider ?? trySolve;
-  const pre = await solve(page, { waitS: 0, maxAttempts: 2 });
-  if (pre.status === "failed") return { status: "slider_failed", slider: pre };
   try {
     const vault = await (options.signIn ?? authenticateMacVaultSession)(storeKey, options.vaultOptions);
-    return { status: "vault_ok", vault, ...(pre.status === "solved" ? { slider: pre } : {}) };
+    return { status: "vault_ok", vault };
   } catch (error) {
     const assisted = await assistTmallSliderAfterVaultChallenge(page, error, { solve });
     if (assisted.status === "failed") return { status: "slider_failed", slider: assisted.slider };

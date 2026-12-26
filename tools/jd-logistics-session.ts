@@ -3,7 +3,8 @@ import type { JdStore } from "../lib/jd/store-registry";
 import { jdLogisticsSourceUrls } from "../lib/jd/logistics-policy";
 import { jdCustomerServiceWorkflow } from "../lib/jd/customer-service-workflow";
 import type { JdLogisticsSource } from "../lib/inventory/jd-logistics-contract";
-import { autoLoginJdWithWindowsDpapiCredential, inspectJdLoginPageState, waitForJdSessionSurface } from "./jd-saved-login";
+import { autoLoginJdWithWindowsDpapiCredential, inspectJdLoginPageState, waitForJdLoginCaptchaCleared, waitForJdSessionSurface } from "./jd-saved-login";
+import { hasJdCaptcha, solveJdLoginCaptcha } from "./jd-captcha-assist";
 import { authenticateMacVaultSession } from "../lib/jackyun/mac-vault";
 import { readJdRuntimeCredential } from "./jd-secure-credential";
 import { captureJdLoginFailure, waitForJdLoginPageReady, type JdLoginPageReadiness } from "./jd-login-page";
@@ -52,8 +53,10 @@ export function createJdLogisticsSessionGuard(
     vaultLogin?: typeof authenticateMacVaultSession;
     loginPageReady?: typeof waitForJdLoginPageReady;
     captureFailure?: typeof captureJdLoginFailure;
+    solveCaptcha?: typeof solveJdLoginCaptcha;
   } = { login: autoLoginJdWithWindowsDpapiCredential, inspect: inspectJdLoginPageState, load: readJdRuntimeCredential },
 ) {
+  const solveCaptcha = dependencies.solveCaptcha ?? solveJdLoginCaptcha;
   let attempted = false;
   let readiness: JdLoginPageReadiness | undefined; // Set only by a macOS vault login.
   const capture = async (page: Page) => {
@@ -84,10 +87,18 @@ export function createJdLogisticsSessionGuard(
     await navigate();
     let restoredTarget = false;
     let transitionHops = 0;
+    let captchaAttempted = false;
     for (let attempt = 0; attempt < 100; attempt++) {
       const expectedPortal = origin(targetUrl());
       const state = await browserStep(() => dependencies.inspect(page));
-      if (state.challengePresent) fail("LOGIN_CHALLENGE_MANUAL_ACTION");
+      if (state.challengePresent) {
+        if (attempted && !captchaAttempted && await browserStep(() => hasJdCaptcha(page))) {
+          captchaAttempted = true;
+          const captcha = await solveCaptcha(page, { waitS: 0, iconWaitS: 2 }).catch(() => null);
+          if (captcha?.status === "solved" && await browserStep(() => waitForJdLoginCaptchaCleared(page, 15_000))) continue;
+        }
+        fail("LOGIN_CHALLENGE_MANUAL_ACTION");
+      }
       if (state.credentialRejected) fail("LOGIN_CREDENTIAL_REJECTED_MANUAL_ACTION");
       if (state.temporarilyLocked) fail("LOGIN_LOCKED_MANUAL_ACTION");
       const frames = await browserStep(() => page.frames());
@@ -126,11 +137,12 @@ export function createJdLogisticsSessionGuard(
               });
             } catch (error) {
               const msg = error instanceof Error ? error.message : String(error);
-              if (msg.includes("needs_human:challenge_present")) fail("LOGIN_CHALLENGE_MANUAL_ACTION");
-              if (msg.includes("needs_human:credential_rejected")) fail("LOGIN_CREDENTIAL_REJECTED_MANUAL_ACTION");
-              if (msg.includes("needs_human:temporarily_locked")) fail("LOGIN_LOCKED_MANUAL_ACTION");
-              if (msg.includes("needs_human:credential_not_ready")) fail("LOGIN_CREDENTIAL_UNAVAILABLE_MANUAL_ACTION");
-              if (!msg.includes("needs_human:post_submit_unconfirmed")) {
+              if (msg.includes("needs_human:challenge_present")) {
+                // Leave the challenge to the bounded loop below, which may try the JD jcap once.
+              } else if (msg.includes("needs_human:credential_rejected")) fail("LOGIN_CREDENTIAL_REJECTED_MANUAL_ACTION");
+              else if (msg.includes("needs_human:temporarily_locked")) fail("LOGIN_LOCKED_MANUAL_ACTION");
+              else if (msg.includes("needs_human:credential_not_ready")) fail("LOGIN_CREDENTIAL_UNAVAILABLE_MANUAL_ACTION");
+              else if (!msg.includes("needs_human:post_submit_unconfirmed")) {
                 await capture(page);
                 fail("LOGIN_SUBMISSION_UNKNOWN_MANUAL_ACTION");
               }

@@ -1,51 +1,88 @@
-# 天猫登录「向右滑动验证」滑块接入
+# 天猫/京东登录滑块与图标点选接入
 
-状态：2026-12-26 在独立开发分支 `codex/tmall-login-slider-20261226` 完成；未合并到 `main`，未上线。
+状态：2026-12-26/27 在独立开发分支 `codex/tmall-login-slider-20261226` 完成；未合并到 `main`，未上线。
 
 ## 来源与范围
 
-用户提供的 `小特天猫滑块.zip` 包含 `slider_assist.py`、`README.md`、`demo.py`。原实现是 Python Playwright 同步 API，只处理阿里 NoCaptcha 的「向右滑动验证」全文滑块：`#nc_1_n1z` 把手 + `#nc_1_n1t` 轨道，拖到最右端；不是拼图缺口，也不处理短信、扫码、旋转、点选等其他验证。
+用户先用 `小特天猫滑块.zip` 提出天猫登录滑块需求，随后用 `天猫京东过滑块-2026-12-26.zip` 更换为天猫 + 京东版本。新包包含：
 
-本仓库天猫工作流运行在 Node/TypeScript + playwright-core，Mac 登录由 `workflow-vault` 保管工具提交凭据。因此把滑块逻辑移植为 `tools/tmall-slider-assist.ts`，不引入 Python 运行时，也不修改外部 Swift 保管工具。
+- `slider_assist.py`：天猫 NoCaptcha「向右滑动验证」全文滑块（`#nc_1_n1z` + `#nc_1_n1t`），新版增加从失败文案提取 `error:xxx` 短码。
+- `jd_slider_assist.py`：京东 jcap 拖拽箭头填充拼图（`#main_img` / `#slot_img` / `img.move-img`），用 `ddddocr` 定位缺口。
+- `jd_icon_assist.py` + `jd_icon_assets/u2netp.onnx`：京东 jcap「请点击上图中的：」图标点选，用 U2NetP 显著性分割 + 多尺度模板匹配 + 颜色直方图重排定位。
+- `requirements.txt`：`patchright==1.62.3`、`ddddocr==1.6.1`；模型与样例图出处见 `jd_icon_assets/README.md`。
+
+本仓库运行在 Node/TypeScript + playwright-core，Mac 登录由 `workflow-vault` 保管工具提交凭据。因此：
+
+- 天猫滑块、京东拼图/图标的 DOM 检查、鼠标拖动/点击、结果等待、刷新全部移植为 TypeScript，复用现有 Node Playwright 页面。
+- 只有图像识别走本地 Python worker（`tools/slider_vision/vision_worker.py`），复用原包的 `locate_offset` 与 `locate_click_point`；不安装 `patchright`，不启动第二个浏览器。
+- 不修改外部 Swift 保管工具。
 
 ## 改动
 
-- 新增 `tools/tmall-slider-assist.ts`：
-  - 移植 `try_solve`：在所有 frame 中寻找可见的全文滑块，自动加 iframe 偏移，使用 `page.mouse` 可信输入拖动（smoothstep 缓动、y 抖动、偶发微停顿、小概率超调），松手后按成功/失败文案或 `btn_ok` 类名判定；失败时点击框体重试，最多 2 次。
-  - 返回 `{ status: "solved" | "failed" | "not_found", attempts, detail }`，不落页面文字、URL 或 Cookie。
-  - `runTmallVaultLoginWithSlider`：先处理页面上已出现的全文滑块，再调用保管工具；保管工具报 `challenge_present` 后只尝试滑块，不再二次调用保管工具，避免密码重复提交。
-- `tools/tmall-product-master-export.ts`：`ensureTmallSellerSession` 的 Mac 保管工具分支接入滑块；滑块通过后仍等待进入千牛业务域名，再进入出售中列表并核验店铺身份。失败、未找到或通过后仍未确认登录，均抛 `waiting_login` 转人工。
-- `tools/tmall-session-renewal.ts`：提前续登接入同一逻辑；只有滑块通过且进入千牛业务域名后才继续确认续登，否则返回 `needs_human`。
-- `tools/tmall-alimama-login.ts`：Mac 保管工具登录阿里妈妈时，若持续检测到验证且页面是该全文滑块，尝试一次；通过后重新等待验证消失并继续核验店铺身份；失败或不是该滑块仍按原规则停止。Windows DPAPI 等其他登录模式保持原失败关闭规则。
-- `tools/tmall-saved-login.ts`：`trackTmallChallenge` 增加 `reset()`，滑块通过后重新计算验证持续时间，避免用旧的计时立即误判。
-- `docs/规范/导入与自动化.md`：补充上述 Mac 天猫登录滑块例外及边界。
-- 新增/补充测试：`tests/tmall-slider-assist.test.ts`、`tests/tmall-login-renewal.test.ts`、`tests/tmall-alimama-login.test.ts`。
+### 天猫
+
+- `tools/tmall-slider-assist.ts`：按新包更新，增加 `tmallSliderErrorCode`，失败时把去重后的 `error:xxx` 短码追加到 `detail`；仍只处理全文滑块，最多 2 次，iframe 坐标换算、可信鼠标输入、失败点击框体重试。
+- `tools/tmall-product-master-export.ts`：`ensureTmallSellerSession` 的 Mac 保管工具分支接入；滑块通过后仍等待进入千牛业务域名，再进入出售中列表并核验店铺身份。验证文案识别补充「向右滑动验证」「请按住滑块」「拖动到最右边」「动态验证码」。
+- `tools/tmall-session-renewal.ts`：提前续登接入同一逻辑；只有滑块通过且进入千牛业务域名后才继续确认续登，否则 `needs_human`。
+- `tools/tmall-alimama-login.ts`：Mac 保管工具登录阿里妈妈时，若持续检测到验证且页面是该全文滑块，尝试处理；通过后重新等待验证消失并继续核验店铺身份；失败或不是该滑块仍按原规则停止。Windows DPAPI 等其他登录模式保持原失败关闭规则。
+- `tools/tmall-saved-login.ts`：`trackTmallChallenge` 增加 `reset()`，滑块通过后重新计算验证持续时间。
+
+### 京东
+
+- `tools/jd-captcha-vision.ts`：本地 Python worker 调用、图片字节获取（data URL 或页面同上下文 HTTP）、iframe 偏移、页面文案/结果判定等共享工具。
+- `tools/jd-slider-assist.ts`：移植 `jd_slider_assist.py`：三贝塞尔 + smoothstep 轨迹、按下/拖动/松开、结果等待、失败后等刷新再拖，最多 2 次；缺口识别交给 Python `ddddocr`。
+- `tools/jd-icon-assist.ts`：移植 `jd_icon_assist.py`：按原图/显示缩放换算点击坐标、单次点击、结果等待、失败后刷新再点，最多 2 次；图标定位交给 Python U2NetP/OpenCV。
+- `tools/jd-captcha-assist.ts`：`hasJdCaptcha` 只探测京东 jcap 拼图/图标 DOM；`solveJdLoginCaptcha` 先拼图、后图标（拼图没过时页面也可能换成点选题，所以两个都试），共享 30 秒预算。
+- `tools/jd-saved-login.ts`：`ensureJdStoreAuthenticatedSession` 的 Mac 保管工具分支接入。保管工具报 `challenge_present` 或提交后未确认且出现 jcap DOM 时尝试一次；通过后必须确认验证文案消失且进入真实业务页面，才返回已认证。失败、不是 jcap 或通过后未确认仍抛 `JdLoginGateError`（`challenge_present`）转人工；报 `challenge_present` 后不再二次调用保管工具。
+- `tools/jd-logistics-session.ts`：物流登录守卫同样在已尝试登录且出现 jcap DOM 时尝试一次；通过并确认验证消失后继续原业务帧核验，否则保留 `JD_LOGISTICS_LOGIN_CHALLENGE_MANUAL_ACTION`。
+- `tools/slider_vision/`：原包 `jd_slider_assist.py`、`jd_icon_assist.py`、`jd_icon_assets/u2netp.onnx`（SHA-256 `309c8469258dda742793dce0ebea8e6dd393174f89934733ecc8b14c76f4ddd8`）、模型 README 与样例图；新增 `vision_worker.py`、`requirements.txt`、`README.md`。
+- `backend/requirements.txt`：增加 `ddddocr==1.6.1`（带入 onnxruntime、opencv-python、numpy、Pillow）。未加入 `patchright`。
+
+### 规范与测试
+
+- `docs/规范/导入与自动化.md`：补充 Mac 天猫登录全文滑块、京东 jcap 拼图/图标点选的授权例外与边界。
+- 新增 `tests/tmall-slider-assist.test.ts`、`tests/jd-captcha-assist.test.ts`；补充 `tests/tmall-login-renewal.test.ts`、`tests/tmall-alimama-login.test.ts`。
+
+## 反审修复
+
+1. **天猫失败分类不准确**：原失败文案「向右滑动验证未通过」不含「滑块」，`classifyTmallDailyFailure` 会归为 `MANUAL_ACTION_LOGIN_PENDING`（仍是需人工，但提醒口径错误）。已统一改为「天猫登录滑块验证未通过/已通过但登录尚未确认」，并加测试断言归为 `MANUAL_ACTION_CHALLENGE`。
+2. **调用保管工具前预拖动有干扰静默风控的风险**：已移除预拖动；只有保管工具报 `challenge_present` 后才尝试滑块。若滑块本来就在凭据提交前出现、保管工具因此没有提交，本次只清除滑块，不重新提交密码，任务仍转人工。
+3. **滑块页文案识别偏窄**：千牛登录的验证文案识别补充「向右滑动验证」「请按住滑块」「拖动到最右边」「动态验证码」，避免主页面不在登录域名时提前超时。
+4. **京东只处理 jcap DOM**：`hasJdCaptcha` 只认 `#main_img/#slot_img/img.move-img` 与 `#cpc_img/.cpc-img-overlay/#captcha_dom .tip_pic`；短信、扫码、其他滑块/点选仍走原失败关闭路径。
+5. **京东提交后不二次提交密码**：保管工具报 `challenge_present` 后只尝试 jcap，不再调用保管工具；通过后必须确认验证文案消失且进入真实业务页面，才返回已认证。
+6. **京东物流守卫**：只在已尝试登录后出现 jcap DOM 时尝试一次；初始登录页已有验证仍失败关闭。
 
 ## 检查
 
-- 本次新增 16 项测试全部通过：
-  - 滑块模块 9 项：轨迹、结果判定、not_found/延迟出现、一次通过、iframe 偏移、失败重试与两次失败、超时、保管工具错误筛选、提交后不二次调用保管工具。
-  - 提前续登 3 项：滑块通过后进入千牛才续登；滑块失败或通过后仍未确认登录则转人工；滑块通过后等待千牛业务域名。
-  - 阿里妈妈登录 4 项：提交后滑块通过、滑块失败、提交前滑块通过后再提交一次、滑块报成功但验证仍在时不重复拖动。
-- 连同现有天猫登录、登录窗口、每日任务执行器与页面回调检查共 123 项：121 通过、2 跳过、0 失败。
-- 修改的 TypeScript 文件 ESLint 退出码 0。
-- 本机 Chrome 无头模式、完全本地的合成滑块页验证通过：
-  - 同源 iframe：一次拖动通过，把手到达最右端，页面显示「验证通过」；无滑块页返回 `not_found`。
-  - 跨源 iframe（两个本地端口）：一次拖动通过。
-  - 首次失败后点击框体重试：第二次通过，`attempts=2`。
-  - 两次都失败：返回 `failed`、`attempts=2`，页面显示「验证失败，点击框体重试」。
-- 未访问真实天猫登录页，未操作任何店铺浏览器、Cookie、账号或密码；未运行真实店铺登录/续登/推广任务。
-- TypeScript 全仓检查存在与本任务无关的既有错误；本次修改文件没有新增类型错误（以过滤后的 `tsc --noEmit` 输出核对）。
+- 本次新增/补充测试全部通过：
+  - 天猫滑块模块 10 项：轨迹、结果判定、失败码提取与去重、not_found/延迟出现、一次通过、iframe 偏移、失败重试与两次失败、超时、保管工具错误筛选、提交后不二次调用保管工具。
+  - 天猫提前续登 5 项、阿里妈妈登录 5 项、保存密码登录/窗口/每日任务执行器/页面回调等原有测试通过。
+  - 京东模块与门禁 15 项：拼图轨迹、位移换算、一次通过、识别不可信/y 不对不拖、失败刷新重试与两次失败、not_found；图标缩放点击、定位失败不点、失败刷新重试与两次失败；先拼图后图标；`hasJdCaptcha`；登录门禁 challenge 后通过、失败/非 jcap 转人工、提交后未确认但出现 jcap 时尝试一次；Python worker 样例图测试。
+- 合并运行天猫与京东相关测试共 181 项：177 通过、4 跳过、0 失败。
+- 单独运行 `tests/jd-login-page.test.ts` 7 项通过（其中真实浏览器用例较慢，约 64 秒）。
+- 修改/新增 TypeScript 文件 ESLint 退出码 0；本次修改文件没有新增类型错误（以过滤后的 `tsc --noEmit` 输出核对）。
+- Python worker 在隔离临时 venv（Python 3.12 + ddddocr 1.6.1）验证：
+  - 随包 `sample_main.jpg/sample_tip.jpg` 图标定位：`x=192.5, y=12, score=0.9769`。
+  - 随包 `sample_bird_main.png/sample_bird_tip.png`：`x=48.5, y=38, score=0.9613`。
+  - 合成拼图 `slide_match`：`x0=150, y0=0`。
+- 本机 Chrome 无头模式、完全本地合成页面端到端验证：
+  - 天猫：同源 iframe、跨源 iframe、一次通过、失败点击重试、两次失败、无滑块 `not_found`。
+  - 京东拼图：真实 DOM + 真实鼠标拖动 + Python `ddddocr`，一次通过，页面显示「验证成功」。
+  - 京东图标：真实 DOM + 真实鼠标点击 + Python U2NetP/OpenCV，一次通过，页面显示「验证成功」。
+- 未访问真实天猫/京东登录页，未操作任何店铺浏览器、Cookie、账号或密码；未运行真实店铺登录/续登/推广/物流任务。
 
 ## 已知边界与风险
 
-- 只处理「向右滑动验证」全文滑块；拼图、短信、扫码、旋转、点选等仍转人工。
-- 原包 README 明确说明：真实天猫登录成功场景尚未验证通过，原仓库真实 punish 页两次尝试被拒；本地假滑块用例全绿不代表平台一定放行。本次同样未在真实店铺验证，实际效果需上线后由用户观察。
-- 滑块通过后仍以真实业务页面和店铺身份为准；若滑块通过但未进入千牛/阿里妈妈，仍转人工，不会继续业务点击。
-- 保管工具报 `challenge_present` 后不再二次调用保管工具；若滑块实际出现在凭据提交之前且保管工具因此未提交，本次只清除滑块，不重新提交密码，任务仍转人工。
+- 天猫只处理「向右滑动验证」全文滑块；京东只处理 jcap 拖拽拼图与图标点选；短信、扫码、旋转、其他滑块/点选等仍转人工。
+- 原天猫包 README 明确说明：真实天猫登录成功场景尚未验证通过，原仓库真实 punish 页两次尝试被拒；本地假滑块用例全绿不代表平台一定放行。本次同样未在真实店铺验证。
+- 京东只验证了随包样例图和本地合成页面，未在真实京东登录页验证；真实平台是否放行需上线后观察。
+- 滑块/拼图/图标通过后仍以真实业务页面和店铺/账号身份为准；未进入业务页面仍转人工，不会继续业务点击。
+- 保管工具报 `challenge_present` 后不再二次调用保管工具；若滑块/拼图实际出现在凭据提交之前且保管工具因此未提交，本次只清除验证，不重新提交密码，任务仍转人工。
+- 京东图像识别依赖本地 Python 与 `ddddocr`；若运行环境缺少依赖或 worker 超时，按验证未通过转人工，不会绕过。
 
 ## 上线影响（尚未执行）
 
-- 改动范围：`tools/`、`tests/`、`docs/`；无前端、无 Django、无迁移、无依赖变化。
-- 若后续获合并与上线授权：需要重启 5791 自动导入辅助服务（需空闲）；网页和 Django 不重启，无迁移、无依赖更新。
-- 未执行：合并到 `main`、推送 `origin/main`、前移本机外层仓库 `main`、`mac_publish.py publish`、重启任何服务。
+- 改动范围：`tools/`、`backend/requirements.txt`、`tests/`、`docs/`；无前端、无 Django 业务代码、无迁移、无 npm 依赖变化。
+- 依赖变化：`backend/requirements.txt` 新增 `ddddocr==1.6.1`。按 Mac 发布脚本范围规则，`backend/requirements*` 会触发 Python 依赖更新并重启全部 Django 服务；同时 `tools/` 改动需要重启 5791 自动导入辅助服务（需空闲）。发布时会在运行副本 venv 安装 ddddocr 及其依赖（onnxruntime、opencv-python、numpy、Pillow），体积较大。
+- 新增约 4.6 MB 的 `u2netp.onnx` 模型二进制；来源与 Apache-2.0 许可见 `tools/slider_vision/jd_icon_assets/README.md`。
+- 未执行：合并到 `main`、推送 `origin/main`、前移本机外层仓库 `main`、`mac_publish.py publish`、重启任何服务、安装运行副本依赖。

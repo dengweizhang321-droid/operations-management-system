@@ -2,3 +2,5 @@ Django==5.2.17
 psycopg[binary]==3.3.4
 waitress==3.0.2
 cryptography==46.0.5
+# 京东 jcap 拖拽拼图/图标点选的本地图像识别（tools/slider_vision）；不进入 Django 导入链。
+ddddocr==1.6.1

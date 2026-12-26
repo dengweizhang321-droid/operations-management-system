@@ -6,7 +6,7 @@ import { openOwnedJdPage } from "../lib/jd/owned-page";
 import type { TmallStore } from "../lib/netshop/tmall-store-registry";
 import { ensureTmallSellerSession, isTmallSellerBusinessUrl, launchStoreChrome, tmallAutomationProjectRoot, TMALL_SELLER_ON_SALE_URL, waitForTmallSellerBusinessUrl } from "./tmall-product-master-export";
 import { describeTmallLoginRefusal, markTmallSessionRenewalTried, observeTmallSession, readTmallSessionDigest, readTmallSessionState, tmallSessionRenewalDue, tmallSessionRenewalWaiting } from "./tmall-session-state";
-import { runTmallVaultLoginWithSlider, type TmallSliderSolver } from "./tmall-slider-assist";
+import { runTmallVaultLoginWithSlider, tmallSliderFailureMessage, tmallSliderUnconfirmedMessage, type TmallSliderSolver } from "./tmall-slider-assist";
 
 /** Shows the sign-in form even while the current login is still valid. */
 export const tmallSellerLoginUrl = "https://loginmyseller.taobao.com/?from=&f=top&style=&sub=true&redirect_url=https%3A%2F%2Fmyseller.taobao.com%2Fhome.htm%2FQnworkbenchHome%2F";
@@ -74,12 +74,12 @@ export async function renewTmallSellerSession(store: TmallStore, options: {
       solveSlider: options.solveSlider,
     });
     if (attempt.status === "slider_failed") {
-      return { status: "needs_human", error: new Error("waiting_login：天猫向右滑动验证未通过，需要人工处理") };
+      return { status: "needs_human", error: new Error(tmallSliderFailureMessage()) };
     }
     if (attempt.status === "slider_solved") {
       // The slider passed, but only a real seller page proves the login was renewed.
       if (!await waitForTmallSellerBusinessUrl(page, options.businessUrlWaitMs ?? 15_000, wait)) {
-        return { status: "needs_human", error: new Error("waiting_login：天猫向右滑动验证已通过但登录尚未确认，需要人工处理") };
+        return { status: "needs_human", error: new Error(tmallSliderUnconfirmedMessage()) };
       }
     } else if (attempt.status === "vault_failed") {
       await wait(2_500); // Taobao's silent check can still pass by itself.
