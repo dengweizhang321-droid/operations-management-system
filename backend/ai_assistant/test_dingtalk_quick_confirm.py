@@ -8,7 +8,7 @@ from unittest.mock import patch
 from django.db.models import F
 from django.utils import timezone
 
-from . import action_drafts, business_actions, dingtalk, dingtalk_confirm, dingtalk_transport, models as m
+from . import action_drafts, action_outcomes, business_actions, dingtalk, dingtalk_confirm, dingtalk_transport, models as m
 from . import pi_business_report
 from .pi_models import PiBusinessAction, PiBusinessIntent, PiOperation, PiSession
 from .policy import AiError, digest
@@ -466,6 +466,12 @@ class SaidElsewhereTests(QuickConfirmCase):
         self.alert()
         self.assert_needs_code(self.say("确认"), "人工处理")
 
+    def test_an_alert_started_shortly_before_the_summary_may_arrive_after_it(self):
+        # Its record is written before the send, which may still be under way.
+        self.order(ONE)
+        self.alert(age=90 + 40)  # order() leaves the summary 90 seconds in the past
+        self.assert_needs_code(self.say("确认"), "人工处理")
+
     def test_an_old_alert_does_not_count(self):
         self.alert(age=3600)
         self.order(ONE)
@@ -512,6 +518,18 @@ class SaidElsewhereTests(QuickConfirmCase):
         self.delivery("body_dispatch", "body_receipt")
         self.assert_needs_code(self.say("确认"), "报告")
         pi_business_report.PiBusinessAudit.objects.update(created_at=timezone.now() - timedelta(minutes=5))
+        AiConfirmedActionDraft.objects.all().delete()
+        self.order(OTHER, words="再办")
+        self.assertIn("已确认并执行", self.say("确认"))
+
+    def test_a_delivery_still_without_a_receipt_counts_though_it_started_before_the_summary(self):
+        self.delivery("body_dispatch")
+        audits = pi_business_report.PiBusinessAudit.objects
+        audits.update(created_at=timezone.now() - timedelta(minutes=2))
+        self.order(ONE)
+        self.assert_needs_code(self.say("确认"), "报告")
+        # Long past any upload: taken to be over.
+        audits.update(created_at=timezone.now() - timedelta(minutes=11))
         AiConfirmedActionDraft.objects.all().delete()
         self.order(OTHER, words="再办")
         self.assertIn("已确认并执行", self.say("确认"))
@@ -578,6 +596,26 @@ class NothingWaitingTests(QuickConfirmCase):
         self.assert_fixed_reply("取消", "已经")
         self.assertEqual(self.statuses(), ["executed"])
         self.assertEqual(len(self.sent), 1)
+
+    def test_the_word_again_while_the_result_is_uncertain_does_not_call_it_a_failure(self):
+        self.order(ONE)
+        timed_out = action_outcomes.mark_unknown(AiError("写入超时", "dws_timeout", 504))
+        with patch.object(action_drafts, "dispatch_action_payload", side_effect=timed_out):
+            self.say("确认")
+        self.assertEqual(self.statuses(), ["failed"])
+        for word in ("确认", "取消"):
+            reply = self.assert_fixed_reply(word, "结果还不确定")
+            for expected in ("先核对", "不要重做", f"确认 {self.codes()[0]}"):
+                self.assertIn(expected, reply)
+            self.assertNotIn("执行失败", reply)
+            self.assertNotIn("这次没有执行", reply)
+
+    def test_the_word_again_after_it_surely_failed_says_so(self):
+        self.order(ONE)
+        with patch.object(action_drafts, "dispatch_action_payload",
+                          side_effect=AiError("参数不对", "dws_request_rejected", 422)):
+            self.say("确认")
+        self.assert_fixed_reply("确认", "执行失败")
 
     def test_the_word_again_after_it_was_cancelled(self):
         self.order(ONE)
