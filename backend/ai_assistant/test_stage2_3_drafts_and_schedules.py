@@ -1462,11 +1462,15 @@ class Stage23DeterministicSchedulesTests(TestCase):
 
     def test_the_push_switch_stays_closed_for_anything_but_an_explicit_yes(self):
         config = json.loads(jzt_advice_push.CONFIG_PATH.read_text(encoding="utf-8"))
-        for change, mode in (({"pushEnabled": True}, "notice"), ({"pushEnabled": True, "pushMode": "full"}, "full"),
+        # 补记核对完之前，写成 full 也只发提醒。
+        for change, mode in (({"pushEnabled": True}, "notice"), ({"pushEnabled": True, "pushMode": "full"}, "notice"),
                              ({"pushEnabled": "true"}, "off"), ({"pushEnabled": True, "pushMode": "off"}, "off"),
                              ({"pushEnabled": True, "pushMode": "all"}, "off"), ({"pushEnabled": True, "shops": []}, "off")):
             with patch("pathlib.Path.read_text", return_value=json.dumps({**config, **change})):
                 self.assertEqual(jzt_advice_push.load_push()[0], mode, change)
+        with patch("ai_assistant.jzt_advice_push.BACKFILL_CHECKED", True), \
+                patch("pathlib.Path.read_text", return_value=json.dumps({**config, "pushEnabled": True, "pushMode": "full"})):
+            self.assertEqual(jzt_advice_push.load_push()[0], "full")
         with patch("pathlib.Path.read_text", return_value="{"):
             self.assertEqual(jzt_advice_push.load_push(), ("off", []))
 
