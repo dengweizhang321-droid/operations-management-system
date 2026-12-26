@@ -247,6 +247,12 @@ def reply(word: str, number: str, actor_email: str, *, engine) -> dict[str, obje
         if any(run.main_no(item) == number and item.replaces_id not in replaced for item in current):
             return _answer(f"{number} 还没有发起审批。")
         if any(approval.status == "voided" for approval in named):
+            if word == "cancel_plans" and any(
+                item.replaces_id in replaced and not item.snapshot for item in current
+            ):
+                return _answer(
+                    f"{number} 已经在重新提交了（还没建好审批快照）。"
+                    "如需换数量，请先在备货计划页取消计划，本次重新提交会自动收掉。")
             return _answer(f"{number} 已经在重新提交了，不用再发。")
         return _answer(f"没有找到你提交过的{number}。")
     if word == "notify":
@@ -464,19 +470,32 @@ def _resubmit(approval_id: int, actor_email: str, source_key: str, engine) -> st
             "submissionId": submission.id, "approvalId": approval.id, "groupAt": _sent_at(submission),
         }}
         run._save(again, detail={**again.detail, "clear": clear, **replaces})
-        _close_if_empty(submission)
+        waiting_others = _close_if_empty(submission)
+    if waiting_others:
+        names_ = "、".join(run.main_no(item) for item in waiting_others if run.main_no(item))
+        if names_:
+            return f"{started}其余工厂（{names_}）会继续正常等待发起审批。"
     return started
 
 
-def _close_if_empty(submission) -> None:
-    """停着没发群的那次，里面已经没有要做的事了：收掉，免得“继续”又把它捡起来。"""
-    if submission.status == "completed" or submission.group_status == "uncertain":
-        return  # 群消息还没核对清楚的不收
+def _close_if_empty(submission) -> list[ReplenishmentApproval]:
+    """作废或取消一张审批后：没有在途计划就收掉；仍停着且其余审批无阻断的恢复跟进。"""
+    submission = ReplenishmentSubmission.objects.select_for_update().get(id=submission.id)
+    if submission.status == "completed" or submission.group_status in {"sent", "skipped", "uncertain"}:
+        return []  # 群消息还没核对清楚的不收
+    remaining = run.approvals_of(submission.id)
     open_plans = any(
         plan.status == "confirmed"
-        for approval in run.approvals_of(submission.id) for plan in run._plans_of(run.items_of(approval)))
+        for approval in remaining for plan in run._plans_of(run.items_of(approval)))
     if not open_plans:
-        run._save(submission, status="cancelled")
+        run._save(submission, status="cancelled", error="")
+        return []
+    if submission.status == "stopped" and not any(
+        run._alive(approval) and run._not_as_submitted(approval) for approval in remaining
+    ):
+        detail = {k: v for k, v in submission.detail.items() if k != "waitingSince"}
+        run._save(submission, status="running", error="", detail=detail)
+    return [approval for approval in remaining if approval.status == "waiting_click" and run._alive(approval)]
 
 
 def _cancel(approval, principal: Principal) -> str:

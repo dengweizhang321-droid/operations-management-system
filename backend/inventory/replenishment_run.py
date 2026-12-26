@@ -638,13 +638,23 @@ class Engine:
 
     def _remember_quantity(self, approval, state) -> None:
         """叫过本人点按钮以后，只要有一次看到主行数和提交时不同，就持久记下来，表改回去也不清。"""
-        if not (maybe_clicked(approval) or awaiting_answer(approval)):
-            return
-        if "sawOtherQuantity" in approval.progress or not hasattr(state, "quantity") or not approval.snapshot:
+        if not hasattr(state, "quantity") or not approval.snapshot:
             return
         expected = _expected_main_quantity(approval)
-        if expected is not None and state.quantity != expected:
-            self._progress(approval, sawOtherQuantity=state.quantity)
+        if expected is None or state.quantity == expected:
+            return
+        with _write():
+            self._assert_lease_locked()
+            current = ReplenishmentApproval.objects.select_for_update().filter(id=approval.id).first()
+            if current is None or current.status != approval.status:
+                return
+            if not (maybe_clicked(current) or awaiting_answer(current)):
+                return
+            if "sawOtherQuantity" in current.progress:
+                return
+            current.progress = {**current.progress, "sawOtherQuantity": state.quantity}
+            current.save(update_fields=["progress", "updated_at"])
+            approval.progress = current.progress
 
     def _schema(self) -> None:
         """读写备货表之前核对这几列的 ID、名称、类型，对不上就停。一个执行器核对一次。"""
@@ -730,7 +740,7 @@ class Engine:
                    detail=_with_notice(submission.detail, status, message))
         return DONE
 
-    def _unanswered(self, approvals) -> list:
+    def _unanswered(self, approvals, *, allowed: set[str] | None = None) -> list:
         """链接已经回来的当场按已发起记下，返回还没看到链接的。读不到表时一张也不认。"""
         if not approvals:
             return []
@@ -743,7 +753,8 @@ class Engine:
         for record_id, approval in records.items():
             self._remember_quantity(approval, states[record_id])
             if states[record_id][1]:
-                self._launched(approval, states[record_id])
+                if not self._launched(approval, states[record_id], allowed=allowed):
+                    waiting.append(approval)
             else:
                 waiting.append(approval)
         return waiting
@@ -754,7 +765,7 @@ class Engine:
     def look_for_links(self, submission_id: str) -> None:
         """等本人回话时链接回来了：按已发起处理，接着往下做。"""
         approvals = [item for item in approvals_of(submission_id) if awaiting_answer(item)]
-        if not approvals or len(self._unanswered(approvals)) == len(approvals):
+        if not approvals or len(self._unanswered(approvals, allowed={"uncertain"})) == len(approvals):
             return
         if not any(item.status == "uncertain" for item in approvals_of(submission_id)):
             with _write():
@@ -854,6 +865,7 @@ class Engine:
         clear = submission.detail.get("clear") or []
         if clear:
             self._save(submission, step="clear")
+            self._assert_lease()
             self.table.clear_approval(clear[0]["recordId"], clear[0]["url"], clear[0]["files"])
             self._save(submission, detail={**submission.detail, "clear": clear[1:]})
             return MORE
@@ -929,6 +941,7 @@ class Engine:
                     f"{main_no(approval)} 这一行的审批状态是“{state[0]}”，没有发起审批", code="conflict", status=409)
             self._verify(approval, items[approval.id])
             if state[0] == HOLD_MARK:  # 停过、又核对通过了：把原来那句写回去
+                self._assert_lease()
                 self.table.mark(items[approval.id][0].record_id, expected, previous=(HOLD_MARK,))
             if approval.mode == "click":
                 self._set(approval, status="waiting_click", progress={**approval.progress, "askedClick": True})
@@ -1007,6 +1020,7 @@ class Engine:
             options = {"renderer": self.renderer} if self.renderer else {}
             files = image.render(approval.snapshot, generated, **options)
             self._set(approval, image_sha256=[hashlib.sha256(content).hexdigest() for _, content in files])
+            self._assert_lease()
             self.table.attach(items[0].record_id, files, replaceable=replaceable)
         self._progress(approval, images=True)
 
@@ -1021,14 +1035,16 @@ class Engine:
             self._clicked_early(approval, states[items[0].record_id])
             return MORE
         self._verify(approval, items)
-        if len(items) > 1 and self.table.mark_many(
-                [(item.record_id, _follower_mark(number), "", ()) for item in items[1:]]):
-            raise InventoryApiError(
-                "备货表这一行的审批状态或审批单已经有内容，没有覆盖", code="conflict", status=409)
+        if len(items) > 1:
+            self._assert_lease()
+            if self.table.mark_many([(item.record_id, _follower_mark(number), "", ()) for item in items[1:]]):
+                raise InventoryApiError(
+                    "备货表这一行的审批状态或审批单已经有内容，没有覆盖", code="conflict", status=409)
         own = (_wait_mark(len(items)), LAUNCHING_MARK, HOLD_MARK)
         if approval.mode == "click":  # 这几个字一写上就可能有人点，先记下
             self._progress(approval, askedClick=True)
         try:
+            self._assert_lease()
             self.table.mark(items[0].record_id, own[0] if approval.mode == "click" else LAUNCHING_MARK, previous=own)
         except InventoryApiError as error:
             if error.status != 409:
@@ -1088,7 +1104,9 @@ class Engine:
                 wrong.append(item)
                 continue
             self._schema()
+            self._assert_lease()
             self.table.clear_approval(item.record_id, url, [])
+            self._assert_lease()
             if approval.status == "launched":
                 self.table.mark(item.record_id, _followed_mark(number), url=approval.approval_url)
             else:
@@ -1187,7 +1205,8 @@ class Engine:
             main_qty = after[approval.main_plan_id]["quantity"]
             expected = _expected_main_quantity(approval)
             if expected is not None and main_qty != expected and "sawOtherQuantity" not in approval.progress:
-                self._progress(approval, sawOtherQuantity=main_qty)
+                from .replenishment_table import State
+                self._remember_quantity(approval, State("", "", main_qty))
         changed = [before[key]["no"] for key in before if before[key] != after.get(key)]
         if changed:
             raise stale(f"{'、'.join(changed)} 刚被改过，图已不对", "。回复“重新出图”按现在的数量重做")
@@ -1218,15 +1237,24 @@ class Engine:
             f"{main_no(approval)} 这一行已经有审批单了，系统没有再发起，群消息还没发。"
             "请看一下这张单对不对，对的话回复“已经发起了”")[:500])
 
-    def _launched(self, approval, state: tuple[str, str]) -> None:
+    def _launched(self, approval, state: tuple[str, str], *, allowed: set[str] | None = None) -> bool:
+        statuses = allowed if allowed is not None else {"uncertain", "launching", *NOT_LAUNCHED}
         with _write():
             self._assert_lease_locked()
-            approval.status, approval.approval_status, approval.approval_url = "launched", state[0][:64], state[1][:1000]
-            approval.launched_at, approval.error = self.now(), ""
-            approval.progress = _seen(approval, state)
-            approval.save(update_fields=[
+            current = ReplenishmentApproval.objects.select_for_update().filter(id=approval.id).first()
+            if current is None or current.status not in statuses:
+                return False
+            current.status, current.approval_status, current.approval_url = "launched", state[0][:64], state[1][:1000]
+            current.launched_at, current.error = self.now(), ""
+            current.progress = _seen(current, state)
+            current.save(update_fields=[
                 "status", "approval_status", "approval_url", "launched_at", "error", "progress", "updated_at"])
-            bump_revision({"kind": "replenishment_approval_launched", "approvalId": approval.id})
+            approval.status, approval.approval_status, approval.approval_url = (
+                current.status, current.approval_status, current.approval_url)
+            approval.launched_at, approval.error, approval.progress = (
+                current.launched_at, current.error, current.progress)
+            bump_revision({"kind": "replenishment_approval_launched", "approvalId": current.id})
+            return True
 
     def _launch(self, submission, approval, items) -> str:
         record_id, number = items[0].record_id, main_no(approval)
@@ -1318,10 +1346,13 @@ class Engine:
                    for item in items[1:]]
         failed = []
         try:
-            failed = self.table.mark_many(entries) if entries else []
+            if entries:
+                self._assert_lease()
+                failed = self.table.mark_many(entries)
         except InventoryApiError:  # 整批没成：一行行写，能标几行标几行
             for record_id, status, url, previous in entries:
                 try:
+                    self._assert_lease()
                     self.table.mark(record_id, status, url=url, previous=previous)
                 except InventoryApiError:
                     failed.append(record_id)
@@ -1596,8 +1627,18 @@ def record_group_missing(submission_id: str, *, stop_because: str = "") -> None:
     """确认人说群里没有：上次那条记为没发出，换一个单号。给了原因就停着，不接着发。"""
     with _write():
         submission = _unclear_group(submission_id)
+        key = group_key(submission)
+        delivered = ReplenishmentGroupDelivery.objects.select_for_update().filter(
+            idempotency_key=key, status="delivered").first()
+        if delivered is not None:
+            submission.group_delivery_id = str(delivered.id)
+            submission.group_status, submission.status, submission.error = "sent", "running", ""
+            submission.detail = {k: v for k, v in submission.detail.items() if k != "groupUnknownAt"}
+            submission.save(update_fields=[
+                "group_delivery_id", "group_status", "status", "error", "detail", "updated_at"])
+            return
         ReplenishmentGroupDelivery.objects.filter(
-            idempotency_key=group_key(submission), status__in=["sending", "uncertain"],
+            idempotency_key=key, status__in=["sending", "uncertain"],
         ).update(status="missing", updated_at=timezone.now())
         detail = {k: v for k, v in submission.detail.items() if k != "groupUnknownAt"}
         submission.detail = {

@@ -9,6 +9,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 import json
 import logging
+import math
 import re
 import urllib.error
 import urllib.request
@@ -113,7 +114,12 @@ def _empty(value: object) -> bool:
 def _number(value: object) -> int | float | None:
     if _empty(value):
         return None
-    number = float(str(value))
+    try:
+        number = float(str(value))
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(number):
+        return None
     return int(number) if number.is_integer() else number
 
 

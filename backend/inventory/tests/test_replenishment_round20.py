@@ -482,3 +482,209 @@ class B16WordingAndRacesTests(Case):
         self.assertNotIn("没有发起", answered["text"])
         approval.refresh_from_db()
         self.assertEqual(approval.status, "launched")
+
+
+class Round21RegressionTests(Case):
+    def two_factories_a_wrong(self):
+        plans_a = self.plans("P1")
+        plans_b = self.plans("P2", supplier="供应商乙")
+        submission = self.drive(self.submit(plans_a + plans_b))
+        first, second = self.approvals(submission)
+        first_rec, second_rec = self.records(first)[0], self.records(second)[0]
+        self.fake.set_cell(first_rec, "plannedQuantity", 10)
+        self.fake.click(first_rec)
+        submission = self.drive(submission)
+        self.assertEqual(submission.status, "stopped", submission.error)
+        return submission, first, second, first_rec, second_rec
+
+    def test_two_factories_4c_resubmit_a_reopens_b_and_finishes_both(self):
+        submission, first, second, first_rec, second_rec = self.two_factories_a_wrong()
+        self.answer(first, "已撤销")
+        self.fake.set_cell(first_rec, "plannedQuantity", 3)
+        text = self.act(self.said("resubmit", "备货3021")["followup"])
+        self.assertIn("备货3022", text)
+        self.assertIn("继续正常等待发起审批", text)
+
+        submission.refresh_from_db()
+        self.assertEqual(submission.status, "running")
+        self.assertEqual(submission.error, "")
+        self.assertNotIn("waitingSince", submission.detail)
+
+        # S2（重提的工厂 A）走完
+        again = ReplenishmentSubmission.objects.exclude(id=submission.id).get()
+        again = self.drive(again)
+        self.assertEqual(again.status, "waiting_click", again.error)
+        self.fake.click(first_rec)
+        again = self.drive(again)
+        self.assertEqual(again.status, "completed", again.error)
+
+        # 用户点工厂 B，tick 识别并自动发群完成 S1
+        self.fake.click(second_rec)
+        self.tick(1)
+        submission.refresh_from_db()
+        self.assertEqual((submission.status, submission.group_status), ("completed", "sent"), submission.error)
+        self.assertEqual(len(self.group.sends), 2)
+        second.refresh_from_db()
+        self.assertEqual(second.status, "launched")
+
+    def test_two_factories_cancel_a_reopens_b(self):
+        submission, first, second, _first_rec, second_rec = self.two_factories_a_wrong()
+        self.answer(first, "已撤销")
+        self.act(self.said("cancel_plans", "备货3021")["followup"])
+        submission.refresh_from_db()
+        self.assertEqual(submission.status, "running")
+        self.assertEqual(submission.error, "")
+        self.fake.click(second_rec)
+        self.tick(1)
+        submission.refresh_from_db()
+        self.assertEqual((submission.status, submission.group_status, len(self.group.sends)),
+                         ("completed", "sent", 1), submission.error)
+
+    def test_b13_3d_stale_engine_does_not_overwrite_hold_mark(self):
+        submission = self.submit(self.plans("P1"))
+        engine = self.engine()
+        while not self.approvals(submission)[0].progress.get("marked"):
+            engine.step(submission.id)
+        (approval,) = self.approvals(submission)
+        main = self.records(approval)[0]
+        self.fake.set_cell(main, "approvalStatus", run.HOLD_MARK)
+        real_read = self.table.approval_states
+        stolen = []
+
+        def steal_after_read(record_ids):
+            result = real_read(record_ids)
+            if not stolen:
+                stolen.append(True)
+                ReplenishmentSubmission.objects.filter(id=submission.id).update(lease_owner="other-owner")
+            return result
+
+        with patch.object(self.table, "approval_states", side_effect=steal_after_read):
+            engine.step(submission.id)
+
+        self.assertEqual(self.fake.cell(main, "approvalStatus"), run.HOLD_MARK)
+
+    def test_b13_3f_stale_engine_mark_many_and_strays_check_lease(self):
+        # mark_many 路径
+        submission = self.submit(self.plans("P1", "P2"))
+        engine = self.engine()
+        while not self.approvals(submission)[0].progress.get("images"):
+            engine.step(submission.id)
+        (approval,) = self.approvals(submission)
+        second = self.records(approval)[1]
+        real_verify = engine._verify
+
+        def steal_in_verify(*args, **kwargs):
+            result = real_verify(*args, **kwargs)
+            ReplenishmentSubmission.objects.filter(id=submission.id).update(lease_owner="other-owner")
+            return result
+
+        with patch.object(engine, "_verify", side_effect=steal_in_verify):
+            engine.step(submission.id)
+        self.assertFalse(self.fake.cell(second, "approvalStatus"))
+
+        # _strays 路径
+        s2, a2, _p2 = self.waiting("P3", "P4")
+        second2 = self.records(a2)[1]
+        self.fake.set_cell(second2, "approvalStatus", "已撤销")
+        self.fake.set_cell(second2, "approvalUrl", {"text": "审批单", "link": "https://example.invalid/wrong"})
+        stale = self.engine()
+        real_states = self.table.approval_states
+        stolen = []
+
+        def steal_in_strays(record_ids):
+            result = real_states(record_ids)
+            if not stolen:
+                stolen.append(True)
+                ReplenishmentSubmission.objects.filter(id=s2.id).update(lease_owner="other-owner")
+            return result
+
+        with patch.object(self.table, "approval_states", side_effect=steal_in_strays):
+            stale.step(s2.id)
+        self.assertEqual(self.fake.cell(second2, "approvalStatus"), "已撤销")
+
+    def test_b13_3e_look_for_links_stale_object_does_not_pollute_after_not_launched(self):
+        submission, approval, _plans = self.waiting("P1")
+        main = self.records(approval)[0]
+        self.clock += timedelta(minutes=31)
+        submission = self.drive(submission)
+        self.assertEqual(submission.status, "uncertain")
+
+        # 1) 无链接、读到 quantity=10 后，用户先回了“没有发起”切回 waiting_click
+        self.fake.set_cell(main, "plannedQuantity", 10)
+        real_states = self.table.approval_states
+        raced = []
+
+        def race_not_launched(record_ids):
+            result = real_states(record_ids)
+            if not raced:
+                raced.append(True)
+                ReplenishmentApproval.objects.filter(id=approval.id).update(
+                    status="waiting_click", progress={"askedClick": True, "images": True, "marked": True})
+                ReplenishmentSubmission.objects.filter(id=submission.id).update(status="waiting_click", error="")
+            return result
+
+        watcher = self.engine()
+        with patch.object(self.table, "approval_states", side_effect=race_not_launched):
+            watcher.look_for_links(submission.id)
+
+        approval.refresh_from_db()
+        self.assertEqual(approval.status, "waiting_click")
+        self.assertNotIn("sawOtherQuantity", approval.progress)
+
+        # 2) 读到链接后，审批已被改成 waiting_click/voided，look_for_links 不覆盖
+        ReplenishmentApproval.objects.filter(id=approval.id).update(
+            status="uncertain", progress={"askedClick": True, "images": True, "marked": True})
+        ReplenishmentSubmission.objects.filter(id=submission.id).update(status="uncertain", error="")
+        self.fake.click(main)
+        raced.clear()
+
+        def race_voided(record_ids):
+            result = real_states(record_ids)
+            if not raced:
+                raced.append(True)
+                ReplenishmentApproval.objects.filter(id=approval.id).update(status="voided")
+            return result
+
+        with patch.object(self.table, "approval_states", side_effect=race_voided):
+            watcher.look_for_links(submission.id)
+
+        approval.refresh_from_db()
+        self.assertEqual(approval.status, "voided")
+
+    def test_table_number_handles_invalid_and_non_finite_values(self):
+        from inventory import replenishment_table as table_module
+
+        for bad in ("abc", "NaN", "inf", "-inf", ""):
+            self.assertIsNone(table_module._number(bad), bad)
+        self.assertEqual(table_module._number("53"), 53)
+        self.assertEqual(table_module._number("53.5"), 53.5)
+
+    def test_record_group_missing_settles_if_already_delivered_in_lock(self):
+        submission, approval, _plans = self.waiting("P1")
+        self.fake.click(self.records(approval)[0])
+        submission = self.drive(submission)
+        delivery = ReplenishmentGroupDelivery.objects.get(id=submission.group_delivery_id)
+        self.assertEqual(delivery.status, "delivered")
+        run._save(submission, status="uncertain", group_status="uncertain")
+        run.record_group_missing(submission.id)
+        submission.refresh_from_db()
+        self.assertEqual(submission.group_status, "sent")
+        self.assertEqual(submission.status, "running")
+        self.assertEqual(int(submission.detail.get("groupGeneration", 0)), 0)
+
+    def test_cancel_plans_hint_when_resubmit_stuck_before_snapshot(self):
+        plans = self.plans("P1", planned_quantity=53)
+        submission = self.drive(self.submit(plans))
+        (approval,) = self.approvals(submission)
+        main = self.records(approval)[0]
+        self.fake.set_cell(main, "plannedQuantity", 60)
+        self.fake.click(main)
+        self.drive(submission)
+        self.answer(approval, "已撤销")
+        self.act(self.said("resubmit", "备货3021")["followup"])
+        again = ReplenishmentSubmission.objects.exclude(id=submission.id).get()
+        again = self.drive(again)
+        self.assertEqual(again.status, "stopped")
+        answered = self.said("cancel_plans", "备货3021")
+        self.assertIn("如需换数量，请先在备货计划页取消计划，本次重新提交会自动收掉", answered["text"])
+
