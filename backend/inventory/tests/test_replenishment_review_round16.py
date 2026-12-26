@@ -154,6 +154,7 @@ class HintTests(TwoApprovalCase):
         with patch.object(self.group, "send", side_effect=InventoryApiError(
                 "请求超时", code="service_unavailable", status=503)):
             self.drive(submission)
+        self.clock += timedelta(minutes=1)
         followup = self.said("group_missing")["followup"]
         self.assertNotIn("closed", self.shown(followup))
         self.said("group_sent")

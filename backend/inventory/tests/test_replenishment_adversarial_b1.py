@@ -18,15 +18,16 @@ class MainQuantityChangedBeforeTheClickTests(Case):
         submission = self.drive(submission)
 
         self.assertEqual(submission.status, "stopped", submission.error)
-        self.assertIn("审批单上是 10 件，和这次备货的 3 件不同", submission.error)
-        self.assertIn("请先在钉钉撤销这张审批，再回复“重新提交 备货3021”", submission.error)
+        self.assertIn("表里曾经是 10 件，审批单可能不是 3 件", submission.error)
+        self.assertIn("1. 先在钉钉撤销这张审批；2. 把表里 P1 的数改回 3；3. 再回复“重新提交 备货3021”", submission.error)
+        self.assertIn("要换数量，请取消后重新下指令", submission.error)
         self.assertNotIn("改回原来的数", submission.error)
 
         self.fake.set_cell(main, "plannedQuantity", 3)  # 照旧提示改回去、回“继续”
         self.said("continue")
         submission = self.drive(submission)
         self.assertEqual((submission.status, len(self.group.sends)), ("stopped", 0), submission.error)
-        self.assertIn("审批单上是 10 件", submission.error)
+        self.assertIn("表里曾经是 10 件", submission.error)
 
     def test_withdrawing_it_and_resubmitting_goes_through_with_the_current_number(self):
         submission, approval, _plans = self.waiting("P1")
@@ -73,10 +74,12 @@ class TwoFactoriesTests(Case):
         submission, first, second = self.two()
         self.fake.set_cell(first, "plannedQuantity", 10)
         self.fake.click(first)
-        submission = self.drive(submission)  # 第二家还没点，它那张接着问发起了没有
-        self.assertEqual(submission.status, "uncertain", submission.error)
-        self.assertIn("审批单上是 10 件，和这次备货的 3 件不同", submission.error)
+        submission = self.drive(submission)  # 先处理件数不对的那家，另一家暂时不提
+        self.assertEqual(submission.status, "stopped", submission.error)
+        self.assertIn("表里曾经是 10 件，审批单可能不是 3 件", submission.error)
         self.assertIn("重新提交 备货3021", submission.error)
+        self.assertNotIn("备货3022", submission.error)
+        self.assertNotIn("回复前不要点按钮", submission.error)
 
         self.fake.set_cell(first, "plannedQuantity", 3)
         self.fake.click(second)

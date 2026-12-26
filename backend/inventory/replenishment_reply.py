@@ -123,7 +123,11 @@ def _said_launched(submission, approval, actor_email: str, engine: run.Engine) -
     """本人点的那张：说发起了就接着等链接，不再叫人点。"""
     number = run.main_no(approval)
     if run.declare_launched(approval.id, actor_email, engine=engine) == "launched":
+        approval.refresh_from_db()
+        if wrong := run._not_as_submitted(approval):
+            return _answer(f"表里已经有{number} 的审批单了。{wrong}")
         return _answer(f"表里已经有{number} 的审批单了，我接着往下做，做完告诉你。")
+    approval.refresh_from_db()
     since = approval.progress.get("saidLaunched")
     if since and engine.now() - datetime.fromisoformat(since) >= run.CLICK_WAIT:
         return _answer("表里还是没有链接。还想接着等就不用管；要按“已发起”处理、只补发群消息，请看下面这份确认。",
@@ -131,7 +135,11 @@ def _said_launched(submission, approval, actor_email: str, engine: run.Engine) -
     if not since:
         engine._progress(approval, saidLaunched=engine.now().isoformat())
     text = f"好的，我接着等链接，回来了就自动往下做。{number} 不要再点按钮。"
-    if _changed_since(approval, engine):
+    wrong, bad, expected = run._wrong_main_quantity(approval)
+    if wrong:
+        shown = "没有备货数量" if bad is None else f"曾经是 {bad:g} 件"
+        text += f"这期间表里主行{shown}，审批单可能不是 {expected:g} 件：请先在钉钉撤销那张审批，链接回来后我告诉你怎么重做。"
+    elif _changed_since(approval, engine):
         text += "这期间计划或数量变过：请先在钉钉撤销那张审批，链接回来后我告诉你怎么重做。"
     return _answer(text)
 
@@ -140,15 +148,17 @@ def _said_not_launched(submission, approval, actor_email: str, engine: run.Engin
     """本人点的那张：说没发起，先再读一遍链接，仍没有才重做。"""
     number = run.main_no(approval)
     if run.check_not_launched(approval.id, engine=engine) == "launched":
+        approval.refresh_from_db()
+        if wrong := run._not_as_submitted(approval):
+            return _answer(f"表里已经有{number} 的审批单了，没有重发。{wrong}")
         return _answer(f"表里已经有{number} 的审批单了，没有重发，我接着往下做。")
     items = run.items_of(approval)
     plans = run._plans_of(items)
     open_count = sum(plan.status == "confirmed" for plan in plans)
-    engine._set(approval, status="preparing", error="", progress={
-        key: value for key, value in approval.progress.items() if key not in {"askedClick", "saidLaunched"}})
     others = [item for item in run.approvals_of(submission.id)
               if item.id != approval.id and item.status == "uncertain"]
     tail = f"另外还有 {_numbers(others)} 要确认。" if others else ""
+    remind = "如果其实已经点过，会多出一张审批，请先到钉钉“我发起的”确认。"
 
     def settle(status: str, error: str) -> None:
         detail = {key: value for key, value in submission.detail.items() if key != "waitingSince"}
@@ -156,6 +166,18 @@ def _said_not_launched(submission, approval, actor_email: str, engine: run.Engin
                   error=others[0].error if others else error, detail=detail)
 
     if not open_count:
+        if items and items[0].record_id:
+            try:
+                state = engine.table.approval_state(items[0].record_id)
+            except InventoryApiError:
+                state = ("", "")
+            if state[1]:
+                engine._launched(approval, state)
+                settle("running", "")
+                return _answer(f"表里刚刚出现了{number} 的审批单，里面计划都取消或完成了。请先在钉钉撤销这张审批，群消息没发。")
+        engine._set(approval, status="preparing", error="", progress={
+            key: value for key, value in approval.progress.items()
+            if key not in {"askedClick", "saidLaunched", "sawOtherQuantity"}})
         run.void(approval.id)
         settle("stopped", "")
         closed = engine.retire(submission.id)
@@ -164,6 +186,9 @@ def _said_not_launched(submission, approval, actor_email: str, engine: run.Engin
             run.acknowledge(submission.id, submission.detail["notice"]["seq"])
         ending = "这次备货收掉了，群消息没发。" if closed else "这张不再做。"
         return _answer(f"好的，{number} 没有发起。里面的计划都取消或完成了，{ending}{tail}")
+    engine._set(approval, status="preparing", error="", progress={
+        key: value for key, value in approval.progress.items()
+        if key not in {"askedClick", "saidLaunched", "sawOtherQuantity"}})
     if open_count < len(plans):
         engine._hold(approval)
         settle("stopped", f"{number} 里有计划取消或完成了。回复“重新出图”按剩下的计划重做")
@@ -177,12 +202,23 @@ def _said_not_launched(submission, approval, actor_email: str, engine: run.Engin
         if error.restore:
             how = f"{error.restore}，再回复“继续”；要换数量，请取消后重新下指令"
             settle("stopped", f"{number} 的备货表被改过。{how}")
-            return _answer(f"好的，{number} 没有发起。备货表被改过，{how}。{tail}")
+            return _answer(f"好的，{number} 没有发起。备货表被改过，{how}。（{remind.rstrip('。')}）{tail}")
         settle("stopped", f"{number} 的数和图对不上了。回复“重新出图”按现在的数量重做")
         return _answer(f"{number} 的数和图对不上了。要重新出图，请看下面这份确认。{tail}", "rebuild", approval.id)
+    if not approval.progress.get("marked") and items and items[0].record_id:
+        mark = run._wait_mark(len(items))
+        try:
+            engine._schema()
+            engine.table.mark(items[0].record_id, mark, previous=(mark, run.HOLD_MARK))
+        except InventoryApiError:
+            settle("running", "")
+            return _answer(f"好的，没有发起。我先把 {number} 那一行标成“待发起”，标好后再叫你点。{remind}{tail}")
+        approval.progress = {**approval.progress, "marked": True}
     engine._set(approval, status="waiting_click", progress={**approval.progress, "askedClick": True})
     settle("running", "")
-    return _answer(f"好的，没有发起。请在备货表里点“备货流程发起”：{number} 那一行，点完会自动接着做。{tail}")
+    return _answer(
+        f"好的，没有发起。请在备货表里点“备货流程发起”：{number} 那一行，点完会自动接着做。"
+        f"（{remind.rstrip('。')}）{tail}")
 
 
 def _continue(actor_email: str, engine: run.Engine, number: str = "") -> dict[str, object]:
@@ -245,6 +281,9 @@ def _group_answered(word: str, number: str, actor_email: str, engine: run.Engine
         return _answer("好的，按群里已经有了记下，不再发。做完在这里告诉你。")
     if run.settle_if_delivered(submission):
         return _answer(_ALREADY_OUT)
+    since = submission.detail.get("groupUnknownAt")
+    if since and engine.now() - datetime.fromisoformat(since) < run.GROUP_MISSING_WAIT:
+        return _answer("刚提示不确定群里有没有发出，请再等一分钟看一下群里，再回复“群里没有”。")
     if rejected := _rejected_now(approvals, engine):
         because = (f"{_numbers(rejected)} 的审批已驳回或撤销，群消息没有补发。"
                    f"回复“重新提交 {run.main_no(rejected[0])}”或“取消 {run.main_no(rejected[0])} 的计划”")
@@ -395,9 +434,10 @@ def followup_preview(step: str, approval_id: int, actor_email: str, *, engine: r
                  f"{number}：{size}", group]
     elif step == "relaunch":
         lines = [f"影响：重新发起{number} 的审批（{size}），发起后系统收不回。",
-                 "注意：请先确认钉钉“审批 → 我发起的”里没有这张单。", *rows, group]
+                 "注意：如果其实已经点过，会多出一张审批，请先到钉钉“审批 → 我发起的”里确认没有这张单。", *rows, group]
     else:
         lines = [f"影响：按现在的数量重新出图、重新走一遍{number}（{size}）。审批和群消息发出后系统收不回。",
+                 "注意：如果其实已经点过，会多出一张审批，请先到钉钉“我发起的”确认。",
                  *([f"注意：已经取消或完成的 {dropped} 条不再提交。"] if dropped else []),
                  *rows, group]
     return {"lines": lines}

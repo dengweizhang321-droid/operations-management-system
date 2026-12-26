@@ -44,6 +44,7 @@ SHANGHAI = ZoneInfo("Asia/Shanghai")
 LEASE = timedelta(minutes=10)  # 比最慢的一步长得多
 LINK_WAIT = timedelta(minutes=2)  # 发起后等审批链接
 CLICK_WAIT = timedelta(minutes=30)  # 等人点按钮
+GROUP_MISSING_WAIT = timedelta(minutes=1)  # 刚提示群消息不确定，先等一分钟再允许说“群里没有”
 NOT_LAUNCHED = ("preparing", "waiting_click", "failed")
 REPEAT_WINDOW = timedelta(days=7)  # 这么久以内又下同一个货品，要明说“再备一次”
 MORE, WAIT, DONE = "more", "wait", "done"
@@ -78,7 +79,8 @@ def awaiting_answer(approval) -> bool:
 
 def question(numbers: str) -> str:
     return (f"{numbers} 没看到审批链接，请到钉钉“我发起的”里看有没有这张单，再回复“已经发起了”或“没有发起”。"
-            "回复前不要点按钮")
+            "回复前不要点按钮。"
+            "如果其实已经点过，回“没有发起”会多出一张审批，请先到钉钉“我发起的”确认")
 
 
 def _asking(reason: str, numbers: str) -> str:
@@ -87,6 +89,10 @@ def _asking(reason: str, numbers: str) -> str:
 
 class _SentElsewhere(Exception):
     """要发的计划刚被别处发过群。"""
+
+
+class _LeaseLost(Exception):
+    """这次执行的占位已经被别的执行接手或释放，不能再写库。"""
 
 
 class DataChanged(InventoryApiError):
@@ -449,6 +455,24 @@ def main_no(approval: ReplenishmentApproval) -> str:
     return str((approval.snapshot or {}).get("mainNo") or "")
 
 
+def _expected_main_quantity(approval):
+    if not approval.snapshot:
+        return None
+    for row in approval.snapshot.get("rows", []):
+        if row.get("planId") == approval.main_plan_id:
+            return row.get("quantity")
+    return None
+
+
+def _main_product_code(approval) -> str:
+    if not approval.snapshot:
+        return ""
+    for row in approval.snapshot.get("rows", []):
+        if row.get("planId") == approval.main_plan_id:
+            return str(row.get("productCode") or "")
+    return ""
+
+
 def _seen(approval, state) -> dict:
     """头一次看到审批链接时主行是多少件。审批单取的就是这个数，之后表里再改也不算。"""
     if "seenQuantity" in approval.progress or not hasattr(state, "quantity"):
@@ -456,18 +480,32 @@ def _seen(approval, state) -> dict:
     return {**approval.progress, "seenQuantity": state.quantity}
 
 
+def _wrong_main_quantity(approval) -> tuple[bool, int | float | None, int | float | None]:
+    """返回（主行是否出现过与备货不同的数，看到的数，备货的数）。"""
+    expected = _expected_main_quantity(approval)
+    if expected is None:
+        return False, None, None
+    progress = approval.progress or {}
+    if "sawOtherQuantity" in progress and progress["sawOtherQuantity"] != expected:
+        return True, progress["sawOtherQuantity"], expected
+    if "seenQuantity" in progress and progress["seenQuantity"] != expected:
+        return True, progress["seenQuantity"], expected
+    return False, None, expected
+
+
 def _not_as_submitted(approval) -> str:
-    """审批单上的数和这次备货的数不一样时要说的话；一样、或没看到过就是空。"""
-    if approval.status != "launched" or "seenQuantity" not in approval.progress:
+    """发起前或发起时看到过和这次备货不同的主行数量：停住，走撤销后重新提交。"""
+    if approval.status != "launched":
         return ""
-    expected = next(row["quantity"] for row in approval.snapshot["rows"] if row["planId"] == approval.main_plan_id)
-    seen = approval.progress["seenQuantity"]
-    if seen == expected:
+    wrong, bad, expected = _wrong_main_quantity(approval)
+    if not wrong:
         return ""
     number = main_no(approval)
-    shown = "主行没有备货数量" if seen is None else f"是 {seen:g} 件"
-    return (f"{number} 审批单上{shown}，和这次备货的 {expected:g} 件不同，群消息没发。"
-            f"请先在钉钉撤销这张审批，再回复“重新提交 {number}”")
+    code = _main_product_code(approval) or number
+    where = "表里主行曾经没有备货数量" if bad is None else f"表里曾经是 {bad:g} 件"
+    return (f"{number} {where}，审批单可能不是 {expected:g} 件，群消息没发。"
+            f"请按顺序做：1. 先在钉钉撤销这张审批；2. 把表里 {code} 的数改回 {expected:g}；"
+            f"3. 再回复“重新提交 {number}”。要换数量，请取消后重新下指令")
 
 
 def _comparable(rows: list[dict]) -> dict[str, dict]:
@@ -575,6 +613,38 @@ class Engine:
         self.now = now
         self.owner = uuid.uuid4().hex
         self._verified = False
+        self._active_submission_id: str | None = None
+
+    def _assert_lease(self) -> None:
+        if self._active_submission_id and not ReplenishmentSubmission.objects.filter(
+            id=self._active_submission_id, lease_owner=self.owner,
+        ).exists():
+            raise _LeaseLost()
+
+    def _assert_lease_locked(self) -> None:
+        if not self._active_submission_id:
+            return
+        if not ReplenishmentSubmission.objects.select_for_update().filter(
+            id=self._active_submission_id, lease_owner=self.owner,
+        ).exists():
+            raise _LeaseLost()
+
+    def _save(self, row, **values) -> None:
+        with _write():
+            self._assert_lease_locked()
+            for name, value in values.items():
+                setattr(row, name, value)
+            row.save(update_fields=[*values, "updated_at"])
+
+    def _remember_quantity(self, approval, state) -> None:
+        """叫过本人点按钮以后，只要有一次看到主行数和提交时不同，就持久记下来，表改回去也不清。"""
+        if not (maybe_clicked(approval) or awaiting_answer(approval)):
+            return
+        if "sawOtherQuantity" in approval.progress or not hasattr(state, "quantity") or not approval.snapshot:
+            return
+        expected = _expected_main_quantity(approval)
+        if expected is not None and state.quantity != expected:
+            self._progress(approval, sawOtherQuantity=state.quantity)
 
     def _schema(self) -> None:
         """读写备货表之前核对这几列的 ID、名称、类型，对不上就停。一个执行器核对一次。"""
@@ -618,29 +688,46 @@ class Engine:
         submission = self._claim(submission_id)
         if submission is None:
             return DONE
+        self._active_submission_id = submission_id
         try:
-            result = self._step(submission)
-        except DataChanged as error:
-            self._hold(error.approval)
-            result = self._stop(submission, str(error))
-        except InventoryApiError as error:
-            result = self._stop(submission, str(error))
-        except Exception:
-            logger.exception("replenishment_submission_step_failed")
-            result = self._stop(submission, "执行出错，回复“继续”再试一次")
+            try:
+                result = self._step(submission)
+            except _LeaseLost:
+                return DONE
+            except DataChanged as error:
+                try:
+                    self._assert_lease()
+                    self._hold(error.approval)
+                    result = self._stop(submission, str(error))
+                except _LeaseLost:
+                    return DONE
+            except InventoryApiError as error:
+                try:
+                    result = self._stop(submission, str(error))
+                except _LeaseLost:
+                    return DONE
+            except Exception:
+                logger.exception("replenishment_submission_step_failed")
+                try:
+                    result = self._stop(submission, "执行出错，回复“继续”再试一次")
+                except _LeaseLost:
+                    return DONE
+        finally:
+            self._active_submission_id = None
         with _write():
             ReplenishmentSubmission.objects.filter(id=submission_id, lease_owner=self.owner).update(
                 lease_owner="", lease_until=None)
         return result
 
-    def _stop(self, submission, message: str, *, status: str = "stopped") -> str:
-        if asked := self._unanswered([item for item in approvals_of(submission.id) if maybe_clicked(item)]):
+    def _stop(self, submission, message: str, *, status: str = "stopped", ask_others: bool = True) -> str:
+        if ask_others and (asked := self._unanswered(
+                [item for item in approvals_of(submission.id) if maybe_clicked(item)])):
             for approval in asked:
                 number = main_no(approval)
                 self._set(approval, status="uncertain", error=_asking(message, number))
             message, status = _asking(message, "、".join(main_no(item) for item in asked)), "uncertain"
-        _save(submission, status=status, error=message[:500],
-              detail=_with_notice(submission.detail, status, message))
+        self._save(submission, status=status, error=message[:500],
+                   detail=_with_notice(submission.detail, status, message))
         return DONE
 
     def _unanswered(self, approvals) -> list:
@@ -654,6 +741,7 @@ class Engine:
             return approvals
         waiting = []
         for record_id, approval in records.items():
+            self._remember_quantity(approval, states[record_id])
             if states[record_id][1]:
                 self._launched(approval, states[record_id])
             else:
@@ -707,6 +795,7 @@ class Engine:
                     kept.append(approval)
                     continue
             with _write():
+                self._assert_lease_locked()
                 if ReplenishmentApproval.objects.filter(id=approval.id, status__in=NOT_LAUNCHED).update(
                         status="voided", updated_at=self.now()):
                     ReplenishmentApprovalItem.objects.filter(approval_id=approval.id).update(active=False)
@@ -721,10 +810,11 @@ class Engine:
         tail = (f"{numbers} 的审批发起过，不要了请在钉钉撤销。群消息没发" if numbers
                 else "没有发起审批，没有发群消息")
         message = f"这次备货的计划都取消或完成了，这次备货收掉了：{tail}。"
-        _save(submission, status="cancelled", error="", detail=_with_notice(submission.detail, "cancelled", message))
+        self._save(submission, status="cancelled", error="", detail=_with_notice(submission.detail, "cancelled", message))
         return True
 
     def _sync(self, submission, plan_id: str) -> None:
+        self._assert_lease()
         try:
             sync_replenishment_plan(plan_id, submission.confirmed_by, gateway=self.table.gateway)
         except InventoryApiError as error:
@@ -733,6 +823,11 @@ class Engine:
                 raise InventoryApiError(
                     f"{plan.product_code} 已经取消或完成，没有写进备货表。回复“重新出图”按剩下的计划重做",
                     code="conflict", status=409) from error
+            if plan and "写入后回查不一致" in str(error):
+                raise InventoryApiError(
+                    f"{plan.product_code} 写表后回查不一致（{error}）。"
+                    f"请把表里 {plan.product_code} 的数改回 {plan.planned_quantity}，再回复“继续”；要换数量，请取消后重新下指令",
+                    code=error.code, status=error.status) from error
             raise InventoryApiError(
                 f"{plan.product_code if plan else plan_id} 没能写进备货表：{error}",
                 code=error.code, status=error.status) from error
@@ -747,10 +842,10 @@ class Engine:
             elif len(self._drop_cancelled(approvals)) != len(approvals):
                 return MORE
         items = {approval.id: items_of(approval) for approval in approvals}
-        # 发起的数和备货的数不一样：当场停，不等别的几张，改回表里的数也不放行。
+        # 发起的数和备货的数不一样：当场停，先处理这一张，别的工厂暂时不提。
         if submission.group_status not in {"sent", "skipped", "uncertain"}:
             if wrong := [text for approval in approvals if _alive(approval) and (text := _not_as_submitted(approval))]:
-                return self._stop(submission, "；".join(wrong))
+                return self._stop(submission, "；".join(wrong), ask_others=False)
 
         if not all(approval.status in {"waiting_click", "launching"} for approval in approvals):
             self._schema()
@@ -758,9 +853,9 @@ class Engine:
         # 重新提交的：先把这几行上一次的审批状态、链接和图清掉。
         clear = submission.detail.get("clear") or []
         if clear:
-            _save(submission, step="clear")
+            self._save(submission, step="clear")
             self.table.clear_approval(clear[0]["recordId"], clear[0]["url"], clear[0]["files"])
-            _save(submission, detail={**submission.detail, "clear": clear[1:]})
+            self._save(submission, detail={**submission.detail, "clear": clear[1:]})
             return MORE
 
         # 1. 全部行写进备货表；有一行不成就全部停。
@@ -771,7 +866,7 @@ class Engine:
                     continue
                 submission.step = "sync"
                 self._sync(submission, item.plan_id)
-                _save(submission, step="sync", detail={**submission.detail, "synced": [*synced, item.plan_id]})
+                self._save(submission, step="sync", detail={**submission.detail, "synced": [*synced, item.plan_id]})
                 return MORE
 
         # 2. 从表里读回来定主行、存数据；两个及以上货品时主行备注加一句。
@@ -798,17 +893,17 @@ class Engine:
             if approval.status != "preparing":
                 continue
             if not approval.progress.get("images"):
-                _save(submission, step="image")
+                self._save(submission, step="image")
                 self._images(approval, items[approval.id])
                 return MORE
             if not approval.progress.get("marked"):
-                _save(submission, step="mark")
+                self._save(submission, step="mark")
                 return self._mark(submission, approval, items[approval.id])
 
         # 6. 已经发起的，给其他行写标记和链接。
         for approval in approvals:
             if approval.status == "launched" and not approval.progress.get("followers"):
-                _save(submission, step="follow")
+                self._save(submission, step="follow")
                 self._followers(approval, items[approval.id])
                 return MORE
 
@@ -818,6 +913,7 @@ class Engine:
                 continue
             states = self.table.approval_states([item.record_id for item in items[approval.id]])
             state = states[items[approval.id][0].record_id]
+            self._remember_quantity(approval, state)
             asked = approval.mode == "click"  # 本人点的：标记写上以后，点了就算数
             expected = _wait_mark(len(items[approval.id])) if asked else LAUNCHING_MARK
             if strays := self._strays(approval, items[approval.id], states):
@@ -838,7 +934,7 @@ class Engine:
                 self._set(approval, status="waiting_click", progress={**approval.progress, "askedClick": True})
                 detail = dict(submission.detail)
                 detail.setdefault("waitingSince", self.now().isoformat())
-                _save(submission, step="click", detail=detail)
+                self._save(submission, step="click", detail=detail)
                 return MORE
             return self._launch(submission, approval, items[approval.id])
 
@@ -850,14 +946,21 @@ class Engine:
         return self._send_group(submission, approvals, items)
 
     def _set(self, approval, **values) -> None:
-        _save(approval, **values)
+        self._save(approval, **values)
 
     def _progress(self, approval, **values) -> None:
         self._set(approval, progress={**approval.progress, **values})
 
     def _settle(self, approval, items) -> None:
         plans = _plans_of(items)
-        rows = self.table.read_rows(plans)
+        try:
+            rows = self.table.read_rows(plans)
+        except RowChanged as error:
+            if hint := self.restore_hint(plans):
+                raise InventoryApiError(
+                    f"{hint}，再回复“继续”；要换数量，请取消后重新下指令", code="conflict", status=409
+                ) from error
+            raise
         main = next(plan for plan in plans if plan.id == rows[0]["planId"])
         snapshot = {
             "mainNo": rows[0]["no"],
@@ -872,6 +975,7 @@ class Engine:
             json.dumps(snapshot, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
         by_plan = {item.plan_id: item for item in items}
         with _write():
+            self._assert_lease_locked()
             for position, row in enumerate(rows, start=1):
                 item = by_plan[row["planId"]]
                 item.position, item.record_id, item.record_no = position, row["recordId"], row["no"][:64]
@@ -928,6 +1032,19 @@ class Engine:
             self.table.mark(items[0].record_id, own[0] if approval.mode == "click" else LAUNCHING_MARK, previous=own)
         except InventoryApiError as error:
             if error.status != 409:
+                if approval.mode == "click":
+                    self._assert_lease()
+                    try:
+                        state = self.table.approval_state(items[0].record_id)
+                    except InventoryApiError:
+                        state = None
+                    if state and state[1]:
+                        self._clicked_early(approval, state)
+                        return MORE
+                    if state and state[0] == own[0]:
+                        self._progress(approval, marked=True)
+                        return MORE
+                    self._progress(approval, askedClick=False)  # 没写成，不问发起了没有
                 raise
             self._progress(approval, askedClick=False)  # 那一格里是别人的字，没写
             found = states[items[0].record_id][0]
@@ -939,6 +1056,7 @@ class Engine:
 
     def _hold(self, approval) -> None:
         """主行上是系统让人点（或系统正要点）的那句话时，改成“先不要点”。改不了只记日志。"""
+        self._assert_lease()
         items = items_of(approval)
         if not items or not items[0].record_id:
             return
@@ -946,6 +1064,7 @@ class Engine:
             status, url = self.table.approval_state(items[0].record_id)
             if not url and status in {_wait_mark(len(items)), LAUNCHING_MARK}:
                 self._schema()
+                self._assert_lease()
                 self.table.mark(items[0].record_id, HOLD_MARK, previous=(status,))
         except InventoryApiError:
             logger.warning("replenishment_hold_mark_failed", exc_info=True)
@@ -1045,15 +1164,30 @@ class Engine:
         try:
             rows = self.table.read_rows(plans)
         except RowChanged as error:
+            if asked and items and items[0].record_id:
+                try:
+                    self._remember_quantity(approval, self.table.approval_state(items[0].record_id))
+                except InventoryApiError:
+                    pass
             hint = self.restore_hint(plans)
             if not hint:  # 系统里改的数还没写过去，重新出图就会写
                 raise stale(f"备货表刚被改过，图已不对（{error}）", "。回复“重新出图”按现在的数量重做") from error
             fact = f"{number} 的备货表刚被改过，图已不对"
+            if asked:
+                # 没确认发起了没有之前，不叫人把主行的数改回去。
+                others = [plan for plan in plans if plan.id != approval.main_plan_id]
+                other_hint = self.restore_hint(others) if others else ""
+                message = f"{fact}。{other_hint}" if other_hint else fact
+                raise DataChanged(message, approval, restore=hint) from error
             raise DataChanged(
-                f"{fact}。{hint}" if asked else
                 f"{fact}，没有发起审批。{hint}，再回复“继续”；要换数量，请取消后重新下指令",
                 approval, restore=hint) from error
         before, after = _comparable(approval.snapshot["rows"]), _comparable(rows)
+        if asked and approval.main_plan_id in after:
+            main_qty = after[approval.main_plan_id]["quantity"]
+            expected = _expected_main_quantity(approval)
+            if expected is not None and main_qty != expected and "sawOtherQuantity" not in approval.progress:
+                self._progress(approval, sawOtherQuantity=main_qty)
         changed = [before[key]["no"] for key in before if before[key] != after.get(key)]
         if changed:
             raise stale(f"{'、'.join(changed)} 刚被改过，图已不对", "。回复“重新出图”按现在的数量重做")
@@ -1086,6 +1220,7 @@ class Engine:
 
     def _launched(self, approval, state: tuple[str, str]) -> None:
         with _write():
+            self._assert_lease_locked()
             approval.status, approval.approval_status, approval.approval_url = "launched", state[0][:64], state[1][:1000]
             approval.launched_at, approval.error = self.now(), ""
             approval.progress = _seen(approval, state)
@@ -1095,8 +1230,9 @@ class Engine:
 
     def _launch(self, submission, approval, items) -> str:
         record_id, number = items[0].record_id, main_no(approval)
-        _save(submission, step="launch")
+        self._save(submission, step="launch")
         with _write():
+            self._assert_lease_locked()
             # 记上“发起中”才调用；别人已经记过就什么也不做。
             claimed = ReplenishmentApproval.objects.filter(id=approval.id, status="preparing").update(
                 status="launching", launch_started_at=self.now(), updated_at=self.now())
@@ -1143,11 +1279,13 @@ class Engine:
             states = {}
         for approval in waiting if states else []:
             record_id = items[approval.id][0].record_id
-            status, url = states[record_id]
+            state = states[record_id]
+            self._remember_quantity(approval, state)
+            status, url = state
             if strays := self._strays(approval, items[approval.id], states):
                 return self._stop_on_strays(submission, approval, strays, url)
             if url:
-                self._launched(approval, states[record_id])
+                self._launched(approval, state)
                 return MORE
             try:  # 等的这段时间里数改过，别让人照着旧图点
                 self._verify(approval, items[approval.id])
@@ -1157,19 +1295,20 @@ class Engine:
                 continue  # 这次没读成，下次再看
             if status == HOLD_MARK:
                 self._schema()
+                self._assert_lease()
                 self.table.mark(record_id, _wait_mark(len(items[approval.id])), previous=(HOLD_MARK,))
         if not submission.detail.get("waitingSince"):  # 刚回过“继续”，重新计时
-            _save(submission, detail={**submission.detail, "waitingSince": self.now().isoformat()})
+            self._save(submission, detail={**submission.detail, "waitingSince": self.now().isoformat()})
         told = submission.detail.get("askedClick", [])
         if fresh := [approval for approval in waiting if approval.id not in told]:
-            _save(submission, detail=_with_notice(
+            self._save(submission, detail=_with_notice(
                 {**submission.detail, "askedClick": [*told, *(approval.id for approval in fresh)]},
                 "click", _click_text(fresh, items)))
         since = datetime.fromisoformat(submission.detail["waitingSince"])
         if self.now() - since >= CLICK_WAIT:
             numbers = "、".join(main_no(approval) for approval in waiting)
             return self._stop(submission, f"{numbers} 等了 30 分钟还没看到审批链接，群消息还没发")
-        _save(submission, status="waiting_click")
+        self._save(submission, status="waiting_click")
         return WAIT
 
     def _followers(self, approval, items) -> None:
@@ -1191,8 +1330,8 @@ class Engine:
 
     def _send_group(self, submission, approvals, items) -> str:
         if submission.group_status in {"sent", "skipped"}:
-            _save(submission, status="completed", step="done", error="",
-                  detail=_with_notice(submission.detail, "completed", _completed_text(submission, approvals)))
+            self._save(submission, status="completed", step="done", error="",
+                       detail=_with_notice(submission.detail, "completed", _completed_text(submission, approvals)))
             return DONE
         if submission.group_status == "uncertain":
             return self._stop(submission, submission.error, status="uncertain")
@@ -1217,11 +1356,21 @@ class Engine:
                 return self._stop(submission, (
                     f"{number} 里的计划都取消了，但审批还有效，群消息还没发。请在钉钉撤销这张单，撤销后回复“继续”发剩下的"))
             if differs := self._differences(approval, items[approval.id]):
-                closed = any(plan.status != "confirmed" for plan in _plans_of(items[approval.id]))
-                return self._stop(submission, (
-                    f"审批已发起，但{differs}，和审批单上的不一样，群消息还没发。要按现在的数重报："
-                    f"先在钉钉撤销这张单，再回复“重新提交 {number}”"
-                    + ("" if closed else "；改回原来的数就回复“继续”")))
+                plans = _plans_of(items[approval.id])
+                closed = any(plan.status != "confirmed" for plan in plans)
+                if closed:
+                    message = (f"审批已发起，但{differs}，和审批单上的不一样，群消息还没发。"
+                               f"请先在钉钉撤销这张审批，再回复“重新提交 {number}”。要换数量，请取消后重新下指令")
+                elif hint := self.restore_hint(plans):
+                    message = (f"审批已发起，但{differs}，和审批单上的不一样，群消息还没发。"
+                               f"改回原来的数就回复“继续”；要重新提交请按顺序做："
+                               f"1. 先在钉钉撤销这张审批；2. {hint.removeprefix('请')}；"
+                               f"3. 再回复“重新提交 {number}”。要换数量，请取消后重新下指令")
+                else:
+                    message = (f"审批已发起，但{differs}，和审批单上的不一样，群消息还没发。"
+                               f"改回原来的数就回复“继续”；要按现在的数重报："
+                               f"先在钉钉撤销这张审批，再回复“重新提交 {number}”")
+                return self._stop(submission, message)
             live.append(approval)
         if rejected:
             return self._stop_on_rejected(submission, rejected, bool(live))
@@ -1230,13 +1379,16 @@ class Engine:
         if not plan_ids:
             return self._stop(submission, "没有要发群的审批了，这次备货收掉了：群消息没发。", status="cancelled")
         key = group_key(submission)
-        _save(submission, status="running", step="group")
+        self._save(submission, status="running", step="group")
         earlier = ReplenishmentGroupDelivery.objects.filter(idempotency_key=key).first()
         if earlier is not None:  # 上次发完还没记账就停了：以发送记录为准
             if earlier.status == "delivered":
-                _save(submission, group_status="sent", group_delivery_id=str(earlier.id))
+                self._save(submission, group_status="sent", group_delivery_id=str(earlier.id),
+                           detail={k: v for k, v in submission.detail.items() if k != "groupUnknownAt"})
                 return MORE
-            _save(submission, group_status="uncertain")
+            detail = dict(submission.detail)
+            detail.setdefault("groupUnknownAt", self.now().isoformat())
+            self._save(submission, group_status="uncertain", detail=detail)
             return self._stop(submission, GROUP_UNKNOWN, status="uncertain")
         wanted = set(plan_ids)
         replaces = submission.detail.get("replaces")
@@ -1249,13 +1401,14 @@ class Engine:
             return {plan_id for ids in already.iterator(chunk_size=200) for plan_id in wanted & set(ids or [])}
 
         def refuse_if_sent() -> None:  # 组消息这几秒里网页也可能发了，占发送记录时再查一次
+            self._assert_lease_locked()
             if sent_elsewhere():
                 raise _SentElsewhere()
 
         sent_before = sent_elsewhere()
         if sent_before:
             if sent_before == wanted:
-                _save(submission, group_status="skipped")
+                self._save(submission, group_status="skipped")
                 return MORE
             codes = {row["planId"]: row["productCode"]
                      for approval in approvals for row in approval.snapshot["rows"]}
@@ -1275,18 +1428,30 @@ class Engine:
             delivered = _deliver_preview(preview, submission.confirmed_by, self.group, guard=refuse_if_sent)
         except _SentElsewhere:
             return MORE  # 下一步重新看哪些发过了
+        except _LeaseLost:
+            raise
         except Exception as error:
             reason = str(error) if isinstance(error, InventoryApiError) else "钉钉群消息发送出错"
             sent_maybe = ReplenishmentGroupDelivery.objects.filter(idempotency_key=key).exclude(
                 status="delivered").exists()
             if sent_maybe:
-                _save(submission, group_status="uncertain")
+                detail = dict(submission.detail)
+                detail.setdefault("groupUnknownAt", self.now().isoformat())
+                self._save(submission, group_status="uncertain", detail=detail)
                 return self._stop(submission, GROUP_UNKNOWN, status="uncertain")
-            _save(submission, group_status="failed")
+            self._save(submission, group_status="failed")
             return self._stop(submission, f"审批已发起，群消息没发成：{reason}。回复“继续”只补发群消息")
         # 发的时候停太久（电脑睡了），别处可能已把这次记成“不确定”；回执拿到了就接着收尾。
-        _save(submission, group_status="sent", group_delivery_id=str(delivered["deliveryId"]),
-              status="running", error="")
+        with _write():
+            current = ReplenishmentSubmission.objects.select_for_update().get(id=submission.id)
+            if current.group_status not in {"sent", "skipped"} and current.status in {"running", "uncertain"}:
+                current.group_status = "sent"
+                current.group_delivery_id = str(delivered["deliveryId"])
+                current.status = "running"
+                current.error = ""
+                current.detail = {k: v for k, v in current.detail.items() if k != "groupUnknownAt"}
+                current.save(update_fields=[
+                    "group_status", "group_delivery_id", "status", "error", "detail", "updated_at"])
         return MORE
 
 
@@ -1414,7 +1579,8 @@ def confirm_group_sent(submission_id: str) -> None:
             submission.group_delivery_id = str(delivery.id)
             bump_revision({"kind": "replenishment_group_delivered", "deliveryId": str(delivery.id)})
         submission.group_status, submission.status, submission.error = "sent", "running", ""
-        submission.save(update_fields=["group_delivery_id", "group_status", "status", "error", "updated_at"])
+        submission.detail = {k: v for k, v in submission.detail.items() if k != "groupUnknownAt"}
+        submission.save(update_fields=["group_delivery_id", "group_status", "status", "error", "detail", "updated_at"])
 
 
 def settle_if_delivered(submission) -> bool:
@@ -1433,8 +1599,9 @@ def record_group_missing(submission_id: str, *, stop_because: str = "") -> None:
         ReplenishmentGroupDelivery.objects.filter(
             idempotency_key=group_key(submission), status__in=["sending", "uncertain"],
         ).update(status="missing", updated_at=timezone.now())
+        detail = {k: v for k, v in submission.detail.items() if k != "groupUnknownAt"}
         submission.detail = {
-            **submission.detail, "groupGeneration": int(submission.detail.get("groupGeneration", 0)) + 1}
+            **detail, "groupGeneration": int(detail.get("groupGeneration", 0)) + 1}
         submission.group_status, submission.error = "", stop_because[:500]
         submission.status = "stopped" if stop_because else "running"
         submission.save(update_fields=["detail", "group_status", "status", "error", "updated_at"])
@@ -1455,6 +1622,7 @@ def declare_launched(approval_id: int, actor_email: str, *, engine: Engine) -> s
     """回“已经发起了”。表里有链接就接着走；没有链接要再确认一次“只补发群消息”。"""
     approval, submission = _uncertain(approval_id)
     state = engine.table.approval_state(items_of(approval)[0].record_id)
+    engine._remember_quantity(approval, state)
     if not state[1]:
         return "no_link"
     engine._launched(approval, state)
@@ -1479,6 +1647,7 @@ def check_not_launched(approval_id: int, *, engine: Engine) -> str:
     """回“没有发起”。先再读一遍；仍没有链接时调用方要重新出摘要、重新确认。"""
     approval, submission = _uncertain(approval_id)
     state = engine.table.approval_state(items_of(approval)[0].record_id)
+    engine._remember_quantity(approval, state)
     if state[1]:
         engine._launched(approval, state)
         _reopen(submission)

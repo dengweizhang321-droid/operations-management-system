@@ -225,6 +225,7 @@ class GroupUnclearTests(Case):
 
     def test_it_is_not_in_the_group_so_it_is_sent_once_more_after_the_summary(self):
         submission, _approval = self.unclear()
+        self.clock += timedelta(minutes=1)
         answered = self.said("group_missing")
         self.assertEqual(answered["followup"]["step"], "resend_group")
         self.tick(5)
@@ -243,10 +244,12 @@ class GroupUnclearTests(Case):
 
     def test_a_second_unclear_send_asks_again(self):
         submission, _approval = self.unclear()
+        self.clock += timedelta(minutes=1)
         self.act(self.said("group_missing")["followup"])
         with patch.object(self.group, "send", side_effect=InventoryApiError("超时", status=503)):
             submission = self.drive(submission)
         self.assertEqual((submission.status, submission.group_status), ("uncertain", "uncertain"))
+        self.clock += timedelta(minutes=1)
         self.act(self.said("group_missing")["followup"])
         submission = self.drive(submission)
         self.assertEqual((submission.status, len(self.group.sends)), ("completed", 1))

@@ -141,7 +141,7 @@ class NothingCancelledTests(LateLinkCase):
         self.fake.set_cell(main, "plannedQuantity", 10)
         submission = self.drive(submission)
         self.assert_asked(submission)
-        self.assertIn("改回 3", submission.error)
+        self.assertNotIn("改回 3", submission.error)  # 还没弄清发起了没有，不叫人改回主行
         self.assertEqual(self.fake.cell(main, "approvalStatus"), "先不要点，数据有变化")
         answered = self.said("not_launched")
         self.assertFalse(answered["followup"])

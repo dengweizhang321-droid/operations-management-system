@@ -213,11 +213,22 @@ def _give_up(approval, word: str) -> dict[str, object] | None:
     submission = ReplenishmentSubmission.objects.get(id=approval.submission_id)
     if submission.status in {"completed", "cancelled"} or submission.group_status in {"sent", "skipped", "uncertain"}:
         return None
+    if ReplenishmentGroupDelivery.objects.filter(
+        idempotency_key=run.group_key(submission), status__in=["sending", "delivered", "uncertain"],
+    ).exists():
+        return _answer("群消息正在发或已经发出，请稍等看一下群里，没有收掉。")
     number = run.main_no(approval)
     if word == "resubmit":
         return _answer(f"{number} 里的计划都已经取消或完成了，没有可以重新提交的。"
                        f"回复“取消 {number} 的计划”结束这张（计划不会改）。")
     with run._write():
+        submission = ReplenishmentSubmission.objects.select_for_update().get(id=approval.submission_id)
+        if submission.status in {"completed", "cancelled"} or submission.group_status in {"sent", "skipped", "uncertain"}:
+            return None
+        if ReplenishmentGroupDelivery.objects.filter(
+            idempotency_key=run.group_key(submission), status__in=["sending", "delivered", "uncertain"],
+        ).exists():
+            return _answer("群消息正在发或已经发出，请稍等看一下群里，没有收掉。")
         run._save(approval, progress={**approval.progress, "dropped": True})
         others = [item for item in run.approvals_of(submission.id) if item.id != approval.id and run._alive(item)]
         if not others:

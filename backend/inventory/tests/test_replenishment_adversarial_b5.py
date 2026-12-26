@@ -14,7 +14,10 @@ class HandEditedTableTests(Case):
 
     def follow(self, row, code):
         submission, approval, record = self.edited(row)
-        self.assertIn(f"请把表里 {code} 的数改回 3", submission.error)
+        if row == 0:
+            self.assertNotIn(f"请把表里 {code} 的数改回 3", submission.error)
+        else:
+            self.assertIn(f"请把表里 {code} 的数改回 3", submission.error)
         self.assertNotIn("回复“重新出图”按现在的数量", submission.error)
         answered = self.said("not_launched")
         self.assertFalse(answered["followup"])
