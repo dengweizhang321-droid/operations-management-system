@@ -1,0 +1,283 @@
+"""提交审批要用的备货表读写：读回整行、附图、两列标记、审批链接、运行流程。
+
+读不出来的值一律报错，不当成空：当成空会覆盖别人填的内容，或把发过的审批再发一次。
+上传地址和凭证只在内存里用，不写日志、不入库。
+"""
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+import json
+import logging
+import re
+import urllib.error
+import urllib.request
+
+from .dingtalk_sync import DingTalkReplenishmentGateway, _configuration_path, _data
+from .errors import InventoryApiError
+from .models import ReplenishmentPlanItem
+
+
+APPROVAL_FIELDS = ("recordNo", "approvalStatus", "approvalUrl", "attachments")
+UPLOAD_TIMEOUT_SECONDS = 60
+logger = logging.getLogger(__name__)
+
+
+def _unavailable(message: str, *, status: int = 503) -> InventoryApiError:
+    return InventoryApiError(message, code="service_unavailable" if status == 503 else "conflict", status=status)
+
+
+@dataclass(frozen=True)
+class ApprovalConfig:
+    workflow_id: str
+    fields: dict[str, dict[str, str]]
+
+
+def approval_config(raw: object | None = None) -> ApprovalConfig:
+    """配置文件里单独的一段；没有这一段时原来的同步照常，只是不能提交审批。"""
+    if raw is None:
+        try:
+            raw = json.loads(_configuration_path().read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as error:
+            raise _unavailable("钉钉备货计划同步配置不可用") from error
+    if isinstance(raw, dict) and "approval" in raw:
+        section = raw["approval"]
+    elif isinstance(raw, dict) and "workflowId" in raw:
+        section = raw
+    else:
+        raise _unavailable("备货审批的钉钉字段还没有配置")
+    if not isinstance(section, dict):
+        raise _unavailable("备货审批的钉钉字段配置无效")
+    workflow_id, fields = section.get("workflowId"), section.get("fields")
+    if (
+        not isinstance(workflow_id, str) or not workflow_id
+        or not isinstance(fields, dict) or set(fields) != set(APPROVAL_FIELDS)
+        or any(
+            not isinstance(field, dict) or set(field) != {"id", "name", "type"}
+            or any(not isinstance(value, str) or not value for value in field.values())
+            for field in fields.values()
+        )
+    ):
+        raise _unavailable("备货审批的钉钉字段配置无效")
+    return ApprovalConfig(workflow_id, fields)
+
+
+def _put(url: str, headers: dict[str, str], content: bytes) -> None:
+    if not url.startswith("https://"):
+        raise _unavailable("钉钉返回的附件上传地址无效")
+    request = urllib.request.Request(url, data=content, headers=headers, method="PUT")
+    try:
+        with urllib.request.urlopen(request, timeout=UPLOAD_TIMEOUT_SECONDS) as response:
+            if response.status not in (200, 201, 204):
+                raise _unavailable("附图上传失败")
+    except (OSError, ValueError, urllib.error.URLError):
+        # 不带原异常：里面有带签名的上传地址。
+        logger.warning("replenishment_attachment_put_failed")
+        raise _unavailable("附图上传失败") from None
+
+
+def _empty(value: object) -> bool:
+    return value is None or value == "" or value == [] or value == {}
+
+
+def _number(value: object) -> int | float | None:
+    if _empty(value):
+        return None
+    number = float(str(value))
+    return int(number) if number.is_integer() else number
+
+
+class ApprovalTable:
+    def __init__(
+        self,
+        gateway: DingTalkReplenishmentGateway,
+        config: ApprovalConfig | dict | None = None,
+        *,
+        put: Callable[[str, dict[str, str], bytes], None] = _put,
+    ):
+        self.gateway = gateway
+        self.config = config if isinstance(config, ApprovalConfig) else approval_config(config)
+        self.put = put
+
+    def _id(self, key: str) -> str:
+        return self.config.fields[key]["id"]
+
+    def _name(self, key: str) -> str:
+        return self.config.fields[key]["name"]
+
+    def _location(self) -> list[str]:
+        target = self.gateway.target
+        return ["--base-id", target.base_id, "--table-id", target.table_id]
+
+    def verify_schema(self) -> None:
+        payload = self.gateway.cli.run(
+            "aitable", "table", "get",
+            "--base-id", self.gateway.target.base_id, "--table-ids", self.gateway.target.table_id,
+        )
+        tables = _data(payload).get("tables")
+        if not isinstance(tables, list) or len(tables) != 1 or not isinstance(tables[0], dict):
+            raise _unavailable("钉钉备货管理表结构无法确认")
+        actual = {
+            field.get("fieldId"): (field.get("fieldName"), field.get("type"))
+            for field in tables[0].get("fields", []) if isinstance(field, dict)
+        }
+        for field in self.config.fields.values():
+            if actual.get(field["id"]) != (field["name"], field["type"]):
+                raise _unavailable(f"钉钉字段“{field['name']}”已变化，请管理员重新核验映射")
+
+    def _records(self, record_ids: Sequence[str], field_ids: Sequence[str]) -> dict[str, dict[str, object]]:
+        payload = self.gateway.cli.run(
+            "aitable", "record", "query", *self._location(),
+            "--record-ids", ",".join(record_ids), "--field-ids", ",".join(field_ids),
+        )
+        rows = _data(payload).get("records")
+        if not isinstance(rows, list) or any(
+            not isinstance(row, dict) or not isinstance(row.get("cells"), dict) for row in rows
+        ):
+            raise _unavailable("钉钉备货记录读取失败")
+        found = {str(row.get("recordId")): row["cells"] for row in rows}
+        missing = [record_id for record_id in record_ids if record_id not in found]
+        if missing:
+            raise _unavailable(f"钉钉备货表里有 {len(missing)} 行读不到")
+        return found
+
+    def _cells_of(self, record_id: str, *keys: str) -> dict[str, object]:
+        return self._records([record_id], [self._id(key) for key in keys])[record_id]
+
+    def _text(self, key: str, value: object) -> str:
+        """文字、单选、链接三种写法；认不出的写法报错。"""
+        if _empty(value):
+            return ""
+        if isinstance(value, str):
+            return value.strip()
+        if isinstance(value, dict):
+            for name in ("link", "url", "name", "text"):
+                if isinstance(value.get(name), str) and value[name].strip():
+                    return value[name].strip()
+        raise _unavailable(f"钉钉字段“{self._name(key)}”的内容读不出来")
+
+    def read_rows(self, plans: Sequence[ReplenishmentPlanItem]) -> list[dict[str, object]]:
+        """按备货编号从小到大返回从表里读回来的行；任何一行和计划对不上就停。"""
+        for plan in plans:
+            if not plan.dingtalk_record_id:
+                raise _unavailable(f"{plan.product_code} 还没有写进备货表", status=409)
+        fields = self.gateway.target.fields
+        records = self._records(
+            [plan.dingtalk_record_id for plan in plans],
+            [*(field["id"] for field in fields.values()), *(self._id(key) for key in APPROVAL_FIELDS)],
+        )
+        rows = []
+        for plan in plans:
+            cells = records[plan.dingtalk_record_id]
+            self.gateway._verify_record({"cells": cells}, self.gateway._cells(plan))
+            read = lambda key: cells.get(fields[key]["id"])
+            number = self._text("recordNo", cells.get(self._id("recordNo")))
+            if not re.search(r"\d+$", number):
+                raise _unavailable(f"{plan.product_code} 在备货表里读不到备货编号")
+            brand = read("brand")
+            rows.append({
+                "planId": plan.id, "recordId": plan.dingtalk_record_id, "no": number,
+                "productCode": read("productCode"), "productName": read("productName"),
+                "brand": brand.get("name", "") if isinstance(brand, dict) else "",
+                "planType": read("planType") or "",
+                "orderDate": str(read("orderDate") or "")[:10],
+                "stock": _number(read("currentStockQuantity")), "sales30d": _number(read("sales30dQuantity")),
+                "quantity": _number(read("plannedQuantity")), "coverageDays": _number(read("coverageDays")),
+                "arrivalDate": str(read("expectedArrivalDate") or "")[:10], "notes": read("notes") or "",
+                "approvalStatus": self._text("approvalStatus", cells.get(self._id("approvalStatus"))),
+                "approvalUrl": self._text("approvalUrl", cells.get(self._id("approvalUrl"))),
+            })
+        return sorted(rows, key=lambda row: int(re.search(r"\d+$", row["no"]).group()))
+
+    def _attached(self, record_id: str) -> list[tuple[str, int | None]]:
+        value = self._cells_of(record_id, "attachments").get(self._id("attachments"))
+        if _empty(value):
+            return []
+        found = []
+        for item in value if isinstance(value, list) else [None]:
+            name = next((item[key] for key in ("filename", "fileName", "name")
+                         if isinstance(item.get(key), str)), None) if isinstance(item, dict) else None
+            if not name:
+                raise _unavailable(f"钉钉字段“{self._name('attachments')}”的内容读不出来")
+            found.append((name, item.get("size")))
+        return found
+
+    def attached(self, record_id: str, names: Sequence[str]) -> bool:
+        """这些图是否都在、且没有别的东西。"""
+        return sorted(name for name, _ in self._attached(record_id)) == sorted(names)
+
+    def attach(self, record_id: str, files: Sequence[tuple[str, bytes]]) -> None:
+        """传一次并读回确认。已经在的不再传；里面有别的附件就停，不替换。"""
+        names = [name for name, _ in files]
+        existing = self._attached(record_id)
+        if existing:
+            if sorted(name for name, _ in existing) == sorted(names):
+                return
+            raise _unavailable(f"备货表这一行的“{self._name('attachments')}”已经有别的附件，没有覆盖", status=409)
+        tokens = []
+        for name, content in files:
+            payload = _data(self.gateway.cli.run(
+                "aitable", "attachment", "upload", "--base-id", self.gateway.target.base_id,
+                "--file-name", name, "--size", str(len(content)), "--mime-type", "image/png",
+            ))
+            url, token, headers = payload.get("uploadUrl"), payload.get("fileToken"), payload.get("uploadHeaders")
+            if not isinstance(url, str) or not isinstance(token, str) or not token or not isinstance(headers, dict):
+                raise _unavailable("钉钉没有给出附件上传地址")
+            self.put(url, {str(key): str(value) for key, value in headers.items()}, content)
+            tokens.append({"fileToken": token})
+        self._update(record_id, {self._id("attachments"): tokens})
+        if not self.attached(record_id, names):
+            raise _unavailable("附图上传后在备货表里读不全")
+
+    def _update(self, record_id: str, cells: dict[str, object]) -> None:
+        self.gateway.cli.run(
+            "aitable", "record", "update", *self._location(), "--records",
+            json.dumps([{"recordId": record_id, "cells": cells}], ensure_ascii=False, separators=(",", ":")),
+        )
+
+    def approval_state(self, record_id: str) -> tuple[str, str]:
+        """（备货审批状态, 审批链接）。"""
+        return self.approval_states([record_id])[record_id]
+
+    def approval_states(self, record_ids: Sequence[str]) -> dict[str, tuple[str, str]]:
+        found = {}
+        for start in range(0, len(record_ids), 100):
+            part = list(record_ids[start:start + 100])
+            records = self._records(part, [self._id("approvalStatus"), self._id("approvalUrl")])
+            for record_id in part:
+                cells = records[record_id]
+                found[record_id] = (
+                    self._text("approvalStatus", cells.get(self._id("approvalStatus"))),
+                    self._text("approvalUrl", cells.get(self._id("approvalUrl"))),
+                )
+        return found
+
+    def mark(self, record_id: str, status: str, *, url: str = "", previous: Sequence[str] = ()) -> None:
+        """只写“备货审批状态”和“查看审批单”。这两列里是空的、或是自己上次写的才写。"""
+        current_status, current_url = self.approval_state(record_id)
+        if current_status not in {"", status, *previous} or current_url not in {"", url}:
+            raise _unavailable("备货表这一行的审批状态或审批单已经有内容，没有覆盖", status=409)
+        cells: dict[str, object] = {}
+        if current_status != status:
+            cells[self._id("approvalStatus")] = status
+        if url and current_url != url:
+            kind = self.config.fields["approvalUrl"]["type"]
+            cells[self._id("approvalUrl")] = {"text": "审批单", "link": url} if kind == "url" else url
+        if not cells:
+            return
+        self._update(record_id, cells)
+        written_status, written_url = self.approval_state(record_id)
+        if written_status != status or (url and written_url != url):
+            raise _unavailable("备货表的审批标记写入后回查不一致")
+
+    def run_flow(self, record_id: str) -> str:
+        """对一行运行“备货流程发起”。官方说明这一步不幂等：调用方不得因为报错而重跑。"""
+        payload = self.gateway.cli.run(
+            "aitable", "workflow", "run", "--base-id", self.gateway.target.base_id,
+            "--workflow-id", self.config.workflow_id, "--table-id", self.gateway.target.table_id,
+            "--record-ids", record_id, "--yes",
+        )
+        match = re.search(r'"executionId": "([^"]{1,128})"', json.dumps(payload, ensure_ascii=False))
+        if not match:
+            raise _unavailable("钉钉没有返回流程执行编号")
+        return match.group(1)

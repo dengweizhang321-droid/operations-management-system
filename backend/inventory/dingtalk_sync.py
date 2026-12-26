@@ -21,7 +21,7 @@ from django.db import transaction
 from django.utils import timezone
 
 from .errors import InventoryApiError
-from .models import ReplenishmentPlanItem
+from .models import ReplenishmentApproval, ReplenishmentApprovalItem, ReplenishmentPlanItem
 from .plan_evidence import record_event
 from .revisions import bump_revision
 from .write_requests import lock_active_authority
@@ -368,7 +368,7 @@ class DingTalkReplenishmentGateway:
 
     def _cells(self, plan: ReplenishmentPlanItem) -> dict[str, object]:
         field = lambda key: self._field(key)["id"]
-        notes = plan.notes.strip()
+        notes = "\n".join(part for part in (main_row_note(plan.id), plan.notes.strip()) if part)
         cells: dict[str, object] = {
             field("productCode"): plan.product_code,
             field("productName"): plan.product_name,
@@ -523,6 +523,18 @@ class DingTalkReplenishmentGateway:
         return str(verified[0]["recordId"]), outcome
 
 
+def main_row_note(plan_id: str) -> str:
+    """审批单上只显示主行的件数，所以主行备注开头说明整张有多少。其他行和单个货品返回空。"""
+    item = ReplenishmentApprovalItem.objects.filter(plan_id=plan_id, active=True).first()
+    if item is None:
+        return ""
+    approval = ReplenishmentApproval.objects.filter(id=item.approval_id).first()
+    rows = (approval.snapshot or {}).get("rows") if approval else None
+    if approval is None or approval.status == "voided" or approval.main_plan_id != plan_id or not rows or len(rows) < 2:
+        return ""
+    return f"本单共 {len(rows)} 个货品，合计 {sum(int(row['quantity']) for row in rows)} 件，明细见附图。"
+
+
 def _plan_digest(plan: ReplenishmentPlanItem) -> str:
     payload = {
         "markerVersion": REPLENISHMENT_MARKER_VERSION,
@@ -545,6 +557,10 @@ def _plan_digest(plan: ReplenishmentPlanItem) -> str:
         "coverageDaysTenths": plan.coverage_days_tenths,
         "notes": plan.notes,
     }
+    # 只有主行多这一项；别的计划摘要和以前一样，不会被当成要重传。
+    note = main_row_note(plan.id)
+    if note:
+        payload["mainRowNote"] = note
     canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
