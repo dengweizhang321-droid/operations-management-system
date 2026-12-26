@@ -113,6 +113,10 @@ def compare() -> tuple[list[str], list[dict[str, object]], list[str]]:
     supply: dict[tuple[str, str], list[plan_supply.PlanSupply]] = defaultdict(list)
     for part in plan_supply.confirmed_supply([p for p in open_plans if p.status == "confirmed"], today):
         supply[(part.warehouse, part.product_code)].append(part)
+    counted = {plan.id for plan in open_plans}
+    for part in plan_supply.closed_supply():  # 本批次已完成的已按订货数扣过
+        if part.plan_id not in counted:
+            supply[(part.warehouse, part.product_code)].append(part)
 
     codes = sorted({item["productCode"] for item in items if item["warehouse"] == "广东仓"})
     risks = guangdong.overview_risks(principal, codes)
@@ -154,8 +158,10 @@ def compare() -> tuple[list[str], list[dict[str, object]], list[str]]:
             reasons.append("超期未到")
         if any(part.received and not (part.deducted or part.overdue) for part in parts):
             reasons.append("货已到")
-        if any(part.received and (part.deducted or part.overdue) for part in parts):
+        if any(part.received and (part.deducted - part.pending or part.overdue) for part in parts):
             reasons.append("部分到")
+        if any(part.pending for part in parts):
+            reasons.append("到货还没进库存")
         rows.append({
             "货品": item["productCode"], "货品名称": item["productName"], "仓": item["warehouse"],
             "采购": "、".join(sorted(buyers.get(key, ()))),

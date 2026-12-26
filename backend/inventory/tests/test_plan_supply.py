@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 from django.core.management import call_command
 from django.core.management.base import CommandError
+from django.db import transaction
 from django.test import TestCase
 
 from inventory import arrivals, plan_supply, query
@@ -18,6 +19,7 @@ from inventory.models import (
     PlanArrivalBaseline,
     ReplenishmentPlanItem,
 )
+from inventory.plans import update_plan
 
 from . import test_arrivals as flow
 
@@ -96,6 +98,88 @@ class PlanSupplyTests(SupplyFixtures):
         self.plan("B", 4, -5, warehouse="京东自营仓")
         self.assertEqual(plan_supply.plan_supply(["P"], self.today),
                          ({("广东仓", "P"): 3, ("京东自营仓", "P"): 4}, {}))
+
+
+class NotYetInStockTests(SupplyFixtures):
+    """从在途里减掉的到货，必须是当前可用库存里已经含有的。最新快照是昨天零点。"""
+
+    def setUp(self):
+        super().setUp()
+        self.plan("A", 10, -10)
+        self.publish(-10, 0)
+        self.publish(-2, 0)
+        self.publish(-1, 4)  # 库存里认到 4 件
+        self.ship(-1, 1, code="OTHER")
+        arrivals.recalculate(flow.OPERATOR, start=True)
+
+    def confirm(self, quantity, offset):
+        value = arrivals.describe([ReplenishmentPlanItem.objects.get(id="A")])["A"]
+        arrivals.set_received(flow.OPERATOR, "A", quantity, self.at(offset), "点过货", value["receivedQuantity"])
+
+    def next_stock(self, quantity):
+        self.publish(0, quantity)
+        arrivals.recalculate(flow.OPERATOR)
+
+    def total(self):
+        return plan_supply.plan_supply(["P"], self.today)[0].get(("广东仓", "P"), 0)
+
+    def release(self):
+        plans = [ReplenishmentPlanItem.objects.get(id="A")]
+        return plan_supply.released_follow_ids(plans), plan_supply.arrived_follow_ids(plans)
+
+    def test_a_number_confirmed_up_to_today_stays_in_transit_until_the_next_stock(self):
+        self.confirm(10, 0)
+        self.assertEqual(self.supply("A"), (6, 0))
+        self.assertEqual(self.release(), (set(), set()))
+
+    def test_it_comes_off_once_a_later_stock_is_in(self):
+        self.confirm(10, -1)
+        self.next_stock(10)
+        self.assertEqual(self.supply("A"), (0, 0))
+        self.assertEqual(self.release()[1], {"A"})
+
+    def test_the_day_of_the_snapshot_itself_is_not_in_it(self):
+        self.confirm(10, -1)
+        self.assertEqual(self.supply("A"), (6, 0))
+
+    def test_the_day_before_the_snapshot_is_in_it(self):
+        self.confirm(10, -2)
+        self.assertEqual(self.supply("A"), (0, 0))
+
+    def test_a_second_import_on_the_same_day_does_not_take_it_off_early(self):
+        self.confirm(10, -1)
+        self.publish(-1, 10, clock="14:00:00")
+        arrivals.recalculate(flow.OPERATOR)
+        # 白天的库存不当分段点，这天认到的 4 件也暂时认不出：全按在途扣，只会少订。
+        self.assertEqual(self.supply("A"), (10, 0))
+
+    def test_correcting_downwards_today_gives_the_difference_back(self):
+        self.confirm(2, 0)
+        self.assertEqual(self.supply("A"), (8, 0))
+
+    def test_an_overdue_plan_still_counts_what_arrived_today(self):
+        PlanArrivalBaseline.objects.filter(plan_id="A").update(grace_until=self.at(-1))
+        self.confirm(7, 0)
+        self.assertEqual(self.supply("A"), (3, 3))
+        self.assertEqual(self.release()[0], set())
+
+    def test_closing_right_after_confirming_keeps_the_arrived_goods_in_transit(self):
+        for status in ("completed", "cancelled"):
+            with self.subTest(status=status), transaction.atomic():
+                self.confirm(7, -1)
+                update_plan("A", status, None, actor_email="x@example.invalid")
+                # 没来的 3 件不会再来，到了还没入账的 3 件还要算。
+                self.assertEqual(self.total(), 3)
+                self.assertEqual(self.release()[0], set())
+                self.next_stock(7)
+                self.assertEqual(self.total(), 0)
+                self.assertEqual(self.release()[0], {"A"} if status == "completed" else set())
+                transaction.set_rollback(True)
+
+    def test_closing_without_a_number_leaves_nothing_in_transit(self):
+        update_plan("A", "completed", None, actor_email="x@example.invalid")
+        self.assertEqual(self.total(), 0)
+        self.assertEqual(self.release()[0], {"A"})
 
 
 class CompareCommandTests(SupplyFixtures):
@@ -220,3 +304,17 @@ class CompareCommandTests(SupplyFixtures):
         rows, output = self.run_command()
         self.assertNotIn("【注意】", output)
         self.assertEqual(rows[0]["到货数可不可信"], "")
+
+    def test_it_lists_goods_that_arrived_but_are_not_in_stock_yet(self):
+        self.publish(-10, 18)  # 之后每天发 2 件，库存跟着降，系统认不到到货
+        self.publish(-1, 0)
+        self.ship(-1, 1, code="OTHER")
+        self.plan("A", 40, -5)
+        self.plan("B", 30, -5, code="P", batch="b")
+        arrivals.recalculate(flow.OPERATOR, start=True)
+        arrivals.set_received(flow.OPERATOR, "A", 40, self.today, "到了", 0)
+        arrivals.set_received(flow.OPERATOR, "B", 30, self.today, "到了", 0)
+        update_plan("B", "completed", None, actor_email="x@example.invalid")
+        rows, _output = self.run_command()
+        row = next(item for item in rows if item["货品"] == "P" and item["仓"] == "广东仓")
+        self.assertEqual((row["现在扣"], row["改后扣"], row["变化原因"]), ("40", "70", "到货还没进库存"))
