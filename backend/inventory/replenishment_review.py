@@ -208,6 +208,24 @@ def _refresh(approval, engine) -> str:
     return state[0]
 
 
+def _give_up(approval, word: str) -> dict[str, object] | None:
+    """审批没通过、里面的计划又都结束了，而群还没发：没什么可重报或取消的，把这张放下。计划一条不改。"""
+    submission = ReplenishmentSubmission.objects.get(id=approval.submission_id)
+    if submission.status in {"completed", "cancelled"} or submission.group_status in {"sent", "skipped", "uncertain"}:
+        return None
+    number = run.main_no(approval)
+    if word == "resubmit":
+        return _answer(f"{number} 里的计划都已经取消或完成了，没有可以重新提交的。"
+                       f"回复“取消 {number} 的计划”结束这张（计划不会改）。")
+    with run._write():
+        run._save(approval, progress={**approval.progress, "dropped": True})
+        others = [item for item in run.approvals_of(submission.id) if item.id != approval.id and run._alive(item)]
+        if not others:
+            run._save(submission, status="cancelled", error="")
+    ending = "回复“继续”发剩下的" if others else "这次备货收掉了，群消息没发"
+    return _answer(f"好的，{number} 不再跟了，{ending}。里面的计划已经取消或完成，没有改。")
+
+
 def reply(word: str, number: str, actor_email: str, *, engine) -> dict[str, object]:
     mine = _mine(actor_email)
     named = [approval for approval in mine if not number or run.main_no(approval) == number]
@@ -227,6 +245,9 @@ def reply(word: str, number: str, actor_email: str, *, engine) -> dict[str, obje
     approval = live[0]
     status = _refresh(approval, engine)
     waiting = [plan for plan in _facts(approval)[0] if plan.status == "confirmed"]
+    if (not waiting and word in {"cancel_plans", "resubmit"} and status in engine.table.config.rejected
+            and (dropped := _give_up(approval, word))):
+        return dropped
     if word == "cancel_plans" and not waiting:
         return _answer(f"{number} 里没有还在途的计划了。")
     if status not in engine.table.config.rejected:

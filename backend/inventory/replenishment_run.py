@@ -1203,7 +1203,8 @@ class Engine:
             status = states[items[approval.id][0].record_id][0]
             refused = status in self.table.config.rejected
             cancelled = not _alive(approval)
-            if refused and cancelled:  # 这张不要了，也撤掉了：群里不再提它
+            # 这张不要了，也撤掉了（或本人说不跟了）：群里不再提它
+            if cancelled and (refused or approval.progress.get("dropped")):
                 continue
             if strays := self._strays(approval, items[approval.id], states):
                 return self._stop_on_strays(submission, approval, strays, approval.approval_url or "已发起")
@@ -1288,6 +1289,8 @@ class Engine:
 
 def _alive(approval) -> bool:
     """这张审批里还有没有要做的事。"""
+    if approval.progress.get("dropped"):  # 驳回以后本人说不跟了
+        return False
     if approval.status in {"launching", "uncertain"}:
         return True
     statuses = {plan.status for plan in _plans_of(items_of(approval))}
