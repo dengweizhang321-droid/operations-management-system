@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import importlib
 import json
+import urllib.error
 import uuid
 from datetime import date, timedelta
 from decimal import Decimal
@@ -656,8 +657,54 @@ class JztShadowMaturityEconomicsNegativesTests(TestCase):
         econ_map = jzt_economics.sku_economics(self.shop, ["SKU-ECON", "SKU-MISSING"], as_of=date(2026, 9, 25))
         self.assertEqual(econ_map["SKU-ECON"].economics_source, "erp_cost_history")
         self.assertIsNotNone(econ_map["SKU-ECON"].be_roi_marginal)
-        self.assertEqual(econ_map["SKU-MISSING"].economics_source, "target_margin_bps")
-        self.assertIsNotNone(econ_map["SKU-MISSING"].be_roi_marginal)
+        # 没有成本就没有保本线，不按默认毛利猜。
+        self.assertEqual(econ_map["SKU-MISSING"].economics_source, "unknown")
+        self.assertIsNone(econ_map["SKU-MISSING"].be_roi_marginal)
+        self.assertIsNone(econ_map["SKU-MISSING"].be_roi_full)
+
+    @patch.dict("os.environ", {"TERUISI_DJANGO_INTERNAL_SECRET": TEST_SECRET})
+    def test_cost_lookup_sends_the_target_date_in_batches_and_keeps_failures_apart(self) -> None:
+        codes = [f"C{index:04d}" for index in range(1_200)]
+        bodies: list[dict] = []
+
+        class Found:
+            def __init__(self, body):
+                self.body = body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_exc):
+                return False
+
+            def read(self, _limit=None):
+                return json.dumps({"costs": {code: {"unitCostCents": 100} for code in self.body["productCodes"][:1]}}).encode()
+
+        def lookup(req, timeout=6):
+            body = json.loads(req.data.decode("utf-8"))
+            bodies.append(body)
+            if len(bodies) == 2:
+                raise urllib.error.HTTPError(req.full_url, 400, "bad request", {}, None)
+            return Found(body)
+
+        with patch("urllib.request.urlopen", side_effect=lookup), self.assertLogs("netshop.jzt_economics", "WARNING"):
+            costs, reached, failed = jzt_economics._lookup_erp_unit_cost_cents_http(codes, date(2026, 9, 25))
+        self.assertEqual([len(body["productCodes"]) for body in bodies], [500, 500, 200])
+        self.assertEqual({body["targetDate"] for body in bodies}, {"2026-09-25"})
+        self.assertTrue(all("asOf" not in body for body in bodies))
+        self.assertTrue(reached)
+        self.assertEqual(failed, set(codes[500:1000]))
+        self.assertEqual(sorted(costs), ["C0000", "C1000"])
+        with patch("netshop.jzt_economics._lookup_erp_unit_cost_cents", return_value=({}, {"ERP-F"})):
+            NetshopRow.objects.create(
+                source_row_key="master-failed", source_row_hash="h", first_import_batch_id="b",
+                last_import_batch_id="b", source_row_number=1, source="jd_product_master", dataset="product_master",
+                platform="京东", shop_name=self.shop, snapshot_date="2026-09-20", sku_id="SKU-F", price_cents=100,
+                raw_json={"SKU商家编码": "ERP-F"}, created_at="2026-09-20", updated_at="2026-09-20")
+            _bump_netshop_revision("master-failed")
+            econ = jzt_economics.sku_economics(self.shop, ["SKU-F"], as_of=date(2026, 9, 25))["SKU-F"]
+        self.assertEqual((econ.economics_source, econ.missing, econ.be_roi_marginal),
+                         ("unknown", ["cost_lookup_failed"], None))
 
     def test_natural_and_cs_keyword_protection(self) -> None:
         as_of = date(2026, 9, 25)
@@ -1278,6 +1325,9 @@ class JztShadowMaturityEconomicsNegativesTests(TestCase):
                     }
                 ],
             )
+            # 巡检不再按目标毛利显示固定保本线。
+            self.assertEqual(patrol["runs"][0]["matureRoi"]["breakeven"],
+                             {"state": "moved", "note": "保本线见每周推广建议"})
             ticket_id = patrol["runs"][0]["ticketIds"][0]
             confirm_res = jzt_autopilot.confirm_jzt_action(
                 {"action": "manual_export_confirm", "shopName": self.shop, "ticketIds": [ticket_id]},

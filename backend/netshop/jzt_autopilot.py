@@ -16,7 +16,7 @@ from django.db.models.fields.json import KeyTextTransform
 from django.db.models.functions import Coalesce
 from django.utils import timezone
 
-from . import jzt_economics, jzt_maturity, jzt_negatives
+from . import jzt_maturity, jzt_negatives
 from .errors import NetshopApiError
 from .import_service import assert_active_authority
 from .models import JztAutopilotConfig, JztNegativeTicket, JztPatrolRun, NetshopRow
@@ -647,10 +647,10 @@ def run_daily_patrol(
         date_to = jzt_maturity.matured_cutoff(as_of)
         date_from = date_to - timedelta(days=window_days - 1)
         maturity_summary = jzt_maturity.window_maturity_summary(cfg.shop_name, date_from, date_to, as_of=as_of)
-        be_margin = jzt_economics.breakeven_from_margin_bps(target_margin_bps=cfg.target_margin_bps)
         mature_roi_payload = {
             **maturity_summary,
-            "breakeven": be_margin,
+            # 只用于显示，熔断看 cfg.roi_fuse_threshold；按目标毛利算出的固定值是错的。
+            "breakeven": {"state": "moved", "note": "保本线见每周推广建议"},
             "readiness": readiness,
         }
 

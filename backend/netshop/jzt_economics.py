@@ -1,4 +1,4 @@
-"""Stage 3-C: Breakeven ROI & max CPC economics from margin, fee ratios & ERP cost history."""
+"""Stage 3-C: Breakeven ROI & max CPC economics from fee ratios & ERP cost history."""
 from __future__ import annotations
 
 import base64
@@ -8,6 +8,7 @@ from decimal import Decimal, ROUND_DOWN, ROUND_HALF_UP
 import hashlib
 import hmac
 import json
+import logging
 import os
 import time
 import urllib.error
@@ -23,6 +24,9 @@ from django.utils import timezone
 from .models import NetshopRow
 
 
+logger = logging.getLogger(__name__)
+
+COST_LOOKUP_BATCH = 500
 TIERS = ("brand", "hot", "potential", "longtail")
 DEFAULT_TIER_MULTIPLIERS = {
     "brand": Decimal("1.00"),
@@ -46,7 +50,7 @@ class SkuEconomics:
     be_roi_full: Decimal | None = None
     no_profit_marginal: bool = False
     no_profit_full: bool = False
-    economics_source: str = "target_margin_bps"
+    economics_source: str = "unknown"
     missing: list[str] = field(default_factory=list)
 
     def as_dict(self) -> dict[str, object]:
@@ -97,29 +101,6 @@ def breakeven(
         no_full = pi_full <= floor
         be_full = None if no_full else (price / pi_full).quantize(_Q4, rounding=ROUND_HALF_UP)
     return be_var, be_full, no_var, no_full
-
-
-def breakeven_from_margin_bps(
-    *,
-    target_margin_bps: int,
-    variable_fee_rate: Decimal | float = Decimal("0"),
-    fixed_fee_rate: Decimal | float = Decimal("0"),
-) -> dict[str, object]:
-    """Fallback breakeven ROI from gross margin bps & fee ratios when SKU cost is absent."""
-    margin_ratio = Decimal(int(target_margin_bps)) / Decimal("10000")
-    var = _dec(variable_fee_rate) or Decimal("0")
-    fixed = _dec(fixed_fee_rate) or Decimal("0")
-    net_marg = margin_ratio - var
-    net_full = margin_ratio - var - fixed
-    be_var = None if net_marg <= 0 else (Decimal("1") / net_marg).quantize(_Q4, rounding=ROUND_HALF_UP)
-    be_full = None if net_full <= 0 else (Decimal("1") / net_full).quantize(_Q4, rounding=ROUND_HALF_UP)
-    return {
-        "beRoiMarginal": float(be_var) if be_var is not None else None,
-        "beRoiFull": float(be_full) if be_full is not None else None,
-        "noProfitMarginal": net_marg <= 0,
-        "noProfitFull": net_full <= 0,
-        "marginBps": int(target_margin_bps),
-    }
 
 
 def target_roi(
@@ -216,55 +197,85 @@ def _signed_erp_headers(method: str, path: str, query: str, body: bytes) -> dict
     return headers
 
 
-def _lookup_erp_unit_cost_cents_http(product_codes: list[str], as_of: date) -> tuple[dict[str, int], bool]:
-    """Query erp_reference.reader:8091 via HMAC HTTP (/cost-history/lookup or /api/ai/dataset-records)."""
+def _lookup_erp_unit_cost_cents_http(product_codes: list[str], as_of: date) -> tuple[dict[str, int], bool, set[str]]:
+    """Query erp_reference.reader:8091 (/cost-history/lookup, else /api/ai/dataset-records).
+
+    Returns ``(costs, reached, failed)``. A code in ``failed`` was not looked up at all, which is not
+    the same as having no cost on record.
+    """
+    clean_codes = list(dict.fromkeys(c for c in product_codes if c))
     try:
         base_url = _erp_reader_base_url()
     except ValueError:
-        return {}, False
-
-    clean_codes = list(dict.fromkeys(c for c in product_codes if c))
-    if not clean_codes:
-        return {}, True
+        return {}, False, set(clean_codes)
 
     # 1) Prefer dedicated /api/erp-reference/cost-history/lookup if exposed on erp_reference.reader:8091
     lookup_path = "/api/erp-reference/cost-history/lookup"
-    body_lookup = json.dumps(
-        {"productCodes": clean_codes[:500], "asOf": as_of.isoformat()},
-        ensure_ascii=False,
-        separators=(",", ":"),
-    ).encode("utf-8")
-    headers_lookup = _signed_erp_headers("POST", lookup_path, "", body_lookup)
-    if not headers_lookup:
-        return {}, False
-    try:
-        req = urllib.request.Request(f"{base_url}{lookup_path}", data=body_lookup, headers=headers_lookup, method="POST")
-        with urllib.request.urlopen(req, timeout=6) as resp:
-            parsed = json.loads(resp.read(2 * 1024 * 1024).decode("utf-8") or "{}")
-        if isinstance(parsed, dict):
-            costs_raw = parsed.get("costs") if isinstance(parsed.get("costs"), dict) else parsed.get("items")
-            if isinstance(costs_raw, dict):
-                return {
-                    str(k): int(v["unitCostCents"] if isinstance(v, dict) else v)
-                    for k, v in costs_raw.items()
-                    if v is not None and (not isinstance(v, dict) or v.get("unitCostCents") is not None)
-                }, True
-            if isinstance(costs_raw, list):
-                out_list: dict[str, int] = {}
-                for row in costs_raw:
-                    if isinstance(row, dict) and row.get("productCode") and row.get("unitCostCents") is not None:
-                        out_list[str(row["productCode"])] = int(row["unitCostCents"])
-                return out_list, True
-    except urllib.error.HTTPError as err:
-        if err.code not in {404, 405}:
-            return {}, True
-    except (OSError, ValueError, urllib.error.URLError):
-        return {}, False
+    costs: dict[str, int] = {}
+    failed: set[str] = set()
+    reached = False
+    for offset in range(0, len(clean_codes), COST_LOOKUP_BATCH):
+        batch = clean_codes[offset : offset + COST_LOOKUP_BATCH]
+        body_lookup = json.dumps(
+            {"productCodes": batch, "targetDate": as_of.isoformat()},
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        headers_lookup = _signed_erp_headers("POST", lookup_path, "", body_lookup)
+        if not headers_lookup:
+            return {}, False, set(clean_codes)
+        try:
+            req = urllib.request.Request(f"{base_url}{lookup_path}", data=body_lookup, headers=headers_lookup, method="POST")
+            with urllib.request.urlopen(req, timeout=6) as resp:
+                parsed = json.loads(resp.read(2 * 1024 * 1024).decode("utf-8") or "{}")
+            reached = True
+        except urllib.error.HTTPError as err:
+            if err.code in {404, 405}:  # this reader does not expose the lookup route
+                return _lookup_erp_cost_dataset_records(base_url, clean_codes, as_of)
+            logger.warning("ERP cost lookup failed with HTTP %s for %s codes", err.code, len(batch))
+            reached = True
+            failed.update(batch)
+            continue
+        except (OSError, ValueError, urllib.error.URLError):
+            logger.warning("ERP cost lookup unreachable for %s codes", len(batch), exc_info=True)
+            failed.update(batch)
+            continue
+        found = _costs_from_lookup(parsed)
+        if found is None:
+            logger.warning("ERP cost lookup returned an unexpected body for %s codes", len(batch))
+            failed.update(batch)
+        else:
+            costs.update(found)
+    return costs, reached, failed
 
+
+def _costs_from_lookup(parsed: object) -> dict[str, int] | None:
+    if not isinstance(parsed, dict):
+        return None
+    costs_raw = parsed.get("costs") if isinstance(parsed.get("costs"), dict) else parsed.get("items")
+    if isinstance(costs_raw, dict):
+        return {
+            str(k): int(v["unitCostCents"] if isinstance(v, dict) else v)
+            for k, v in costs_raw.items()
+            if v is not None and (not isinstance(v, dict) or v.get("unitCostCents") is not None)
+        }
+    if isinstance(costs_raw, list):
+        return {
+            str(row["productCode"]): int(row["unitCostCents"])
+            for row in costs_raw
+            if isinstance(row, dict) and row.get("productCode") and row.get("unitCostCents") is not None
+        }
+    return None
+
+
+def _lookup_erp_cost_dataset_records(
+    base_url: str, clean_codes: list[str], as_of: date,
+) -> tuple[dict[str, int], bool, set[str]]:
     # 2) Fallback to dataset-records on erp_reference.reader:8091 for rows_erp_product_cost_history
     ds_path = "/api/ai/dataset-records"
     as_of_str = as_of.isoformat()
     best_by_code: dict[str, tuple[str, int]] = {}
+    failed: set[str] = set()
     reached = False
     for offset in range(0, len(clean_codes), 50):
         chunk = clean_codes[offset : offset + 50]
@@ -287,16 +298,19 @@ def _lookup_erp_unit_cost_cents_http(product_codes: list[str], as_of: date) -> t
             ).encode("utf-8")
             ds_headers = _signed_erp_headers("POST", ds_path, "", ds_body)
             if not ds_headers:
-                return {}, reached
+                return {}, reached, set(clean_codes)
             try:
                 req = urllib.request.Request(f"{base_url}{ds_path}", data=ds_body, headers=ds_headers, method="POST")
                 with urllib.request.urlopen(req, timeout=6) as resp:
                     parsed = json.loads(resp.read(2 * 1024 * 1024).decode("utf-8") or "{}")
                 reached = True
             except (OSError, ValueError, urllib.error.URLError):
-                return {k: v[1] for k, v in best_by_code.items()}, reached
+                logger.warning("ERP cost dataset read failed for %s codes", len(chunk), exc_info=True)
+                failed.update(chunk)
+                break
             rows = parsed.get("rows") if isinstance(parsed, dict) else None
             if not isinstance(rows, list):
+                failed.update(chunk)
                 break
             for row in rows:
                 if not isinstance(row, dict):
@@ -319,22 +333,25 @@ def _lookup_erp_unit_cost_cents_http(product_codes: list[str], as_of: date) -> t
             cursor = parsed.get("nextCursor") if isinstance(parsed.get("nextCursor"), str) else None
             if not cursor:
                 break
-    return {k: v[1] for k, v in best_by_code.items()}, reached
+    return {k: v[1] for k, v in best_by_code.items() if k not in failed}, reached, failed
 
 
-def _lookup_erp_unit_cost_cents(product_codes: list[str], as_of: date) -> dict[str, int]:
-    """Read effective historical cost from erp_reference.reader:8091 (strictly no cross-role ORM in split PG)."""
+def _lookup_erp_unit_cost_cents(product_codes: list[str], as_of: date) -> tuple[dict[str, int], set[str]]:
+    """Read effective historical cost from erp_reference.reader:8091 (strictly no cross-role ORM in split PG).
+
+    Returns ``(costs, failed)``; ``failed`` codes could not be looked up.
+    """
     if not product_codes:
-        return {}
+        return {}, set()
     role = getattr(settings, "DJANGO_PROCESS_ROLE", "development")
     if role in {"netshop_reader", "netshop_writer"}:
-        costs, _reached = _lookup_erp_unit_cost_cents_http(product_codes, as_of)
-        return costs
+        costs, _reached, failed = _lookup_erp_unit_cost_cents_http(product_codes, as_of)
+        return costs, failed
 
     if os.getenv("TERUISI_DJANGO_ERP_REFERENCE_READER_BASE_URL", "").strip():
-        costs, reached = _lookup_erp_unit_cost_cents_http(product_codes, as_of)
+        costs, reached, failed = _lookup_erp_unit_cost_cents_http(product_codes, as_of)
         if reached:
-            return costs
+            return costs, failed
 
     # Single-DB development fallback wrapped in a savepoint so failed SQL never poisons outer atomic()!
     try:
@@ -354,9 +371,10 @@ def _lookup_erp_unit_cost_cents(product_codes: list[str], as_of: date) -> dict[s
         for code, unit_cost_cents in rows:
             if code not in costs:
                 costs[code] = int(unit_cost_cents)
-        return costs
+        return costs, set()
     except Exception:
-        return {}
+        logger.warning("ERP cost history read failed", exc_info=True)
+        return {}, set(product_codes)
 
 
 def sku_economics(
@@ -364,7 +382,6 @@ def sku_economics(
     sku_ids: list[str],
     *,
     as_of: date | None = None,
-    target_margin_bps: int = 2500,
     variable_fee_rate=Decimal("0.08"),
     fixed_fee_rate=Decimal("0.05"),
     min_profit_ratio=Decimal("0"),
@@ -401,12 +418,7 @@ def sku_economics(
             product_codes.append(code)
             r["_merchant_code"] = code
 
-    cost_map = _lookup_erp_unit_cost_cents(list(dict.fromkeys(product_codes)), as_of)
-    margin_fallback = breakeven_from_margin_bps(
-        target_margin_bps=target_margin_bps,
-        variable_fee_rate=var_d,
-        fixed_fee_rate=fixed_d or Decimal("0"),
-    )
+    cost_map, failed_codes = _lookup_erp_unit_cost_cents(list(dict.fromkeys(product_codes)), as_of)
 
     out: dict[str, SkuEconomics] = {}
     for sid in clean_skus:
@@ -437,14 +449,10 @@ def sku_economics(
             econ.no_profit_full = no_full
             econ.economics_source = "erp_cost_history"
         else:
+            # 没有成本就算不出保本线，不拿默认毛利率去猜。
             if price_cents is None:
                 econ.missing.append("no_price")
             if cost_cents is None:
-                econ.missing.append("no_cost")
-            econ.be_roi_marginal = _dec(margin_fallback["beRoiMarginal"])
-            econ.be_roi_full = _dec(margin_fallback["beRoiFull"])
-            econ.no_profit_marginal = bool(margin_fallback["noProfitMarginal"])
-            econ.no_profit_full = bool(margin_fallback["noProfitFull"])
-            econ.economics_source = "target_margin_bps"
+                econ.missing.append("cost_lookup_failed" if pcode in failed_codes else "no_cost")
         out[sid] = econ
     return out
