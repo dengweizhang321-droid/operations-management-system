@@ -797,13 +797,18 @@ def _check_source_batch_imported(
             return task_succeeded or bool(_call_orm_or_http(_orm, _http)), False
         if source == "enterprise_sales":
             # A batch only spans its own rows' dates, so a day without any order leaves nothing covering it.
-            return task_succeeded or _netshop_batch_exists(
-                sources=["jd_b2b"],
-                datasets=["b2b"],
-                shop_candidates=[],
-                data_day=data_day,
-                check_date=check_date,
-                snapshot=False,
+            # The task result then counts, but only while orders were seen within the collector's 7 days:
+            # a source that silently returns nothing must not read as arrived forever.
+            return any(
+                _netshop_batch_exists(
+                    sources=["jd_b2b"],
+                    datasets=["b2b"],
+                    shop_candidates=[],
+                    data_day=data_day - timedelta(days=back),
+                    check_date=check_date,
+                    snapshot=False,
+                )
+                for back in range(7 if task_succeeded else 1)
             ), False
 
     elif chain == "jd_promotion":

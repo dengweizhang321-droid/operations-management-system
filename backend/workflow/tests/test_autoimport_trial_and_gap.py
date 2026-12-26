@@ -1272,8 +1272,37 @@ class DailyGapArrivalDateTests(TestCase):
                 selfop_accounts={}, market_categories={}, task_succeeded=succeeded,
             )[0]
 
+        self._netshop_batch("b2b-old", "jd_b2b", "b2b", date_min="2026-12-10", date_max="2026-12-15")
+        self.assertEqual((check(False), check(True)), (False, False))
         self._netshop_batch("b2b", "jd_b2b", "b2b", date_min="2026-12-20", date_max="2026-12-20")
         self.assertEqual((check(False), check(True)), (False, True))
+
+    def test_not_due_evidence_is_not_applicable_unless_today_arrived(self):
+        rule = {
+            "ruleKey": "jd-products-equipment-daily", "chain": "jd_products", "accountKey": "jd-yiyong-director",
+            "browserGroup": "jd", "sources": ["product_master"], "schedule": {"kind": "daily", "at": "10:00"},
+            "retry": {"intervalMinutes": 60, "until": "23:00", "maxAttempts": 6}, "enabled": True, "trial": False,
+        }
+        run = AutomationLogicalRun.objects.create(
+            chain_key="jd_products", subject_key="jd-yiyong-director", plan_date=self.CHECK,
+            trigger_source="schedule", overall_status="finished", plan_summary={"ruleKey": rule["ruleKey"]},
+        )
+        AutomationModuleResult.objects.create(
+            logical_run=run, module_key="jd_products.product_master", subject_key="jd-yiyong-director",
+            dataset="product_master", date_range="2026-12-23", evidence_source="not_due",
+            import_status="succeeded", business_state="verified",
+        )
+
+        def verdicts() -> tuple[int, int]:
+            with _isolated_rules_and_states([rule]):
+                items = autoimport_daily_gap.run_daily_gap_reconcile(
+                    self.CHECK, now=_beijing(2026, 12, 23, 13, 10), dry_run=True)
+            due = [i for i in items["notApplicable"] if i["source"] == "product_master"]
+            return items["counts"]["ok"], len(due)
+
+        self.assertEqual(verdicts(), (0, 1))
+        self._netshop_batch("pm-t", "jd_product_master", "product_master", snapshot_date="2026-12-23")
+        self.assertEqual(verdicts(), (1, 0))
 
     def test_jd_logistics_ranges_orm_and_http(self):
         # source: (yesterday's range, today's range); the end date is exclusive.
