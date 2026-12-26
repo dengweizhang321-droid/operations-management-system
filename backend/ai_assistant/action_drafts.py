@@ -861,7 +861,9 @@ def confirm_and_execute(
     config_reader=None,
     conversation_type: str = "",
     conversation_id: str = "",
+    claim_check=None,
 ) -> dict[str, Any]:
+    """``claim_check`` raises to stop the run; it is asked under the same lock that claims the draft."""
     current_principal(principal, write=True)
     fields(body, {"action", "id", "expectedDigest"}, {"action", "id", "expectedDigest"})
     row = AiConfirmedActionDraft.objects.filter(id=identifier(body["id"], "id")).first()
@@ -912,6 +914,8 @@ def confirm_and_execute(
             raise AiError(message, "conflict", 409)
 
     with mutation(principal):
+        if claim_check is not None:
+            claim_check()
         updated = AiConfirmedActionDraft.objects.filter(
             id=row.id,
             status="draft",
@@ -1114,6 +1118,7 @@ def confirm_by_code(
     config_reader=None,
     conversation_type: str = "",
     conversation_id: str = "",
+    claim_check=None,
 ) -> dict[str, Any]:
     """Confirm and execute a pending action draft using its short 4-char confirmation code (in-DingTalk loop)."""
     current_principal(principal, write=True)
@@ -1129,6 +1134,7 @@ def confirm_by_code(
         config_reader=config_reader,
         conversation_type=conversation_type,
         conversation_id=conversation_id,
+        claim_check=claim_check,
     )
 
 

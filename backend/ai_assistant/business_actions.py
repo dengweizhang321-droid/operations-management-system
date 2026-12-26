@@ -801,6 +801,38 @@ def _auxiliary(action: str, payload: dict[str, Any], data: dict[str, Any], princ
     return [*lines, f"影响：{effect}"]
 
 
+# Actions on one record; anything not named here or counted below needs the confirm code.
+_ONE_RECORD = {"create_single_plan", "update_guangdong_item",
+               "create_work_template", "update_work_template", *_KIND_ACTIONS["workflow_operation_action"]}
+
+
+def why_code_only(payload: dict[str, Any]) -> str:
+    """Why a chat may not run this on a bare 「确认」, or "" for a single ordinary change."""
+    action = str(payload.get("subAction") or "")
+    if action == "notify_replenishment_group":
+        return "它会发群消息"
+    if action == "update_new_product_weekly_report_config":
+        return "它会影响群消息"
+    if action == "update_cs_auto_analysis_settings":
+        return "它开关客服自动分析，影响之后的自动运行"
+    if payload.get("acknowledgeStale"):
+        return "这是按过期库存建单"
+    if action in {"update_guangdong_supplier", "update_guangdong_category_rules", "update_inventory_settings"}:
+        return "它一次影响多个货品，按批量操作处理"
+    if action in _ONE_RECORD:
+        return ""
+    data = payload.get("data") or {}
+    if action in {"create_product_line", "update_product_line"}:
+        single = max(len(data.get("codes") or []), len(data.get("matchTerms") or [])) <= 1
+    elif action in {"batch_create_plans", "update_guangdong_watchlist"}:
+        single = len(payload.get("items" if action == "batch_create_plans" else "rows") or []) == 1
+    elif action in {"update_plan_status", "sync_plan_to_dingtalk"}:
+        single = bool(payload.get("planId")) or len(payload.get("planIds") or []) == 1
+    else:
+        return "这类操作要带确认码"
+    return "" if single else "这是批量操作"
+
+
 def describe(action_kind: str, payload: object, principal, *, web: bool = False,
              pins: dict[str, Any] | None = None) -> tuple[str, str, dict[str, Any]]:
     """Validate one request and return (title, summary, payload that will run)."""
