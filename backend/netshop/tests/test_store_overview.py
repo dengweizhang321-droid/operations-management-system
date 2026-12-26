@@ -253,3 +253,57 @@ class StoreOverviewTests(TestCase):
                                          ["2026-09-29", "2026-09-29"])
                         self.assertEqual(result["summary"]["payment"]["value"],
                                          1000 if selected else 4000)
+
+    def test_jd_daily_empty_cell_additive_headers_are_zero_while_other_sources_and_strings_fail(self):
+        self.fact()
+        first = NetshopRow.objects.get()
+        NetshopRow.objects.filter(pk=first.pk).update(
+            metrics_json={"成交金额": 276.56, "商品访客数": 100, "成交客户数": 10},
+            transaction_amount_cents=27656,
+            visitors=100,
+            transaction_customers=10,
+            raw_json={"成交金额": 276.56, "商品访客数": 100, "成交客户数": 10},
+        )
+        NetshopRow.objects.create(
+            source_row_key="jd-empty-zero-sku",
+            source_row_hash="e" * 64,
+            first_import_batch_id=first.first_import_batch_id,
+            last_import_batch_id=first.last_import_batch_id,
+            source_row_number=3,
+            source="jd_sku_daily",
+            dataset="sku_daily",
+            platform="京东",
+            shop_name="A",
+            business_date="2026-09-01",
+            sku_id="zero-sale-sku",
+            spu_id="zero-sale-spu",
+            metrics_json={"商品访客数": 5},
+            raw_json={"商品访客数": 5, "成交金额": None, "成交客户数": None, "成交商品件数": None},
+            transaction_amount_cents=0,
+            visitors=5,
+            transaction_customers=0,
+        )
+        result = read(self.principal, self.spec())
+        self.assertEqual(result["summary"]["payment"]["status"], "available")
+        self.assertEqual(result["summary"]["payment"]["value"], 27656)
+        self.assertEqual(result["summary"]["visitors"]["value"], 105)
+        self.assertEqual(result["summary"]["customers"]["value"], 10)
+        self.assertAlmostEqual(result["summary"]["conversion"]["value"], 10 / 105)
+
+        # Corrupt string values in metrics_json must still fail closed.
+        NetshopRow.objects.filter(source_row_key="jd-empty-zero-sku").update(
+            metrics_json={"商品访客数": 5, "成交金额": "--"},
+        )
+        corrupted = read(self.principal, self.spec())
+        self.assertIsNone(corrupted["summary"]["payment"]["value"])
+        self.assertEqual(corrupted["summary"]["payment"]["reasonCode"], "missing_field")
+
+        # Tmall must never inherit JD Business Intelligence empty-cell rules.
+        self.fact(platform="天猫", values={"visitors": 20, "transactionCustomers": 2})
+        NetshopRow.objects.filter(platform="天猫").update(
+            raw_json={"成交金额": None, "支付金额": None},
+            transaction_amount_cents=0,
+        )
+        tmall = read(self.principal, self.spec(platform="天猫"))
+        self.assertIsNone(tmall["summary"]["payment"]["value"])
+        self.assertEqual(tmall["summary"]["payment"]["reasonCode"], "missing_field")
