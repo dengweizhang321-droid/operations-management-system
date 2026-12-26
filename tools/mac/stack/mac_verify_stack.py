@@ -368,9 +368,18 @@ def ensure_ai_runtime(ctx: dict, restart_worker: bool = False, light: bool = Fal
         return False
 
 
-def run_manage(args: list[str]) -> int:
-    """manage.py under the exact AI writer environment (e.g. pi_retire_host_sessions)."""
-    env = build_service_env(AI_WRITER_SERVICE, stack_context(), application_name="teruisi_mac_ai_maintenance")
+def run_manage(args: list[str], service: str = "") -> int:
+    """manage.py under the exact AI writer environment (e.g. pi_retire_host_sessions).
+
+    service names another Django service (e.g. inventory.reader) to run under its database role.
+    """
+    if service:
+        chosen = next((item for item in SERVICES if item[0] == service), None)
+        if chosen is None:
+            raise SystemExit(f"unknown service: {service}")
+        env = build_service_env(chosen, stack_context(), application_name="teruisi_mac_maintenance")
+    else:
+        env = build_service_env(AI_WRITER_SERVICE, stack_context(), application_name="teruisi_mac_ai_maintenance")
     return subprocess.run([str(VENV_PYTHON), "-B", "manage.py", *args], cwd=str(BACKEND), env=env).returncode
 
 
@@ -966,12 +975,13 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("action", choices=("start", "stop", "status", "ai-ensure", "ai-stop-worker", "dws-restart", "manage"))
     parser.add_argument("--with-postgres", action="store_true")
+    parser.add_argument("--service", default="", help="manage 时用哪个服务的数据库账号")
     args, extra = parser.parse_known_args()
     LAYOUT.require_running_copy()
     if args.action == "manage":
-        raise SystemExit(run_manage(extra))
-    if extra:
-        parser.error(f"unrecognized arguments: {' '.join(extra)}")
+        raise SystemExit(run_manage(extra, args.service))
+    if extra or args.service:
+        parser.error(f"unrecognized arguments: {' '.join(extra) or '--service'}")
     if args.action == "ai-ensure":
         raise SystemExit(0 if ensure_ai_runtime(stack_context(), light=True) else 1)
     if args.action == "ai-stop-worker":
