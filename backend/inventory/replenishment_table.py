@@ -40,6 +40,8 @@ class RowChanged(InventoryApiError):
 class ApprovalConfig:
     workflow_id: str
     fields: dict[str, dict[str, str]]
+    # 表里写什么算“没通过”。实际见过的只有“已撤销”；驳回时写什么见到了再加进配置。
+    rejected: tuple[str, ...] = ("已撤销",)
 
 
 def approval_config(raw: object | None = None) -> ApprovalConfig:
@@ -68,7 +70,12 @@ def approval_config(raw: object | None = None) -> ApprovalConfig:
         )
     ):
         raise _unavailable("备货审批的钉钉字段配置无效")
-    return ApprovalConfig(workflow_id, fields)
+    rejected = section.get("rejectedStatuses", list(ApprovalConfig.rejected))
+    if not isinstance(rejected, list) or any(
+        not isinstance(value, str) or not value or value in {"审批中", "审批通过"} for value in rejected
+    ):
+        raise _unavailable("备货审批的钉钉字段配置无效")
+    return ApprovalConfig(workflow_id, fields, tuple(rejected))
 
 
 def switches(raw: object | None = None) -> dict[str, bool]:
@@ -303,6 +310,22 @@ class ApprovalTable:
         written_status, written_url = self.approval_state(record_id)
         if written_status != status or (url and written_url != url):
             raise _unavailable("备货表的审批标记写入后回查不一致")
+
+    def clear_approval(self, record_id: str, old_url: str, old_files: Sequence[str]) -> None:
+        """重新提交前清掉上一次的审批状态、链接和图。链接换过就不动。"""
+        status, url = self.approval_state(record_id)
+        if url and url != old_url:
+            raise _unavailable("备货表这一行的审批单换过了，没有清，请看一下", status=409)
+        if status or url:
+            self._update(record_id, {self._id("approvalStatus"): "", self._id("approvalUrl"): ""})
+            if any(self.approval_state(record_id)):
+                raise _unavailable(
+                    "备货表里原来的审批状态或链接没清掉，请手工清空这两格后回复“继续”", status=409)
+        existing = self._attached(record_id) if old_files else []
+        if existing and {name for name, _ in existing} <= set(old_files):
+            self._update(record_id, {self._id("attachments"): []})
+            if self._attached(record_id):
+                raise _unavailable("备货表里原来的附图没清掉，请手工删掉后回复“继续”", status=409)
 
     def run_flow(self, record_id: str) -> str:
         """对一行运行“备货流程发起”。官方说明这一步不幂等：调用方不得因为报错而重跑。"""

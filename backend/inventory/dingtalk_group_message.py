@@ -263,6 +263,7 @@ def build_group_preview(
     gateway: DingTalkGroupGateway | None = None,
     chunk_suffix: str = "",
     footer: str = "",
+    header: str = "",
 ) -> dict[str, object]:
     plan_ids = _normalize_plan_ids(plan_ids_value)
     group_name = _target_name(target_group_name, "钉钉群", 200)
@@ -275,6 +276,8 @@ def build_group_preview(
         )
     plans = _load_plans(plan_ids)
     message, buyers = _message(plans)
+    if header:
+        message = f"{header}\n\n{message}"
     if footer:
         message = f"{message}\n\n{footer}"
     active_gateway = gateway or DingTalkGroupGateway()
@@ -282,6 +285,8 @@ def build_group_preview(
     if len(user_ids) != len(buyers):
         raise InventoryApiError("钉钉采购人员解析结果不完整", code="service_unavailable", status=503)
     provider_message, _ = _message(plans, dict(zip(buyers, user_ids)))
+    if header:
+        provider_message = f"{header}\n\n{provider_message}"
     if footer:
         provider_message = f"{provider_message}\n\n{footer}"
     token_payload: dict[str, object] = {
@@ -403,6 +408,29 @@ def _deliver_preview(
         "status": "delivered",
         "deliveryId": str(delivery.id),
     }
+
+
+def purchase_notice_key(approval_id: int) -> str:
+    return hashlib.sha256(f"replenishment-purchase-notice:{approval_id}".encode("utf-8")).hexdigest()
+
+
+def send_purchase_notice(
+    approval_id: int, body: str, buyers: list[str], actor_email: str,
+    *, gateway: DingTalkGroupGateway | None = None,
+) -> dict[str, object]:
+    """审批没通过时在群里 @采购说一声。一张审批只发一次；不记在任何计划名下。"""
+    active_gateway = gateway or DingTalkGroupGateway()
+    group_id, robot_code, user_ids = active_gateway.preflight(APPROVED_GROUP_NAME, APPROVED_ROBOT_NAME, buyers)
+    if len(user_ids) != len(buyers):
+        raise InventoryApiError("钉钉采购人员解析结果不完整", code="service_unavailable", status=503)
+    return _deliver_preview({
+        "ok": True, "status": "preview", "planIds": [], "planCount": 0,
+        "targetGroupName": APPROVED_GROUP_NAME, "robotName": APPROVED_ROBOT_NAME,
+        "message": " ".join(f"@{name}" for name in buyers) + f" {body}", "buyerNames": buyers,
+        "previewToken": purchase_notice_key(approval_id),
+        "_groupId": group_id, "_robotCode": robot_code, "_userIds": user_ids,
+        "_providerMessage": " ".join(f"@{user_id}" for user_id in user_ids) + f" {body}",
+    }, actor_email, active_gateway)
 
 
 def send_group_message(

@@ -309,8 +309,11 @@ def _comparable(rows: list[dict]) -> dict[str, dict]:
 
 def _with_notice(detail: dict, kind: str, text: str) -> dict:
     """要回给确认人的一句话。序号往上加，确认收到后记下序号，同一句不发第二次。"""
-    seq = int((detail.get("notice") or {}).get("seq", 0)) + 1
-    return {**detail, "notice": {"seq": seq, "kind": kind, "text": text[:500]}}
+    previous = detail.get("notice") or {}
+    seq = int(previous.get("seq", 0)) + 1
+    if previous and previous["seq"] > detail.get("noticedSeq", 0):  # 上一句还没送到，接在前面
+        text = f"{previous['text']}\n\n{text}"
+    return {**detail, "notice": {"seq": seq, "kind": kind, "text": text[:2000]}}
 
 
 def _completed_text(submission, approvals) -> str:
@@ -349,6 +352,8 @@ def tick(*, engine: "Engine | None" = None, budget_seconds: float = 25) -> dict[
     """定时进程敲一下：在限定时间内把进行中的往前走一段，返回多久后再敲、要通知的话。"""
     if not switches()["enabled"]:
         return {"enabled": False, "retryAfter": 60, "notices": []}
+    from . import replenishment_review
+
     engine = engine or Engine()
     started, retry = time.monotonic(), 60
     active = list(ReplenishmentSubmission.objects.filter(status__in=["running", "waiting_click"])
@@ -364,6 +369,10 @@ def tick(*, engine: "Engine | None" = None, budget_seconds: float = 25) -> dict[
         elif result == WAIT and ReplenishmentApproval.objects.filter(
                 submission_id=submission_id, status="launching").exists():
             retry = min(retry, 5)
+    try:
+        replenishment_review.check(engine)
+    except Exception:
+        logger.exception("replenishment_review_failed")
     return {"enabled": True, "retryAfter": retry, "notices": pending_notices(engine.now())}
 
 
@@ -444,6 +453,14 @@ class Engine:
 
         if not all(approval.status in {"waiting_click", "launching"} for approval in approvals):
             self._schema()
+
+        # 重新提交的：先把这几行上一次的审批状态、链接和图清掉。
+        clear = submission.detail.get("clear") or []
+        if clear:
+            _save(submission, step="clear")
+            self.table.clear_approval(clear[0]["recordId"], clear[0]["url"], clear[0]["files"])
+            _save(submission, detail={**submission.detail, "clear": clear[1:]})
+            return MORE
 
         # 1. 全部行写进备货表；有一行不成就全部停。
         synced = list(submission.detail.get("synced", []))
@@ -717,7 +734,8 @@ class Engine:
         wanted = set(plan_ids)
         already = ReplenishmentGroupDelivery.objects.exclude(idempotency_key=key).filter(
             status__in=["delivered", "sending", "uncertain"]).values_list("plan_ids", flat=True)
-        if any(wanted & set(ids or []) for ids in already.iterator(chunk_size=200)):
+        replaces = submission.detail.get("replaces")
+        if not replaces and any(wanted & set(ids or []) for ids in already.iterator(chunk_size=200)):
             _save(submission, group_status="skipped")
             return MORE
         footer = "审批：" + "、".join(
@@ -725,7 +743,9 @@ class Engine:
         ) + "，审批中，通过后再下单"
         try:
             preview = build_group_preview(
-                plan_ids, APPROVED_GROUP_NAME, APPROVED_ROBOT_NAME, gateway=self.group, footer=footer)
+                plan_ids, APPROVED_GROUP_NAME, APPROVED_ROBOT_NAME, gateway=self.group, footer=footer,
+                header="" if not replaces else "重新提交，以这条为准" + (
+                    f"，代替 {replaces['groupAt']} 的消息" if replaces.get("groupAt") else ""))
             preview["previewToken"] = key
             delivered = _deliver_preview(preview, submission.confirmed_by, self.group)
         except Exception as error:

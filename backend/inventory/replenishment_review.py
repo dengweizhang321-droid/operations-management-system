@@ -1,0 +1,389 @@
+"""审批发出去以后：隔半小时读一次结果，驳回或撤销就私聊提醒确认人，由确认人决定后面怎么办。
+
+系统自己不发群、不取消计划、不重新提交。三种后续都要先出摘要、输确认码。
+"""
+from __future__ import annotations
+
+from datetime import time, timedelta
+import logging
+
+from sales.auth import Principal
+
+from . import replenishment_run as run
+from .dingtalk_group_message import (
+    APPROVED_GROUP_NAME, APPROVED_ROBOT_NAME, purchase_notice_key, send_purchase_notice)
+from .errors import InventoryApiError
+from .models import (
+    ReplenishmentApproval, ReplenishmentApprovalItem, ReplenishmentGroupDelivery, ReplenishmentSubmission)
+from .replenishment_submit import names
+
+
+PENDING = "审批中"
+APPROVED = "审批通过"
+CHECK_EVERY = timedelta(minutes=30)
+OPENS, CLOSES = time(9), time(21)
+GIVE_UP = timedelta(days=60)
+WORDS = ("notify", "resubmit", "cancel_plans")
+STEPS = ("notify_purchase", "resubmit", "cancel_plans")
+_STEP_OF = dict(zip(WORDS, STEPS))
+logger = logging.getLogger(__name__)
+
+
+# -- 给别处看的 ------------------------------------------------------------
+
+def plan_ids_of(submission_id: str) -> list[str]:
+    return [item.plan_id for approval in run.approvals_of(submission_id) for item in run.items_of(approval)]
+
+
+def submitted_numbers(plan_ids: list[str]) -> dict[str, str]:
+    """哪些计划已经随哪张审批发起出去了。"""
+    by_approval: dict[int, list[str]] = {}
+    for item in ReplenishmentApprovalItem.objects.filter(plan_id__in=plan_ids, active=True):
+        by_approval.setdefault(item.approval_id, []).append(item.plan_id)
+    found: dict[str, str] = {}
+    for approval in ReplenishmentApproval.objects.filter(id__in=by_approval, status="launched"):
+        for plan_id in by_approval[approval.id]:
+            found[plan_id] = run.main_no(approval)
+    return found
+
+
+def with_submitted(payloads: list[dict]) -> list[dict]:
+    numbers = submitted_numbers([item["id"] for item in payloads])
+    return [{**item, "submittedApproval": numbers.get(item["id"], "")} for item in payloads]
+
+
+# -- 定时读结果 ------------------------------------------------------------
+
+def _own_mark(status: str) -> bool:
+    return not status or status == run.LAUNCHING_MARK or status.startswith("待发起")
+
+
+def _sent_at(submission) -> str:
+    delivery = (ReplenishmentGroupDelivery.objects.filter(id=submission.group_delivery_id).first()
+                if submission.group_delivery_id else None)
+    if not delivery or not delivery.delivered_at:
+        return ""
+    return f"{delivery.delivered_at.astimezone(run.SHANGHAI):%m-%d %H:%M}"
+
+
+def _facts(approval) -> tuple[list, str, int]:
+    plans = run._plans_of(run.items_of(approval))
+    supplier = str(((approval.snapshot or {}).get("common") or {}).get("supplier") or plans[0].supplier)
+    return plans, supplier, sum(plan.planned_quantity for plan in plans)
+
+
+def _rejection_text(approval, submission, status: str) -> str:
+    plans, supplier, quantity = _facts(approval)
+    number, waiting = run.main_no(approval), sum(plan.status == "confirmed" for plan in plans)
+    word = "撤销" if "撤销" in status else "驳回"
+    lines = [f"{number} 的审批被{word}（{supplier}，{len(plans)} 个货品，{quantity} 件）。"]
+    told = submission.group_status in {"sent", "skipped"}
+    if submission.group_status == "sent":
+        lines.append(f"群消息 {_sent_at(submission)} 已经发过，采购可能已经看到。")
+    elif submission.group_status == "skipped":
+        lines.append("这些计划之前单独发过备货群，采购可能已经看到。")
+    else:
+        lines.append("群消息还没发。")
+    lines.append(f"这 {waiting} 条计划还算在途，补货建议会少算这些数。" if waiting else "这批计划已经不算在途了。")
+    if told:
+        lines.append("回复「通知采购」：在群里 @采购，请先不要下单")
+    if waiting:
+        lines.append(f"回复「重新提交 {number}」：改好后重新出图、发起审批")
+        lines.append(f"回复「取消 {number} 的计划」：不备了，不再算在途")
+    return "\n".join(lines)
+
+
+def _read(engine, records: list[str]) -> dict[str, tuple[str, str]]:
+    """一次读完；整批读不出来时（比如某一行被删了）才一行行读，连着三行不成就不读了。"""
+    try:
+        engine._schema()
+        return engine.table.approval_states(records)
+    except InventoryApiError:
+        logger.warning("replenishment_review_read_failed", exc_info=True)
+    found, failed = {}, 0
+    for record_id in records:
+        try:
+            found[record_id] = engine.table.approval_state(record_id)
+            failed = 0
+        except InventoryApiError:
+            failed += 1
+            if failed >= 3:
+                break
+    return found
+
+
+def check(engine) -> None:
+    now = engine.now()
+    if not OPENS <= now.astimezone(run.SHANGHAI).time().replace(second=0, microsecond=0) <= CLOSES:
+        return
+    waiting = [
+        approval for approval in ReplenishmentApproval.objects
+        .filter(status="launched", reject_notified_at__isnull=True)
+        .exclude(approval_status=APPROVED).order_by("id")[:200]
+        if not approval.progress.get("expired")
+    ]
+    if not any((approval.approval_checked_at or approval.launched_at or approval.created_at) <= now - CHECK_EVERY
+               for approval in waiting):
+        return
+    records = {}
+    for approval in waiting:
+        items = run.items_of(approval)
+        if items and items[0].record_id:
+            records[approval.id] = items[0].record_id
+    states = _read(engine, list(records.values()))
+    rejected = engine.table.config.rejected
+
+    said: dict[str, list[str]] = {}
+    with run._write():
+        for approval in waiting:
+            state = states.get(records.get(approval.id, ""))
+            status = state[0] if state else ""
+            number = run.main_no(approval)
+            submission = ReplenishmentSubmission.objects.get(id=approval.submission_id)
+            text, values = "", {"approval_checked_at": now}
+            if state:
+                values["approval_status"] = status[:64]
+            if status in rejected:
+                text = _rejection_text(approval, submission, status)
+                values["reject_notified_at"] = now
+            elif status != APPROVED:
+                asked = approval.progress.get("asked", [])
+                if status != PENDING and not _own_mark(status) and status not in asked:
+                    text = f"{number} 的审批状态变成“{status}”，请看一下"
+                    values["progress"] = {**approval.progress, "asked": [*asked, status]}
+                if now - (approval.launched_at or approval.created_at) >= GIVE_UP:
+                    text = text or f"{number} 的审批 60 天了还没有结果，我不再跟了，请自己看一下"
+                    values["progress"] = {**values.get("progress", approval.progress), "expired": True}
+            run._save(approval, **values)
+            if text:
+                said.setdefault(submission.id, []).append(text)
+        for submission_id, texts in said.items():
+            submission = ReplenishmentSubmission.objects.select_for_update().get(id=submission_id)
+            run._save(submission, detail=run._with_notice(submission.detail, "review", "\n\n".join(texts)))
+
+
+# -- 私聊里的三句话 ---------------------------------------------------------
+
+def _answer(text: str, step: str = "", approval_id: int = 0) -> dict[str, object]:
+    return {"handled": True, "text": text,
+            "followup": {"step": step, "approvalId": approval_id} if step else None}
+
+
+def _mine(actor_email: str, statuses=("launched", "voided")) -> list[ReplenishmentApproval]:
+    submissions = ReplenishmentSubmission.objects.filter(confirmed_by=actor_email)
+    return list(ReplenishmentApproval.objects.filter(
+        submission_id__in=submissions.values_list("id", flat=True), status__in=statuses).order_by("-id")[:200])
+
+
+def _notified_at(approval) -> str:
+    delivery = ReplenishmentGroupDelivery.objects.filter(id=approval.purchase_notice_delivery_id).first()
+    return f"{delivery.created_at.astimezone(run.SHANGHAI):%m-%d %H:%M}" if delivery else ""
+
+
+def _refresh(approval, engine) -> str:
+    """确认人点了名：现读一次这张的结果。读到没通过就记下，不再另外提醒。"""
+    state = engine.table.approval_state(run.items_of(approval)[0].record_id)
+    values = {"approval_status": state[0][:64], "approval_checked_at": engine.now()}
+    if state[0] in engine.table.config.rejected:
+        values["reject_notified_at"] = approval.reject_notified_at or engine.now()
+        if state[1]:
+            values["approval_url"] = state[1][:1000]
+    run._save(approval, **values)
+    return state[0]
+
+
+def reply(word: str, number: str, actor_email: str, *, engine) -> dict[str, object]:
+    mine = _mine(actor_email)
+    named = [approval for approval in mine if not number or run.main_no(approval) == number]
+    live = [approval for approval in named if approval.status == "launched"]
+    if number and not live:
+        if any(approval.status == "voided" for approval in named):
+            return _answer(f"{number} 已经在重新提交了，不用再发。")
+        return _answer(f"没有找到你提交过的{number}。")
+    if word == "notify":
+        return _notify_asked(live, number, engine)
+    approval = live[0]
+    status = _refresh(approval, engine)
+    waiting = [plan for plan in _facts(approval)[0] if plan.status == "confirmed"]
+    if word == "cancel_plans" and not waiting:
+        return _answer(f"{number} 里没有还在途的计划了。")
+    if status not in engine.table.config.rejected:
+        if word == "resubmit":
+            return _answer(f"{number} 的审批状态是“{status or '空'}”，只有驳回或撤销后才能重新提交。")
+        return _answer(f"{number} 的审批还没有被驳回或撤销。要取消计划，请在备货计划页面操作。")
+    if not waiting:
+        return _answer(f"{number} 里没有还在途的计划了，没有可以重新提交的。")
+    return _answer(
+        f"{number} 要{'重新提交' if word == 'resubmit' else '取消计划'}，请看下面这份确认。",
+        _STEP_OF[word], approval.id)
+
+
+def _notify_asked(live, number: str, engine) -> dict[str, object]:
+    if number:
+        _refresh(live[0], engine)
+    rejected = [approval for approval in live
+                if approval.approval_status in engine.table.config.rejected]
+    if not rejected:
+        if not number:
+            return {"handled": False, "text": "", "followup": None}
+        return _answer(f"{number} 的审批没有被驳回或撤销，不用通知采购。")
+    pending = [approval for approval in rejected if not approval.purchase_notice_delivery_id]
+    if not pending:
+        return _answer(f"已经通知过采购了（{_notified_at(rejected[0])}），不再发第二次。")
+    if len(pending) > 1:
+        listed = "、".join(run.main_no(approval) for approval in reversed(pending))
+        first = run.main_no(pending[-1])
+        return _answer(f"有 {len(pending)} 张没通过：{listed}。回复“通知采购 {first}”这样指明哪一张。")
+    submission = ReplenishmentSubmission.objects.get(id=pending[0].submission_id)
+    if submission.group_status not in {"sent", "skipped"}:
+        return _answer("群消息还没发过，不用通知采购。")
+    return _answer(f"要在群里说{run.main_no(pending[0])} 没通过，请看下面这份确认。",
+                   "notify_purchase", pending[0].id)
+
+
+# -- 确认前看的摘要、确认后执行 ----------------------------------------------
+
+def _target(step: str, approval_id: int, actor_email: str, engine):
+    approval = ReplenishmentApproval.objects.filter(id=approval_id).first()
+    submission = approval and ReplenishmentSubmission.objects.filter(
+        id=approval.submission_id, confirmed_by=actor_email).first()
+    if not submission:
+        raise InventoryApiError("这张审批不存在", code="not_found", status=404)
+    number = run.main_no(approval)
+    if approval.status != "launched":
+        raise InventoryApiError(f"{number} 刚被处理过，没有执行", code="conflict", status=409)
+    if step == "resubmit":
+        _refresh(approval, engine)
+    if approval.approval_status not in engine.table.config.rejected:
+        raise InventoryApiError(f"{number} 的审批没有被驳回或撤销，没有执行", code="conflict", status=409)
+    if step == "notify_purchase":
+        if approval.purchase_notice_delivery_id:
+            raise InventoryApiError(f"{number} 已经通知过采购了，不再发第二次", code="conflict", status=409)
+        if submission.group_status not in {"sent", "skipped"}:
+            raise InventoryApiError("群消息还没发过，不用通知采购", code="conflict", status=409)
+    elif not any(plan.status == "confirmed" for plan in _facts(approval)[0]):
+        raise InventoryApiError(f"{number} 里没有还在途的计划了", code="conflict", status=409)
+    return approval, submission
+
+
+def _buyers(plans) -> list[str]:
+    return list(dict.fromkeys(name for plan in plans for name in names(plan.buyer)))
+
+
+def _notice_body(number: str) -> str:
+    return f"{number} 审批没通过，请先不要下单。已经下单的请说一声。"
+
+
+def _resubmit_header(sent_at: str) -> str:
+    return "重新提交，以这条为准" + (f"，代替 {sent_at} 的消息" if sent_at else "")
+
+
+def preview(step: str, approval_id: int, actor_email: str, *, engine) -> dict[str, object]:
+    approval, submission = _target(step, approval_id, actor_email, engine)
+    number = run.main_no(approval)
+    plans, _supplier, _quantity = _facts(approval)
+    waiting = [plan for plan in plans if plan.status == "confirmed"]
+    total = sum(plan.planned_quantity for plan in waiting)
+    mentions = " ".join("@" + name for name in _buyers(plans))
+    if step == "notify_purchase":
+        lines = [
+            f"影响：由「{APPROVED_ROBOT_NAME}」在「{APPROVED_GROUP_NAME}」发 1 条，只发这一次，发出后系统收不回。",
+            f"内容：{mentions} {_notice_body(number)}",
+        ]
+    elif step == "resubmit":
+        lines = [
+            f"影响：重新走一遍{number}（{len(waiting)} 个货品，{total} 件）：清掉备货表里原来的审批状态和链接，"
+            "重新出图、发起审批、发群消息。审批和群消息发出后系统收不回。",
+            "注意：原来那次作废留底。要改的内容请先改好。",
+            *(f"  {plan.product_code}｜{plan.planned_quantity} 件" for plan in waiting),
+            f"发群消息：1 条，第一行写“{_resubmit_header(_sent_at(submission))}”",
+        ]
+    else:
+        from .arrivals import describe, is_tracked
+
+        rows = []
+        for plan in waiting:
+            received = describe([plan])[plan.id]["receivedQuantity"] if is_tracked(plan.warehouse) else None
+            tail = f"｜已到 {received} 件" if received else ""
+            rows.append(f"  {plan.product_code}｜{plan.planned_quantity} 件{tail}")
+        lines = [f"影响：取消 {len(waiting)} 条备货计划（{number}，{total} 件），不再算在途。"
+                 "审批单和发过的群消息不会变。", *rows]
+    return {"lines": lines}
+
+
+def execute(
+    step: str, approval_id: int, actor_email: str, *, engine, source_key: str = "",
+    principal: Principal | None = None,
+) -> dict[str, object]:
+    if step == "resubmit":
+        return {"text": _resubmit(approval_id, actor_email, source_key, engine)}
+    approval, _submission = _target(step, approval_id, actor_email, engine)
+    if step == "notify_purchase":
+        return {"text": _notify(approval, actor_email, engine)}
+    return {"text": _cancel(approval, principal or Principal(actor_email, actor_email, "operator", None))}
+
+
+def _notify(approval, actor_email: str, engine) -> str:
+    number, key = run.main_no(approval), purchase_notice_key(approval.id)
+    plans = _facts(approval)[0]
+    try:
+        delivered = send_purchase_notice(
+            approval.id, _notice_body(number), _buyers(plans), actor_email, gateway=engine.group)
+    except Exception as error:
+        record = ReplenishmentGroupDelivery.objects.filter(idempotency_key=key).first()
+        if record is None:
+            raise
+        logger.warning("replenishment_purchase_notice_unclear", exc_info=error)
+        run._save(approval, purchase_notice_delivery_id=str(record.id))
+        if record.status != "delivered":
+            return "群里那条不确定有没有发出，没有重发。请先看群里有没有。"
+    else:
+        run._save(approval, purchase_notice_delivery_id=str(delivered["deliveryId"]))
+    return f"已在群里 @采购：{number} 审批没通过，请先不要下单。"
+
+
+def _resubmit(approval_id: int, actor_email: str, source_key: str, engine) -> str:
+    if not source_key:
+        raise InventoryApiError("备货回话无效")
+    started = "已开始重新提交，做完在这里告诉你。"
+    if ReplenishmentSubmission.objects.filter(source_key=source_key, confirmed_by=actor_email).exists():
+        return started
+    approval, submission = _target("resubmit", approval_id, actor_email, engine)
+    items = run.items_of(approval)
+    plans = run._plans_of(items)
+    waiting = [plan for plan in plans if plan.status == "confirmed"]
+    files = [name for name in engine._page_names(approval)] if approval.snapshot else []
+    clear = [
+        {"recordId": item.record_id, "url": approval.approval_url, "files": files if position == 0 else []}
+        for position, item in enumerate(items) if item.record_id
+    ]
+    system = approval.mode == "system" and run.switches()["systemLaunch"]
+    with run._write():
+        taken = ReplenishmentApproval.objects.filter(id=approval.id, status="launched").update(
+            status="voided", updated_at=engine.now())
+        if not taken:
+            raise InventoryApiError("这张审批刚被处理过", code="conflict", status=409)
+        ReplenishmentApprovalItem.objects.filter(approval_id=approval.id).update(active=False)
+        again = run.create_submission(
+            source_key, actor_email, [plan.id for plan in waiting],
+            confirmer_name=submission.confirmer_name, system_launch=False)
+        fresh = run.approvals_of(again.id)[0]
+        run._save(fresh, replaces_id=approval.id, mode="system" if system else "click")
+        run._save(again, detail={**again.detail, "clear": clear, "replaces": {
+            "submissionId": submission.id, "approvalId": approval.id, "groupAt": _sent_at(submission),
+        }})
+    return started
+
+
+def _cancel(approval, principal: Principal) -> str:
+    """走平常的取消：已经到了一部分的，照到货核销的规则记下。"""
+    from .arrivals import refresh_before_closing
+    from .plans import update_plan
+
+    waiting = [plan for plan in _facts(approval)[0] if plan.status == "confirmed"]
+    for plan in waiting:  # 到货重算要在改状态的事务之外
+        refresh_before_closing(principal, plan.id)
+    with run._write():
+        for plan in waiting:
+            update_plan(plan.id, "cancelled", None, actor_email=principal.email)
+    return f"已取消 {len(waiting)} 条计划，它们不再算在途。审批单和发过的群消息不会变。"

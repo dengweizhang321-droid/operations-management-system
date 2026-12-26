@@ -16,6 +16,7 @@ from django.views.decorators.http import require_GET, require_POST, require_http
 from sales.auth import Principal, PrincipalEnvelopeError, verify_principal
 
 from . import bulk_hold, replenishment_reply, replenishment_run
+from .replenishment_review import with_submitted
 from .consumers import execute_consumer_query, validate_consumer_request
 from .dingtalk_sync import sync_replenishment_plan
 from .dingtalk_group_message import preview_group_message, send_group_message
@@ -406,7 +407,7 @@ def replenishment(request: HttpRequest) -> JsonResponse:
                     plan = get_plan(identifier)
                     if plan is None:
                         raise InventoryApiError("备货计划不存在", code="not_found", status=404)
-                    return {"item": plan_payload(plan)}
+                    return {"item": with_submitted([plan_payload(plan)])[0]}
                 payload, revision = _consistent_read(load_plan)
                 return _json(payload, revision=revision)
             if "fieldOptions" in request.GET:
@@ -718,13 +719,23 @@ def replenishment_submissions(request: HttpRequest) -> JsonResponse:
         action = body.get("action")
         if action == "status" and set(body) == {"action", "sourceKey"} and isinstance(body["sourceKey"], str):
             return _json(replenishment_reply.status_text(body["sourceKey"]), revision=revision_value())
-        if action == "reply" and set(body) == {"action", "word"} and body["word"] in replenishment_reply.WORDS:
-            return _json(replenishment_reply.reply(body["word"], actor), revision=revision_value())
-        if (action in {"followup", "followupRun"} and set(body) == {"action", "step", "approvalId"}
-                and body["step"] in replenishment_reply.STEPS and type(body["approvalId"]) is int):
-            call = (replenishment_reply.followup_preview if action == "followup"
-                    else replenishment_reply.followup_run)
-            return _json(call(body["step"], body["approvalId"], actor), revision=revision_value())
+        if (action == "reply" and set(body) - {"number"} == {"action", "word"}
+                and body["word"] in replenishment_reply.WORDS
+                and re.fullmatch(r"(备货\d{1,12})?", str(body.get("number", "")))):
+            return _json(replenishment_reply.reply(body["word"], actor, number=body.get("number", "")),
+                         revision=revision_value())
+        if (action in {"followup", "followupRun"}
+                and set(body) - ({"sourceKey"} if action == "followupRun" else set())
+                == {"action", "step", "approvalId"}
+                and body["step"] in replenishment_reply.STEPS and type(body["approvalId"]) is int
+                and isinstance(body.get("sourceKey", ""), str) and len(body.get("sourceKey", "")) <= 128):
+            if action == "followup":
+                answered = replenishment_reply.followup_preview(body["step"], body["approvalId"], actor)
+            else:
+                answered = replenishment_reply.followup_run(
+                    body["step"], body["approvalId"], actor, source_key=body.get("sourceKey", ""),
+                    principal=principal)
+            return _json(answered, revision=revision_value())
         raise InventoryApiError("备货提交操作无效")
     except Exception as error:
         return _error(error, "备货提交处理失败")

@@ -9,6 +9,9 @@ from datetime import timedelta
 
 from django.utils import timezone
 
+from sales.auth import Principal
+
+from . import replenishment_review as review
 from . import replenishment_run as run
 from .dingtalk_group_message import APPROVED_GROUP_NAME, APPROVED_ROBOT_NAME
 from .errors import InventoryApiError
@@ -16,8 +19,8 @@ from .models import ReplenishmentApproval, ReplenishmentGroupDelivery, Replenish
 from .replenishment_submit import names
 
 
-WORDS = ("continue", "declared", "not_launched", "rebuild")
-STEPS = ("declare_launched", "relaunch", "rebuild")
+WORDS = ("continue", "declared", "not_launched", "rebuild", *review.WORDS)
+STEPS = ("declare_launched", "relaunch", "rebuild", *review.STEPS)
 _RECENT = timedelta(days=7)
 _NOT_LAUNCHED = ("preparing", "waiting_click", "failed")
 
@@ -61,9 +64,13 @@ def _answer(text: str, step: str = "", approval_id: int = 0) -> dict[str, object
 _IGNORED = {"handled": False, "text": "", "followup": None}
 
 
-def reply(word: str, actor_email: str, *, engine: run.Engine | None = None) -> dict[str, object]:
+def reply(
+    word: str, actor_email: str, *, engine: run.Engine | None = None, number: str = "",
+) -> dict[str, object]:
     """``handled`` 为假表示没有等着的事，这句话按普通聊天处理。"""
     engine = engine or run.Engine()
+    if word in review.WORDS:
+        return review.reply(word, number, actor_email, engine=engine)
     if word == "continue":
         return _continue(actor_email)
     if word == "rebuild":
@@ -139,6 +146,8 @@ def followup_preview(step: str, approval_id: int, actor_email: str, *, engine: r
                      ) -> dict[str, object]:
     """确认前要看的摘要。只读。"""
     engine = engine or run.Engine()
+    if step in review.STEPS:
+        return review.preview(step, approval_id, actor_email, engine=engine)
     approval, items = _target(step, approval_id, actor_email)
     number = run.main_no(approval)
     if items[0].record_id and engine.table.approval_state(items[0].record_id)[1]:
@@ -162,9 +171,14 @@ def followup_preview(step: str, approval_id: int, actor_email: str, *, engine: r
     return {"lines": lines}
 
 
-def followup_run(step: str, approval_id: int, actor_email: str, *, engine: run.Engine | None = None
-                 ) -> dict[str, object]:
+def followup_run(
+    step: str, approval_id: int, actor_email: str, *, engine: run.Engine | None = None,
+    source_key: str = "", principal: Principal | None = None,
+) -> dict[str, object]:
     engine = engine or run.Engine()
+    if step in review.STEPS:
+        return review.execute(step, approval_id, actor_email, engine=engine, source_key=source_key,
+                              principal=principal)
     approval, _items = _target(step, approval_id, actor_email)
     if step == "declare_launched":
         run.confirm_declared(approval.id, actor_email)
