@@ -349,17 +349,15 @@ def run_command(name: str, args: dict[str, Any], operation: PiOperation, princip
 
     # Full-auto path: Phase 1 (inside mutation) — idempotency check + reserve confirmed ledger row
     with mutation(principal):
-        existing = (
-            AiConfirmedActionDraft.objects.filter(
-                owner_email=owner_email,
-                action_kind=action_kind,
-                payload_digest=payload_digest,
-                status="executed",
-                receipt_json__contains=f'"operationId":"{operation.id}"',
-            )
-            .order_by("-created_at")
-            .first()
-        )
+        # By what would be written, not by its wording: a retry after a timeout renames it.
+        content = action_outcomes.content_digest(action_kind, clean_payload)
+        ran = AiConfirmedActionDraft.objects.filter(
+            owner_email=owner_email,
+            action_kind=action_kind,
+            status="executed",
+            receipt_json__contains=f'"operationId":"{operation.id}"',
+        ).order_by("-created_at")[:200]
+        existing = next((row for row in ran if action_outcomes.row_content_digest(row) == content), None)
         if existing is not None:
             rec = action_drafts.draft_record(existing)
             return {
@@ -372,12 +370,12 @@ def run_command(name: str, args: dict[str, Any], operation: PiOperation, princip
                 "title": rec["title"],
                 "summary": rec["summary"],
                 "receipt": rec["receipt"],
-                "message": f"本轮已自动执行过相同动作「{rec['title']}」（幂等防重命中，未重复写入）。",
+                "message": f"本轮已执行过内容相同的动作「{rec['title']}」，这次没有重复写入。"
+                "用户确实要再建一份时，请他在新消息里说明。",
             }
         now = timezone.now()
         # A write still running or with an unknown result is never started again, however it
         # is worded: the same content at any age, or the same kind of action in this turn.
-        content = action_outcomes.content_digest(action_kind, clean_payload)
         family = action_outcomes.action_family(clean_payload)
         pending = AiConfirmedActionDraft.objects.filter(
             Q(status="confirmed") | Q(status="failed", receipt_json__contains='"outcome":"unknown"'),

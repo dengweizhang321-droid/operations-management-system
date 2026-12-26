@@ -149,6 +149,46 @@ class PiFullAutoAuthorizationTests(TestCase):
             PiEvent.objects.filter(session=session, operation=op_fa, event_type="auto_action_executed").exists()
         )
 
+    def _full_auto_operation(self, session, number):
+        return PiOperation.objects.create(
+            id=f"pi-op-dup-{number}", session=session, client_request_id=f"c-dup-{number}", request_digest=f"d{number}",
+            epoch=1, generation=1, seq=number, status="succeeded", actor_role="admin", scope_json="null",
+            payload_json=json.dumps({"engine": "codex", "message": "建备货单", "fullAuto": True}),
+        )
+
+    def test_a_reworded_repeat_is_not_written_again_in_the_same_turn(self):
+        session, _ = self._create_codex_session(self.admin, tag="dup", executionAuthorization="full_auto")
+        receipt = ({"channel": "inventory_writer_hmac", "result": {"ok": True, "planIds": ["plan-1"]}}, None)
+        first_turn = self._full_auto_operation(session, 1)
+        args = {
+            "subAction": "batch_create_plans", "title": "广东仓备货单", "warehouse": "广东仓", "buyer": "梁家明",
+            "items": [{"productCode": "ZG-TEST-01", "plannedQuantity": 10}],
+        }
+        with mock.patch("ai_assistant.action_drafts.dispatch_action_payload", return_value=receipt) as dispatch:
+            pi_full_auto.run_command("execute_inventory_plan_action", args, first_turn, self.admin, "req-1")
+            # A tool that timed out is retried with another title and remark.
+            retried = pi_full_auto.run_command(
+                "execute_inventory_plan_action",
+                {**args, "title": "广东仓备货单（重试）", "summary": "再试一次"}, first_turn, self.admin, "req-2")
+            self.assertEqual(dispatch.call_count, 1)
+            self.assertTrue(retried["replayed"])
+            # The person asking for another one in a new message still gets it.
+            again = pi_full_auto.run_command(
+                "execute_inventory_plan_action", args, self._full_auto_operation(session, 2), self.admin, "req-3")
+            self.assertEqual(dispatch.call_count, 2)
+            self.assertFalse(again["replayed"])
+
+    def test_todos_that_differ_in_title_are_both_written(self):
+        session, _ = self._create_codex_session(self.admin, tag="todo", executionAuthorization="full_auto")
+        operation = self._full_auto_operation(session, 3)
+        receipt = ({"channel": "dws_bridge", "result": {"ok": True}}, None)
+        with mock.patch("ai_assistant.action_drafts.dispatch_action_payload", return_value=receipt) as dispatch:
+            for number, title in enumerate(("核对广东仓库存", "核对推广预算", "核对推广预算")):
+                pi_full_auto.run_command(
+                    "prepare_dingtalk_action_draft", {"actionKind": "dingtalk_todo_draft", "title": title},
+                    operation, self.admin, f"req-todo-{number}")
+        self.assertEqual(dispatch.call_count, 2)
+
     def test_codex_subagent_strips_full_auto_write_tools(self):
         tools = [
             {

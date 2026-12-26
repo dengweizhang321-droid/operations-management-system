@@ -58,6 +58,11 @@ def _payload(row) -> dict[str, Any]:
 
 # Both restock creations order goods: a retry may switch from one to the other.
 _PLAN_CREATIONS = ("batch_create_plans", "create_single_plan")
+# Here the title is what gets written; elsewhere it is only the model's name for the action.
+_TITLE_IS_CONTENT = frozenset({
+    "dingtalk_calendar_draft", "dingtalk_todo_draft", "dingtalk_doc_draft", "dingtalk_sheet_draft",
+    "system_knowledge_ingest_draft",
+})
 
 
 def action_family(payload: dict[str, Any]) -> str:
@@ -71,8 +76,10 @@ def content_digest(action_kind: str, payload: dict[str, Any]) -> str:
     basis = payload.get("basis")
     if isinstance(basis, dict) and isinstance(basis.get("request"), dict):
         payload = {key: value for key, value in basis["request"].items() if value is not None}
-    content = {key: value for key, value in payload.items()
-               if key not in {"sourceConversationId", "acknowledgeStale", "skipFreshnessCheck", "title", "summary"}}
+    ignored = {"sourceConversationId", "acknowledgeStale", "skipFreshnessCheck", "title", "summary"}
+    if action_kind in _TITLE_IS_CONTENT:
+        ignored.discard("title")
+    content = {key: value for key, value in payload.items() if key not in ignored}
     if content.get("subAction") in _PLAN_CREATIONS:
         content.pop("notes", None)
         if isinstance(content.get("items"), list):
