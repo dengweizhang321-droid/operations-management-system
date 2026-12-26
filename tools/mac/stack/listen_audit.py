@@ -116,7 +116,10 @@ def normalize_host(raw_host: str) -> str:
     host = host.lower()
     if host and "%" not in host:
         try:
-            return str(ipaddress.ip_address(host))
+            ip = ipaddress.ip_address(host)
+            if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+                return f"::ffff:{ip.ipv4_mapped}"
+            return str(ip)
         except ValueError:
             pass
     return host
