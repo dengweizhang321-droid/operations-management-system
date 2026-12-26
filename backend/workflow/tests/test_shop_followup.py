@@ -96,7 +96,7 @@ def make_facts(check_date: date, jd=flat, erp=flat, erp_previous=flat, available
              "riskOverride": "", "replenishmentPlanStatus": "confirmed", "replenishmentQuantity": 200},
         ],
     }
-    return {"netshop": netshop, "sales": sales, "inventory": inventory}
+    return {"netshop": netshop, "sales": sales, "inventory": inventory, "competitors": {"groups": []}}
 
 
 class RuleTests(SimpleTestCase):
@@ -675,6 +675,74 @@ class FlowTests(TestCase):
         for offset in range(1, 9):
             self.assertEqual(self.run_check(start + timedelta(days=offset), jd=falling)[1]["noticeCount"], 0)
         self.assertEqual(ShopFollowupIssue.objects.count(), 1)
+
+
+def rival(kind="up", sku="c1", **extra):
+    return {"kind": kind, "skuCode": sku, "role": "competitor", "name": f"对手{sku}", "brand": "",
+            "rankBefore": 47, "rankNow": 18, "gmvChangePct": 62, **extra}
+
+
+def rival_group(group_id=1, own=("s1",), **extra):
+    return {"groupId": group_id, "name": "切肉机", "state": "done", "note": "", "ownSkus": list(own),
+            "memberCount": 7, "notComparable": [], "changes": [], "newcomers": [], **extra}
+
+
+class CompetitorCauseTests(SimpleTestCase):
+    def cause(self, groups, platform="京东", **facts):
+        base = {"platform": platform, "competitors": None if groups is None else {"groups": groups},
+                "netshop": {"skus": [{"skuId": "s1", "amount30Cents": 100}, {"skuId": "s2", "amount30Cents": 900}]}}
+        cause = rules._competitor_cause({**base, **facts})
+        return cause["state"], cause["note"]
+
+    def test_the_five_wordings(self):
+        changes = [rival(sku=f"c{n}") for n in range(1, 5)]
+        state, note = self.cause([rival_group(changes=changes)])
+        self.assertEqual(state, "ok")
+        self.assertTrue(note.startswith("4 个竞品变强：对手c1 名次 47→18，销额约 +62%；对手c2"), note)
+        self.assertTrue(note.endswith("；…"), note)
+        self.assertNotIn("对手c4", note)
+        self.assertEqual(self.cause([rival_group()]), ("ok", "6 个竞品都没有明显变化"))
+        self.assertEqual(self.cause([rival_group(state="insufficient", note="京东榜单只到 8 月 1 日")]),
+                         ("missing", "这周没比，京东榜单只到 8 月 1 日"))
+        self.assertEqual(self.cause([rival_group(own=("other",))]), ("unavailable", "还没给这家店选竞品，查不了"))
+        self.assertEqual(self.cause([]), ("unavailable", "还没给这家店选竞品，查不了"))
+        self.assertEqual(self.cause(None), ("missing", "市场榜单没读到"))
+
+    def test_skipped_weaker_and_new_opponents_are_not_called_unchanged(self):
+        skipped = [{"skuCode": "c1", "reason": "本期只上榜 4 天"}, {"skuCode": "c2", "reason": "本期没上榜"}]
+        self.assertEqual(self.cause([rival_group(notComparable=skipped)]),
+                         ("ok", "4 个竞品都没有明显变化（另有 2 个没比）"))
+        self.assertEqual(self.cause([rival_group(memberCount=3, notComparable=skipped)]),
+                         ("missing", "对标组里没有能比的竞品"))
+        self.assertEqual(self.cause([rival_group(changes=[rival("down"), rival("dropped", "c2")])]),
+                         ("ok", "没有竞品变强，2 个变弱"))
+        newcomer = {"skuCode": "n1", "name": "新机", "brand": "甲", "bestRank": 9, "topDays": 4}
+        self.assertEqual(self.cause([rival_group(newcomers=[newcomer])]),
+                         ("ok", "新冒出来 1 个对手：甲 新机（最高第 9 名）"))
+
+    def test_the_group_with_the_best_selling_own_product_is_used(self):
+        groups = [rival_group(1, ("s1",)), rival_group(2, ("s2",), memberCount=3)]
+        self.assertEqual(self.cause(groups), ("ok", "2 个竞品都没有明显变化"))
+        self.assertEqual(self.cause(groups, platform="天猫"), ("unavailable", "还没给这家店选竞品，查不了"))
+        self.assertEqual(self.cause(groups, netshop=None), ("missing", "商品数据没读到，没对上对标组"))
+
+    def test_the_line_reads_the_same_in_the_message(self):
+        cause = rules._competitor_cause({"platform": "京东", "competitors": {"groups": [rival_group()]},
+                                         "netshop": {"skus": [{"skuId": "s1", "amount30Cents": 1}]}})
+        self.assertEqual(text.cause_lines([cause], True), ["· 竞品：6 个竞品都没有明显变化"])
+
+    def test_the_market_read_failing_does_not_stop_the_check(self):
+        def fake(domain, _path, query, _principal, _deadline):
+            if domain == "market":
+                self.assertEqual(query, {"action": "sentinel", "asOfDate": "2026-08-20"})
+                raise urllib.error.URLError("down")
+            return {"version": "1", "items": [], "pagination": {"totalPages": 1}}
+
+        shop = {"storeKey": "a", "platform": "京东", "shopName": "店", "erpShopName": "店", "erpChannel": "京东"}
+        with patch.object(shop_followup_reads, "_signed_get", fake), self.assertLogs(shop_followup_reads.logger):
+            facts = shop_followup_reads.read_all([shop], date(2026, 8, 19), 3, None)["a"]
+        self.assertIsNone(facts["competitors"])
+        self.assertIsNotNone(facts["netshop"])
 
 
 class InventoryReadTests(SimpleTestCase):
@@ -1309,7 +1377,7 @@ class ApiTests(TestCase):
         self.assertEqual(rows[0]["tag"]["label"], "有问题")
         self.assertIn("只查监控清单内的 2 个 SKU", rows[2]["text"])
         self.assertEqual((item["title"], item["noticeLabel"], read.json()["openCount"]), ("比前 7 天少卖", "已发", 1))
-        self.assertIn("竞品：还没配置竞品对标组，查不了", item["unknown"])
+        self.assertIn("竞品：还没给这家店选竞品，查不了", item["unknown"])
         self.assertTrue(item["history"][0].endswith(f"发现，首次：{item['first']}"))
         limited = self.client.get(url, headers=signed_headers(url, role="operator", scope={"platforms": ["京东"]}))
         self.assertEqual(limited.status_code, 403)

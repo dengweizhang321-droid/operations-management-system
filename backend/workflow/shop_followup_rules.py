@@ -439,7 +439,7 @@ def build_causes(kind: str, facts: dict, data_date: date, earlier_prices: dict) 
                              note="" if fallen else "近 30 天有成交的商品里没有下降的")
                       | {"raw": {"items": raw}})
 
-    causes.append(_cause("competitor", "竞品", "unavailable", note="还没配置竞品对标组，查不了"))
+    causes.append(_competitor_cause(facts))
 
     if kind == "sales_yoy":
         sales = facts.get("sales") or {}
@@ -453,6 +453,67 @@ def build_causes(kind: str, facts: dict, data_date: date, earlier_prices: dict) 
                                                      f"去年最大：{orders('topOrdersPreviousYear')}"])
                       | {"raw": {key: sales.get(key) or [] for key in ("topOrders", "topOrdersPreviousYear")}})
     return causes
+
+
+def _rival_name(item: dict) -> str:
+    name, brand = short_name(item.get("name") or item["skuCode"]), (item.get("brand") or "").strip()
+    return f"{brand} {name}" if brand and brand not in name else name
+
+
+def _rival_group(facts: dict) -> tuple[dict | None, str]:
+    """(这家店对应的对标组, 找不到的原因)。自有商品在这家店近 30 天卖得最多的那组。"""
+    if facts.get("platform") == TMALL:  # 榜单只有京东的。
+        return None, ""
+    payload = facts.get("competitors")
+    if payload is None:
+        return None, "市场榜单没读到"
+    groups = payload.get("groups") or []
+    if not groups:
+        return None, ""
+    netshop = facts.get("netshop")
+    if netshop is None:
+        return None, "商品数据没读到，没对上对标组"
+    sold = {sku["skuId"]: sku.get("amount30Cents") or 0 for sku in netshop.get("skus") or []}
+    matched = [(sum(sold[sku] for sku in group["ownSkus"] if sku in sold), -group["groupId"], group)
+               for group in groups if any(sku in sold for sku in group["ownSkus"])]
+    return (max(matched, key=lambda item: item[:2])[2], "") if matched else (None, "")
+
+
+def _competitor_cause(facts: dict) -> dict:
+    group, problem = _rival_group(facts)
+    if group is None:
+        return (_cause("competitor", "竞品", "missing", note=problem) if problem
+                else _cause("competitor", "竞品", "unavailable", note="还没给这家店选竞品，查不了"))
+    if group["state"] != "done":
+        return _cause("competitor", "竞品", "missing", note=f"这周没比，{group['note']}")
+    rivals = [item for item in group["changes"] if item["role"] != "own"]
+    stronger = [item for item in rivals if item["kind"] in ("up", "entered")]
+    weaker = [item for item in rivals if item["kind"] in ("down", "dropped")]
+    skipped = sum(item["skuCode"] not in group["ownSkus"] for item in group["notComparable"])
+    compared = group["memberCount"] - len(group["ownSkus"]) - skipped
+    newcomers = group["newcomers"]
+
+    def moved(item: dict) -> str:
+        if item["kind"] == "entered":
+            return f"{_rival_name(item)} 本期新上榜"
+        return f"{_rival_name(item)} 名次 {item['rankBefore']}→{item['rankNow']}，销额约 {item['gmvChangePct']:+d}%"
+
+    parts = []
+    if stronger:
+        more = "；…" if len(stronger) > 3 else ""
+        parts.append(f"{len(stronger)} 个竞品变强：{'；'.join(moved(item) for item in stronger[:3])}{more}")
+    if newcomers:
+        named = "、".join(f"{_rival_name(item)}（最高第 {item['bestRank']} 名）" for item in newcomers)
+        parts.append(f"新冒出来 {len(newcomers)} 个对手：{named}")
+    if not parts:
+        if weaker:
+            parts.append(f"没有竞品变强，{len(weaker)} 个变弱")
+        elif compared > 0:
+            parts.append(f"{compared} 个竞品都没有明显变化")
+        else:
+            return _cause("competitor", "竞品", "missing", note="对标组里没有能比的竞品")
+    tail = f"（另有 {skipped} 个没比）" if skipped else ""
+    return _cause("competitor", "竞品", note="；".join(parts) + tail)
 
 
 def short_name(value: str, limit: int = 18) -> str:

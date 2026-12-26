@@ -31,7 +31,7 @@ def cause_lines(causes: list, with_products: bool) -> list[str]:
     for cause in causes:
         if cause["id"] == "orders":
             lines += [f"· {line}" for line in cause["lines"]]
-        elif cause["state"] != "ok":
+        elif cause["state"] != "ok" or cause["id"] == "competitor":
             lines.append(f"· {cause['label']}：{cause['note']}")
         elif cause["id"] == "products":
             if not cause["lines"]:

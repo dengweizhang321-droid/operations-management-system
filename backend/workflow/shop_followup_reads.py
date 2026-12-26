@@ -15,7 +15,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from datetime import date
+from datetime import date, timedelta
 
 from .autoimport_daily_gap import _reader_base
 
@@ -24,6 +24,7 @@ logger = logging.getLogger(__name__)
 REQUEST_SECONDS = 30
 TOTAL_SECONDS = 100
 INVENTORY_SECONDS = 25
+COMPETITOR_SECONDS = 10
 INVENTORY_FIELDS = (
     "productCode", "productName", "availableQuantity", "turnoverDays", "leadDays", "autoRisk", "riskOverride",
     "replenishmentPlanStatus", "replenishmentQuantity", "latestReplenishmentOrderDate", "outbound30dQuantity",
@@ -102,8 +103,15 @@ def inventory(principal, deadline: float) -> dict:
     raise ValueError("读取过程中库存数据版本变化")
 
 
+def competitors(as_of: date, principal, deadline: float) -> dict:
+    """竞品对标组的周比较结果（和市场页“运行哨兵预览”同一个接口）。"""
+    return _signed_get("market", "/api/market/benchmark-groups",
+                       {"action": "sentinel", "asOfDate": (as_of + timedelta(days=1)).isoformat()},
+                       principal, deadline)
+
+
 def read_all(shops: list, as_of: date, top: int, principal) -> dict:
-    """``{storeKey: {"netshop", "sales", "inventory"}}``; a failed source is ``None``."""
+    """``{storeKey: {"netshop", "sales", "inventory", "competitors"}}``; a failed source is ``None``."""
     deadline = time.monotonic() + TOTAL_SECONDS
 
     def safe(label: str, loader):
@@ -114,6 +122,8 @@ def read_all(shops: list, as_of: date, top: int, principal) -> dict:
             return None
 
     stock = safe("inventory", lambda: inventory(principal, min(deadline, time.monotonic() + INVENTORY_SECONDS)))
+    rivals = safe("competitors", lambda: competitors(
+        as_of, principal, min(deadline, time.monotonic() + COMPETITOR_SECONDS)))
     result = {}
     for index, shop in enumerate(shops):
         # 每家店最多用“剩余时间 ÷ 剩余店数”，前面省下的留给后面；一家慢不挤掉别家。
@@ -123,5 +133,6 @@ def read_all(shops: list, as_of: date, top: int, principal) -> dict:
             "netshop": safe("netshop", lambda: netshop(shop, as_of, principal, limit)),
             "sales": safe("sales", lambda: sales(shop, as_of, top, principal, limit)),
             "inventory": stock,
+            "competitors": rivals,
         }
     return result
