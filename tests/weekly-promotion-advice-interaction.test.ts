@@ -158,3 +158,69 @@ test("weekly advice block: permission, shop selection, expand, retry and account
     await browser.close();
   }
 });
+
+test("weekly advice sits under the filter bar of the real promotion page, in both layouts", {
+  skip: !existsSync(chrome), timeout: 90_000,
+}, async () => {
+  // 渲染真实的推广分析页。页面自己的数据读取一律失败，模块仍要出现。
+  const bundle = await build({ stdin: { contents: `
+    import { createRoot } from 'react-dom/client';
+    import PromotionInsightsView from './app/netshop/promotion/PromotionInsightsView';
+    import { NetshopLayoutBoundary } from './app/netshop/shared/integrated-layout';
+    import { defaultShopLocationContext } from './app/shell/shop-context';
+    const nothing=()=>undefined;
+    createRoot(document.getElementById('root')).render(<NetshopLayoutBoundary view="promotion">
+      <PromotionInsightsView startDate="2026-12-01" endDate="2026-12-07" periodKind="custom"
+        context={{...defaultShopLocationContext,platforms:['京东'],dimension:'sku',section:'product'}}
+        currentUser={{email:'a@example.invalid',displayName:'合成管理员',role:'admin',roleLabel:'合成管理员',scopeRestricted:false}}
+        onContextChange={nothing} onModuleViewChange={nothing} onDrill={nothing} onReturn={nothing}
+        onApplyPeriod={nothing} onNavigate={nothing}/></NetshopLayoutBoundary>);`,
+    loader: "tsx", resolveDir: fileURLToPath(new URL("../", import.meta.url)) },
+    bundle: true, write: false, outdir: "out", format: "iife", platform: "browser", jsx: "automatic",
+    tsconfig: fileURLToPath(new URL("../tsconfig.json", import.meta.url)),
+    define: { "process.env.NODE_ENV": '"test"' }, logLevel: "silent",
+  });
+  const script = bundle.outputFiles.find(file => file.path.endsWith(".js"))!.text;
+  const styles = bundle.outputFiles.find(file => file.path.endsWith(".css"))!.text;
+  // 颜色变量和模块按钮依赖的几条全局规则原样取来；整份全局样式要经过 Tailwind，这里不装。
+  const tokens = await readFile(new URL("../app/styles/tokens.css", import.meta.url), "utf8");
+  const globals = (await readFile(new URL("../app/globals.css", import.meta.url), "utf8")).split("\n")
+    .filter(line => /^\.(primary-button|secondary-button|row-action|panel)\b.*\{.*\}\s*$/.test(line)).join("\n");
+  const browser = await chromium.launch({ executablePath: chrome, headless: true });
+  try {
+    for (const layout of ["integrated", "classic"] as const) {
+      const page: Page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+      const errors: string[] = [];
+      page.on("pageerror", error => errors.push(error.message));
+      await page.route("**/*", route => route.fulfill({ contentType: "text/html", body: '<div id="root"></div>' }));
+      await page.goto("https://advice-fixture.invalid/");
+      await page.addStyleTag({ content: `${tokens}\n${globals}\n${styles}` });
+      await page.evaluate(([shops, classic]) => {
+        if (classic) localStorage.setItem("teruisi.netshop.integrated-layout.v1", JSON.stringify({ promotion: false }));
+        else localStorage.clear();
+        window.fetch = async input => String(input).includes("jzt-advice/access")
+          ? Response.json({ allowed: true, shops, otherShops: [] })
+          : Response.json({ error: "合成读取失败" }, { status: 503 });
+      }, [[CUT, EQUIPMENT], layout === "classic"] as const);
+      await page.addScriptTag({ content: script });
+
+      const button = page.getByRole("button", { name: "查看本周建议", exact: true });
+      await button.waitFor();
+      const filter = layout === "integrated" ? ".nr-context-bar" : '[aria-label="推广经营范围筛选"]';
+      await page.locator(filter).waitFor();
+      // 紧跟在筛选栏后面。
+      assert.equal(await page.locator(filter).evaluate(node => node.nextElementSibling?.classList.contains("weekly-advice")), true, layout);
+      assert.equal(await page.locator(".weekly-advice").count(), 1, layout);
+      // 主按钮保持绿底白字，不被新版页面的按钮样式盖掉。
+      assert.deepEqual(await button.evaluate(node => [getComputedStyle(node).color, getComputedStyle(node).backgroundColor]),
+        ["rgb(255, 255, 255)", "rgb(57, 97, 73)"], layout);
+      if (process.env.ADVICE_SCREENSHOT) {
+        await page.screenshot({ path: process.env.ADVICE_SCREENSHOT.replace(/\.png$/, `-${layout}.png`), fullPage: true });
+      }
+      assert.deepEqual(errors, [], layout);
+      await page.close();
+    }
+  } finally {
+    await browser.close();
+  }
+});

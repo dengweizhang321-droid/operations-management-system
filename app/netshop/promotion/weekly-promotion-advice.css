@@ -1,7 +1,7 @@
 /* 每周推广建议。选择器都从 .weekly-advice 开头，不影响页面原有内容。 */
-.weekly-advice.panel { padding:0; margin:0; overflow:hidden; border-radius:10px; }
+.weekly-advice.panel { padding:0; margin:0; overflow:hidden; border:1px solid var(--color-border-default,#e4eae6); border-radius:10px; box-shadow:none; }
 .weekly-advice .weekly-advice-head { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px 16px; padding:13px 17px; }
-.weekly-advice .weekly-advice-head h2 { display:inline; font-size:var(--font-size-card-title,16px); }
+.weekly-advice .weekly-advice-head h2 { display:inline; font-size:14px; font-weight:700; }
 .weekly-advice .weekly-advice-head p { margin:4px 0 0; color:var(--color-text-muted,#66756b); font-size:12px; line-height:1.7; }
 .weekly-advice .weekly-advice-tag { display:inline-block; margin-left:9px; padding:0 8px; border:1px solid var(--color-warning-border,#efd3ad); border-radius:999px; background:var(--color-warning-soft,#fff6ea); color:var(--color-warning,#a45f12); font-size:11px; font-weight:600; line-height:20px; vertical-align:2px; }
 .weekly-advice .weekly-advice-body { border-top:1px solid var(--color-border-default,#e3e9e5); padding:14px 17px 16px; display:grid; gap:16px; min-width:0; }
@@ -31,4 +31,8 @@
 .weekly-advice .weekly-advice-foot { padding:10px 14px; border-top:1px solid var(--color-border-default,#e3e9e5); font-size:12px; color:var(--color-text-muted,#66756b); line-height:1.8; }
 .weekly-advice .weekly-advice-line { padding:0 17px 14px; color:var(--color-text-muted,#66756b); font-size:12px; line-height:1.7; }
 .weekly-advice .weekly-advice-line .weekly-advice-warn { margin:0; }
+/* 新版页面的 .nr-root button 会把按钮文字改成继承色，这里按原按钮颜色写回。 */
+.weekly-advice button.primary-button { color:#fff; }
+.weekly-advice button.secondary-button { color:var(--color-text-secondary,#4e6456); }
+.weekly-advice button.row-action { color:var(--color-brand,#396149); }
 @media(max-width:700px) { .weekly-advice .weekly-advice-source { grid-template-columns:minmax(0,1fr); } .weekly-advice .weekly-advice-head .primary-button { width:100%; } }
