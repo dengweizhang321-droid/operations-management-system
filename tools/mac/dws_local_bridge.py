@@ -878,13 +878,16 @@ def build_command_invocation(command: str, p: dict[str, Any]) -> tuple[list[str]
         title = _clean_str(p.get("title"), 200)
         if not title:
             raise ValueError("todo.create requires title")
-        desc = _clean_str(p.get("description"), 800)
+        desc = _clean_str(p.get("description"), 1000)
         task_text = f"{title}（{desc}）" if desc else title
         assign_to = _clean_str(p.get("assignTo"), 100)
-        if assign_to:
-            return ["todo", "+assign", "--to", assign_to, "--task", task_text, "--yes", "--format", "json"], None
-        args = ["todo", "+remind", "--task", task_text]
         due_at = _clean_str(p.get("dueAt"), 64)
+        if assign_to:
+            args = ["todo", "+assign", "--to", assign_to, "--task", task_text]
+            if due_at:
+                args += ["--due", due_at]
+            return args + ["--yes", "--format", "json"], None
+        args = ["todo", "+remind", "--task", task_text]
         if due_at:
             args += ["--at", due_at]
         args += ["--yes", "--format", "json"]
@@ -917,7 +920,10 @@ def build_command_invocation(command: str, p: dict[str, Any]) -> tuple[list[str]
             raise ValueError("sheet.create requires title")
         values = p.get("values")
         if not isinstance(values, list) or not values:
-            raise ValueError("sheet.create requires non-empty 2D values array")
+            headers, rows = p.get("headers"), p.get("rows")
+            values = ([headers] if headers else []) + (rows if isinstance(rows, list) else [])
+        if not values:
+            raise ValueError("sheet.create requires headers or rows")
         args = ["sheet", "create-with-data", "--name", name, "--values", json.dumps(values, ensure_ascii=False)]
         folder = _clean_str(p.get("folder"), 160)
         workspace = _clean_str(p.get("workspace"), 160)
@@ -990,7 +996,7 @@ def build_command_invocation(command: str, p: dict[str, Any]) -> tuple[list[str]
     if command == "mail.send":
         to = _clean_str(p.get("to"), 500)
         subject = _clean_str(p.get("subject") or p.get("title"), 200)
-        content = _clean_str(p.get("content"), 12000)
+        content = _clean_str(p.get("content"), 20000)
         if not to or not subject or not content:
             raise ValueError("mail.send requires to, subject, and content")
         args = ["mail", "message", "send", "--to", to, "--subject", subject, "--content", content]
@@ -1001,6 +1007,75 @@ def build_command_invocation(command: str, p: dict[str, Any]) -> tuple[list[str]
         return args, None
 
     raise KeyError(command)
+
+
+def _first_value(node: Any, key: str) -> str:
+    queue = [node]
+    while queue:
+        current = queue.pop(0)
+        if isinstance(current, dict):
+            if isinstance(current.get(key), str) and current[key].strip():
+                return current[key].strip()
+            queue.extend(current.values())
+        elif isinstance(current, list):
+            queue.extend(current)
+    return ""
+
+
+def follow_up(command: str, params: dict[str, Any], parsed: Any) -> tuple[list[str] | None, str] | None:
+    """A second step for what the first command cannot take: (args, what is lost if it fails).
+
+    Booking by attendee names has no flag for the place or the notes.
+    """
+    if command != "calendar.create" or not _clean_str(params.get("with"), 300):
+        return None
+    changes, lost = [], []
+    for key, flag, label, limit in (("location", "--location", "地点", 200), ("description", "--desc", "说明", 2000)):
+        value = _clean_str(params.get(key), limit)
+        if value:
+            changes += [flag, value]
+            lost.append(label)
+    if not changes:
+        return None
+    note = f"日程已创建并邀请了参会人，但{'和'.join(lost)}没有写上，请到钉钉里补上"
+    event_id = _first_value(parsed, "eventId") or _first_value(parsed, "id")
+    args = ["calendar", "+update", "--event", event_id, *changes, "--yes", "--format", "json"] if event_id else None
+    return args, note
+
+
+def execute_command(command: str, params: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    """Run one allowlisted command and return (HTTP status, response body)."""
+    try:
+        cli_args, stdin_text = build_command_invocation(command, params)
+    except ValueError as err:
+        return 422, {"ok": False, "nonRetryable": True, "error": "invalid_params", "message": str(err)}
+    try:
+        rc, parsed, err_text = _run_dws(cli_args, stdin_text=stdin_text, timeout=30)
+    except Exception as err:
+        return 502, {"error": f"exec_failed: {err}"}
+    if rc != 0:
+        # Distinguish deterministic validation/permission errors (422) from transient faults (502)
+        err_obj = parsed.get("error") if isinstance(parsed, dict) and isinstance(parsed.get("error"), dict) else {}
+        cat = str(err_obj.get("category") or err_obj.get("type") or "").lower()
+        http_status = 422 if cat in ("validation", "permission", "not_found", "auth") else 502
+        msg = str(err_obj.get("message") or err_text[:400])
+        return http_status, {"ok": False, "error": "dws_nonzero_exit", "message": msg, "returncode": rc}
+    if command in ("doc.search", "drive.search"):
+        parsed = _enrich_search_results(parsed, max_inspect=8)
+    body: dict[str, Any] = {"ok": True, "command": command, "result": parsed}
+    step = follow_up(command, params, parsed)
+    if step:
+        args, lost = step
+        done = False
+        if args:
+            try:
+                # The caller waits 45 seconds for both steps.
+                done = _run_dws(args, timeout=12)[0] == 0
+            except Exception:
+                done = False
+        if not done:
+            body["missed"] = lost
+    return 200, body
 
 
 ALLOWLISTED_COMMANDS = frozenset({
@@ -1375,27 +1450,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
             self._send(status, payload)
             return
 
-        try:
-            cli_args, stdin_text = build_command_invocation(command, params)
-        except ValueError as err:
-            self._send(422, {"ok": False, "nonRetryable": True, "error": "invalid_params", "message": str(err)})
-            return
-        try:
-            rc, parsed, err_text = _run_dws(cli_args, stdin_text=stdin_text, timeout=30)
-        except Exception as err:
-            self._send(502, {"error": f"exec_failed: {err}"})
-            return
-        if rc != 0:
-            # Distinguish deterministic validation/permission errors (422) from transient faults (502)
-            err_obj = parsed.get("error") if isinstance(parsed, dict) and isinstance(parsed.get("error"), dict) else {}
-            cat = str(err_obj.get("category") or err_obj.get("type") or "").lower()
-            http_status = 422 if cat in ("validation", "permission", "not_found", "auth") else 502
-            msg = str(err_obj.get("message") or err_text[:400])
-            self._send(http_status, {"ok": False, "error": "dws_nonzero_exit", "message": msg, "returncode": rc})
-            return
-        if command in ("doc.search", "drive.search"):
-            parsed = _enrich_search_results(parsed, max_inspect=8)
-        self._send(200, {"ok": True, "command": command, "result": parsed})
+        self._send(*execute_command(command, params))
 
 
 if __name__ == "__main__":

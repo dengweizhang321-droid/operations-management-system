@@ -278,11 +278,16 @@ def _validate_kind_payload(action_kind: str, payload: dict[str, Any]) -> dict[st
         if payload.get("sheetName"):
             out["sheetName"] = text(str(payload["sheetName"]), "sheetName", 60, empty=True)
         headers = payload.get("headers") or []
-        rows = payload.get("rows") or []
-        if not isinstance(headers, list) or not isinstance(rows, list):
+        rows = payload.get("rows") or payload.get("values") or []
+        if not isinstance(headers, list) or not isinstance(rows, list) or not all(isinstance(r, list) for r in rows):
             raise AiError("在线表格草稿的 headers 和 rows 必须为数组", "invalid_request", 400)
-        out["headers"] = [str(h)[:120] for h in headers[:60]]
-        out["rows"] = [[str(c)[:500] for c in r[:60]] for r in rows[:500] if isinstance(r, list)]
+        if not headers and not rows:
+            raise AiError("在线表格草稿必须提供 headers 或 rows", "invalid_request", 400)
+        # Refused, never cut: a shortened sheet would read as the whole one.
+        if len(rows) > 500 or any(len(r) > 60 for r in [headers, *rows]):
+            raise AiError("在线表格草稿最多 500 行、60 列，请分次生成", "payload_too_large", 413)
+        out["headers"] = ["" if h is None else text(str(h), "headers", 120, empty=True) for h in headers]
+        out["rows"] = [["" if c is None else text(str(c), "rows", 500, empty=True) for c in r] for r in rows]
         return out
     if action_kind == "dingtalk_aitable_upsert_draft":
         base_id = text(str(payload.get("baseId") or ""), "baseId", 160)

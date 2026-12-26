@@ -316,6 +316,13 @@ def _group_text(group: dict[str, Any]) -> str:
 
 def shortfall(receipt: object) -> str:
     """What an accepted run left undone, or "": a receipt stored as executed does not say it all worked."""
+    bridge = receipt.get("bridgeResult") if isinstance(receipt, dict) else None
+    if isinstance(bridge, dict):
+        inner = bridge.get("result")
+        if bridge.get("missed"):
+            return str(bridge["missed"])[:200]
+        failed = bridge.get("ok") is False or (isinstance(inner, dict) and inner.get("ok") is False)
+        return "钉钉返回没有成功" if failed else ""
     result = receipt.get("result") if isinstance(receipt, dict) else None
     if not isinstance(result, dict):
         return ""
