@@ -39,6 +39,12 @@ def grant(apps, schema_editor) -> None:
                     sequence, sql.Identifier(WRITER_ROLE)))
 
 
+def forget_submitted(apps, schema_editor) -> None:
+    """回退时先删“已提交审批”的记录，不然原来的动作限制装不回去。三张新表随回退整体删除。"""
+    apps.get_model("inventory", "PlanEvent").objects.using(schema_editor.connection.alias).filter(
+        action="submitted").delete()
+
+
 class Migration(migrations.Migration):
     dependencies = [("inventory", "0024_plan_evidence")]
 
@@ -148,6 +154,6 @@ class Migration(migrations.Migration):
             model_name='replenishmentsubmission',
             constraint=models.CheckConstraint(condition=models.Q(('status__in', ['running', 'waiting_click', 'stopped', 'uncertain', 'completed', 'cancelled'])), name='inv_submission_status_ck'),
         ),
-        # 回退时表整体删除。
-        migrations.RunPython(grant, migrations.RunPython.noop),
+        # 排在最后，回退时最先执行。
+        migrations.RunPython(grant, forget_submitted),
     ]
