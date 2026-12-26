@@ -271,6 +271,17 @@ class DingTalkReplenishmentGateway:
                     code="service_unavailable",
                     status=503,
                 )
+        options = self.select_options()
+        for key, value in (("brand", plan.brand), ("warehouse", plan.warehouse), ("requiresInspection", "是" if plan.requires_inspection else "否")):
+            if value and value not in options[key]:
+                raise InventoryApiError(
+                    f"钉钉字段“{self._field(key)['name']}”没有选项“{value}”，请先在钉钉中维护该选项",
+                    code="invalid_request",
+                    status=422,
+                )
+
+    def select_options(self) -> dict[str, set[str]]:
+        """备货表里品牌、入库仓库、是否验货三个单选列现有的选项。"""
         options: dict[str, set[str]] = {}
         # Current DWS metadata advertises comma-separated field IDs, but the
         # live endpoint rejects that representation. Keep each request bound to
@@ -292,16 +303,10 @@ class DingTalkReplenishmentGateway:
             option_rows = field["config"].get("options")
             if not isinstance(option_rows, list):
                 raise InventoryApiError("钉钉单选字段配置无法确认", code="service_unavailable", status=503)
-            options[expected_id] = {
+            options[key] = {
                 str(option.get("name")) for option in option_rows if isinstance(option, dict) and option.get("name")
             }
-        for key, value in (("brand", plan.brand), ("warehouse", plan.warehouse), ("requiresInspection", "是" if plan.requires_inspection else "否")):
-            if value and value not in options.get(self._field(key)["id"], set()):
-                raise InventoryApiError(
-                    f"钉钉字段“{self._field(key)['name']}”没有选项“{value}”，请先在钉钉中维护该选项",
-                    code="invalid_request",
-                    status=422,
-                )
+        return options
 
     def _resolve_user(self, name: str) -> dict[str, str]:
         payload = self.cli.run("contact", "user", "search", "--query", name)

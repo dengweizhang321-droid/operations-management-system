@@ -711,7 +711,7 @@ class PlanEvent(models.Model):
         db_table = "replenishment_plan_events"
         constraints = [models.CheckConstraint(
             condition=models.Q(action__in=[
-                "created", "edited", "confirmed", "completed", "cancelled", "dingtalk_synced"]),
+                "created", "edited", "confirmed", "completed", "cancelled", "dingtalk_synced", "submitted"]),
             name="inv_plan_event_action_ck",
         )]
 
@@ -730,3 +730,95 @@ class PlanArrivalBaseline(models.Model):
 
     class Meta:
         db_table = "replenishment_plan_baselines"
+
+
+class ReplenishmentSubmission(models.Model):
+    """钉钉里一条指令提交的一次备货：建计划、写备货表、发起审批、发群。"""
+
+    STATUSES = ("running", "waiting_click", "stopped", "uncertain", "completed", "cancelled")
+
+    id = models.CharField(primary_key=True, max_length=64)
+    # 来自哪个待确认草稿；同一草稿再确认一次只返回原来的结果。
+    source_key = models.CharField(max_length=128, unique=True)
+    content_sha256 = models.CharField(max_length=64, db_index=True)  # 认“同样内容又下了一次”
+    confirmed_by = models.CharField(max_length=320)
+    confirmer_name = models.CharField(max_length=200, blank=True, default="")
+    status = models.CharField(max_length=16)
+    step = models.CharField(max_length=16, blank=True, default="")
+    group_delivery_id = models.CharField(max_length=64, blank=True, default="")
+    group_status = models.CharField(max_length=16, blank=True, default="")
+    error = models.CharField(max_length=500, blank=True, default="")
+    detail = models.JSONField(default=dict)
+    # 同一时刻只让一个进程往下走；过期后别的进程才能接手。
+    lease_owner = models.CharField(max_length=64, blank=True, default="")
+    lease_until = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(default=timezone.now)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "replenishment_submissions"
+        constraints = [models.CheckConstraint(
+            condition=models.Q(status__in=[
+                "running", "waiting_click", "stopped", "uncertain", "completed", "cancelled"]),
+            name="inv_submission_status_ck",
+        )]
+        indexes = [models.Index(fields=["status", "updated_at"], name="inv_submission_status_idx")]
+
+
+class ReplenishmentApproval(models.Model):
+    """一张审批。审批通过、驳回另记在 approval_status，不混进 status。"""
+
+    id = models.BigAutoField(primary_key=True)
+    submission_id = models.CharField(max_length=64, db_index=True)
+    sequence = models.PositiveSmallIntegerField()
+    main_plan_id = models.CharField(max_length=128)
+    mode = models.CharField(max_length=8)  # click：本人点按钮；system：系统运行流程
+    status = models.CharField(max_length=16)
+    replaces_id = models.BigIntegerField(null=True, blank=True)  # 驳回后重新提交时指向原来那张
+    snapshot = models.JSONField(default=dict)  # 从备货表读回来、画图用的数
+    snapshot_sha256 = models.CharField(max_length=64, blank=True, default="")
+    image_sha256 = models.JSONField(default=list)
+    progress = models.JSONField(default=dict)  # 哪几步做完了
+    execution_id = models.CharField(max_length=128, blank=True, default="")
+    approval_url = models.CharField(max_length=1000, blank=True, default="")
+    declared_by = models.CharField(max_length=320, blank=True, default="")  # 谁说“已经发起了”
+    approval_status = models.CharField(max_length=64, blank=True, default="")
+    approval_checked_at = models.DateTimeField(null=True, blank=True)
+    launch_started_at = models.DateTimeField(null=True, blank=True)  # 调用流程之前先记
+    launched_at = models.DateTimeField(null=True, blank=True)
+    reject_notified_at = models.DateTimeField(null=True, blank=True)
+    purchase_notice_delivery_id = models.CharField(max_length=64, blank=True, default="")
+    error = models.CharField(max_length=500, blank=True, default="")
+    created_at = models.DateTimeField(default=timezone.now)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "replenishment_approvals"
+        constraints = [
+            models.UniqueConstraint(
+                fields=["submission_id", "sequence"], condition=~models.Q(status="voided"),
+                name="inv_approval_sequence_uq"),
+            models.CheckConstraint(
+                condition=models.Q(status__in=[
+                    "preparing", "waiting_click", "launching", "launched", "failed", "uncertain", "voided"]),
+                name="inv_approval_status_ck"),
+            models.CheckConstraint(condition=models.Q(mode__in=["click", "system"]), name="inv_approval_mode_ck"),
+        ]
+        indexes = [models.Index(fields=["status", "updated_at"], name="inv_approval_status_idx")]
+
+
+class ReplenishmentApprovalItem(models.Model):
+    """哪条计划在哪张审批里。一条计划同时只能在一张有效的审批里。"""
+
+    id = models.BigAutoField(primary_key=True)
+    approval_id = models.BigIntegerField(db_index=True)
+    plan_id = models.CharField(max_length=128, db_index=True)
+    position = models.PositiveSmallIntegerField()
+    record_id = models.CharField(max_length=128, blank=True, default="")
+    record_no = models.CharField(max_length=64, blank=True, default="")  # 备货编号
+    active = models.BooleanField(default=True)
+
+    class Meta:
+        db_table = "replenishment_approval_items"
+        constraints = [models.UniqueConstraint(
+            fields=["plan_id"], condition=models.Q(active=True), name="inv_approval_item_plan_uq")]
