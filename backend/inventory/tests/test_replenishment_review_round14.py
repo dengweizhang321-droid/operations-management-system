@@ -46,11 +46,12 @@ class CancelWhileWaitingTests(Case):
         main, second = self.records(approval)
         self.cancel(plans[1])
         submission = self.drive(submission)
-        self.assertEqual(submission.status, "stopped")
-        self.assertIn("回复“重新出图”按剩下的计划重做", submission.error)
+        self.assertEqual(submission.status, "uncertain")
+        self.assertIn("回复“已经发起了”或“没有发起”", submission.error)
         self.assertEqual(self.fake.cell(main, "approvalStatus"), HOLD)
+        self.assertFalse(self.said("rebuild")["followup"])
 
-        answered = self.said("rebuild")
+        answered = self.said("not_launched")
         self.assertEqual(answered["followup"]["step"], "rebuild")
         self.assertIn("1 条已经取消或完成", answered["text"])
         lines = "\n".join(self.preview(answered["followup"]))
@@ -79,7 +80,7 @@ class CancelWhileWaitingTests(Case):
         old_main, second, third = self.records(approval)
         self.cancel(plans[0])
         submission = self.drive(submission)
-        self.act(self.said("rebuild")["followup"])
+        self.act(self.said("not_launched")["followup"])
         submission = self.drive(submission)
         self.assertEqual(submission.status, "waiting_click", submission.error)
         (replacement,) = run.approvals_of(submission.id)
@@ -92,34 +93,41 @@ class CancelWhileWaitingTests(Case):
         submission = self.drive(submission)
         self.assertEqual((submission.status, len(self.group.sends)), ("completed", 1), submission.error)
 
-    def test_cancelling_everything_closes_the_submission(self):
+    def test_cancelling_everything_closes_the_submission_once_nothing_was_launched(self):
         submission, approval, plans = self.waiting("P1", "P2")
         main = self.records(approval)[0]
         self.cancel(*plans)
-        notices = self.tick()
+        (notice,) = self.tick()
+        submission.refresh_from_db()
+        self.assertEqual(submission.status, "uncertain")
+        self.assertNotIn("没有发起审批", notice["text"])
+        self.assertIn("这次备货收掉了", self.said("not_launched")["text"])
         submission.refresh_from_db()
         self.assertEqual(submission.status, "cancelled")
-        (notice,) = notices
-        self.assertIn("这次备货收掉了", notice["text"])
-        self.assertIn("没有发起审批", notice["text"])
         self.assertEqual(self.fake.cell(main, "approvalStatus"), HOLD)
         self.assertEqual(self.tick(), [])
         self.assertFalse(self.said("continue")["handled"])
         self.assertEqual(len(self.group.sends), 0)
         self.assertEqual(self.repeats("P1"), [])
 
-    def test_a_stopped_one_is_closed_too_and_continue_picks_the_other(self):
-        first, _approval, plans = self.waiting("P1")
-        second, other, _ = self.waiting("P2")
+    def test_answering_for_one_leaves_the_other_still_asked(self):
+        first, first_approval, plans = self.waiting("P1")
+        second, second_approval, _ = self.waiting("P2")
         self.clock += timedelta(minutes=31)
         second = self.drive(second)
         first = self.drive(first)
-        self.assertEqual((first.status, second.status), ("stopped", "stopped"))
+        self.assertEqual((first.status, second.status), ("uncertain", "uncertain"))
         self.cancel(*plans)
-        self.assertEqual(self.said("continue")["handled"], True)
+        listed = self.said("not_launched")
+        self.assertFalse(listed["followup"])
+        self.assertIn("有 2 张要确认", listed["text"])
+        self.said("not_launched", run.main_no(first_approval))
         first.refresh_from_db()
         second.refresh_from_db()
-        self.assertEqual((first.status, second.status), ("cancelled", "running"))
+        self.assertEqual((first.status, second.status), ("cancelled", "uncertain"))
+        self.said("not_launched")
+        second.refresh_from_db()
+        self.assertEqual(second.status, "running")
 
     def test_after_launch_a_cancelled_plan_no_longer_offers_to_change_it_back(self):
         submission, approval, plans = self.waiting("P1", "P2")
@@ -141,8 +149,8 @@ class RepeatWordingTests(Case):
         self.clock += timedelta(minutes=31)
         self.drive(submission)
         (line,) = self.repeats("P1")
-        self.assertIn("还没发起审批", line)
-        self.assertIn("继续", line)
+        self.assertIn("没看到审批链接", line)
+        self.assertIn("已经发起了", line)
 
     def test_a_rejected_one_points_to_resubmit_not_to_ordering_again(self):
         for status, word, code in (("已撤销", "已撤销", "P1"), ("审批拒绝", "被驳回", "P2")):
@@ -344,6 +352,9 @@ class RejectedBeforeGroupTests(TwoApprovalCase):
         self.tick(31)
         self.click(second)
         submission.refresh_from_db()
+        if submission.status == "uncertain":
+            self.tick()  # 链接回来了，自动接着做
+            submission.refresh_from_db()
         if submission.status == "stopped":
             run.resume(submission.id, ACTOR)
         submission = self.drive(submission)
@@ -403,9 +414,7 @@ class SuggestionTests(Case):
         self.clock += timedelta(minutes=31)
         self.drive(submission)
         self.tick()
-        self.said("continue")
-        (again,) = self.tick(1)
-        self.assertIn("备货3021", again["text"])
+        self.assertIn("备货3021 那一行", self.said("not_launched")["text"])
 
     def test_running_the_same_code_twice_at_once_creates_nothing_extra(self):
         payload = {
@@ -435,9 +444,8 @@ class SuggestionTests(Case):
     def test_two_stopped_ones_are_listed_and_named(self):
         first, first_approval, _ = self.waiting("P1")
         second, second_approval, _ = self.waiting("P2")
-        self.clock += timedelta(minutes=31)
-        self.drive(first)
-        self.drive(second)
+        run._save(first, status="stopped", error=f"{run.main_no(first_approval)} 的钉钉请求超时")
+        run._save(second, status="stopped", error=f"{run.main_no(second_approval)} 的钉钉请求超时")
         numbers = run.main_no(first_approval), run.main_no(second_approval)
         answered = self.said("continue")
         for number in numbers:

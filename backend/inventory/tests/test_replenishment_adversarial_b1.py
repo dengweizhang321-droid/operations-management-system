@@ -73,8 +73,8 @@ class TwoFactoriesTests(Case):
         submission, first, second = self.two()
         self.fake.set_cell(first, "plannedQuantity", 10)
         self.fake.click(first)
-        submission = self.drive(submission)  # 第二家还没点
-        self.assertEqual(submission.status, "stopped", submission.error)
+        submission = self.drive(submission)  # 第二家还没点，它那张接着问发起了没有
+        self.assertEqual(submission.status, "uncertain", submission.error)
         self.assertIn("审批单上是 10 件，和这次备货的 3 件不同", submission.error)
         self.assertIn("重新提交 备货3021", submission.error)
 

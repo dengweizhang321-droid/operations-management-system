@@ -11,6 +11,7 @@ from django.utils import timezone
 from ai_assistant.policy import canonical
 from ai_assistant.system_actions import _signed_internal_headers
 from sales.auth import Principal
+from inventory import replenishment_reply as reply
 from inventory import replenishment_run as run
 from inventory import replenishment_table as table_module
 from inventory.errors import InventoryApiError
@@ -87,6 +88,14 @@ class RunCase(TestCase):
 
     def flow_calls(self):
         return [args for args in self.fake.commands if args[1:3] == ["workflow", "run"]]
+
+    def redraw(self, submission):
+        """等点按钮时数变了：先回“没有发起”，再确认重新出图。"""
+        submission = self.drive(submission)
+        self.assertEqual(submission.status, "uncertain", submission.error)
+        followup = reply.reply("not_launched", ACTOR, engine=self.engine())["followup"]
+        self.assertEqual(followup["step"], "rebuild")
+        reply.followup_run(followup["step"], followup["approvalId"], ACTOR, engine=self.engine())
 
     def records(self, approval):
         items = ReplenishmentApprovalItem.objects.filter(approval_id=approval.id).order_by("position")
@@ -167,9 +176,11 @@ class ClickTests(RunCase):
         submission = self.drive(self.submit(self.plans("P1", "P2")))
         self.clock += timedelta(minutes=31)
         submission = self.drive(submission)
-        self.assertEqual(submission.status, "stopped")
-        self.assertIn("备货3021 还没发起审批", submission.error)
-        run.resume(submission.id, ACTOR)
+        self.assertEqual(submission.status, "uncertain")
+        self.assertIn("备货3021 没看到审批链接", submission.error)
+        with self.assertRaisesMessage(InventoryApiError, "要先核对"):
+            run.resume(submission.id, ACTOR)
+        reply.reply("not_launched", ACTOR, engine=self.engine())
         submission = self.drive(submission)
         self.assertEqual(submission.status, "waiting_click")
         self.fake.click(self.main_record(self.approvals(submission)[0]))
@@ -230,8 +241,9 @@ class FailureTests(RunCase):
             engine.step(submission.id)
         self.fake.set_cell(self.records(self.approvals(submission)[0])[1], "plannedQuantity", 99)
         submission = self.drive(submission)
-        self.assertEqual(submission.status, "stopped")
-        self.assertIn("图已不对，没有发起审批", submission.error)
+        self.assertEqual(submission.status, "uncertain")  # 主行已经写了“待发起”，先问点了没有
+        self.assertIn("图已不对", submission.error)
+        self.assertIn("P2 的数改回 3", submission.error)
         self.assertEqual(self.group.sends, [])
 
     def test_a_row_someone_already_launched_is_not_overwritten(self):
@@ -277,7 +289,7 @@ class FailureTests(RunCase):
         main = self.main_record(self.approvals(submission)[0])
         self.fake.set_cell(main, "approvalStatus", "别人写的")
         submission = self.drive(submission)
-        self.assertEqual(submission.status, "stopped")
+        self.assertEqual(submission.status, "uncertain")
         self.assertIn("别人写的", submission.error)
 
     def test_followers_that_cannot_be_marked_do_not_hold_up_the_group(self):
@@ -347,7 +359,7 @@ class RebuildTests(RunCase):
         main = self.main_record(old)
         first_file = self.fake.cell(main, "attachments")[0]["fileToken"]
         ReplenishmentPlanItem.objects.filter(id=plans[1].id).update(planned_quantity=9)
-        run.rebuild(old.id, ACTOR, engine=self.engine())
+        self.redraw(submission)
         submission = self.drive(submission)
         old.refresh_from_db()
         (new,) = run.approvals_of(submission.id)
@@ -529,13 +541,12 @@ class TickTests(RunCase):
         self.clock += timedelta(minutes=31)
         (notice,) = self.tick()["notices"]
         self.assertEqual((notice["submissionId"], notice["kind"], notice["confirmedBy"]),
-                         (submission.id, "stopped", ACTOR))
-        self.assertIn("备货3021 还没发起审批", notice["text"])
+                         (submission.id, "uncertain", ACTOR))
+        self.assertIn("备货3021 没看到审批链接", notice["text"])
         self.assertEqual(self.tick()["notices"], [notice])  # 没确认收到就一直在
         run.acknowledge(submission.id, notice["seq"])
         self.assertEqual(self.tick()["notices"], [])
-        run.resume(submission.id, ACTOR)
-        self.fake.click(self.main_record(self.approvals(submission)[0]))
+        self.fake.click(self.main_record(self.approvals(submission)[0]))  # 链接回来了，自动往下做
         (done,) = self.tick()["notices"]
         self.assertEqual((done["kind"], done["seq"]), ("completed", notice["seq"] + 1))
         self.assertIn("备货3021 的审批已发起，群消息已发", done["text"])

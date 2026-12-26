@@ -4,6 +4,7 @@ from __future__ import annotations
 from datetime import timedelta
 from unittest.mock import patch
 
+from inventory import replenishment_reply as reply
 from inventory import replenishment_run as run
 from inventory.dingtalk_group_message import (
     APPROVED_GROUP_NAME, APPROVED_ROBOT_NAME, _deliver_preview, build_group_preview)
@@ -24,7 +25,11 @@ class Case(RunCase):
         return submission, approval
 
     def again(self, submission):
-        run.resume(submission.id, ACTOR)
+        submission.refresh_from_db()
+        if submission.status == "uncertain":  # 叫过人点的：先答“没有发起”
+            reply.reply("not_launched", ACTOR, engine=self.engine())
+        else:
+            run.resume(submission.id, ACTOR)
         return self.drive(submission)
 
     def change(self, record_id, quantity):
@@ -40,7 +45,7 @@ class WrongRowTests(Case):
         main, second, _third = self.records(approval)
         self.fake.click(second)
         submission = self.drive(submission)
-        self.assertEqual((submission.status, len(self.group.sends)), ("stopped", 0))
+        self.assertEqual((submission.status, len(self.group.sends)), ("uncertain", 0))
         self.assertIn("备货3022", submission.error)
         self.assertIn("可能点错了行", submission.error)
         self.assertEqual(self.fake.cell(main, "approvalStatus"), HOLD)
@@ -70,7 +75,7 @@ class WrongRowTests(Case):
         main, second = self.records(approval)
         self.fake.set_cell(second, "approvalStatus", "别人写的")
         submission = self.drive(submission)
-        self.assertEqual(submission.status, "stopped")
+        self.assertEqual(submission.status, "uncertain")
         self.assertEqual(self.fake.cell(main, "approvalStatus"), HOLD)
 
     def test_the_system_does_not_launch_over_a_clicked_row(self):
@@ -118,10 +123,9 @@ class ChangedDataTests(Case):
         main, second = self.records(approval)
         self.change(second, 999)
         submission = self.drive(submission)
-        self.assertEqual(submission.status, "stopped")
-        self.assertIn("重新出图", submission.error)
+        self.assertEqual(submission.status, "uncertain")
         self.assertEqual(self.fake.cell(main, "approvalStatus"), HOLD)
-        run.rebuild(approval.id, ACTOR, engine=self.engine())
+        self.redraw(submission)
         submission = self.drive(submission)
         self.assertEqual(submission.status, "waiting_click")
         self.assertTrue(self.fake.cell(main, "approvalStatus").startswith("待发起"))
@@ -154,7 +158,7 @@ class RebuildTwiceTests(Case):
         main = self.main_record(first)
         before = self.fake.cell(main, "attachments")
         ReplenishmentPlanItem.objects.filter(id=plans[1].id).update(planned_quantity=50)
-        run.rebuild(first.id, ACTOR, engine=self.engine())
+        self.redraw(submission)
         self.fake.fail("aitable record query")
         submission = self.drive(submission)
         ReplenishmentPlanItem.objects.filter(id=plans[1].id).update(planned_quantity=60)

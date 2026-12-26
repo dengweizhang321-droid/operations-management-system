@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from datetime import timedelta
 
+from inventory import replenishment_run as run
 from inventory import replenishment_reply as reply
 from inventory.errors import InventoryApiError
 from inventory.models import ReplenishmentPlanItem
@@ -42,8 +43,7 @@ class ContinueTests(ReplyCase):
         submission = self.drive(self.submit(self.plans("P1", "P2")))
         waiting = self.say("continue")
         self.assertIn("备货流程发起", waiting["text"])
-        self.clock += timedelta(minutes=31)
-        submission = self.drive(submission)
+        run._save(submission, status="stopped", error="钉钉请求超时")
         self.assertFalse(self.say("continue", "other@example.invalid")["handled"])
         answered = self.say("continue")
         self.assertIn("接着做", answered["text"])
@@ -122,9 +122,10 @@ class RebuildReplyTests(ReplyCase):
         submission = self.drive(self.submit(plans))
         self.clock += timedelta(minutes=31)
         submission = self.drive(submission)
-        self.assertFalse(self.say("rebuild")["followup"])  # 图和现在的数一致
+        self.assertFalse(self.say("rebuild")["followup"])  # 先要问清楚发起了没有
         ReplenishmentPlanItem.objects.filter(id=plans[1].id).update(planned_quantity=9)
-        answered = self.say("rebuild")
+        self.assertFalse(self.say("rebuild")["followup"])
+        answered = self.say("not_launched")
         self.assertEqual(answered["followup"]["step"], "rebuild")
         summary = self.preview(answered["followup"])
         self.assertIn("按现在的数量重新出图", summary)

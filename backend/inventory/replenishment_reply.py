@@ -5,7 +5,7 @@
 """
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 from django.utils import timezone
 
@@ -81,14 +81,23 @@ def reply(
         return _group_answered(word, number, actor_email, engine)
     if word not in {"declared", "not_launched"}:
         raise InventoryApiError("备货回话无效")
-    approval = next((
-        item for submission in ReplenishmentSubmission.objects.filter(
+    unsure = [
+        (submission, item) for submission in ReplenishmentSubmission.objects.filter(
             confirmed_by=actor_email, status="uncertain", updated_at__gte=timezone.now() - _RECENT,
         ).order_by("-updated_at")
-        for item in run.approvals_of(submission.id) if item.status == "uncertain"), None)
-    if not approval:
-        return dict(_IGNORED)
+        for item in run.approvals_of(submission.id) if item.status == "uncertain"
+        and (not number or run.main_no(item) == number)
+    ]
+    if not unsure:
+        return _answer(f"{number} 没有要确认发起的。") if number else dict(_IGNORED)
+    said = "已经发起了" if word == "declared" else "没有发起"
+    if not number and len(unsure) > 1:
+        listed = "、".join(run.main_no(item) for _submission, item in unsure)
+        return _answer(f"有 {len(unsure)} 张要确认：{listed}。回复“{said} {run.main_no(unsure[0][1])}”这样指明哪一张。")
+    submission, approval = unsure[0]
     number = run.main_no(approval)
+    if run.awaiting_answer(approval):
+        return (_said_launched if word == "declared" else _said_not_launched)(submission, approval, actor_email, engine)
     if word == "declared":
         if run.declare_launched(approval.id, actor_email, engine=engine) == "launched":
             return _answer(f"表里已经有{number} 的审批单了，我接着往下做，做完告诉你。")
@@ -96,6 +105,83 @@ def reply(
     if run.check_not_launched(approval.id, engine=engine) == "launched":
         return _answer(f"表里已经有{number} 的审批单了，没有重发，我接着往下做。")
     return _answer(f"我又读了一遍，{number} 这一行还没有审批链接。要重新发起，请看下面这份确认。", "relaunch", approval.id)
+
+
+def _changed_since(approval, engine: run.Engine) -> bool:
+    """出图之后计划或备货表变过没有。"""
+    try:
+        engine._verify(approval, run.items_of(approval))
+    except InventoryApiError as error:
+        if error.status != 409:
+            raise
+        return True
+    return False
+
+
+def _said_launched(submission, approval, actor_email: str, engine: run.Engine) -> dict[str, object]:
+    """本人点的那张：说发起了就接着等链接，不再叫人点。"""
+    number = run.main_no(approval)
+    if run.declare_launched(approval.id, actor_email, engine=engine) == "launched":
+        return _answer(f"表里已经有{number} 的审批单了，我接着往下做，做完告诉你。")
+    since = approval.progress.get("saidLaunched")
+    if since and engine.now() - datetime.fromisoformat(since) >= run.CLICK_WAIT:
+        return _answer("表里还是没有链接。还想接着等就不用管；要按“已发起”处理、只补发群消息，请看下面这份确认。",
+                       "declare_launched", approval.id)
+    if not since:
+        engine._progress(approval, saidLaunched=engine.now().isoformat())
+    text = f"好的，我接着等链接，回来了就自动往下做。{number} 不要再点按钮。"
+    if _changed_since(approval, engine):
+        text += "这期间计划或数量变过：请先在钉钉撤销那张审批，链接回来后我告诉你怎么重做。"
+    return _answer(text)
+
+
+def _said_not_launched(submission, approval, actor_email: str, engine: run.Engine) -> dict[str, object]:
+    """本人点的那张：说没发起，先再读一遍链接，仍没有才重做。"""
+    number = run.main_no(approval)
+    if run.check_not_launched(approval.id, engine=engine) == "launched":
+        return _answer(f"表里已经有{number} 的审批单了，没有重发，我接着往下做。")
+    items = run.items_of(approval)
+    plans = run._plans_of(items)
+    open_count = sum(plan.status == "confirmed" for plan in plans)
+    engine._set(approval, status="preparing", error="", progress={
+        key: value for key, value in approval.progress.items() if key not in {"askedClick", "saidLaunched"}})
+    others = [item for item in run.approvals_of(submission.id)
+              if item.id != approval.id and item.status == "uncertain"]
+    tail = f"另外还有 {_numbers(others)} 要确认。" if others else ""
+
+    def settle(status: str, error: str) -> None:
+        detail = {key: value for key, value in submission.detail.items() if key != "waitingSince"}
+        run._save(submission, status="uncertain" if others else status,
+                  error=others[0].error if others else error, detail=detail)
+
+    if not open_count:
+        run.void(approval.id)
+        settle("stopped", "")
+        closed = engine.retire(submission.id)
+        if closed:  # 这里就说了，不再另发一遍
+            submission.refresh_from_db()
+            run.acknowledge(submission.id, submission.detail["notice"]["seq"])
+        ending = "这次备货收掉了，群消息没发。" if closed else "这张不再做。"
+        return _answer(f"好的，{number} 没有发起。里面的计划都取消或完成了，{ending}{tail}")
+    if open_count < len(plans):
+        engine._hold(approval)
+        settle("stopped", f"{number} 里有计划取消或完成了。回复“重新出图”按剩下的计划重做")
+        return _answer(
+            f"{number} 里有 {len(plans) - open_count} 条已经取消或完成。"
+            f"要按剩下的 {open_count} 条重做，请看下面这份确认。{tail}", "rebuild", approval.id)
+    try:
+        engine._verify(approval, items)
+    except run.DataChanged as error:
+        engine._hold(approval)
+        if error.restore:
+            how = f"{error.restore}，再回复“继续”；要换数量，请取消后重新下指令"
+            settle("stopped", f"{number} 的备货表被改过。{how}")
+            return _answer(f"好的，{number} 没有发起。备货表被改过，{how}。{tail}")
+        settle("stopped", f"{number} 的数和图对不上了。回复“重新出图”按现在的数量重做")
+        return _answer(f"{number} 的数和图对不上了。要重新出图，请看下面这份确认。{tail}", "rebuild", approval.id)
+    engine._set(approval, status="waiting_click", progress={**approval.progress, "askedClick": True})
+    settle("running", "")
+    return _answer(f"好的，没有发起。请在备货表里点“备货流程发起”：{number} 那一行，点完会自动接着做。{tail}")
 
 
 def _continue(actor_email: str, engine: run.Engine, number: str = "") -> dict[str, object]:
@@ -192,10 +278,22 @@ def _names_of(submission) -> list[str]:
         f"{submission.created_at.astimezone(run.SHANGHAI):%H:%M}"]
 
 
+def _ask_first(submission, approval, engine: run.Engine) -> dict[str, object]:
+    """叫过人点、还没看到链接：先问清楚发起没有，再谈重新出图。"""
+    number = run.main_no(approval)
+    engine.ask_whether_launched(submission, f"{number} 要重新出图")
+    submission.refresh_from_db()
+    if submission.status != "uncertain":
+        return _answer(f"{number} 已经有审批单了，不能重新出图，我接着往下做。")
+    return _answer(submission.error)
+
+
 def _rebuild_asked(actor_email: str, engine: run.Engine) -> dict[str, object]:
     submission = _latest(actor_email, "stopped") or _latest(actor_email, "waiting_click")
     if submission is None:
-        return dict(_IGNORED)
+        unsure = _latest(actor_email, "uncertain")
+        asking = [item for item in run.approvals_of(unsure.id) if run.awaiting_answer(item)] if unsure else []
+        return _answer(f"先确认发起了没有。{run.question(_numbers(asking))}") if asking else dict(_IGNORED)
     found = False
     for approval in run.approvals_of(submission.id):
         if approval.status not in run.NOT_LAUNCHED:
@@ -205,6 +303,8 @@ def _rebuild_asked(actor_email: str, engine: run.Engine) -> dict[str, object]:
         open_count = sum(plan.status == "confirmed" for plan in plans)
         number = run.main_no(approval) or "这张审批"
         if open_count and open_count < len(plans):
+            if run.maybe_clicked(approval):
+                return _ask_first(submission, approval, engine)
             return _answer(
                 f"{number} 里有 {len(plans) - open_count} 条已经取消或完成。"
                 f"要按剩下的 {open_count} 条重做，请看下面这份确认。", "rebuild", approval.id)
@@ -216,6 +316,8 @@ def _rebuild_asked(actor_email: str, engine: run.Engine) -> dict[str, object]:
         except InventoryApiError as error:
             if error.status != 409:
                 raise
+            if run.maybe_clicked(approval):
+                return _ask_first(submission, approval, engine)
             return _answer(f"{number} 的数和图对不上了。要重新出图，请看下面这份确认。", "rebuild", approval.id)
     if not found:
         return dict(_IGNORED)
@@ -259,6 +361,8 @@ def followup_preview(step: str, approval_id: int, actor_email: str, *, engine: r
         ]}
     approval, items = _target(step, approval_id, actor_email)
     number = run.main_no(approval)
+    if step == "rebuild" and run.maybe_clicked(approval):
+        raise InventoryApiError(run.question(number), code="conflict", status=409)
     if items[0].record_id and engine.table.approval_state(items[0].record_id)[1]:
         hint = "回复“已经发起了”接着做" if approval.status == "uncertain" else "不能重新出图"
         raise InventoryApiError(f"{number} 这一行已经有审批单了，{hint}", code="conflict", status=409)
