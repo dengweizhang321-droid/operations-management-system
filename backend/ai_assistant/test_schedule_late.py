@@ -94,6 +94,20 @@ class LateSectionTests(SimpleTestCase):
                 self.assertIn(expected, content)
                 self.assertIn("\n来源：", content)
 
+    def test_alerts_just_over_the_line_lose_only_what_the_late_head_needs(self):
+        many = late(*[item(number, productName="很长的货品名" * 4) for number in range(1, 31)])
+        for count in range(60, 0, -1):
+            facts = base.MonitorContractTests.collect(self, *base.sample(count=count))
+            gap = monitor.MAX_CONTENT_LENGTH - 58 - len(monitor.render(facts, base.analysis(facts))) - 1
+            if "没列出" not in monitor.render(facts, base.analysis(facts)) and 0 < gap <= 500:
+                break
+        reply = base.analysis(facts, "注" * gap)
+        self.assertEqual(len(monitor.render(facts, reply)), monitor.MAX_CONTENT_LENGTH - 58)
+        content = monitor.with_late(monitor.render(facts, reply, monitor.late_room(many)), many)
+        self.assertLessEqual(len(content), monitor.MAX_CONTENT_LENGTH)
+        self.assertGreaterEqual(content.count("规格编码："), count - 2)  # 只差两个字，不能一下少列很多
+        self.assertIn("晚到计划：共 30 条没到齐", content)
+
     def test_reading_uses_the_signed_reader_and_failure_is_not_raised(self):
         principal = Principal("fixture@example.invalid", "Fixture", "analyst", None)
         with patch.object(monitor.system_actions, "_signed_get_json", return_value=late(item())) as read:

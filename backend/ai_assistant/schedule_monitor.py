@@ -377,8 +377,11 @@ def render(facts, reply, keep_free=0):
     sync = facts["data"]["sync"]
     footer = "来源：广东仓人工启用监控清单；库存 " + sync["inventoryAsOf"] + "；销售截至 " + sync["salesThrough"] + "；库龄 " + (sync["inventoryAgeAsOf"] or "未覆盖")
     content = "\n".join([*(text for text, _block, _rank in lines), footer])
-    if len(content) > MAX_CONTENT_LENGTH - min(keep_free, LATE_HEAD_ROOM):
-        content = _shorten(lines, footer, MAX_CONTENT_LENGTH - keep_free)
+    head_room = min(keep_free, LATE_HEAD_ROOM)
+    if len(content) > MAX_CONTENT_LENGTH - head_room:
+        # 预警本身放得下时只腾出晚到的段头，超过上限才给晚到多留。
+        room = head_room if len(content) <= MAX_CONTENT_LENGTH else keep_free
+        content = _shorten(lines, footer, MAX_CONTENT_LENGTH - room)
     return content
 
 
