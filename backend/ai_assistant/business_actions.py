@@ -47,7 +47,7 @@ _ALLOWED = {
     "update_plan_status": {"planId", "planIds", "status", "plannedQuantity"},
     "sync_plan_to_dingtalk": {"planId", "planIds"},
     "notify_replenishment_group": {"planIds", "targetGroupName", "robotName"},
-    "submit_replenishment": {"items", "acknowledgeStale", *_PLAN_COMMON},
+    "submit_replenishment": {"items", "acknowledgeStale", "allowRepeat", *_PLAN_COMMON},
     "replenishment_followup": {"step", "approvalId"},
     "update_guangdong_item": {"productCode", "leadDays", "bufferDays", "operatorName", "buyer", "risk", "riskReason"},
     "update_guangdong_supplier": {"supplier", "leadDays", "bufferDays"},

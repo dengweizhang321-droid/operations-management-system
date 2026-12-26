@@ -94,7 +94,7 @@ def submit_lines(payload: dict, principal, pins: dict | None) -> list[str]:
     confirmer = (pins or {}).get("confirmerUserId") or _bound_sender(principal)
     preview = _post(principal, {
         "action": "preview", "rows": rows, "acknowledgeStale": payload.get("acknowledgeStale") is True,
-        "confirmerUserId": confirmer,
+        "allowRepeat": payload.get("allowRepeat") is True, "confirmerUserId": confirmer,
     })
     clean = business_actions._clean
     if not preview.get("ok"):
@@ -126,6 +126,8 @@ def submit_lines(payload: dict, principal, pins: dict | None) -> list[str]:
         "注意：发群时审批还没通过。之后被驳回，群消息也收不回。",
         f"数量：{len(values)} 个货品，共 {total} 件",
     ]
+    if preview.get("repeats"):
+        lines.append("这次是明说要再备一次：" + "；".join(clean(str(item)) for item in preview["repeats"]))
     for approval in approvals:
         if len(approvals) > 1:
             lines.append(f"{clean(approval['supplier'])}：")
@@ -174,6 +176,7 @@ def execute(payload: dict, principal, *, request_id: str | None, pins: dict | No
     result = _post(principal, {
         "action": "submit", "rows": system_actions.batch_plan_rows(payload),
         "acknowledgeStale": payload.get("acknowledgeStale") is True,
+        "allowRepeat": payload.get("allowRepeat") is True,
         "confirmerUserId": approved["confirmerUserId"], "confirmerName": "",
         "sourceKey": request_id, "contentSha256": approved["contentSha256"],
     }, timeout=150, request_id=system_actions._sub_request_id(request_id, "inv-submit"))

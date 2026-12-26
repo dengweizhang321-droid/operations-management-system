@@ -27,7 +27,7 @@ class FakeWriter:
 
     def __init__(self):
         self.calls, self.submitted, self.followups, self.acked = [], {}, [], []
-        self.problems, self.notices = [], []
+        self.problems, self.notices, self.repeats = [], [], []
         self.answer = {"handled": False, "text": "", "followup": None}
         self.lose_submit = False
 
@@ -42,8 +42,10 @@ class FakeWriter:
                      "supplier": "供应商甲", "warehouse": row["warehouse"],
                      "plannedQuantity": row["plannedQuantity"]} for row in payload["rows"]]
             total = sum(row["plannedQuantity"] for row in rows)
+            repeats = self.repeats if payload.get("allowRepeat") else []
             return {
                 "ok": not self.problems, "problems": self.problems, "contentSha256": "a" * 64,
+                "repeats": repeats,
                 "totalQuantity": total, "rows": rows,
                 "approvals": [{
                     "buyer": "张采购", "operator": "李运营", "warehouse": "广东仓", "supplier": "供应商甲",
@@ -114,6 +116,21 @@ class SummaryTests(SubmitCase):
                 self.assertIn(expected, summary.replace("＠", "@"))
         self.assertNotIn("直接回复「确认」", summary)
         self.assertEqual((self.writer.of("submit"), self.statuses()), ([], ["draft"]))
+
+    def test_asking_for_the_same_goods_again_is_said_in_the_summary_and_carried_to_the_submit(self):
+        self.writer.repeats = ["A（广东仓）：12-26 已随 备货3021 提交 38 件"]
+        summary = self.order((ORDER[0], {**ORDER[1], "allowRepeat": True}))
+        self.assertIn("这次是明说要再备一次：", summary)
+        self.assertIn("已随 备货3021 提交 38 件", summary)
+        self.confirm()
+        self.assertEqual([call["allowRepeat"] for call in self.writer.of("preview")[-1:]
+                          + self.writer.of("submit")], [True, True])
+
+    def test_without_being_asked_the_flag_is_off(self):
+        self.ordered()
+        self.confirm()
+        self.assertEqual([self.writer.of("preview")[0]["allowRepeat"],
+                          self.writer.of("submit")[0]["allowRepeat"]], [False, False])
 
     def test_a_bare_word_never_submits(self):
         self.ordered()

@@ -72,7 +72,8 @@ def content_digest(action_kind: str, payload: dict[str, Any]) -> str:
     if isinstance(basis, dict) and isinstance(basis.get("request"), dict):
         payload = {key: value for key, value in basis["request"].items() if value is not None}
     content = {key: value for key, value in payload.items()
-               if key not in {"sourceConversationId", "acknowledgeStale", "skipFreshnessCheck", "title", "summary"}}
+               if key not in {"sourceConversationId", "acknowledgeStale", "allowRepeat", "skipFreshnessCheck",
+                              "title", "summary"}}
     if content.get("subAction") in _PLAN_CREATIONS:
         content.pop("notes", None)
         if isinstance(content.get("items"), list):

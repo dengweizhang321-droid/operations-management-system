@@ -40,6 +40,7 @@ export const executeInventoryPlanInputSchema = {
     status: { type: "string", enum: ["draft", "confirmed", "completed", "cancelled"], description: "备货计划状态：新建支持 draft/confirmed，流转支持 draft/confirmed/completed/cancelled。" },
     requiresInspection: { type: "boolean", description: "是否需要验货。" },
     acknowledgeStale: { type: "boolean", description: "库存快照过期时默认停下。只有用户看到过期说明后明确要求按过期库存继续建单，才设为 true；不得自行设置或因报错自动带上重试。设为 true 时即使全程自动授权也只生成确认卡，由用户点击确认。" },
+    allowRepeat: { type: "boolean", description: "只用于 submit_replenishment。同一仓库的同一货品还没走完或 7 天内提交过时系统会停下并说明；只有用户明确说要再备一次才设为 true，不得自行设置或因报错自动带上重试。" },
     notes: { type: "string", maxLength: 1000, description: "备注说明。" },
     items: {
       type: "array",
