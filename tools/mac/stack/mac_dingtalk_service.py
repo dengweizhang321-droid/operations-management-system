@@ -122,6 +122,8 @@ def build_django_env(process_role: str) -> dict[str, str]:
         "PYTHONUTF8": "1",
         "DJANGO_SETTINGS_MODULE": "teruisi_backend.settings",
         "TERUISI_MAC_RUNTIME": str(RUNTIME_DIR),
+        # The receiver reads the needs-human alert records kept there.
+        "TERUISI_MAC_SUPPORT_DIR": str(LAYOUT.support_dir),
         "TERUISI_DJANGO_ENVIRONMENT": "production",
         "TERUISI_DINGTALK_ALLOWED_GROUPS": LAYOUT.approved_groups(process_role),
         "DJANGO_DEBUG": "false",
