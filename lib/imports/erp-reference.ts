@@ -77,7 +77,7 @@ const PRODUCT_ALIASES = {
   specification: ["规格", "规格名称", "规格型号", "商品规格", "货品规格"],
   barcode: ["条码", "商品条码", "货品条码", "国际条码"],
   category: ["分类", "货品分类", "商品分类", "末级分类", "类目"],
-  supplier: ["供应商", "供应商名称", "默认供应商", "首选供应商"],
+  supplier: ["供应商", "供应商名称", "默认供应商", "首选供应商", "货品默认供应商"],
   productStatus: ["状态", "货品状态", "商品状态", "启用状态"],
 } as const satisfies AliasMap;
 
