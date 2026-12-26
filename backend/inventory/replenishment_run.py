@@ -174,6 +174,26 @@ def _earlier_submissions(rows: list[dict], source_key: str) -> list[tuple]:
     return found
 
 
+def _unfinished_plans(row: dict, rows: list[dict]):
+    """同仓库同货品还没完成的确认计划，不管从哪里建的；这次自己的不算。只读，旧计划一个字段都不动。"""
+    return ReplenishmentPlanItem.objects.filter(
+        warehouse=str(row.get("warehouse") or ""), product_code=str(row.get("productCode") or ""),
+        status="confirmed",
+    ).exclude(id__in=[str(each.get("id") or "") for each in rows])
+
+
+def reminders(rows: list[dict], source_key: str = "") -> list[str]:
+    """超过 7 天还没完成的计划只在摘要里提一行，不拦。"""
+    since = timezone.now() - REPEAT_WINDOW
+    listed = [plan.id for _code, _warehouse, plan, *_ in _earlier_submissions(rows, source_key)]
+    found = []
+    for row in rows:
+        older = _unfinished_plans(row, rows).filter(created_at__lt=since).exclude(id__in=listed)
+        if quantity := sum(plan.planned_quantity for plan in older):
+            found.append(f"{row.get('productCode')}（{row.get('warehouse')}）：另有未完成的计划 {quantity} 件")
+    return found
+
+
 def _how_to_go_on(submission) -> str:
     if submission.status == "waiting_click":
         return "在等你在备货表点“备货流程发起”，点完会自动接着做"
@@ -212,6 +232,16 @@ def _repeats(
         else:
             sent = f"已随 {number} 提交 {quantity} 件" if number else f"已经提交了 {quantity} 件"
             found.append((f"{head}{sent}，还没走完。{_how_to_go_on(submission)}", False))
+    # 没经过这里提交的计划（网页或钉钉老办法建的）一样算备过了。
+    since = timezone.now() - REPEAT_WINDOW
+    submitted = ReplenishmentApprovalItem.objects.filter(active=True).values("plan_id")
+    for row in rows:
+        plans = list(_unfinished_plans(row, rows).filter(created_at__gte=since).exclude(id__in=submitted))
+        if plans:
+            when = max(plan.created_at for plan in plans).astimezone(SHANGHAI).strftime("%m-%d")
+            quantity = sum(plan.planned_quantity for plan in plans)
+            found.append((
+                f"{row.get('productCode')}（{row.get('warehouse')}）：{when} 已有确认的计划 {quantity} 件", False))
     return found
 
 
@@ -244,6 +274,7 @@ def examine(
         "ok": not problems,
         "problems": problems,
         "repeats": repeats,
+        "reminders": [] if problems else reminders(rows, source_key),
         "contentSha256": digest,
         "totalQuantity": sum(int(row["plannedQuantity"]) for row in rows),
         "rows": [

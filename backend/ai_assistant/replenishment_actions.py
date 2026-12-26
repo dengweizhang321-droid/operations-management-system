@@ -135,8 +135,10 @@ def submit_lines(payload: dict, principal, pins: dict | None) -> list[str]:
         f"数量：{len(values)} 个货品，共 {total} 件",
     ]
     if preview.get("repeats"):
-        lines.append("⚠️ 这些货品已经提交过，确认后会再备一次，两次的数量加在一起："
+        lines.append("⚠️ 这些货品已经备过（提交过审批或已有确认的计划），确认后会再备一次，数量加在一起："
                      + "；".join(clean(str(item)) for item in preview["repeats"]))
+    if preview.get("reminders"):
+        lines.append("提醒：" + "；".join(clean(str(item)) for item in preview["reminders"]))
     for approval in approvals:
         if len(approvals) > 1:
             lines.append(f"{clean(approval['supplier'])}：")

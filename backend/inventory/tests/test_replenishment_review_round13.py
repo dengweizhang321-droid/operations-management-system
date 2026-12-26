@@ -10,7 +10,7 @@ from inventory.dingtalk_group_message import (
     APPROVED_GROUP_NAME, APPROVED_ROBOT_NAME, _deliver_preview, build_group_preview)
 from inventory.dingtalk_sync import sync_replenishment_plan
 from inventory.errors import InventoryApiError
-from inventory.models import ReplenishmentPlanItem, ReplenishmentSubmission
+from inventory.models import ReplenishmentApprovalItem, ReplenishmentPlanItem, ReplenishmentSubmission
 from inventory.tests.test_replenishment_run import ACTOR, ME, RunCase
 
 
@@ -214,6 +214,10 @@ class SameAgainTests(Case):
             self.submit(self.plans("P1"))
         ReplenishmentSubmission.objects.filter(id=submission.id).update(
             created_at=submission.created_at - timedelta(days=8))
+        # 上面那次被拒的下单在真流程里不会留下计划；发过审批的那条随它一起变旧。
+        sent = ReplenishmentApprovalItem.objects.values("plan_id")
+        ReplenishmentPlanItem.objects.exclude(id__in=sent).delete()
+        ReplenishmentPlanItem.objects.update(created_at=submission.created_at - timedelta(days=8))
         self.submit(self.plans("P1"))
 
     def test_cancelled_goods_do_not_count(self):

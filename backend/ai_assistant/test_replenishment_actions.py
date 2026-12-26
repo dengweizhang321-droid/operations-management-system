@@ -173,7 +173,7 @@ class FakeWriter:
             problems = self.problems or ([] if payload.get("allowRepeat") else repeats)
             return {
                 "ok": not problems, "problems": problems, "contentSha256": "a" * 64,
-                "repeats": repeats,
+                "repeats": repeats, "reminders": getattr(self, "reminders", []),
                 "totalQuantity": total, "rows": rows,
                 "approvals": [{
                     "buyer": "张采购", "operator": "李运营", "warehouse": "广东仓", "supplier": "供应商甲",
@@ -253,11 +253,16 @@ class SummaryTests(SubmitCase):
     def test_asking_for_the_same_goods_again_is_said_in_the_summary_and_carried_to_the_submit(self):
         self.writer.repeats = ["A（广东仓）：12-26 已随 备货3021 提交 38 件"]
         summary = self.again("A 38 件、B 21 件，再备一次")
-        self.assertIn("⚠️ 这些货品已经提交过，确认后会再备一次，两次的数量加在一起", summary)
+        self.assertIn("⚠️ 这些货品已经备过（提交过审批或已有确认的计划），确认后会再备一次，数量加在一起", summary)
         self.assertIn("已随 备货3021 提交 38 件", summary)
         self.confirm()
         self.assertEqual([call["allowRepeat"] for call in self.writer.of("preview")[-1:]
                           + self.writer.of("submit")], [True, True])
+
+    def test_an_older_unfinished_plan_is_mentioned_without_blocking(self):
+        self.writer.reminders = ["A（广东仓）：另有未完成的计划 40 件"]
+        self.assertIn("提醒：A（广东仓）：另有未完成的计划 40 件", self.order(ORDER, words="A 38 件、B 21 件"))
+        self.assertEqual(self.statuses(), ["draft"])
 
     def test_the_flag_the_model_adds_by_itself_is_not_taken(self):
         self.writer.repeats = ["A（广东仓）：12-26 已随 备货3021 提交 38 件"]
