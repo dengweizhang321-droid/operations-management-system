@@ -176,6 +176,41 @@ def _dispatch(command: str, params: dict[str, Any], *, actor_email: str, confirm
         raise (failure if refused else mark_unknown(failure)) from err
 
 
+def refusal_in(answer: Any) -> str | None:
+    """DingTalk's own words when its answer says it did not happen, else None. dws may still exit 0."""
+    if not isinstance(answer, dict):
+        return None
+    # "upload" is where the bridge puts what dws answered for an archived file.
+    for node in (answer, answer.get("result"), answer.get("data"), answer.get("upload")):
+        if not isinstance(node, dict):
+            continue
+        code = node.get("errcode")
+        if node.get("success") in (False, "false") or node.get("ok") is False or (code not in (None, "") and str(code) != "0"):
+            error = node.get("error")
+            words = (node.get("errorMsg") or node.get("errmsg") or node.get("message")
+                     or (error.get("message") if isinstance(error, dict) else error) or "")
+            return " ".join(str(words).split())[:100]
+    return None
+
+
+def unreadable(answer: Any) -> bool:
+    """Nothing printed, or output that was not JSON: it says neither yes nor no."""
+    if isinstance(answer, dict) and "upload" in answer:
+        answer = answer["upload"]
+    return answer is None or (isinstance(answer, dict) and set(answer) == {"rawOutput"})
+
+
+def check_write_answer(response: Any) -> None:
+    """A write counts as done only when what DingTalk answered does not say otherwise."""
+    if not isinstance(response, dict) or "result" not in response:
+        return
+    words = refusal_in(response["result"])
+    if words is not None:
+        raise AiError(f"钉钉返回没有成功{'：' + words if words else ''}", "dws_write_rejected", 409)
+    if unreadable(response["result"]):
+        raise mark_unknown(AiError("钉钉返回的内容看不懂，不知道有没有成功", "dws_write_unreadable", 502))
+
+
 def call_readonly(command: str, params: dict[str, Any], principal) -> dict[str, Any]:
     require_l1_admin(principal)
     if command not in READONLY_COMMANDS:

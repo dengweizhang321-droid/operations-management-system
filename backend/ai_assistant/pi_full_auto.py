@@ -277,6 +277,7 @@ def run_command(name: str, args: dict[str, Any], operation: PiOperation, princip
                 403,
             )
         dws_bridge.require_l1_admin(principal)
+        action_drafts.refuse_ignored(action_kind, raw_payload, title)
         clean_payload = action_drafts._validate_kind_payload(action_kind, raw_payload)
     except AiError as err:
         err.pre_dispatch = True

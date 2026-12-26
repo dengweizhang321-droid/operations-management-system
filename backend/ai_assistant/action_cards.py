@@ -36,6 +36,20 @@ def _addresses(value: str) -> str:
     return value.strip() if _ADDRESSES.fullmatch(value.strip()) else _clean(value)
 
 
+def _level(node: Any, *keys: str) -> dict:
+    """The shallowest object holding any of these keys: the thing asked for, not what hangs under it."""
+    queue = [node]
+    while queue:
+        current = queue.pop(0)
+        if isinstance(current, dict):
+            if any(key in current for key in keys):
+                return current
+            queue.extend(current.values())
+        elif isinstance(current, list):
+            queue.extend(current)
+    return {}
+
+
 def _find(node: Any, *keys: str) -> Any:
     """The first non-empty value under any of these keys, shallowest first."""
     queue = [node]
@@ -56,6 +70,12 @@ def _read(command: str, params: dict[str, Any], principal, what: str) -> Any:
         result = dws_bridge.call_readonly(command, params, principal).get("result")
     except AiError as error:
         raise AiError(f"读不到{what}，没有生成草稿：{error}", "card_source_unavailable", 409) from error
+    refused = dws_bridge.refusal_in(result)
+    if refused is not None:
+        raise AiError(f"读不到{what}，没有生成草稿：钉钉返回没有成功{'：' + refused if refused else ''}",
+                      "card_source_unavailable", 409)
+    if dws_bridge.unreadable(result):
+        raise AiError(f"读不到{what}，没有生成草稿：钉钉返回的内容看不懂。", "card_source_unavailable", 409)
     body = result.get("result", result.get("data", result)) if isinstance(result, dict) else result
     if not body:
         raise AiError(f"钉钉里查不到{what}，没有生成草稿。请先核对 ID。", "card_source_unavailable", 409)
@@ -81,6 +101,10 @@ def _mail(payload: dict[str, Any], principal) -> tuple[str, list[str]]:
     ]
 
 
+# Approval instances and their tasks that take no further decision.
+_OVER = frozenset({"COMPLETED", "TERMINATED", "CANCELED", "CANCELLED", "FINISHED"})
+
+
 def _approval(action_kind: str, payload: dict[str, Any], principal) -> tuple[str, list[str]]:
     verb = "同意" if action_kind == "dingtalk_oa_approve_draft" else "拒绝"
     found = _read("oa.detail", {"instanceId": payload["instanceId"]}, principal, "这张审批单")
@@ -104,7 +128,24 @@ def _approval(action_kind: str, payload: dict[str, Any], principal) -> tuple[str
         lines.append(f"钉钉返回的内容：{_clean(canonical(found))[:1500]}")
     lines += [f"审批实例 ID：{_clean(payload['instanceId'])}", f"任务 ID：{_clean(payload['taskId'])}",
               f"审批意见：{_clean(payload.get('remark') or '') or '（空）'}"]
-    return f"{verb}审批：{_clean(str(name or payload['instanceId']))}", lines
+    instance = _level(found, "formComponentValues", "formValueVOS", "formValues", "tasks")
+    state = str(instance.get("status") or "").upper()
+    warnings = []
+    if state:
+        lines.append(f"当前状态：{_clean(state)}")
+    if state in _OVER:
+        warnings.append(f"⚠️ 这张审批单现在的状态是 {_clean(state)}，可能已经处理完了。")
+    listed = instance.get("tasks")
+    tasks = {str(item.get("taskId") or item.get("id") or ""): item
+             for item in (listed if isinstance(listed, list) else []) if isinstance(item, dict)}
+    tasks.pop("", None)
+    if tasks:
+        task = tasks.get(payload["taskId"])
+        if task is None:
+            warnings.append("⚠️ 任务 ID 不在这张审批单里，请先核对。")
+        elif str(task.get("status") or "").upper() in _OVER:
+            warnings.append(f"⚠️ 这个任务现在的状态是 {_clean(str(task['status']).upper())}，可能已经处理过了。")
+    return f"{verb}审批：{_clean(str(name or payload['instanceId']))}", warnings + lines
 
 
 def _bot(payload: dict[str, Any], principal) -> tuple[str, list[str]]:
@@ -137,7 +178,9 @@ def _bot(payload: dict[str, Any], principal) -> tuple[str, list[str]]:
 def _event(payload: dict[str, Any], principal) -> tuple[str, list[str]]:
     """Name (or the raw answer when it has none) and lines describing the event as it is now."""
     found = _read("calendar.get", {"eventId": payload["eventId"]}, principal, "这个日程")
-    name = _find(found, "summary", "title")
+    # Only the event's own name: an attendee also has a "title", their job.
+    event = _level(found, "start", "startTime", "eventId")
+    name = event.get("summary") or event.get("title")
     if not name:
         return "", [f"钉钉返回的内容：{_clean(canonical(found))[:1500]}"]
     people = _find(found, "attendees", "participants")

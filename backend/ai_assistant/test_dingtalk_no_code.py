@@ -1,6 +1,8 @@
 """A draft whose code no DingTalk message carried can only be confirmed on the web page."""
 from unittest.mock import patch
 
+from django.utils import timezone
+
 from . import action_drafts, dingtalk_schedules as schedules
 from .project_models import AiConfirmedActionDraft
 from .test_dingtalk_quick_confirm import TODO, QuickConfirmCase
@@ -139,3 +141,14 @@ class LongReplyTests(QuickConfirmCase):
         reply = self.order(("dingtalk_todo_draft", {"title": "看 [这里](http://example.invalid/x) <b>"}))
         self.assertNotIn("http://", reply)
         self.assertNotIn("<b>", reply)
+
+
+class UncertainNonStockTests(QuickConfirmCase):
+    def test_only_an_action_that_can_be_looked_up_offers_to_look_it_up(self):
+        with patch.object(action_drafts, "_generate_confirm_code", return_value="ABCD"):
+            self.order(TODO)
+        AiConfirmedActionDraft.objects.update(
+            status="failed", confirmed_at=timezone.now(), receipt_json='{"outcome":"unknown"}')
+        reply = self.say("确认")
+        self.assertIn("结果还不确定", reply)
+        self.assertNotIn("查询结果", reply)

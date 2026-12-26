@@ -210,7 +210,9 @@ def closed_note(word: str, session, owner_email: str) -> str:
     if state == "handled" and action_outcomes.stored_outcome(row) == "unknown":
         # It may well have run: never called a failure, or it gets ordered twice.
         prefix = "@志高助手 " if group else ""
-        lookup = f"回复「{prefix}确认 {row.confirm_code}」可以查询结果。" if row.confirm_code else ""
+        # Only an action whose writer keeps receipts can be looked up.
+        lookup = (f"回复「{prefix}确认 {row.confirm_code}」可以查询结果。"
+                  if row.confirm_code and action_outcomes.receipt_ids(row) else "")
         return f"⚠️ 上一条「{row.title}」的结果还不确定，请先核对，不要重做；{lookup}".rstrip("；")
     if state == "handled":
         missed = action_outcomes.row_shortfall(row)

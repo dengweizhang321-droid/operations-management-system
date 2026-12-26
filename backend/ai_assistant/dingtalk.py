@@ -592,10 +592,17 @@ def _withhold_unshown_codes(owner_email: str, session, since_dt, draft_ids, show
     rows = AiConfirmedActionDraft.objects.filter(
         owner_email=owner_email.lower(), status="draft", source_channel="dingtalk", created_at__gte=since_dt,
     )
+
+    def of_this_answer(row) -> bool:
+        if business_actions.bound_to(row, session.external_conversation_id):
+            return True
+        if draft_ids is not None:
+            return row.id in draft_ids
+        # Without the list, never reach into a business draft another chat asked for meanwhile.
+        return row.action_kind not in business_actions.BUSINESS_KINDS
+
     action_drafts.withhold_codes(
-        row.id for row in rows
-        if (draft_ids is None or row.id in draft_ids or business_actions.bound_to(row, session.external_conversation_id))
-        and f"确认 {row.confirm_code}" not in shown)
+        row.id for row in rows if of_this_answer(row) and f"确认 {row.confirm_code}" not in shown)
 
 
 def _deliver_queued_attachments(session, deliveries_json: str, principal, media_sender) -> None:

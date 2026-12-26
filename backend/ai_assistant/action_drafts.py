@@ -212,6 +212,21 @@ def draft_record(row: AiConfirmedActionDraft) -> dict[str, Any]:
     }
 
 
+def refuse_ignored(action_kind: str, payload: Any, title: str) -> None:
+    """An argument the write does not take is refused, not accepted and then dropped."""
+    if not isinstance(payload, dict):
+        return
+    if action_kind == "dingtalk_calendar_reschedule_draft":
+        # The tools copy the draft's own title into the payload; anything else there is a new name.
+        name = str(payload.get("title") or "").strip()
+        if name and name != str(title).strip():
+            raise AiError("改期日程只能改时间，不支持改名称。要改名称请到钉钉日历里改；只改时间请去掉 payload 里的 title。",
+                          "invalid_request", 400)
+    if action_kind == "dingtalk_aitable_upsert_draft" and payload.get("keyField"):
+        raise AiError("AI 表格写入不支持 keyField（按某一列匹配已有记录）。去掉它再试，记录按 records 原样写入。",
+                      "invalid_request", 400)
+
+
 def _validate_kind_payload(action_kind: str, payload: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(payload, dict):
         raise AiError("草稿载荷必须为对象", "invalid_request", 400)
@@ -256,14 +271,12 @@ def _validate_kind_payload(action_kind: str, payload: dict[str, Any]) -> dict[st
                 out[k] = text(str(payload[k]), k, limit, empty=True)
         return out
     if action_kind == "dingtalk_calendar_reschedule_draft":
-        out = {
+        # Only the time changes: see refuse_ignored for a new name.
+        return {
             "eventId": text(str(payload.get("eventId") or ""), "eventId", 200),
             "start": text(str(payload.get("start") or ""), "start", 64),
             "end": text(str(payload.get("end") or ""), "end", 64),
         }
-        if payload.get("title"):
-            out["title"] = text(str(payload["title"]), "title", 200, empty=True)
-        return out
     if action_kind == "dingtalk_calendar_cancel_draft":
         return {"eventId": text(str(payload.get("eventId") or ""), "eventId", 200)}
     if action_kind == "dingtalk_todo_draft":
@@ -306,8 +319,6 @@ def _validate_kind_payload(action_kind: str, payload: dict[str, Any]) -> dict[st
         if not isinstance(records, list) or not records or len(records) > 100:
             raise AiError("AI 表格写入草稿必须包含 1-100 条 records", "invalid_request", 400)
         out = {"baseId": base_id, "tableId": table_id, "records": records}
-        if payload.get("keyField"):
-            out["keyField"] = text(str(payload["keyField"]), "keyField", 120, empty=True)
         return out
     if action_kind == "dingtalk_drive_archive_draft":
         # A reference to the generated file, never its bytes: drafts are listed on the web.
@@ -576,6 +587,7 @@ def create_draft(body: dict[str, Any], principal, *, stock_warning: str | None =
         title, summary, payload = described or business_actions.describe(action_kind, requested, principal, web=web)
         # What it was written from, so that confirming can tell whether anything moved.
         requested = {**payload, "basis": {"request": requested, "summary": summary, "web": web}}
+    refuse_ignored(action_kind, requested, title)
     clean_payload = _validate_kind_payload(action_kind, requested)
     if action_kind in action_cards.CARD_KINDS:
         if source_channel == "web":
@@ -827,6 +839,7 @@ def dispatch_action_payload(
         cmd = DWS_KIND_TO_COMMAND[action_kind]
         bridge_res = dws_bridge.execute_confirmed_write(
             cmd, _bridge_params(action_kind, payload, principal), payload_digest, principal)
+        dws_bridge.check_write_answer(bridge_res)
         receipt = {
             "channel": "dws_loopback_bridge",
             "command": cmd,

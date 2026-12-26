@@ -212,3 +212,93 @@ class ActionCardTests(TestCase):
             self.assertEqual((command, sent["fileName"]), ("drive.archive_file", out["file"]["fileName"]))
             self.assertEqual(base64.b64decode(sent["contentBase64"]),
                              action_drafts.load_generated_file(out["file"]["fileId"], self.admin)[1])
+
+    # -- what DingTalk answers, or does not take, is said as it is ----------
+
+    def confirm_answering(self, answer):
+        with self.read_returns(APPROVAL):
+            item = self.draft("dingtalk_oa_approve_draft", {"instanceId": "i", "taskId": "t"})
+        with patch.object(dws_bridge, "execute_confirmed_write", return_value={"ok": True, "result": answer}):
+            try:
+                action_drafts.confirm_and_execute(
+                    {"action": "confirm", "id": item["id"], "expectedDigest": item["payloadDigest"]}, self.admin)
+                error = ""
+            except AiError as failure:
+                error = str(failure)
+        return AiConfirmedActionDraft.objects.get(id=item["id"]), error
+
+    def test_a_write_dingtalk_says_did_not_happen_is_a_failure(self):
+        for answer in ({"success": False, "errorMsg": "审批任务已处理"}, {"result": {"success": False}},
+                       {"ok": False}, {"errcode": 88, "errmsg": "no"}, {"folderName": "f", "upload": {"success": False}}):
+            with self.subTest(answer=answer):
+                row, error = self.confirm_answering(answer)
+                self.assertEqual(row.status, "failed")
+                self.assertIn("钉钉返回没有成功", error)
+                self.assertNotIn("结果不确定", error)
+                self.assertNotIn("unknown", row.receipt_json)
+
+    def test_a_write_whose_answer_cannot_be_read_is_uncertain(self):
+        for answer in ({"rawOutput": "x"}, None, {"folderName": "f", "upload": {"rawOutput": "x"}},
+                       {"folderName": "f", "upload": None}):
+            with self.subTest(answer=answer):
+                row, error = self.confirm_answering(answer)
+                self.assertEqual(row.status, "failed")
+                self.assertIn("结果不确定", error)
+                self.assertEqual(json.loads(row.receipt_json)["outcome"], "unknown")
+
+    def test_a_write_dingtalk_accepted_is_executed(self):
+        for answer in ({"success": True}, {"result": {"taskId": "1"}, "errcode": 0}):
+            with self.subTest(answer=answer):
+                row, error = self.confirm_answering(answer)
+                self.assertEqual((row.status, error), ("executed", ""))
+
+    def test_a_card_is_not_made_from_an_answer_that_says_it_failed(self):
+        for answer in ({"success": False, "errorMsg": "无权限查看"}, {"ok": False, "error": {"message": "x"}},
+                       {"rawOutput": "Error: not found"}, {"result": {"success": False, "errorMsg": "无权限"}}):
+            with self.subTest(answer=answer), self.read_returns({"ok": True, "result": answer}):
+                for kind, payload in (("dingtalk_oa_approve_draft", {"instanceId": "i", "taskId": "t"}),
+                                      ("dingtalk_todo_complete_draft", {"taskId": "t"}),
+                                      ("dingtalk_calendar_cancel_draft", {"eventId": "e"})):
+                    with self.assertRaises(AiError) as caught:
+                        self.draft(kind, payload)
+                    self.assertEqual(caught.exception.code, "card_source_unavailable")
+
+    def test_arguments_the_write_does_not_take_are_refused(self):
+        with self.read_returns(EVENT), self.assertRaises(AiError) as caught:
+            self.draft("dingtalk_calendar_reschedule_draft",
+                       {"eventId": "evt-9", "start": "s", "end": "e", "title": "新名字"}, title="改期周会")
+        self.assertIn("不支持改名称", str(caught.exception))
+        # The tools copy the draft's own title into the payload: that is not a rename.
+        with self.read_returns(EVENT):
+            item = self.draft("dingtalk_calendar_reschedule_draft",
+                              {"eventId": "evt-9", "start": "s", "end": "e", "title": "改期周会"}, title="改期周会")
+        self.assertNotIn("title", item["payload"])
+        with self.assertRaises(AiError) as caught:
+            self.draft("dingtalk_aitable_upsert_draft",
+                       {"baseId": "b", "tableId": "t", "records": [{"a": 1}], "keyField": "a"})
+        self.assertIn("keyField", str(caught.exception))
+
+    def approval(self, instance, task_id="t-1"):
+        with self.read_returns({"ok": True, "result": {"result": {"processInstance": {
+                "title": "付款", "formComponentValues": [{"name": "金额", "value": "8"}], **instance}}}}):
+            return self.draft("dingtalk_oa_approve_draft", {"instanceId": "i", "taskId": task_id})
+
+    def test_an_approval_card_says_when_there_is_nothing_left_to_approve(self):
+        done = self.approval({"status": "COMPLETED", "tasks": [{"taskId": "other", "status": "RUNNING"}]})
+        self.assert_shows(done, "⚠️", "COMPLETED", "任务 ID 不在这张审批单里")
+        passed = self.approval({"status": "RUNNING", "tasks": [{"taskId": "t-1", "status": "COMPLETED"}]})
+        self.assert_shows(passed, "⚠️", "这个任务现在的状态是 COMPLETED")
+        live = self.approval({"status": "RUNNING", "tasks": [{"taskId": "t-1", "status": "RUNNING"}]})
+        self.assertNotIn("⚠️", live["summary"])
+        self.assertIn("当前状态：RUNNING", live["summary"])
+
+    def test_an_attendees_job_title_is_not_the_name_of_an_event(self):
+        with self.read_returns({"ok": True, "result": {"result": {
+                "eventId": "e", "attendees": [{"displayName": "甲", "title": "经理"}]}}}):
+            item = self.draft("dingtalk_calendar_cancel_draft", {"eventId": "e"})
+        self.assertEqual(item["title"], "取消日程：e")
+        with self.read_returns({"ok": True, "result": {"result": {"event": {
+                "summary": "复盘会", "start": {"dateTime": "a"}, "end": {"dateTime": "b"},
+                "organizer": {"title": "总监"}}}}}):
+            named = self.draft("dingtalk_calendar_cancel_draft", {"eventId": "e"})
+        self.assertEqual(named["title"], "取消日程：复盘会")
