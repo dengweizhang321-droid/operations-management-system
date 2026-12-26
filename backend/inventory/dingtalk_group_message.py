@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 import hashlib
 import json
 import logging
@@ -338,7 +338,9 @@ def _deliver_preview(
     preview: dict[str, object],
     actor_email: str,
     active_gateway: DingTalkGroupGateway,
+    guard: Callable[[], None] | None = None,
 ) -> dict[str, object]:
+    """guard 在占下发送记录的同一个事务里跑：这时别人刚占下的也看得见，抛错就不发。"""
     preview_token = str(preview["previewToken"])
     message = str(preview["message"])
     message_sha256 = hashlib.sha256(message.encode("utf-8")).hexdigest()
@@ -359,6 +361,8 @@ def _deliver_preview(
                 code="conflict",
                 status=409,
             )
+        if guard is not None:
+            guard()
         delivery = ReplenishmentGroupDelivery.objects.create(
             idempotency_key=preview_token,
             plan_ids=list(preview["planIds"]),

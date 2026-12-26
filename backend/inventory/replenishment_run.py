@@ -85,6 +85,10 @@ def _asking(reason: str, numbers: str) -> str:
     return f"{reason.rstrip('。')[:250]}。{question(numbers)}"[:500]
 
 
+class _SentElsewhere(Exception):
+    """要发的计划刚被别处发过群。"""
+
+
 class DataChanged(InventoryApiError):
     """图或数对不上了：停下的同时把主行改成“先不要点”。"""
 
@@ -1219,11 +1223,20 @@ class Engine:
             _save(submission, group_status="uncertain")
             return self._stop(submission, GROUP_UNKNOWN, status="uncertain")
         wanted = set(plan_ids)
-        already = ReplenishmentGroupDelivery.objects.exclude(idempotency_key=key).filter(
-            status__in=["delivered", "sending", "uncertain"]).values_list("plan_ids", flat=True)
         replaces = submission.detail.get("replaces")
-        sent_before = set() if replaces else {
-            plan_id for ids in already.iterator(chunk_size=200) for plan_id in wanted & set(ids or [])}
+        # 重新提交的单本来就发过一次，只认登记以后别处又发的。
+        since = {"created_at__gte": submission.created_at} if replaces else {}
+
+        def sent_elsewhere() -> set[str]:
+            already = ReplenishmentGroupDelivery.objects.exclude(idempotency_key=key).filter(
+                status__in=["delivered", "sending", "uncertain"], **since).values_list("plan_ids", flat=True)
+            return {plan_id for ids in already.iterator(chunk_size=200) for plan_id in wanted & set(ids or [])}
+
+        def refuse_if_sent() -> None:  # 组消息这几秒里网页也可能发了，占发送记录时再查一次
+            if sent_elsewhere():
+                raise _SentElsewhere()
+
+        sent_before = sent_elsewhere()
         if sent_before:
             if sent_before == wanted:
                 _save(submission, group_status="skipped")
@@ -1243,7 +1256,9 @@ class Engine:
                 plan_ids, APPROVED_GROUP_NAME, APPROVED_ROBOT_NAME, gateway=self.group, footer=footer,
                 header=resubmit_header(replaces, self) if replaces else "")
             preview["previewToken"] = key
-            delivered = _deliver_preview(preview, submission.confirmed_by, self.group)
+            delivered = _deliver_preview(preview, submission.confirmed_by, self.group, guard=refuse_if_sent)
+        except _SentElsewhere:
+            return MORE  # 下一步重新看哪些发过了
         except Exception as error:
             reason = str(error) if isinstance(error, InventoryApiError) else "钉钉群消息发送出错"
             sent_maybe = ReplenishmentGroupDelivery.objects.filter(idempotency_key=key).exclude(
