@@ -13684,6 +13684,11 @@
           "column": "sales_30d_quantity",
           "unit": null
         },
+        "stock_in_quantity": {
+          "type": "BigIntegerField",
+          "column": "stock_in_quantity",
+          "unit": null
+        },
         "migration_generation": {
           "type": "CharField",
           "column": "migration_generation",
@@ -14626,6 +14631,13 @@
       "excludedFields": {
         "plan_ids": "未纳入通用 AI 字段白名单的原始载荷/内部状态；保留状态与摘要字段",
         "provider_receipt": "凭据、执行栅栏或内部存储定位信息不对 AI 暴露"
+      },
+      "paginationOnlyFields": {
+        "plan_ids": {
+          "name": "plan_ids",
+          "column": "plan_ids",
+          "type": "JSONField"
+        }
       },
       "keys": [
         "id"
@@ -18264,6 +18276,500 @@
       "excludedFields": {},
       "keys": [
         "id"
+      ],
+      "owner": null,
+      "roles": [
+        "admin"
+      ],
+      "scopePolicy": "unscoped_only"
+    },
+    {
+      "id": "rows_inventory_arrival_segments",
+      "domain": "inventory",
+      "model": "InventoryArrivalSegment",
+      "table": "inventory_arrival_segments",
+      "title": "inventory_arrival_segments",
+      "fields": {
+        "id": {
+          "type": "BigAutoField",
+          "column": "id",
+          "unit": null
+        },
+        "warehouse": {
+          "type": "CharField",
+          "column": "warehouse",
+          "unit": null
+        },
+        "product_code": {
+          "type": "CharField",
+          "column": "product_code",
+          "unit": null
+        },
+        "segment_start": {
+          "type": "DateField",
+          "column": "segment_start",
+          "unit": null
+        },
+        "segment_end": {
+          "type": "DateField",
+          "column": "segment_end",
+          "unit": null
+        },
+        "start_batch_id": {
+          "type": "CharField",
+          "column": "start_batch_id",
+          "unit": null
+        },
+        "end_batch_id": {
+          "type": "CharField",
+          "column": "end_batch_id",
+          "unit": null
+        },
+        "opening_quantity": {
+          "type": "BigIntegerField",
+          "column": "opening_quantity",
+          "unit": null
+        },
+        "closing_quantity": {
+          "type": "BigIntegerField",
+          "column": "closing_quantity",
+          "unit": null
+        },
+        "outbound_quantity": {
+          "type": "BigIntegerField",
+          "column": "outbound_quantity",
+          "unit": null
+        },
+        "raw_quantity": {
+          "type": "BigIntegerField",
+          "column": "raw_quantity",
+          "unit": null
+        },
+        "received_quantity": {
+          "type": "BigIntegerField",
+          "column": "received_quantity",
+          "unit": null
+        },
+        "status": {
+          "type": "CharField",
+          "column": "status",
+          "unit": null
+        },
+        "computed_at": {
+          "type": "DateTimeField",
+          "column": "computed_at",
+          "unit": null
+        }
+      },
+      "excludedFields": {},
+      "keys": [
+        "id"
+      ],
+      "owner": null,
+      "roles": [
+        "admin"
+      ],
+      "scopePolicy": "unscoped_only"
+    },
+    {
+      "id": "rows_replenishment_plan_arrival_allocations",
+      "domain": "inventory",
+      "model": "PlanArrivalAllocation",
+      "table": "replenishment_plan_arrival_allocations",
+      "title": "replenishment_plan_arrival_allocations",
+      "fields": {
+        "id": {
+          "type": "BigAutoField",
+          "column": "id",
+          "unit": null
+        },
+        "plan_id": {
+          "type": "CharField",
+          "column": "plan_id",
+          "unit": null
+        },
+        "product_code": {
+          "type": "CharField",
+          "column": "product_code",
+          "unit": null
+        },
+        "source": {
+          "type": "CharField",
+          "column": "source",
+          "unit": null
+        },
+        "source_key": {
+          "type": "CharField",
+          "column": "source_key",
+          "unit": null
+        },
+        "arrival_date": {
+          "type": "DateField",
+          "column": "arrival_date",
+          "unit": null
+        },
+        "quantity": {
+          "type": "BigIntegerField",
+          "column": "quantity",
+          "unit": null
+        },
+        "basis": {
+          "type": "CharField",
+          "column": "basis",
+          "unit": null
+        },
+        "uncertain": {
+          "type": "BooleanField",
+          "column": "uncertain",
+          "unit": null
+        },
+        "doubts": {
+          "type": "CharField",
+          "column": "doubts",
+          "unit": null
+        },
+        "computed_at": {
+          "type": "DateTimeField",
+          "column": "computed_at",
+          "unit": null
+        }
+      },
+      "excludedFields": {},
+      "keys": [
+        "id"
+      ],
+      "owner": null,
+      "roles": [
+        "admin"
+      ],
+      "scopePolicy": "unscoped_only"
+    },
+    {
+      "id": "rows_replenishment_plan_arrival_overrides",
+      "domain": "inventory",
+      "model": "PlanArrivalOverride",
+      "table": "replenishment_plan_arrival_overrides",
+      "title": "replenishment_plan_arrival_overrides",
+      "fields": {
+        "id": {
+          "type": "BigAutoField",
+          "column": "id",
+          "unit": null
+        },
+        "plan_id": {
+          "type": "CharField",
+          "column": "plan_id",
+          "unit": null
+        },
+        "kind": {
+          "type": "CharField",
+          "column": "kind",
+          "unit": null
+        },
+        "active": {
+          "type": "BooleanField",
+          "column": "active",
+          "unit": null
+        },
+        "received_quantity": {
+          "type": "BigIntegerField",
+          "column": "received_quantity",
+          "unit": null
+        },
+        "through_date": {
+          "type": "DateField",
+          "column": "through_date",
+          "unit": null
+        },
+        "recognized_quantity": {
+          "type": "BigIntegerField",
+          "column": "recognized_quantity",
+          "unit": null
+        },
+        "manual_quantity": {
+          "type": "BigIntegerField",
+          "column": "manual_quantity",
+          "unit": null
+        },
+        "manual_through_date": {
+          "type": "DateField",
+          "column": "manual_through_date",
+          "unit": null
+        },
+        "planned_quantity": {
+          "type": "BigIntegerField",
+          "column": "planned_quantity",
+          "unit": null
+        },
+        "cancelled_quantity": {
+          "type": "BigIntegerField",
+          "column": "cancelled_quantity",
+          "unit": null
+        },
+        "previous_received": {
+          "type": "BigIntegerField",
+          "column": "previous_received",
+          "unit": null
+        },
+        "previous_status": {
+          "type": "CharField",
+          "column": "previous_status",
+          "unit": null
+        },
+        "next_status": {
+          "type": "CharField",
+          "column": "next_status",
+          "unit": null
+        },
+        "reason": {
+          "type": "CharField",
+          "column": "reason",
+          "unit": null
+        },
+        "actor": {
+          "type": "CharField",
+          "column": "actor",
+          "unit": null
+        },
+        "created_at": {
+          "type": "DateTimeField",
+          "column": "created_at",
+          "unit": null
+        },
+        "ledger": {
+          "type": "JSONField",
+          "column": "ledger",
+          "unit": null,
+          "json": true
+        }
+      },
+      "excludedFields": {},
+      "keys": [
+        "id"
+      ],
+      "owner": null,
+      "roles": [
+        "admin"
+      ],
+      "scopePolicy": "unscoped_only"
+    },
+    {
+      "id": "rows_inventory_arrival_states",
+      "domain": "inventory",
+      "model": "InventoryArrivalState",
+      "table": "inventory_arrival_states",
+      "title": "inventory_arrival_states",
+      "fields": {
+        "id": {
+          "type": "BigAutoField",
+          "column": "id",
+          "unit": null
+        },
+        "warehouse": {
+          "type": "CharField",
+          "column": "warehouse",
+          "unit": null
+        },
+        "product_code": {
+          "type": "CharField",
+          "column": "product_code",
+          "unit": null
+        },
+        "status": {
+          "type": "CharField",
+          "column": "status",
+          "unit": null
+        },
+        "rule_version": {
+          "type": "CharField",
+          "column": "rule_version",
+          "unit": null
+        },
+        "plans_digest": {
+          "type": "CharField",
+          "column": "plans_digest",
+          "unit": null
+        },
+        "plan_ids": {
+          "type": "JSONField",
+          "column": "plan_ids",
+          "unit": null
+        },
+        "override_ids": {
+          "type": "JSONField",
+          "column": "override_ids",
+          "unit": null,
+          "json": true
+        },
+        "covered_through": {
+          "type": "DateField",
+          "column": "covered_through",
+          "unit": null
+        },
+        "sales_as_of": {
+          "type": "DateField",
+          "column": "sales_as_of",
+          "unit": null
+        },
+        "error_code": {
+          "type": "CharField",
+          "column": "error_code",
+          "unit": null
+        },
+        "computed_at": {
+          "type": "DateTimeField",
+          "column": "computed_at",
+          "unit": null
+        }
+      },
+      "excludedFields": {
+        "source_token": "凭据、执行栅栏或内部存储定位信息不对 AI 暴露"
+      },
+      "paginationOnlyFields": {
+        "source_token": {
+          "name": "source_token",
+          "column": "source_token",
+          "type": "CharField"
+        }
+      },
+      "keys": [
+        "id"
+      ],
+      "owner": null,
+      "roles": [
+        "admin"
+      ],
+      "scopePolicy": "unscoped_only"
+    },
+    {
+      "id": "rows_replenishment_plan_events",
+      "domain": "inventory",
+      "model": "PlanEvent",
+      "table": "replenishment_plan_events",
+      "title": "replenishment_plan_events",
+      "fields": {
+        "id": {
+          "type": "BigAutoField",
+          "column": "id",
+          "unit": null
+        },
+        "plan_id": {
+          "type": "CharField",
+          "column": "plan_id",
+          "unit": null
+        },
+        "action": {
+          "type": "CharField",
+          "column": "action",
+          "unit": null
+        },
+        "actor": {
+          "type": "CharField",
+          "column": "actor",
+          "unit": null
+        },
+        "from_status": {
+          "type": "CharField",
+          "column": "from_status",
+          "unit": null
+        },
+        "to_status": {
+          "type": "CharField",
+          "column": "to_status",
+          "unit": null
+        },
+        "planned_before": {
+          "type": "BigIntegerField",
+          "column": "planned_before",
+          "unit": null
+        },
+        "planned_after": {
+          "type": "BigIntegerField",
+          "column": "planned_after",
+          "unit": null
+        },
+        "received_quantity": {
+          "type": "BigIntegerField",
+          "column": "received_quantity",
+          "unit": null
+        },
+        "reason": {
+          "type": "CharField",
+          "column": "reason",
+          "unit": null
+        },
+        "detail": {
+          "type": "JSONField",
+          "column": "detail",
+          "unit": null
+        },
+        "created_at": {
+          "type": "DateTimeField",
+          "column": "created_at",
+          "unit": null
+        }
+      },
+      "excludedFields": {},
+      "keys": [
+        "id"
+      ],
+      "owner": null,
+      "roles": [
+        "admin"
+      ],
+      "scopePolicy": "unscoped_only"
+    },
+    {
+      "id": "rows_replenishment_plan_baselines",
+      "domain": "inventory",
+      "model": "PlanArrivalBaseline",
+      "table": "replenishment_plan_baselines",
+      "title": "replenishment_plan_baselines",
+      "fields": {
+        "plan_id": {
+          "type": "CharField",
+          "column": "plan_id",
+          "unit": null
+        },
+        "lead_days": {
+          "type": "PositiveSmallIntegerField",
+          "column": "lead_days",
+          "unit": null
+        },
+        "lead_source": {
+          "type": "CharField",
+          "column": "lead_source",
+          "unit": null
+        },
+        "lead_set_at": {
+          "type": "DateTimeField",
+          "column": "lead_set_at",
+          "unit": null
+        },
+        "due_date": {
+          "type": "DateField",
+          "column": "due_date",
+          "unit": null
+        },
+        "due_source": {
+          "type": "CharField",
+          "column": "due_source",
+          "unit": null
+        },
+        "grace_until": {
+          "type": "DateField",
+          "column": "grace_until",
+          "unit": null
+        },
+        "recorded_at": {
+          "type": "DateTimeField",
+          "column": "recorded_at",
+          "unit": null
+        }
+      },
+      "excludedFields": {},
+      "keys": [
+        "plan_id"
       ],
       "owner": null,
       "roles": [

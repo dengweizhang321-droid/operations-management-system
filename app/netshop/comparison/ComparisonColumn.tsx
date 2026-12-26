@@ -676,6 +676,23 @@ export default function ComparisonColumn(props: NetshopColumnProps) {
               ← 返回原范围
             </button>
           )}
+          {(() => {
+            const latestCutoff = (data?.currentContext.freshness ?? [])
+              .map((f) => f.dataThrough)
+              .filter((d): d is string => Boolean(d))
+              .sort()[0] ?? null;
+            return latestCutoff && props.endDate > latestCutoff && props.startDate <= latestCutoff && props.onApplyPeriod ? (
+              <button
+                type="button"
+                className="nr-btn"
+                data-tone="brand"
+                title={`当前所选截止日 ${props.endDate} 晚于最新数据日 ${latestCutoff}，对齐后可恢复完整可比资格与比率`}
+                onClick={() => props.onApplyPeriod?.(props.startDate, latestCutoff)}
+              >
+                数据截至 {latestCutoff.slice(5)} · 对齐
+              </button>
+            ) : null;
+          })()}
           <button type="button" className="nr-btn" onClick={read.refresh}>
             ↻ 刷新
           </button>

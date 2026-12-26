@@ -14,6 +14,7 @@ import {
   requireUnrestrictedDataScope,
 } from "@/lib/auth/authorization";
 import { importExecutionHttpStatus, parsePositiveIntegerQuery, safeApiErrorResponse } from "@/lib/http/api-error";
+import { refreshPlanArrivals } from "@/lib/inventory/plan-arrivals";
 
 const MAX_DIRECT_FILE_BYTES = 2 * 1024 * 1024;
 
@@ -87,6 +88,7 @@ export async function POST(request: Request) {
       expectedEndDate,
       expectedChannels: channelScope.channels,
     });
+    if (payload.ok && payload.status === "imported") await refreshPlanArrivals(principal);
     return Response.json(payload, {
       status: importExecutionHttpStatus(payload),
       headers: { "cache-control": "no-store", "x-import-content-type": XLSX_CONTENT_TYPE },

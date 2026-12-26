@@ -29,7 +29,7 @@ SCOPE_KEYS = {
     "stock": "b1dda3405306702bed118060f189eb3837be5e07dcec8df8684b12edf4840704",
     "age": "ce499a195aa16f0f763b11768a0c897ff8f51beb6d4c3a35e6f5dcbb8795055d",
 }
-IMPORT_VERSION = {"stock": "inventory-stock-pg-v2", "age": "inventory-age-pg-v1"}
+IMPORT_VERSION = {"stock": "inventory-stock-pg-v3", "age": "inventory-age-pg-v1"}
 MAX_ROWS = 100_000
 MAX_WARNINGS = 200
 MAX_ABSOLUTE_QUANTITY = 10_000_000
@@ -64,6 +64,7 @@ STOCK_FIELDS = frozenset(
         "inventoryAgeDays",
         "sales7dQuantity",
         "sales30dQuantity",
+        "stockInQuantity",
     }
 )
 AGE_FIELDS = frozenset(
@@ -185,7 +186,8 @@ def _stock_row(
     allow_negative: bool,
     warehouse_mapping: dict[str, dict[str, object]],
 ) -> dict[str, object]:
-    if not isinstance(item, dict) or set(item) != STOCK_FIELDS:
+    # 旧调用方没有“入库申请”这一项时按空处理；其他字段必须完全一致。
+    if not isinstance(item, dict) or set(item) | {"stockInQuantity"} != STOCK_FIELDS:
         raise _error("库存行字段集合无效")
     source_row = int(_integer(item["sourceRowNumber"], "sourceRowNumber", 1, 1_000_000) or 0)
     warehouse = _text(item["warehouse"], "warehouse", 240)
@@ -243,6 +245,7 @@ def _stock_row(
         "inventoryAgeDays": age,
         "sales7dQuantity": int(_integer(item["sales7dQuantity"], "sales7dQuantity", -MAX_ABSOLUTE_QUANTITY, MAX_ABSOLUTE_QUANTITY) or 0),
         "sales30dQuantity": int(_integer(item["sales30dQuantity"], "sales30dQuantity", -MAX_ABSOLUTE_QUANTITY, MAX_ABSOLUTE_QUANTITY) or 0),
+        "stockInQuantity": _integer(item.get("stockInQuantity"), "stockInQuantity", 0, MAX_ABSOLUTE_QUANTITY, nullable=True),
     }
 
 
@@ -364,7 +367,7 @@ def _stored_content(batch: InventoryImportBatch) -> tuple[int, str]:
     )
     if batch.dataset == "stock":
         records = InventoryStockLine.objects.filter(batch_id=batch.id).order_by("id")
-        rows_v2 = [
+        rows_v3 = [
             {
                 "warehouse": row.warehouse,
                 "warehouseType": row.warehouse_type,
@@ -385,9 +388,11 @@ def _stored_content(batch: InventoryImportBatch) -> tuple[int, str]:
                 "inventoryAgeDays": row.inventory_age_days,
                 "sales7dQuantity": int(row.sales_7d_quantity or 0),
                 "sales30dQuantity": int(row.sales_30d_quantity or 0),
+                "stockInQuantity": row.stock_in_quantity,
             }
             for row in records
         ]
+        rows_v2 = [{key: value for key, value in row.items() if key != "stockInQuantity"} for row in rows_v3]
         if stored_version == "inventory-stock-pg-v1":
             rows = [
                 {
@@ -397,8 +402,10 @@ def _stored_content(batch: InventoryImportBatch) -> tuple[int, str]:
                 }
                 for row in rows_v2
             ]
-        elif stored_version == IMPORT_VERSION["stock"]:
+        elif stored_version == "inventory-stock-pg-v2":
             rows = rows_v2
+        elif stored_version == IMPORT_VERSION["stock"]:
+            rows = rows_v3
         else:
             raise _error("库存批次规范化版本不受支持", code="version_conflict", status=409)
     else:
@@ -793,6 +800,7 @@ def _import_inventory_payload(payload: object, actor_email: str) -> dict[str, ob
                         inventory_age_days=row["inventoryAgeDays"],
                         sales_7d_quantity=int(row["sales7dQuantity"]),
                         sales_30d_quantity=int(row["sales30dQuantity"]),
+                        stock_in_quantity=row["stockInQuantity"],
                     )
                     for row in rows
                 ],

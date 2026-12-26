@@ -86,6 +86,14 @@ import { cancelReplenishmentPlans, confirmAndSyncDraftPlans, retainFailedPlanSel
 import { readReplenishmentNameMemory, recallReplenishmentNames, rememberReplenishmentNames, type RecalledReplenishmentNames } from "@/lib/inventory/replenishment-name-memory";
 
 import InventoryRegionNotice from "./inventory-region-notice";
+import {
+  PLAN_ARRIVAL_CSV_HEADERS,
+  PlanArrivalCell,
+  PlanArrivalDialog,
+  PlanArrivalHead,
+  planArrivalCsvCells,
+  usePlanArrivals,
+} from "./inventory-plan-arrivals";
 import { readInventoryRegions, mergeInventoryRegion, type InventoryRegionState, type InventoryReadSection } from "@/lib/inventory/read-regions";
 import { SectionOutline } from "./ui/section-outline";
 import { DashboardGridSkeleton, SectionKpiSkeleton, SectionTableSkeleton } from "./ui/skeleton";
@@ -659,11 +667,11 @@ export default function InventoryView({ customStartDate, customEndDate, currentU
   const [hoveredHealthStatus, setHoveredHealthStatus] = useState<InventoryHealthStatus | null>(null);
   useAiPageDetails("inventory", {
     period: null,
-    blockedReason: activeTab === "inbound" ? "京东物流当前页面范围尚未接入AI取数，请移除页面上下文后提问。" : ((activeTab === "age" || activeTab === "stale") && ageCard) ? "当前统计卡片的精确条件尚未接入 AI 页面取数；请取消卡片筛选后提问，或移除页面上下文。" : undefined,
+    blockedReason: activeTab === "plan" && filters.planStatus === "overdue" ? "“超期未到”筛选尚未接入 AI 页面取数；请改选其他计划状态后提问，或移除页面上下文。" : activeTab === "inbound" ? "京东物流当前页面范围尚未接入AI取数，请移除页面上下文后提问。" : ((activeTab === "age" || activeTab === "stale") && ageCard) ? "当前统计卡片的精确条件尚未接入 AI 页面取数；请取消卡片筛选后提问，或移除页面上下文。" : undefined,
     filters: {
       query: debouncedInventoryQuery.trim(), warehouses: filters.warehouses, brands: filters.brands, categories: filters.categories,
       ...(activeTab === "overview" ? { warehouseTypes: filters.warehouseTypes, healthStatuses: filters.healthStatuses } : {}),
-      ...(activeTab === "plan" ? { status: filters.planStatus, selectedIds: [...selectedPlanIds] } : {}),
+      ...(activeTab === "plan" ? { status: filters.planStatus === "overdue" ? "" : filters.planStatus, selectedIds: [...selectedPlanIds] } : {}),
       ...(activeTab === "age" || activeTab === "stale" ? { status: aiInventoryAgeStatuses, ageBuckets: effectiveAgeBuckets(activeTab, filters.ageBuckets, filters.staleAgeBuckets) } : {}),
       ...(activeTab === "inbound" ? { suppliers: filters.suppliers } : {}),
     },
@@ -1020,6 +1028,18 @@ export default function InventoryView({ customStartDate, customEndDate, currentU
     else await loadOverview();
   }, [loadAgeAnalysis, loadInboundMonitor, loadOverview]);
 
+  // 到货数单独读取；只有“超期未到”筛选下，到货数变了才需要重读列表。
+  const refreshOverduePlans = useCallback(() => {
+    if (filters.planStatus === "overdue") void refreshActiveInventoryTab();
+  }, [filters.planStatus, refreshActiveInventoryTab]);
+  const planArrivals = usePlanArrivals(activeTab === "plan" ? overview?.plans : undefined, {
+    canManage: canManageInventory,
+    onChanged: refreshOverduePlans,
+    onError: (message) => window.alert(`到货计算没有完成：${message}`),
+  });
+  const { get: getPlanArrival, failed: planArrivalsFailed } = planArrivals;
+  const [arrivalPlan, setArrivalPlan] = useState<ReplenishmentPlanItem | null>(null);
+
   const syncInventory = useCallback(async (file?: File) => {
     if (!file || !canSyncInventory) return;
     if (!file.name.toLowerCase().endsWith(".xlsx")) {
@@ -1056,7 +1076,7 @@ export default function InventoryView({ customStartDate, customEndDate, currentU
         const initResponse = await fetch("/api/imports/inventory/chunks", {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({ action: "init", fileName: file.name, fileSizeBytes: file.size, chunkCount, fingerprint }),
+          body: JSON.stringify({ action: "init", fileName: file.name, fileSizeBytes: file.size, chunkCount, fingerprint, snapshotDate }),
         });
         const initPayload = await initResponse.json().catch(() => null) as InventoryChunkUploadResponse | null;
         if (!initResponse.ok || !initPayload?.ok || !initPayload.upload) throw new Error(initPayload?.message || "无法初始化库存分片上传");
@@ -1897,6 +1917,7 @@ export default function InventoryView({ customStartDate, customEndDate, currentU
                   onChange={(event) => updatePlanEdit(plan.id, { plannedQuantity: Math.max(1, Math.min(10000000, Math.trunc(Number(event.target.value) || 1))) })}
                   aria-label={`${plan.productName}计划数量`}
                 /> : <strong>{formatCount(plan.plannedQuantity)}</strong>}<small className="cell-note">建议 {formatCount(plan.suggestedQuantity)}</small></td>
+                <td className="arrival-col"><PlanArrivalCell plan={plan} arrival={getPlanArrival(plan)} failed={planArrivalsFailed} onOpen={setArrivalPlan} /></td>
                 <td><div className="inventory-number-cell"><strong>{plan.orderDate || "—"}</strong><small>到货 {plan.expectedArrivalDate || "—"}</small></div></td>
                 <td><div className="inventory-number-cell"><span className={`status status-${plan.status === "draft" ? "warning" : plan.status === "confirmed" ? "success" : "purple"}`}><Dot tone={plan.status === "draft" ? "orange" : plan.status === "confirmed" ? "green" : "purple"} />{planStatusLabel[plan.status]}</span><small>{plan.requiresInspection ? "需要验货" : "无需验货"}</small>{plan.dingTalkSync.status === "failed" && <small className="plan-sync-error">钉钉同步失败：{plan.dingTalkSync.error || "请稍后重试原备货计划"}</small>}</div></td>
                 <td><div className="plan-row-actions">{canManageInventory ? <>
@@ -1910,7 +1931,7 @@ export default function InventoryView({ customStartDate, customEndDate, currentU
   }, [planRowsSource, planFieldOptions, selectablePlanIds, selectedPlanIds, planActionId, batchDraftConfirmLoading,
       batchDingTalkLoading, batchDeleteLoading, canManageInventory, planEdits, togglePlanSelection,
       planSelectionMouseDown, planSelectionMouseEnter, updatePlanEdit, saveDraftPlan,
-      updatePlanStatus, syncPlanToDingTalk, openProcurementWorkItem]);
+      updatePlanStatus, syncPlanToDingTalk, openProcurementWorkItem, getPlanArrival, planArrivalsFailed]);
   const activeRegionKey = usesInventoryAgeAnalysis ? ageRequestKey : usesInboundMonitor ? inboundRequestKey : overviewRequestKey;
   const activeRegions = usesInventoryAgeAnalysis ? ageState : usesInboundMonitor ? inboundState : overviewState;
   const activeRegionErrors = regionErrors[activeRegionKey] ?? {};
@@ -2182,14 +2203,18 @@ export default function InventoryView({ customStartDate, customEndDate, currentU
                   <button type="button" className="row-action plan-batch-delete-button" disabled={selectedPlans.length === 0 || batchDeleteLoading || batchDraftConfirmLoading || batchDingTalkLoading || groupMessageLoading || planImporting} onClick={() => void batchDeletePlans()}>{batchDeleteLoading ? "正在删除…" : `批量删除（${selectedPlans.length}）`}</button>
                 </HoverTip>
               </>}
-              <button type="button" className="row-action" disabled={overview.plans.length === 0} onClick={() => downloadInventoryCsv(`备货计划_${overview.sync.inventoryAsOf ?? "snapshot"}_第${overview.plansPagination.page}页.csv`, [["计划ID", "货品编号", "货品名称", "品牌", "分类", "供应商", "入库库房", "对应采购", "对应运营", "部门", "备货类型", "现有库存", "近30天销量", "预计消耗周期(天)", "系统建议", "备货数量", "下单日期", "预计到货日", "状态", "是否验货", "备注", "创建时间", "更新时间"], ...overview.plans.map((plan) => [plan.id, plan.productCode, plan.productName, plan.brand, plan.category, plan.supplier, plan.warehouse, plan.buyer, plan.operatorName, plan.department, plan.planType, plan.currentStockQuantity, plan.sales30dQuantity, plan.coverageDays, plan.suggestedQuantity, plan.plannedQuantity, plan.orderDate, plan.expectedArrivalDate, planStatusLabel[plan.status], plan.requiresInspection ? "是" : "否", plan.notes, plan.createdAt, plan.updatedAt])])}>导出当前页 CSV</button>
+              <button type="button" className="row-action" disabled={overview.plans.length === 0} onClick={() => {
+                // 还在读就等一下；读失败时照常导出原有列，到货列写“没有读到”。
+                if (!planArrivals.rowsFailed && (!planArrivals.ready || overview.plans.some((plan) => !getPlanArrival(plan)))) { window.alert("到货数还没读到，请稍后再导出"); return; }
+                downloadInventoryCsv(`备货计划_${overview.sync.inventoryAsOf ?? "snapshot"}_第${overview.plansPagination.page}页.csv`, [["计划ID", "货品编号", "货品名称", "品牌", "分类", "供应商", "入库库房", "对应采购", "对应运营", "部门", "备货类型", "现有库存", "近30天销量", "预计消耗周期(天)", "系统建议", "备货数量", "下单日期", "预计到货日", "状态", "是否验货", "备注", "创建时间", "更新时间", ...PLAN_ARRIVAL_CSV_HEADERS], ...overview.plans.map((plan) => [plan.id, plan.productCode, plan.productName, plan.brand, plan.category, plan.supplier, plan.warehouse, plan.buyer, plan.operatorName, plan.department, plan.planType, plan.currentStockQuantity, plan.sales30dQuantity, plan.coverageDays, plan.suggestedQuantity, plan.plannedQuantity, plan.orderDate, plan.expectedArrivalDate, planStatusLabel[plan.status], plan.requiresInspection ? "是" : "否", plan.notes, plan.createdAt, plan.updatedAt, ...planArrivalCsvCells(plan, planArrivals.rowsFailed ? undefined : getPlanArrival(plan))])]);
+              }}>导出当前页 CSV</button>
               <button className="secondary-button" onClick={() => onModuleViewChange("overview")}>返回库存明细</button>
             </div>
           </div>
           {canManageInventory && <datalist id="plan-inline-operator-options">{(planFieldOptions?.operators ?? []).map((name) => <option key={name} value={name} />)}</datalist>}
-          <div className="data-table-wrap data-refresh-region" aria-busy={loading}><table className="data-table replenishment-plan-table"><thead><tr><th className="plan-selection-cell"><input type="checkbox" aria-label="全选本页草稿和已确认备货计划" checked={allSelectablePlansSelected} disabled={selectablePlans.length === 0 || batchDraftConfirmLoading || batchDingTalkLoading || batchDeleteLoading} onChange={toggleAllPlanSelections} /></th><th>货品</th><th>品牌 / 供应商</th><th>入库库房</th><th>采购 / 运营</th><th>类型 / 部门</th><th>库存 / 近30天销量</th><th>预计消耗周期</th><th>备货数量</th><th>下单 / 到货</th><th>状态 / 验货</th><th>操作</th></tr></thead><tbody>
+          <div className="data-table-wrap data-refresh-region" aria-busy={loading}><table className="data-table replenishment-plan-table with-arrivals"><thead><tr><th className="plan-selection-cell"><input type="checkbox" aria-label="全选本页草稿和已确认备货计划" checked={allSelectablePlansSelected} disabled={selectablePlans.length === 0 || batchDraftConfirmLoading || batchDingTalkLoading || batchDeleteLoading} onChange={toggleAllPlanSelections} /></th><th>货品</th><th>品牌 / 供应商</th><th>入库库房</th><th>采购 / 运营</th><th>类型 / 部门</th><th>库存 / 近30天销量</th><th>预计消耗周期</th><th>备货数量</th><th className="arrival-col"><PlanArrivalHead arrivals={planArrivals} canManage={canManageInventory} /></th><th>下单 / 到货</th><th>状态 / 验货</th><th>操作</th></tr></thead><tbody>
             {planRows}
-            {overview.plans.length === 0 && <tr><td colSpan={12}><div className="table-state">暂无备货计划。请在“库存总览”中创建备货计划。</div></td></tr>}
+            {overview.plans.length === 0 && <tr><td colSpan={13}><div className="table-state">{filters.planStatus !== "overdue" ? "暂无备货计划。请在“库存总览”中创建备货计划。" : planArrivals.summary && !planArrivals.summary.started ? "还没有核算过到货" : "没有超期未到的计划"}</div></td></tr>}
           </tbody></table></div>
           <footer className="jd-sku-pagination"><span>第 {overview.plansPagination.page} / {Math.max(1, overview.plansPagination.totalPages)} 页</span><div><button type="button" className="row-action" disabled={loading || overview.plansPagination.page <= 1} onClick={() => setPlanPage((value) => Math.max(1, value - 1))}>上一页</button><button type="button" className="row-action" disabled={loading || overview.plansPagination.page >= Math.max(1, overview.plansPagination.totalPages)} onClick={() => setPlanPage((value) => value + 1)}>下一页</button></div></footer>
         </section>
@@ -2338,6 +2363,13 @@ export default function InventoryView({ customStartDate, customEndDate, currentU
               {linkedPlanBusy ? "保存中…" : "保存草稿"}</button>}</footer>
         </form>}
       </Dialog>
+      {activeTab === "plan" && arrivalPlan && <PlanArrivalDialog
+        key={arrivalPlan.id}
+        plan={overview?.plans.find((plan) => plan.id === arrivalPlan.id) ?? arrivalPlan}
+        canManage={canManageInventory}
+        onClose={() => setArrivalPlan(null)}
+        onSaved={() => { planArrivals.reload(); refreshOverduePlans(); }}
+      />}
       {groupPreview && <div className="modal-backdrop inventory-work-item-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget && !groupMessageLoading) setGroupPreview(null); }}>
         <section className="inventory-work-item-modal inventory-dingtalk-group-modal" role="dialog" aria-modal="true" aria-labelledby="inventory-dingtalk-group-title">
           <header><div><small>发送前确认</small><h2 id="inventory-dingtalk-group-title">钉钉备货群消息</h2><p>备货计划群与机器人已完成动态精确匹配</p></div><button type="button" aria-label="关闭" disabled={groupMessageLoading} onClick={() => setGroupPreview(null)}>×</button></header>

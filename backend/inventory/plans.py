@@ -29,6 +29,7 @@ from .models import (
     InventoryStockLine,
     ReplenishmentPlanItem,
 )
+from .plan_evidence import changes, ensure_baseline, field_values, record_event
 from .revisions import bump_revision, revision_value
 from .replenishment_health import lock_stock_scope, start_cycle
 from .tmall_warehouse_models import TmallWarehouseBatch
@@ -107,7 +108,12 @@ def query_plans(options: dict[str, object]) -> dict[str, object]:
         raise InventoryApiError("备货计划分页参数无效")
     rows = ReplenishmentPlanItem.objects.all()
     status = options.get("status")
-    if status is not None:
+    if status == "overdue":
+        # 不是真的计划状态，只是列表的一个筛选项。
+        from .arrivals import overdue_plan_ids
+
+        rows = rows.filter(status="confirmed", id__in=overdue_plan_ids())
+    elif status is not None:
         if status not in STATUSES:
             raise InventoryApiError("备货计划状态无效")
         rows = rows.filter(status=status)
@@ -284,6 +290,8 @@ def _upsert_plan_locked(data: dict[str, object], actor_email: str) -> Replenishm
         "notes": str(data.get("notes") or ""),
         "created_by": actor_email[:320],
     }
+    from .arrivals import is_tracked
+
     try:
         plan = (
             ReplenishmentPlanItem.objects.select_for_update().filter(**lookup).first()
@@ -298,12 +306,26 @@ def _upsert_plan_locked(data: dict[str, object], actor_email: str) -> Replenishm
             )
             start_cycle(plan)
             plan.save(update_fields=["guangdong_health"])
+            plan.refresh_from_db()
+            record_event(
+                plan.id, "created", actor_email, to_status=plan.status, planned_after=plan.planned_quantity)
         else:
             previous_quantity = plan.planned_quantity
+            before = field_values(plan)
+            # 建单人只记第一次；之后是谁改的看留痕。
+            defaults.pop("created_by")
             for field, value in defaults.items():
                 setattr(plan, field, value)
             start_cycle(plan, previous_quantity)
             plan.save()
+            plan.refresh_from_db()
+            changed = changes(before, field_values(plan))
+            if changed:
+                record_event(
+                    plan.id, "edited", actor_email, from_status=plan.status, to_status=plan.status,
+                    planned_before=previous_quantity, planned_after=plan.planned_quantity, detail=changed)
+        if plan.status == "confirmed" and is_tracked(plan.warehouse):
+            ensure_baseline([plan])
         return plan
     except IntegrityError as error:
         raise InventoryApiError("备货草稿已被其他请求更新", code="conflict", status=409) from error
@@ -349,6 +371,8 @@ def update_plan(
     status: str,
     planned_quantity: int | None,
     draft_fields: dict[str, object] | None = None,
+    *,
+    actor_email: str = "",
 ) -> ReplenishmentPlanItem | None:
     if status not in STATUSES:
         raise InventoryApiError("备货计划状态无效")
@@ -368,7 +392,14 @@ def update_plan(
             )
         if (planned_quantity is not None or fields) and plan.status != "draft":
             raise InventoryApiError("只有备货草稿可以调整计划内容", code="conflict", status=409)
-        previous_quantity = plan.planned_quantity
+        from .arrivals import is_tracked, record_closing
+
+        previous_status, previous_quantity = plan.status, plan.planned_quantity
+        before = field_values(plan)
+        closing = previous_status == "confirmed" and status in {"completed", "cancelled"}
+        # 要在改状态之前记下。
+        received, outdated = (
+            record_closing(plan, actor_email, status) if closing and is_tracked(plan.warehouse) else (None, False))
         plan.status = status
         if planned_quantity is not None:
             plan.planned_quantity = planned_quantity
@@ -386,6 +417,15 @@ def update_plan(
         start_cycle(plan, previous_quantity)
         plan.save()
         bump_revision({"kind": "replenishment_update", "planId": plan.id, "status": status})
+        changed = changes(before, field_values(plan))
+        if status != previous_status or changed:
+            record_event(
+                plan.id, "edited" if status == previous_status else status, actor_email,
+                from_status=previous_status, to_status=status, planned_before=previous_quantity,
+                planned_after=plan.planned_quantity, received_quantity=received,
+                detail={**changed, "arrivalOutdated": True} if outdated else changed)
+        if status == "confirmed" and previous_status != "confirmed" and is_tracked(plan.warehouse):
+            ensure_baseline([plan])
         return plan
 
 
@@ -1074,6 +1114,13 @@ def commit_confirmed_dispatch_plans(
                     plan.status = "confirmed"
                     start_cycle(plan, previous_qty)
                     plan.save()
+                    record_event(
+                        plan.id, "confirmed", actor_email, from_status="draft", to_status="confirmed",
+                        planned_before=previous_qty, planned_after=plan.planned_quantity)
+                    from .arrivals import is_tracked
+
+                    if is_tracked(plan.warehouse):
+                        ensure_baseline([plan])
                 committed_plans.append(plan)
 
         if validated_items:
