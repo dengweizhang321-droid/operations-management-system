@@ -52,6 +52,15 @@ async function read(file: string): Promise<Request | null> {
   } catch { return null; }
 }
 
+/** Whether a sign-in window is waiting to open or still open for one of these stores. */
+export async function hasOpenTmallLoginRequest(root: string, storeKeys: readonly string[]) {
+  for (const storeKey of storeKeys) {
+    const request = await read(requestFile(root, storeKey));
+    if (request?.phase === "requested" || request?.phase === "open") return true;
+  }
+  return false;
+}
+
 export async function requestTmallLoginAssist(root: string, input: {
   storeKey: string; planDate: string; logicalRunId: string | null; surface: Request["surface"]; now?: Date;
 }) {

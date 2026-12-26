@@ -314,6 +314,11 @@ export type SalesImportExecution = {
   warnings: SalesImportIssue[];
   errors?: SalesImportIssue[];
   errorCount?: number;
+  /** 网页手工导入缺少店铺或日期时返回。 */
+  confirmRemovalToken?: string;
+  removedLines?: string[];
+  /** 确认后导入时返回被删掉的旧行数。 */
+  deletedRowCount?: number;
 };
 
 function rejected(message: string, code: string, warnings: SalesImportIssue[] = []): SalesImportExecution {
@@ -340,6 +345,8 @@ function upstreamImportPayload(error: unknown): SalesImportExecution | null {
     warnings: sanitizeSalesIssues(Array.isArray(payload.warnings) ? payload.warnings : []),
     errors: sanitizeSalesIssues(Array.isArray(payload.errors) ? payload.errors : []),
     errorCount: Number.isSafeInteger(payload.errorCount) ? Number(payload.errorCount) : undefined,
+    ...(typeof payload.confirmRemovalToken === "string" ? { confirmRemovalToken: payload.confirmRemovalToken } : {}),
+    ...(Array.isArray(payload.removedLines) ? { removedLines: payload.removedLines.filter((line): line is string => typeof line === "string") } : {}),
   };
 }
 
@@ -354,6 +361,9 @@ export async function importSalesLedgerBytes(input: {
   rawUploadId?: string;
   rawUploadOwnerToken?: string;
   fingerprint?: string;
+  /** 只有网页手工导入会开启；自动导入不传。 */
+  checkRemoval?: boolean;
+  confirmRemovalToken?: string;
 }): Promise<SalesImportExecution> {
   const dateRange = validateSalesImportDateRange(input.expectedStartDate, input.expectedEndDate);
   if (!dateRange.ok) return rejected("销售导入必须提供有效的权威起止日期", dateRange.code);
@@ -442,6 +452,7 @@ export async function importSalesLedgerBytes(input: {
       service: "writer",
       payload: {
         action: "init",
+        ...(input.checkRemoval ? { checkRemoval: true } : {}),
         ...(input.rawUploadId ? { rawUploadId: input.rawUploadId } : {}),
         ...(input.rawUploadOwnerToken ? { rawUploadOwnerToken: input.rawUploadOwnerToken } : {}),
         fingerprint,
@@ -486,6 +497,8 @@ export async function importSalesLedgerBytes(input: {
         action: "complete",
         sessionId: session.id,
         ...(input.rawUploadOwnerToken ? { rawUploadOwnerToken: input.rawUploadOwnerToken } : {}),
+        ...(input.checkRemoval ? { checkRemoval: true } : {}),
+        ...(input.confirmRemovalToken ? { confirmRemovalToken: input.confirmRemovalToken } : {}),
       },
     }, { timeoutMs: SALES_STAGED_COMPLETE_TIMEOUT_MS });
     return {

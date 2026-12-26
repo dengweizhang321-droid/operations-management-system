@@ -1,5 +1,6 @@
 import { beginClaim, readAutomationDrain } from "../automation-drain";
 import type { RunInternalTask } from "../tmall-isolated-helper";
+import type { HelperRecovery } from "./helper-recovery";
 import { createKeepAwake, createWakeGuard, type KeepAwake, type WakeGuard } from "./sleep-guard";
 import { autoimportTaskScopeHeader } from "./task-scope";
 import { customerServiceStoreHeader } from "../../lib/jd/customer-service-stores";
@@ -184,6 +185,8 @@ export const CHAIN_ROUTES: Record<string, {
         [jdMarketAutoimportCompletedSourcesHeader]: marketTask.completedSources.join(","),
       };
     },
+    // Many categories or sources, each with its own limit of 10 to 15 minutes: together they may pass the default 40.
+    runOptions: () => ({ timeoutMs: jdLongAutoimportTimeoutMs }),
   },
   jd_customer_service: {
     // Shares the `jd` helper workflow slot with the legacy /jd/customer-service/
@@ -227,6 +230,8 @@ export const CHAIN_ROUTES: Record<string, {
         ...(task.scope ? { [autoimportTaskScopeHeader]: task.scope } : {}),
       };
     },
+    // Many categories or sources, each with its own limit of 10 to 15 minutes: together they may pass the default 40.
+    runOptions: () => ({ timeoutMs: jdLongAutoimportTimeoutMs }),
   },
   tmall_daily: {
     // Runs in the claimed store's own per-store Tmall helper slot (see
@@ -299,6 +304,7 @@ export const CHAIN_ROUTES: Record<string, {
  * (缺口日的 B+C+P 满 6 分钟后不再开始新的一天，关键词报表同样，每个 P 又有自己的
  * 10 分钟硬超时，加上可能紧接着跑的 M) for headroom over the worst-case attempt. */
 export const tmallDailyAutoimportTimeoutMs = 90 * 60_000;
+export const jdLongAutoimportTimeoutMs = 90 * 60_000;
 
 export type SchedulerDependencies = {
   helperPort: number;
@@ -327,6 +333,8 @@ export type SchedulerDependencies = {
   tmallStoreKeys?: readonly string[];
   /** Looks after the sign-in windows opened for stopped Tmall tasks (see tmall-login-assist.ts). */
   loginAssist?: () => Promise<void>;
+  /** Restarts a helper whose legacy slot is stuck (see helper-recovery.ts); claiming pauses while it waits for quiet. */
+  recovery?: HelperRecovery;
 };
 
 /** Thrown by claimBackendTask for a claim call that failed with a specific,
@@ -660,10 +668,11 @@ export function startAutoimportScheduler(deps: SchedulerDependencies): Autoimpor
   const keepAwake = createKeepAwake({ log: deps.log });
   const wakeGuard = createWakeGuard({ log: deps.log });
   const tick = createSchedulerTick({
-    poll: () => pollOnce(deps, backendBaseUrl, backoff, inFlight, () => wakeGuard.mayClaim()), inFlight, wakeGuard, keepAwake,
+    poll: () => pollOnce(deps, backendBaseUrl, backoff, inFlight, () => wakeGuard.mayClaim() && !deps.recovery?.holdsClaims()), inFlight, wakeGuard, keepAwake,
   });
   const timer = setInterval(() => {
     void tick();
+    void deps.recovery?.tick(inFlight).catch(() => undefined);
     // Independent of claiming, but never during a maintenance drain: it may put a task back in the queue.
     if (deps.loginAssist && !drainActive()) void deps.loginAssist().catch(() => undefined);
   }, pollIntervalMs);

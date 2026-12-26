@@ -20,6 +20,7 @@ from .query import (
     day_count,
     sales_queryset,
 )
+from .summary import SALES_RANGES, _align_to_cutoff, latest_business_date
 
 
 GRANULARITIES = {"day", "week", "month"}
@@ -47,6 +48,22 @@ def _validate_range(start_date: str, end_date: str) -> None:
         raise SalesRequestError("品类分析开始日期不能晚于结束日期")
     if (end - start).days + 1 > MAX_RANGE_DAYS:
         raise SalesRequestError(f"品类分析统计周期最长支持 {MAX_RANGE_DAYS} 天")
+
+
+def _align_params(params: dict[str, Any], principal: Principal) -> tuple[dict[str, Any], bool]:
+    """Same cutoff alignment as the sales summary; rangeName is dropped so it never splits the cache."""
+    params = dict(params)
+    range_name = params.pop("rangeName", None) or "custom"
+    if range_name not in SALES_RANGES:
+        raise SalesRequestError("range 无效")
+    period, adjusted = _align_to_cutoff(
+        range_name, {"startDate": params["startDate"], "endDate": params["endDate"]}, latest_business_date(principal)
+    )
+    return {**params, "startDate": period["startDate"], "endDate": period["endDate"]}, adjusted
+
+
+def _range_payload(params: dict[str, Any]) -> dict[str, str]:
+    return {"startDate": params["startDate"], "endDate": params["endDate"], "endExclusive": add_days(params["endDate"], 1), "timezone": "Asia/Shanghai"}
 
 
 def _comparison_periods(start_date: str, end_date: str) -> dict[str, object]:
@@ -260,6 +277,8 @@ def get_category_analysis(params: dict[str, Any], principal: Principal) -> dict[
         raise SalesRequestError("granularity 必须是 day, week, month 之一")
     if params["sortBy"] not in SORT_KEYS:
         raise SalesRequestError("sortBy 无效")
+    requested_range = _range_payload(params)
+    params, adjusted = _align_params(params, principal)
     comparisons = _comparison_periods(params["startDate"], params["endDate"])
     # Sorting, page size and trend granularity do not change these totals.
     scope = {key: value for key, value in params.items() if key not in {"sortBy", "direction", "page", "pageSize", "granularity"}}
@@ -308,7 +327,9 @@ def get_category_analysis(params: dict[str, Any], principal: Principal) -> dict[
         scope_payload = {"mode": scope_mode, **principal.scope}
     ranked_net = sum(int(item["netSalesCents"]) for item in ranking)
     return {
-        "range": {"startDate": params["startDate"], "endDate": params["endDate"], "endExclusive": add_days(params["endDate"], 1), "timezone": "Asia/Shanghai"},
+        "range": requested_range,
+        "effectiveRange": _range_payload(params),
+        "periodAdjustedToDataCutoff": adjusted,
         "comparisonPeriods": comparisons,
         "dataCutoffDate": data_cutoff,
         "categoryHierarchy": {
