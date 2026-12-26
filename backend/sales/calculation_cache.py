@@ -50,7 +50,13 @@ def context_identity(principal):
         "authority": authority,
         "runtimeAuthority": [settings.SALES_WRITE_AUTHORITY_EPOCH, settings.SALES_WRITE_CUTOVER_ID,
             settings.ERP_WRITE_AUTHORITY_EPOCH, settings.ERP_WRITE_CUTOVER_ID],
-        "actor": [principal.email, principal.role, principal.scope] if principal is not None else None,
+        "actor": [
+            principal.email,
+            principal.role,
+            principal.scope,
+            bool(getattr(principal, "can_view_cost", True)),
+            list(getattr(principal, "pages", ())),
+        ] if principal is not None else None,
     }
 
 

@@ -292,7 +292,7 @@ def category_aggregates(filter_q: Q | None = None) -> dict[str, object]:
     }
 
 
-def serialize_metric(row: dict[str, object] | None) -> dict[str, int | float]:
+def serialize_metric(row: dict[str, object] | None, *, principal: Principal | None = None) -> dict[str, int | float | None]:
     row = row or {}
     gross = int(row.get("gross_sales_cents") or 0)
     refund = int(row.get("refund_amount_cents") or 0)
@@ -300,7 +300,7 @@ def serialize_metric(row: dict[str, object] | None) -> dict[str, int | float]:
     net_excluding_accessories = int(row.get("net_sales_excluding_accessories_cents") or 0)
     cost = int(row.get("cost_amount_cents") or 0)
     net_quantity = int(row.get("net_quantity") or 0)
-    return {
+    metric: dict[str, int | float | None] = {
         "grossSalesCents": gross,
         "netSalesCents": net,
         "netSalesExcludingAccessoriesCents": net_excluding_accessories,
@@ -314,6 +314,10 @@ def serialize_metric(row: dict[str, object] | None) -> dict[str, int | float]:
         "grossMarginRate": 0 if net == 0 else (net - cost) / net,
         "refundRate": 0 if gross == 0 else refund / gross,
     }
+    if principal is not None and not getattr(principal, "can_view_cost", True):
+        from .cost_visibility import apply_cost_visibility
+        return apply_cost_visibility(metric, principal)
+    return metric
 
 
 def latest_batch_payload() -> dict[str, object] | None:

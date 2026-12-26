@@ -128,7 +128,8 @@ def drilldown(params, principal, *, category=None):
                 "mom": change(net, m["previous"]["netSalesCents"]), "yoy": change(net, m["yearAgo"]["netSalesCents"])})
         total = grouped.count() if len(rows) > MAX_GROUPS else len(rows)
         result["pagination"] = {"total": total, "returned": min(total, MAX_GROUPS), "truncated": total > MAX_GROUPS, "limit": MAX_GROUPS}
-    return result
+    from .cost_visibility import apply_cost_visibility
+    return apply_cost_visibility(result, principal)
 
 
 def shop_trends(params, principal, pairs, limit=MAX_SHOP_TRENDS):

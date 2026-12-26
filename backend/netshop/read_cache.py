@@ -155,7 +155,15 @@ def cached_netshop_read(kind: str, principal, scope_payload: object, revision_ke
         json.dumps(scope_payload, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")
     ).hexdigest()
     perm_digest = hashlib.sha256(
-        json.dumps(principal.scope, sort_keys=True, ensure_ascii=False).encode("utf-8")
+        json.dumps(
+            {
+                "scope": principal.scope,
+                "canViewCost": bool(getattr(principal, "can_view_cost", True)),
+                "pages": list(getattr(principal, "pages", ())),
+            },
+            sort_keys=True,
+            ensure_ascii=False,
+        ).encode("utf-8")
     ).hexdigest()
     key = (
         kind,

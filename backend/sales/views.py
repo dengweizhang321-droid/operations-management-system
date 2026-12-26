@@ -16,6 +16,7 @@ from django.views.decorators.http import require_GET, require_POST
 
 from .auth import PrincipalEnvelopeError, verify_principal
 from .category import get_category_analysis, get_category_detail
+from .cost_visibility import apply_cost_visibility, assert_cost_sort_allowed
 from .detail import drilldown
 from .consumers import execute_consumer_query, parse_consumer_body
 from . import subdivisions
@@ -66,8 +67,11 @@ def _cache_identity(request: HttpRequest, principal) -> str:
         {
             "path": request.path,
             "query": request.META.get("QUERY_STRING", ""),
+            "email": principal.email.lower() if getattr(principal, "store_keys", ()) else "",
             "role": principal.role,
             "scope": principal.scope,
+            "canViewCost": bool(getattr(principal, "can_view_cost", True)),
+            "pages": list(getattr(principal, "pages", ())),
             "context": context_identity(principal),
             "businessDay": _today(),
         },
@@ -212,12 +216,20 @@ def _assert_sales_store_filters(principal, request: HttpRequest, params: dict[st
 @require_POST
 def consumer_query(request: HttpRequest) -> JsonResponse:
     def execute(inner: HttpRequest) -> JsonResponse:
-        consumer_request = parse_consumer_body(inner)
-        op = consumer_request["operation"]
-        if op in {"freshness", "netshop_product_metrics", "netshop_periods_v1"}:
+        # Check operation before parsing full body so invalid/empty bodies still fail closed with 403.
+        op_peek: str | None = None
+        try:
+            raw_obj = json.loads(inner.body.decode("utf-8")) if inner.body else None
+            if isinstance(raw_obj, dict) and isinstance(raw_obj.get("operation"), str):
+                op_peek = raw_obj["operation"]
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            op_peek = None
+        if op_peek in {"freshness", "netshop_product_metrics", "netshop_periods_v1"}:
             principal = _principal(inner, store_page=("product-performance", "store-panorama"))
         else:
             principal = _principal(inner)
+        consumer_request = parse_consumer_body(inner)
+        op = consumer_request["operation"]
         if op == "netshop_periods_v1":
             # A cache hit must never skip this operation's live actor fence.
             payload = execute_consumer_query(principal, consumer_request)
@@ -311,6 +323,7 @@ def category_analysis(request: HttpRequest) -> JsonResponse:
         direction = _first(inner.GET, "direction", "desc") or "desc"
         if direction not in {"asc", "desc"}:
             raise SalesRequestError("direction 必须是 asc 或 desc")
+        assert_cost_sort_allowed(sort_by, principal)
         params.update(
             {
                 "level": _bounded_integer(_first(inner.GET, "level"), 1, "level", 3),
@@ -374,11 +387,11 @@ def shop_detail(request: HttpRequest) -> JsonResponse:
             allowed_targets = {(s.platform, s.sales_channel) for s in stores} | {(s.platform, s.netshop_shop_name) for s in stores}
             if (params["targetPlatform"], params["targetShop"]) not in allowed_targets:
                 raise SalesAccessError("请求包含当前账号无权读取的店铺")
-        payload, revision, _ = _consistent_read(lambda: {
+        payload, revision, _ = _consistent_read(lambda: apply_cost_visibility({
             "range": {"startDate": params["startDate"], "endDate": params["endDate"], "timezone": "Asia/Shanghai"},
             "platform": params["targetPlatform"], "shop": params["targetShop"],
             **drilldown({**params, "productCodes": resolve_product_codes(params["productQueries"], principal)}, principal),
-        }, lambda: _cache_identity(inner, principal))
+        }, principal), lambda: _cache_identity(inner, principal))
         return _json(payload, revision=revision)
     return _handle(execute, request)
 
@@ -403,6 +416,7 @@ def category_subdivisions(request: HttpRequest) -> JsonResponse:
         )
         if len(params["majorCategory"]) > 40:
             raise SalesRequestError("majorCategory 不能超过 40 字")
+        assert_cost_sort_allowed(params["sortBy"], principal)
         payload, stable_revision, _cache_status = _consistent_read(lambda: get_subdivision_analysis(
             {**params, "productCodes": resolve_product_codes(params["productQueries"], principal)}, principal
         ), lambda: _subdivision_cache_identity(inner, principal))
