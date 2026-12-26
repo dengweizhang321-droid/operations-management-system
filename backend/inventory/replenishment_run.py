@@ -257,7 +257,7 @@ def submit(
 ) -> dict[str, object]:
     """确认之后：建计划并登记这次备货，一起成功或一起不建。同一个来源只建一次。"""
     _require_enabled()
-    existing = ReplenishmentSubmission.objects.filter(source_key=source_key).first()
+    existing = _existing(source_key)
     if existing is not None:
         return _submitted(existing)
     facts = examine(
@@ -267,18 +267,32 @@ def submit(
     if facts["problems"]:
         raise InventoryApiError("不能提交：" + "；".join(facts["problems"]), code="conflict", status=409)
     operators = {item["operator"] for item in facts["approvals"] if item["mode"] == "system"}
-    with _write():  # 写入串行：同时确认两次，第二次在这里看到第一次建好的
-        existing = ReplenishmentSubmission.objects.filter(source_key=source_key).first()
-        if existing is None:
-            plans = import_plans(payloads, actor_email, content_sha256, source_batch_id)
-            bound = load_target().profile.split(":", 1)[1] if operators else ""
-            existing = create_submission(
-                source_key, actor_email, [plan.id for plan in plans], confirmer_name=confirmer_name,
-                confirmer_user_id=confirmer_user_id, system_launch=bool(operators), bound_user_id=bound or None,
-                allow_repeat=allow_repeat,
-                # 钉钉上查过的结果直接用，事务里不再发请求。
-                operator_user_id=lambda name: bound if name in operators else "")
+    try:
+        with _write():
+            existing = _existing(source_key)
+            if existing is None:
+                plans = import_plans(payloads, actor_email, content_sha256, source_batch_id)
+                # 导入计划时会锁库存范围头：同一时刻的另一次走到这里时，先到的那次已经提交了。
+                if _existing(source_key) is not None:
+                    raise _AlreadyRegistered()
+                bound = load_target().profile.split(":", 1)[1] if operators else ""
+                existing = create_submission(
+                    source_key, actor_email, [plan.id for plan in plans], confirmer_name=confirmer_name,
+                    confirmer_user_id=confirmer_user_id, system_launch=bool(operators), bound_user_id=bound or None,
+                    allow_repeat=allow_repeat,
+                    # 钉钉上查过的结果直接用，事务里不再发请求。
+                    operator_user_id=lambda name: bound if name in operators else "")
+    except _AlreadyRegistered:  # 这一次建的计划整个退回
+        existing = _existing(source_key)
     return _submitted(existing)
+
+
+class _AlreadyRegistered(Exception):
+    pass
+
+
+def _existing(source_key: str) -> ReplenishmentSubmission | None:
+    return ReplenishmentSubmission.objects.filter(source_key=source_key).first()
 
 
 def _submitted(submission) -> dict[str, object]:
@@ -411,12 +425,13 @@ def _completed_text(submission, approvals) -> str:
 def pending_notices(now: datetime) -> list[dict[str, object]]:
     found = []
     recent = ReplenishmentSubmission.objects.filter(
-        status__in=["stopped", "uncertain", "completed", "cancelled"], updated_at__gte=now - timedelta(days=7)
+        status__in=["waiting_click", "stopped", "uncertain", "completed", "cancelled"], updated_at__gte=now - timedelta(days=7)
     ).order_by("updated_at")
     for submission in recent.iterator(chunk_size=100):
         notice = submission.detail.get("notice")
-        if submission.status == "cancelled" and (notice or {}).get("kind") != "cancelled":
-            continue  # 收掉之前没送到的旧话不用再说
+        only = {"cancelled": "cancelled", "waiting_click": "click"}.get(submission.status)
+        if only and (notice or {}).get("kind") != only:
+            continue  # 这两种状态下只送当下这一句，之前没送到的旧话不用再说
         if notice and notice["seq"] > submission.detail.get("noticedSeq", 0):
             found.append({
                 "submissionId": submission.id, "sourceKey": submission.source_key,
@@ -766,8 +781,10 @@ class Engine:
             self._clicked_early(approval)
             return MORE
         self._verify(approval, items)
-        for item in items[1:]:
-            self.table.mark(item.record_id, _follower_mark(number))
+        if len(items) > 1 and self.table.mark_many(
+                [(item.record_id, _follower_mark(number), "", ()) for item in items[1:]]):
+            raise InventoryApiError(
+                "备货表这一行的审批状态或审批单已经有内容，没有覆盖", code="conflict", status=409)
         own = (_wait_mark(len(items)), LAUNCHING_MARK, HOLD_MARK)
         self.table.mark(items[0].record_id, own[0] if approval.mode == "click" else LAUNCHING_MARK, previous=own)
         self._progress(approval, marked=True)
@@ -966,6 +983,11 @@ class Engine:
                 self.table.mark(record_id, _wait_mark(len(items[approval.id])), previous=(HOLD_MARK,))
         if not submission.detail.get("waitingSince"):  # 刚回过“继续”，重新计时
             _save(submission, detail={**submission.detail, "waitingSince": self.now().isoformat()})
+        told = submission.detail.get("askedClick", [])
+        if fresh := [approval for approval in waiting if approval.id not in told]:
+            _save(submission, detail=_with_notice(
+                {**submission.detail, "askedClick": [*told, *(approval.id for approval in fresh)]},
+                "click", _click_text(fresh, items)))
         since = datetime.fromisoformat(submission.detail["waitingSince"])
         if self.now() - since >= CLICK_WAIT:
             numbers = "、".join(main_no(approval) for approval in waiting)
@@ -976,14 +998,20 @@ class Engine:
         return WAIT
 
     def _followers(self, approval, items) -> None:
-        number, unmarked = main_no(approval), []
+        number = main_no(approval)
         codes = {row["planId"]: row["productCode"] for row in approval.snapshot["rows"]}
-        for item in items[1:]:
-            try:
-                self.table.mark(item.record_id, _followed_mark(number), url=approval.approval_url,
-                                previous=(_follower_mark(number),))
-            except InventoryApiError:
-                unmarked.append(codes.get(item.plan_id, item.plan_id))
+        entries = [(item.record_id, _followed_mark(number), approval.approval_url, (_follower_mark(number),))
+                   for item in items[1:]]
+        failed = []
+        try:
+            failed = self.table.mark_many(entries) if entries else []
+        except InventoryApiError:  # 整批没成：一行行写，能标几行标几行
+            for record_id, status, url, previous in entries:
+                try:
+                    self.table.mark(record_id, status, url=url, previous=previous)
+                except InventoryApiError:
+                    failed.append(record_id)
+        unmarked = [codes.get(item.plan_id, item.plan_id) for item in items[1:] if item.record_id in failed]
         self._progress(approval, followers=True, unmarked=unmarked)
 
     def _send_group(self, submission, approvals, items) -> str:
@@ -1107,6 +1135,16 @@ def resubmit_header(replaces: dict, engine: Engine) -> str:
     return f"{head}。{where}里的 {others} 不变" if others else f"{head}（{where}里只换掉 {number}）"
 
 
+def _click_text(waiting, items) -> str:
+    rows = []
+    for approval in waiting:
+        code = next(row["productCode"] for row in approval.snapshot["rows"]
+                    if row["planId"] == items[approval.id][0].plan_id)
+        count = len(items[approval.id])
+        rows.append(f"{main_no(approval)}（{code}" + (f"，共 {count} 个货品" if count > 1 else "") + "）")
+    return f"备好了。请在备货表里点“备货流程发起”：{'、'.join(rows)} 那一行。点完会自动接着做。"
+
+
 def group_key(submission: ReplenishmentSubmission) -> str:
     generation = int(submission.detail.get("groupGeneration", 0))
     return hashlib.sha256(f"replenishment-submission:{submission.id}:{generation}".encode("utf-8")).hexdigest()
@@ -1136,7 +1174,8 @@ def resume(submission_id: str, actor_email: str) -> ReplenishmentSubmission:
                 approval.progress = {key: value for key, value in approval.progress.items() if key != "marked"}
                 approval.save(update_fields=[
                     "status", "mode", "error", "launch_started_at", "progress", "updated_at"])
-        detail = {key: value for key, value in submission.detail.items() if key != "waitingSince"}
+        detail = {key: value for key, value in submission.detail.items()
+                  if key not in {"waitingSince", "askedClick"}}
         submission.status, submission.error, submission.detail = "running", "", detail
         if submission.group_status == "failed":
             submission.group_status = ""

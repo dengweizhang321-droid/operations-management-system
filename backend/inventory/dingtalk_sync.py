@@ -243,6 +243,7 @@ class DingTalkReplenishmentGateway:
     def __init__(self, target: DingTalkTarget | None = None, cli: DwsCli | None = None):
         self.target = target or load_target()
         self.cli = cli or DwsCli(self.target)
+        self._found: dict[tuple[str, str], object] = {}  # 这个实例里查到过的人和部门，不重复查
 
     def _field(self, key: str) -> dict[str, str]:
         return self.target.fields[key]
@@ -309,6 +310,8 @@ class DingTalkReplenishmentGateway:
         return options
 
     def _resolve_user(self, name: str) -> dict[str, str]:
+        if found := self._found.get(("user", name)):
+            return dict(found)
         payload = self.cli.run("contact", "user", "search", "--query", name)
         rows = payload.get("result")
         if not isinstance(rows, list):
@@ -325,7 +328,8 @@ class DingTalkReplenishmentGateway:
                 code="invalid_request",
                 status=422,
             )
-        return {"userId": matches.pop(), "corpId": self.target.corp_id}
+        found = self._found[("user", name)] = {"userId": matches.pop(), "corpId": self.target.corp_id}
+        return dict(found)
 
     def _resolve_users(self, value: str, *, multiple: bool) -> list[dict[str, str]]:
         names = list(dict.fromkeys(name.strip() for name in NAME_SPLIT_RE.split(value) if name.strip()))
@@ -338,6 +342,8 @@ class DingTalkReplenishmentGateway:
     def _resolve_department(self, name: str) -> list[dict[str, str]]:
         if not name.strip():
             return []
+        if found := self._found.get(("dept", name.strip())):
+            return [{"deptId": found}]
         payload = self.cli.run("contact", "dept", "search", "--query", name.strip())
         rows = payload.get("deptList")
         if not isinstance(rows, list):
@@ -356,7 +362,8 @@ class DingTalkReplenishmentGateway:
                 code="invalid_request",
                 status=422,
             )
-        return [{"deptId": next(iter(matches))}]
+        found = self._found[("dept", name.strip())] = next(iter(matches))
+        return [{"deptId": found}]
 
     @staticmethod
     def marker(plan_id: str) -> str:

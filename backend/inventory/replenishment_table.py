@@ -313,6 +313,35 @@ class ApprovalTable:
         if written_status != status or (url and written_url != url):
             raise _unavailable("备货表的审批标记写入后回查不一致")
 
+    def mark_many(self, entries: Sequence[tuple[str, str, str, Sequence[str]]]) -> list[str]:
+        """（行, 状态, 链接, 可以覆盖的旧状态）一次读、一次写、一次回查。返回没能写上的行。"""
+        current = self.approval_states([record_id for record_id, *_ in entries])
+        refused, updates, wanted = [], [], {}
+        for record_id, status, url, previous in entries:
+            current_status, current_url = current[record_id]
+            if current_status not in {"", status, *previous} or current_url not in {"", url}:
+                refused.append(record_id)
+                continue
+            cells: dict[str, object] = {}
+            if current_status != status:
+                cells[self._id("approvalStatus")] = status
+            if url and current_url != url:
+                kind = self.config.fields["approvalUrl"]["type"]
+                cells[self._id("approvalUrl")] = {"text": "审批单", "link": url} if kind == "url" else url
+            if cells:
+                updates.append({"recordId": record_id, "cells": cells})
+                wanted[record_id] = (status, url)
+        for start in range(0, len(updates), 100):
+            self.gateway.cli.run(
+                "aitable", "record", "update", *self._location(), "--records",
+                json.dumps(updates[start:start + 100], ensure_ascii=False, separators=(",", ":")),
+            )
+        written = self.approval_states(list(wanted)) if wanted else {}
+        return refused + [
+            record_id for record_id, (status, url) in wanted.items()
+            if written[record_id][0] != status or (url and written[record_id][1] != url)
+        ]
+
     def clear_approval(self, record_id: str, old_url: str, old_files: Sequence[str]) -> None:
         """重新提交前清掉上一次的审批状态、链接和图。链接换过就不动。"""
         status, url = self.approval_state(record_id)

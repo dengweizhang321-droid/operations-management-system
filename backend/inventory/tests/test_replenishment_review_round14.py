@@ -387,3 +387,104 @@ class RejectedBeforeGroupTests(TwoApprovalCase):
         self.assertNotIn("发剩下的", submission.error)
         self.assertEqual(self.tick(31)[-1]["kind"], "stopped")  # 只说这一次，不再另发一遍驳回提醒
         self.assertEqual(self.tick(31), [])
+
+
+class SuggestionTests(Case):
+    def test_it_says_which_row_to_click_as_soon_as_it_is_ready(self):
+        submission = self.submit(self.plans("P1", "P2"))
+        (notice,) = self.tick()
+        submission.refresh_from_db()
+        self.assertEqual((submission.status, notice["kind"]), ("waiting_click", "click"))
+        for words in ("备货3021（P1", "备货流程发起", "共 2 个货品"):
+            self.assertIn(words, notice["text"])
+        self.assertEqual(self.tick(1), [])
+        self.clock += timedelta(minutes=31)
+        self.drive(submission)
+        self.tick()
+        self.said("continue")
+        (again,) = self.tick(1)
+        self.assertIn("备货3021", again["text"])
+
+    def test_running_the_same_code_twice_at_once_creates_nothing_extra(self):
+        payload = {
+            "productCode": "P9", "productName": "产品P9", "supplier": "供应商甲", "warehouse": "广东仓",
+            "buyer": "王采购", "operatorName": "张运营", "plannedQuantity": 3,
+        }
+        first = self.submit(self.plans("P1"), "same-code")
+        real = run._existing
+        seen = []
+
+        def late(source_key):  # 头两眼都还没看见另一个
+            seen.append(source_key)
+            return None if len(seen) <= 2 else real(source_key)
+
+        def imported(*_args):
+            return self.plans("P1")
+
+        facts = {"contentSha256": "a" * 64, "problems": [], "approvals": []}
+        before = ReplenishmentPlanItem.objects.count()
+        with patch.object(run, "switches", return_value=ON), patch.object(run, "_existing", side_effect=late), \
+                patch.object(run, "examine", return_value=facts), patch.object(run, "import_plans", side_effect=imported):
+            result = run.submit([payload], source_key="same-code", actor_email=ACTOR,
+                                content_sha256="a" * 64, source_batch_id="b")
+        self.assertEqual(result["submissionId"], first.id)
+        self.assertEqual(ReplenishmentPlanItem.objects.count(), before)
+
+    def test_two_stopped_ones_are_listed_and_named(self):
+        first, first_approval, _ = self.waiting("P1")
+        second, second_approval, _ = self.waiting("P2")
+        self.clock += timedelta(minutes=31)
+        self.drive(first)
+        self.drive(second)
+        numbers = run.main_no(first_approval), run.main_no(second_approval)
+        answered = self.said("continue")
+        for number in numbers:
+            self.assertIn(f"{number}", answered["text"])
+        self.assertIn(f"继续 {numbers[0]}", answered["text"])
+        first.refresh_from_db()
+        second.refresh_from_db()
+        self.assertEqual((first.status, second.status), ("stopped", "stopped"))
+        self.assertIn(numbers[1], self.said("continue", numbers[1])["text"])
+        first.refresh_from_db()
+        second.refresh_from_db()
+        self.assertEqual((first.status, second.status), ("stopped", "running"))
+        self.assertIn(numbers[0], self.said("continue")["text"])
+
+    def test_notify_without_a_number_reads_the_status_again(self):
+        submission, approval = self.rejected("P1", status="审批拒绝")
+        self.answer(approval, "审批通过")  # 驳回后又通过了
+        answered = self.said("notify")
+        self.assertIsNone(answered["followup"])
+        self.assertIn("审批通过", answered["text"])
+
+    def test_notify_without_a_number_finds_one_not_yet_checked(self):
+        submission = self.launched("P1")
+        self.answer(self.approvals(submission)[0], "已撤销")
+        self.assertEqual(self.said("notify")["followup"]["step"], "notify_purchase")
+
+    def test_twenty_goods_are_marked_and_checked_with_few_calls(self):
+        codes = [f"P{index}" for index in range(20)]
+        submission = self.submit(self.plans(*codes))
+        counts, engine = [], self.engine()
+        while True:
+            before = len(self.fake.commands)
+            result = engine.step(submission.id)
+            submission.refresh_from_db()
+            counts.append((submission.step, len(self.fake.commands) - before))
+            if result != run.MORE:
+                break
+        self.assertLessEqual(max(count for step, count in counts if step in {"mark", "click"}), 20, counts)
+        before = len(self.fake.commands)
+        self.engine().step(submission.id)
+        self.assertLessEqual(len(self.fake.commands) - before, 10)
+        (approval,) = self.approvals(submission)
+        number = run.main_no(approval)
+        rows = self.records(approval)
+        self.assertEqual({self.fake.cell(row, "approvalStatus") for row in rows[1:]},
+                         {f"随 {number} 一起提交，不用点"})
+        self.fake.click(rows[0])
+        engine = self.engine()
+        before = len(self.fake.commands)
+        submission = self.drive(submission)
+        self.assertLessEqual(len(self.fake.commands) - before, 25)
+        self.assertEqual({self.fake.cell(row, "approvalStatus") for row in rows[1:]}, {f"已随 {number} 一起提交"})

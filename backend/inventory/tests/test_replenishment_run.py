@@ -522,7 +522,10 @@ class TickTests(RunCase):
     def test_ticks_advance_and_report_each_outcome_once(self):
         submission = self.submit(self.plans("P1", "P2"))
         result = self.tick()
-        self.assertEqual((result["retryAfter"], result["notices"]), (60, []))
+        (ready,) = result["notices"]  # 轮到人点时马上说一声
+        self.assertEqual((result["retryAfter"], ready["kind"]), (60, "click"))
+        run.acknowledge(submission.id, ready["seq"])
+        self.assertEqual(self.tick()["notices"], [])
         self.clock += timedelta(minutes=31)
         (notice,) = self.tick()["notices"]
         self.assertEqual((notice["submissionId"], notice["kind"], notice["confirmedBy"]),

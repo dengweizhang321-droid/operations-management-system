@@ -325,6 +325,7 @@ def _operation(principal):
         for words, word, number in (
             ("通知采购", "notify", ""), ("通知采购 备货3021。", "notify", "备货3021"),
             ("重新提交 备货3021", "resubmit", "备货3021"), ("取消 备货3021 的计划", "cancel_plans", "备货3021"),
+            ("继续 备货3021", "continue", "备货3021"), ("继续 14：05。", "continue", "14:05"),
             ("群里有了", "group_sent", ""), ("群里没有 备货3021。", "group_missing", "备货3021"),
         ):
             with self.subTest(words=words):

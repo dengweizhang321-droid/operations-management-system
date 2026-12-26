@@ -235,13 +235,40 @@ def reply(word: str, number: str, actor_email: str, *, engine) -> dict[str, obje
         _STEP_OF[word], approval.id)
 
 
+def _refresh_open(live, engine) -> None:
+    """没点名哪一张：还没定论的、记着没通过的，一起现读一遍。"""
+    wanted = {
+        run.items_of(approval)[0].record_id: approval for approval in live
+        if approval.approval_status != APPROVED and not approval.purchase_notice_delivery_id
+    }
+    if not wanted:
+        return
+    states = _read(engine, list(wanted))
+    for record_id, approval in wanted.items():
+        if record_id not in states:
+            continue
+        status, url = states[record_id]
+        values = {"approval_status": status[:64], "approval_checked_at": engine.now()}
+        if status in engine.table.config.rejected:
+            values["reject_notified_at"] = approval.reject_notified_at or engine.now()
+            if url:
+                values["approval_url"] = url[:1000]
+        run._save(approval, **values)
+
+
 def _notify_asked(live, number: str, engine) -> dict[str, object]:
+    was = [approval for approval in live if approval.approval_status in engine.table.config.rejected]
     if number:
         _refresh(live[0], engine)
+    else:
+        _refresh_open(live, engine)
     rejected = [approval for approval in live
                 if approval.approval_status in engine.table.config.rejected]
     if not rejected:
         if not number:
+            if was:
+                told = "、".join(f"{run.main_no(item)} 现在是“{item.approval_status or '空'}”" for item in was[::-1])
+                return _answer(f"这会儿又读了一遍：{told}，不用通知采购。")
             return {"handled": False, "text": "", "followup": None}
         return _answer(f"{number} 的审批没有被驳回或撤销，不用通知采购。")
     pending = [approval for approval in rejected if not approval.purchase_notice_delivery_id]
@@ -271,6 +298,8 @@ def _target(step: str, approval_id: int, actor_email: str, engine):
     number = run.main_no(approval)
     if approval.status != "launched":
         raise InventoryApiError(f"{number} 刚被处理过，没有执行", code="conflict", status=409)
+    if step == "notify_purchase":
+        _refresh(approval, engine)
     if step == "resubmit":
         if submission.group_status == "uncertain":
             raise InventoryApiError(f"{_UNCLEAR}答完再重新提交", code="conflict", status=409)

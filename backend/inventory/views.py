@@ -724,7 +724,7 @@ def replenishment_submissions(request: HttpRequest) -> JsonResponse:
             return _json(replenishment_reply.status_text(body["sourceKey"]), revision=revision_value())
         if (action == "reply" and set(body) - {"number"} == {"action", "word"}
                 and body["word"] in replenishment_reply.WORDS
-                and re.fullmatch(r"(备货\d{1,12})?", str(body.get("number", "")))):
+                and re.fullmatch(r"(备货\d{1,12}|\d{2}:\d{2})?", str(body.get("number", "")))):
             return _json(replenishment_reply.reply(body["word"], actor, number=body.get("number", "")),
                          revision=revision_value())
         if (action in {"followup", "followupRun"}

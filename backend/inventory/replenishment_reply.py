@@ -73,7 +73,7 @@ def reply(
     if word in review.WORDS:
         return review.reply(word, number, actor_email, engine=engine)
     if word == "continue":
-        return _continue(actor_email, engine)
+        return _continue(actor_email, engine, number)
     if word == "rebuild":
         return _rebuild_asked(actor_email, engine)
     if word in GROUP_WORDS:
@@ -97,15 +97,29 @@ def reply(
     return _answer(f"我又读了一遍，{number} 这一行还没有审批链接。要重新发起，请看下面这份确认。", "relaunch", approval.id)
 
 
-def _continue(actor_email: str, engine: run.Engine) -> dict[str, object]:
-    closed = []
-    while (stopped := _latest(actor_email, "stopped")) is not None and engine.retire(stopped.id):
-        closed.append(stopped.id)
-    if closed and stopped is None:
+def _continue(actor_email: str, engine: run.Engine, number: str = "") -> dict[str, object]:
+    def held() -> list:
+        return list(ReplenishmentSubmission.objects.filter(
+            confirmed_by=actor_email, status="stopped", updated_at__gte=timezone.now() - _RECENT,
+        ).order_by("created_at")[:20])
+
+    before = held()
+    closed = [submission for submission in before if engine.retire(submission.id)]
+    stopped = held() if closed else before
+    if number:  # 备货编号；还没排到编号的用下单时刻
+        stopped = [submission for submission in stopped if number in _names_of(submission)]
+        if not stopped:
+            return _answer(f"没有停着的{number}。")
+    if len(stopped) > 1:
+        lines = [f"有 {len(stopped)} 次备货停着："]
+        lines += [f"· {_names_of(submission)[0]}：{submission.error[:60]}" for submission in stopped]
+        lines.append(f"回复“继续 {_names_of(stopped[0])[0]}”这样指明接着做哪一次。")
+        return _answer("\n".join(lines))
+    if stopped:
+        run.resume(stopped[0].id, actor_email)
+        return _answer(f"好的，{_names_of(stopped[0])[0]}从没做完的地方接着做，做完在这里告诉你。")
+    if closed:
         return _answer("那次备货的计划都取消或完成了，已经收掉，没有要接着做的。")
-    if stopped is not None:
-        run.resume(stopped.id, actor_email)
-        return _answer("好的，从没做完的地方接着做，做完在这里告诉你。")
     if (unclear := _latest(actor_email, "uncertain")) is not None:
         if unclear.group_status == "uncertain":
             return _answer("群消息不确定有没有发出。请先看群里：有就回“群里有了”，没有就回“群里没有”。")
@@ -166,6 +180,13 @@ def _resend_target(approval_id: int, actor_email: str) -> ReplenishmentSubmissio
     if submission.status != "uncertain" or submission.group_status != "uncertain":
         raise InventoryApiError("这次备货的群消息刚被处理过，没有执行", code="conflict", status=409)
     return submission
+
+
+def _names_of(submission) -> list[str]:
+    """认这次备货的叫法：备货编号；还没排到编号的用下单时刻。"""
+    numbers = [run.main_no(approval) for approval in run.approvals_of(submission.id)]
+    return [number for number in numbers if number] or [
+        f"{submission.created_at.astimezone(run.SHANGHAI):%H:%M}"]
 
 
 def _rebuild_asked(actor_email: str, engine: run.Engine) -> dict[str, object]:

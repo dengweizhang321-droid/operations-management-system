@@ -31,6 +31,8 @@ REPLY_WORDS = {
 }
 # 带备货编号的几句（比对时空格已经去掉）。
 _COMMANDS = (
+    (re.compile(r"继续(备货\d{1,12}|\d{2}:\d{2})"), "continue"),
+    (re.compile(r"继续(\d{2})：(\d{2})"), "continue"),
     (re.compile(r"群里有了(备货\d{1,12})"), "group_sent"),
     (re.compile(r"群里没有(备货\d{1,12})"), "group_missing"),
     (re.compile(r"通知采购(备货\d{1,12})?"), "notify"),
@@ -39,7 +41,7 @@ _COMMANDS = (
 )
 _SENTENCE_END = "。．.！!～~"
 ROWS_PER_IMAGE = 15
-_NOTICE_MARK = {"completed": "📦 ", "stopped": "⚠️ ", "uncertain": "⚠️ ", "review": "⚠️ "}
+_NOTICE_MARK = {"click": "👉 ", "completed": "📦 ", "stopped": "⚠️ ", "uncertain": "⚠️ ", "review": "⚠️ "}
 # 每一项在全部行里都一样时只写一次。
 _FIELDS = (
     ("buyer", "采购"), ("operatorName", "运营"), ("warehouse", "仓库"), ("department", "部门"),
@@ -224,7 +226,7 @@ def _understood(prompt: str) -> tuple[str, str]:
         return word, ""
     for pattern, word in _COMMANDS:
         if matched := pattern.fullmatch(said):
-            return word, matched.group(1) or ""
+            return word, ":".join(part for part in matched.groups() if part)
     return "", ""
 
 
