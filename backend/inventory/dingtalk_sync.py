@@ -13,6 +13,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import time
 import uuid
 from typing import NoReturn
 
@@ -29,6 +30,7 @@ from .write_requests import lock_active_authority
 
 MAX_DWS_OUTPUT_BYTES = 1_048_576
 SYNC_LEASE = timedelta(minutes=5)
+RECHECK_AFTER = 60  # 秒：查过表以后隔了这么久才新建，先按计划编号再查一次
 NAME_SPLIT_RE = re.compile(r"[,，;；/、]+")
 RED_TAG_RE = re.compile(r"</?red>", re.I)
 REPLENISHMENT_MARKER_VERSION = 2
@@ -497,7 +499,10 @@ class DingTalkReplenishmentGateway:
     def sync(self, plan: ReplenishmentPlanItem) -> tuple[str, str]:
         self._verify_schema(plan)
         cells = self._cells(plan)
+        checked = time.time()  # 用墙上时间：电脑睡着的时间要算进去
         matches = self._query_marker(plan.id)
+        if not matches and time.time() - checked > RECHECK_AFTER:  # 这么久了别处可能已经写上
+            matches = self._query_marker(plan.id)
         if len(matches) > 1:
             raise InventoryApiError(
                 "钉钉中存在多条相同系统计划记录，请先人工核对",
