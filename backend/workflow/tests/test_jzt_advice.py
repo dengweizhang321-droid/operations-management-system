@@ -314,9 +314,11 @@ class AccessTests(TestCase):
         read.assert_not_called()
 
     def test_access_names_the_shops_without_reading_any_data(self):
-        with patch("workflow.shop_followup_reads._signed_get") as read, self.assertNumQueries(0):
+        with patch("workflow.shop_followup_reads._signed_get") as read:
             response = signed_get(self.client, self.ACCESS, role="viewer")
         self.assertEqual(response.json(), {"allowed": True, "shops": [CUT, EQUIPMENT]})
+        # 网页代理只认带数据版本的成功响应。
+        self.assertRegex(response["X-Workflow-Data-Revision"], r"^\d+:[a-f0-9]{12}$")
         read.assert_not_called()
 
     def test_bad_conditions_and_unsigned_calls_are_refused(self):
@@ -389,6 +391,7 @@ class SignedAdviceTests(TestCase):
         with patch("workflow.shop_followup_reads.urllib.request.urlopen", self.open_url):
             response = signed_get(self.client, path, role="viewer")
         self.assertEqual(response.status_code, 200, response.content)
+        self.assertIn("X-Workflow-Data-Revision", response)
         result = response.json()
         self.assertEqual(len(result["shops"]), 1)
         shop = result["shops"][0]

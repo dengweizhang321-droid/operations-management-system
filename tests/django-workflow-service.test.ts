@@ -10,6 +10,8 @@ import {
   WORKFLOW_ATTACHMENT_CLEANUP_PATH,
   WORKFLOW_CONSUMER_QUERY_PATH,
   WORKFLOW_INVENTORY_WORK_ITEMS_PATH,
+  WORKFLOW_JZT_ADVICE_ACCESS_PATH,
+  WORKFLOW_JZT_ADVICE_PATH,
   WORKFLOW_LAUNCH_PROJECTS_PATH,
   WORKFLOW_OPERATION_RECORDS_PATH,
   WORKFLOW_TASKS_PATH,
@@ -294,4 +296,28 @@ test("workflow allowlists, loopback config, upstream errors and revision failure
     ),
     (error: unknown) => error instanceof PublicApiError && error.status === 503,
   );
+});
+
+test("weekly promotion advice is reader-only and may wait longer than the default timeout", async () => {
+  const ok = () => Response.json({ allowed: true }, { headers: { "x-workflow-data-revision": "4:abcdef123456" } });
+  const fetchImpl: typeof fetch = async (input, init) => {
+    const request = new Request(input, init);
+    assert.equal(new URL(request.url).origin, config.readerBaseUrl);
+    return ok();
+  };
+  for (const path of [WORKFLOW_JZT_ADVICE_PATH, WORKFLOW_JZT_ADVICE_ACCESS_PATH]) {
+    await requestDjangoWorkflowJson(principal, { method: "GET", path, service: "reader" }, { config, fetchImpl });
+    for (const input of [
+      { method: "GET" as const, path, service: "writer" as const },
+      { method: "POST" as const, path, service: "writer" as const, payload: {} },
+    ]) await assert.rejects(requestDjangoWorkflowJson(principal, input, { config, fetchImpl }));
+  }
+  const slow: typeof fetch = (_input, init) => new Promise((resolve, reject) => {
+    const timer = setTimeout(() => resolve(ok()), 80);
+    init?.signal?.addEventListener("abort", () => { clearTimeout(timer); reject(new Error("aborted")); });
+  });
+  const request = { method: "GET" as const, path: WORKFLOW_JZT_ADVICE_PATH, service: "reader" as const };
+  const short = { ...config, timeoutMs: 20 };
+  await assert.rejects(requestDjangoWorkflowJson(principal, request, { config: short, fetchImpl: slow }));
+  await requestDjangoWorkflowJson(principal, request, { config: short, fetchImpl: slow, timeoutMs: 1_000 });
 });

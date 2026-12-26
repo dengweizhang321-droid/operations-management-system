@@ -20,7 +20,8 @@ logger = logging.getLogger(__name__)
 
 CONFIG_NAME = "jzt-advice.json"
 PUSH_MODES = ("notice", "full", "off")
-TOTAL_SECONDS = 60
+# 网页代理最多等 60 秒，这里留几秒余量。
+TOTAL_SECONDS = 55
 INVENTORY_SECONDS = 20
 MAX_MISSING_DAYS = 3
 RECENT_DAYS = 7

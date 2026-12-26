@@ -12,6 +12,7 @@ from django.views.decorators.http import require_GET
 
 from . import jzt_advice
 from .errors import WorkflowApiError
+from .revisions import revision_value
 from .views import _error, _json, _principal
 
 READ_ROLES = {"viewer", "analyst", "operator", "admin"}
@@ -43,7 +44,8 @@ def advice(request):
             as_of = date.fromisoformat(request.GET["asOf"]) if "asOf" in request.GET else timezone.localdate()
         except ValueError as error:
             raise _invalid("asOf 无效") from error
-        return _json(jzt_advice.advise(names, as_of, principal))
+        result = jzt_advice.advise(names, as_of, principal)
+        return _json(result, revision=revision_value())
     except Exception as error:
         return _failed(error)
 
@@ -54,6 +56,6 @@ def access(request):
         principal = _principal(request, READ_ROLES, unrestricted=False)
         if request.GET:
             raise _invalid("查询条件无效")
-        return _json(jzt_advice.access(principal))
+        return _json(jzt_advice.access(principal), revision=revision_value())
     except Exception as error:
         return _failed(error)
