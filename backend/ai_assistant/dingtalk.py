@@ -5,8 +5,10 @@ import base64
 from datetime import timedelta, datetime, UTC
 import hashlib
 import json
+import logging
 from pathlib import Path
 import re
+import time
 from django.db import connection
 from django.utils import timezone
 from sales.auth import Principal
@@ -342,7 +344,7 @@ def _handle_confirm_shortcut(
 
     conv_type = str(getattr(session, "conversation_type", "") or "")
     conv_id = str(getattr(session, "external_conversation_id", "") or "")
-    from . import action_drafts
+    from . import action_drafts, action_outcomes
     if m_confirm:
         code = m_confirm.group(1).upper()
         try:
@@ -393,7 +395,10 @@ def _handle_confirm_shortcut(
                         "fileName": stored["fileName"],
                         "kind": stored["kind"],
                     })
-            status_note = "（已执行过，幂等返回原回执）" if res.get("replayed") else ""
+            if res.get("reconciled"):
+                status_note = "（查到了上次执行的实际结果，本次没有重做）"
+            else:
+                status_note = "（已执行过，幂等返回原回执）" if res.get("replayed") else ""
             attach_note = (
                 f"\n已随消息附上生成文件：{', '.join(d['fileName'] for d in deliveries)}。"
                 if deliveries
@@ -403,8 +408,11 @@ def _handle_confirm_shortcut(
                 f"已确认并执行【{item['title']}】（确认码 {code}）{status_note}。\n"
                 f"动作类型：{item['actionKind']}；执行状态：{item['status']}；确认人：{principal.email}。{attach_note}"
             )
-            return reply, deliveries
+            summary = action_outcomes.result_summary(item.get("receipt"))
+            return (f"{reply}\n{summary}" if summary else reply), deliveries
         except AiError as err:
+            if action_outcomes.is_unknown(err):
+                return f"确认码 {code}：{err}", []
             return f"确认码 {code} 执行未完成：{err}", []
 
     code = m_cancel.group(1).upper()
@@ -423,20 +431,72 @@ def _handle_confirm_shortcut(
         return f"取消确认码 {code} 失败：{err}", []
 
 
+# Room left for the business summaries inside one message (plain_reply cuts at 3000).
+_BUSINESS_FOOTER_LIMIT = 2600
+_REPLY_LIMIT = 2900
+
+
+def _draft_heading(row) -> tuple[str, str]:
+    """A stale-stock warning goes above the title; returns (heading, remaining summary)."""
+    first, _, rest = (row.summary or "").partition("\n")
+    if first.startswith("⚠️"):
+        return f"{first}\n【待确认：{row.title}】", rest
+    return f"【待确认：{row.title}】", row.summary
+
+
+def _business_drafts_footer(principal, session, since_dt) -> str:
+    """Full server-written summaries of the drafts this conversation just asked for."""
+    from . import action_drafts, business_actions
+    from .project_models import AiConfirmedActionDraft
+    drafts = [
+        row for row in AiConfirmedActionDraft.objects.filter(
+            owner_email=principal.email.lower(), status="draft", source_channel="dingtalk",
+            action_kind__in=business_actions.BUSINESS_KINDS, created_at__gte=since_dt,
+        ).order_by("created_at")
+        if business_actions.bound_to(row, session.external_conversation_id)
+    ]
+    prefix = "@志高助手 " if session.conversation_type == "2" else ""
+    text_out, dropped = "", 0
+    for row in drafts:
+        heading, detail = _draft_heading(row)
+        block = (
+            f"\n\n{heading}\n{detail}\n"
+            f"回复「{prefix}确认 {row.confirm_code}」执行，「{prefix}取消 {row.confirm_code}」放弃（只能由发起人本人回复，15 分钟内有效）。"
+        )
+        if len(text_out) + len(block) > _BUSINESS_FOOTER_LIMIT:
+            # A draft whose summary was not shown must not stay confirmable.
+            action_drafts.reject_draft(
+                {"action": "reject", "id": row.id, "reason": "摘要放不进同一条钉钉消息，未展示"}, principal,
+                conversation_type=session.conversation_type, conversation_id=session.external_conversation_id,
+            )
+            dropped += 1
+        else:
+            text_out += block
+    if dropped:
+        text_out += f"\n\n另有 {dropped} 张草稿放不下完整摘要，已作废，请分次下达。"
+    return text_out
+
+
 def _pending_drafts_footer(owner_email: str, since_dt) -> str:
+    from .business_actions import BUSINESS_KINDS
     from .project_models import AiConfirmedActionDraft
     drafts = list(
         AiConfirmedActionDraft.objects.filter(
             owner_email=owner_email.lower(),
             status="draft",
             created_at__gte=since_dt,
-        ).exclude(action_kind="browser_action_draft").order_by("created_at")[:5]
+        ).exclude(action_kind="browser_action_draft")
+        .exclude(source_channel="dingtalk", action_kind__in=BUSINESS_KINDS)
+        .order_by("created_at")[:5]
     )
     if not drafts:
         return ""
     lines = ["", "【待确认动作（15 分钟内有效）】"]
     for d in drafts:
         code = d.confirm_code or d.id[-6:]
+        if d.action_kind in {"replenishment_dispatch_draft", "inventory_plan_action"}:
+            # Orders: the system shows the whole summary itself (a stale-stock warning is its first line).
+            lines.append(d.summary)
         lines.append(f"- {d.title}（确认码：{code}）")
         lines.append(f"  群内请回复「@志高助手 确认 {code}」（私聊直接回复「确认 {code}」）；取消请回复「@志高助手 取消 {code}」。")
     return "\n".join(lines)
@@ -592,6 +652,13 @@ def _step_authorized(
             reply_full += _pending_drafts_footer(principal.email, turn_started)
         deliveries = answer.get("deliveries") or []
         formatted_reply, final_deliveries = _format_and_render_reply(reply_full, principal, deliveries)
+        if principal.role == "admin" and principal.scope is None:
+            # Appended after formatting so the summaries are never rewritten or cut.
+            business = _business_drafts_footer(principal, session, turn_started)
+            if business:
+                if len(formatted_reply) + len(business) > _REPLY_LIMIT:
+                    formatted_reply = formatted_reply[:max(0, _REPLY_LIMIT - len(business) - 10)] + "\n（正文已缩短）"
+                formatted_reply += business
         with mutation(principal):
             row.reply = formatted_reply
             row.prompt = ""  # Canonical user message is now in the AI conversation.
@@ -656,8 +723,27 @@ def _claim_receipt(mode: str = "any"):
         return None
 
 
+logger = logging.getLogger(__name__)
+_STALE_SWEEP_SECONDS = 60
+_next_stale_sweep = 0.0
+
+
+def _close_stale_actions() -> None:
+    """Confirmed actions whose process died are ended without waiting for a reply."""
+    global _next_stale_sweep
+    if time.monotonic() < _next_stale_sweep:
+        return
+    _next_stale_sweep = time.monotonic() + _STALE_SWEEP_SECONDS
+    from . import action_outcomes
+    try:
+        action_outcomes.close_stale_confirmed()
+    except Exception as error:
+        logger.warning("stale_action_sweep_failed error=%s", type(error).__name__)
+
+
 def step(config_reader, sender, *, media_sender=None, media_downloader=None, markdown_sender=None, mode="any"):
     """One durable work item. Sender receives a trusted session and plain text."""
+    _close_stale_actions()
     row = _claim_receipt(mode=mode)
     if row is None:
         return False
