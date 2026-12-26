@@ -405,13 +405,14 @@ def _config_key(scope: str, period: str, reason: str) -> str:
     return f"config:{scope}:{period}:{hashlib.sha256(reason.encode('utf-8')).hexdigest()[:12]}"
 
 
-def _failure_items(shop: dict, result: dict, check_date: date, final: bool) -> list[dict]:
+def _failure_items(shop: dict, result: dict, check_date: date, final: bool, daily: bool) -> list[dict]:
     """某家店没查成时消息里要看得见：检查出错在当天最后一次说，配置写错当天第一次检查就说。"""
     broken = shop.get("configError")
     key = f"missing:{shop['storeKey']}:{check_date.isoformat()}"
-    if broken:  # 每周专门说一次；单独记，改好后当天的缺数提醒还能照发。
+    if broken:  # 每周专门说一次（``daily``：一家都没查时每天）；单独记，改好后当天的缺数提醒还能照发。
         year, week = _week(check_date)
-        key = _config_key(shop["storeKey"], f"{year}-W{week:02d}", broken)
+        period = check_date.isoformat() if daily else f"{year}-W{week:02d}"
+        key = _config_key(shop["storeKey"], period, broken)
     attempt = _attempt(key, "missing", check_date) if final or broken else None
     if not attempt:
         return []
@@ -645,6 +646,8 @@ def check(run_id: str, scheduled: datetime, deliveries: list, sources: dict) -> 
         _lock(shop["storeKey"])
     reconcile(deliveries)
 
+    # 每家都配置写错时一家都没查，和公共配置坏了一样每天说。
+    none_checked = all("configError" in shop for shop in config["shops"])
     entries, stores, failures = [], [], []
     for shop in config["shops"]:
         facts = sources.get(shop["storeKey"]) or {"netshop": None, "sales": None, "inventory": None}
@@ -661,7 +664,7 @@ def check(run_id: str, scheduled: datetime, deliveries: list, sources: dict) -> 
         if failed:
             with transaction.atomic():
                 result = _record_failure(shop, check_date)
-                items = _failure_items(shop, result, check_date, final)
+                items = _failure_items(shop, result, check_date, final, none_checked)
         complete = not failed and all(result[kind].get("state") != "missing" for kind in KIND_LABELS)
         stores.append({"storeKey": shop["storeKey"], "complete": complete, **({"failed": True} if failed else {})})
         entries.append({"shop": shop, "result": result, "items": items, "complete": complete})

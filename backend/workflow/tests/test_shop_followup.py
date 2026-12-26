@@ -1177,6 +1177,18 @@ class ConfigErrorFlowTests(TestCase):
         with patch("workflow.shop_followup_config._read", another_reason):
             self.assertIn(f"{line}今天没查。店铺 {bad} 缺少吉客云店名或渠道名", check(monday + timedelta(days=8)))
 
+    def test_when_no_shop_can_be_checked_the_reason_is_said_every_day(self):
+        def check(day, hour=13):
+            run_id = f"run-{uuid4()}"
+            result = service.check(run_id, datetime(2026, 8, day, hour, tzinfo=service.SHANGHAI), [], {})
+            service.settle(run_id)
+            return result["text"].count("配置写错，今天没查")
+
+        with disabled_accounts(*SHOPS):
+            self.assertEqual(check(17), 4)
+            self.assertEqual(check(17, 18), 0)  # 当天说过了。
+            self.assertEqual(check(18), 4)
+
     def test_unusable_shared_config_is_said_once_a_day_unless_the_reason_changes(self):
         def check(day, hour, reason="读不出来", sent=True):
             run_id = f"run-{uuid4()}"
