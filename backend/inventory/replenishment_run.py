@@ -393,6 +393,27 @@ def main_no(approval: ReplenishmentApproval) -> str:
     return str((approval.snapshot or {}).get("mainNo") or "")
 
 
+def _seen(approval, state) -> dict:
+    """头一次看到审批链接时主行是多少件。审批单取的就是这个数，之后表里再改也不算。"""
+    if "seenQuantity" in approval.progress or not hasattr(state, "quantity"):
+        return approval.progress
+    return {**approval.progress, "seenQuantity": state.quantity}
+
+
+def _not_as_submitted(approval) -> str:
+    """审批单上的数和这次备货的数不一样时要说的话；一样、或没看到过就是空。"""
+    if approval.status != "launched" or "seenQuantity" not in approval.progress:
+        return ""
+    expected = next(row["quantity"] for row in approval.snapshot["rows"] if row["planId"] == approval.main_plan_id)
+    seen = approval.progress["seenQuantity"]
+    if seen == expected:
+        return ""
+    number = main_no(approval)
+    shown = "主行没有备货数量" if seen is None else f"是 {seen:g} 件"
+    return (f"{number} 审批单上{shown}，和这次备货的 {expected:g} 件不同，群消息没发。"
+            f"请先在钉钉撤销这张审批，再回复“重新提交 {number}”")
+
+
 def _comparable(rows: list[dict]) -> dict[str, dict]:
     return {
         row["planId"]: {
@@ -609,6 +630,10 @@ class Engine:
             elif len(self._drop_cancelled(approvals)) != len(approvals):
                 return MORE
         items = {approval.id: items_of(approval) for approval in approvals}
+        # 发起的数和备货的数不一样：当场停，不等别的几张，改回表里的数也不放行。
+        if submission.group_status not in {"sent", "skipped", "uncertain"}:
+            if wrong := [text for approval in approvals if _alive(approval) and (text := _not_as_submitted(approval))]:
+                return self._stop(submission, "；".join(wrong))
 
         if not all(approval.status in {"waiting_click", "launching"} for approval in approvals):
             self._schema()
@@ -690,7 +715,7 @@ class Engine:
                 if asked:
                     self._launched(approval, state)
                 else:
-                    self._clicked_early(approval)
+                    self._clicked_early(approval, state)
                 return MORE
             if state[0] not in {expected, HOLD_MARK}:
                 raise InventoryApiError(
@@ -778,7 +803,7 @@ class Engine:
         if strays := self._strays(approval, items, states):
             return self._stop_on_strays(submission, approval, strays, main_url)
         if main_url:
-            self._clicked_early(approval)
+            self._clicked_early(approval, states[items[0].record_id])
             return MORE
         self._verify(approval, items)
         if len(items) > 1 and self.table.mark_many(
@@ -902,9 +927,9 @@ class Engine:
         if names_ and not self.table.attached(items[0].record_id, names_):
             raise DataChanged(f"{number} 的附图不在了，没有发起审批", approval)
 
-    def _clicked_early(self, approval) -> None:
+    def _clicked_early(self, approval, state) -> None:
         """还没轮到发起、主行却已经有审批单：可能有人点过。不覆盖、不重发，交给人核对。"""
-        self._set(approval, status="uncertain", error=(
+        self._set(approval, status="uncertain", progress=_seen(approval, state), error=(
             f"{main_no(approval)} 这一行已经有审批单了，系统没有再发起，群消息还没发。"
             "请看一下这张单对不对，对的话回复“已经发起了”")[:500])
 
@@ -912,8 +937,9 @@ class Engine:
         with _write():
             approval.status, approval.approval_status, approval.approval_url = "launched", state[0][:64], state[1][:1000]
             approval.launched_at, approval.error = self.now(), ""
+            approval.progress = _seen(approval, state)
             approval.save(update_fields=[
-                "status", "approval_status", "approval_url", "launched_at", "error", "updated_at"])
+                "status", "approval_status", "approval_url", "launched_at", "error", "progress", "updated_at"])
             bump_revision({"kind": "replenishment_approval_launched", "approvalId": approval.id})
 
     def _launch(self, submission, approval, items) -> str:
@@ -970,7 +996,7 @@ class Engine:
             if strays := self._strays(approval, items[approval.id], states):
                 return self._stop_on_strays(submission, approval, strays, url)
             if url:
-                self._launched(approval, (status, url))
+                self._launched(approval, states[record_id])
                 return MORE
             try:  # 等的这段时间里数改过，别让人照着旧图点
                 self._verify(approval, items[approval.id])

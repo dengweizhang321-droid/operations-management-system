@@ -117,6 +117,15 @@ def _number(value: object) -> int | float | None:
     return int(number) if number.is_integer() else number
 
 
+class State(tuple):
+    """（备货审批状态, 审批链接）。``quantity`` 是同一次读到的这一行备货数量，没填是 None。"""
+
+    def __new__(cls, status: str, url: str, quantity: int | float | None) -> "State":
+        state = super().__new__(cls, (status, url))
+        state.quantity = quantity
+        return state
+
+
 class ApprovalTable:
     def __init__(
         self,
@@ -279,19 +288,21 @@ class ApprovalTable:
         )
 
     def approval_state(self, record_id: str) -> tuple[str, str]:
-        """（备货审批状态, 审批链接）。"""
+        """（备货审批状态, 审批链接），另带备货数量。"""
         return self.approval_states([record_id])[record_id]
 
-    def approval_states(self, record_ids: Sequence[str]) -> dict[str, tuple[str, str]]:
+    def approval_states(self, record_ids: Sequence[str]) -> dict[str, State]:
         found = {}
+        quantity = self.gateway.target.fields["plannedQuantity"]["id"]
         for start in range(0, len(record_ids), 100):
             part = list(record_ids[start:start + 100])
-            records = self._records(part, [self._id("approvalStatus"), self._id("approvalUrl")])
+            records = self._records(part, [self._id("approvalStatus"), self._id("approvalUrl"), quantity])
             for record_id in part:
                 cells = records[record_id]
-                found[record_id] = (
+                found[record_id] = State(
                     self._text("approvalStatus", cells.get(self._id("approvalStatus"))),
                     self._text("approvalUrl", cells.get(self._id("approvalUrl"))),
+                    _number(cells.get(quantity)),
                 )
         return found
 
