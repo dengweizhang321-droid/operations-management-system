@@ -749,6 +749,14 @@ class DailySalesReportTests(TestCase):
         self.assertNotIn(erp_jd, shops)
         self._assert_no_netshop_data(shops["志高商用设备旗舰店"])
 
+    def test_merged_tmall_store_kept_under_another_platform_still_finds_its_promotion(self) -> None:
+        # Discovery keeps one platform for a name sold on both 天猫 and 抖音.
+        index = dsr._netshop_shop_index([("志高炊之王专卖店", "抖音"), ("志高亿玖专卖店", "天猫")])
+        self.assertEqual(index[("天猫", "天猫-志高炊之王专卖店")], "志高炊之王专卖店")
+        self.assertEqual(index[("天猫", "天猫-志高亿玖专卖店")], "志高亿玖专卖店")
+        both = dsr._netshop_shop_index([("甲店", "抖音"), ("天猫-甲店", "天猫")])
+        self.assertEqual(both[("天猫", "天猫-甲店")], "天猫-甲店")
+
     def test_split_role_matches_stores_by_platform_and_name(self) -> None:
         erp_jd = "志高商用设备旗舰店（亿用）"
         shop_platforms = [(erp_jd, "京东"), ("志高商用设备旗舰店", "拼多多")]

@@ -373,6 +373,7 @@ def _netshop_shop_index(shop_platforms: list[tuple[str, str]]) -> dict[tuple[str
             if cand not in CONTROLLED_JD_ALIASES or CONTROLLED_JD_ALIASES[cand][0] == shop:
                 index.setdefault(("京东", cand), shop)
             index.setdefault(("天猫", cand), shop)
+            index.setdefault(("天猫", f"天猫-{cand}"), shop)
     return index
 
 
