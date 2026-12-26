@@ -210,6 +210,10 @@ def reply(word: str, number: str, actor_email: str, *, engine) -> dict[str, obje
     named = [approval for approval in mine if not number or run.main_no(approval) == number]
     live = [approval for approval in named if approval.status == "launched"]
     if number and not live:
+        current = _mine(actor_email, (*run.NOT_LAUNCHED, "launching", "uncertain"))
+        replaced = {approval.id for approval in named if approval.status == "voided" and approval.launched_at}
+        if any(run.main_no(item) == number and item.replaces_id not in replaced for item in current):
+            return _answer(f"{number} 还没有发起审批。")
         if any(approval.status == "voided" for approval in named):
             return _answer(f"{number} 已经在重新提交了，不用再发。")
         return _answer(f"没有找到你提交过的{number}。")

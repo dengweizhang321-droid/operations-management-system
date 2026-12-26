@@ -112,7 +112,9 @@ def _continue(actor_email: str, engine: run.Engine, number: str = "") -> dict[st
             return _answer(f"没有停着的{number}。")
     if len(stopped) > 1:
         lines = [f"有 {len(stopped)} 次备货停着："]
-        lines += [f"· {_names_of(submission)[0]}：{submission.error[:60]}" for submission in stopped]
+        for submission in stopped:
+            label, reason = _names_of(submission)[0], submission.error
+            lines.append(f"· {reason[:60]}" if reason.startswith(label) else f"· {label}：{reason[:60]}")
         lines.append(f"回复“继续 {_names_of(stopped[0])[0]}”这样指明接着做哪一次。")
         return _answer("\n".join(lines))
     if stopped:

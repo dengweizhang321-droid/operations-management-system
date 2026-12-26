@@ -65,6 +65,8 @@ class CancelWhileWaitingTests(Case):
         self.assertTrue(self.fake.cell(main, "approvalStatus").startswith("待发起"))
         self.assertFalse(self.files(main))  # 原来那张两个货品的图不能留着
         self.assertEqual(self.fake.cell(second, "approvalStatus"), HOLD)
+        for word in ("resubmit", "cancel_plans"):  # 重新出图的不是“重新提交”
+            self.assertIn("还没有发起审批", self.said(word, "备货3021")["text"])
 
         self.fake.click(main)
         submission = self.drive(submission)
@@ -441,6 +443,8 @@ class SuggestionTests(Case):
         for number in numbers:
             self.assertIn(f"{number}", answered["text"])
         self.assertIn(f"继续 {numbers[0]}", answered["text"])
+        for number in numbers:
+            self.assertNotIn(f"{number}：{number}", answered["text"])
         first.refresh_from_db()
         second.refresh_from_db()
         self.assertEqual((first.status, second.status), ("stopped", "stopped"))
