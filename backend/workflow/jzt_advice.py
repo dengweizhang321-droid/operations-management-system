@@ -76,10 +76,22 @@ def can_view(principal) -> bool:
 
 
 def access(principal) -> dict:
-    """页面打开时先问能不能看、哪些店有数据；不读财报、库存和推广。"""
+    """页面打开时先问能不能看、哪些店有数据；只看身份和配置，不读财报、库存和推广。"""
     if not can_view(principal):
         return {"allowed": False, "shops": []}
-    return {"allowed": True, "shops": [shop["shopName"] for shop in load_config()["shops"]]}
+    shops = [shop["shopName"] for shop in load_config()["shops"]]
+    return {"allowed": True, "shops": shops, "otherShops": _other_shops(shops)}
+
+
+def _other_shops(shops: list[str]) -> list[str]:
+    """没有京准通数据的京东店，页面用来说明“另外几家没有建议”；读不到就不说。"""
+    try:
+        rows = _read("jd-store-accounts.json")["stores"]
+        return list(dict.fromkeys(
+            row["shopName"] for row in rows if row.get("enabled") and row["shopName"] not in shops))
+    except (FollowupConfigError, KeyError, TypeError, AttributeError):
+        logger.warning("jzt advice store list unreadable", exc_info=True)
+        return []
 
 
 # ---- 格式 ----

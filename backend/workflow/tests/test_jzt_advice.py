@@ -316,7 +316,9 @@ class AccessTests(TestCase):
     def test_access_names_the_shops_without_reading_any_data(self):
         with patch("workflow.shop_followup_reads._signed_get") as read:
             response = signed_get(self.client, self.ACCESS, role="viewer")
-        self.assertEqual(response.json(), {"allowed": True, "shops": [CUT, EQUIPMENT]})
+        self.assertEqual((response.json()["allowed"], response.json()["shops"]), (True, [CUT, EQUIPMENT]))
+        other = response.json()["otherShops"]
+        self.assertTrue(other and not set(other) & {CUT, EQUIPMENT}, other)
         # 网页代理只认带数据版本的成功响应。
         self.assertRegex(response["X-Workflow-Data-Revision"], r"^\d+:[a-f0-9]{12}$")
         read.assert_not_called()

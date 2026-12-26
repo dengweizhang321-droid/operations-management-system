@@ -14,6 +14,7 @@ import {
   type PromotionObjectKind, type PromotionObjectRow, type PromotionSort,
 } from "@/lib/netshop/promotion-insights-contract";
 import MetricTrend from "./MetricTrend";
+import WeeklyPromotionAdvice from "./WeeklyPromotionAdvice";
 import PromotionContributions from "./PromotionContributions";
 import { validatePromotionQuery } from "@/lib/netshop/promotion-insights-query";
 import { CapabilityGap, ComparisonCell, MetricCard, MetricCell, PromotionSection, StoreLevelPromotionNote } from "./presentation";
@@ -216,6 +217,7 @@ export default function PromotionInsightsView(props: NetshopColumnProps) {
     {pageHeading}
     {scopeFilters}
     {productFocusBanner}
+    <WeeklyPromotionAdvice key={authority} platform={platform} shopKeys={selectedShopKeys}/>
     {readStateNotice}
     {!data && <PromotionSection title="推广经营与对象明细"><p className="promotion-caption">{read.status === "loading" && !isBlocked ? "正在读取当前店铺与期间的可信来源…" : "尚未取得当前范围的可信结果；店铺、期间与商品焦点已保留，可重新读取。"}</p></PromotionSection>}
     {data && s && <>
