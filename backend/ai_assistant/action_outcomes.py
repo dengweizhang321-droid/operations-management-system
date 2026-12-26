@@ -58,10 +58,12 @@ def _payload(row) -> dict[str, Any]:
 
 # Both restock creations order goods: a retry may switch from one to the other.
 _PLAN_CREATIONS = ("batch_create_plans", "create_single_plan")
+# What a creation writes when the field is left out.
+_PLAN_DEFAULTS = {"status": "confirmed", "planType": "常规", "requiresInspection": False}
 # Here the title is what gets written; elsewhere it is only the model's name for the action.
 _TITLE_IS_CONTENT = frozenset({
-    "dingtalk_calendar_draft", "dingtalk_todo_draft", "dingtalk_doc_draft", "dingtalk_sheet_draft",
-    "system_knowledge_ingest_draft",
+    "dingtalk_calendar_draft", "dingtalk_todo_draft", "dingtalk_reminder_draft", "dingtalk_doc_draft",
+    "dingtalk_sheet_draft", "system_knowledge_ingest_draft",
 })
 
 
@@ -83,18 +85,38 @@ def content_digest(action_kind: str, payload: dict[str, Any]) -> str:
     basis = payload.get("basis")
     if isinstance(basis, dict) and isinstance(basis.get("request"), dict):
         payload = {key: value for key, value in basis["request"].items() if value is not None}
-    ignored = {"sourceConversationId", "acknowledgeStale", "skipFreshnessCheck", "title", "summary"}
+    ignored = {"sourceConversationId", "acknowledgeStale", "skipFreshnessCheck", "title", "summary",
+               # What the model calls the group or person; the message goes by the id.
+               "targetLabel"}
     if action_kind in _TITLE_IS_CONTENT:
         ignored.discard("title")
     content = {key: value for key, value in payload.items() if key not in ignored}
-    if content.get("subAction") in _PLAN_CREATIONS:
-        content.pop("notes", None)
-        if isinstance(content.get("items"), list):
-            content["items"] = [
-                {key: value for key, value in item.items() if key != "notes"} if isinstance(item, dict) else item
-                for item in content["items"]
-            ]
+    if action_kind == "inventory_plan_action":
+        content = _inventory_content(content)
     return digest({"actionKind": action_kind, "payload": content})
+
+
+def _inventory_content(content: dict[str, Any]) -> dict[str, Any]:
+    """One spelling per inventory write: the order of a list, the product's name, one plan or a batch of one."""
+    if content.get("subAction") in _PLAN_CREATIONS:
+        shared = {key: value for key, value in content.items() if key not in {"subAction", "items"}}
+        items = content.get("items") if isinstance(content.get("items"), list) else [{}]
+        content = {"subAction": "create_plans", "items": [
+            {
+                key: value
+                for key, value in {**shared, **{k: v for k, v in item.items() if v not in (None, "")}}.items()
+                if key not in {"notes", "productName"} and value not in (None, "")
+                and not (key in _PLAN_DEFAULTS and value == _PLAN_DEFAULTS[key])
+            } if isinstance(item, dict) else item
+            for item in items
+        ]}
+    elif content.get("planId") and not content.get("planIds"):
+        content = {**content, "planIds": [content["planId"]]}
+        del content["planId"]
+    return {
+        key: sorted(value, key=canonical) if isinstance(value, list) else value
+        for key, value in content.items() if key != "productName"
+    }
 
 
 def row_content_digest(row) -> str:

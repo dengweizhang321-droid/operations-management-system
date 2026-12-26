@@ -230,6 +230,66 @@ class PiFullAutoAuthorizationTests(TestCase):
         event = PiEvent.objects.get(session=session, event_type="auto_action_executed")
         self.assertIn("1 条", json.loads(event.data_json)["receiptSummary"]["shortfall"])
 
+    def test_reminders_that_differ_only_in_title_are_both_written(self):
+        # The title is the reminder: "[提醒] 标题" is what lands in DingTalk.
+        session, _ = self._create_codex_session(self.admin, tag="remind", executionAuthorization="full_auto")
+        operation = self._full_auto_operation(session, 7)
+        receipt = ({"channel": "dws_bridge", "result": {"ok": True}}, None)
+        with mock.patch("ai_assistant.action_drafts.dispatch_action_payload", return_value=receipt) as dispatch:
+            for number, title in enumerate(("交周报", "给供应商回电话", "交周报")):
+                pi_full_auto.run_command("prepare_dingtalk_action_draft", {
+                    "actionKind": "dingtalk_reminder_draft", "title": title, "payload": {},
+                }, operation, self.admin, f"req-remind-{number}")
+        self.assertEqual(dispatch.call_count, 2)
+
+    def test_the_same_write_said_another_way_is_not_written_again(self):
+        session, _ = self._create_codex_session(self.admin, tag="other-way", executionAuthorization="full_auto")
+        receipt = ({"channel": "inventory_writer_hmac", "result": {"ok": True, "planIds": ["plan-1"]}}, None)
+        bot = {"actionKind": "dingtalk_bot_notify_draft", "title": "通知", "payload": {
+            "targetKind": "group", "targetId": "cid-ops", "content": "明早盘点", "targetLabel": "备货群"}}
+        relabelled = {**bot, "payload": {**bot["payload"], "targetLabel": "运营备货群"}}
+        lines = [{"productCode": "ZG-A", "plannedQuantity": 5}, {"productCode": "ZG-B", "plannedQuantity": 6}]
+        single = {"subAction": "create_single_plan", "title": "单", "productCode": "ZG-C",
+                  "warehouse": "广东仓", "plannedQuantity": 7}
+        batch = {"subAction": "batch_create_plans", "title": "批", "warehouse": "广东仓", "items": lines}
+        group = {"subAction": "notify_replenishment_group", "title": "g", "planIds": ["p1", "p2"]}
+        cases = [
+            ("群里叫法", "prepare_dingtalk_action_draft", bot, relabelled),
+            ("条目顺序", "execute_inventory_plan_action", batch, {**batch, "items": lines[::-1]}),
+            ("单条改批量", "execute_inventory_plan_action", single, {
+                "subAction": "batch_create_plans", "title": "批",
+                "items": [{"productCode": "ZG-C", "plannedQuantity": 7, "warehouse": "广东仓", "status": "confirmed"}]}),
+            ("补上产品名", "execute_inventory_plan_action",
+             {**single, "productCode": "ZG-D"}, {**single, "productCode": "ZG-D", "productName": "直饮机"}),
+            ("计划编号顺序", "execute_inventory_plan_action", group, {**group, "planIds": ["p2", "p1"]}),
+        ]
+        for number, (name, tool, first, second) in enumerate(cases, start=20):
+            operation = self._full_auto_operation(session, number)
+            with self.subTest(case=name), mock.patch(
+                    "ai_assistant.action_drafts.dispatch_action_payload", return_value=receipt) as dispatch:
+                pi_full_auto.run_command(tool, first, operation, self.admin, f"req-{number}-a")
+                again = pi_full_auto.run_command(tool, second, operation, self.admin, f"req-{number}-b")
+                self.assertEqual(dispatch.call_count, 1)
+                self.assertTrue(again["replayed"])
+
+    def test_writes_that_do_differ_are_all_written(self):
+        session, _ = self._create_codex_session(self.admin, tag="differ", executionAuthorization="full_auto")
+        operation = self._full_auto_operation(session, 30)
+        receipt = ({"channel": "inventory_writer_hmac", "result": {"ok": True}}, None)
+        line = {"productCode": "ZG-A", "plannedQuantity": 5}
+        batch = {"subAction": "batch_create_plans", "title": "批", "warehouse": "广东仓", "items": [line]}
+        image = {"actionKind": "system_space_image_draft", "title": "图", "payload": {"brand": "志高", "productName": "直饮机"}}
+        with mock.patch("ai_assistant.action_drafts.dispatch_action_payload", return_value=receipt) as dispatch:
+            for number, items in enumerate(([line], [line, line], [{**line, "plannedQuantity": 6}])):
+                pi_full_auto.run_command("execute_inventory_plan_action", {**batch, "items": items},
+                                         operation, self.admin, f"req-differ-{number}")
+            # Here the product name is what gets drawn.
+            for number, name in enumerate(("直饮机", "热水器")):
+                pi_full_auto.run_command("prepare_dingtalk_action_draft",
+                                         {**image, "payload": {**image["payload"], "productName": name}},
+                                         operation, self.admin, f"req-image-{number}")
+        self.assertEqual(dispatch.call_count, 5)
+
     def test_todos_that_differ_in_title_are_both_written(self):
         session, _ = self._create_codex_session(self.admin, tag="todo", executionAuthorization="full_auto")
         operation = self._full_auto_operation(session, 3)
