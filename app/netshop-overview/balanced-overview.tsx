@@ -666,11 +666,14 @@ export default function BalancedOverview({
     });
   }, [data, siblingData, isMultiPlatformMerged, promoLineMetric]);
 
-  // Classify shop health transparently using pure platform metrics only
+  // Classify shop health transparently against the full platform directory benchmark (never distorted by single-shop selection)
+  const benchmarkPlatformTotal = directoryData?.summary.payment.value ?? totalSalesCents;
   const getShopHealth = (shop: ShopRowEntry): { tone: "core" | "steady" | "watch"; label: string } => {
-    const refData = shop.platform === data?.filters.platform ? data : siblingData;
+    const primaryPlatformRef = directoryData ?? data;
+    const refData = shop.platform === primaryPlatformRef?.filters.platform ? primaryPlatformRef : siblingData;
     const avgCvr = refData?.summary.conversion.value ?? null;
     const avgRoas = refData?.summary.roas.value ?? null;
+    const denomSales = isMultiPlatformMerged ? totalSalesCents : refData?.summary.payment.value ?? benchmarkPlatformTotal;
     const shopCvr = shop.metrics.conversion.value;
     const shopRoas = shop.metrics.roas.value;
     const prevPay = shop.comparisons.payment.previous.value;
@@ -679,8 +682,8 @@ export default function BalancedOverview({
     const sharpDrop = prevPay !== null && prevPay < -0.2;
     if (lowCvr || lowRoas || sharpDrop) return { tone: "watch", label: "需关注" };
     const share =
-      totalSalesCents && totalSalesCents > 0 && shop.metrics.payment.value !== null
-        ? shop.metrics.payment.value / totalSalesCents
+      denomSales && denomSales > 0 && shop.metrics.payment.value !== null
+        ? shop.metrics.payment.value / denomSales
         : 0;
     if (share >= 0.25) return { tone: "core", label: "核心主力" };
     return { tone: "steady", label: "稳健运行" };
@@ -709,7 +712,7 @@ export default function BalancedOverview({
     change({ platform, outlets: [shopKey] });
   };
 
-  const watchCount = combinedShops.filter((s) => getShopHealth(s).tone === "watch").length;
+  const watchCount = stripShops.filter((s) => getShopHealth(s).tone === "watch").length;
 
   return (
     <div className="balanced-overview nr-root" aria-label="纯平台网店总览">
@@ -1232,7 +1235,7 @@ export default function BalancedOverview({
               <div>
                 <h2>全部网店平台健康排行矩阵</h2>
                 <p className="nr-card-sub">
-                  共 {combinedShops.length} 家授权网店 · {data.periods.current.days} 天 · 点击任意行在右侧抽屉查看 7 日均线与单店详情
+                  共 {stripShops.length} 家授权网店 · {data.periods.current.days} 天 · 点击任意行在右侧抽屉查看 7 日均线与单店详情
                 </p>
               </div>
               {selectedShopKey && (
@@ -1241,12 +1244,12 @@ export default function BalancedOverview({
                   className="nr-btn"
                   onClick={() => selectShopCard(options.platform, null)}
                 >
-                  清除单店筛选，看全部店
+                  清除单店聚焦，恢复全店指标与走势
                 </button>
               )}
             </header>
 
-            {data.shopPagination.total === 0 || mainKeys.every((k) => data.summary[k].value === null) ? (
+            {stripShops.length === 0 || (mainKeys.every((k) => data.summary[k].value === null) && (!directoryData || mainKeys.every((k) => directoryData.summary[k].value === null))) ? (
               <div className="nr-empty-box" role="status">
                 {data.shopPagination.total === 0
                   ? "当前授权范围暂无已导入的商品或推广数据。"
@@ -1271,12 +1274,13 @@ export default function BalancedOverview({
                     </tr>
                   </thead>
                   <tbody>
-                    {combinedShops.map((shop, idx) => {
+                    {stripShops.map((shop, idx) => {
                       const health = getShopHealth(shop);
                       const payVal = shop.metrics.payment.value;
+                      const matrixDenom = isMultiPlatformMerged ? totalSalesCents : benchmarkPlatformTotal;
                       const share =
-                        totalSalesCents && totalSalesCents > 0 && payVal !== null
-                          ? Math.max(0, Math.min(1, payVal / totalSalesCents))
+                        matrixDenom && matrixDenom > 0 && payVal !== null
+                          ? Math.max(0, Math.min(1, payVal / matrixDenom))
                           : null;
                       const prevPay = shop.comparisons.payment.previous;
                       const isRowSelected = selectedShopKey === shop.shopKey;
@@ -1295,6 +1299,7 @@ export default function BalancedOverview({
                                 {shop.platform}
                               </span>
                               <strong>{shop.shopName}</strong>
+                              {isRowSelected && <span className="nr-kpi-tag">当前聚焦</span>}
                             </div>
                           </td>
                           <td>

@@ -15,6 +15,29 @@ const fmtCny = (cents: number | null) => {
 const fmtInt = (v: number | null) =>
   v === null || !Number.isFinite(v) ? "—" : Math.round(v).toLocaleString("zh-CN");
 
+function fmtUvValue(
+  uvMetric: StoreOverviewResponse["summary"]["uvValue"],
+  payment: StoreOverviewResponse["summary"]["payment"],
+  visitors: StoreOverviewResponse["summary"]["visitors"],
+): string {
+  if (uvMetric.value !== null && Number.isFinite(uvMetric.value)) {
+    return `${formatOverviewMetric(uvMetric, "yuan")} 元`;
+  }
+  if (
+    payment.status === "available" &&
+    visitors.status === "available" &&
+    payment.value !== null &&
+    visitors.value !== null &&
+    visitors.value > 0
+  ) {
+    return `¥${(payment.value / 100 / visitors.value).toLocaleString("zh-CN", {
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    })}`;
+  }
+  return "—";
+}
+
 /** On-demand period breakdown table for Red Box 1「表：分期」(reads existing /api/netshop/store-overview). */
 export function ProductsPeriodTable({
   props,
@@ -136,7 +159,7 @@ export function ProductsPeriodTable({
                 <td>{fmtInt(data.summary.visitors.value)}</td>
                 <td>{fmtInt(data.summary.customers.value)}</td>
                 <td>{formatOverviewMetric(data.summary.conversion)}</td>
-                <td>{formatOverviewMetric(data.summary.uvValue, "yuan")} 元</td>
+                <td>{fmtUvValue(data.summary.uvValue, data.summary.payment, data.summary.visitors)}</td>
                 <td>{fmtCny(data.summary.spend.value)}</td>
                 <td>{formatOverviewMetric(data.summary.roas)}</td>
                 {props.context.previous && (
@@ -182,7 +205,7 @@ export function ProductsPeriodTable({
                   <td>{fmtInt(row.metrics.visitors.value)}</td>
                   <td>{fmtInt(row.metrics.customers.value)}</td>
                   <td>{formatOverviewMetric(row.metrics.conversion)}</td>
-                  <td>{formatOverviewMetric(row.metrics.uvValue, "yuan")}</td>
+                  <td>{fmtUvValue(row.metrics.uvValue, row.metrics.payment, row.metrics.visitors)}</td>
                   <td>
                     <div className="nr-cell-stack">
                       <span>{fmtCny(row.metrics.spend.value)}</span>
