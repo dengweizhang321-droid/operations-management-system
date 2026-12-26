@@ -308,6 +308,7 @@ export default function BalancedOverview({
   const [promoLineMetric, setPromoLineMetric] = useState<"roas" | "promotionPayment">("roas");
   const [showAllPlatforms, setShowAllPlatforms] = useState(false);
   const [loaded, setLoaded] = useState<{ key: string; scope: string; data: StoreOverviewResponse } | null>(null);
+  const [directoryLoaded, setDirectoryLoaded] = useState<{ key: string; data: StoreOverviewResponse } | null>(null);
   const [siblingLoaded, setSiblingLoaded] = useState<{ key: string; data: StoreOverviewResponse | null }>({
     key: "",
     data: null,
@@ -345,6 +346,21 @@ export default function BalancedOverview({
     yearAgo: options.yearAgo ? "1" : "0",
   });
   const siblingQuery = siblingParams.toString();
+
+  const directoryParams = new URLSearchParams({
+    platform: options.platform,
+    startDate,
+    endDate,
+    periodKind,
+    trendGrain: options.trend,
+    detailGrain: options.detail,
+    detailPage: "1",
+    shopPage: "1",
+    previous: options.previous ? "1" : "0",
+    yearAgo: options.yearAgo ? "1" : "0",
+  });
+  const directoryQuery = directoryParams.toString();
+  const directoryKey = `${directoryQuery}|${retry}|${JSON.stringify(currentUser)}`;
 
   const principalKey = currentUser?.email
     ? JSON.stringify([currentUser.email, currentUser.role, currentUser.scopeRestricted, currentUser.displayName])
@@ -398,6 +414,9 @@ export default function BalancedOverview({
         }
         if (principalKey) writeViewSnapshot(principalKey, "netshop-balanced-overview", query, decoded, 90_000);
         setLoaded({ key: requestKey, scope: filterScope, data: decoded });
+        if (options.outlets.length === 0) {
+          setDirectoryLoaded({ key: directoryKey, data: decoded });
+        }
         setFailure(null);
       })
       .catch((e) => {
@@ -406,7 +425,22 @@ export default function BalancedOverview({
         }
       });
     return () => controller.abort();
-  }, [query, requestKey, filterScope, principalKey, options.platform, options.trend, options.detail, options.outlets, startDate, endDate]);
+  }, [query, requestKey, directoryKey, filterScope, principalKey, options.platform, options.trend, options.detail, options.outlets, startDate, endDate]);
+
+  // Preserve full platform shop strip when focusing a single store so other shops never collapse
+  useEffect(() => {
+    if (options.outlets.length === 0) return;
+    if (directoryLoaded?.key === directoryKey) return;
+    const controller = new AbortController();
+    void requestJson<unknown>(`/api/netshop/store-overview?${directoryQuery}`, { signal: controller.signal })
+      .then((v) => {
+        if (controller.signal.aborted) return;
+        const decoded = decodeStoreOverview(v);
+        setDirectoryLoaded({ key: directoryKey, data: decoded });
+      })
+      .catch(() => undefined);
+    return () => controller.abort();
+  }, [options.outlets.length, directoryKey, directoryQuery, directoryLoaded?.key]);
 
   // Optional best-effort sibling platform read ONLY when user toggles "全部平台" (restricted 403 silently skipped)
   useEffect(() => {
@@ -506,6 +540,32 @@ export default function BalancedOverview({
     }
     return entries.sort((a, b) => (b.metrics.payment.value ?? -1) - (a.metrics.payment.value ?? -1));
   }, [data, siblingData, query, siblingQuery]);
+
+  const directoryData =
+    options.outlets.length === 0
+      ? data
+      : directoryLoaded?.key === directoryKey
+        ? directoryLoaded.data
+        : null;
+
+  // Full shop strip list: never collapses sibling shops when focusing a single store
+  const stripShops = useMemo<ShopRowEntry[]>(() => {
+    if (options.outlets.length > 0 && directoryData && directoryData.shops.length > 0) {
+      return directoryData.shops
+        .map((shop) => ({
+          platform: directoryData.filters.platform,
+          shopKey: shop.shopKey,
+          shopName: shop.shopName,
+          metrics: shop.metrics,
+          comparisons: shop.comparisons,
+          token: directoryData.overviewToken,
+          scopeKey: directoryData.scopeKey,
+          query: directoryQuery,
+        }))
+        .sort((a, b) => (b.metrics.payment.value ?? -1) - (a.metrics.payment.value ?? -1));
+    }
+    return combinedShops;
+  }, [options.outlets.length, directoryData, directoryQuery, combinedShops]);
 
   const isMultiPlatformMerged = Boolean(showAllPlatforms && options.outlets.length === 0 && siblingData && data);
 
@@ -762,6 +822,23 @@ export default function BalancedOverview({
         </div>
 
         <div className="nr-context-spacer">
+          {(() => {
+            const latestCutoff = (data?.freshness ?? [])
+              .map((f) => f.dataThrough)
+              .filter((d): d is string => Boolean(d))
+              .sort()
+              .at(-1);
+            return latestCutoff && endDate > latestCutoff && startDate <= latestCutoff && onApplyPeriod ? (
+              <button
+                type="button"
+                className="nr-cutoff-chip"
+                title={`当前所选截止日 ${endDate} 晚于最新数据日 ${latestCutoff}，对齐后可恢复完整转化率与环比`}
+                onClick={() => onApplyPeriod(startDate, latestCutoff)}
+              >
+                数据截至 {latestCutoff.slice(5)} · 对齐
+              </button>
+            ) : null;
+          })()}
           {watchCount > 0 && (
             <span className="nr-health-pill" data-tone="watch">
               ● {watchCount} 店需关注
@@ -877,20 +954,30 @@ export default function BalancedOverview({
                     {isMultiPlatformMerged ? "全平台" : options.platform}
                   </span>
                   <span className="nr-shop-card-name">
-                    看全部店 ({isMultiPlatformMerged ? combinedShops.length : shopOptions.length || data.shopPagination.total})
+                    看全部店 ({isMultiPlatformMerged ? combinedShops.length : directoryData?.shopOptions.length || shopOptions.length || data.shopPagination.total})
                   </span>
                 </div>
                 <div className="nr-shop-card-bottom">
-                  <span className="nr-shop-card-val">{fmtCnyCompact(totalSalesCents)}</span>
+                  <span className="nr-shop-card-val">
+                    {fmtCnyCompact(
+                      options.outlets.length > 0 && directoryData
+                        ? directoryData.summary.payment.value
+                        : totalSalesCents,
+                    )}
+                  </span>
                   {!isMultiPlatformMerged && options.previous && (
                     <NetshopDeltaPill
-                      value={data.comparisons.payment.previous.status === "available" ? data.comparisons.payment.previous.value : null}
+                      value={
+                        (options.outlets.length > 0 && directoryData ? directoryData : data).comparisons.payment.previous.status === "available"
+                          ? (options.outlets.length > 0 && directoryData ? directoryData : data).comparisons.payment.previous.value
+                          : null
+                      }
                     />
                   )}
                 </div>
               </button>
 
-              {combinedShops.map((shop) => {
+              {stripShops.map((shop) => {
                 const health = getShopHealth(shop);
                 const isSelected = selectedShopKey === shop.shopKey;
                 const prev = shop.comparisons.payment.previous;

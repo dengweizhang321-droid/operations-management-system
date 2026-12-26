@@ -25,11 +25,18 @@
   --nr-radius: 10px;
   --nr-radius-sm: 7px;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 14px;
   min-width: 0;
+  max-width: 100%;
   color: var(--nr-ink);
   font-size: 13px;
   line-height: 1.5;
+}
+
+.nr-root > * {
+  min-width: 0;
+  max-width: 100%;
 }
 
 .nr-root *,
@@ -361,8 +368,11 @@
 /* Compact Single-Row Shop Selector Strip (Overview) */
 .nr-shop-strip-wrap {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 6px;
   min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
 }
 
 .nr-shop-strip {
@@ -661,6 +671,11 @@ button.nr-kpi-card:hover {
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 14px;
   min-width: 0;
+  max-width: 100%;
+}
+
+.nr-grid-2 > * {
+  min-width: 0;
 }
 
 /* Interactive SVG Charts */
@@ -710,12 +725,13 @@ button.nr-kpi-card:hover {
   position: relative;
   width: 100%;
   min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
 }
 
 .nr-chart-stage svg {
   display: block;
-  width: 100%;
-  height: auto;
+  max-width: 100%;
   overflow: visible;
 }
 

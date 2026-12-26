@@ -264,20 +264,22 @@ export function NetshopDualAxisChart({
   onSelectPoint?: (point: NetshopChartPoint, index: number) => void;
 }) {
   const gradId = useId().replace(/:/g, "");
-  const stageRef = useRef<HTMLDivElement>(null);
+  const [stageEl, setStageEl] = useState<HTMLDivElement | null>(null);
   const [width, setWidth] = useState(680);
   const [hoverIndex, setHoverIndex] = useState<number | null>(null);
   const [pinnedIndex, setPinnedIndex] = useState<number | null>(null);
 
   useEffect(() => {
-    const el = stageRef.current;
-    if (!el) return;
-    const update = () => setWidth(Math.max(320, Math.floor(el.clientWidth)));
+    if (!stageEl) return;
+    const update = () => {
+      const next = Math.max(320, Math.floor(stageEl.clientWidth));
+      setWidth((prev) => (prev === next ? prev : next));
+    };
     update();
     const ro = new ResizeObserver(update);
-    ro.observe(el);
+    ro.observe(stageEl);
     return () => ro.disconnect();
-  }, []);
+  }, [stageEl]);
 
   const hasPrimary = useMemo(
     () => points.some((p) => p.primary !== null && Number.isFinite(p.primary)),
@@ -391,10 +393,12 @@ export function NetshopDualAxisChart({
 
       <div
         className="nr-chart-stage"
-        ref={stageRef}
+        ref={setStageEl}
         onPointerLeave={() => setHoverIndex(null)}
       >
         <svg
+          width={width}
+          height={height}
           viewBox={`0 0 ${width} ${height}`}
           role="img"
           aria-label={`${primaryLabel}${secondaryLabel ? `与${secondaryLabel}` : ""}趋势图`}
@@ -767,19 +771,21 @@ export function NetshopMultiSeriesChart({
   height?: number;
   emptyText?: string;
 }) {
-  const stageRef = useRef<HTMLDivElement>(null);
+  const [stageEl, setStageEl] = useState<HTMLDivElement | null>(null);
   const [width, setWidth] = useState(640);
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
 
   useEffect(() => {
-    const el = stageRef.current;
-    if (!el) return;
-    const update = () => setWidth(Math.max(320, Math.floor(el.clientWidth)));
+    if (!stageEl) return;
+    const update = () => {
+      const next = Math.max(320, Math.floor(stageEl.clientWidth));
+      setWidth((prev) => (prev === next ? prev : next));
+    };
     update();
     const ro = new ResizeObserver(update);
-    ro.observe(el);
+    ro.observe(stageEl);
     return () => ro.disconnect();
-  }, []);
+  }, [stageEl]);
 
   const activeSeries = series.slice(0, 6);
   const allValues = activeSeries.flatMap((s) =>
@@ -830,8 +836,8 @@ export function NetshopMultiSeriesChart({
         })}
       </div>
 
-      <div className="nr-chart-stage" ref={stageRef} onPointerLeave={() => setHoverIdx(null)}>
-        <svg viewBox={`0 0 ${width} ${height}`} role="img" aria-label="多对象趋势对比图">
+      <div className="nr-chart-stage" ref={setStageEl} onPointerLeave={() => setHoverIdx(null)}>
+        <svg width={width} height={height} viewBox={`0 0 ${width} ${height}`} role="img" aria-label="多对象趋势对比图">
           {[0, 1, 2, 3].map((t) => {
             const val = maxVal - ((maxVal - minVal) * t) / 3;
             const y = padTop + (plotH * t) / 3;
@@ -977,19 +983,21 @@ export function NetshopQuadrantScatter({
   height?: number;
   emptyText?: string;
 }) {
-  const stageRef = useRef<HTMLDivElement>(null);
+  const [stageEl, setStageEl] = useState<HTMLDivElement | null>(null);
   const [width, setWidth] = useState(520);
   const [hovered, setHovered] = useState<NetshopScatterPoint | null>(null);
 
   useEffect(() => {
-    const el = stageRef.current;
-    if (!el) return;
-    const update = () => setWidth(Math.max(300, Math.floor(el.clientWidth)));
+    if (!stageEl) return;
+    const update = () => {
+      const next = Math.max(300, Math.floor(stageEl.clientWidth));
+      setWidth((prev) => (prev === next ? prev : next));
+    };
     update();
     const ro = new ResizeObserver(update);
-    ro.observe(el);
+    ro.observe(stageEl);
     return () => ro.disconnect();
-  }, []);
+  }, [stageEl]);
 
   if (!points.length) return <div className="nr-empty-box">{emptyText}</div>;
 
@@ -1027,8 +1035,8 @@ export function NetshopQuadrantScatter({
         </span>
       </div>
 
-      <div className="nr-chart-stage" ref={stageRef} onPointerLeave={() => setHovered(null)}>
-        <svg viewBox={`0 0 ${width} ${height}`} role="img" aria-label="流量与转化四象限散点图">
+      <div className="nr-chart-stage" ref={setStageEl} onPointerLeave={() => setHovered(null)}>
+        <svg width={width} height={height} viewBox={`0 0 ${width} ${height}`} role="img" aria-label="流量与转化四象限散点图">
           {/* Quadrant subtle background for watch zone (high traffic, low conversion) */}
           <rect
             x={refX}
