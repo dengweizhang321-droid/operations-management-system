@@ -412,3 +412,41 @@ class ProductInsightsTests(TestCase):
             self.read()
         self.assertEqual(failure.exception.code, "source_not_ready")
         self.assertEqual(next_phase[0], 0)
+
+    def test_jd_daily_empty_cells_preserve_sum_and_keep_absent_refund_unavailable(self):
+        sold = self.fact(product="SPU-SOLD")
+        NetshopRow.objects.filter(pk=sold.pk).update(
+            metrics_json={"成交金额": 10.0, "成交商品件数": 2, "商品访客数": 100, "成交客户数": 10, "加购客户数": 20},
+            raw_json={"成交金额": 10.0, "成交商品件数": 2, "商品访客数": 100, "成交客户数": 10, "加购客户数": 20, "取消及售后退款金额": 5.0},
+            refund_amount_cents=0,
+        )
+        zero_row = self.fact(product="SPU-ZERO")
+        NetshopRow.objects.filter(pk=zero_row.pk).update(
+            metrics_json={"商品访客数": 25},
+            raw_json={
+                "商品访客数": 25,
+                "成交金额": None,
+                "成交商品件数": None,
+                "成交客户数": None,
+                "加购客户数": None,
+                "取消及售后退款金额": None,
+            },
+            transaction_amount_cents=0,
+            transaction_quantity=0,
+            visitors=25,
+            transaction_customers=0,
+            add_cart_customers=0,
+            refund_amount_cents=0,
+        )
+        result = self.read()
+        summary = result["sections"]["summary"]
+        self.assertEqual(summary["payment"]["status"], "available")
+        self.assertEqual(summary["payment"]["value"], 1000)
+        self.assertEqual(summary["quantity"]["value"], 2)
+        self.assertEqual(summary["visitors"]["value"], 125)
+        self.assertEqual(summary["customers"]["value"], 10)
+        self.assertAlmostEqual(summary["conversion"]["value"], 10 / 125)
+        self.assertAlmostEqual(summary["addCartRate"]["value"], 20 / 125)
+        self.assertEqual(summary["refundPayment"]["status"], "unavailable")
+        self.assertEqual(summary["refundPayment"]["reasonCode"], "missing_field")
+        self.assertIsNone(summary["refundPayment"]["value"])
