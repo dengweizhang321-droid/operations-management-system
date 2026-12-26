@@ -595,6 +595,9 @@ export type UnifiedImportResponse = {
   /** 月度财报比该月已有主体少时返回：会被删掉的名单和覆盖它们所需的确认标记。 */
   removedScopes?: FinanceRemovedScope[];
   confirmRemovalToken?: string;
+  /** 销售明细：会被删掉的内容（现成文字），以及确认导入后实际删掉的旧行数。 */
+  removedLines?: string[];
+  deletedRowCount?: number;
   batch?: UnifiedImportBatch | null;
   warnings?: ImportIssue[];
   errors?: ImportIssue[];
@@ -956,8 +959,8 @@ export type ImportFeedback = {
   title: string;
   message: string;
   details: string[];
-  /** 仅财报少主体时有：确认只对拦下时的那份文件有效。 */
-  confirmRemoval?: { file: File; token: string };
+  /** 仅财报少主体或销售缺数据时有：确认只对拦下时的那份文件（销售还有日期范围）有效。 */
+  confirmRemoval?: { file: File; token: string; range?: string };
 };
 
 export const salesRangeMap: Record<SalesRangeLabel, SalesRange> = {

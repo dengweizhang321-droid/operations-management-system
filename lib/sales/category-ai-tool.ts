@@ -112,6 +112,8 @@ export async function getSalesCategoryAnalysisForAi(
   }
   return {
     range: result.range,
+    effectiveRange: result.effectiveRange,
+    periodAdjustedToDataCutoff: result.periodAdjustedToDataCutoff,
     comparisonPeriods: result.comparisonPeriods,
     dataCutoffDate: result.dataCutoffDate,
     categoryHierarchy: result.categoryHierarchy,
@@ -245,6 +247,8 @@ export async function getSalesCategoryPageForExport(
   }
   return {
     range: result.range,
+    effectiveRange: result.effectiveRange,
+    periodAdjustedToDataCutoff: result.periodAdjustedToDataCutoff,
     dataCutoffDate: result.dataCutoffDate,
     filtersApplied: result.filtersApplied,
     // Row-level trend is a nested object; the export is scalar-only (trend.items covers trends).

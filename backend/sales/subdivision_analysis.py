@@ -22,6 +22,7 @@ from .auth import Principal
 from .calculation_cache import reuse
 from .category import (
     DETAIL_TREND_PERIOD_LIMIT,
+    _align_params,
     _base,
     _category_trend,
     _comparison_aggregates,
@@ -29,11 +30,12 @@ from .category import (
     _comparison_periods,
     _comparison_queryset,
     _period_annotation,
+    _range_payload,
     _rate,
     _serialize_category,
     _validate_range,
 )
-from .query import SalesRequestError, add_days, binary_text_key, category_aggregates
+from .query import SalesRequestError, binary_text_key, category_aggregates
 
 PAIR_LIMIT = 5000
 PRODUCT_LIMIT = 50
@@ -362,6 +364,8 @@ def get_subdivision_analysis(params: dict[str, Any], principal: Principal) -> di
         raise SalesRequestError(f"细分数量超过 {subdivisions.LABEL_LIMIT}，暂不支持")
     # The third tab is not narrowed by the category multi-select.
     params = {**params, "categories": []}
+    requested_range = _range_payload(params)
+    params, adjusted = _align_params(params, principal)
     comparisons = _comparison_periods(params["startDate"], params["endDate"])
     scope = {key: value for key, value in params.items() if key not in {"sortBy", "direction", "page", "pageSize", "granularity"}}
     scope["mapVersion"] = mapping.version
@@ -405,7 +409,9 @@ def get_subdivision_analysis(params: dict[str, Any], principal: Principal) -> di
     }
     data_cutoff = max((str(row.get("latest_business_date") or "") for row in computed["rows"]), default="") or None
     return {
-        "range": {"startDate": params["startDate"], "endDate": params["endDate"], "endExclusive": add_days(params["endDate"], 1), "timezone": "Asia/Shanghai"},
+        "range": requested_range,
+        "effectiveRange": _range_payload(params),
+        "periodAdjustedToDataCutoff": adjusted,
         "comparisonPeriods": comparisons,
         "dataCutoffDate": data_cutoff,
         "mapping": mapping.mapping_info(major),

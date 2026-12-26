@@ -27,7 +27,7 @@ sys.path.insert(0, str(HERE))
 import stack_layout  # noqa: E402
 import stack_process  # noqa: E402
 
-SCRIPTS = ("mac_verify_stack", "mac_daemon_supervisor", "mac_publish",
+SCRIPTS = ("mac_verify_stack", "mac_daemon_supervisor", "mac_publish", "mac_control",
            "mac_dingtalk_service", "mac_postgres_backup", "mac_onboard_stores")
 
 
@@ -65,7 +65,7 @@ class FakeTree:
 class TreeCase(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
-        self.tree = FakeTree(Path(self._tmp.name))
+        self.tree = FakeTree(Path(self._tmp.name).resolve())  # as scripts see their own __file__
         self.addCleanup(self._tmp.cleanup)
         self.addCleanup(lambda: [sys.modules.pop(name, None) for name in SCRIPTS])
 
@@ -385,7 +385,8 @@ class AiBrowserTests(TreeCase):
         self.ctx = {"ai_browser_secret": "b" * 64}
         self.signals = []
 
-    def run_ensure(self, records, *, alive=(), listening=(), digest=None, health_pid=None, proc=None, command=None):
+    def run_ensure(self, records, *, alive=(), listening=(), digest=None, health_pid=None, proc=None, command=None,
+                   released=None):
         """ensure_ai_browser with every process and network access faked."""
         running = set(alive)
         proc = proc or FakeProc()
@@ -401,6 +402,8 @@ class AiBrowserTests(TreeCase):
         line = command if command is not None else f"node {self.vs.AI_BROWSER_SCRIPT}"
         with patch.object(self.vs, "pid_alive", side_effect=lambda pid: pid in running), \
                 patch.object(self.vs, "is_port_listening", side_effect=list(listening) or [False]), \
+                patch.object(self.vs, "port_released",
+                             side_effect=lambda port: not self.vs.is_port_listening(port) if released is None else released), \
                 patch.object(self.vs, "probe_ai_browser", side_effect=probe), \
                 patch.object(self.vs, "command_line", return_value=line), \
                 patch.object(self.vs.os, "kill", side_effect=kill), \
@@ -475,6 +478,7 @@ class AiBrowserTests(TreeCase):
         proc = FakeProc(pid=5151)
         with patch.object(self.vs, "pid_alive", side_effect=lambda pid: pid in running), \
                 patch.object(self.vs, "is_port_listening", side_effect=[True, False]), \
+                patch.object(self.vs, "port_released", side_effect=lambda port: not self.vs.is_port_listening(port)), \
                 patch.object(self.vs, "probe_dws_bridge", side_effect=[
                     (True, {"pid": 200, "codeDigest": "stale-digest"}),
                     (True, {"pid": 5151, "codeDigest": current_digest, "dwsFound": True}),
@@ -487,6 +491,33 @@ class AiBrowserTests(TreeCase):
         self.assertEqual(signals, [(200, signal.SIGTERM)])
         popen.assert_called_once()
         self.assertEqual(records["dwsBridge"]["pid"], 5151)
+
+    def test_a_listener_that_does_not_answer_a_connect_is_not_doubled(self):
+        popen = self.run_ensure({}, listening=[False], released=False)
+        popen.assert_not_called()
+        self.assertIn("Warning", self.output)
+
+    def test_dws_bridge_is_neither_doubled_nor_credited_with_another_bridges_answer(self):
+        self.vs.DWS_BRIDGE_SCRIPT.parent.mkdir(parents=True, exist_ok=True)
+        self.vs.DWS_BRIDGE_SCRIPT.write_text("# dws bridge v1\n", encoding="utf-8")
+        records = {}
+        with patch.object(self.vs, "port_released", return_value=False), \
+                patch.object(self.vs.subprocess, "Popen") as popen, contextlib.redirect_stdout(io.StringIO()):
+            self.vs.ensure_dws_bridge(records, {"dws_bridge_secret": "w" * 64})
+        popen.assert_not_called()
+
+        proc = FakeProc(pid=5151)
+
+        def old_bridge_answers():
+            proc.returncode = 1  # the new one lost the port and is gone by the next look
+            return True, {"pid": 200}
+
+        with patch.object(self.vs, "port_released", return_value=True), \
+                patch.object(self.vs, "probe_dws_bridge", side_effect=old_bridge_answers), \
+                patch.object(self.vs.subprocess, "Popen", return_value=proc), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.vs.ensure_dws_bridge(records, {"dws_bridge_secret": "w" * 64})
+        self.assertNotIn("dwsBridge", records)
 
     def test_a_reused_pid_is_not_signalled(self):
         records = {"aiBrowser": {"pid": 100}}
@@ -590,6 +621,15 @@ class FrontendWorkerTests(WorkerCase):
             with self.subTest(recorded=recorded), self.assertRaisesRegex(RuntimeError, "已被其他进程占用"):
                 self.worker.stop(recorded)
         self.assertIsNone(proc.poll())
+
+    def test_a_stranger_is_refused_when_connecting_fails_and_when_lsof_fails(self):
+        self.spawn(self.stranger)
+        with patch.object(stack_process, "is_port_listening", return_value=False), \
+                self.assertRaisesRegex(RuntimeError, "已被其他进程占用"):
+            self.worker.require_no_stranger()
+        with patch.object(stack_process, "listeners_by_port", side_effect=RuntimeError("TimeoutExpired")), \
+                self.assertRaisesRegex(RuntimeError, "无法查询端口"):
+            self.worker.require_no_stranger()
 
     def test_recorded_pid_reused_by_another_program_is_not_signalled(self):
         other = subprocess.Popen(["/bin/sleep", "30"], start_new_session=True)
@@ -697,13 +737,261 @@ class StartWorkerTests(WorkerCase):
         self.assertIsNone(proc.poll())
 
 
+# ---------------------------------------------------------------- Django pid records
+
+FAKE_WAITRESS = r"""
+import http.server, json, pathlib, sys, time
+port = int(next(a for a in sys.argv if a.startswith("--listen=")).rsplit(":", 1)[1])
+if pathlib.Path(f"fail-{port}").exists():
+    sys.exit(1)
+if pathlib.Path(f"delay-{port}").exists():
+    time.sleep(float(pathlib.Path(f"delay-{port}").read_text()))
+class Health(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200); self.end_headers()
+        self.wfile.write(json.dumps(dict.fromkeys(("status", "database", "reader", "writer"), "ready")).encode())
+    def log_message(self, *args): pass
+try:
+    server = http.server.HTTPServer(("127.0.0.1", port), Health)
+except OSError:
+    sys.exit("Error: Port is already in use")
+server.serve_forever()
+"""
+
+
+class DjangoStackCase(TreeCase):
+    """Real stand-ins for the Django services on free loopback ports; the live ports are never touched."""
+
+    def fake_backend(self, root):
+        package = root / "waitress"
+        package.mkdir(parents=True, exist_ok=True)
+        (package / "__init__.py").write_text("", encoding="utf-8")
+        (package / "__main__.py").write_text(FAKE_WAITRESS, encoding="utf-8")
+        return root
+
+    def fake_services(self, table, count):
+        return [(item[0], free_port(), *item[2:]) for item in table[:count]]
+
+    def spawn_service(self, service, cwd=None):
+        _, port, _, role, *_ = service
+        proc = subprocess.Popen(
+            [sys.executable, "-B", "-m", "waitress", f"--listen=127.0.0.1:{port}", f"--ident=teruisi-mac-{role}",
+             "teruisi_backend.wsgi:application"],
+            cwd=cwd or self.backend, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        self.addCleanup(proc.wait)
+        self.addCleanup(proc.kill)
+        self.assertTrue(stack_process.wait_until(lambda: stack_process.is_port_listening(port), 10))
+        return proc
+
+    def dead_pid(self):
+        proc = subprocess.Popen(["/usr/bin/true"])
+        proc.wait()
+        return proc.pid
+
+    def record(self, service, pid):
+        return {"pid": pid, "port": service[1], "processRole": service[3]}
+
+
+class ListenerQueryTests(unittest.TestCase):
+    def test_a_failed_query_is_not_an_empty_port(self):
+        def lsof(code, out="", err=""):
+            return patch.object(stack_process.subprocess, "run",
+                                return_value=subprocess.CompletedProcess([], code, stdout=out, stderr=err))
+
+        ours = "p123\nf5\nn127.0.0.1:8001\n"
+        with lsof(1):
+            self.assertEqual(stack_process.confirmed_listeners(8001), [])
+        with lsof(0, ours):
+            self.assertEqual(stack_process.confirmed_listeners(8001), [123])
+        # A wildcard address holds the port; another address of it, or a longer port number, does not.
+        with lsof(0, "p1\nf3\nn*:8001\np2\nf4\nn[::1]:8001\np3\nf5\nn192.0.2.1:8001\np4\nf6\nn127.0.0.1:18001\n"):
+            self.assertEqual(stack_process.listeners_by_port([8001, 8002]), {8001: [1], 8002: []})
+        with patch.object(stack_process, "is_port_listening", return_value=False):
+            with lsof(1):
+                self.assertTrue(stack_process.port_released(8001))
+            for held in (lsof(0, ours), lsof(2)):
+                with held:
+                    self.assertFalse(stack_process.port_released(8001))
+            with lsof(2):
+                self.assertEqual(stack_process.held_ports([8002, 8001]), [8001, 8002])
+        for failure in (lsof(1, err="lsof: can't read\n"), lsof(2),
+                        patch.object(stack_process.subprocess, "run", side_effect=OSError("no more processes"))):
+            with failure, self.assertRaisesRegex(RuntimeError, "无法查询端口 8001"):
+                stack_process.confirmed_listeners(8001)
+
+    def test_a_listener_on_another_loopback_address_does_not_hold_the_port(self):
+        for family, host, held in ((socket.AF_INET, "127.0.0.1", True), (socket.AF_INET6, "::1", False)):
+            with self.subTest(host=host), socket.socket(family) as s:
+                s.bind((host, 0))
+                s.listen()
+                port = s.getsockname()[1]
+                self.assertEqual(stack_process.confirmed_listeners(port), [os.getpid()] if held else [])
+                self.assertEqual(stack_process.port_released(port), not held)
+
+    def test_a_hung_working_directory_query_is_a_reported_failure(self):
+        with patch.object(stack_process, "confirmed_listeners", return_value=[123]), \
+                patch.object(stack_process, "command_line", return_value="x"), \
+                patch.object(stack_process.subprocess, "run", side_effect=subprocess.TimeoutExpired("lsof", 5)), \
+                self.assertRaisesRegex(RuntimeError, "工作目录"):
+            stack_process.django_owned({"pid": 123, "port": 8001}, Path("/tmp"))
+
+
+class StartStackRecordTests(DjangoStackCase):
+    def setUp(self):
+        super().setUp()
+        self.vs = self.tree.load("mac_verify_stack")
+        self.vs.LOGS_DIR.mkdir(parents=True)
+        self.backend = self.fake_backend(self.vs.BACKEND)
+        self.services = self.fake_services(self.vs.SERVICES, 2)
+        ctx = dict(CTX, role_passwords={item[2]: "p" for item in self.vs.SERVICES})
+        secrets_file = {"TERUISI_DJANGO_INTERNAL_SECRET": "i" * 40, "AI_SECRET_ENCRYPTION_KEY": "k" * 40}
+        for name, value in (("SERVICES", self.services), ("VENV_PYTHON", Path(sys.executable))):
+            self.patch(self.vs, name, value)
+        for name in ("ensure_postgres_running", "stop_conflicting_old_sqlite_dev_ports", "ensure_dws_bridge",
+                     "ensure_ai_browser", "start_worker", "ensure_ai_runtime"):
+            self.patch(self.vs, name, lambda *a, **k: None)
+        self.patch(self.vs, "parse_dev_vars", lambda: secrets_file)
+        self.patch(self.vs, "stack_context", lambda: ctx)
+        self.patch(self.vs, "ai_env", lambda role: {})
+        self.spawned, popen = [], subprocess.Popen
+
+        def remember(args, *rest, **kwargs):
+            proc = popen(args, *rest, **kwargs)
+            if "waitress" in args and kwargs.get("env"):  # only start_stack passes a service environment
+                self.spawned.append(proc)
+                self.addCleanup(proc.wait)
+                self.addCleanup(proc.kill)
+            return proc
+
+        self.patch(self.vs.subprocess, "Popen", remember)
+
+    def patch(self, target, name, value):
+        patcher = patch.object(target, name, value)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def start(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.vs.start_stack()
+
+    def saved(self):
+        return {name: rec["pid"] for name, rec in self.vs.load_pids().get("django", {}).items()}
+
+    def test_failed_connect_probe_does_not_replace_the_record_of_a_live_listener(self):
+        # 2026-12-26 01:45: ports exhausted, every connect failed, the old services kept listening.
+        old = {s[0]: self.spawn_service(s).pid for s in self.services}
+        self.vs.save_pids({"django": {s[0]: self.record(s, old[s[0]]) for s in self.services}})
+        with patch.object(self.vs, "is_port_listening", return_value=False), \
+                patch.object(stack_process, "is_port_listening", return_value=False):
+            self.start()
+        self.assertEqual(self.saved(), old)
+        self.assertEqual(self.spawned, [])
+
+    def test_records_each_new_listener(self):
+        self.start()
+        self.assertEqual({name: [pid] for name, pid in self.saved().items()},
+                         {s[0]: stack_process.confirmed_listeners(s[1]) for s in self.services})
+
+    def test_exited_child_is_not_recorded(self):
+        (self.backend / f"fail-{self.services[1][1]}").touch()
+        self.vs.save_pids({"django": {self.services[1][0]: self.record(self.services[1], self.dead_pid())}})
+        with self.assertRaisesRegex(RuntimeError, "sales.writer.*已退出"):
+            self.start()
+        self.assertEqual(self.saved(), {"sales.reader": self.spawned[0].pid})
+
+    def shorten_the_wait(self, seconds):
+        real = self.vs.record_spawned
+        self.patch(self.vs, "record_spawned",
+                   lambda records, spawned, deadline: real(records, spawned, time.monotonic() + seconds))
+
+    def test_a_slow_service_is_left_running_and_adopted_by_the_next_start(self):
+        port = self.services[1][1]
+        (self.backend / f"delay-{port}").write_text("4", encoding="utf-8")
+        self.shorten_the_wait(2)
+        with self.assertRaisesRegex(RuntimeError, "sales.writer.*仍在运行"):
+            self.start()
+        slow = self.spawned[1]
+        self.assertIsNone(slow.poll())
+        self.assertEqual(self.saved(), {"sales.reader": self.spawned[0].pid})
+        self.assertTrue(stack_process.wait_until(lambda: stack_process.is_port_listening(port), 10))
+        self.start()
+        self.assertEqual(self.saved(), {"sales.reader": self.spawned[0].pid, "sales.writer": slow.pid})
+        self.assertEqual(len(self.spawned), 2)
+
+    def test_children_are_not_ended_while_the_listeners_cannot_be_queried(self):
+        self.shorten_the_wait(1)
+        with patch.object(self.vs, "confirmed_listeners", side_effect=RuntimeError("无法查询端口 1 的监听进程")), \
+                self.assertRaisesRegex(RuntimeError, "无法查询端口.*仍在运行"):
+            self.start()
+        self.assertEqual([proc.poll() for proc in self.spawned], [None, None])
+        self.assertEqual(self.saved(), {})
+
+    def test_a_child_whose_port_another_process_holds_is_ended(self):
+        holder = self.spawn_service(self.services[0])
+        child = subprocess.Popen(["/bin/sleep", "30"])
+        self.addCleanup(child.wait)
+        self.addCleanup(child.kill)
+        failed = self.vs.record_spawned({"django": {}}, {"sales.reader": (child, self.services[0][1], "reader")},
+                                        time.monotonic())
+        self.assertRegex(failed["sales.reader"], "被其他进程")
+        self.assertEqual(child.wait(5), -signal.SIGTERM)
+        self.assertIsNone(holder.poll())
+
+    def test_a_program_on_another_address_of_the_port_does_not_block_the_start(self):
+        with socket.socket(socket.AF_INET6) as other:
+            other.bind(("::1", self.services[0][1]))
+            other.listen()
+            self.start()
+        self.assertEqual(len(self.saved()), 2)
+
+    def test_a_failure_at_the_second_service_keeps_the_first_record(self):
+        # Another checkout's service holds the second port.
+        other = self.spawn_service(self.services[1], cwd=self.fake_backend(self.tree.root / "other-checkout"))
+        with self.assertRaisesRegex(RuntimeError, "身份不明"):
+            self.start()
+        self.assertEqual(self.saved(), {"sales.reader": self.spawned[0].pid})
+        self.assertEqual(stack_process.confirmed_listeners(self.services[0][1]), [self.spawned[0].pid])
+        self.assertIsNone(other.poll())
+
+    def test_wrong_records_of_our_own_listeners_are_corrected(self):
+        live = {s[0]: self.spawn_service(s).pid for s in self.services}
+        self.vs.save_pids({"django": {self.services[0][0]: self.record(self.services[0], self.dead_pid())}})
+        self.start()
+        self.assertEqual(self.saved(), live)
+        self.assertEqual(self.spawned, [])
+
+    def test_unidentified_listener_is_neither_claimed_nor_stopped(self):
+        other = self.spawn_service(self.services[0], cwd=self.fake_backend(self.tree.root / "other-checkout"))
+        stale = {self.services[0][0]: self.record(self.services[0], other.pid)}
+        self.vs.save_pids({"django": stale})
+        with self.assertRaisesRegex(RuntimeError, "身份不明"):
+            self.start()
+        self.assertEqual(self.vs.load_pids()["django"], stale)
+        self.assertIsNone(other.poll())
+        self.assertEqual(self.spawned, [])
+
+    def test_identity_is_readable_without_a_utf8_locale(self):
+        backend = self.fake_backend(self.tree.root / "运营系统" / "backend")
+        proc = self.spawn_service(self.services[0], cwd=backend)
+        with patch.dict(os.environ, {}, clear=True):
+            found = stack_process.verified_django(self.services[0][1], self.services[0][3], backend)
+        self.assertEqual(found, self.record(self.services[0], proc.pid))
+
+    def test_nothing_starts_when_the_listeners_cannot_be_queried(self):
+        with patch.object(stack_process, "confirmed_listeners", side_effect=RuntimeError("无法查询端口 1 的监听进程")), \
+                self.assertRaisesRegex(RuntimeError, "无法查询端口"):
+            self.start()
+        self.assertEqual(self.spawned, [])
+        self.assertEqual(self.saved(), {})
+
+
 # ---------------------------------------------------------------- publish
 
 def git(repo, *args):
     REAL_RUN(["git", "-C", str(repo), *args], check=True, capture_output=True)
 
 
-class PublishTests(TreeCase):
+class PublishTests(DjangoStackCase):
     def setUp(self):
         super().setUp()
         src = self.tree.outer
@@ -718,6 +1006,8 @@ class PublishTests(TreeCase):
         git(src, "commit", "-q", "-m", "c1")
         self.pub = self.tree.load("mac_publish")
         self.pub.WORKER = stack_process.FrontendWorker(self.pub.WORKER.vite_bin, free_port())
+        self.real_services = self.pub.stack_script.SERVICES
+        self.pub.stack_script.SERVICES = []  # the pre-publish check must never look at the live ports
         self.calls = []
 
     def stack_lock_free(self):
@@ -738,7 +1028,11 @@ class PublishTests(TreeCase):
     def fake_restart(self, *args, **kwargs):
         self.assertTrue(self.pub.PAUSE_FILE.is_file())
         self.assertFalse(self.stack_lock_free())
+        if self.restart_error:
+            raise self.restart_error
         return self.helper_restarted
+
+    restart_error = None
 
     helper_restarted = True
 
@@ -824,20 +1118,49 @@ class PublishTests(TreeCase):
                         self.pub.restart_helper_if_idle("a" * 32)
             self.assertEqual(run.called, idle)
 
+    def test_a_failed_publish_is_restarted_by_the_next_one_although_no_file_differs(self):
+        self.restart_error = RuntimeError("端口未释放")
+        with self.assertRaisesRegex(RuntimeError, "端口未释放"):
+            self.publish()
+        self.assertEqual((self.tree.app / "backend/views.py").read_text(encoding="utf-8"), "v1\n")
+        self.assertFalse(self.pub.PUBLISHED_RECEIPT.exists())
+        self.restart_error = None
+        restarts, _ = self.publish()
+        restarts["restart_django_and_worker"].assert_called_once_with(keep_worker=True)
+        receipt = json.loads(self.pub.PUBLISHED_RECEIPT.read_text(encoding="utf-8"))
+        self.assertEqual((receipt["syncedFilesCount"], receipt["scope"]["backend"], receipt["scope"]["docsOnly"]),
+                         (0, True, False))
+        self.assertFalse(self.pub.UNFINISHED_PUBLISH.exists())
+
+    def test_helper_state_is_unknown_when_the_listeners_cannot_be_queried(self):
+        with patch.object(self.pub, "is_port_listening", return_value=False), \
+                patch.object(self.pub, "confirmed_listeners", side_effect=RuntimeError("TimeoutExpired")):
+            self.assertEqual(self.pub.check_helper_idle(), (False, "5791 状态无法核实"))
+
+    def test_helper_is_not_started_while_the_old_listener_is_still_there(self):
+        with patch.object(self.pub, "check_helper_idle", return_value=(True, "idle")), \
+                patch.object(self.pub.subprocess, "run") as run, \
+                patch.object(self.pub, "is_port_listening", return_value=False), \
+                patch.object(self.pub, "port_released", return_value=False), \
+                patch.object(self.pub, "wait_until", side_effect=lambda done, timeout: done()), \
+                self.assertRaisesRegex(RuntimeError, "5791 未释放"):
+            self.pub.restart_helper_if_idle("a" * 32)
+        self.assertEqual(run.call_count, 1)  # stop only
+
     def test_django_restart_waits_for_the_ports_and_stops_the_worker_first(self):
         self.pub.PIDS_PATH.write_text(json.dumps({"django": {"x": {"pid": 111, "port": 1}}, "worker": {"pid": 222}}),
                                       encoding="utf-8")
         events = []
-        answers = iter([True, True, False])
+        answers = iter([[1], [1], []])
         with patch.object(stack_process.FrontendWorker, "stop", side_effect=lambda pid: events.append(("worker", pid)) or []), \
                 patch.object(self.pub, "django_owned", return_value=True), \
                 patch.object(self.pub.os, "kill", side_effect=lambda pid, sig: events.append(("django", pid))), \
-                patch.object(self.pub, "is_port_listening", side_effect=lambda port: next(answers)), \
+                patch.object(self.pub, "held_ports", side_effect=lambda ports: next(answers)), \
                 patch.object(self.pub, "start_stack", side_effect=lambda: events.append(("start", next(answers, "free")))):
             self.pub.restart_django_and_worker()
         self.assertEqual(events, [("worker", 222), ("django", 111), ("start", "free")])
         with patch.object(self.pub, "django_owned", return_value=True), patch.object(self.pub.os, "kill"), \
-                patch.object(self.pub, "is_port_listening", return_value=True), \
+                patch.object(self.pub, "held_ports", return_value=[1]), \
                 patch.object(self.pub, "DJANGO_STOP_SECONDS", 0), patch.object(self.pub, "start_stack") as start, \
                 self.assertRaisesRegex(RuntimeError, "未释放"):
             self.pub.restart_django_and_worker(keep_worker=True)
@@ -975,6 +1298,136 @@ class PublishTests(TreeCase):
         for call in run.call_args_list:
             self.assertEqual(call.kwargs["env"]["TERUISI_MAC_APP_ROOT"], str(self.tree.app))
             self.assertEqual(call.args[0][1], str(self.pub.AUTOIMPORT_HELPER_SCRIPT))
+
+    def fake_stack(self):
+        """All 23 services of the check, moved to free ports."""
+        script = self.pub.stack_script
+        self.backend = self.fake_backend(script.BACKEND)
+        services = self.fake_services(self.real_services, 23)
+        script.SERVICES = services
+        return script, services
+
+    def test_22_stale_django_records_are_corrected_and_the_publish_goes_on(self):
+        script, services = self.fake_stack()
+        live = {s[0]: self.spawn_service(s).pid for s in services}
+        stale = {s[0]: self.record(s, self.dead_pid()) for s in services}
+        stale[services[0][0]] = self.record(services[0], live[services[0][0]])
+        script.save_pids({"django": stale, "worker": {"pid": 222}})
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            restarts, _ = self.publish()
+        self.assertEqual(script.load_pids(),
+                         {"django": {s[0]: self.record(s, live[s[0]]) for s in services}, "worker": {"pid": 222}})
+        self.assertEqual(out.getvalue().count("已改正"), 22)
+        restarts["restart_django_and_worker"].assert_called_once()
+        self.assertTrue(self.pub.PUBLISHED_RECEIPT.is_file())
+
+    def test_one_unidentified_django_listener_stops_the_publish_before_anything_changes(self):
+        script, services = self.fake_stack()
+        other = self.fake_backend(self.tree.root / "other-checkout")
+        procs = [self.spawn_service(s, cwd=other if i == 1 else None) for i, s in enumerate(services[:3])]
+        script.save_pids({"django": {s[0]: self.record(s, self.dead_pid()) for s in services[:3]}})
+        with patch.object(self.pub, "sync_files") as sync, \
+                patch.object(stack_process.FrontendWorker, "stop") as stop_worker, \
+                contextlib.redirect_stdout(io.StringIO()), \
+                self.assertRaisesRegex(RuntimeError, "sales.writer.*身份不明"):
+            self.publish()
+        sync.assert_not_called()
+        stop_worker.assert_not_called()
+        self.assertEqual([proc.poll() for proc in procs], [None, None, None])
+        self.assertFalse(self.pub.PAUSE_FILE.exists())
+        self.assertTrue(self.stack_lock_free())
+        self.assertEqual(script.load_pids()["django"]["sales.reader"]["pid"], procs[0].pid)
+
+
+class RestartDjangoTests(DjangoStackCase):
+    """restart_django_and_worker, as used by a publish and by mac_control restart-full."""
+
+    def setUp(self):
+        super().setUp()
+        self.pub = self.tree.load("mac_publish")
+        self.pub.WORKER = stack_process.FrontendWorker(self.pub.WORKER.vite_bin, free_port())
+        self.script = self.pub.stack_script
+        self.backend = self.fake_backend(self.script.BACKEND)
+        self.services = self.fake_services(self.script.SERVICES, 2)
+        self.script.SERVICES = self.services
+        self.pub.RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+
+    def restart(self, **patches):
+        """With the Worker, the Pi worker and the start faked; returns (start_stack, stop_worker)."""
+        with patch.object(self.pub, "stop_worker") as stop_worker, \
+                patch.object(self.pub.subprocess, "run", side_effect=self.only_the_identity_checks), \
+                patch.object(self.pub, "start_stack") as start, \
+                patch.object(self.pub, "DJANGO_STOP_SECONDS", 2), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.start_stack, self.stop_worker = start, stop_worker
+            self.pub.restart_django_and_worker()
+
+    def only_the_identity_checks(self, argv, *args, **kwargs):
+        if argv[0] in ("/usr/sbin/lsof", "/bin/ps"):  # subprocess is one module for every script
+            return REAL_RUN(argv, *args, **kwargs)
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    def test_a_service_that_does_not_exit_fails_the_restart_even_if_connecting_fails(self):
+        proc = self.spawn_service(self.services[0])
+        self.script.save_pids({"django": {self.services[0][0]: self.record(self.services[0], proc.pid)}})
+        with patch.object(self.pub.os, "kill"), \
+                patch.object(self.pub, "is_port_listening", return_value=False), \
+                patch.object(stack_process, "is_port_listening", return_value=False), \
+                self.assertRaisesRegex(RuntimeError, f"{self.services[0][1]}.*未释放"):
+            self.restart()
+        self.start_stack.assert_not_called()
+
+    def test_every_old_service_is_gone_before_the_start(self):
+        procs = [self.spawn_service(s) for s in self.services]
+        self.script.save_pids({"django": {s[0]: self.record(s, p.pid) for s, p in zip(self.services, procs)}})
+        self.restart()
+        self.assertEqual([proc.wait(5) for proc in procs], [-signal.SIGTERM] * 2)
+        self.start_stack.assert_called_once()
+
+    def test_one_unidentified_service_at_the_stop_means_none_is_signalled(self):
+        other = self.fake_backend(self.tree.root / "other-checkout")
+        procs = [self.spawn_service(self.services[0]), self.spawn_service(self.services[1], cwd=other)]
+        self.script.save_pids({"django": {s[0]: self.record(s, p.pid) for s, p in zip(self.services, procs)}})
+        with patch.object(self.script, "repair_django_records"), \
+                self.assertRaisesRegex(RuntimeError, "身份不明"):  # as if it changed after that check
+            self.restart()
+        self.assertEqual([proc.poll() for proc in procs], [None, None])
+        self.start_stack.assert_not_called()
+
+    def restart_full(self):
+        """mac_control restart-full itself, on the fake services."""
+        control = self.tree.load("mac_control")
+        control.stack = self.pub
+        with patch.object(control, "__file__", str(self.tree.app / "tools/mac/stack/mac_control.py")), \
+                patch.object(sys, "argv", ["mac_control.py", "restart-full"]), \
+                patch.object(self.pub, "check_helper_idle", return_value=(True, "idle")):
+            with patch.object(self.pub, "stop_worker") as stop_worker, \
+                    patch.object(self.pub.subprocess, "run", side_effect=self.only_the_identity_checks) as run, \
+                    patch.object(self.pub, "start_stack") as start, \
+                    patch.object(self.pub, "DJANGO_STOP_SECONDS", 2), \
+                    contextlib.redirect_stdout(io.StringIO()) as out:
+                self.start_stack, self.stop_worker, self.run, self.output = start, stop_worker, run, out
+                control.main()
+
+    def test_restart_full_stops_nothing_when_a_service_cannot_be_identified(self):
+        other = self.fake_backend(self.tree.root / "other-checkout")
+        procs = [self.spawn_service(self.services[0]), self.spawn_service(self.services[1], cwd=other)]
+        self.script.save_pids({"django": {s[0]: self.record(s, self.dead_pid()) for s in self.services}})
+        with self.assertRaisesRegex(RuntimeError, "sales.writer.*身份不明"):
+            self.restart_full()
+        self.stop_worker.assert_not_called()
+        self.start_stack.assert_not_called()
+        self.assertNotIn("ai-stop-worker", str(self.run.call_args_list))
+        self.assertEqual([proc.poll() for proc in procs], [None, None])
+
+    def test_restart_full_corrects_stale_records_and_then_stops_those_processes(self):
+        procs = [self.spawn_service(s) for s in self.services]
+        self.script.save_pids({"django": {s[0]: self.record(s, self.dead_pid()) for s in self.services}})
+        self.restart_full()
+        self.assertEqual(self.output.getvalue().count("已改正"), 2)
+        self.stop_worker.assert_called_once()
+        self.assertEqual([proc.wait(5) for proc in procs], [-signal.SIGTERM] * 2)
+        self.start_stack.assert_called_once()
 
 
 # ---------------------------------------------------------------- supervisor

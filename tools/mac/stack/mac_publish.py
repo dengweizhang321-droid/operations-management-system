@@ -39,8 +39,10 @@ from urllib.parse import quote
 from urllib.request import ProxyHandler, Request, build_opener
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import mac_verify_stack as stack_script  # noqa: E402
 import stack_layout  # noqa: E402
-from stack_process import FrontendWorker, django_owned, acquire_lock, is_port_listening, wait_until, listener_pids  # noqa: E402
+from stack_process import (FrontendWorker, django_owned, acquire_lock, is_port_listening, wait_until,  # noqa: E402
+                           confirmed_listeners, held_ports, port_released)
 
 os.umask(0o077)
 
@@ -65,6 +67,8 @@ PIDS_PATH = RUNTIME_DIR / "services.pids.json"
 DJANGO_STOP_SECONDS = 20
 WORKER = FrontendWorker(LAYOUT.app_root / "node_modules/vite/bin/vite.js", 3000)
 PUBLISHED_RECEIPT = RUNTIME_DIR / "MAC-PUBLISHED.json"
+# Present from before the first synced file until the receipt: the scope a failed publish still owes.
+UNFINISHED_PUBLISH = RUNTIME_DIR / "mac-publish.unfinished.json"
 DINGTALK_ENABLED_FILE = LAYOUT.dingtalk_enabled_file
 
 VERIFY_STACK_SCRIPT = LAYOUT.script("mac_verify_stack.py")
@@ -135,6 +139,12 @@ def read_receipt() -> dict:
     return {}
 
 
+def read_unfinished() -> dict:
+    if not UNFINISHED_PUBLISH.is_file():
+        return {}
+    return json.loads(UNFINISHED_PUBLISH.read_text(encoding="utf-8"))  # unreadable: stop, a person looks
+
+
 def is_protected(rel_path: str) -> bool:
     # Only strip a leading "./" or "/": str.lstrip("./") would also eat the dot of
     # ".dev.vars" or ".runtime/" and silently disable those protections.
@@ -169,8 +179,11 @@ def set_drain(token: str, phase: str) -> None:
 
 def check_helper_idle(token: str = "") -> tuple[bool, str]:
     if not is_port_listening(5791):
-        if listener_pids(5791):
-            return False, "5791 监听进程无响应"
+        try:
+            if confirmed_listeners(5791):
+                return False, "5791 监听进程无响应"
+        except RuntimeError:
+            return False, "5791 状态无法核实"
         pid_file = RUNTIME_DIR / "autoimport-helper.pid"
         if pid_file.exists():
             try:
@@ -191,7 +204,7 @@ def check_helper_idle(token: str = "") -> tuple[bool, str]:
             data = json.loads(resp.read(1024 * 1024).decode("utf-8"))
         pid = int((RUNTIME_DIR / "autoimport-helper.pid").read_text().strip())
         if (data.get("ok") is not True or data.get("helperPid") != pid
-                or set(listener_pids(5791)) != {pid}):
+                or set(confirmed_listeners(5791)) != {pid}):
             return False, "5791 进程身份不明"
         if token and (data.get("drain") or {}).get("id") != token:
             return False, "5791 未确认暂停领取"
@@ -360,6 +373,9 @@ def restart_worker_only() -> None:
 
 
 def restart_django_and_worker(keep_worker: bool = False) -> None:
+    # The check a publish runs before syncing, here for mac_control restart-full as well:
+    # nothing is stopped while any service cannot be identified.
+    stack_script.repair_django_records(note=log_line)
     records = load_pids()
     if not keep_worker:
         stop_worker(records)  # first: it refuses an unidentified process before any Django is stopped
@@ -367,17 +383,24 @@ def restart_django_and_worker(keep_worker: bool = False) -> None:
     # are not abruptly severed and the fresh stack starts them on the newly synced backend code.
     subprocess.run([str(VENV_PYTHON), str(VERIFY_STACK_SCRIPT), "ai-stop-worker"], cwd=str(MIGRATION_BASE), check=False)
     django = [rec for rec in (records.get("django") or {}).values() if int(rec.get("pid", 0) or 0) > 0]
-    for rec in django:
-        if not django_owned(rec, LAYOUT.backend):
-            continue
+    # All are verified before any is signalled: one that cannot be identified stops none of them.
+    owned = [rec for rec in django if django_owned(rec, LAYOUT.backend)]
+    for rec in owned:
         try:
             os.kill(int(rec["pid"]), signal.SIGTERM)
         except OSError:
             pass
-    # A service still answering here would be taken as ready by start and keep running the old code.
-    if not wait_until(lambda: not any(is_port_listening(int(rec["port"])) for rec in django), DJANGO_STOP_SECONDS):
-        busy = [rec["port"] for rec in django if is_port_listening(int(rec["port"]))]
-        raise RuntimeError(f"Django 端口 {busy} 在 {DJANGO_STOP_SECONDS} 秒内未释放")
+    # Start keeps a verified listener, so one surviving here would go on running the old code while the
+    # publish reports success. Every service port is checked, not only the recorded ones.
+    waiting = sorted({int(rec["port"]) for rec in django} | {service[1] for service in stack_script.SERVICES})
+
+    def released() -> bool:
+        waiting[:] = held_ports(waiting)
+        return not waiting
+
+    if not wait_until(released, DJANGO_STOP_SECONDS):
+        raise RuntimeError(f"Django 端口 {waiting} 在 {DJANGO_STOP_SECONDS} 秒内未释放"
+                           "（仍有监听者，或查不出监听者）")
     start_stack()
 
 
@@ -420,7 +443,7 @@ def restart_helper_if_idle(token: str) -> bool:
     log_line("重启 5791 自动导入辅助服务以加载最新工具脚本 ...")
     env = LAYOUT.helper_env()
     subprocess.run(["/bin/bash", str(AUTOIMPORT_HELPER_SCRIPT), "stop"], cwd=str(MIGRATION_BASE), env=env, check=True)
-    if not wait_until(lambda: not is_port_listening(5791), 20):
+    if not wait_until(lambda: port_released(5791), 20):
         raise RuntimeError("5791 未释放")
     subprocess.run(["/bin/bash", str(AUTOIMPORT_HELPER_SCRIPT), "start"], cwd=str(MIGRATION_BASE), env=env, check=True)
     if not wait_until(lambda: check_helper_idle(token) == (True, "idle"), 45):
@@ -448,6 +471,7 @@ def do_status() -> None:
         "helperIdle": idle,
         "helperState": helper_state,
         "autoPublishSchedule": schedule_status_dict(),
+        "unfinishedPublish": read_unfinished(),
     }
     print(json.dumps(payload, ensure_ascii=False, indent=2))
 
@@ -520,12 +544,19 @@ def do_publish(pull: bool, scheduled: bool, force: bool, include_dirty: bool) ->
         outer_subject = git_output(OUTER_REPO, "log", "-1", "--pretty=%s")
         receipt = read_receipt()
         changed = compute_changes(include_dirty=include_dirty)
+        unfinished = read_unfinished()
 
-        if not changed and receipt.get("commit") == outer_head and not force:
+        if not changed and not unfinished and receipt.get("commit") == outer_head and not force:
             log_line(f"已是最新版本（{outer_head[:8]}：{outer_subject}），无需发布。")
             return
 
         scope = classify_scope(changed)
+        if unfinished:
+            # Its files are already synced, so they no longer show as a difference.
+            for key, owed in unfinished["scope"].items():
+                if owed and key != "docsOnly":
+                    scope[key], scope["docsOnly"] = True, False
+            log_line(f"上次发布（{unfinished['commit'][:8]}）没有完成，本次连同它的范围一起重启。")
         needs_maintenance = (
             scope["helperTools"]
             or scope["backend"]
@@ -541,8 +572,13 @@ def do_publish(pull: bool, scheduled: bool, force: bool, include_dirty: bool) ->
                 sys.exit(2)
             if scope["frontend"] or scope["backend"]:
                 WORKER.require_no_stranger()  # refuse before any file is synced
+                stack_script.repair_django_records(note=log_line)  # likewise, after correcting stale pids
 
             log_line(f"开始发布 {outer_head[:8]}（{outer_subject}），差异文件 {len(changed)} 个，范围：{json.dumps(scope, ensure_ascii=False)}")
+            if any(owed for key, owed in scope.items() if key != "docsOnly"):
+                marker_tmp = UNFINISHED_PUBLISH.with_name(f".unfinished-{token}.tmp")
+                marker_tmp.write_text(json.dumps({"commit": outer_head, "scope": scope}) + "\n", encoding="utf-8")
+                marker_tmp.replace(UNFINISHED_PUBLISH)
             synced = sync_files(changed)
             log_line(f"已同步 {synced} 个文件到本机运行目录（已保留 .dev.vars / R2 / 运行时数据 / 本机店铺开关）。")
 
@@ -626,6 +662,7 @@ def do_publish(pull: bool, scheduled: bool, force: bool, include_dirty: bool) ->
             receipt_tmp = PUBLISHED_RECEIPT.with_name(f".publish-{token}.tmp")
             receipt_tmp.write_text(json.dumps(out_receipt, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
             receipt_tmp.replace(PUBLISHED_RECEIPT)
+            UNFINISHED_PUBLISH.unlink(missing_ok=True)
             log_line(f"发布成功：{outer_head[:8]} 已上线并完成全栈就绪核验（重启组件：{restarted or ['无/纯同步']}"
                      + (f"；因忙碌未重启：{restart_skipped}" if restart_skipped else "") + "）。")
 

@@ -25,7 +25,8 @@ from urllib.request import ProxyHandler, Request, build_opener
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import stack_layout  # noqa: E402
-from stack_process import FrontendWorker, command_line, django_owned, is_port_listening  # noqa: E402
+from stack_process import (FrontendWorker, command_line, confirmed_listeners, django_owned,  # noqa: E402
+                           is_port_listening, port_released, verified_django)
 
 os.umask(0o077)
 
@@ -542,6 +543,76 @@ def build_service_env(service: tuple, ctx: dict, application_name: str | None = 
     return env
 
 
+def reconcile_django_record(records: dict, name: str, port: int, process_role: str, note=print) -> bool:
+    """Make services.pids.json name the verified listener of this service's port.
+    False when nothing listens; raises when the listener cannot be proven ours."""
+    found = verified_django(port, process_role, BACKEND)
+    if found is None:
+        return False
+    django = records.setdefault("django", {})
+    old = (django.get(name) or {}).get("pid")
+    if django.get(name) != found:
+        django[name] = found
+        save_pids(records)
+        if old != found["pid"]:
+            note(f"已改正 {name}（端口 {port}）的进程号登记：{old or '（无）'} → {found['pid']}")
+    return True
+
+
+def repair_django_records(note=print) -> None:
+    """Before a publish or a full restart stops anything: correct every record that can be proven,
+    and raise when any service cannot be, so that its stop cannot fail halfway."""
+    records = load_pids()
+    problems = []
+    for name, port, _, process_role, *_ in SERVICES:
+        try:
+            if not reconcile_django_record(records, name, port, process_role, note):
+                stale = (records.get("django") or {}).get(name)
+                if stale:
+                    django_owned(stale, BACKEND)  # a live process that is not listening raises, as at the stop
+        except RuntimeError as exc:
+            problems.append(f"{name}（端口 {port}）：{exc}")
+    if problems:
+        raise RuntimeError("Django 进程无法确认，没有停止任何服务：" + "；".join(problems))
+
+
+def record_spawned(records: dict, spawned: dict, deadline: float) -> dict[str, str]:
+    """Record each new child once it is alive and the only listener of its port.
+    Returns {name: why} for the others; no pid of theirs is recorded. A child still alive at the
+    deadline is left running, since it may only be slow or lsof may be failing, and the next start
+    adopts it once it listens. It is ended only when another process is confirmed to hold its port."""
+    waiting, failed = dict(spawned), {}
+    while waiting:
+        for name, (proc, port, process_role) in list(waiting.items()):
+            if proc.poll() is not None:
+                failed[name] = f"进程已退出（退出码 {proc.returncode}）"
+            else:
+                try:
+                    if confirmed_listeners(port) != [proc.pid]:
+                        continue
+                except RuntimeError:
+                    continue  # asked again until the deadline
+                records["django"][name] = {"pid": proc.pid, "port": port, "processRole": process_role}
+                save_pids(records)
+            del waiting[name]
+        if waiting:
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.2)
+    for name, (proc, port, _) in waiting.items():
+        owners, why = [], f"尚未成为端口 {port} 的唯一监听者"
+        try:
+            owners = confirmed_listeners(port)
+        except RuntimeError as exc:
+            why = str(exc)
+        if owners and proc.pid not in owners:
+            proc.terminate()
+            failed[name] = f"端口 {port} 已被其他进程（PID {owners}）占用，已结束本次启动的进程"
+        else:
+            failed[name] = f"{why}；进程 {proc.pid} 仍在运行，未结束、未登记，下一次启动再认领"
+    return failed
+
+
 def start_stack() -> None:
     (RUNTIME_DIR / "run").mkdir(mode=0o700, parents=True, exist_ok=True)
     ensure_postgres_running()
@@ -557,49 +628,58 @@ def start_stack() -> None:
     ctx = stack_context()
     records = load_pids()
     django_pids: dict[str, dict] = records.get("django", {})
+    records["django"] = django_pids
+    spawned: dict[str, tuple] = {}
     ai_writer_started = False
 
-    for name, port, db_role, process_role, read_only, expected_field, auth_prefix in SERVICES:
-        existing = django_pids.get(name)
-        if existing and pid_alive(existing["pid"]) and is_port_listening(port):
-            ok, _ = probe_django_ready(port, expected_field, process_role)
-            if ok:
-                continue
+    error = None
+    try:
+        for name, port, db_role, process_role, read_only, expected_field, auth_prefix in SERVICES:
+            # The listener decides whether the port is free; a failed connect does not. A verified
+            # listener keeps its service, whatever pid was recorded; anything else raises.
+            if reconcile_django_record(records, name, port, process_role):
+                ok, reason = probe_django_ready(port, expected_field, process_role)
+                if ok:
+                    continue
+                raise RuntimeError(f"端口 {port} ({name}) 的现有服务进程未通过就绪检查：{reason}")
 
-        if is_port_listening(port):
-            raise RuntimeError(f"端口 {port} ({name}) 已被其他进程占用")
+            env = build_service_env((name, port, db_role, process_role, read_only, expected_field, auth_prefix), ctx)
+            max_body = int(env["TERUISI_DJANGO_MAX_BODY_BYTES"])
+            if name == "ai.writer":
+                ai_writer_started = True
+            out_path = LOGS_DIR / f"{name}.stdout.log"
+            err_path = LOGS_DIR / f"{name}.stderr.log"
+            args = [
+                str(VENV_PYTHON), "-m", "waitress",
+                f"--listen=127.0.0.1:{port}",
+                "--threads=24" if name == "ai.writer" else "--threads=4",
+                "--connection-limit=40",
+                "--channel-timeout=320" if name == "ai.writer" else "--channel-timeout=35",
+                f"--ident=teruisi-mac-{process_role}",
+                "--max-request-header-size=32768",
+                f"--max-request-body-size={max_body}",
+                "--no-expose-tracebacks",
+                "teruisi_backend.wsgi:application",
+            ]
+            with out_path.open("ab") as out_f, err_path.open("ab") as err_f:
+                proc = subprocess.Popen(
+                    args, cwd=str(BACKEND), env=env,
+                    stdin=subprocess.DEVNULL, stdout=out_f, stderr=err_f,
+                    start_new_session=True,
+                )
+            django_pids.pop(name, None)
+            spawned[name] = (proc, port, process_role)
+    except Exception as exc:
+        error = exc  # what already started is still recorded below
 
-        env = build_service_env((name, port, db_role, process_role, read_only, expected_field, auth_prefix), ctx)
-        max_body = int(env["TERUISI_DJANGO_MAX_BODY_BYTES"])
-        if name == "ai.writer":
-            ai_writer_started = True
-        out_path = LOGS_DIR / f"{name}.stdout.log"
-        err_path = LOGS_DIR / f"{name}.stderr.log"
-        args = [
-            str(VENV_PYTHON), "-m", "waitress",
-            f"--listen=127.0.0.1:{port}",
-            "--threads=24" if name == "ai.writer" else "--threads=4",
-            "--connection-limit=40",
-            "--channel-timeout=320" if name == "ai.writer" else "--channel-timeout=35",
-            f"--ident=teruisi-mac-{process_role}",
-            "--max-request-header-size=32768",
-            f"--max-request-body-size={max_body}",
-            "--no-expose-tracebacks",
-            "teruisi_backend.wsgi:application",
-        ]
-        with out_path.open("ab") as out_f, err_path.open("ab") as err_f:
-            proc = subprocess.Popen(
-                args, cwd=str(BACKEND), env=env,
-                stdin=subprocess.DEVNULL, stdout=out_f, stderr=err_f,
-                start_new_session=True,
-            )
-        django_pids[name] = {"pid": proc.pid, "port": port, "processRole": process_role}
-
-    records["django"] = django_pids
     save_pids(records)
-
     print("Waiting for all 23 Django services to pass /health/ready ...", flush=True)
     deadline = time.monotonic() + 45
+    failed = record_spawned(records, spawned, deadline)
+    if error:
+        raise error
+    if failed:
+        raise RuntimeError(f"以下 Django 服务没有启动成功，未登记进程号（详见各自的 stderr 日志）：{failed}")
     pending = list(SERVICES)
     last_reasons: dict[str, str] = {}
     while pending and time.monotonic() < deadline:
@@ -666,8 +746,9 @@ def ensure_dws_bridge(records: dict, ctx: dict) -> None:
             pass
     stop_dws_bridge(records)
     save_pids(records)
-    if is_port_listening(DWS_BRIDGE_PORT):
-        print(f"Warning: port {DWS_BRIDGE_PORT} already in use by external DWS bridge process", flush=True)
+    if not port_released(DWS_BRIDGE_PORT):
+        print(f"Warning: port {DWS_BRIDGE_PORT} is still held (or cannot be queried), DWS bridge not restarted",
+              flush=True)
         return
     bridge_env = {
         "PATH": f"{LAYOUT.home / '.local/bin'}:{NODE_BIN_DIR}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
@@ -701,7 +782,7 @@ def ensure_dws_bridge(records: dict, ctx: dict) -> None:
             return
         try:
             ok, data = probe_dws_bridge()
-            if ok:
+            if ok and int(data.get("pid") or 0) == proc.pid:  # not an older bridge answering for it
                 records["dwsBridge"] = {"pid": proc.pid, "port": DWS_BRIDGE_PORT, "dwsFound": bool(data.get("dwsFound"))}
                 save_pids(records)
                 print(f"DWS loopback bridge READY on 127.0.0.1:{DWS_BRIDGE_PORT} (dwsFound={data.get('dwsFound')})", flush=True)
@@ -755,7 +836,7 @@ def ensure_ai_browser(records: dict, ctx: dict) -> None:
                 pass
         stop_ai_browser(records)
         save_pids(records)
-        if is_port_listening(AI_BROWSER_PORT):
+        if not port_released(AI_BROWSER_PORT):
             print(f"Warning: port {AI_BROWSER_PORT} already in use, AI browser service not started", flush=True)
             return
         service_env = {

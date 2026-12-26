@@ -22,6 +22,29 @@ export type NeedsHumanAlertDependencies = {
   platform?: NodeJS.Platform;
 };
 
+function alertCommand(task: NeedsHumanTask, errorClass: string, platform: NodeJS.Platform = process.platform) {
+  const payload = Buffer.from(JSON.stringify({
+    ruleKey: task.ruleKey, planDate: task.planDate, logicalRunId: task.logicalRunId,
+    attemptId: task.attemptId, errorClass,
+  }), "utf8").toString("base64");
+  return platform === "darwin"
+    ? [process.execPath, [macAlertScript, "--payload-base64", payload, "--execute"]] as const
+    : ["pwsh.exe", ["-NoProfile", "-NonInteractive", "-File", alertScript, "-TaskQueue", "-Execute", "-PayloadBase64", payload]] as const;
+}
+
+/** Same alert process, but reports whether it exited successfully, for a caller that tries again. */
+export function sendNeedsHumanAlert(task: NeedsHumanTask, errorClass: string, deps: NeedsHumanAlertDependencies = {}): Promise<boolean> {
+  return new Promise(resolve => {
+    try {
+      const [command, args] = alertCommand(task, errorClass, deps.platform);
+      const child = (deps.spawn ?? spawn)(command, args, { windowsHide: true, stdio: "ignore" });
+      child.once("error", () => resolve(false));
+      child.once("close", (code, signal) => resolve(code === 0 && !signal));
+      child.unref();
+    } catch { resolve(false); }
+  });
+}
+
 /** Spawn only. The alert script (Mac: needs-human-alert-mac.mjs, Windows: PS1) owns names, reason text, identity checks and the durable
  * sending/sent/unknown dedup state; no webhook credentials or TS state files.
  * This async signature stays compatible with the existing reporter wrapper,
@@ -36,13 +59,7 @@ export async function notifyNeedsHuman(task: NeedsHumanTask, event: ReportEvent,
     try { (deps.log ?? console.error)("[autoimport] needs_human alert process failed; no automatic retry"); } catch { /* best effort */ }
   };
   try {
-    const payload = Buffer.from(JSON.stringify({
-      ruleKey: task.ruleKey, planDate: task.planDate, logicalRunId: task.logicalRunId,
-      attemptId: task.attemptId, errorClass: event.errorClass ?? "UNKNOWN_REASON",
-    }), "utf8").toString("base64");
-    const [command, args] = (deps.platform ?? process.platform) === "darwin"
-      ? [process.execPath, [macAlertScript, "--payload-base64", payload, "--execute"]] as const
-      : ["pwsh.exe", ["-NoProfile", "-NonInteractive", "-File", alertScript, "-TaskQueue", "-Execute", "-PayloadBase64", payload]] as const;
+    const [command, args] = alertCommand(task, event.errorClass ?? "UNKNOWN_REASON", deps.platform);
     const child = (deps.spawn ?? spawn)(command, args, { windowsHide: true, stdio: "ignore" });
     child.once("error", logFailure);
     child.once("close", (code, signal) => { if (code !== 0 || signal) logFailure(); });

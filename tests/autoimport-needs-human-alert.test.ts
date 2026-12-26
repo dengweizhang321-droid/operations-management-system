@@ -3,7 +3,7 @@ import { EventEmitter } from "node:events";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
-import { notifyNeedsHuman, withNeedsHumanAlert, type AlertSpawn, type NeedsHumanTask } from "../tools/autoimport/needs-human-alert";
+import { notifyNeedsHuman, sendNeedsHumanAlert, withNeedsHumanAlert, type AlertSpawn, type NeedsHumanTask } from "../tools/autoimport/needs-human-alert";
 import { TmallPipelineError } from "../tools/tmall-sycm-cookie-pipeline";
 import { runTmallDailyAutoimportTask, type TmallDailyAutoimportTask, type ReportSourceEvent,
   type ReportFinalEvent, type ReportAbandonEvent } from "../tools/autoimport/tmall-daily-runner";
@@ -53,6 +53,17 @@ test("on macOS the same payload goes to the Mac alert script through the current
   assert.equal(h.calls[0].args.at(-1), "--execute");
   const encoded = h.calls[0].args[h.calls[0].args.indexOf("--payload-base64") + 1]!;
   assert.deepEqual(JSON.parse(Buffer.from(encoded, "base64").toString("utf8")), { ...task, errorClass: human.errorClass });
+});
+
+test("the awaited alert resolves from the process exit and starts the same command", async () => {
+  for (const [end, expected] of [[["close", 0, null], true], [["close", 2, null], false], [["close", null, "SIGKILL"], false], [["error", new Error("x")], false]] as const) {
+    const h = harness();
+    const sent = sendNeedsHumanAlert(task, "AUTOIMPORT_HELPER_SLOT_STUCK", { ...h.deps, platform: "darwin" });
+    h.children[0].emit(end[0], ...end.slice(1));
+    assert.equal(await sent, expected);
+    assert.equal(h.calls[0].args.at(-1), "--execute");
+  }
+  assert.equal(await sendNeedsHumanAlert(task, "X", { spawn: () => { throw new Error("no spawn"); } }), false);
 });
 
 test("alert script path resolves via import.meta.url, independently of process.cwd()", async () => {

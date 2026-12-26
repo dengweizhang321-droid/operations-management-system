@@ -64,6 +64,8 @@ export async function POST(request: Request) {
     const expectedStartDate = String(formData?.get("expectedStartDate") ?? "").trim();
     const expectedEndDate = String(formData?.get("expectedEndDate") ?? "").trim();
     const expectedChannels = formData?.get("expectedChannels") ?? null;
+    const checkRemoval = formData?.get("checkRemoval") === "1";
+    const confirmRemovalToken = String(formData?.get("confirmRemovalToken") ?? "");
     const dateRange = validateSalesImportDateRange(expectedStartDate, expectedEndDate);
     if (!dateRange.ok) return errorResponse(422, "销售导入必须提供有效的权威起止日期", {
       errors: [{ code: dateRange.code, message: dateRange.message }],
@@ -87,6 +89,8 @@ export async function POST(request: Request) {
       expectedStartDate,
       expectedEndDate,
       expectedChannels: channelScope.channels,
+      ...(checkRemoval ? { checkRemoval } : {}),
+      ...(confirmRemovalToken ? { confirmRemovalToken } : {}),
     });
     if (payload.ok && payload.status === "imported") await refreshPlanArrivals(principal);
     return Response.json(payload, {

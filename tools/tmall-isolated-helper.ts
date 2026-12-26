@@ -184,7 +184,13 @@ export class IsolatedHelperSlots {
     this.slots.set(identity.key, slot); // synchronous reservation, before awaits
     slot.ready = Promise.resolve().then(() => this.spawn(identity, (clean) => {
       if (this.slots.get(identity.key) !== slot) return;
-      slot.exited = true; // finish is emitted only by the actual Worker.exit.
+      slot.exited = true; // finish is emitted only by the actual Worker.exit, or when no Worker could be created.
+      // No business route reached it, so it ran nothing and holds no lock: there is nothing to clean up by hand.
+      if (!clean && !slot.businessForwarded) {
+        this.slots.delete(identity.key);
+        this.diagnose("helper_idle_release_not_retired", identity, "never_started_release");
+        return;
+      }
       if (!clean) { this.retired.add(identity.executionId); slot.status = "quarantined"; slot.stage = "failed"; return; }
       this.slots.delete(identity.key);
       // A slot that only ever saw /coordination/claim ran nothing: its idle
@@ -196,8 +202,8 @@ export class IsolatedHelperSlots {
       if (slot.status === "starting") slot.status = "running";
       return child;
     }).catch(error => {
-      slot.status = "quarantined";
-      slot.stage = "failed";
+      // After an exit, `finish` above has already decided what happens to this slot.
+      if (!slot.exited) { slot.status = "quarantined"; slot.stage = "failed"; }
       throw error;
     });
     // A disconnecting HTTP client must not produce an unhandled rejection.
@@ -239,13 +245,6 @@ export function spawnIsolatedHelper(
 ): Promise<HelperSlot> {
   return new Promise((resolve, reject) => {
     const token = randomBytes(32).toString("hex");
-    const worker = new Worker(entryFile, {
-      workerData: { protocol: isolatedHelperProtocol, identity, token },
-      stdout: true, stderr: true,
-      ...(identity.storeKey ? { resourceLimits: { maxOldGenerationSizeMb: 512 } } : {}),
-    });
-    // Never forward task logs, URLs, credentials or workerData to n8n.
-    worker.stdout?.resume(); worker.stderr?.resume();
     let ready = false;
     let clean = false;
     let phase = "starting";
@@ -259,6 +258,22 @@ export function spawnIsolatedHelper(
         });
       } catch { /* Logging cannot change quarantine, release or exit handling. */ }
     };
+    let worker: Worker;
+    try {
+      worker = new Worker(entryFile, {
+        workerData: { protocol: isolatedHelperProtocol, identity, token },
+        stdout: true, stderr: true,
+        ...(identity.storeKey ? { resourceLimits: { maxOldGenerationSizeMb: 512 } } : {}),
+      });
+    } catch (error) {
+      errorDiagnostic = isolatedHelperErrorDiagnostic(error);
+      diagnose("helper_thread_error");
+      reject(new Error("helper_slot_worker_failed"));
+      finish(false); // No thread, so no exit event will ever release the slot.
+      return;
+    }
+    // Never forward task logs, URLs, credentials or workerData to n8n.
+    worker.stdout?.resume(); worker.stderr?.resume();
     const timer = setTimeout(() => {
       reject(new Error("helper_slot_start_timeout"));
       void worker.terminate();
@@ -369,6 +384,33 @@ export async function forwardInternal(route: string, headers: Record<string, str
   } finally { record.inFlight -= 1; }
 }
 
+/** Bounds one business route. A legacy slot that runs past the limit is
+ * quarantined and its worker terminated, and the autoimport recovery restarts the
+ * process (its browser locks name this process, so the slot cannot simply be
+ * reused). Tmall slots only stop being waited for. Only time awake counts: a task
+ * that slept with the computer is not hung. */
+export async function runBounded<T>(slot: Pick<SlotRecord, "key" | "ready" | "status" | "stage">, run: Promise<T>, timeoutMs: number, now: () => number = Date.now) {
+  const step = Math.min(10_000, timeoutMs);
+  let timer: ReturnType<typeof setInterval> | undefined;
+  const expired = new Promise<"expired">(resolve => {
+    let awake = 0, last = now();
+    timer = setInterval(() => {
+      const at = now();
+      awake += Math.max(0, Math.min(at - last, step * 2)); // The clock may also be set back.
+      last = at;
+      if (awake >= timeoutMs) resolve("expired");
+    }, step);
+  });
+  const first = await Promise.race([run.then(value => ({ value })), expired]).finally(() => clearInterval(timer));
+  if (first !== "expired") return { timedOut: false as const, value: first.value };
+  if (slot.key === "legacy") {
+    // Marked here, not on exit: a thread stuck in a native call may never exit, and only a new process ends it.
+    slot.status = "quarantined"; slot.stage = "failed";
+    void slot.ready.then(child => child.stop()).catch(() => undefined);
+  }
+  return { timedOut: true as const };
+}
+
 export async function serveIsolatedHelper(options: {
   port: number; entryFile: string; allowedStores: ReadonlySet<string>;
   mutableRoot: string;
@@ -458,6 +500,8 @@ export async function serveIsolatedHelper(options: {
   return { ok: true, stage: "serve", address: "127.0.0.1", port: options.port, oneShot: false, isolationProtocol: isolatedHelperProtocol,
     /** A store whose worker thread still exists and will clean up after itself (a quarantined one no longer does). */
     isStoreRunning: (storeKey: string) => { const slot = pool.slots.get(storeKey); return slot !== undefined && slot.status !== "quarantined"; },
+    /** Current slots, as /health lists them; read by the autoimport recovery. */
+    slots: () => pool.summary(),
     /**
      * In-process entry point for a caller that already runs inside this helper's
      * main thread (the autoimport scheduler, see `tools/autoimport/scheduler.ts`) and
@@ -521,18 +565,14 @@ export async function serveIsolatedHelper(options: {
       const slot = pool.admitBusiness(fullIdentity);
       if (!slot) return { status: "rejected", reason: "execution_not_claimed_or_store_mismatch" };
       // Bounded like the legacy n8n run call (30 min) plus headroom, so a hung
-      // runner cannot hold its slot and the scheduler forever. Caller-overridable
-      // (options?.timeoutMs) for a chain whose own single-attempt budget differs
-      // from jd's 40-minute default (every existing jd_* caller is unaffected:
-      // none passes this option today).
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const response = await Promise.race([
-        forwardInternal(route, headers, slot),
-        new Promise<{ status: number; body: unknown }>(resolve => { timer = setTimeout(() => resolve({ status: 504, body: { ok: false, error: "autoimport_internal_run_timeout" } }), options?.timeoutMs ?? 40 * 60_000); }),
-      ]).finally(() => clearTimeout(timer));
+      // runner cannot hold the scheduler forever; see runBounded for what happens
+      // to its slot. Caller-overridable (options?.timeoutMs) for a chain whose own
+      // single-attempt budget differs from jd's 40-minute default.
+      const run = await runBounded(slot, forwardInternal(route, headers, slot), options?.timeoutMs ?? 40 * 60_000);
+      const response = run.timedOut ? { status: 504, body: { ok: false, error: "autoimport_internal_run_timeout" } } : run.value;
       // Release the slot right away (same route n8n calls last) instead of
       // waiting for the 2-minute inactivity reaper. Best effort.
-      if (identity.workflow === "jd-logistics") await forwardInternal("/jd-logistics/release", headers, slot).catch(() => undefined);
+      if (!run.timedOut && identity.workflow === "jd-logistics") await forwardInternal("/jd-logistics/release", headers, slot).catch(() => undefined);
       return { status: "granted", response };
     }) satisfies RunInternalTask,
   };

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { IsolatedHelperSlots, isolatedRequestIdentity, spawnIsolatedHelper, type HelperSlot, type SlotIdentity } from "../tools/tmall-isolated-helper";
+import { IsolatedHelperSlots, isolatedRequestIdentity, runBounded, spawnIsolatedHelper, type HelperSlot, type SlotIdentity } from "../tools/tmall-isolated-helper";
 
 function identity(storeKey: string, executionId: string): SlotIdentity {
   return { key: storeKey, storeKey, workflow: "tmall", executionId };
@@ -105,17 +105,92 @@ test("admitBusiness marks only a matching running slot; a mismatched identity le
   assert.equal(pool.claim(identity("tmall-lili", "400")).reason, "execution_already_finished");
 });
 
-test("unclean exit of a claim-only slot is still quarantined and retired",async () => {
+test("unclean exit of a claim-only slot releases it without retiring the execution", async () => {
   const { pool, finishes } = fixture();
   await pool.claim(identity("tmall-lili", "302")).slot!.ready;
   finishes.get("tmall-lili")!(false);
-  assert.equal(pool.claim(identity("tmall-lili", "302")).reason, "helper_slot_cleanup_requires_manual_action");
+  assert.equal(pool.slots.size, 0);
+  assert.equal(pool.claim(identity("tmall-lili", "302")).status, "granted");
+});
+
+test("a start timeout releases the slot once the thread exits, in either order, and never touches a newer slot", async () => {
+  for (const exitFirst of [false, true]) {
+    const diagnostics: string[] = [];
+    let finish!: (clean: boolean) => void, fail!: (error: Error) => void;
+    const pool = new IsolatedHelperSlots(new Set(), (_owner, done) => new Promise<HelperSlot>((_resolve, reject) => {
+      finish = done; fail = reject;
+    }), () => false, item => { diagnostics.push(item.reason); });
+    const legacy = { key: "legacy", storeKey: null, workflow: "jd", executionId: "1" };
+    const first = pool.claim(legacy);
+    await Promise.resolve();
+    const exit = finish;
+    if (exitFirst) { fail(new Error("helper_slot_start_timeout")); exit(false); }
+    else fail(new Error("helper_slot_start_timeout"));
+    await assert.rejects(first.slot!.ready);
+    if (!exitFirst) {
+      assert.equal(first.slot!.status, "quarantined"); // The thread may still be alive.
+      exit(false);
+    }
+    assert.equal(pool.slots.size, 0);
+    if (exitFirst) assert.notEqual(first.slot!.status, "quarantined"); // A released slot is not set back.
+    const next = pool.claim({ ...legacy, executionId: "2" });
+    assert.equal(next.status, "granted");
+    exit(false); // A late callback of the released slot.
+    assert.equal(pool.slots.get("legacy"), next.slot);
+    assert.equal(next.slot!.status, "starting");
+    assert.deepEqual(diagnostics, ["never_started_release"]);
+  }
+});
+
+test("a crash after business was forwarded stays quarantined", async () => {
+  const { pool, finishes } = fixture();
+  await pool.claim(identity("tmall-lili", "303")).slot!.ready;
+  pool.admitBusiness(identity("tmall-lili", "303"));
+  finishes.get("tmall-lili")!(false);
+  assert.equal(pool.claim(identity("tmall-lili", "303")).reason, "helper_slot_cleanup_requires_manual_action");
   assert.equal(pool.slots.get("tmall-lili")!.status, "quarantined");
+});
+
+test("a worker that cannot be created leaves no slot behind", async () => {
+  const pool = new IsolatedHelperSlots(new Set(), (owner, finish) => spawnIsolatedHelper("not-a-worker-path", owner, finish, () => undefined));
+  const legacy = { key: "legacy", storeKey: null, workflow: "jd", executionId: "1" };
+  await assert.rejects(pool.claim(legacy).slot!.ready, /helper_slot_worker_failed/);
+  assert.equal(pool.slots.size, 0);
+  assert.equal(pool.claim(legacy).status, "granted");
+  await assert.rejects(pool.slots.get("legacy")!.ready);
+});
+
+test("the time limit terminates a legacy worker but not a Tmall one", async () => {
+  for (const [key, expected] of [["legacy", 1], ["tmall-lili", 0]] as const) {
+    let stops = 0;
+    const slot = { key, status: "running" as "running" | "quarantined", stage: "ready", ready: Promise.resolve({ port: 1, token: "synthetic", stop: async () => { stops += 1; } }) };
+    assert.deepEqual(await runBounded(slot, new Promise<never>(() => undefined), 1), { timedOut: true });
+    assert.equal(slot.status, key === "legacy" ? "quarantined" : "running"); // Without waiting for the thread to exit.
+    await slot.ready;
+    assert.equal(stops, expected);
+    assert.deepEqual(await runBounded(slot, Promise.resolve("done"), 1000), { timedOut: false, value: "done" });
+    assert.equal(stops, expected);
+  }
+});
+
+test("time asleep does not count towards the limit", async t => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const slot = { key: "legacy", status: "running" as "running" | "quarantined", stage: "ready", ready: Promise.resolve({ port: 1, token: "synthetic", stop: async () => undefined }) };
+  let at = 0;
+  // Every 10-second tick finds that an hour has passed: at most 20 seconds of it count.
+  const outcome = runBounded(slot, new Promise<never>(() => undefined), 60_000, () => at += 3_600_000);
+  for (const expected of ["running", "running", "quarantined"]) {
+    t.mock.timers.tick(10_000);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(slot.status, expected);
+  }
+  assert.deepEqual(await outcome, { timedOut: true });
 });
 
 test("unknown termination quarantines that store while other Tmall stores run", async () => {
   const { pool, finishes } = fixture();
   await pool.claim(identity("tmall-lili", "100")).slot!.ready;
+  pool.admitBusiness(identity("tmall-lili", "100"));
   finishes.get("tmall-lili")!(false);
   assert.match(pool.claim(identity("tmall-lili", "101")).reason!, /manual_action/);
   assert.equal(pool.claim(identity("tmall-yijiu", "200")).status, "granted");
@@ -221,6 +296,7 @@ test("real worker exits release only a clean store; a crash quarantines only its
     const retry = pool.claim(identity("tmall-lili", "lili-retry"));
     assert.equal(retry.status, "granted");
     await retry.slot!.ready;
+    pool.admitBusiness(identity("tmall-yijiu", "yijiu-first"));
     await send(other, "/crash");
     assert.equal(await exited("yijiu-first"), false);
     assert.equal(pool.claim(identity("tmall-yijiu", "yijiu-retry")).status, "rejected");

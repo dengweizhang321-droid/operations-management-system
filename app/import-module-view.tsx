@@ -235,6 +235,18 @@ export default function ImportView({
       });
       return false;
     }
+    if (payload?.code === "sales_scope_removal_unconfirmed" && payload.confirmRemovalToken && payload.removedLines?.length && selectedFile) {
+      setFeedback({
+        tone: "warning",
+        title: removalConfirmed ? "要删掉的内容变了，请重新确认，尚未导入" : "这份文件比系统里已有的数据少，尚未导入",
+        message: removalConfirmed
+          ? "在您确认之前，系统里这段日期的数据发生了变化。下面是最新的名单。"
+          : `导入会替换 ${dailyStartDate} 至 ${dailyEndDate} 的全部销售数据，继续导入会删掉下面这些。请先核对日期范围选得对不对，或文件有没有导全。`,
+        details: payload.removedLines,
+        confirmRemoval: { file: selectedFile, token: payload.confirmRemovalToken, range: `${dailyStartDate}~${dailyEndDate}` },
+      });
+      return false;
+    }
     if (!payload?.ok || payload.status === "rejected" || (activeSource.expectedDataset && (payload.batch as { dataset?: string } | undefined)?.dataset !== activeSource.expectedDataset)) {
       setFeedback({
         tone: "error",
@@ -244,7 +256,15 @@ export default function ImportView({
       });
       return false;
     }
-    if (removalConfirmed && payload.status === "imported") {
+    if (removalConfirmed && selectedSource === "sales" && payload.status === "imported") {
+      const warningCount = payload.batch?.warningCount ?? warnings.length;
+      setFeedback({
+        tone: warningCount ? "warning" : "success",
+        title: warningCount ? `导入完成，含 ${warningCount} 条提示` : "导入完成",
+        message: `已按确认替换 ${dailyStartDate} 至 ${dailyEndDate} 的数据，成功写入 ${formatCount(payload.batch?.rowCount)} 行${activeSource.label}数据${payload.deletedRowCount === undefined ? "" : `，删掉旧数据 ${formatCount(payload.deletedRowCount)} 行`}。`,
+        details: warnings.slice(0, 8).map(issueText),
+      });
+    } else if (removalConfirmed && payload.status === "imported") {
       const warningCount = payload.batch?.warningCount ?? warnings.length;
       setFeedback({
         tone: warningCount ? "warning" : "success",
@@ -280,7 +300,7 @@ export default function ImportView({
     return true;
   };
 
-  const importChunkedFile = async (file: File): Promise<{ payload: UnifiedImportResponse | null; status: number }> => {
+  const importChunkedFile = async (file: File, confirmRemovalToken?: string): Promise<{ payload: UnifiedImportResponse | null; status: number }> => {
     const chunkCount = Math.ceil(file.size / activeSource.chunkSize);
     const fingerprint = `${selectedSource}-v1:${file.name}:${file.size}:${file.lastModified}:${activeSource.chunkSize}`;
     setUploadStage("正在检查可续传的上传进度…");
@@ -335,7 +355,7 @@ export default function ImportView({
     const completeResponse = await fetch(activeSource.chunkEndpoint, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ action: "complete", source: activeSource.formSource ?? selectedSource, uploadId: initPayload.upload.id, ...(activeSource.platform ? { platform: activeSource.platform } : {}), ...(activeShopName ? { shopName: activeShopName } : {}), ...((activeSource.needsSnapshotDate || activeSource.includeSnapshotDate) ? { snapshotDate: activeSource.includeSnapshotDate ? shanghaiIsoToday() : snapshotDate } : {}), ...(activeSource.needsDailyRange ? { expectedStartDate: dailyStartDate, expectedEndDate: dailyEndDate } : {}) }),
+      body: JSON.stringify({ action: "complete", source: activeSource.formSource ?? selectedSource, uploadId: initPayload.upload.id, ...(activeSource.platform ? { platform: activeSource.platform } : {}), ...(activeShopName ? { shopName: activeShopName } : {}), ...((activeSource.needsSnapshotDate || activeSource.includeSnapshotDate) ? { snapshotDate: activeSource.includeSnapshotDate ? shanghaiIsoToday() : snapshotDate } : {}), ...(activeSource.needsDailyRange ? { expectedStartDate: dailyStartDate, expectedEndDate: dailyEndDate } : {}), ...(selectedSource === "sales" ? { checkRemoval: true, ...(confirmRemovalToken ? { confirmRemovalToken } : {}) } : {}) }),
     });
     return {
       payload: await completeResponse.json().catch(() => null) as UnifiedImportResponse | null,
@@ -343,7 +363,8 @@ export default function ImportView({
     };
   };
 
-  const cancelRemoval = () => setFeedback({ tone: "warning", title: "已取消，系统数据没有变化", message: "可以重新选择正确的文件后再导入。", details: [] });
+  const cancelRemoval = () => setFeedback({ tone: "warning", title: "已取消，系统数据没有变化", message: selectedSource === "sales" ? "可以重新选择正确的文件或日期范围后再导入。" : "可以重新选择正确的文件后再导入。", details: [] });
+  const dropRemovalConfirmation = () => setFeedback((current) => current?.confirmRemoval ? null : current);
 
   const importFile = async (confirmRemovalToken?: string) => {
     if (!canImport) {
@@ -365,7 +386,7 @@ export default function ImportView({
     try {
       let outcome: { payload: UnifiedImportResponse | null; status: number };
       if (selectedFile.size > activeSource.directFileSize) {
-        outcome = await importChunkedFile(selectedFile);
+        outcome = await importChunkedFile(selectedFile, confirmRemovalToken);
       } else {
         setUploadStage(`正在上传并校验${activeSource.label}…`);
         let response: Response;
@@ -390,6 +411,10 @@ export default function ImportView({
             formData.append("expectedStartDate", dailyStartDate);
             formData.append("expectedEndDate", dailyEndDate);
           }
+          if (selectedSource === "sales") {
+            formData.append("checkRemoval", "1");
+            if (confirmRemovalToken) formData.append("confirmRemovalToken", confirmRemovalToken);
+          }
           if (activeSource.needsSnapshotDate || activeSource.includeSnapshotDate) formData.append("snapshotDate", activeSource.includeSnapshotDate ? shanghaiIsoToday() : snapshotDate);
           response = await fetch(activeSource.directEndpoint, { method: "POST", body: formData });
         }
@@ -409,7 +434,8 @@ export default function ImportView({
     }
   };
 
-  const confirmRemoval = selectedSource === "finance" && feedback?.confirmRemoval?.file === selectedFile ? feedback?.confirmRemoval : undefined;
+  const pendingRemoval = feedback?.confirmRemoval?.file === selectedFile ? feedback?.confirmRemoval : undefined;
+  const confirmRemoval = selectedSource === "finance" || (selectedSource === "sales" && pendingRemoval?.range === `${dailyStartDate}~${dailyEndDate}`) ? pendingRemoval : undefined;
 
   return (
     <>
@@ -432,7 +458,7 @@ export default function ImportView({
           {!canImport && <div className="inventory-feedback" role="note"><span aria-hidden="true">只读</span><div><strong>当前账号仅可查看导入历史</strong><p>文件选择、拖放和正式导入仅向管理员开放。</p></div></div>}
           {selectedSource === "tmall_product_assets" && <label className="import-snapshot-field"><span>目标天猫店铺</span><select value={tmallProductAssetShop} disabled={!canImport || uploading} onChange={(event) => { setTmallProductAssetShop(event.target.value); setSelectedFile(null); setFeedback(null); }}>{tmallProductAssetShopOptions.map((shop) => <option value={shop.value} key={shop.value}>{shop.label}</option>)}</select></label>}
           {activeSource.needsSnapshotDate && <label className="import-snapshot-field"><span>数据快照日期</span><input type="date" value={snapshotDate} max={shanghaiIsoToday()} disabled={!canImport} onChange={(event) => setSnapshotDate(event.target.value)} /></label>}
-          {activeSource.needsDailyRange && <div className="import-snapshot-field"><label><span>业务范围起始日期</span><input type="date" value={dailyStartDate} max={dailyEndDate} disabled={!canImport} onChange={(event) => setDailyStartDate(event.target.value)} /></label><label><span>业务范围结束日期</span><input type="date" value={dailyEndDate} min={dailyStartDate} max={addIsoDays(shanghaiIsoToday(), -1)} disabled={!canImport} onChange={(event) => setDailyEndDate(event.target.value)} /></label></div>}
+          {activeSource.needsDailyRange && <div className="import-snapshot-field"><label><span>业务范围起始日期</span><input type="date" value={dailyStartDate} max={dailyEndDate} disabled={!canImport} onChange={(event) => { setDailyStartDate(event.target.value); dropRemovalConfirmation(); }} /></label><label><span>业务范围结束日期</span><input type="date" value={dailyEndDate} min={dailyStartDate} max={addIsoDays(shanghaiIsoToday(), -1)} disabled={!canImport} onChange={(event) => { setDailyEndDate(event.target.value); dropRemovalConfirmation(); }} /></label></div>}
           <input
             ref={inputRef}
             className="file-input-hidden"

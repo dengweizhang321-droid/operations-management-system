@@ -721,7 +721,12 @@ def _reclaim_stale_running(now: datetime, rules_by_key: dict[str, dict[str, obje
             attempt.save(update_fields=["finished_at", "error_class"])
         exhausted = _retry_budget_exhausted(run, rules_by_key, now)
         plan_summary = {**run.plan_summary, "heartbeatAt": None, "currentAttemptId": "", "lastRecovery": "result_unknown"}
-        if exhausted:
+        # Claiming goes by creation time: a task that hangs every time would always go first and
+        # keep its whole browser group waiting. Once may be a sleep or a restart; from the second
+        # loss of the day it is an ordinary failure, with the rule's own interval and until.
+        losses = int(plan_summary.get("staleReclaims") or 0) + 1
+        plan_summary["staleReclaims"] = losses
+        if exhausted or losses > 1:
             plan_summary["finalOutcome"] = "failed"
             plan_summary["lastErrorClass"] = "AUTOIMPORT_HEARTBEAT_STALE"
             run.overall_status = "failed"

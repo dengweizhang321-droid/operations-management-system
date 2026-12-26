@@ -29,6 +29,8 @@ test("malformed business regions never reach sales rendering", () => {
   const category = fixture("category"); category.details.items[0].trend.points[0].netSalesCents = NaN;
   assert.equal(validCategoryAnalysis(category, categoryScope), false);
   assert.equal(validCategoryAnalysis(fixture("category"), { ...categoryScope, page: 2 }), false);
+  const unaligned = fixture("category"); delete unaligned.effectiveRange;
+  assert.equal(validCategoryAnalysis(unaligned, categoryScope), false);
   const finance = fixture("finance"); finance.shops[0].actual.netSalesCents = null;
   assert.equal(validFinanceAnalysis(finance), false);
   const annual = fixture("annual"); annual.items[0].target.version = 0;
