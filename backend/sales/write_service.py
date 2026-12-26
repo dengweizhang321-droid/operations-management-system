@@ -1255,11 +1255,9 @@ def begin_staged_import(payload: Mapping[str, object], actor_email: str) -> dict
         )
         if payload.get("checkRemoval") is True:
             # A person who uploads the full file again after a wrong import must not get
-            # the old "imported" answer. Automatic imports keep the plain replay.
-            head = SalesImportScopeHead.objects.filter(scope_key=_scope_key()).first()
-            existing_query = existing_query.exclude(
-                Q(status="completed") & ~Q(result_batch_id=head.current_batch_id if head else "")
-            )
+            # the old "imported" answer; unchanged data is answered as a duplicate later.
+            # Automatic imports keep the plain replay.
+            existing_query = existing_query.exclude(status="completed")
         existing = (
             existing_query
             .order_by("created_at")

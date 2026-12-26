@@ -11,6 +11,7 @@ from sales.models import (
     SalesImportAttempt,
     SalesImportScopeHead,
     SalesOrderLine,
+    SalesRawUploadSession,
     SalesStagedImportSession,
     SalesWriteAuthority,
 )
@@ -140,7 +141,7 @@ class SalesRemovalConfirmationTests(TestCase):
             row(5, "2024-01-02", CHANNEL_C),
             row(6, "2024-01-04"),
             row(7, "2024-01-05", CHANNEL_C),
-            row(8, "2024-01-02", CHANNEL_B),
+            row(8, "2024-01-02", CHANNEL_B, allocatedAmountCents=1_000_000),
         ])
         # Counted as a row, not as net sales.
         SalesOrderLine.objects.filter(source_line_key="line-8").update(is_net_sales_row=False)
@@ -204,10 +205,9 @@ class SalesRemovalConfirmationTests(TestCase):
         self.assertEqual(SalesOrderLine.objects.count(), 1)
         self.assertEqual(self._complete(self._stage(full, key="full"))["status"], "imported")
         self.assertEqual(SalesOrderLine.objects.count(), 2)
-        # The current result is still replayed, and automatic imports always replay.
-        current = self._stage(full, key="full")
-        self.assertEqual(self._complete(current)["status"], "imported")
-        self.assertEqual(SalesStagedImportSession.objects.get(id=current).status, "completed")
+        # Once more, also renamed: nothing to do. Automatic imports keep their replay.
+        again = self._stage(full, key="full", file_name="renamed.xlsx")
+        self.assertEqual(self._complete(again)["status"], "duplicate")
         replayed = self._stage([row(1, START)], key="part", check=False)
         self.assertEqual(replayed, part)
         self.assertEqual(SalesOrderLine.objects.count(), 2)
@@ -328,6 +328,25 @@ class SalesRemovalConfirmationTests(TestCase):
         result = attempt(refused.exception.details["confirmRemovalToken"])
         self.assertEqual(result["status"], "imported")
         self.assertEqual(result["deletedRowCount"], 1)
+
+    def test_an_upload_that_was_never_refused_keeps_its_baseline(self) -> None:
+        self._seed([row(1, START)])
+        request = {
+            "fingerprint": "raw-plain",
+            "fileName": "raw-plain.xlsx",
+            "fileSizeBytes": 7,
+            "chunkCount": 1,
+            "expectedStartDate": START,
+            "expectedEndDate": END,
+        }
+        upload_id = str(begin_raw_upload(request, ACTOR)["id"])
+        register_raw_upload_chunk(raw_chunk_registration(upload_id, 0, b"payload"), ACTOR)
+        baseline = SalesRawUploadSession.objects.get(id=upload_id).publication_baseline
+        self._seed([row(1, START, quantity=2)])
+        self.assertEqual(str(begin_raw_upload(request, ACTOR)["id"]), upload_id)
+        self.assertEqual(
+            SalesRawUploadSession.objects.get(id=upload_id).publication_baseline, baseline
+        )
 
     def test_staged_api_passes_the_flag_and_returns_the_list(self) -> None:
         self._seed([row(1, START), row(2, END, CHANNEL_B)])
