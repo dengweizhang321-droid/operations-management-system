@@ -276,6 +276,7 @@ def category_analysis(request: HttpRequest) -> JsonResponse:
                 "level": _bounded_integer(_first(inner.GET, "level"), 1, "level", 3),
                 "brands": selected_values(inner.GET, "brand", "brands", label="brand"),
                 "categories": selected_values(inner.GET, "category", "categories", label="category"),
+                "rangeName": _first(inner.GET, "range"),
                 "granularity": granularity,
                 "sortBy": sort_by,
                 "direction": direction,
@@ -349,6 +350,7 @@ def category_subdivisions(request: HttpRequest) -> JsonResponse:
                 # granularity is accepted but ignored (the trend is always daily), so cached old pages keep working.
                 "majorCategory": (_first(inner.GET, "majorCategory", "") or "").strip(),
                 "level": (_first(inner.GET, "level", "leaf") or "leaf").strip(),
+                "rangeName": _first(inner.GET, "range"),
                 "sortBy": _first(inner.GET, "sortBy", "netSalesCents") or "netSalesCents",
                 "direction": direction,
                 "page": _bounded_integer(_first(inner.GET, "page"), 1, "page", 10_000),

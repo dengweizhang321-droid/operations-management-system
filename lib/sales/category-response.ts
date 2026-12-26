@@ -8,11 +8,14 @@ const metric = (value: unknown) => record(value) && stringFields(value, ["catego
   && nullableNumber(value.weekOverWeekRate) && nullableNumber(value.yearOverYearRate);
 const range = (value: unknown, start: string, end: string) => record(value) && value.startDate === start && value.endDate === end
   && typeof value.endExclusive === "string" && value.timezone === "Asia/Shanghai";
+const effectivePeriod = (value: Record<string, unknown>) => record(value.effectiveRange)
+  && stringFields(value.effectiveRange, ["startDate", "endDate", "endExclusive"]) && value.effectiveRange.timezone === "Asia/Shanghai"
+  && typeof value.periodAdjustedToDataCutoff === "boolean";
 
 export function validCategoryAnalysis(value: unknown, expected: {
   startDate: string; endDate: string; page: number; pageSize: number; granularity: string; sortBy: string; direction: string;
 }): boolean {
-  if (!record(value) || !range(value.range, expected.startDate, expected.endDate)
+  if (!record(value) || !range(value.range, expected.startDate, expected.endDate) || !effectivePeriod(value)
     || !numberFields(value.summary, [...fields.filter((key) => !["shareRate", "refundRate"].includes(key)), "productCount", "categoryCount"])
     || !record(value.filtersApplied) || !record(value.filtersApplied.dataScope) || typeof value.filtersApplied.dataScope.mode !== "string"
     || !record(value.uncategorized) || !numberFields(value.uncategorized, ["productCount", "netSalesCents", "shareRate"]) || typeof value.uncategorized.visible !== "boolean"
@@ -60,7 +63,7 @@ const subdivisionMetric = (value: unknown) => record(value) && metric(value) && 
 export function validCategorySubdivisions(value: unknown, expected: {
   startDate: string; endDate: string; page: number; pageSize: number; sortBy: string; direction: string;
 }): boolean {
-  if (!record(value) || !range(value.range, expected.startDate, expected.endDate)
+  if (!record(value) || !range(value.range, expected.startDate, expected.endDate) || !effectivePeriod(value)
     || !record(value.comparisonPeriods)
     || !record(value.mapping) || !strings(value.mapping.coveredCategories) || !strings(value.mapping.matchOrder)
     || !stringFields(value.mapping, ["normalization", "candidateRule", "unclassifiedLabel", "selectedMajorCategory", "configVersion"])

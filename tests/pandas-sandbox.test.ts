@@ -212,6 +212,7 @@ test("signed sales category pages use a slim paged variant without opening the m
     const page = Number(target.searchParams.get("page"));
     const categories = Array.from({ length: 200 }, (_, index) => `品类${index}`);
     return Response.json({ range: { startDate: "2026-11-01", endDate: "2026-11-07" }, dataCutoffDate: "2026-11-07",
+      effectiveRange: { startDate: "2026-11-01", endDate: "2026-11-07" }, periodAdjustedToDataCutoff: false,
       filtersApplied: { categories: [] }, ranking: [{ rank: 1 }], trend: { items: [], returned: 0, truncated: false },
       filterOptions: { categories, totals: { categories: 300 } }, summary: { big: "x".repeat(5000) },
       details: { items: [{ category: `品类${page}` }, { category: `品类${page + 100}` }],
@@ -235,7 +236,7 @@ test("signed sales category pages use a slim paged variant without opening the m
   for (const [body, page] of [[first, 1], [second, 2]] as const) {
     const result = await (await edge(body)).json() as { ok: boolean; data: Record<string, unknown> };
     assert.equal(result.ok, true);
-    assert.deepEqual(Object.keys(result.data).sort(), ["dataCutoffDate", "filtersApplied", "items", "pagination", "range"]);
+    assert.deepEqual(Object.keys(result.data).sort(), ["dataCutoffDate", "effectiveRange", "filtersApplied", "items", "pagination", "periodAdjustedToDataCutoff", "range"]);
     assert.deepEqual(result.data.pagination, { page, pageSize: 2, total: 4, returned: 2, truncated: page < 2 });
   }
   assert.deepEqual(reads.map(query => [query.get("page"), query.get("pageSize")]), [["1", "2"], ["2", "2"]]);

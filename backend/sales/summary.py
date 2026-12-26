@@ -156,6 +156,15 @@ def _align_to_cutoff(range_name: str, requested: dict[str, str], cutoff: str | N
     return period, True
 
 
+def latest_business_date(principal: Principal | None) -> str | None:
+    """Sales data cutoff within the principal's scope."""
+    queryset, _scope_mode = _apply_principal_scope(
+        SalesOrderLine.objects.filter(is_business_row=True), principal
+    )
+    cutoff = queryset.order_by("-business_date").values_list("business_date", flat=True).first()
+    return cutoff.isoformat() if cutoff else None
+
+
 def _base(period: dict[str, str], filters: dict[str, object]):
     queryset, _ = sales_queryset(
         start_date=period["startDate"],
@@ -340,16 +349,7 @@ def get_sales_summary(*, range_name: str, projection: str, start_date: str | Non
         "outlets": outlets,
         "principal": principal,
     }
-    cutoff_queryset, _scope_mode = _apply_principal_scope(
-        SalesOrderLine.objects.filter(is_business_row=True), principal
-    )
-    cutoff = (
-        cutoff_queryset
-        .order_by("-business_date")
-        .values_list("business_date", flat=True)
-        .first()
-    )
-    cutoff_date = cutoff.isoformat() if cutoff else None
+    cutoff_date = latest_business_date(principal)
     today = _today()
     if range_name == "all":
         bounded = _base({"startDate": "0001-01-01", "endDate": "9998-12-31"}, filters).order_by("business_date")
