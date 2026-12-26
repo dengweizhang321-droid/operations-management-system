@@ -362,6 +362,9 @@ def restart_worker_only() -> None:
 
 
 def restart_django_and_worker(keep_worker: bool = False) -> None:
+    # The check a publish runs before syncing, here for mac_control restart-full as well:
+    # nothing is stopped while any service cannot be identified.
+    stack_script.repair_django_records(note=log_line)
     records = load_pids()
     if not keep_worker:
         stop_worker(records)  # first: it refuses an unidentified process before any Django is stopped

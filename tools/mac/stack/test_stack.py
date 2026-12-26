@@ -27,7 +27,7 @@ sys.path.insert(0, str(HERE))
 import stack_layout  # noqa: E402
 import stack_process  # noqa: E402
 
-SCRIPTS = ("mac_verify_stack", "mac_daemon_supervisor", "mac_publish",
+SCRIPTS = ("mac_verify_stack", "mac_daemon_supervisor", "mac_publish", "mac_control",
            "mac_dingtalk_service", "mac_postgres_backup", "mac_onboard_stores")
 
 
@@ -65,7 +65,7 @@ class FakeTree:
 class TreeCase(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
-        self.tree = FakeTree(Path(self._tmp.name))
+        self.tree = FakeTree(Path(self._tmp.name).resolve())  # as scripts see their own __file__
         self.addCleanup(self._tmp.cleanup)
         self.addCleanup(lambda: [sys.modules.pop(name, None) for name in SCRIPTS])
 
@@ -1239,6 +1239,41 @@ class RestartDjangoTests(DjangoStackCase):
         procs = [self.spawn_service(s) for s in self.services]
         self.script.save_pids({"django": {s[0]: self.record(s, p.pid) for s, p in zip(self.services, procs)}})
         self.restart()
+        self.assertEqual([proc.wait(5) for proc in procs], [-signal.SIGTERM] * 2)
+        self.start_stack.assert_called_once()
+
+    def restart_full(self):
+        """mac_control restart-full itself, on the fake services."""
+        control = self.tree.load("mac_control")
+        control.stack = self.pub
+        with patch.object(control, "__file__", str(self.tree.app / "tools/mac/stack/mac_control.py")), \
+                patch.object(sys, "argv", ["mac_control.py", "restart-full"]), \
+                patch.object(self.pub, "check_helper_idle", return_value=(True, "idle")):
+            with patch.object(self.pub, "stop_worker") as stop_worker, \
+                    patch.object(self.pub.subprocess, "run", side_effect=self.only_the_identity_checks) as run, \
+                    patch.object(self.pub, "start_stack") as start, \
+                    patch.object(self.pub, "DJANGO_STOP_SECONDS", 2), \
+                    contextlib.redirect_stdout(io.StringIO()) as out:
+                self.start_stack, self.stop_worker, self.run, self.output = start, stop_worker, run, out
+                control.main()
+
+    def test_restart_full_stops_nothing_when_a_service_cannot_be_identified(self):
+        other = self.fake_backend(self.tree.root / "other-checkout")
+        procs = [self.spawn_service(self.services[0]), self.spawn_service(self.services[1], cwd=other)]
+        self.script.save_pids({"django": {s[0]: self.record(s, self.dead_pid()) for s in self.services}})
+        with self.assertRaisesRegex(RuntimeError, "sales.writer.*身份不明"):
+            self.restart_full()
+        self.stop_worker.assert_not_called()
+        self.start_stack.assert_not_called()
+        self.assertNotIn("ai-stop-worker", str(self.run.call_args_list))
+        self.assertEqual([proc.poll() for proc in procs], [None, None])
+
+    def test_restart_full_corrects_stale_records_and_then_stops_those_processes(self):
+        procs = [self.spawn_service(s) for s in self.services]
+        self.script.save_pids({"django": {s[0]: self.record(s, self.dead_pid()) for s in self.services}})
+        self.restart_full()
+        self.assertEqual(self.output.getvalue().count("已改正"), 2)
+        self.stop_worker.assert_called_once()
         self.assertEqual([proc.wait(5) for proc in procs], [-signal.SIGTERM] * 2)
         self.start_stack.assert_called_once()
 

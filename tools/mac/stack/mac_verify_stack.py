@@ -560,8 +560,8 @@ def reconcile_django_record(records: dict, name: str, port: int, process_role: s
 
 
 def repair_django_records(note=print) -> None:
-    """For a publish, before it touches anything: correct every record that can be proven, and
-    raise when any service cannot be, so that its stop cannot fail halfway."""
+    """Before a publish or a full restart stops anything: correct every record that can be proven,
+    and raise when any service cannot be, so that its stop cannot fail halfway."""
     records = load_pids()
     problems = []
     for name, port, _, process_role, *_ in SERVICES:
@@ -573,7 +573,7 @@ def repair_django_records(note=print) -> None:
         except RuntimeError as exc:
             problems.append(f"{name}（端口 {port}）：{exc}")
     if problems:
-        raise RuntimeError("Django 进程无法确认，未同步任何文件、未停止任何服务：" + "；".join(problems))
+        raise RuntimeError("Django 进程无法确认，没有停止任何服务：" + "；".join(problems))
 
 
 def record_spawned(records: dict, spawned: dict, deadline: float) -> dict[str, str]:
