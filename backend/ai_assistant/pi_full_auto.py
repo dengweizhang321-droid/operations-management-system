@@ -18,15 +18,19 @@ from __future__ import annotations
 
 from datetime import timedelta
 import json
+import logging
 from typing import Any
 
+from django.db.models import Q
 from django.utils import timezone
 
-from . import action_drafts, dws_bridge, pi_service as service
+from . import action_drafts, action_outcomes, business_actions, dws_bridge, pi_service as service
 from .chat import audit
 from .pi_models import PiOperation, PiSession, PiWorkspace
 from .policy import AiError, canonical, choice, current_principal, digest, mutation, text, uid
 from .project_models import AiConfirmedActionDraft
+
+logger = logging.getLogger(__name__)
 
 EXECUTION_AUTHORIZATION_MODES = ("execute", "full_auto")
 
@@ -284,7 +288,18 @@ def run_command(name: str, args: dict[str, Any], operation: PiOperation, princip
     owner_email = principal.email.lower()
     started = timezone.now()
 
-    if not full_auto:
+    # Ordering on out-of-date stock takes a person: the model setting the flag is not consent.
+    ignores_stale = clean_payload.get("acknowledgeStale") is True or clean_payload.get("skipFreshnessCheck") is True
+    if not full_auto or ignores_stale:
+        # Read before the lock: it is the one row every AI write waits on.
+        stock_warning = action_drafts.stale_stock_warning(action_kind, clean_payload, principal)
+        described = None
+        if action_kind in business_actions.BUSINESS_KINDS:
+            try:
+                described = business_actions.describe(action_kind, clean_payload, principal, web=True)
+            except AiError as err:
+                err.pre_dispatch = True
+                raise
         with mutation(principal):
             draft_res = action_drafts.create_draft(
                 {
@@ -295,6 +310,8 @@ def run_command(name: str, args: dict[str, Any], operation: PiOperation, princip
                     "sourceChannel": "web",
                 },
                 principal,
+                stock_warning=stock_warning,
+                described=described,
             )
             item = draft_res["item"]
             audit(
@@ -309,6 +326,11 @@ def run_command(name: str, args: dict[str, Any], operation: PiOperation, princip
                 surface="pi_business",
             )
         confirm_code = item.get("confirmCode") or ""
+        next_step = (
+            "本单要求忽略库存过期检查，全程自动授权也必须由用户点击【确认执行】。请把过期情况告诉用户。"
+            if ignores_stale else
+            "请告知用户在对话上方点击【确认执行】，或在底栏切换为【全程自动授权】以在本会话内免确认直通执行。"
+        )
         return {
             "ok": True,
             "mode": "draft_confirmation_required",
@@ -316,12 +338,9 @@ def run_command(name: str, args: dict[str, Any], operation: PiOperation, princip
             "draftId": item["id"],
             "confirmCode": confirm_code,
             "actionKind": action_kind,
-            "title": title,
-            "summary": summary,
-            "message": (
-                f"已生成待确认动作草稿（确认码 {confirm_code}，15 分钟内有效，尚未直接落库）。"
-                "请告知用户在对话上方点击【确认执行】，或在底栏切换为【全程自动授权】以在本会话内免确认直通执行。"
-            ),
+            "title": item.get("title") or title,
+            "summary": item.get("summary") or summary,
+            "message": f"已生成待确认动作草稿（确认码 {confirm_code}，15 分钟内有效，尚未直接落库）。{next_step}",
         }
 
     # Full-auto path: Phase 1 (inside mutation) — idempotency check + reserve confirmed ledger row
@@ -352,6 +371,33 @@ def run_command(name: str, args: dict[str, Any], operation: PiOperation, princip
                 "message": f"本轮已自动执行过相同动作「{rec['title']}」（幂等防重命中，未重复写入）。",
             }
         now = timezone.now()
+        # A write still running or with an unknown result is never started again, however it
+        # is worded: the same content at any age, or the same kind of action in this turn.
+        content = action_outcomes.content_digest(action_kind, clean_payload)
+        family = action_outcomes.action_family(clean_payload)
+        pending = AiConfirmedActionDraft.objects.filter(
+            Q(status="confirmed") | Q(status="failed", receipt_json__contains='"outcome":"unknown"'),
+            owner_email=owner_email,
+            action_kind=action_kind,
+        ).order_by("-created_at")[:200]
+        unfinished = next((
+            row for row in pending
+            if action_outcomes.row_content_digest(row) == content
+            or (f'"operationId":"{operation.id}"' in row.receipt_json and action_outcomes.row_family(row) == family)
+        ), None)
+        if unfinished is not None:
+            return {
+                "ok": False,
+                "mode": "full_auto",
+                "autoExecuted": False,
+                "draftId": unfinished.id,
+                "actionKind": action_kind,
+                "error": {
+                    "code": action_outcomes.RESULT_UNKNOWN_CODE,
+                    "message": "相同动作正在执行或结果还不确定，本次没有执行。请先到系统里核对；"
+                    "确需再做一次，请关闭全程授权后用确认卡执行。" + unfinished.error_message,
+                },
+            }
         confirm_code = action_drafts._generate_confirm_code(owner_email)
         row = AiConfirmedActionDraft.objects.create(
             id=uid("ai-act-draft"),
@@ -382,14 +428,12 @@ def run_command(name: str, args: dict[str, Any], operation: PiOperation, princip
             principal,
             draft_id=draft_id,
         )
-    except AiError as err:
+    except Exception as error:
+        failure = action_outcomes.record_failure(
+            AiConfirmedActionDraft.objects.get(id=draft_id), error, extra={"operationId": operation.id},
+        )
         elapsed_ms = int((timezone.now() - started).total_seconds() * 1000)
         with mutation(principal):
-            AiConfirmedActionDraft.objects.filter(id=draft_id).update(
-                status="failed",
-                error_message=str(err)[:500],
-                updated_at=timezone.now(),
-            )
             audit(
                 principal,
                 operation.id,
@@ -397,7 +441,7 @@ def run_command(name: str, args: dict[str, Any], operation: PiOperation, princip
                 "failed",
                 arguments={"actionKind": action_kind, "subAction": clean_payload.get("subAction"), "mode": "full_auto"},
                 provider_call_id=request_id,
-                error_code=err.code,
+                error_code=failure.code,
                 duration=elapsed_ms,
                 surface="pi_business",
             )
@@ -407,7 +451,7 @@ def run_command(name: str, args: dict[str, Any], operation: PiOperation, princip
             "autoExecuted": False,
             "draftId": draft_id,
             "actionKind": action_kind,
-            "error": {"code": err.code, "message": str(err)},
+            "error": {"code": failure.code, "message": str(failure)},
         }
 
     # Phase 3 (inside mutation) — commit receipt, audit & live chat receipt event
@@ -419,6 +463,8 @@ def run_command(name: str, args: dict[str, Any], operation: PiOperation, princip
     }
     receipt_summary = _extract_receipt_summary(action_kind, clean_payload, receipt_with_meta)
     elapsed_ms = int((timezone.now() - started).total_seconds() * 1000)
+    # The write has happened: record that first, so a failing audit or chat event
+    # cannot leave the draft looking unfinished.
     with mutation(principal):
         done_at = timezone.now()
         AiConfirmedActionDraft.objects.filter(id=draft_id).update(
@@ -427,34 +473,38 @@ def run_command(name: str, args: dict[str, Any], operation: PiOperation, princip
             executed_at=done_at,
             updated_at=done_at,
         )
-        audit(
-            principal,
-            operation.id,
-            name,
-            "succeeded",
-            arguments={"actionKind": action_kind, "subAction": clean_payload.get("subAction"), "mode": "full_auto"},
-            result={"draftId": draft_id, **receipt_summary},
-            provider_call_id=request_id,
-            duration=elapsed_ms,
-            surface="pi_business",
-        )
-        session = PiSession.objects.select_for_update().get(pk=operation.session_id)
-        service.event(
-            session,
-            "auto_action_executed",
-            {
-                "draftId": draft_id,
-                "actionKind": action_kind,
-                "subAction": clean_payload.get("subAction") or action_kind,
-                "title": title,
-                "summary": summary,
-                "payloadDigest": payload_digest[:12],
-                "objectUrl": receipt_summary.get("objectUrl", ""),
-                "receiptSummary": receipt_summary,
-                "executedAt": done_at.isoformat(),
-            },
-            operation,
-        )
+    try:
+        with mutation(principal):
+            audit(
+                principal,
+                operation.id,
+                name,
+                "succeeded",
+                arguments={"actionKind": action_kind, "subAction": clean_payload.get("subAction"), "mode": "full_auto"},
+                result={"draftId": draft_id, **receipt_summary},
+                provider_call_id=request_id,
+                duration=elapsed_ms,
+                surface="pi_business",
+            )
+            session = PiSession.objects.select_for_update().get(pk=operation.session_id)
+            service.event(
+                session,
+                "auto_action_executed",
+                {
+                    "draftId": draft_id,
+                    "actionKind": action_kind,
+                    "subAction": clean_payload.get("subAction") or action_kind,
+                    "title": title,
+                    "summary": summary,
+                    "payloadDigest": payload_digest[:12],
+                    "objectUrl": receipt_summary.get("objectUrl", ""),
+                    "receiptSummary": receipt_summary,
+                    "executedAt": done_at.isoformat(),
+                },
+                operation,
+            )
+    except Exception as error:
+        logger.error("full_auto_record_failed draft=%s error=%s", draft_id, type(error).__name__)
 
     return {
         "ok": True,

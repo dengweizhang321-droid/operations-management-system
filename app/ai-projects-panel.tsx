@@ -2,6 +2,8 @@
 
 import { useCallback, useEffect, useState } from "react";
 import { fetchBoundedJson } from "@/lib/ai/bounded-fetch";
+import { ACTION_CONFIRM_TIMEOUT_MS, confirmFailureText, confirmPartialText } from "@/lib/ai/draft-confirm";
+import { AiDraftSummary } from "./ai-draft-summary";
 
 type ProjectFile = {
   id: string;
@@ -267,17 +269,31 @@ export default function AiProjectsPanel({
     setBusy(true);
     setError("");
     setNotice("");
+    let status: number | null = null;
+    let data: unknown = null;
     try {
-      await jsonApi("/api/ai/action-drafts", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ action: "confirm", id: draft.id, expectedDigest: draft.payloadDigest }),
+      const result = await fetchBoundedJson({
+        url: "/api/ai/action-drafts",
+        init: {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ action: "confirm", id: draft.id, expectedDigest: draft.payloadDigest }),
+        },
+        timeoutMs: ACTION_CONFIRM_TIMEOUT_MS,
+        maxBytes: 4 * 1024 * 1024,
       });
-      setNotice(`已确认并生成审计回执：「${draft.title}」。`);
+      status = result.response.status;
+      data = result.data;
+    } catch {
+      /* Timed out or disconnected after sending: the action may still be running. */
+    }
+    try {
       await loadAll();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
     } finally {
+      const succeeded = status !== null && status >= 200 && status < 300;
+      const partial = succeeded ? confirmPartialText(data) : "";
+      if (succeeded && !partial) setNotice(`已确认并生成审计回执：「${draft.title}」。`);
+      else setError(`「${draft.title}」：${partial || confirmFailureText(status, data, (draft as { confirmCode?: string }).confirmCode)}`);
       setBusy(false);
     }
   };
@@ -312,7 +328,7 @@ export default function AiProjectsPanel({
 
   return (
     <div style={{ display: "grid", gap: 16, marginBottom: 16 }}>
-      {error && <div role="alert" className="report-error">{error}</div>}
+      {error && <div role="alert" className="report-error" style={{ whiteSpace: "pre-wrap" }}>{error}</div>}
       {notice && <div role="status" className="report-note">{notice}</div>}
 
       {showProjects && (
@@ -504,7 +520,7 @@ export default function AiProjectsPanel({
                     <span>风险：{d.riskLevel} · {STATUS_LABELS[d.status] || d.status}</span>
                   </div>
                   <h4>{d.title}</h4>
-                  <p>{d.summary || "待人工核对具体调整项后确认。"}</p>
+                  <div><AiDraftSummary text={d.summary || "待人工核对具体调整项后确认。"} /></div>
                   <p className="report-muted" style={{ fontSize: 12 }}>
                     摘要绑定：<code>{d.payloadDigest.slice(0, 14)}</code>
                   </p>

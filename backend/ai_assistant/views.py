@@ -731,8 +731,11 @@ def _dispatch(request, path=""):
         )
         if root == "action-drafts":
             from . import action_drafts
-            # A browser card calls the local service: no transaction around it.
-            external = action_drafts.is_browser_confirm(payload)
+            # A confirm calls other services: a surrounding transaction would roll the
+            # stored outcome back and let the same draft run a second time.
+            # Some creations read another service first: not under the write lock either.
+            external = payload.get("action") == "confirm" or (
+                (payload.get("action") or "create") == "create" and action_drafts.reads_before_saving(payload))
         if payload.get("action") == "test" and (parts == ["space", "profiles"]
                 or parts == ["models"] and payload.get("testMode") == "structured_output"):
             fields(params, set())

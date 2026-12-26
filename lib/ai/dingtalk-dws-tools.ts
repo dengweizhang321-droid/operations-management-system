@@ -501,6 +501,58 @@ export async function prepareDingtalkActionDraftForAi(
   }
 }
 
+/**
+ * DingTalk entry for the web agent's business actions: same argument schema, but it only
+ * writes a draft. Django checks the payload, writes the summary and the confirm code is
+ * answered in the originating conversation. There is no full-auto path here.
+ */
+export function prepareBusinessActionDraftForAi(
+  actionKind: "inventory_plan_action" | "workflow_operation_action" | "auxiliary_config_action",
+  inputSchema: JsonSchema,
+) {
+  return async (
+    args: Record<string, unknown>,
+    context: AiToolExecutionContext,
+  ): Promise<Record<string, unknown>> => {
+    requireNotCancelled(context.signal);
+    validateToolArguments(args, inputSchema);
+    if (context.surface !== "dingtalk_chat") {
+      throw new RegistryToolError("forbidden", "该草稿工具只用于钉钉对话");
+    }
+    try {
+      const res = await requestDjangoAi<{ item: Record<string, unknown> }>(
+        context.principal,
+        {
+          path: "/api/ai/action-drafts",
+          method: "POST",
+          service: "writer",
+          payload: {
+            action: "create",
+            actionKind,
+            title: String(args.title).trim(),
+            sourceChannel: "dingtalk",
+            payload: args,
+          },
+        },
+        { signal: context.signal, requestId: `biz-draft-${crypto.randomUUID()}` },
+      );
+      requireNotCancelled(context.signal);
+      const item = res.data.item ?? {};
+      return {
+        status: "pending_user_confirmation",
+        executedExternally: false,
+        draftId: String(item.id ?? ""),
+        title: String(item.title ?? ""),
+        instructionForAssistant:
+          "草稿已生成、尚未执行。系统会在回复末尾附上完整摘要和确认码；你只需简短说明已生成草稿，不要复述确认码或明细，不要声称已执行。",
+      };
+    } catch (error) {
+      requireNotCancelled(context.signal);
+      mapDwsError(error, "生成业务动作确认草稿失败");
+    }
+  };
+}
+
 export async function generateBusinessFileForAi(
   args: Record<string, unknown>,
   context: AiToolExecutionContext,

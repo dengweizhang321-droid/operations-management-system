@@ -2,7 +2,9 @@
 
 import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
 import { fetchBoundedJson } from "@/lib/ai/bounded-fetch";
+import { ACTION_CONFIRM_TIMEOUT_MS, confirmFailureText, confirmPartialText } from "@/lib/ai/draft-confirm";
 import { AiBrowserActionCard, AiBrowserActionResult, BROWSER_ACTION_KIND, BROWSER_CONTINUE_HINT, BROWSER_CONTINUE_WAITING, browserCardPhase, browserConfirmOutcome, cleanLine, readBrowserAction, type BrowserContinueHandler, type BrowserOutcome } from "./ai-browser-action-card";
+import { AiDraftSummary } from "./ai-draft-summary";
 
 type PendingDraft = {
   id: string;
@@ -159,8 +161,10 @@ export function AiPendingDraftsBar({ enabled, continueRef }: { enabled: boolean;
     setBusyId(draft.id);
     setError("");
     setNotice("");
+    let status: number | null = null;
+    let data: unknown = null;
     try {
-      const { response, data } = await fetchBoundedJson({
+      const result = await fetchBoundedJson({
         url: "/api/ai/action-drafts",
         init: {
           method: "POST",
@@ -171,24 +175,20 @@ export function AiPendingDraftsBar({ enabled, continueRef }: { enabled: boolean;
             expectedDigest: draft.payloadDigest,
           }),
         },
-        timeoutMs: 30_000,
+        timeoutMs: ACTION_CONFIRM_TIMEOUT_MS,
         maxBytes: 2 * 1024 * 1024,
       });
-      if (!response.ok) {
-        const msg =
-          data && typeof data === "object" && "error" in data
-            ? String((data as { error?: unknown }).error)
-            : "确认执行失败";
-        throw new Error(msg);
-      }
-      setNotice(`已确认并执行：「${draft.title}」`);
-      await refresh();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-      await refresh();
-    } finally {
-      setBusyId("");
+      status = result.response.status;
+      data = result.data;
+    } catch {
+      /* Timed out or disconnected after sending: the action may still be running. */
     }
+    const succeeded = status !== null && status >= 200 && status < 300;
+    const partial = succeeded ? confirmPartialText(data) : "";
+    if (succeeded && !partial) setNotice(`已确认并执行：「${draft.title}」`);
+    else setError(`「${draft.title}」：${partial || confirmFailureText(status, data, draft.confirmCode)}`);
+    await refresh();
+    setBusyId("");
   };
 
   const rejectDraft = async (draft: PendingDraft) => {
@@ -226,14 +226,13 @@ export function AiPendingDraftsBar({ enabled, continueRef }: { enabled: boolean;
 
   const shown = drafts.filter(d => d.actionKind !== BROWSER_ACTION_KIND
     || busyId === d.id || browserCardPhase(d.expiresAt, now) !== "gone");
-  const hasBrowserCard = shown.some(d => d.actionKind === BROWSER_ACTION_KIND);
 
   if (!enabled || (shown.length === 0 && !notice && !error && outcomes.length === 0)) return null;
 
   return (
     <section
       aria-label="待确认钉钉与业务动作"
-      className={hasBrowserCard || outcomes.length ? "ai-drafts-bar has-browser" : undefined}
+      className="ai-drafts-bar"
       style={{
         margin: "8px 16px 0",
         padding: "10px 14px",
@@ -252,7 +251,7 @@ export function AiPendingDraftsBar({ enabled, continueRef }: { enabled: boolean;
       )}
       {error && (
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 13, color: "#b91c1c" }} role="alert">
-          <strong>! {error}</strong>
+          <strong style={{ whiteSpace: "pre-wrap" }}>! {error}</strong>
           <button type="button" className="text-button" onClick={() => setError("")}>关闭</button>
         </div>
       )}
@@ -281,7 +280,7 @@ export function AiPendingDraftsBar({ enabled, continueRef }: { enabled: boolean;
               {d.confirmCode && <code style={{ fontSize: 11, fontWeight: 600, color: "#1d4ed8" }}>确认码:{d.confirmCode}</code>}
               <code style={{ fontSize: 11, opacity: 0.7 }}>SHA:{d.payloadDigest.slice(0, 10)}</code>
             </div>
-            {d.summary && <div style={{ fontSize: 12, opacity: 0.85, marginTop: 2 }}>{d.summary}</div>}
+            {d.summary && <div style={{ fontSize: 12, opacity: 0.85, marginTop: 2 }}><AiDraftSummary text={d.summary} /></div>}
           </div>
           <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
             <button

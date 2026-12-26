@@ -22,9 +22,11 @@ import secrets
 import tempfile
 import time
 from typing import Any
+from urllib.parse import urlencode
 
 from django.utils import timezone
 
+from . import action_outcomes, business_actions
 from . import dingtalk, dingtalk_settings, dingtalk_transport, dws_bridge, file_generator, system_actions
 from .policy import (
     AiError,
@@ -169,6 +171,9 @@ def draft_record(row: AiConfirmedActionDraft) -> dict[str, Any]:
         payload = json.loads(row.payload_json or "{}")
     except ValueError:
         payload = {}
+    if row.action_kind in business_actions.BUSINESS_KINDS and isinstance(payload, dict):
+        # A second copy of the request and summary, only for the check at confirm time (which reads the row).
+        payload.pop("basis", None)
     try:
         receipt = json.loads(row.receipt_json or "{}")
     except ValueError:
@@ -375,6 +380,8 @@ def _validate_kind_payload(action_kind: str, payload: dict[str, Any]) -> dict[st
         has_items = isinstance(items, list) and len(items) > 0
         if not has_plans and not has_items:
             raise AiError("备货派单草稿必须提供非空的 planIds 或 items", "invalid_request", 400)
+        if "skipFreshnessCheck" in payload and type(payload["skipFreshnessCheck"]) is not bool:
+            raise AiError("skipFreshnessCheck 必须是布尔值", "invalid_request", 400)
         if payload.get("payloadSha256") and payload.get("expectedSha256") and str(payload["payloadSha256"]) != str(payload["expectedSha256"]):
             raise AiError("备货派单草稿摘要不一致", "digest_mismatch", 409)
         return dict(payload)
@@ -476,7 +483,53 @@ def _validate_kind_payload(action_kind: str, payload: dict[str, Any]) -> dict[st
     return payload
 
 
-def create_draft(body: dict[str, Any], principal) -> dict[str, Any]:
+def stale_stock_warning(action_kind: str, payload: dict[str, Any], principal) -> str:
+    """First line of a draft that switches the stale-stock check off: which day the stock is from."""
+    if action_kind == "inventory_plan_action" and payload.get("acknowledgeStale") is True:
+        path, query = "/api/inventory/overview", "view=overview&page=1&pageSize=1"
+    elif action_kind == "replenishment_dispatch_draft" and payload.get("skipFreshnessCheck") is True:
+        # Against today, as the dispatch gate judges it, whatever date the draft names.
+        path, query = "/api/inventory/replenishment/summary", ""
+    else:
+        return ""
+    unreadable = "⚠️ 本单忽略库存过期检查，库存数据日期没能读到，请先到库存页核对；确认后仍按现有数据下单。"
+    try:
+        data = system_actions._signed_get_json(
+            system_actions._inventory_reader_base(), path, query, principal,
+            timeout=8, error_code="inventory_freshness_read_failed", service_label="库存读取服务",
+        )
+    except AiError:
+        return unreadable
+    if action_kind == "inventory_plan_action":
+        sync = data.get("sync") if isinstance(data.get("sync"), dict) else {}
+        day = sync.get("inventoryAsOf")
+        if not day:
+            return unreadable
+        if sync.get("inventoryStale"):
+            return f"⚠️ 库存数据是 {day} 的，已过期；确认后仍按这份数据建单。"
+        return f"⚠️ 本单设置了忽略过期检查（当前库存数据日期 {day}）。"
+    snapshots = data.get("snapshots") if isinstance(data.get("snapshots"), dict) else {}
+    names = {"own_stock": "吉客云分仓", "tmall_warehouse": "天猫仓", "jd_warehouse": "京东仓"}
+    stale = [
+        f"{names.get(key, key)} {info.get('snapshotDate') or '无数据'}"
+        for key, info in snapshots.items()
+        if isinstance(info, dict) and info.get("required") and not info.get("fresh")
+    ]
+    if stale:
+        return f"⚠️ 库存数据已过期（{'、'.join(stale)}）；确认后仍按这些数据下单。"
+    return "⚠️ 本单设置了忽略过期检查（当前各仓库存数据未过期）。"
+
+
+def reads_before_saving(body: dict[str, Any]) -> bool:
+    """Creating this draft asks another service first, so no write lock may be held around it."""
+    inner = body.get("payload") if isinstance(body.get("payload"), dict) else {}
+    return (inner.get("acknowledgeStale") is True or inner.get("skipFreshnessCheck") is True
+            or body.get("actionKind") in business_actions.BUSINESS_KINDS)
+
+
+def create_draft(body: dict[str, Any], principal, *, stock_warning: str | None = None,
+                 described: tuple[str, str, dict[str, Any]] | None = None) -> dict[str, Any]:
+    """A caller that holds the write lock reads ``stock_warning`` and ``described`` before taking it."""
     current_principal(principal, write=True)
     fields(
         body,
@@ -492,28 +545,52 @@ def create_draft(body: dict[str, Any], principal) -> dict[str, Any]:
     summary = text(body.get("summary", ""), "summary", 800, empty=True)
     project_id = identifier(body["projectId"], "projectId") if body.get("projectId") else None
     source_channel = choice(str(body.get("sourceChannel") or "web"), ["web", "dingtalk"], "sourceChannel")
-    clean_payload = _validate_kind_payload(action_kind, body["payload"])
+    requested = body["payload"]
+    note = ""
+    if action_kind in business_actions.BUSINESS_KINDS:
+        # Chat or web card, the person confirms from what they read: the server writes it, not the model.
+        web = source_channel == "web"
+        if web:
+            note = business_actions.ai_note(title, summary)
+        title, summary, payload = described or business_actions.describe(action_kind, requested, principal, web=web)
+        # What it was written from, so that confirming can tell whether anything moved.
+        requested = {**payload, "basis": {"request": requested, "summary": summary, "web": web}}
+    clean_payload = _validate_kind_payload(action_kind, requested)
+    if source_channel == "web":
+        # DingTalk business drafts get the same line when bound to their conversation.
+        summary = action_outcomes.with_warning(
+            summary, action_outcomes.repeat_warning(principal.email.lower(), action_kind, clean_payload),
+            limit=None if action_kind in business_actions.BUSINESS_KINDS else 2000)
+    warning = stale_stock_warning(action_kind, clean_payload, principal) if stock_warning is None else stock_warning
+    if warning:
+        # The person confirming must see it first. A system summary is never cut.
+        summary = f"{warning}\n{summary}"
+        if action_kind not in business_actions.BUSINESS_KINDS:
+            summary = summary[:2000]
+    if note:
+        summary = f"{summary}\n{note}"
     payload_json = canonical(clean_payload)
     payload_digest = digest({"actionKind": action_kind, "title": title, "payload": clean_payload})
-    now = timezone.now()
-    confirm_code = _generate_confirm_code(principal.email)
-    row = AiConfirmedActionDraft.objects.create(
-        id=uid("ai-act-draft"),
-        owner_email=principal.email.lower(),
-        project_id=project_id,
-        action_kind=action_kind,
-        title=title,
-        summary=summary,
-        payload_json=payload_json,
-        payload_digest=payload_digest,
-        confirm_code=confirm_code,
-        source_channel=source_channel,
-        expires_at=now + timedelta(minutes=DRAFT_TTL_MINUTES),
-        risk_level=RISK_BY_KIND[action_kind],
-        status="draft",
-        created_at=now,
-        updated_at=now,
-    )
+    with mutation(principal):
+        now = timezone.now()
+        confirm_code = _generate_confirm_code(principal.email)
+        row = AiConfirmedActionDraft.objects.create(
+            id=uid("ai-act-draft"),
+            owner_email=principal.email.lower(),
+            project_id=project_id,
+            action_kind=action_kind,
+            title=title,
+            summary=summary,
+            payload_json=payload_json,
+            payload_digest=payload_digest,
+            confirm_code=confirm_code,
+            source_channel=source_channel,
+            expires_at=now + timedelta(minutes=DRAFT_TTL_MINUTES),
+            risk_level=RISK_BY_KIND[action_kind],
+            status="draft",
+            created_at=now,
+            updated_at=now,
+        )
     return {"item": draft_record(row)}
 
 
@@ -563,6 +640,16 @@ def _authorize_draft_actor(
         dws_bridge.require_l1_admin(principal)
     elif row.action_kind in UNSCOPED_OPERATOR_OR_ADMIN_KINDS:
         system_actions.require_unscoped_operator_or_admin(principal, action_label)
+
+    # A business command given in DingTalk is only answered where it was given,
+    # so a group draft cannot be confirmed from a private chat or the reverse.
+    if (row.action_kind in business_actions.BUSINESS_KINDS and row.source_channel == "dingtalk"
+            and conversation_type and not business_actions.bound_to(row, conversation_id)):
+        raise AiError("这张草稿只能在发起它的钉钉会话里确认或取消", "access_denied", 403)
+
+    # A business action is its requester's alone, even inside the same group.
+    if row.action_kind in business_actions.BUSINESS_KINDS and row.owner_email.lower() != principal.email.lower():
+        raise AiError("这张草稿只能由发起它的本人确认或取消", "access_denied", 403)
 
     if row.owner_email.lower() == principal.email.lower():
         authorize_owner(row, principal)
@@ -686,6 +773,7 @@ def dispatch_action_payload(
     *,
     draft_id: str = "",
     config_reader=None,
+    pins: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
     """Execute a validated action payload against its owning service/bridge.
 
@@ -719,7 +807,7 @@ def dispatch_action_payload(
             "result": res,
         }
     elif action_kind == "inventory_plan_action":
-        res = system_actions.execute_inventory_plan_action(payload, principal, request_id=req_id)
+        res = system_actions.execute_inventory_plan_action(payload, principal, request_id=req_id, pins=pins)
         receipt = {"channel": "inventory_writer_hmac", "actionKind": action_kind, "confirmedBy": confirmed_by, "result": res}
     elif action_kind == "workflow_operation_action":
         res = system_actions.execute_workflow_operation_action(payload, principal, request_id=req_id)
@@ -793,6 +881,10 @@ def confirm_and_execute(
         raise AiError("网页操作只能在网页的确认卡上确认", "access_denied", 403)
     if row.status == "executed":
         return {"item": draft_record(row), "replayed": True}
+    if action_outcomes.needs_reconciliation(row):
+        # Only asks what the first run did; raises while that is still not known.
+        action_outcomes.reconcile(row, principal)
+        return {"item": draft_record(row), "replayed": True, "reconciled": True}
     if row.status != "draft":
         raise AiError(f"当前状态 {row.status} 不允许再次确认执行", "conflict", 409)
     now = timezone.now()
@@ -805,10 +897,25 @@ def confirm_and_execute(
     if digest({"actionKind": row.action_kind, "title": row.title, "payload": payload}) != row.payload_digest:
         raise AiError("草稿载荷完整性校验失败，请重新生成后再确认", "digest_mismatch", 409)
 
-    updated = AiConfirmedActionDraft.objects.filter(
-        id=row.id,
-        status="draft",
-    ).update(status="confirmed", confirmed_at=now, updated_at=now)
+    pins: dict[str, Any] = {}
+    if row.action_kind in business_actions.BUSINESS_KINDS:
+        message = ""
+        if not business_actions.has_basis(payload):
+            # Made before the system wrote the summaries: its wording is the model's and nothing can be compared.
+            message = "这张草稿是升级前生成的，内容没有经过系统核对。本次没有执行，请重新下达指令。"
+        elif changed := business_actions.changes_since_draft(row.action_kind, payload, principal, pins):
+            message = f"内容刚被改过，请重新下指令。本次没有执行。\n{changed}"
+        if message:
+            with mutation(principal):
+                AiConfirmedActionDraft.objects.filter(id=row.id, status="draft").update(
+                    status="rejected", error_message=message, updated_at=now)
+            raise AiError(message, "conflict", 409)
+
+    with mutation(principal):
+        updated = AiConfirmedActionDraft.objects.filter(
+            id=row.id,
+            status="draft",
+        ).update(status="confirmed", confirmed_at=now, updated_at=now)
     if updated != 1:
         row.refresh_from_db()
         if row.status == "executed":
@@ -829,6 +936,7 @@ def confirm_and_execute(
             principal,
             draft_id=row.id,
             config_reader=config_reader,
+            pins=pins,
         )
         if row.action_kind in DOMAIN_DISPATCH_KINDS and isinstance(receipt.get("result"), dict):
             clean_res, delivery_attachments = _extract_reconciliation_deliveries(
@@ -841,13 +949,10 @@ def confirm_and_execute(
         row.receipt_json = canonical(receipt)
         row.executed_at = done_at
         row.updated_at = done_at
-        row.save(update_fields=["status", "receipt_json", "executed_at", "updated_at"])
-    except AiError as err:
-        row.status = "failed"
-        row.error_message = str(err)[:500]
-        row.updated_at = timezone.now()
-        row.save(update_fields=["status", "error_message", "updated_at"])
-        raise
+        with mutation():
+            row.save(update_fields=["status", "receipt_json", "executed_at", "updated_at"])
+    except Exception as err:
+        raise action_outcomes.record_failure(row, err) from err
     out: dict[str, Any] = {"item": draft_record(row), "replayed": False}
     if delivery_attachment:
         out["delivery"] = delivery_attachment
