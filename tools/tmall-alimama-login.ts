@@ -152,8 +152,10 @@ export async function ensureAlimamaLogin(
     challengeSettleMs?: number;
     openSignIn?: (page: Page) => Promise<void>;
     waitForLoginSettled?: typeof waitForAlimamaLoginSettled;
-    /** Tests inject a deterministic slider result; production uses the Playwright implementation. */
+    /** Tests inject a deterministic slider result; production uses the latest Python slider_assist.py. */
     solveSlider?: TmallSliderSolver;
+    /** 店铺 Chrome 的 loopback CDP 端口，供最新 slider_assist.py 接管现有页面。 */
+    debugPort?: number;
   } = {},
 ) {
   const deadline = Date.now() + (options.timeoutMs ?? 60_000);
@@ -182,7 +184,11 @@ export async function ensureAlimamaLogin(
         && !sliderTriedForCurrentChallenge && sliderAttempts < 2) {
         sliderTriedForCurrentChallenge = true;
         sliderAttempts += 1;
-        const slider = await (options.solveSlider ?? trySolveTmallSlider)(page, { waitS: 1, maxAttempts: 2 });
+        const slider = await (options.solveSlider ?? trySolveTmallSlider)(page, {
+          waitS: 1,
+          maxAttempts: 2,
+          ...(options.debugPort ? { debugPort: options.debugPort } : {}),
+        });
         if (slider.status === "solved") {
           // A solved slider starts a fresh settle window: a stale challenge must clear, and if it
           // stays visible the next settled inspection still stops for a person.

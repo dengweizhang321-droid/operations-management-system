@@ -1836,6 +1836,7 @@ export async function ensureTmallSellerSession(page: Page, store: TmallStore) {
     if (store.loginMode === "macos_workflow_vault") {
       const attempt = await runTmallVaultLoginWithSlider(page, store.storeKey, {
         vaultOptions: { launchIfNeeded: false, waitSeconds: 20, afterSubmitWaitSeconds: 30 },
+        debugPort: store.browser.debugPort,
       });
       if (attempt.status === "slider_failed") {
         throw new Error(tmallSliderFailureMessage(store.shopName));

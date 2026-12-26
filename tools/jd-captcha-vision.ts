@@ -1,12 +1,12 @@
 import { spawn } from "node:child_process";
 import { performance } from "node:perf_hooks";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 
 import type { Frame, Page } from "playwright-core";
 
-const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const visionWorker = path.join(projectRoot, "tools", "slider_vision", "vision_worker.py");
+import { resolveSliderVisionPython, sliderVisionProjectRoot } from "./slider-vision-python";
+
+const visionWorker = path.join(sliderVisionProjectRoot, "tools", "slider_vision", "vision_worker.py");
 
 export type JdCaptchaStatus = "solved" | "failed" | "not_found";
 export type JdCaptchaResult = { status: JdCaptchaStatus; attempts: number; detail: string };
@@ -48,12 +48,6 @@ export const defaultJdRng: JdCaptchaRng = {
 export const jdSleep: JdSleep = (milliseconds) => new Promise<void>((resolve) => setTimeout(resolve, milliseconds));
 export const jdMonotonicNow: JdClock = () => performance.now();
 
-/** Runtime venv is the Mac publish target; tests may point at an isolated venv. */
-export function resolveSliderVisionPython() {
-  return process.env.TERUISI_SLIDER_PYTHON?.trim()
-    || path.join(projectRoot, ".runtime", "mac-pg-runtime", "venv", "bin", "python");
-}
-
 export async function runJdVision(
   request: JdVisionRequest,
   options: { python?: string; timeoutMs?: number } = {},
@@ -62,7 +56,7 @@ export async function runJdVision(
   const payload = JSON.stringify(request);
   return await new Promise<JdVisionResult>((resolve, reject) => {
     const child = spawn(python, [visionWorker], {
-      cwd: projectRoot,
+      cwd: sliderVisionProjectRoot,
       env: { ...process.env, PYTHONIOENCODING: "utf-8", PYTHONDONTWRITEBYTECODE: "1" },
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,

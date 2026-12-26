@@ -2,5 +2,6 @@ Django==5.2.17
 psycopg[binary]==3.3.4
 waitress==3.0.2
 cryptography==46.0.5
-# 京东 jcap 拖拽拼图/图标点选的本地图像识别（tools/slider_vision）；不进入 Django 导入链。
+# 登录滑块/验证码本地处理（tools/slider_vision）：最新天猫 slider_assist.py 的 CDP 运行器与京东 jcap 图像识别；不进入 Django 导入链。
+patchright==1.62.3
 ddddocr==1.6.1

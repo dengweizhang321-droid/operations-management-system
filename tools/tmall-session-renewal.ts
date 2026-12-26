@@ -72,6 +72,7 @@ export async function renewTmallSellerSession(store: TmallStore, options: {
       vaultOptions: { launchIfNeeded: false, waitSeconds: 20, afterSubmitWaitSeconds: 30 },
       signIn: options.signIn,
       solveSlider: options.solveSlider,
+      debugPort: store.browser.debugPort,
     });
     if (attempt.status === "slider_failed") {
       return { status: "needs_human", error: new Error(tmallSliderFailureMessage()) };

@@ -859,7 +859,7 @@ async function assertAlimamaIdentity(page: Page, store: TmallStore) {
 
 export async function waitForAlimamaIdentity(page: Page, store: TmallStore, timeoutMs = 60_000) {
   const { ensureAlimamaLogin } = await import("./tmall-alimama-login");
-  await ensureAlimamaLogin(page, store, () => assertAlimamaIdentity(page, store), { timeoutMs });
+  await ensureAlimamaLogin(page, store, () => assertAlimamaIdentity(page, store), { timeoutMs, debugPort: store.browser.debugPort });
 }
 
 async function waitUntil(timeoutMs: number, probe: () => Promise<boolean>, message: string, intervalMs = 500) {
