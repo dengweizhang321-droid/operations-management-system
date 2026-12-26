@@ -18,6 +18,7 @@ import { panoramaSourceKeys, type PanoramaCapability, type PanoramaErpMetric, ty
 import { decodePanoramaScroll, formatPanoramaNative, formatPanoramaFinanceState, panoramaFinanceRead, panoramaFinanceAnnual, formatPanoramaErpPoint, panoramaErpPlotValue, panoramaErpSeriesLabels, panoramaErpSeriesRows, panoramaChapter, panoramaChapters, panoramaDirectoryQuery, panoramaGrainChange, panoramaPageButtons, panoramaPageSizeChange, panoramaPageSizes, panoramaPresentationScope, panoramaPrincipalKey, panoramaQuery, panoramaScrollStorageKey, panoramaSearchChange, panoramaSeriesChartPoints, panoramaSeriesColumnLabels, panoramaSeriesPeriodLabels, panoramaSeriesRows, panoramaShop, panoramaShopChange, panoramaTokenFamily, type PanoramaSeriesPeriod, type PanoramaErpSeriesChoice } from "./ui-state";
 import "../promotion/promotion.css";
 import { useNetshopIntegratedLayout } from "../shared/integrated-layout";
+import { NetshopScopePopover } from "../shared/redesign-primitives";
 import IntegratedStoreOverview from "./IntegratedStoreOverview";
 import { DashboardGridSkeleton } from "../../ui/skeleton";
 import { locateSectionById } from "../../ui/section-outline";
@@ -531,10 +532,10 @@ function PanoramaSections({ data, props, onRetry, onChapter, onSavePosition }: {
       <details className="sp-source-details"><summary>读取版本证据</summary><p className="sp-caption">参与源按领域、种类、范围分别核验；不同种类的令牌不作字符串相等比较。</p><ul>{data.joinedSourceRevisions.map(revision => <li key={JSON.stringify([revision.domain, revision.kind, revision.scopeKey])}>{revision.domain} / {revision.kind} · {revision.scopeKey.replace("\u001f", " · ")} · {revision.revision}</li>)}</ul></details>
     </Chapter>
   </>;
-  return integrated ? <><IntegratedStoreOverview data={data} props={props} onSelect={drillProduct} onPromotion={drillPromotion} onProducts={() => { onSavePosition(); props.onDrill("products", null, ""); }} onChapter={onChapter} onRetry={onRetry}/><div className="sp-integrated-source-chapters">{legacySections}</div></> : legacySections;
+  return integrated ? <IntegratedStoreOverview data={data} props={props} onSelect={drillProduct} onPromotion={drillPromotion} onProducts={() => { onSavePosition(); props.onDrill("products", null, ""); }} onChapter={onChapter} onRetry={onRetry}/> : legacySections;
 }
 
-function SelectedPanorama({ props, refreshNonce, onChapter }: { props: NetshopColumnProps; refreshNonce: number; onChapter: (id: PanoramaSectionKey) => void }) {
+function SelectedPanorama({ props, refreshNonce, onChapter, onMeta }: { props: NetshopColumnProps; refreshNonce: number; onChapter: (id: PanoramaSectionKey) => void; onMeta?: (data: StorePanoramaResponse | null) => void }) {
   const query = panoramaQuery(props)!;
   const serialized = query.toString(), principal = panoramaPrincipalKey(props);
   const family = `${panoramaTokenFamily(query, principal)}:${refreshNonce}`;
@@ -549,6 +550,10 @@ function SelectedPanorama({ props, refreshNonce, onChapter }: { props: NetshopCo
     } catch (error) { if (!signal.aborted) token.current = null; throw error; }
   }, [family, serialized]);
   const read = useScopedRead<StorePanoramaResponse>(`${principal}:${serialized}:${refreshNonce}`, load);
+  const integrated = useNetshopIntegratedLayout();
+  useEffect(() => {
+    onMeta?.(read.data ?? null);
+  }, [read.data, onMeta]);
   const positionKey = panoramaScrollStorageKey(props), restored = useRef("");
   const focusScope = panoramaPresentationScope(props), presentationFocus = useRef<{ scope: string; control: string } | null>(null);
   useEffect(() => { restored.current = ""; }, [refreshNonce]);
@@ -574,11 +579,14 @@ function SelectedPanorama({ props, refreshNonce, onChapter }: { props: NetshopCo
   } };
   if (!read.data) {
     if (read.status === "loading") {
-      return <DashboardGridSkeleton title="正在读取店铺全景" note="并行汇总平台成交、店日趋势、推广归因、ERP 毛利与财报…" kpiCount={4} tableRows={5} showChart />;
+      return <DashboardGridSkeleton title={integrated ? "正在读取店铺分析" : "正在读取店铺全景"} note={integrated ? "正在同步平台成交、商智流量、搜索词与推广归因…" : "并行汇总平台成交、店日趋势、推广归因、ERP 毛利与财报…"} kpiCount={5} tableRows={5} showChart />;
     }
     return <InsightReadState status={read.status} error={read.error} onRetry={retry}/>;
   }
   const periods = read.data.context.periods;
+  if (integrated) {
+    return <PanoramaSections key={`${read.data.context.scopeKey}:${read.data.sectionToken}`} data={read.data} props={contentProps} onRetry={retry} onChapter={onChapter} onSavePosition={savePosition}/>;
+  }
   return <><div className="sp-scope-line" aria-label="来源实际比较日期"><span><strong>本期</strong> {periods.current.startDate} — {periods.current.endDate}</span>{props.context.previous && <span><strong>环比基期</strong> {periods.previous.startDate} — {periods.previous.endDate}</span>}{props.context.yearAgo && <span><strong>同比基期</strong> {periods.yearAgo.startDate} — {periods.yearAgo.endDate}</span>}<span>{periods.rule} · Asia/Shanghai</span></div><PanoramaSections key={`${read.data.context.scopeKey}:${read.data.sectionToken}`} data={read.data} props={contentProps} onRetry={retry} onChapter={onChapter} onSavePosition={savePosition}/></>;
 }
 
@@ -588,6 +596,23 @@ function SelectedPanorama({ props, refreshNonce, onChapter }: { props: NetshopCo
 export default function StorePanoramaView(props: NetshopColumnProps) {
   const integrated = useNetshopIntegratedLayout();
   const [dateOpen, setDateOpen] = useState(false), [refreshNonce, setRefreshNonce] = useState(0);
+  const [meta, setMeta] = useState<StorePanoramaResponse | null>(null);
+  const dateWrapRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!dateOpen) return;
+    const onPointerDown = (event: PointerEvent) => {
+      if (!dateWrapRef.current?.contains(event.target as Node)) setDateOpen(false);
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setDateOpen(false);
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [dateOpen]);
   const principal = panoramaPrincipalKey(props), shop = panoramaShop(props.context);
   const directoryQuery = panoramaDirectoryQuery(props)?.toString() ?? null;
   const directoryEnabled = directoryQuery !== null;
@@ -627,8 +652,187 @@ export default function StorePanoramaView(props: NetshopColumnProps) {
   };
   const periods = useMemo(() => { try { return resolveNetshopPeriods(props.startDate, props.endDate, props.periodKind); } catch { return null; } }, [props.startDate, props.endDate, props.periodKind]);
   const today = shanghaiIsoToday(), maxDate = props.endDate > today ? props.endDate : today;
-  return <div className={`netshop-panorama${integrated ? " sp-integrated" : ""}`} data-column="panorama">
-    <div className="sp-title"><div><h1>{integrated ? "店铺分析" : "店铺全景"}</h1><p>{integrated ? "经营结果、商品贡献与推广投入，沿同一店铺范围查看" : "单店章节驾驶舱 · 来源分组呈现"}</p></div><div className="sp-toolbar"><button type="button" onClick={() => props.onNavigate("import", props.context.dimension === "sku" ? "jd_sku_daily" : shop?.platform === "天猫" ? "tmall_product_daily" : "jd_spu_daily")}>数据导入记录</button></div></div>
+  const metaPeriods = meta?.context.periods ?? periods;
+  const metaFreshness = meta?.sources.products.state === "ready"
+    ? meta.sources.products.data.context.freshness
+    : directory.data?.freshness ?? [];
+  const metaPromoFreshness = meta?.sources.promotion.state === "ready"
+    ? meta.sources.promotion.data.context.freshness
+    : [];
+
+  if (integrated) {
+    return (
+      <div className="netshop-panorama sp-integrated nr-root" data-column="panorama">
+        <section className="nr-context-bar" aria-label="店铺分析经营范围">
+          <div className="nr-context-title">
+            <h1>店铺分析</h1>
+            <span className="nr-context-badge">纯平台口径</span>
+          </div>
+
+          <div className="nr-control-group">
+            <select
+              className="nr-select"
+              aria-label="全景平台"
+              value={props.context.platforms.length === 1 ? props.context.platforms[0] : shop?.platform ?? ""}
+              onChange={event => {
+                userClearedShopRef.current = false;
+                props.onContextChange({ platforms: event.target.value ? [event.target.value as "京东" | "天猫"] : [], outlets: [], dimension: "spu", q: "", page: 1, product: null });
+              }}
+            >
+              <option value="">全部平台</option>
+              <option value="京东">京东</option>
+              <option value="天猫">天猫</option>
+            </select>
+            <select
+              className="nr-select"
+              aria-label="全景平台与店铺"
+              value={shop?.key ?? ""}
+              onChange={event => {
+                userClearedShopRef.current = !event.target.value;
+                props.onContextChange(panoramaShopChange(event.target.value));
+              }}
+            >
+              <option value="">选择授权店铺</option>
+              {shops.map(key => <option key={key} value={key}>{key.replace("\u001f", " · ")}</option>)}
+            </select>
+          </div>
+
+          <div className="nr-date-wrap" ref={dateWrapRef}>
+            <button
+              type="button"
+              className="nr-date-btn"
+              aria-label="选择全景统计期间"
+              aria-expanded={dateOpen}
+              disabled={!props.onApplyPeriod}
+              onClick={() => setDateOpen(value => !value)}
+            >
+              {props.startDate} — {props.endDate} ▾
+            </button>
+            {dateOpen && props.onApplyPeriod && (
+              <StatisticalPeriodPicker
+                minDate={`${Number(today.slice(0, 4)) - 1}-01-01`}
+                maxDate={maxDate}
+                startDate={props.startDate}
+                endDate={props.endDate}
+                periodIntent={props.periodKind === "rolling" || props.periodKind === "quarter" ? props.periodKind : undefined}
+                onCancel={() => setDateOpen(false)}
+                onApply={(start, end, intent) => {
+                  setDateOpen(false);
+                  props.onContextChange({ page: 1, q: "", product: null });
+                  props.onApplyPeriod?.(start, end, intent);
+                }}
+              />
+            )}
+          </div>
+
+          <div className="nr-seg" role="group" aria-label="商品聚合维度">
+            <button
+              type="button"
+              aria-pressed={props.context.dimension === "spu"}
+              onClick={() => props.onContextChange({ dimension: "spu", page: 1, product: null })}
+            >
+              SPU
+            </button>
+            <button
+              type="button"
+              disabled={shop?.platform !== "京东"}
+              aria-pressed={props.context.dimension === "sku"}
+              onClick={() => props.onContextChange({ dimension: "sku", page: 1, product: null })}
+            >
+              京东SKU
+            </button>
+          </div>
+
+          <div className="nr-control-group">
+            <label className="nr-check-pill">
+              <input type="checkbox" checked={props.context.previous} onChange={event => props.onContextChange({ previous: event.target.checked })} />
+              <span>环比</span>
+            </label>
+            <label className="nr-check-pill">
+              <input type="checkbox" checked={props.context.yearAgo} onChange={event => props.onContextChange({ yearAgo: event.target.checked })} />
+              <span>同比</span>
+            </label>
+          </div>
+
+          <div className="nr-context-spacer">
+            <button type="button" className="nr-btn" onClick={refresh}>↻ 刷新</button>
+            <NetshopScopePopover label="平台口径" title="店铺分析 · 纯平台数据口径与覆盖">
+              <div className="nr-popover-section">
+                <h4>统计与对比窗口（Asia/Shanghai）</h4>
+                {metaPeriods ? (
+                  <>
+                    <div className="nr-popover-kv"><span>本期</span><strong>{metaPeriods.current.startDate} — {metaPeriods.current.endDate}</strong></div>
+                    <div className="nr-popover-kv"><span>环比基期</span><strong>{metaPeriods.previous.startDate} — {metaPeriods.previous.endDate}</strong></div>
+                    <div className="nr-popover-kv"><span>同比基期</span><strong>{metaPeriods.yearAgo.startDate} — {metaPeriods.yearAgo.endDate}</strong></div>
+                  </>
+                ) : <p style={{ fontSize: 12, color: "#6e7e74" }}>等待有效周期范围</p>}
+              </div>
+              <div className="nr-popover-section">
+                <h4>平台来源截止日</h4>
+                {metaFreshness.length === 0 && metaPromoFreshness.length === 0 ? (
+                  <p style={{ fontSize: 12, color: "#6e7e74" }}>同步中…</p>
+                ) : (
+                  [...metaFreshness, ...metaPromoFreshness].map((f, idx) => (
+                    <div className="nr-popover-kv" key={`${f.sourceId}:${idx}`}>
+                      <span>{f.sourceId}</span>
+                      <strong>{f.dataThrough ?? "未导入"}</strong>
+                    </div>
+                  ))
+                )}
+              </div>
+              <div className="nr-popover-section">
+                <h4>口径边界（不含财务 / 吉客云 ERP）</h4>
+                <ul className="nr-popover-list">
+                  <li>全店去重 UV / 全店转化率优先来自京东商智交易概况；无交易概况时回退为商品×日累计（卡片已标明）。</li>
+                  <li>平台推广 ROI 为平台归因成交 / 推广花费（ROAS），不扣减也不推算自然成交。</li>
+                  <li>企业购（jd_b2b）属于全店成交子集，单独呈现不重复累加。</li>
+                </ul>
+              </div>
+              <div style={{ display: "flex", justifyContent: "flex-end" }}>
+                <button
+                  type="button"
+                  className="nr-btn"
+                  onClick={() => props.onNavigate("import", props.context.dimension === "sku" ? "jd_sku_daily" : shop?.platform === "天猫" ? "tmall_product_daily" : "jd_spu_daily")}
+                >
+                  查看平台数据导入记录 →
+                </button>
+              </div>
+            </NetshopScopePopover>
+          </div>
+        </section>
+
+        {!periods && <div className="nr-alert-banner" role="status">所选日期或期间规则超出支持范围，请调整日期。</div>}
+        {directory.status === "error" && <div className="nr-alert-banner" role="alert">授权店铺目录读取失败：{directory.error}</div>}
+        {blocked?.scope === directoryScope ? (
+          <InsightReadState
+            status={blocked.code === "insights_revision_changed" ? "version_changed" : "error"}
+            error={blocked.code === "insights_revision_changed" ? "店铺目录来源版本已变化，当前受保护结果已清除。" : "来源权限失效，当前受保护结果已清除。"}
+            onRetry={() => setRefreshNonce(value => value + 1)}
+          />
+        ) : shop ? (
+          <SelectedPanorama props={props} refreshNonce={refreshNonce} onChapter={onChapter} onMeta={setMeta} />
+        ) : (
+          <div className="nr-card">
+            <div className="nr-empty-box" role="status">
+              <strong>请选择一家店铺</strong>
+              <p style={{ marginTop: 4 }}>
+                {!directoryEnabled
+                  ? "当前账号有数据范围限制，请先在上方选择目标平台，再选择该平台的授权店铺。"
+                  : props.context.outlets.length > 1
+                    ? "店铺分析聚焦单店经营，请在上方选择目标店铺；多店对比可进入「网店总览」或「平台对比」。"
+                    : directory.status === "loading"
+                      ? "正在读取授权店铺目录…"
+                      : "先在上方选择平台与店铺，即可查看该店纯平台经营分析。"}
+              </p>
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  return <div className="netshop-panorama" data-column="panorama">
+    <div className="sp-title"><div><h1>店铺全景</h1><p>单店章节驾驶舱 · 来源分组呈现</p></div><div className="sp-toolbar"><button type="button" onClick={() => props.onNavigate("import", props.context.dimension === "sku" ? "jd_sku_daily" : shop?.platform === "天猫" ? "tmall_product_daily" : "jd_spu_daily")}>数据导入记录</button></div></div>
     <InsightFilterBar sticky={false} label="店铺全景经营范围"><div className="sp-filter-row"><label className="sp-filter">平台<select aria-label="全景平台" value={props.context.platforms.length === 1 ? props.context.platforms[0] : shop?.platform ?? ""} onChange={event => { userClearedShopRef.current = false; props.onContextChange({ platforms: event.target.value ? [event.target.value as "京东" | "天猫"] : [], outlets: [], dimension: "spu", q: "", page: 1, product: null }); }}><option value="">请选择平台 / 全部授权平台</option><option value="京东">京东</option><option value="天猫">天猫</option></select></label><label className="sp-filter sp-shop-select">店铺<select aria-label="全景平台与店铺" value={shop?.key ?? ""} onChange={event => { userClearedShopRef.current = !event.target.value; props.onContextChange(panoramaShopChange(event.target.value)); }}><option value="">请选择一家授权店铺</option>{shops.map(key => <option key={key} value={key}>{key.replace("\u001f", " · ")}</option>)}</select></label><label className="sp-filter sp-date-selector date-selector">统计期间<button type="button" className="sp-date-trigger" aria-label="选择全景统计期间" aria-expanded={dateOpen} disabled={!props.onApplyPeriod} onClick={() => setDateOpen(value => !value)}>{props.startDate} — {props.endDate}</button>{dateOpen && props.onApplyPeriod && <StatisticalPeriodPicker minDate={`${Number(today.slice(0, 4)) - 1}-01-01`} maxDate={maxDate} startDate={props.startDate} endDate={props.endDate} periodIntent={props.periodKind === "rolling" || props.periodKind === "quarter" ? props.periodKind : undefined} onCancel={() => setDateOpen(false)} onApply={(start, end, intent) => { setDateOpen(false); props.onContextChange({ page: 1, q: "", product: null }); props.onApplyPeriod?.(start, end, intent); }}/>}</label><label className="sp-filter">商品维度<select aria-label="全景商品维度" value={props.context.dimension} onChange={event => props.onContextChange({ dimension: event.target.value as "sku" | "spu", page: 1, product: null })}><option value="spu">SPU</option><option value="sku" disabled={shop?.platform !== "京东"}>京东SKU</option></select></label><label className="sp-filter">平台/推广明细分组<select aria-label="全景序列分组" value={props.context.grain} onChange={event => props.onContextChange(panoramaGrainChange(event.target.value))}><option value="day">逐日</option><option value="week">自然周</option><option value="month">自然月</option></select></label><fieldset className="sp-checks"><legend>比较方式</legend><label><input type="checkbox" checked={props.context.previous} onChange={event => props.onContextChange({ previous: event.target.checked })}/>环比</label><label><input type="checkbox" checked={props.context.yearAgo} onChange={event => props.onContextChange({ yearAgo: event.target.checked })}/>同比</label></fieldset><button type="button" onClick={refresh}>刷新</button></div></InsightFilterBar>
     {!periods && <p className="sp-note" role="status">所选日期或期间规则超出新全景范围；来源读取会报告具体错误。</p>}
     {directory.status === "error" && <p className="sp-note" role="alert">授权店铺目录读取失败：{directory.error}。可重新读取当前范围。</p>}
