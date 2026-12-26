@@ -15,7 +15,7 @@ from django.views.decorators.http import require_GET, require_POST, require_http
 
 from sales.auth import Principal, PrincipalEnvelopeError, verify_principal
 
-from . import bulk_hold
+from . import bulk_hold, replenishment_run
 from .consumers import execute_consumer_query, validate_consumer_request
 from .dingtalk_sync import sync_replenishment_plan
 from .dingtalk_group_message import preview_group_message, send_group_message
@@ -657,6 +657,23 @@ def replenishment_dingtalk(request: HttpRequest) -> JsonResponse:
         )
     except Exception as error:
         return _error(error, "创建钉钉备货计划失败")
+
+
+@require_POST
+def replenishment_submissions(request: HttpRequest) -> JsonResponse:
+    """提交审批的后台执行，只给本机定时进程调用。开关关着时什么都不做。"""
+    try:
+        _principal(request, {"operator", "admin"})
+        body = _body(request)
+        if body == {"action": "tick"}:
+            return _json(replenishment_run.tick(), revision=revision_value())
+        if (body.get("action") == "ack" and set(body) == {"action", "submissionId", "seq"}
+                and isinstance(body["submissionId"], str) and type(body["seq"]) is int):
+            replenishment_run.acknowledge(body["submissionId"], body["seq"])
+            return _json({"ok": True}, revision=revision_value())
+        raise InventoryApiError("备货提交操作无效")
+    except Exception as error:
+        return _error(error, "备货提交处理失败")
 
 
 @require_POST

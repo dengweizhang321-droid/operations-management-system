@@ -55,6 +55,7 @@ write_patterns = [
     path("replenishment/import", views.replenishment_import, name="inventory-replenishment-import"),
     path("replenishment/dingtalk", views.replenishment_dingtalk, name="inventory-replenishment-dingtalk"),
     path("replenishment/dingtalk/group", views.replenishment_dingtalk_group, name="inventory-replenishment-dingtalk-group"),
+    path("replenishment/submissions", views.replenishment_submissions, name="inventory-replenishment-submissions"),
     path("bulk-holds", views.bulk_holds, name="inventory-bulk-holds-write"),
     path("bulk-holds/age-lock", views.bulk_hold_age_lock, name="inventory-bulk-hold-age-lock"),
     path("settings", views.settings_view, name="inventory-settings"),

@@ -262,6 +262,7 @@ def build_group_preview(
     *,
     gateway: DingTalkGroupGateway | None = None,
     chunk_suffix: str = "",
+    footer: str = "",
 ) -> dict[str, object]:
     plan_ids = _normalize_plan_ids(plan_ids_value)
     group_name = _target_name(target_group_name, "钉钉群", 200)
@@ -274,11 +275,15 @@ def build_group_preview(
         )
     plans = _load_plans(plan_ids)
     message, buyers = _message(plans)
+    if footer:
+        message = f"{message}\n\n{footer}"
     active_gateway = gateway or DingTalkGroupGateway()
     group_id, robot_code, user_ids = active_gateway.preflight(group_name, resolved_robot_name, buyers)
     if len(user_ids) != len(buyers):
         raise InventoryApiError("钉钉采购人员解析结果不完整", code="service_unavailable", status=503)
     provider_message, _ = _message(plans, dict(zip(buyers, user_ids)))
+    if footer:
+        provider_message = f"{provider_message}\n\n{footer}"
     token_payload: dict[str, object] = {
         "planIds": sorted(plan_ids),
         "targetGroupName": group_name,

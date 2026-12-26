@@ -27,6 +27,14 @@ def _unavailable(message: str, *, status: int = 503) -> InventoryApiError:
     return InventoryApiError(message, code="service_unavailable" if status == 503 else "conflict", status=status)
 
 
+class FlowRejected(InventoryApiError):
+    """钉钉明确说这一行没有发起。别的报错都不能当成没发起。"""
+
+
+class RowChanged(InventoryApiError):
+    """备货表里的数和系统里的计划对不上了。"""
+
+
 @dataclass(frozen=True)
 class ApprovalConfig:
     workflow_id: str
@@ -60,6 +68,19 @@ def approval_config(raw: object | None = None) -> ApprovalConfig:
     ):
         raise _unavailable("备货审批的钉钉字段配置无效")
     return ApprovalConfig(workflow_id, fields)
+
+
+def switches(raw: object | None = None) -> dict[str, bool]:
+    """两个开关：整个功能、系统代为发起。配置里没写就是关着。"""
+    if raw is None:
+        try:
+            raw = json.loads(_configuration_path().read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            raw = {}
+    section = raw.get("approval") if isinstance(raw, dict) else None
+    section = section if isinstance(section, dict) else {}
+    enabled = section.get("enabled") is True
+    return {"enabled": enabled, "systemLaunch": enabled and section.get("systemLaunch") is True}
 
 
 def _put(url: str, headers: dict[str, str], content: bytes) -> None:
@@ -169,7 +190,11 @@ class ApprovalTable:
         rows = []
         for plan in plans:
             cells = records[plan.dingtalk_record_id]
-            self.gateway._verify_record({"cells": cells}, self.gateway._cells(plan))
+            expected = self.gateway._cells(plan)
+            try:
+                self.gateway._verify_record({"cells": cells}, expected)
+            except InventoryApiError as error:
+                raise RowChanged(f"{plan.product_code}：{error}", code="conflict", status=409) from error
             read = lambda key: cells.get(fields[key]["id"])
             number = self._text("recordNo", cells.get(self._id("recordNo")))
             if not re.search(r"\d+$", number):
@@ -206,12 +231,18 @@ class ApprovalTable:
         """这些图是否都在、且没有别的东西。"""
         return sorted(name for name, _ in self._attached(record_id)) == sorted(names)
 
-    def attach(self, record_id: str, files: Sequence[tuple[str, bytes]]) -> None:
-        """传一次并读回确认。已经在的不再传；里面有别的附件就停，不替换。"""
+    def attach(
+        self, record_id: str, files: Sequence[tuple[str, bytes]], *, replaceable: Sequence[str] = ()
+    ) -> None:
+        """传一次并读回确认。已经在的不再传；里面有别的附件就停，不替换。
+
+        replaceable 是作废那次自己传过的文件名：只有这一格里全是它们时才整格换掉
+        （重新出图时文件名可能一样、内容已经变了，不能当成已经在）。
+        """
         names = [name for name, _ in files]
         existing = self._attached(record_id)
-        if existing:
-            if sorted(name for name, _ in existing) == sorted(names):
+        if existing and not (replaceable and {name for name, _ in existing} <= set(replaceable)):
+            if not replaceable and sorted(name for name, _ in existing) == sorted(names):
                 return
             raise _unavailable(f"备货表这一行的“{self._name('attachments')}”已经有别的附件，没有覆盖", status=409)
         tokens = []
@@ -277,6 +308,11 @@ class ApprovalTable:
             "--workflow-id", self.config.workflow_id, "--table-id", self.gateway.target.table_id,
             "--record-ids", record_id, "--yes",
         )
+        results = _data(payload).get("results")
+        if isinstance(results, list) and any(
+            isinstance(item, dict) and item.get("success") is False for item in results
+        ):
+            raise FlowRejected("钉钉没有接受这次发起，审批没有发起", code="conflict", status=409)
         match = re.search(r'"executionId": "([^"]{1,128})"', json.dumps(payload, ensure_ascii=False))
         if not match:
             raise _unavailable("钉钉没有返回流程执行编号")

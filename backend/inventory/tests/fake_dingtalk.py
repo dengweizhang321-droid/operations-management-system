@@ -28,6 +28,8 @@ class FakeTable:
         self.puts: list[str] = []
         self.runs: list[str] = []
         self.next_number = 3021
+        self.flow_fills = True  # 流程运行后立刻回填审批状态和链接
+        self.flow_rejects = False  # 运行结果里这一行明确失败
         self.failures: list[list[object]] = []  # [命令前缀, 方式, 剩余次数]
 
     # 注入：方式 "error" 是没做就报错，"lost" 是做成了但回应丢了。
@@ -44,6 +46,11 @@ class FakeTable:
         fields = {name: field["id"] for name, field in APPROVAL_CONFIG["fields"].items()}
         fields.update({name: field["id"] for name, field in self.target.fields.items()})
         return self.records[record_id].get(fields[key])
+
+    def click(self, record_id: str) -> None:
+        """有人点了“备货流程发起”，现有流程回填状态和链接。"""
+        self.set_cell(record_id, "approvalStatus", "审批中")
+        self.set_cell(record_id, "approvalUrl", {"text": "审批单", "link": f"https://example.invalid/{record_id}"})
 
     def set_cell(self, record_id: str, key: str, value) -> None:
         fields = {name: field["id"] for name, field in APPROVAL_CONFIG["fields"].items()}
@@ -150,7 +157,12 @@ class FakeTable:
                              "uploadHeaders": {"Content-Type": "image/png"}}}
         if path == ("aitable", "workflow", "run"):
             record_id = self._arg(args, "--record-ids")
+            if self.flow_rejects:
+                return {"success": True, "data": {"results": [
+                    {"recordId": record_id, "success": False, "errorMsg": "必填项为空"}]}}
             self.runs.append(record_id)
+            if self.flow_fills:
+                self.click(record_id)
             return {"success": True, "data": {"results": [
                 {"recordId": record_id, "success": True, "executionId": f"exec-{len(self.runs)}"}]}}
         raise AssertionError(f"unexpected DWS command: {args}")

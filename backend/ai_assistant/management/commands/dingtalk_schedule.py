@@ -1,10 +1,12 @@
 """Dedicated scheduled-delivery process; no Stream connection or personal DWS login."""
 import os
+import threading
 import time
 
 from django.core.management.base import BaseCommand, CommandError
 from django.db import InterfaceError, OperationalError, close_old_connections, connection
 from ai_assistant import dingtalk, dingtalk_settings, dingtalk_schedules, dingtalk_transport as platform
+from ai_assistant import replenishment_ticker
 from ai_assistant.policy import AiError, authority
 from ai_assistant.wake_guard import WakeGuard
 from teruisi_backend.automation_drain import AdmissionClosed, protected_activity
@@ -60,6 +62,9 @@ class Command(BaseCommand):
                 platform.credentials(config)  # Local bound DPAPI, no Stream/DWS/network gate.
                 dingtalk_schedules.recover_interrupted()
                 self.stdout.write('{"status":"started","worker":"schedules"}')
+                # 备货提交审批单独一个线程：上传附图要几十秒，不能拖住定时发送。
+                threading.Thread(target=replenishment_ticker.run_forever, daemon=True,
+                                 name="replenishment-ticker").start()
                 self.run_schedules(reader)
         except KeyboardInterrupt:
             self.stdout.write('{"status":"stopped"}')
