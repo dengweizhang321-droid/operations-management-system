@@ -518,19 +518,21 @@ def _business_drafts_footer(principal, session, since_dt, draft_ids=None) -> str
     return text_out
 
 
-def _pending_drafts_footer(owner_email: str, since_dt) -> str:
+def _pending_drafts_footer(owner_email: str, since_dt, draft_ids=None) -> str:
+    """The other drafts this DingTalk answer created; web drafts belong to the web page."""
     from .action_cards import CARD_KINDS
     from .business_actions import BUSINESS_KINDS
     from .project_models import AiConfirmedActionDraft
-    drafts = list(
-        AiConfirmedActionDraft.objects.filter(
-            owner_email=owner_email.lower(),
-            status="draft",
-            created_at__gte=since_dt,
-        ).exclude(action_kind="browser_action_draft")
-        .exclude(source_channel="dingtalk", action_kind__in=BUSINESS_KINDS | CARD_KINDS)
-        .order_by("created_at")[:5]
-    )
+    pending = AiConfirmedActionDraft.objects.filter(
+        owner_email=owner_email.lower(),
+        status="draft",
+        source_channel="dingtalk",
+        created_at__gte=since_dt,
+    ).exclude(action_kind__in=BUSINESS_KINDS | CARD_KINDS)
+    if draft_ids is not None:
+        pending = pending.filter(id__in=draft_ids)
+    drafts = list(pending.order_by("created_at"))
+    hidden, drafts = max(0, len(drafts) - 5), drafts[:5]
     if not drafts:
         return ""
     lines = ["", "【待确认动作（15 分钟内有效）】"]
@@ -541,6 +543,8 @@ def _pending_drafts_footer(owner_email: str, since_dt) -> str:
             lines.append(dingtalk_display.chat_lines(d.summary))
         lines.append(f"- {d.title}（确认码：{code}）")
         lines.append(f"**群内请回复「@志高助手 确认 {code}」（私聊直接回复「确认 {code}」）；取消请回复「@志高助手 取消 {code}」。**")
+    if hidden:
+        lines.append(f"另有 {hidden} 条待确认没有列出，请在 15 分钟内到网页 AI 助手的待确认动作里查看。")
     # Paragraphs: DingTalk joins single newlines.
     return "\n\n".join(lines)
 
@@ -732,7 +736,7 @@ def _step_authorized(
         check()
         reply_full = answer["reply"]
         if principal.role in {"admin", "operator"} and principal.scope is None:
-            reply_full += _pending_drafts_footer(principal.email, turn_started)
+            reply_full += _pending_drafts_footer(principal.email, turn_started, answer.get("draftIds"))
         deliveries = answer.get("deliveries") or []
         formatted_reply, final_deliveries = _format_and_render_reply(reply_full, principal, deliveries)
         if principal.role == "admin" and principal.scope is None:

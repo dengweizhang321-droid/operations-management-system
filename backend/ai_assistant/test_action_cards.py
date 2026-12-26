@@ -147,3 +147,18 @@ class ActionCardTests(TestCase):
         self.assertEqual(AiConfirmedActionDraft.objects.get(id=long["id"]).status, "draft")
         # Another conversation's draft is not shown here.
         self.assertEqual(dingtalk._business_drafts_footer(self.admin, session, started, []), "")
+
+    def test_dingtalk_lists_only_its_own_drafts_and_says_when_there_are_more(self):
+        started = timezone.now()
+        web = self.draft("dingtalk_todo_draft", {"title": "网页上建的"}, channel="web", title="网页上建的")
+        mine = [self.draft("dingtalk_todo_draft", {"title": f"钉钉待办{n}"}, title=f"钉钉待办{n}") for n in range(7)]
+        ids = [item["id"] for item in mine]
+        text = dingtalk._pending_drafts_footer(self.admin.email, started, ids)
+        self.assertNotIn("网页上建的", text)
+        self.assertNotIn(web["confirmCode"], text)
+        self.assertEqual(sum(item["confirmCode"] in text for item in mine), 5)
+        self.assertIn("另有 2 条", text)
+        # Only what this answer created, when the answer says which.
+        self.assertNotIn("钉钉待办0", dingtalk._pending_drafts_footer(self.admin.email, started, ids[1:3]))
+        self.assertNotIn("另有", dingtalk._pending_drafts_footer(self.admin.email, started, ids[:5]))
+        self.assertNotIn("网页上建的", dingtalk._pending_drafts_footer(self.admin.email, started))

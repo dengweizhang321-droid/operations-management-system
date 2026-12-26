@@ -804,7 +804,7 @@ class DingTalkLayoutTests(BusinessDraftCase):
     def test_other_pending_drafts_keep_their_lines_too(self):
         item = action_drafts.create_draft(
             {"actionKind": "dingtalk_todo_draft", "title": "跟进到货", "summary": "给张三\n周五前",
-             "payload": {"title": "跟进到货"}, "sourceChannel": "web"}, self.a)["item"]
+             "payload": {"title": "跟进到货"}, "sourceChannel": "dingtalk"}, self.a)["item"]
         row = AiConfirmedActionDraft.objects.get(id=item["id"])
         reply = "已准备好草稿。" + dingtalk._pending_drafts_footer(self.a.email, row.created_at)
         sent = dingtalk._format_and_render_reply(reply, self.a, [])[0]
