@@ -308,6 +308,9 @@ def _accepted_delivery(receipt):
             "receiptSha256": sha, "recipientObservation": "unavailable"}
 
 
+_SUMMARY_LIMIT = 12000
+
+
 def _create_schedule_draft(
     *,
     action_kind: str,
@@ -340,11 +343,12 @@ def _create_schedule_draft(
         {
             "actionKind": action_kind,
             "title": clean_title,
-            "summary": str(summary)[:800],
+            "summary": str(summary)[:_SUMMARY_LIMIT],
             "payload": payload,
             "sourceChannel": "dingtalk",
         },
         principal,
+        summary_limit=_SUMMARY_LIMIT,
     )
     return created["item"]
 
@@ -360,6 +364,61 @@ def _format_draft_confirm_block(draft_item: dict) -> list[str]:
 
 # plain_reply cuts a reply longer than 3000 characters down to its first 2900.
 _VISIBLE_REPLY_CHARS = 2900
+_CUT_NOTE = "…（内容过长，这里只显示开头）"
+_NO_CODE_NOTE = "内容太长，钉钉里放不下全文，这里不给确认码。请在 15 分钟内到网页 AI 助手的待确认动作里看完全文再确认。"
+
+
+def _shortened(value: str, room: int) -> str:
+    if len(value) <= room:
+        return value
+    head = value[:max(0, room - len(_CUT_NOTE))]
+    line_end = head.rfind("\n")
+    return (head[:line_end] if line_end > len(head) // 2 else head) + _CUT_NOTE
+
+
+def _compose_push(before: list[str], drafts: list[dict], after: list[str] = (), heading: str = "") -> str:
+    """A scheduled message sized so that plain_reply never cuts it.
+
+    A draft appears whole, summary and code, or without a code. Only plain
+    information is ever shortened, and it says so.
+    """
+    head_text = dingtalk.defuse("\n".join(before))
+    tail_text = dingtalk.defuse("\n".join(after))
+    heading = dingtalk.defuse(heading)
+    blocks = [dingtalk.defuse(f"· 【{d['title']}】{_NO_CODE_NOTE}") for d in drafts]
+    withheld = []
+    used = len(heading) + sum(len(block) + 1 for block in blocks)
+    for index, draft in enumerate(drafts):
+        whole = dingtalk.defuse("\n".join(_format_draft_confirm_block(draft)))
+        extra = len(whole) - len(blocks[index])
+        # Room is kept for the notes of the shortened information around the drafts.
+        if used + extra <= _VISIBLE_REPLY_CHARS - 4 * len(_CUT_NOTE):
+            blocks[index], used = whole, used + extra
+        else:
+            withheld.append(index)
+    room = _VISIBLE_REPLY_CHARS - used - 4
+    tail_text = _shortened(tail_text, max(len(_CUT_NOTE), room))
+    room -= len(tail_text)
+    head_text = _shortened(head_text, max(len(_CUT_NOTE), room))
+    room -= len(head_text)
+    for index in withheld:
+        summary = dingtalk.defuse(str(drafts[index].get("summary") or ""))
+        if summary and room > len(_CUT_NOTE) + 80:
+            shown = _shortened(summary, room // len(withheld) - 1)
+            blocks[index] += "\n" + shown
+            room -= len(shown) + 1
+    return "\n".join(part for part in (head_text, heading, *blocks, tail_text) if part)
+
+
+def _with_answer_drafts(content: str, answer: dict, principal) -> str:
+    """Cards for the drafts a scheduled analysis prepared: the model is given no code to pass on."""
+    from .project_models import AiConfirmedActionDraft
+
+    rows = AiConfirmedActionDraft.objects.filter(
+        id__in=answer.get("draftIds") or [], owner_email=principal.email.lower(), status="draft",
+    ).order_by("created_at")
+    drafts = [action_drafts.draft_record(row) for row in rows]
+    return _compose_push([content], drafts) if drafts else content
 
 
 def _split_finance_candidates(header: str, candidates: list[dict]) -> tuple[list[dict], list[str]]:
@@ -376,7 +435,7 @@ def _split_finance_candidates(header: str, candidates: list[dict]) -> tuple[list
     for cand, name in zip(removing, names):
         block = _format_draft_confirm_block({
             "title": str(cand.get("title") or f"钉盘财报导入确认：{name}")[:200],
-            "summary": str(cand.get("summary") or "")[:800],
+            "summary": str(cand.get("summary") or ""),
             "confirmCode": "XXXXXXXX",
         })
         size = len("\n".join(block)) + 1
@@ -571,19 +630,11 @@ def _run_deterministic_schedule(row, run, principal, channel_guard):
         }
         if not res.get("shouldNotify") and not excl_drafts and not excl_scan_error:
             return "schedule_no_alerts", facts, "", None, {}
-        msg_parts: list[str] = []
-        if res.get("shouldNotify") and res.get("digestText"):
-            msg_parts.append(str(res.get("digestText") or ""))
-        if excl_drafts:
-            if msg_parts:
-                msg_parts.append("")
-            msg_parts.append(f"【网店异常订单自动扫描 · {yesterday}】发现待确认剔除草稿 {len(excl_drafts)} 份")
-            for d in excl_drafts:
-                msg_parts.extend(_format_draft_confirm_block(d))
-        if excl_scan_error:
-            if msg_parts:
-                msg_parts.append("")
-            msg_parts.append(f"【网店异常订单自动扫描告警 · {yesterday}】扫描异常：{excl_scan_error}（请人工复核网店写入服务或稍后重试）")
+        digest_parts = [str(res["digestText"])] if res.get("shouldNotify") and res.get("digestText") else []
+        heading = f"【网店异常订单自动扫描 · {yesterday}】发现待确认剔除草稿 {len(excl_drafts)} 份" if excl_drafts else ""
+        warnings = [
+            f"【网店异常订单自动扫描告警 · {yesterday}】扫描异常：{excl_scan_error}（请人工复核网店写入服务或稍后重试）"
+        ] if excl_scan_error else []
         extra = {}
         if res.get("shouldNotify"):
             commit_body = {"date": local_date.isoformat(), "dryRun": False, "commitDigest": True}
@@ -592,7 +643,8 @@ def _run_deterministic_schedule(row, run, principal, channel_guard):
                 counts_dict = res.get("counts") if isinstance(res.get("counts"), dict) else {}
                 commit_body["issueCount"] = sum(int(v) for v in counts_dict.values() if type(v) is int and v >= 0)
             extra = {"postDeliveryCommit": ("ops_jackyun_link_check", commit_body)}
-        return None, facts, dingtalk.plain_reply("\n".join(msg_parts), truncate=True), None, extra
+        content = _compose_push(digest_parts, excl_drafts, warnings, heading)
+        return None, facts, dingtalk.plain_reply(content, truncate=True), None, extra
 
     if mode == "market_benchmark_sentinel":
         res = system_actions.run_market_benchmark_sentinel(principal)
@@ -710,11 +762,9 @@ def _run_deterministic_schedule(row, run, principal, channel_guard):
         lines = [f"【钉盘财报轮询预检 · {local_date.isoformat()}】发现待确认 {len(created_drafts)} 份，预检未通过 {len(rejected)} 份"]
         if deferred:
             lines.append(_finance_import_page_line(deferred))
-        for d in created_drafts:
-            lines.extend(_format_draft_confirm_block(d))
-        for rej in rejected[:5]:
-            lines.append(f"· 预检拒绝：{rej.get('fileName')}（{rej.get('errors')}）")
-        return None, facts, dingtalk.plain_reply("\n".join(lines), truncate=True), None, {}
+        rejections = [f"· 预检拒绝：{rej.get('fileName')}（{rej.get('errors')}）" for rej in rejected[:5]]
+        content = _compose_push(lines, created_drafts, rejections)
+        return None, facts, dingtalk.plain_reply(content, truncate=True), None, {}
 
     if mode == "inventory_replenishment_summary":
         res = system_actions.fetch_replenishment_summary({"asOfDate": local_date.isoformat()}, principal)
@@ -743,8 +793,8 @@ def _run_deterministic_schedule(row, run, principal, channel_guard):
             "draftId": draft_item["id"] if draft_item else None,
         }
         if draft_item:
-            lines = [str(res.get("summaryText") or ""), "", *_format_draft_confirm_block(draft_item)]
-            return None, facts, dingtalk.plain_reply("\n".join(lines), truncate=True), None, {}
+            # The draft's summary is the whole summary text, so the card carries it.
+            return None, facts, dingtalk.plain_reply(_compose_push([], [draft_item]), truncate=True), None, {}
         summary_text = str(res.get("summaryText") or "").strip()
         if not summary_text:
             return "schedule_no_alerts", facts, "", None, {}
@@ -792,10 +842,8 @@ def _run_deterministic_schedule(row, run, principal, channel_guard):
         if not runs:
             return "schedule_no_alerts", facts, "", None, {}
         lines = [f"【京准通每日巡检 · {res.get('patrolDate', local_date.isoformat())}】共巡检 {len(runs)} 店", *run_lines]
-        for d in created_drafts:
-            lines.append("")
-            lines.extend(_format_draft_confirm_block(d))
-        return None, facts, dingtalk.plain_reply("\n".join(lines), truncate=True), None, {}
+        content = _compose_push(lines, created_drafts)
+        return None, facts, dingtalk.plain_reply(content, truncate=True), None, {}
 
     raise AiError(f"不支持的定时执行模式：{mode}", "invalid_request", 400)
 
@@ -1027,7 +1075,8 @@ def step(config_reader, sender, media_sender=None, *, min_dispatch_interval_seco
                             "requestedThinkingLevel": row.thinking_level,
                             "effectiveThinkingLevel": (answer.get("scheduledThinkingLevel") or {}).get("effective")})
                         run.save(update_fields=["model_snapshot_json"])
-                content = dingtalk.plain_reply(schedule_monitor.render(facts, answer["reply"]), truncate=False) if facts else dingtalk.plain_reply(answer["reply"])
+                content = dingtalk.plain_reply(schedule_monitor.render(facts, answer["reply"]), truncate=False) if facts else dingtalk.plain_reply(
+                    _with_answer_drafts(answer["reply"], answer, principal))
                 stage(run, "analysis", "succeeded")
                 attachment = None
         elif row.content_type == "screenshot":

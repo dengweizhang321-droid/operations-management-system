@@ -271,13 +271,16 @@ def guard(session, config):
     return principal
 
 
-def plain_reply(value, *, truncate=True):
+def defuse(value):
     # Do not cause clients to fetch model-controlled images or links.
-    value = text(value, "回复", 48000)
     value = re.sub(r"!\[[^\]]*\]\([^)]*\)", "[图片未外发]", value)
     value = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", value)
     value = re.sub(r"(?:https?://|www\.)\S+", "[链接未外发]", value, flags=re.I)
-    value = value.replace("@", "＠").replace("<", "＜").replace(">", "＞")
+    return value.replace("@", "＠").replace("<", "＜").replace(">", "＞")
+
+
+def plain_reply(value, *, truncate=True):
+    value = defuse(text(value, "回复", 48000))
     if len(value) > 3000:
         if not truncate:
             raise AiError("已校验的监控内容超过渠道容量，未截断投递", "schedule_content_too_large", 409)

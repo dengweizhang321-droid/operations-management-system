@@ -530,7 +530,7 @@ def reads_before_saving(body: dict[str, Any]) -> bool:
 
 
 def create_draft(body: dict[str, Any], principal, *, stock_warning: str | None = None,
-                 described: tuple[str, str, dict[str, Any]] | None = None) -> dict[str, Any]:
+                 described: tuple[str, str, dict[str, Any]] | None = None, summary_limit: int = 800) -> dict[str, Any]:
     """A caller that holds the write lock reads ``stock_warning`` and ``described`` before taking it."""
     current_principal(principal, write=True)
     fields(
@@ -544,7 +544,8 @@ def create_draft(body: dict[str, Any], principal, *, stock_warning: str | None =
     elif action_kind in UNSCOPED_OPERATOR_OR_ADMIN_KINDS:
         system_actions.require_unscoped_operator_or_admin(principal, "创建该业务确认草稿")
     title = text(body["title"], "title", 200)
-    summary = text(body.get("summary", ""), "summary", 800, empty=True)
+    # A schedule's summary is what the person approves, so its pushes may store all of it.
+    summary = text(body.get("summary", ""), "summary", summary_limit, empty=True)
     project_id = identifier(body["projectId"], "projectId") if body.get("projectId") else None
     source_channel = choice(str(body.get("sourceChannel") or "web"), ["web", "dingtalk"], "sourceChannel")
     requested = body["payload"]
@@ -567,13 +568,13 @@ def create_draft(body: dict[str, Any], principal, *, stock_warning: str | None =
         # DingTalk business drafts get the same line when bound to their conversation.
         summary = action_outcomes.with_warning(
             summary, action_outcomes.repeat_warning(principal.email.lower(), action_kind, clean_payload),
-            limit=None if server_written else 2000)
+            limit=None if server_written else max(2000, summary_limit))
     warning = stale_stock_warning(action_kind, clean_payload, principal) if stock_warning is None else stock_warning
     if warning:
         # The person confirming must see it first. A system summary is never cut.
         summary = f"{warning}\n{summary}"
         if not server_written:
-            summary = summary[:2000]
+            summary = summary[:max(2000, summary_limit)]
     if note:
         summary = f"{summary}\n{note}"
     payload_json = canonical(clean_payload)
