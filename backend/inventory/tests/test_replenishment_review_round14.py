@@ -280,3 +280,110 @@ class GroupUnclearTests(Case):
         first.refresh_from_db()
         second.refresh_from_db()
         self.assertEqual((first.status, second.status), ("running", "uncertain"))
+
+
+class TwoApprovalCase(Case):
+    """两个供应商两张审批：P1 一张，Q1 一张。"""
+
+    def two(self):
+        submission = self.drive(self.submit(self.plans("P1") + self.plans("Q1", supplier="供应商乙")))
+        first, second = self.approvals(submission)
+        return submission, first, second
+
+    def click(self, approval):
+        self.fake.click(self.main_record(approval))
+
+
+class ResubmitOneTests(TwoApprovalCase):
+    def resubmit(self, approval):
+        self.answer(approval, "审批拒绝")
+        self.tick(31)
+        followup = self.said("resubmit", run.main_no(approval))["followup"]
+        lines = "\n".join(self.preview(followup))
+        self.act(followup, source_key=f"follow-{approval.id}")
+        again = ReplenishmentSubmission.objects.order_by("-created_at").first()
+        again = self.drive(again)
+        (fresh,) = run.approvals_of(again.id)
+        self.click(fresh)
+        self.assertEqual(self.drive(again).status, "completed")
+        return lines, self.messages()[-1]
+
+    def test_the_new_message_says_the_other_one_stands(self):
+        submission, first, second = self.two()
+        self.click(first)
+        self.click(second)
+        self.drive(submission)
+        number, other = run.main_no(first), run.main_no(second)
+        lines, message = self.resubmit(first)
+        head = message.split("\n")[0]
+        self.assertRegex(head, rf"{number} 重新提交，以这条为准。\d\d-\d\d \d\d:\d\d 那条里的 {other} 不变")
+        self.assertNotIn("代替", message)
+        self.assertIn(head, lines)
+        # 另一张后来也重新提交：仍然不说代替整条旧消息。
+        lines, message = self.resubmit(second)
+        head = message.split("\n")[0]
+        self.assertIn(f"{other} 重新提交", head)
+        self.assertNotIn("代替", head)
+        self.assertNotIn("不变", head)
+
+    def test_a_single_approval_still_replaces_the_old_message(self):
+        submission = self.launched("P1")
+        (approval,) = self.approvals(submission)
+        _lines, message = self.resubmit(approval)
+        self.assertRegex(message.split("\n")[0], r"重新提交，以这条为准，代替 \d\d-\d\d \d\d:\d\d 的消息")
+
+
+class RejectedBeforeGroupTests(TwoApprovalCase):
+    def rejected_first(self, status="审批拒绝"):
+        submission, first, second = self.two()
+        self.click(first)
+        submission = self.drive(submission)
+        self.answer(first, status)
+        self.tick(31)
+        self.click(second)
+        submission.refresh_from_db()
+        if submission.status == "stopped":
+            run.resume(submission.id, ACTOR)
+        submission = self.drive(submission)
+        return submission, first, second
+
+    def test_it_stops_before_the_group_and_asks(self):
+        submission, first, _second = self.rejected_first()
+        number = run.main_no(first)
+        self.assertEqual((submission.status, len(self.group.sends)), ("stopped", 0), submission.error)
+        for words in (f"{number} 的审批被驳回", f"重新提交 {number}", f"取消 {number} 的计划", "发剩下的"):
+            self.assertIn(words, submission.error)
+        self.said("continue")
+        submission = self.drive(submission)
+        self.assertEqual((submission.status, len(self.group.sends)), ("stopped", 0))
+
+    def test_after_cancelling_the_rest_is_sent(self):
+        submission, first, second = self.rejected_first("已撤销")
+        self.act(self.said("cancel_plans", run.main_no(first))["followup"])
+        self.said("continue")
+        submission = self.drive(submission)
+        self.assertEqual((submission.status, len(self.group.sends)), ("completed", 1), submission.error)
+        self.assertIn("Q1", self.messages()[0])
+        self.assertNotIn("P1", self.messages()[0])
+        self.assertNotIn(run.main_no(first), self.messages()[0])
+        self.assertNotIn(run.main_no(first), submission.detail["notice"]["text"].split("\n\n")[-1])
+
+    def test_after_resubmitting_the_rest_is_sent(self):
+        submission, first, second = self.rejected_first()
+        self.act(self.said("resubmit", run.main_no(first))["followup"])
+        self.said("continue")
+        old = self.drive(submission)
+        self.assertEqual((old.status, len(self.group.sends)), ("completed", 1), old.error)
+        self.assertIn("Q1", self.messages()[0])
+        self.assertNotIn("P1", self.messages()[0])
+
+    def test_withdrawn_right_after_the_click_is_not_announced(self):
+        submission, approval, _plans = self.waiting("P1")
+        self.click(approval)
+        self.answer(approval, "已撤销")
+        submission = self.drive(submission)
+        self.assertEqual((submission.status, len(self.group.sends)), ("stopped", 0))
+        self.assertIn("审批已撤销", submission.error)
+        self.assertNotIn("发剩下的", submission.error)
+        self.assertEqual(self.tick(31)[-1]["kind"], "stopped")  # 只说这一次，不再另发一遍驳回提醒
+        self.assertEqual(self.tick(31), [])

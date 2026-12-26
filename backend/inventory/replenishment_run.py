@@ -399,6 +399,7 @@ def _with_notice(detail: dict, kind: str, text: str) -> dict:
 
 
 def _completed_text(submission, approvals) -> str:
+    approvals = [approval for approval in approvals if _alive(approval)]
     numbers = "、".join(main_no(approval) for approval in approvals)
     group = ("群消息已发" if submission.group_status == "sent"
              else "这些计划之前单独发过备货群，这次没有再发群消息")
@@ -823,6 +824,19 @@ class Engine:
             self._hold(approval)
         return self._stop(submission, f"{main_no(approval)} 这张审批里，{what}，撤销后回复“继续”")
 
+    def _stop_on_rejected(self, submission, rejected, has_rest: bool) -> str:
+        """发群前发现已经驳回或撤销：先停下，确认人选了重新提交还是取消，剩下的再发。"""
+        texts = []
+        for approval, status in rejected:
+            number = main_no(approval)
+            word = "已撤销" if status == "已撤销" else "被驳回"
+            texts.append(f"{number} 的审批{word}，群消息还没发。回复“重新提交 {number}”或“取消 {number} 的计划”")
+            self._set(approval, approval_status=status[:64],  # 这里说过了，定时检查不再另发一遍
+                      reject_notified_at=approval.reject_notified_at or self.now(),
+                      approval_checked_at=self.now())
+        tail = "，处理完回复“继续”发剩下的" if has_rest else ""
+        return self._stop(submission, "；".join(texts) + tail)
+
     def _differences(self, approval, items) -> str:
         """发起之后：计划、备货表和审批单上的数还一样吗。不一样时说清是哪一行。"""
         plans = _plans_of(items)
@@ -981,18 +995,36 @@ class Engine:
             return self._stop(submission, submission.error, status="uncertain")
         if approvals:
             self._schema()
+        live, rejected = [], []
         for approval in approvals:  # 审批单上的数和群里要发的数得是同一份
             states = self.table.approval_states([item.record_id for item in items[approval.id]])
+            status = states[items[approval.id][0].record_id][0]
+            refused = status in self.table.config.rejected
+            cancelled = not _alive(approval)
+            if refused and cancelled:  # 这张不要了，也撤掉了：群里不再提它
+                continue
             if strays := self._strays(approval, items[approval.id], states):
                 return self._stop_on_strays(submission, approval, strays, approval.approval_url or "已发起")
+            number = main_no(approval)
+            if refused:
+                rejected.append((approval, status))
+                continue
+            if cancelled:
+                return self._stop(submission, (
+                    f"{number} 里的计划都取消了，但审批还有效，群消息还没发。请在钉钉撤销这张单，撤销后回复“继续”发剩下的"))
             if differs := self._differences(approval, items[approval.id]):
-                number = main_no(approval)
                 closed = any(plan.status != "confirmed" for plan in _plans_of(items[approval.id]))
                 return self._stop(submission, (
                     f"审批已发起，但{differs}，和审批单上的不一样，群消息还没发。要按现在的数重报："
                     f"先在钉钉撤销这张单，再回复“重新提交 {number}”"
                     + ("" if closed else "；改回原来的数就回复“继续”")))
+            live.append(approval)
+        if rejected:
+            return self._stop_on_rejected(submission, rejected, bool(live))
+        approvals = live
         plan_ids = [item.plan_id for approval in approvals for item in items[approval.id]]
+        if not plan_ids:
+            return self._stop(submission, "没有要发群的审批了，这次备货收掉了：群消息没发。", status="cancelled")
         key = group_key(submission)
         _save(submission, status="running", step="group")
         earlier = ReplenishmentGroupDelivery.objects.filter(idempotency_key=key).first()
@@ -1025,8 +1057,7 @@ class Engine:
         try:
             preview = build_group_preview(
                 plan_ids, APPROVED_GROUP_NAME, APPROVED_ROBOT_NAME, gateway=self.group, footer=footer,
-                header="" if not replaces else "重新提交，以这条为准" + (
-                    f"，代替 {replaces['groupAt']} 的消息" if replaces.get("groupAt") else ""))
+                header=resubmit_header(replaces, self) if replaces else "")
             preview["previewToken"] = key
             delivered = _deliver_preview(preview, submission.confirmed_by, self.group)
         except Exception as error:
@@ -1050,6 +1081,30 @@ def _alive(approval) -> bool:
     if approval.status == "launched":  # 发起过的：计划到货完成了也还要发群
         return statuses != {"cancelled"}
     return "confirmed" in statuses
+
+
+def resubmit_header(replaces: dict, engine: Engine) -> str:
+    """重新提交那条群消息的第一行。原来那条里还有别的单时，不能说代替整条。"""
+    sent_at = replaces.get("groupAt")
+    old = ReplenishmentApproval.objects.filter(id=replaces["approvalId"]).first()
+    number = main_no(old) if old else ""
+    listed = {  # 原来那条消息里有哪几张：发过群的都发起过
+        main_no(item) for item in ReplenishmentApproval.objects.filter(
+            submission_id=replaces["submissionId"], launched_at__isnull=False)} - {number, ""}
+    if not listed:
+        return "重新提交，以这条为准" + (f"，代替 {sent_at} 的消息" if sent_at else "")
+    standing = [item for item in approvals_of(replaces["submissionId"])
+                if main_no(item) in listed and _alive(item)
+                and item.approval_status not in engine.table.config.rejected]
+    if standing:
+        records = {items_of(item)[0].record_id: item for item in standing}
+        states = engine.table.approval_states(list(records))
+        standing = [item for record_id, item in records.items()
+                    if states[record_id][0] not in engine.table.config.rejected]
+    where = f"{sent_at} 那条" if sent_at else "之前那条"
+    others = "、".join(main_no(item) for item in standing)
+    head = f"{number} 重新提交，以这条为准"
+    return f"{head}。{where}里的 {others} 不变" if others else f"{head}（{where}里只换掉 {number}）"
 
 
 def group_key(submission: ReplenishmentSubmission) -> str:

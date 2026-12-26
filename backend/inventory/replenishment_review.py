@@ -295,10 +295,6 @@ def _notice_body(number: str) -> str:
     return f"{number} 审批没通过，请先不要下单。已经下单的请说一声。"
 
 
-def _resubmit_header(sent_at: str) -> str:
-    return "重新提交，以这条为准" + (f"，代替 {sent_at} 的消息" if sent_at else "")
-
-
 def preview(step: str, approval_id: int, actor_email: str, *, engine) -> dict[str, object]:
     approval, submission = _target(step, approval_id, actor_email, engine)
     number = run.main_no(approval)
@@ -317,7 +313,9 @@ def preview(step: str, approval_id: int, actor_email: str, *, engine) -> dict[st
             "重新出图、发起审批、发群消息。审批和群消息发出后系统收不回。",
             "注意：原来那次作废留底。要改的内容请先改好。",
             *(f"  {plan.product_code}｜{plan.planned_quantity} 件" for plan in waiting),
-            f"发群消息：1 条，第一行写“{_resubmit_header(_sent_at(submission))}”"
+            "发群消息：1 条，第一行写“" + run.resubmit_header({
+                "submissionId": submission.id, "approvalId": approval.id, "groupAt": _sent_at(submission),
+            }, engine) + "”"
             if submission.group_status in {"sent", "skipped"} else "发群消息：1 条（原来那次群里还没发过）",
         ]
     else:
