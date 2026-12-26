@@ -318,6 +318,8 @@ def _rebuild_asked(actor_email: str, engine: run.Engine) -> dict[str, object]:
                 raise
             if run.maybe_clicked(approval):
                 return _ask_first(submission, approval, engine)
+            if isinstance(error, run.DataChanged) and error.restore:  # 手工改的表，重新出图写不回去
+                return _answer(f"{number} 的备货表被改过。{error.restore}，再回复“继续”；要换数量，请取消后重新下指令")
             return _answer(f"{number} 的数和图对不上了。要重新出图，请看下面这份确认。", "rebuild", approval.id)
     if not found:
         return dict(_IGNORED)

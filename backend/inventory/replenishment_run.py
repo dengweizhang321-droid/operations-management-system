@@ -1053,10 +1053,13 @@ class Engine:
         """有人直接改了备货表时，要改回什么。系统里的计划也改过的不算：重新写一遍就对了。"""
         changes = []
         for plan in plans:
+            if not plan.dingtalk_record_id:
+                continue
             try:
                 self.table.read_rows([plan])
             except RowChanged:
-                if plan.dingtalk_payload_sha256 != _plan_digest(plan):
+                # 系统自己还没写成、或系统里的计划改过的，重新写一遍就对了，不叫人改表。
+                if plan.dingtalk_sync_status != "synced" or plan.dingtalk_payload_sha256 != _plan_digest(plan):
                     continue
                 quantity = self.table.approval_state(plan.dingtalk_record_id).quantity
                 changes.append(f"{plan.product_code} 的数改回 {plan.planned_quantity}"
@@ -1493,6 +1496,9 @@ def rebuild(approval_id: int, actor_email: str, *, engine: Engine) -> None:
     removed = [item for item, plan in pairs if plan.status != "confirmed"]
     if not kept:
         raise InventoryApiError("里面没有还在途的计划了，没有可以重做的", code="conflict", status=409)
+    if hint := engine.restore_hint([plan for _item, plan in pairs if plan.status == "confirmed"]):
+        raise InventoryApiError(f"{main_no(approval)} 的备货表被改过。{hint}，再回复“继续”",
+                                code="conflict", status=409)
     engine._hold(approval)  # 图要换了，这期间别让人点
     clear = []
     if removed:  # 行变了：剩下各行的旧标记和旧图清掉重写
