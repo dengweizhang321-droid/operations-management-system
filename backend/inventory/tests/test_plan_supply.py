@@ -320,11 +320,14 @@ class CompareCommandTests(SupplyFixtures):
         self.publish(-1, 0)
         self.ship(-1, 1, code="OTHER")
         self.plan("A", 40, -5)
+        self.plan("B", 30, -5, batch="b")
         arrivals.recalculate(flow.OPERATOR, start=True)
         arrivals.set_received(flow.OPERATOR, "A", 40, self.today, "到了", 0)
+        arrivals.set_received(flow.OPERATOR, "B", 30, self.today, "到了", 0)
+        update_plan("B", "completed", None, actor_email="x@example.invalid")
         rows, _output = self.run_command()
         row = next(item for item in rows if item["货品"] == "P" and item["仓"] == "广东仓")
-        self.assertEqual((row["现在扣"], row["改后扣"], row["变化原因"]), ("40", "40", "到货还没进库存"))
+        self.assertEqual((row["现在扣"], row["改后扣"], row["变化原因"]), ("40", "70", "到货还没进库存"))
 
 
 class SwitchedDeductionTests(SupplyFixtures):
@@ -390,6 +393,24 @@ class SwitchedDeductionTests(SupplyFixtures):
         self.assertFalse(moved(lambda: arrivals._mark_failed("P", "boom")))
         self.assertTrue(moved(lambda: arrivals.recalculate(flow.OPERATOR)))
         self.assertEqual(self.stored_plans(), before)
+
+    def test_a_number_filled_in_today_does_not_raise_the_suggestion(self):
+        InventoryOperatingSettings.objects.filter(id=1).update(target_days=300)
+        self.plan("A", 300, -6)
+        for offset in range(-8, 1):
+            self.publish(offset, 94 - 2 * offset)  # 只出不进
+        arrivals.recalculate(flow.OPERATOR, start=True)
+        before = self.overview()[0]
+        figures = before["plannedInTransitQuantity"], before["suggestedQuantity"]
+        self.assertEqual(figures[0], 300)
+        self.assertGreater(figures[1], 0)
+        for step in (
+            lambda: arrivals.set_received(flow.OPERATOR, "A", 300, self.today, "到了", 0),
+            lambda: update_plan("A", "completed", None, actor_email="x@example.invalid"),
+        ):
+            step()
+            item = self.overview()[0]
+            self.assertEqual((item["plannedInTransitQuantity"], item["suggestedQuantity"]), figures)
 
     def stored_plans(self):
         return list(ReplenishmentPlanItem.objects.order_by("id").values())

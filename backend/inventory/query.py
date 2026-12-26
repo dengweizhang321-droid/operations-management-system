@@ -567,11 +567,11 @@ def _uncached_overview_items(principal: Principal, options: dict[str, object]) -
         for row in ErpProductMaster.objects.filter(product_code__in=product_codes)
     }
     from .guangdong import overview_risks
-    from .plan_supply import confirmed_supply
+    from .plan_supply import closed_supply, confirmed_supply
     guangdong = overview_risks(principal, sorted({row.product_code for row in stock_rows if row.warehouse == "广东仓"}))
     # 草稿和本批次刚完成的按订货数扣；已确认的只扣还算在途的部分。
     plans = defaultdict(lambda: {"quantity": 0, "draft": False, "overdue": 0, "estimated": False})
-    confirmed_plans = []
+    confirmed_plans, counted = [], set()
     for plan in ReplenishmentPlanItem.objects.filter(
         Q(status__in=["draft", "confirmed"])
         | Q(status="completed", source_batch_id=latest.id)
@@ -579,6 +579,7 @@ def _uncached_overview_items(principal: Principal, options: dict[str, object]) -
         if plan.status == "confirmed":
             confirmed_plans.append(plan)
             continue
+        counted.add(plan.id)
         key = (plan.product_code, plan.warehouse)
         plans[key]["quantity"] += int(plan.planned_quantity)
         plans[key]["draft"] = plans[key]["draft"] or plan.status == "draft"
@@ -587,6 +588,10 @@ def _uncached_overview_items(principal: Principal, options: dict[str, object]) -
         entry["quantity"] += part.deducted
         entry["overdue"] += part.overdue
         entry["estimated"] = entry["estimated"] or bool(part.deducted and part.estimated)
+    # 结束前刚填、库存里还没有的到货；本批次已完成的上面已按订货数扣过。
+    for part in closed_supply():
+        if part.plan_id not in counted:
+            plans[(part.product_code, part.warehouse)]["quantity"] += part.deducted
     items: list[dict[str, object]] = []
     for row in stock_rows:
         if row.warehouse.strip() == "刷刷仓":
