@@ -22,7 +22,8 @@ test("both sales routes forward the removal check only when the page sets it", a
   assert.match(direct, /\.\.\.\(confirmRemovalToken \? \{ confirmRemovalToken \} : \{\}\)/);
   assert.match(chunks, /\.\.\.\(body\.checkRemoval === true \? \{ checkRemoval: true \} : \{\}\)/);
   assert.match(chunks, /typeof body\.confirmRemovalToken === "string"/);
-  assert.match(service, /\.\.\.\(input\.checkRemoval \? \{ checkRemoval: true \} : \{\}\)/);
+  // Both when the session starts and when it completes.
+  assert.equal(service.match(/\.\.\.\(input\.checkRemoval \? \{ checkRemoval: true \} : \{\}\)/g)?.length, 2);
   assert.match(service, /\.\.\.\(input\.confirmRemovalToken \? \{ confirmRemovalToken: input\.confirmRemovalToken \} : \{\}\)/);
   assert.match(service, /removedLines: payload\.removedLines/);
 });

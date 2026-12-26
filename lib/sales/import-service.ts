@@ -452,6 +452,7 @@ export async function importSalesLedgerBytes(input: {
       service: "writer",
       payload: {
         action: "init",
+        ...(input.checkRemoval ? { checkRemoval: true } : {}),
         ...(input.rawUploadId ? { rawUploadId: input.rawUploadId } : {}),
         ...(input.rawUploadOwnerToken ? { rawUploadOwnerToken: input.rawUploadOwnerToken } : {}),
         fingerprint,

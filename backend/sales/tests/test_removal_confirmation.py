@@ -67,7 +67,7 @@ class SalesRemovalConfirmationTests(TestCase):
         install_writer_runtime_guard(CUTOVER_ID)
         self.uploads = 0
 
-    def _stage(self, rows, *, start=START, end=END, raw=None, key=None, file_name=None):
+    def _stage(self, rows, *, start=START, end=END, raw=None, key=None, file_name=None, check=True):
         self.uploads += 1
         key = key or f"upload-{self.uploads}"
         payload = {
@@ -80,10 +80,13 @@ class SalesRemovalConfirmationTests(TestCase):
             "expectedEndDate": end,
             "chunkCount": 1,
             "sourceTotals": {},
+            **({"checkRemoval": True} if check else {}),
         }
         if raw:
             payload.update(rawUploadId=raw["id"], rawUploadOwnerToken=raw["ownerToken"])
         session = begin_staged_import(payload, ACTOR)
+        if session["status"] == "completed":  # The page service sends no rows then.
+            return str(session["id"])
         chunk = {"sessionId": session["id"], "chunkIndex": 0, "rows": rows}
         if raw:
             chunk["rawUploadOwnerToken"] = raw["ownerToken"]
@@ -139,6 +142,8 @@ class SalesRemovalConfirmationTests(TestCase):
             row(7, "2024-01-05", CHANNEL_C),
             row(8, "2024-01-02", CHANNEL_B),
         ])
+        # Counted as a row, not as net sales.
+        SalesOrderLine.objects.filter(source_line_key="line-8").update(is_net_sales_row=False)
         before = self._state()
         session_id = self._stage([row(1, "2024-01-01"), row(2, "2024-01-02"), row(4, "2024-01-01", CHANNEL_C)])
         lines = self._refused(session_id)["removedLines"]
@@ -177,6 +182,45 @@ class SalesRemovalConfirmationTests(TestCase):
         new = self._refused(session_id, old)["confirmRemovalToken"]
         self.assertNotEqual(old, new)
         self.assertEqual(self._complete(session_id, new)["deletedRowCount"], 2)
+
+    def test_same_list_but_newer_data_or_another_file_needs_a_new_confirmation(self) -> None:
+        self._seed([row(1, START), row(2, END, CHANNEL_B)])
+        session_id = self._stage([row(1, START)])
+        old = self._refused(session_id)["confirmRemovalToken"]
+        other = self._stage([row(1, START, quantity=3)])
+        self.assertNotEqual(self._refused(other, old)["confirmRemovalToken"], old)
+        # Same shop and day, but the automatic import has corrected and added rows.
+        self._seed([row(1, START, quantity=2), row(2, END, CHANNEL_B), row(3, END, CHANNEL_B)])
+        details = self._refused(session_id, old)
+        self.assertIn("2 行", details["removedLines"][0])
+        self.assertEqual(SalesOrderLine.objects.count(), 3)
+        self.assertEqual(self._complete(session_id, details["confirmRemovalToken"])["deletedRowCount"], 2)
+
+    def test_full_file_again_after_a_wrong_confirmation_is_really_imported(self) -> None:
+        full = [row(1, START), row(2, END, CHANNEL_B)]
+        self._complete(self._stage(full, key="full"))
+        part = self._stage([row(1, START)], key="part")
+        self._complete(part, self._refused(part)["confirmRemovalToken"])
+        self.assertEqual(SalesOrderLine.objects.count(), 1)
+        self.assertEqual(self._complete(self._stage(full, key="full"))["status"], "imported")
+        self.assertEqual(SalesOrderLine.objects.count(), 2)
+        # The current result is still replayed, and automatic imports always replay.
+        current = self._stage(full, key="full")
+        self.assertEqual(self._complete(current)["status"], "imported")
+        self.assertEqual(SalesStagedImportSession.objects.get(id=current).status, "completed")
+        replayed = self._stage([row(1, START)], key="part", check=False)
+        self.assertEqual(replayed, part)
+        self.assertEqual(SalesOrderLine.objects.count(), 2)
+
+    def test_only_a_refused_idle_session_is_replaced(self) -> None:
+        self._seed([row(1, START), row(2, END, CHANNEL_B)])
+        self._stage([row(1, START)], key="never-refused")
+        refused = self._stage([row(1, START)], key="busy")
+        self._refused(refused)
+        SalesStagedImportSession.objects.filter(id=refused).update(status="processing", owner_token="x")
+        for key in ("never-refused", "busy"):
+            with self.subTest(key=key), self.assertRaisesMessage(SalesImportServiceError, "不同元数据"):
+                self._stage([row(1, START)], key=key, file_name="renamed.xlsx")
 
     def test_identical_content_still_answers_duplicate(self) -> None:
         self._seed([row(1, START)])
@@ -218,6 +262,20 @@ class SalesRemovalConfirmationTests(TestCase):
         ))["removedLines"]
         self.assertEqual(len(lines), 13)
         self.assertEqual(lines[-1], "另有 1 个店铺、2 行没有逐一列出")
+
+        # A shop that is missing altogether is always named.
+        self._seed(
+            [row(number, f"2024-03-{number:02d}") for number in range(1, 29)]
+            + [row(100, "2024-03-01", CHANNEL_B)],
+            start="2024-03-01",
+            end="2024-03-28",
+        )
+        lines = self._refused(self._stage(
+            [row(number, f"2024-03-{number:02d}") for number in range(1, 29, 2)],
+            start="2024-03-01",
+            end="2024-03-28",
+        ))["removedLines"]
+        self.assertIn(CHANNEL_B, lines[0])
 
     def test_cancel_then_another_upload_and_a_renamed_copy(self) -> None:
         self._seed([row(1, START), row(2, END, CHANNEL_B)])
@@ -262,9 +320,12 @@ class SalesRemovalConfirmationTests(TestCase):
         with self.assertRaises(SalesImportServiceError) as refused:
             attempt("")
         token = refused.exception.details["confirmRemovalToken"]
-        # Same lost list, but the scope state has moved since the upload began.
+        # Same lost list, but newer data: asked again, then the same upload goes through.
         self._seed([row(1, START, quantity=2), row(2, END, CHANNEL_B)])
-        result = attempt(token)
+        with self.assertRaises(SalesImportServiceError) as refused:
+            attempt(token)
+        self.assertEqual(refused.exception.code, REMOVAL_UNCONFIRMED_CODE)
+        result = attempt(refused.exception.details["confirmRemovalToken"])
         self.assertEqual(result["status"], "imported")
         self.assertEqual(result["deletedRowCount"], 1)
 

@@ -397,6 +397,7 @@ def staged_imports(request: HttpRequest) -> JsonResponse:
                     "parserWarnings",
                     "parserErrors",
                     "systemCostSnapshot",
+                    "checkRemoval",
                 },
             )
             return {

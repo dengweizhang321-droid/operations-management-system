@@ -641,6 +641,19 @@ def begin_raw_upload(payload: Mapping[str, object], actor_email: str) -> dict[st
                     code="conflict",
                     status=409,
                 )
+            # After a removal refusal the person decides about today's data, so the upload
+            # starts from today's state; the token below still refuses any later change.
+            if existing.status == "ready" and SalesImportAttempt.objects.filter(
+                error_code=REMOVAL_UNCONFIRMED_CODE,
+                session_id__in=[
+                    str(item) for item in existing.normalized_imports.values_list("id", flat=True)
+                ],
+            ).exists():
+                head = SalesImportScopeHead.objects.filter(scope_key=_scope_key()).first()
+                existing.publication_baseline = {
+                    "stateToken": head.state_token if head else "initial"
+                }
+                existing.save(update_fields=["publication_baseline", "updated_at"])
             return _raw_upload_payload(existing)
         session = SalesRawUploadSession.objects.create(
             publication_baseline={"stateToken": (SalesImportScopeHead.objects.filter(scope_key=_scope_key()).first().state_token
@@ -1240,6 +1253,13 @@ def begin_staged_import(payload: Mapping[str, object], actor_email: str) -> dict
             if channels is not None
             else existing_query.filter(expected_channels__isnull=True)
         )
+        if payload.get("checkRemoval") is True:
+            # A person who uploads the full file again after a wrong import must not get
+            # the old "imported" answer. Automatic imports keep the plain replay.
+            head = SalesImportScopeHead.objects.filter(scope_key=_scope_key()).first()
+            existing_query = existing_query.exclude(
+                Q(status="completed") & ~Q(result_batch_id=head.current_batch_id if head else "")
+            )
         existing = (
             existing_query
             .order_by("created_at")
@@ -1923,11 +1943,14 @@ def _money_text(cents: int) -> str:
     return f"{cents / 1_000_000:,.2f} 万元"
 
 
-def _removed_sales_check(prepared: PreparedImport) -> dict[str, object] | None:
+def _removed_sales_check(
+    prepared: PreparedImport, state_token: str
+) -> dict[str, object] | None:
     """(shop, day) pairs that have data now and none at all in the file.
 
     A pair with merely fewer rows is normal (refunds, cancelled orders).
-    The confirmation token is bound to this content and to exactly these pairs.
+    The confirmation token is bound to this content, these pairs and the current
+    data: any sales import in between needs a new confirmation.
     """
     present = {(str(row["channel"]), _business_date_from_row(row)) for row in prepared.rows}
     stored = (
@@ -1947,6 +1970,7 @@ def _removed_sales_check(prepared: PreparedImport) -> dict[str, object] | None:
         _canonical_json(
             {
                 "content": prepared.content_hash,
+                "state": state_token,
                 "removed": [[item["channel"], item["business_date"]] for item in lost],
             }
         )
@@ -1999,7 +2023,11 @@ def _removed_lines(
         for shop, items in by_shop(absent):
             rows, money = total(items)
             names.append(f"{shop}（{rows:,} 行，{money}）")
-        lines.append((f"整个范围都没有的店铺：{'、'.join(names)}", absent))
+        # A missing shop is never cut off by the line limit.
+        lines.insert(
+            0 if len(lines) >= MAX_REMOVED_LINES else len(lines),
+            (f"整个范围都没有的店铺：{'、'.join(names)}", absent),
+        )
     for shop, items in by_shop([item for item in remaining if item["channel"] in file_shops]):
         days = "、".join(
             item["business_date"].strftime(day_format) for item in items[:MAX_REMOVED_DAYS_PER_LINE]
@@ -2293,7 +2321,7 @@ def _reserve_scope(
         # None means the caller did not ask for the check (automatic imports).
         # The scope head stays locked until the reservation below commits.
         if confirm_removal_token is not None:
-            removal = _removed_sales_check(prepared)
+            removal = _removed_sales_check(prepared, head.state_token)
             if removal and confirm_removal_token != removal["confirmRemovalToken"]:
                 raise SalesImportServiceError(
                     "本次文件比系统里已有的数据少，本次未写入任何内容；核对无误后需确认才能导入。",
@@ -2476,11 +2504,7 @@ def _bump_sales_revision(content_hash: str) -> int:
 
 
 def _publish_import(
-    prepared: PreparedImport,
-    reservation: ScopeReservation,
-    session_owner: str,
-    *,
-    removal_confirmed: bool = False,
+    prepared: PreparedImport, reservation: ScopeReservation, session_owner: str
 ) -> SalesImportBatch:
     with transaction.atomic():
         lock_active_write_authority()
@@ -2493,9 +2517,7 @@ def _publish_import(
             raw = SalesRawUploadSession.objects.select_for_update().get(id=session.raw_upload_id, actor_email=session.actor_email)
             try:
                 expected = fingerprint_baseline(raw.client_fingerprint, "sales", prepared.raw_file_hash)
-                # A confirmed person has just judged the current data; the baseline
-                # from upload creation would fail every retry of this upload.
-                if expected is None and not removal_confirmed:
+                if expected is None:
                     expected = raw.publication_baseline.get("stateToken", "unproven")
                 assert_scope_baseline(expected, reservation.previous_state_token)
             except ValueError as error:
@@ -2736,11 +2758,8 @@ def complete_staged_import(
         raise
     if isinstance(reservation, dict):
         return reservation
-    removal_confirmed = check_removal and bool(confirm_removal_token)
     try:
-        batch = _publish_import(
-            prepared, reservation, session_owner, removal_confirmed=removal_confirmed
-        )
+        batch = _publish_import(prepared, reservation, session_owner)
     except Exception as error:
         _release_failed_reservation(
             prepared,
@@ -2755,7 +2774,7 @@ def complete_staged_import(
         "message": "销售单明细账导入成功",
         "batch": batch_payload(batch),
         "warnings": prepared.warnings,
-        **({"deletedRowCount": batch.deleted_row_count} if removal_confirmed else {}),
+        **({"deletedRowCount": batch.deleted_row_count} if check_removal and confirm_removal_token else {}),
     }
 
 
