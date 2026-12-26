@@ -39,6 +39,7 @@ from urllib.parse import quote
 from urllib.request import ProxyHandler, Request, build_opener
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import mac_verify_stack as stack_script  # noqa: E402
 import stack_layout  # noqa: E402
 from stack_process import FrontendWorker, django_owned, acquire_lock, is_port_listening, wait_until, listener_pids  # noqa: E402
 
@@ -541,6 +542,7 @@ def do_publish(pull: bool, scheduled: bool, force: bool, include_dirty: bool) ->
                 sys.exit(2)
             if scope["frontend"] or scope["backend"]:
                 WORKER.require_no_stranger()  # refuse before any file is synced
+                stack_script.repair_django_records(note=log_line)  # likewise, after correcting stale pids
 
             log_line(f"开始发布 {outer_head[:8]}（{outer_subject}），差异文件 {len(changed)} 个，范围：{json.dumps(scope, ensure_ascii=False)}")
             synced = sync_files(changed)

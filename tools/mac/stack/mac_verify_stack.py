@@ -559,6 +559,23 @@ def reconcile_django_record(records: dict, name: str, port: int, process_role: s
     return True
 
 
+def repair_django_records(note=print) -> None:
+    """For a publish, before it touches anything: correct every record that can be proven, and
+    raise when any service cannot be, so that its stop cannot fail halfway."""
+    records = load_pids()
+    problems = []
+    for name, port, _, process_role, *_ in SERVICES:
+        try:
+            if not reconcile_django_record(records, name, port, process_role, note):
+                stale = (records.get("django") or {}).get(name)
+                if stale:
+                    django_owned(stale, BACKEND)  # a live process that is not listening raises, as at the stop
+        except RuntimeError as exc:
+            problems.append(f"{name}（端口 {port}）：{exc}")
+    if problems:
+        raise RuntimeError("Django 进程无法确认，未同步任何文件、未停止任何服务：" + "；".join(problems))
+
+
 def record_spawned(records: dict, spawned: dict, deadline: float) -> dict[str, str]:
     """Record each new child once it is alive and the only listener of its port.
     Returns {name: why} for the others; no pid of theirs is recorded."""

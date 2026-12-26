@@ -727,8 +727,8 @@ class DjangoStackCase(TreeCase):
         (package / "__main__.py").write_text(FAKE_WAITRESS, encoding="utf-8")
         return root
 
-    def fake_services(self, vs, count):
-        return [(item[0], free_port(), *item[2:]) for item in vs.SERVICES[:count]]
+    def fake_services(self, table, count):
+        return [(item[0], free_port(), *item[2:]) for item in table[:count]]
 
     def spawn_service(self, service, cwd=None):
         _, port, _, role, *_ = service
@@ -772,7 +772,7 @@ class StartStackRecordTests(DjangoStackCase):
         self.vs = self.tree.load("mac_verify_stack")
         self.vs.LOGS_DIR.mkdir(parents=True)
         self.backend = self.fake_backend(self.vs.BACKEND)
-        self.services = self.fake_services(self.vs, 2)
+        self.services = self.fake_services(self.vs.SERVICES, 2)
         ctx = dict(CTX, role_passwords={item[2]: "p" for item in self.vs.SERVICES})
         secrets_file = {"TERUISI_DJANGO_INTERNAL_SECRET": "i" * 40, "AI_SECRET_ENCRYPTION_KEY": "k" * 40}
         for name, value in (("SERVICES", self.services), ("VENV_PYTHON", Path(sys.executable))):
@@ -876,7 +876,7 @@ def git(repo, *args):
     REAL_RUN(["git", "-C", str(repo), *args], check=True, capture_output=True)
 
 
-class PublishTests(TreeCase):
+class PublishTests(DjangoStackCase):
     def setUp(self):
         super().setUp()
         src = self.tree.outer
@@ -891,6 +891,8 @@ class PublishTests(TreeCase):
         git(src, "commit", "-q", "-m", "c1")
         self.pub = self.tree.load("mac_publish")
         self.pub.WORKER = stack_process.FrontendWorker(self.pub.WORKER.vite_bin, free_port())
+        self.real_services = self.pub.stack_script.SERVICES
+        self.pub.stack_script.SERVICES = []  # the pre-publish check must never look at the live ports
         self.calls = []
 
     def stack_lock_free(self):
@@ -1148,6 +1150,45 @@ class PublishTests(TreeCase):
         for call in run.call_args_list:
             self.assertEqual(call.kwargs["env"]["TERUISI_MAC_APP_ROOT"], str(self.tree.app))
             self.assertEqual(call.args[0][1], str(self.pub.AUTOIMPORT_HELPER_SCRIPT))
+
+    def fake_stack(self):
+        """All 23 services of the check, moved to free ports."""
+        script = self.pub.stack_script
+        self.backend = self.fake_backend(script.BACKEND)
+        services = self.fake_services(self.real_services, 23)
+        script.SERVICES = services
+        return script, services
+
+    def test_22_stale_django_records_are_corrected_and_the_publish_goes_on(self):
+        script, services = self.fake_stack()
+        live = {s[0]: self.spawn_service(s).pid for s in services}
+        stale = {s[0]: self.record(s, self.dead_pid()) for s in services}
+        stale[services[0][0]] = self.record(services[0], live[services[0][0]])
+        script.save_pids({"django": stale, "worker": {"pid": 222}})
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            restarts, _ = self.publish()
+        self.assertEqual(script.load_pids(),
+                         {"django": {s[0]: self.record(s, live[s[0]]) for s in services}, "worker": {"pid": 222}})
+        self.assertEqual(out.getvalue().count("已改正"), 22)
+        restarts["restart_django_and_worker"].assert_called_once()
+        self.assertTrue(self.pub.PUBLISHED_RECEIPT.is_file())
+
+    def test_one_unidentified_django_listener_stops_the_publish_before_anything_changes(self):
+        script, services = self.fake_stack()
+        other = self.fake_backend(self.tree.root / "other-checkout")
+        procs = [self.spawn_service(s, cwd=other if i == 1 else None) for i, s in enumerate(services[:3])]
+        script.save_pids({"django": {s[0]: self.record(s, self.dead_pid()) for s in services[:3]}})
+        with patch.object(self.pub, "sync_files") as sync, \
+                patch.object(stack_process.FrontendWorker, "stop") as stop_worker, \
+                contextlib.redirect_stdout(io.StringIO()), \
+                self.assertRaisesRegex(RuntimeError, "sales.writer.*身份不明"):
+            self.publish()
+        sync.assert_not_called()
+        stop_worker.assert_not_called()
+        self.assertEqual([proc.poll() for proc in procs], [None, None, None])
+        self.assertFalse(self.pub.PAUSE_FILE.exists())
+        self.assertTrue(self.stack_lock_free())
+        self.assertEqual(script.load_pids()["django"]["sales.reader"]["pid"], procs[0].pid)
 
 
 # ---------------------------------------------------------------- supervisor
