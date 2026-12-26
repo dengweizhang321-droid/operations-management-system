@@ -288,6 +288,27 @@ export function IntegratedPromotionView({
   const attrPayVal = metricNum(s?.summary.attributedPayment);
 
   const objectCapability = s ? s.objectCapabilities[s.listScope.objectKind] : null;
+  const activePromotionShops = useMemo(
+    () =>
+      (s?.shops.items ?? []).filter(
+        (shop) => shop.metrics.spend.reasonCode !== "not_applicable" && shop.metrics.spend.reasonCode !== "no_records",
+      ),
+    [s?.shops.items],
+  );
+  const inactivePromotionShops = useMemo(
+    () =>
+      (s?.shops.items ?? []).filter(
+        (shop) => shop.metrics.spend.reasonCode === "not_applicable" || shop.metrics.spend.reasonCode === "no_records",
+      ),
+    [s?.shops.items],
+  );
+  const latestCutoff = useMemo(() => {
+    const dates = (data?.context.freshness ?? [])
+      .map((f) => f.dataThrough)
+      .filter((d): d is string => Boolean(d))
+      .sort();
+    return dates[0] ?? null;
+  }, [data?.context.freshness]);
 
   return (
     <div className="promotion-insights promotion-integrated nr-root">
@@ -330,19 +351,40 @@ export function IntegratedPromotionView({
                   ×
                 </button>
               </div>
-              <button
-                type="button"
-                className="nr-btn"
-                onClick={() => {
-                  onSelectShopKeys([]);
-                  setShopPopoverOpen(false);
-                }}
-              >
-                查看全部有效店铺
-              </button>
+              <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                <button
+                  type="button"
+                  className="nr-btn"
+                  onClick={() => {
+                    onSelectShopKeys([]);
+                    setShopPopoverOpen(false);
+                  }}
+                >
+                  查看全部有效店铺
+                </button>
+                {activePromotionShops.length > 0 && inactivePromotionShops.length > 0 && (
+                  <button
+                    type="button"
+                    className="nr-btn"
+                    data-tone="brand"
+                    onClick={() => {
+                      onSelectShopKeys(activePromotionShops.map((item) => item.shopKey));
+                      setShopPopoverOpen(false);
+                    }}
+                  >
+                    仅看在投店铺 ({activePromotionShops.length})
+                  </button>
+                )}
+              </div>
               <div style={{ display: "grid", gap: 6, maxHeight: 220, overflowY: "auto" }}>
                 {(s?.shops.items ?? []).map((shop) => {
                   const checked = !selectedShopKeys.length || selectedShopKeys.includes(shop.shopKey);
+                  const shopTag =
+                    shop.metrics.spend.reasonCode === "not_applicable"
+                      ? "未开通推广"
+                      : shop.metrics.spend.reasonCode === "no_records"
+                        ? "当期无记录"
+                        : null;
                   return (
                     <label key={shop.shopKey} style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12 }}>
                       <input
@@ -359,6 +401,11 @@ export function IntegratedPromotionView({
                         }}
                       />
                       <span>{shop.shopName}</span>
+                      {shopTag && (
+                        <span style={{ marginLeft: "auto", fontSize: 11, color: "var(--nr-muted, #6b7280)" }}>
+                          {shopTag}
+                        </span>
+                      )}
                     </label>
                   );
                 })}
@@ -441,6 +488,32 @@ export function IntegratedPromotionView({
           {context.returnTo && (
             <button type="button" className="nr-btn" onClick={props.onReturn}>
               ← 返回原列表
+            </button>
+          )}
+          {selectedShopKeys.length === 0 &&
+            activePromotionShops.length > 0 &&
+            inactivePromotionShops.length > 0 &&
+            s &&
+            s.summary.spendRate.status !== "available" && (
+              <button
+                type="button"
+                className="nr-btn"
+                data-tone="brand"
+                title="部分授权店铺未开通推广导致全店汇总比率按口径留空，点击仅看在投店铺即可恢复完整费率与 ROI"
+                onClick={() => onSelectShopKeys(activePromotionShops.map((item) => item.shopKey))}
+              >
+                仅看 {activePromotionShops.length} 家在投店
+              </button>
+            )}
+          {latestCutoff && endDate > latestCutoff && startDate <= latestCutoff && props.onApplyPeriod && (
+            <button
+              type="button"
+              className="nr-btn"
+              data-tone="brand"
+              title={`当前所选截止日 ${endDate} 晚于最新数据日 ${latestCutoff}，对齐后可恢复完整费率、ROI 与环比`}
+              onClick={() => props.onApplyPeriod?.(startDate, latestCutoff)}
+            >
+              数据截至 {latestCutoff.slice(5)} · 对齐
             </button>
           )}
           {isWithinT15 && (

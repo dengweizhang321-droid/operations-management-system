@@ -189,23 +189,38 @@ def _read_facts(
                     _add(cell, r)
                     cell["owned_count"] += r["owned_count"]
             _budget(deadline)
-            if include_product_objects:
-                for r in product_base.filter(**scoped, owner_ok=True).values("shop_name", "business_date", id_column).annotate(
-                    row_count=Count("id"), payment=Sum("transaction_amount_cents"),
-                    payment_present=Count("id", filter=NumericMetricPresent(("transactionAmountCents", "成交金额"))),
-                    mapped_spus=Count("spu_id", distinct=True), spu_min=Min("spu_id"), spu_max=Max("spu_id"), title=Max("product_name")).order_by():
-                    product[(r["shop_name"], r["business_date"], r[id_column])] = r
-            else:
-                for r in product_base.filter(**scoped, owner_ok=True).values("shop_name", "business_date").annotate(
-                    row_count=Count("id"), payment=Sum("transaction_amount_cents"),
-                    payment_present=Count("id", filter=NumericMetricPresent(("transactionAmountCents", "成交金额")))).order_by():
-                    product_daily[(r["shop_name"], r["business_date"])] = {
-                        "payment": int(r["payment"] or 0),
-                        "row_count": int(r["row_count"] or 0),
-                        "payment_present": int(r["payment_present"] or 0),
-                    }
-            if len(raw)+len(product)+(0 if include_product_objects else len(product_daily)) > MAX_GROUPS:
+            for r in product_base.filter(**scoped, owner_ok=True).values("shop_name", "business_date").annotate(
+                row_count=Count("id"), payment=Sum("transaction_amount_cents"),
+                payment_present=Count("id", filter=NumericMetricPresent(("transactionAmountCents", "成交金额")))).order_by():
+                product_daily[(r["shop_name"], r["business_date"])] = {
+                    "payment": int(r["payment"] or 0),
+                    "row_count": int(r["row_count"] or 0),
+                    "payment_present": int(r["payment_present"] or 0),
+                }
+            if len(raw)+len(product_daily) > MAX_GROUPS:
                 raise NetshopApiError("推广完整对象集合超过有界上限，请缩小店铺或日期", code="quality_incomplete", status=422)
+    if include_product_objects and raw:
+        promoted_by_shop: dict[str, set[str]] = {}
+        for shop, _, object_id in raw:
+            if object_id:
+                promoted_by_shop.setdefault(shop, set()).add(object_id)
+        for shop, ids in sorted(promoted_by_shop.items()):
+            id_list = sorted(ids)
+            for id_offset in range(0, len(id_list), 500):
+                id_chunk = id_list[id_offset:id_offset+500]
+                for kind in window_kinds:
+                    dates = days(p[kind]["startDate"], p[kind]["endDate"])
+                    for offset in range(0, len(dates), 7):
+                        _budget(deadline)
+                        start, end = dates[offset], dates[min(offset+6, len(dates)-1)]
+                        scoped = {"business_date__gte": start, "business_date__lte": end, "shop_name": shop, id_column+"__in": id_chunk}
+                        for r in product_base.filter(**scoped, owner_ok=True).values("shop_name", "business_date", id_column).annotate(
+                            row_count=Count("id"), payment=Sum("transaction_amount_cents"),
+                            payment_present=Count("id", filter=NumericMetricPresent(("transactionAmountCents", "成交金额"))),
+                            mapped_spus=Count("spu_id", distinct=True), spu_min=Min("spu_id"), spu_max=Max("spu_id"), title=Max("product_name")).order_by():
+                            product[(r["shop_name"], r["business_date"], r[id_column])] = r
+                        if len(raw)+len(product) > MAX_GROUPS:
+                            raise NetshopApiError("推广完整对象集合超过有界上限，请缩小店铺或日期", code="quality_incomplete", status=422)
     day_filter = Q()
     for kind in window_kinds:
         w = p[kind]
@@ -220,8 +235,6 @@ def _read_facts(
     if include_product_objects:
         for (shop, day, object_id), r in product.items():
             product_by_object.setdefault((shop, object_id), {})[(shop, day)] = r
-            cell = product_daily.setdefault((shop, day), {"payment": 0, "row_count": 0, "payment_present": 0})
-            for k in cell: cell[k] += r[k]
     _budget(deadline)
     manifest = NetshopPromotionAggregateManifest.objects.filter(platform=platform).first()
     states = {(r["shop_name"], r["business_date"]): r for r in NetshopPromotionAggregateState.objects.filter(day_filter, platform=platform, shop_name__in=names).values()}

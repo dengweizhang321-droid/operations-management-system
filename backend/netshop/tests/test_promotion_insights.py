@@ -699,6 +699,32 @@ class PromotionInsightsTests(TestCase):
             with self.assertRaises(NetshopApiError) as failure: self.read()
         self.assertEqual(failure.exception.status, 422)
 
+    def test_read_facts_filters_product_objects_to_promoted_ids_while_keeping_whole_shop_denominator(self):
+        # 20 unpromoted catalog SKUs + 1 promoted SKU across 2 shops and 2 days = 84 product rows (> MAX_GROUPS=25),
+        # while only 1 SKU per shop is promoted (4 promoted rows + 4 shop-day totals = 8 <= 25).
+        for shop in ("A", "B"):
+            for day in ("2026-09-01", "2026-08-31"):
+                catalog = [{"id": "PROMO-1", "values": {"transactionAmountCents": 1000}}] + [
+                    {"id": f"UNPROMO-{i:02d}", "values": {"transactionAmountCents": 100}} for i in range(20)
+                ]
+                self.day(shop=shop, day=day, promotion=False, rows=catalog)
+                self.day(
+                    shop=shop,
+                    day=day,
+                    promotion=True,
+                    rows=[{"id": "PROMO-1", "values": {"spendCents": 300, "netTransactionAmountCents": 1500, "impressions": 100, "clicks": 10, "netOrders": 1}}],
+                )
+        with patch("netshop.promotion_insights.MAX_GROUPS", 25):
+            result = self.read()
+        summary = result["sections"]["summary"]
+        # Whole-shop payment per shop/day = 1000 + 20*100 = 3000; 2 shops = 6000; spend = 600 -> spendRate = 0.1.
+        self.assertEqual(summary["spend"]["value"], 600)
+        self.assertEqual(summary["spendRate"]["status"], "available")
+        self.assertAlmostEqual(summary["spendRate"]["value"], 0.1)
+        items = result["sections"]["items"]
+        self.assertEqual(len(items), 2)
+        self.assertTrue(all(item["mapping"]["status"] == "matched" for item in items))
+
     @skipUnless(connection.vendor == "postgresql", "Independent PostgreSQL grant verification")
     def test_select_only_role_cannot_write_sources(self):
         self.pair()
