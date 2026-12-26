@@ -1,6 +1,8 @@
 """A confirm card says what will really happen, not only what the model called it."""
 from __future__ import annotations
 
+import base64
+import json
 from unittest.mock import patch
 
 from django.test import TestCase, override_settings
@@ -162,3 +164,28 @@ class ActionCardTests(TestCase):
         self.assertNotIn("钉钉待办0", dingtalk._pending_drafts_footer(self.admin.email, started, ids[1:3]))
         self.assertNotIn("另有", dingtalk._pending_drafts_footer(self.admin.email, started, ids[:5]))
         self.assertNotIn("网页上建的", dingtalk._pending_drafts_footer(self.admin.email, started))
+
+    def test_archiving_a_generated_file_waits_for_confirmation(self):
+        request = {"action": "generate_file", "format": "csv", "title": "对账", "sourceChannel": "dingtalk",
+                   "sheets": [{"name": "s", "headers": ["a"], "rows": [[1]]}]}
+        with patch.object(dws_bridge, "execute_confirmed_write", return_value={"ok": True, "result": {}}) as write:
+            plain = action_drafts.generate_file_action(request, self.admin)
+            self.assertNotIn("draftId", plain)
+            self.assertFalse(AiConfirmedActionDraft.objects.exists())
+
+            out = action_drafts.generate_file_action({**request, "autoArchive": True}, self.admin)
+            write.assert_not_called()
+            row = AiConfirmedActionDraft.objects.get(id=out["draftId"])
+            self.assertEqual((row.action_kind, row.source_channel), ("dingtalk_drive_archive_draft", "dingtalk"))
+            self.assert_shows({"title": row.title, "summary": row.summary},
+                              out["file"]["fileName"], "AI生成归档-", "确认后")
+            self.assertNotIn(row.confirm_code, json.dumps(out, ensure_ascii=False))
+            self.assertLess(len(row.payload_json), 1000)
+
+            action_drafts.confirm_and_execute(
+                {"action": "confirm", "id": row.id, "expectedDigest": row.payload_digest}, self.admin)
+            write.assert_called_once()
+            command, sent = write.call_args.args[:2]
+            self.assertEqual((command, sent["fileName"]), ("drive.archive_file", out["file"]["fileName"]))
+            self.assertEqual(base64.b64decode(sent["contentBase64"]),
+                             action_drafts.load_generated_file(out["file"]["fileId"], self.admin)[1])

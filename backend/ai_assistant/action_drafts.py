@@ -6,7 +6,7 @@ Supports:
 - SHA-256 payload digest binding + 4-char unambiguous `confirm_code` (for direct in-DingTalk `确认 XXXX` / `取消 XXXX`)
 - 15-minute expiry (`expires_at`) on pending drafts
 - Strict L1 unscoped admin enforcement on all DWS writes, proactive bot notifications, and system operations
-- Stage C file generation (`generate_file`) with optional DingTalk Drive `/AI生成归档-YYYY-MM/` auto-archive
+- Stage C file generation (`generate_file`) with an optional DingTalk Drive `/AI生成归档-YYYY-MM/` archive draft
 - Stage D 5791 autoimport status inspection (`autoimport_status`)
 """
 from __future__ import annotations
@@ -23,6 +23,7 @@ import tempfile
 import time
 from typing import Any
 from urllib.parse import urlencode
+from zoneinfo import ZoneInfo
 
 from django.utils import timezone
 
@@ -300,12 +301,15 @@ def _validate_kind_payload(action_kind: str, payload: dict[str, Any]) -> dict[st
             out["keyField"] = text(str(payload["keyField"]), "keyField", 120, empty=True)
         return out
     if action_kind == "dingtalk_drive_archive_draft":
-        file_name = text(str(payload.get("fileName") or ""), "fileName", 120)
-        content_b64 = text(str(payload.get("contentBase64") or ""), "contentBase64", 12_000_000)
-        out = {"fileName": file_name, "contentBase64": content_b64}
-        if payload.get("folderName"):
-            out["folderName"] = text(str(payload["folderName"]), "folderName", 120, empty=True)
-        return out
+        # A reference to the generated file, never its bytes: drafts are listed on the web.
+        month = timezone.now().astimezone(ZoneInfo("Asia/Shanghai")).strftime("%Y-%m")
+        return {
+            "generatedFileId": identifier(payload.get("generatedFileId"), "generatedFileId"),
+            "fileName": text(str(payload.get("fileName") or ""), "fileName", 200),
+            "sha256": text(str(payload.get("sha256") or ""), "sha256", 64),
+            "folderName": text(str(payload.get("folderName") or ""), "folderName", 120, empty=True)
+            or f"AI生成归档-{month}",
+        }
     if action_kind == "dingtalk_oa_approve_draft" or action_kind == "dingtalk_oa_reject_draft":
         out = {
             "instanceId": text(str(payload.get("instanceId") or ""), "instanceId", 200),
@@ -778,6 +782,20 @@ def _extract_reconciliation_deliveries(
     return (sanitized if isinstance(sanitized, dict) else result_payload), deliveries
 
 
+def _bridge_params(action_kind: str, payload: dict[str, Any], principal) -> dict[str, Any]:
+    if action_kind != "dingtalk_drive_archive_draft":
+        return payload
+    try:
+        meta, raw = load_generated_file(payload["generatedFileId"], principal)
+        if meta["sha256"] != payload["sha256"]:
+            raise AiError("文件内容已经变化，请重新生成", "integrity_error", 409)
+    except AiError as err:
+        err.pre_dispatch = True
+        raise
+    return {"fileName": payload["fileName"], "folderName": payload["folderName"],
+            "contentBase64": base64.b64encode(raw).decode("ascii")}
+
+
 def dispatch_action_payload(
     action_kind: str,
     payload: dict[str, Any],
@@ -798,7 +816,8 @@ def dispatch_action_payload(
     req_id = f"ai-act-{draft_id[:96]}" if draft_id else None
     if action_kind in DWS_KIND_TO_COMMAND:
         cmd = DWS_KIND_TO_COMMAND[action_kind]
-        bridge_res = dws_bridge.execute_confirmed_write(cmd, payload, payload_digest, principal)
+        bridge_res = dws_bridge.execute_confirmed_write(
+            cmd, _bridge_params(action_kind, payload, principal), payload_digest, principal)
         receipt = {
             "channel": "dws_loopback_bridge",
             "command": cmd,
@@ -1283,7 +1302,8 @@ def generate_file_action(payload: dict[str, Any], principal) -> dict[str, Any]:
     dws_bridge.require_l1_admin(principal)
     fields(
         payload,
-        {"action", "format", "title", "fileName", "sheets", "sections", "markdown", "html", "autoArchive", "folderName"},
+        {"action", "format", "title", "fileName", "sheets", "sections", "markdown", "html", "autoArchive", "folderName",
+         "sourceChannel"},
         {"format", "title"},
     )
     generated = file_generator.generate_business_file(
@@ -1296,28 +1316,21 @@ def generate_file_action(payload: dict[str, Any], principal) -> dict[str, Any]:
         html_content=str(payload.get("html") or ""),
     )
     stored_meta = save_generated_file(generated, principal.email)
-    archive_result = None
+    result: dict[str, Any] = {"ok": True, "file": stored_meta, "archive": None}
     if payload.get("autoArchive") is True:
-        archive_params: dict[str, Any] = {
-            "fileName": generated["fileName"],
-            "contentBase64": generated["contentBase64"],
-        }
-        if payload.get("folderName"):
-            archive_params["folderName"] = text(str(payload["folderName"]), "folderName", 120, empty=True)
+        # Writing to the drive takes the person's confirmation; the file itself is returned either way.
         try:
-            archive_result = dws_bridge.execute_confirmed_write(
-                "drive.archive_file",
-                archive_params,
-                generated["sha256"],
-                principal,
-            )
+            draft = create_draft({
+                "actionKind": "dingtalk_drive_archive_draft", "title": "归档到钉盘",
+                "payload": {"generatedFileId": stored_meta["fileId"], "fileName": stored_meta["fileName"],
+                            "sha256": stored_meta["sha256"], "folderName": str(payload.get("folderName") or "")},
+                "sourceChannel": payload.get("sourceChannel") or "web",
+            }, principal)["item"]
+            result["draftId"] = draft["id"]
+            result["archive"] = {"pending": True, "message": "归档草稿已生成，还没有写入钉盘；本人确认后才写。"}
         except AiError as err:
-            archive_result = {"ok": False, "error": str(err)}
-    return {
-        "ok": True,
-        "file": stored_meta,
-        "archive": archive_result,
-    }
+            result["archive"] = {"ok": False, "error": str(err)}
+    return result
 
 
 def handle_get(params: dict[str, Any], principal) -> dict[str, Any]:

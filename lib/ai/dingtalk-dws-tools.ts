@@ -337,7 +337,7 @@ export const generateBusinessFileInputSchema = {
     autoArchive: {
       type: "boolean",
       default: false,
-      description: "是否同步归档上传到钉盘 /AI生成归档-YYYY-MM/ 目录（默认 false；用户要求存到钉盘时传 true）。",
+      description: "用户要求存到钉盘时传 true（默认 false）：生成一张归档确认草稿，本人确认后才写入钉盘 /AI生成归档-YYYY-MM/。",
     },
     folderName: {
       type: "string",
@@ -567,6 +567,7 @@ export async function generateBusinessFileForAi(
     format: String(args.format),
     title: String(args.title).trim(),
     autoArchive: args.autoArchive === true,
+    sourceChannel: context.surface === "dingtalk_chat" ? "dingtalk" : "web",
   };
   for (const key of ["fileName", "sheets", "sections", "markdown", "html", "folderName"] as const) {
     if (args[key] !== undefined) payload[key] = args[key];

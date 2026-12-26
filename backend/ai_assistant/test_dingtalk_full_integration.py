@@ -359,16 +359,16 @@ class DingTalkFullIntegrationTests(TestCase):
         md_out = file_generator.generate_business_file(fmt="md", title="Markdown报告", sections=sections)
         self.assertIn("核心结论", base64.b64decode(md_out["contentBase64"]).decode("utf-8"))
 
-        # Action handler stores lightweight metadata (no base64 bloat) and auto-archives when requested
-        with patch.object(dws_bridge, "execute_confirmed_write", return_value={"ok": True, "folderName": "AI生成归档-2026-12"}) as arch:
+        # Action handler stores lightweight metadata (no base64 bloat); archiving only prepares a draft
+        with patch.object(dws_bridge, "execute_confirmed_write") as arch:
             res = action_drafts.generate_file_action(
                 {"action": "generate_file", "format": "xlsx", "title": "归档测试", "sheets": sheets, "autoArchive": True},
                 self.l1_admin,
             )
         self.assertNotIn("contentBase64", res["file"])
         self.assertTrue(res["file"]["fileId"].startswith("ai-file-"))
-        self.assertEqual(res["archive"]["folderName"], "AI生成归档-2026-12")
-        arch.assert_called_once()
+        self.assertTrue(res["archive"]["pending"])
+        arch.assert_not_called()
 
         # Owner can load file; L2 colleague cannot
         meta, raw = action_drafts.load_generated_file(res["file"]["fileId"], self.l1_admin)

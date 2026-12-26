@@ -18,7 +18,7 @@ from .policy import AiError, canonical
 OA_KINDS = frozenset({"dingtalk_oa_approve_draft", "dingtalk_oa_reject_draft"})
 CARD_KINDS = OA_KINDS | {
     "dingtalk_mail_draft", "dingtalk_bot_notify_draft", "dingtalk_calendar_cancel_draft",
-    "system_config_update_draft",
+    "system_config_update_draft", "dingtalk_drive_archive_draft",
 }
 # Writing these cards reads DingTalk first, so no write lock may be held around it.
 READING_KINDS = OA_KINDS | {"dingtalk_calendar_cancel_draft"}
@@ -192,6 +192,17 @@ def _config(payload: dict[str, Any], principal) -> tuple[str, list[str]]:
     ]
 
 
+def _archive(payload: dict[str, Any], principal) -> tuple[str, list[str]]:
+    from . import action_drafts
+    meta, _raw = action_drafts.load_generated_file(payload["generatedFileId"], principal)
+    name = _clean(meta["fileName"])
+    return f"归档到钉盘：{name}", [
+        "确认后把这个文件上传到钉盘；不确认就不写入钉盘。",
+        f"文件：{name}（{max(1, round(meta['sizeBytes'] / 1024))} KB）",
+        f"钉盘目录：{_clean(payload['folderName'])}",
+    ]
+
+
 def describe(action_kind: str, payload: dict[str, Any], principal) -> tuple[str, str]:
     """(title, summary) of what confirming this payload will do."""
     if action_kind in OA_KINDS:
@@ -202,6 +213,7 @@ def describe(action_kind: str, payload: dict[str, Any], principal) -> tuple[str,
             "dingtalk_bot_notify_draft": _bot,
             "dingtalk_calendar_cancel_draft": _cancel,
             "system_config_update_draft": _config,
+            "dingtalk_drive_archive_draft": _archive,
         }[action_kind](payload, principal)
     return _title(title), "\n".join(lines)
 
