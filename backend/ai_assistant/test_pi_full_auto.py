@@ -301,6 +301,46 @@ class PiFullAutoAuthorizationTests(TestCase):
                     operation, self.admin, f"req-todo-{number}")
         self.assertEqual(dispatch.call_count, 2)
 
+    def test_the_same_people_written_another_way_are_not_told_twice(self):
+        session, _ = self._create_codex_session(self.admin, tag="people", executionAuthorization="full_auto")
+        receipt = ({"channel": "dws_bridge", "result": {"ok": True}}, None)
+        mail = {"to": "a@example.com,b@example.com", "subject": "s", "content": "c"}
+        meeting = {"start": "2026-12-28T10:00:00+08:00", "end": "2026-12-28T11:00:00+08:00", "with": "张三,李四"}
+        todo = {"assignTo": "张三,李四"}
+        kinds = {"mail": "dingtalk_mail_draft", "meeting": "dingtalk_calendar_draft", "todo": "dingtalk_todo_draft"}
+        cases = [
+            ("大小写", "mail", mail, {**mail, "to": "A@Example.com,b@example.com"}),
+            ("先后顺序", "mail", mail, {**mail, "to": "b@example.com,a@example.com"}),
+            ("空格和分号", "mail", mail, {**mail, "to": " a@example.com ; b@example.com, "}),
+            ("抄送换写法", "mail", {**mail, "cc": "C@example.com,d@example.com"},
+             {**mail, "cc": "d@example.com，c@example.com"}),
+            ("参会人顺序", "meeting", meeting, {**meeting, "with": "李四、 张三"}),
+            ("被指派人顺序", "todo", todo, {"assignTo": "李四，张三"}),
+        ]
+        for number, (name, kind, first, second) in enumerate(cases, start=40):
+            operation = self._full_auto_operation(session, number)
+            with self.subTest(case=name), mock.patch(
+                    "ai_assistant.action_drafts.dispatch_action_payload", return_value=receipt) as dispatch:
+                for index, payload in enumerate((first, second)):
+                    pi_full_auto.run_command(
+                        "prepare_dingtalk_action_draft",
+                        {"actionKind": kinds[kind], "title": "同一件事", "payload": dict(payload)},
+                        operation, self.admin, f"req-{number}-{index}")
+                self.assertEqual(dispatch.call_count, 1)
+                # What goes out is what was asked for.
+                sent = dispatch.call_args.args[1]
+                for field in ("to", "cc", "with", "assignTo"):
+                    if field in first:
+                        self.assertEqual(sent[field], first[field].strip())
+        operation = self._full_auto_operation(session, 60)
+        with mock.patch("ai_assistant.action_drafts.dispatch_action_payload", return_value=receipt) as dispatch:
+            for index, to in enumerate(("a@example.com", "a@example.com,b@example.com")):
+                pi_full_auto.run_command(
+                    "prepare_dingtalk_action_draft",
+                    {"actionKind": "dingtalk_mail_draft", "title": "多一个人", "payload": {**mail, "to": to}},
+                    operation, self.admin, f"req-60-{index}")
+        self.assertEqual(dispatch.call_count, 2)
+
     def test_codex_subagent_strips_full_auto_write_tools(self):
         tools = [
             {

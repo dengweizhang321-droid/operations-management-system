@@ -9,6 +9,7 @@ from __future__ import annotations
 from datetime import timedelta
 import json
 import logging
+import re
 from typing import Any
 from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
@@ -60,6 +61,10 @@ def _payload(row) -> dict[str, Any]:
 _PLAN_CREATIONS = ("batch_create_plans", "create_single_plan")
 # What a creation writes when the field is left out.
 _PLAN_DEFAULTS = {"status": "confirmed", "planType": "常规", "requiresInspection": False}
+_PEOPLE_FIELDS = {
+    "dingtalk_mail_draft": ("to", "cc"), "dingtalk_calendar_draft": ("with",),
+    "dingtalk_todo_draft": ("assignTo",),
+}
 # Here the title is what gets written; elsewhere it is only the model's name for the action.
 _TITLE_IS_CONTENT = frozenset({
     "dingtalk_calendar_draft", "dingtalk_todo_draft", "dingtalk_reminder_draft", "dingtalk_doc_draft",
@@ -93,7 +98,16 @@ def content_digest(action_kind: str, payload: dict[str, Any]) -> str:
     content = {key: value for key, value in payload.items() if key not in ignored}
     if action_kind == "inventory_plan_action":
         content = _inventory_content(content)
+    for key in _PEOPLE_FIELDS.get(action_kind, ()):
+        if key in content:
+            content[key] = _people(content[key])
     return digest({"actionKind": action_kind, "payload": content})
+
+
+def _people(value: Any) -> list[str]:
+    """Who gets it, however the list was typed. Only for telling repeats apart; sending uses the text."""
+    names = re.split(r"[,;，；、]", str(value or ""))
+    return sorted({name.strip().casefold() for name in names if name.strip()})
 
 
 def _inventory_content(content: dict[str, Any]) -> dict[str, Any]:
