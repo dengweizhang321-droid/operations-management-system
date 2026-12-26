@@ -1,5 +1,6 @@
 """广东仓监控消息里的晚到计划段。"""
 import json
+import re
 from unittest.mock import Mock, patch
 
 from django.test import SimpleTestCase, TestCase
@@ -38,14 +39,36 @@ class LateSectionTests(SimpleTestCase):
                         .endswith("采购 张三；超期未到，以后不再提醒"))
         self.assertEqual(monitor.render_late(late(total=4), 2800), "")
 
+    def test_many_late_plans_are_cut_between_lines_and_say_how_many_and_where(self):
+        many = late(*[item(number, productName="很长的货品名称" * 4) for number in range(1, 81)], total=90, due=80)
+        section = monitor.render_late(many, monitor.MAX_CONTENT_LENGTH)
+        self.assertLessEqual(len(section), monitor.MAX_CONTENT_LENGTH)
+        lines = section.splitlines()
+        listed = [line for line in lines if re.match(r"\d+\. ", line)]
+        self.assertTrue(all(line.endswith("采购 张三") for line in listed))  # 没有半条
+        self.assertEqual(lines[-2], f"还有 {80 - len(listed)} 条没列出，见备货计划页")
+        self.assertEqual(lines[-1], "到货按库存推算，算到 12-22")
+
+    def test_the_list_that_is_cut_keeps_the_ones_late_the_longest(self):
+        many = late(*[item(number, daysLate=60 - number) for number in range(1, 51)])
+        shown = [line.split()[1] for line in monitor.render_late(many, 800).splitlines() if re.match(r"\d+\. ", line)]
+        self.assertEqual(shown, [f"PJ-{number:03d}" for number in range(1, len(shown) + 1)])
+
+    def test_nearly_full_alerts_still_leave_a_line_about_late_plans(self):
+        many = late(*[item(number) for number in range(1, 11)], total=12, due=10)
+        header = "晚到计划：共 12 条没到齐，今天列 10 条"
+        short = header + "\n还有 10 条没列出，见备货计划页"
+        self.assertEqual(monitor.render_late(many, len(short)), short)
+        self.assertEqual(monitor.with_late("预" * (monitor.MAX_CONTENT_LENGTH - len(short) - 1), many)[-len(short):],
+                         short)
+
     def test_a_long_section_is_cut_and_never_pushes_out_the_alerts(self):
         many = late(*[item(number) for number in range(1, 51)], total=60, due=60)
         section = monitor.render_late(many, 2800)
         self.assertLessEqual(len(section), 2800)
         self.assertIn("今天列 60 条", section)
-        self.assertEqual(section.splitlines()[-2], "其余见备货计划页")
+        self.assertRegex(section.splitlines()[-2], r"^还有 \d+ 条没列出，见备货计划页$")
         header = section.splitlines()[0]
-        self.assertEqual(monitor.render_late(many, len(header) + 5), header)
         self.assertEqual(monitor.render_late(many, len(header) - 1), "")
         alerts = "预" * 2500
         combined = monitor.with_late(alerts, many)
@@ -53,6 +76,37 @@ class LateSectionTests(SimpleTestCase):
         self.assertLessEqual(len(combined), 2800)
         self.assertEqual(monitor.with_late("预" * 2800, many), "预" * 2800)
         self.assertEqual(monitor.with_late("预警", None), "预警\n晚到计划这次没读到")
+
+    def test_alerts_that_only_just_fit_are_shortened_to_keep_the_late_line(self):
+        many = late(*[item(number) for number in range(1, 11)])
+        for count in range(60, 0, -1):  # 离上限只差几个字：预警本身放得下，晚到一个字都放不下
+            facts = base.MonitorContractTests.collect(self, *base.sample(count=count))
+            size = len(monitor.render(facts, base.analysis(facts)))
+            gap = monitor.MAX_CONTENT_LENGTH - 5 - size - 1
+            if "没列出" not in monitor.render(facts, base.analysis(facts)) and 0 < gap <= 500:
+                break
+        reply = base.analysis(facts, "注" * gap)
+        self.assertEqual(len(monitor.render(facts, reply)), monitor.MAX_CONTENT_LENGTH - 5)
+        for payload, expected in ((many, "晚到计划：共 10 条没到齐"), (None, monitor.LATE_READ_FAILED)):
+            with self.subTest(expected=expected):
+                content = monitor.with_late(monitor.render(facts, reply, monitor.late_room(payload)), payload)
+                self.assertLessEqual(len(content), monitor.MAX_CONTENT_LENGTH)
+                self.assertIn(expected, content)
+                self.assertIn("\n来源：", content)
+
+    def test_alerts_just_over_the_line_lose_only_what_the_late_head_needs(self):
+        many = late(*[item(number, productName="很长的货品名" * 4) for number in range(1, 31)])
+        for count in range(60, 0, -1):
+            facts = base.MonitorContractTests.collect(self, *base.sample(count=count))
+            gap = monitor.MAX_CONTENT_LENGTH - 58 - len(monitor.render(facts, base.analysis(facts))) - 1
+            if "没列出" not in monitor.render(facts, base.analysis(facts)) and 0 < gap <= 500:
+                break
+        reply = base.analysis(facts, "注" * gap)
+        self.assertEqual(len(monitor.render(facts, reply)), monitor.MAX_CONTENT_LENGTH - 58)
+        content = monitor.with_late(monitor.render(facts, reply, monitor.late_room(many)), many)
+        self.assertLessEqual(len(content), monitor.MAX_CONTENT_LENGTH)
+        self.assertGreaterEqual(content.count("规格编码："), count - 2)  # 只差两个字，不能一下少列很多
+        self.assertIn("晚到计划：共 30 条没到齐", content)
 
     def test_reading_uses_the_signed_reader_and_failure_is_not_raised(self):
         principal = Principal("fixture@example.invalid", "Fixture", "analyst", None)
@@ -124,7 +178,7 @@ class LateDeliveryTests(TestCase):
                 self.assertEqual(run.content_text.splitlines()[-1], tail)
                 if payload:
                     self.assertIn("晚到计划：共 60 条没到齐", run.content_text)
-                    self.assertIn("其余见备货计划页", run.content_text)
+                    self.assertRegex(run.content_text, r"还有 \d+ 条没列出，见备货计划页")
 
     def test_late_plans_alone_are_sent_without_the_model(self):
         run, generated, sent = self.run_once(False, late(item()))
