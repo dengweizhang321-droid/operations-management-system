@@ -26,7 +26,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import stack_layout  # noqa: E402
 from stack_process import (FrontendWorker, command_line, confirmed_listeners, django_owned,  # noqa: E402
-                           is_port_listening)
+                           is_port_listening, verified_django)
 
 os.umask(0o077)
 
@@ -543,6 +543,22 @@ def build_service_env(service: tuple, ctx: dict, application_name: str | None = 
     return env
 
 
+def reconcile_django_record(records: dict, name: str, port: int, process_role: str, note=print) -> bool:
+    """Make services.pids.json name the verified listener of this service's port.
+    False when nothing listens; raises when the listener cannot be proven ours."""
+    found = verified_django(port, process_role, BACKEND)
+    if found is None:
+        return False
+    django = records.setdefault("django", {})
+    old = (django.get(name) or {}).get("pid")
+    if django.get(name) != found:
+        django[name] = found
+        save_pids(records)
+        if old != found["pid"]:
+            note(f"已改正 {name}（端口 {port}）的进程号登记：{old or '（无）'} → {found['pid']}")
+    return True
+
+
 def record_spawned(records: dict, spawned: dict, deadline: float) -> dict[str, str]:
     """Record each new child once it is alive and the only listener of its port.
     Returns {name: why} for the others; no pid of theirs is recorded."""
@@ -592,16 +608,13 @@ def start_stack() -> None:
     error = None
     try:
         for name, port, db_role, process_role, read_only, expected_field, auth_prefix in SERVICES:
-            existing = django_pids.get(name)
-            # The listener decides whether the port is free; a failed connect does not.
-            owners = confirmed_listeners(port)
-            if existing and owners == [existing["pid"]]:
-                ok, _ = probe_django_ready(port, expected_field, process_role)
+            # The listener decides whether the port is free; a failed connect does not. A verified
+            # listener keeps its service, whatever pid was recorded; anything else raises.
+            if reconcile_django_record(records, name, port, process_role):
+                ok, reason = probe_django_ready(port, expected_field, process_role)
                 if ok:
                     continue
-
-            if owners or is_port_listening(port):
-                raise RuntimeError(f"端口 {port} ({name}) 已被其他进程占用")
+                raise RuntimeError(f"端口 {port} ({name}) 的现有服务进程未通过就绪检查：{reason}")
 
             env = build_service_env((name, port, db_role, process_role, read_only, expected_field, auth_prefix), ctx)
             max_body = int(env["TERUISI_DJANGO_MAX_BODY_BYTES"])

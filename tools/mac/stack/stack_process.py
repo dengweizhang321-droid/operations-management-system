@@ -63,8 +63,9 @@ def django_owned(record: dict, backend: Path) -> bool:
     command = command_line(pid)
     if not owners and not command and not is_port_listening(port):
         return False
+    # Without a UTF-8 locale lsof escapes the Chinese part of the path, as ps does.
     cwd = subprocess.run(["/usr/sbin/lsof", "-a", "-p", str(pid), "-d", "cwd", "-Fn"],
-                         capture_output=True, timeout=5, check=False)
+                         capture_output=True, timeout=5, check=False, env={"LC_ALL": "en_US.UTF-8"})
     paths = unicodedata.normalize("NFC", cwd.stdout.decode("utf-8", "replace")).splitlines()
     if (owners != {pid} or "n" + unicodedata.normalize("NFC", str(backend.resolve())) not in paths
             or f" -m waitress --listen=127.0.0.1:{port} " not in command
@@ -72,6 +73,18 @@ def django_owned(record: dict, backend: Path) -> bool:
             or not command.endswith(" teruisi_backend.wsgi:application")):
         raise RuntimeError(f"Django 端口 {port} 进程身份不明，拒绝停止")
     return True
+
+
+def verified_django(port: int, process_role: str, backend: Path) -> dict | None:
+    """The record naming this copy's service on `port`, taken from the listener itself.
+    None when nothing listens; raises when the listener cannot be proven ours. Never signals."""
+    owners = confirmed_listeners(port)
+    if not owners:
+        if is_port_listening(port):
+            raise RuntimeError(f"Django 端口 {port} 有程序应答但查不到监听进程，身份不明")
+        return None
+    record = {"pid": owners[0], "port": port, "processRole": process_role}
+    return record if django_owned(record, backend) else None  # exited between the two looks
 
 
 def wait_until(done: Callable[[], bool], timeout: float, interval: float = 0.2) -> bool:

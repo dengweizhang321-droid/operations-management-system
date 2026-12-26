@@ -832,14 +832,38 @@ class StartStackRecordTests(DjangoStackCase):
     def test_a_failure_at_the_second_service_keeps_the_first_record(self):
         # Another checkout's service holds the second port.
         other = self.spawn_service(self.services[1], cwd=self.fake_backend(self.tree.root / "other-checkout"))
-        with self.assertRaisesRegex(RuntimeError, "sales.writer"):
+        with self.assertRaisesRegex(RuntimeError, "身份不明"):
             self.start()
         self.assertEqual(self.saved(), {"sales.reader": self.spawned[0].pid})
         self.assertEqual(stack_process.confirmed_listeners(self.services[0][1]), [self.spawned[0].pid])
         self.assertIsNone(other.poll())
 
+    def test_wrong_records_of_our_own_listeners_are_corrected(self):
+        live = {s[0]: self.spawn_service(s).pid for s in self.services}
+        self.vs.save_pids({"django": {self.services[0][0]: self.record(self.services[0], self.dead_pid())}})
+        self.start()
+        self.assertEqual(self.saved(), live)
+        self.assertEqual(self.spawned, [])
+
+    def test_unidentified_listener_is_neither_claimed_nor_stopped(self):
+        other = self.spawn_service(self.services[0], cwd=self.fake_backend(self.tree.root / "other-checkout"))
+        stale = {self.services[0][0]: self.record(self.services[0], other.pid)}
+        self.vs.save_pids({"django": stale})
+        with self.assertRaisesRegex(RuntimeError, "身份不明"):
+            self.start()
+        self.assertEqual(self.vs.load_pids()["django"], stale)
+        self.assertIsNone(other.poll())
+        self.assertEqual(self.spawned, [])
+
+    def test_identity_is_readable_without_a_utf8_locale(self):
+        backend = self.fake_backend(self.tree.root / "运营系统" / "backend")
+        proc = self.spawn_service(self.services[0], cwd=backend)
+        with patch.dict(os.environ, {}, clear=True):
+            found = stack_process.verified_django(self.services[0][1], self.services[0][3], backend)
+        self.assertEqual(found, self.record(self.services[0], proc.pid))
+
     def test_nothing_starts_when_the_listeners_cannot_be_queried(self):
-        with patch.object(self.vs, "confirmed_listeners", side_effect=RuntimeError("无法查询端口 1 的监听进程")), \
+        with patch.object(stack_process, "confirmed_listeners", side_effect=RuntimeError("无法查询端口 1 的监听进程")), \
                 self.assertRaisesRegex(RuntimeError, "无法查询端口"):
             self.start()
         self.assertEqual(self.spawned, [])
