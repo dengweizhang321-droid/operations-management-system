@@ -71,7 +71,7 @@ def _admin(request: HttpRequest) -> Principal:
         principal.role != "admin" or principal.scope is not None
         or current.role_id != "admin" or current.scope is not None
     ):
-        raise AccessControlError("权限管理仅允许数据范围不受限的管理员", code="access_denied", status=403)
+        raise AccessControlError("权限设置仅允许数据范围不受限的管理员", code="access_denied", status=403)
     return principal
 
 
