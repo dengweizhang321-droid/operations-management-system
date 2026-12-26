@@ -817,6 +817,18 @@ class StartStackRecordTests(DjangoStackCase):
         self.assertEqual(self.saved(), old)
         self.assertEqual(self.spawned, [])
 
+    def test_records_each_new_listener(self):
+        self.start()
+        self.assertEqual({name: [pid] for name, pid in self.saved().items()},
+                         {s[0]: stack_process.confirmed_listeners(s[1]) for s in self.services})
+
+    def test_exited_child_is_not_recorded(self):
+        (self.backend / f"fail-{self.services[1][1]}").touch()
+        self.vs.save_pids({"django": {self.services[1][0]: self.record(self.services[1], self.dead_pid())}})
+        with self.assertRaisesRegex(RuntimeError, "sales.writer.*已退出"):
+            self.start()
+        self.assertEqual(self.saved(), {"sales.reader": self.spawned[0].pid})
+
     def test_nothing_starts_when_the_listeners_cannot_be_queried(self):
         with patch.object(self.vs, "confirmed_listeners", side_effect=RuntimeError("无法查询端口 1 的监听进程")), \
                 self.assertRaisesRegex(RuntimeError, "无法查询端口"):

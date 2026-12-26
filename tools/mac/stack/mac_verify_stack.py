@@ -543,6 +543,33 @@ def build_service_env(service: tuple, ctx: dict, application_name: str | None = 
     return env
 
 
+def record_spawned(records: dict, spawned: dict, deadline: float) -> dict[str, str]:
+    """Record each new child once it is alive and the only listener of its port.
+    Returns {name: why} for the others; no pid of theirs is recorded."""
+    waiting, failed = dict(spawned), {}
+    while waiting:
+        for name, (proc, port, process_role) in list(waiting.items()):
+            if proc.poll() is not None:
+                failed[name] = f"进程已退出（退出码 {proc.returncode}）"
+            else:
+                try:
+                    if confirmed_listeners(port) != [proc.pid]:
+                        continue
+                except RuntimeError:
+                    continue  # asked again until the deadline
+                records["django"][name] = {"pid": proc.pid, "port": port, "processRole": process_role}
+                save_pids(records)
+            del waiting[name]
+        if waiting:
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.2)
+    for name, (proc, port, _) in waiting.items():
+        proc.terminate()  # as for the Worker: leave no process behind that is not recorded
+        failed[name] = f"未成为端口 {port} 的唯一监听者"
+    return failed
+
+
 def start_stack() -> None:
     (RUNTIME_DIR / "run").mkdir(mode=0o700, parents=True, exist_ok=True)
     ensure_postgres_running()
@@ -558,6 +585,8 @@ def start_stack() -> None:
     ctx = stack_context()
     records = load_pids()
     django_pids: dict[str, dict] = records.get("django", {})
+    records["django"] = django_pids
+    spawned: dict[str, tuple] = {}
     ai_writer_started = False
 
     for name, port, db_role, process_role, read_only, expected_field, auth_prefix in SERVICES:
@@ -596,13 +625,15 @@ def start_stack() -> None:
                 stdin=subprocess.DEVNULL, stdout=out_f, stderr=err_f,
                 start_new_session=True,
             )
-        django_pids[name] = {"pid": proc.pid, "port": port, "processRole": process_role}
+        django_pids.pop(name, None)
+        spawned[name] = (proc, port, process_role)
 
-    records["django"] = django_pids
     save_pids(records)
-
     print("Waiting for all 23 Django services to pass /health/ready ...", flush=True)
     deadline = time.monotonic() + 45
+    failed = record_spawned(records, spawned, deadline)
+    if failed:
+        raise RuntimeError(f"以下 Django 服务没有启动成功，未登记进程号（详见各自的 stderr 日志）：{failed}")
     pending = list(SERVICES)
     last_reasons: dict[str, str] = {}
     while pending and time.monotonic() < deadline:
