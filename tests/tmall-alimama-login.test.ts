@@ -4,6 +4,7 @@ import { readFile } from "node:fs/promises";
 import type { Page } from "playwright-core";
 import { ensureAlimamaLogin, resetDedicatedAlimamaSession, trustedAlimamaLoginUrl, waitForAlimamaLoginSettled, TmallAlimamaLoginInspectionError } from "../tools/tmall-alimama-login";
 import { tmallSafeOriginPath } from "../tools/tmall-saved-login";
+import type { TmallSliderOptions } from "../tools/tmall-slider-assist";
 
 const store = { storeKey: "tmall-yijiu", loginMode: "windows_dpapi_credentials" as const };
 const clean = { challengePresent: false, credentialRejected: false, temporarilyLocked: false, findings: [] };
@@ -410,3 +411,80 @@ test("Challenge-like wording on a page that proves the store identity does not s
     login: async () => { assert.fail("must not login"); },
   });
 });
+
+const vaultSubmitted = (key: string) => ({
+  ok: true as const, accountKey: key, label: "天猫-志高亿玖专卖店", status: "submitted" as const,
+  authentication: "macos_keychain_vault" as const, verificationMode: "caller_verified",
+  chromePort: 9402, chromePid: 12345, safeOriginPath: "https://one.alimama.com/index.html",
+});
+
+test("Mac vault: a slider after submission is solved once and identity is confirmed without a second vault call", async () => {
+  const f = fixture("https://login.taobao.com/member/login.jhtml");
+  let challenge = false, vaultCalls = 0;
+  const sliderCalls: Array<TmallSliderOptions | undefined> = [];
+  await ensureAlimamaLogin(f.page, macStore, f.identity, {
+    inspect: async () => ({ ...clean, challengePresent: challenge }),
+    wait: async () => {},
+    challengeSettleMs: 0,
+    waitForLoginSettled: async () => "settled",
+    macVaultLogin: async (key) => { vaultCalls += 1; challenge = true; return vaultSubmitted(key); },
+    solveSlider: async (_page, options) => {
+      sliderCalls.push(options);
+      challenge = false;
+      f.state.url = "https://one.alimama.com/index.html";
+      f.state.authenticated = true;
+      return { status: "solved", attempts: 1, detail: "ok" };
+    },
+  });
+  assert.equal(vaultCalls, 1);
+  assert.deepEqual(sliderCalls, [{ waitS: 1, maxAttempts: 2 }]);
+});
+
+test("Mac vault: a failed slider stops for a person and never submits credentials again", async () => {
+  const f = fixture("https://login.taobao.com/member/login.jhtml");
+  let challenge = false, vaultCalls = 0, sliderCalls = 0;
+  await assert.rejects(ensureAlimamaLogin(f.page, macStore, f.identity, {
+    inspect: async () => ({ ...clean, challengePresent: challenge }),
+    wait: async () => {},
+    challengeSettleMs: 0,
+    waitForLoginSettled: async () => "settled",
+    macVaultLogin: async (key) => { vaultCalls += 1; challenge = true; return vaultSubmitted(key); },
+    solveSlider: async () => { sliderCalls += 1; return { status: "failed", attempts: 2, detail: "no" }; },
+  }), /滑动验证且未通过/);
+  assert.deepEqual([vaultCalls, sliderCalls], [1, 1]);
+});
+
+test("Mac vault: a slider already showing is solved before the single credential submission", async () => {
+  const f = fixture("https://login.taobao.com/member/login.jhtml");
+  let challenge = true, vaultCalls = 0, sliderCalls = 0;
+  await ensureAlimamaLogin(f.page, macStore, f.identity, {
+    inspect: async () => ({ ...clean, challengePresent: challenge }),
+    wait: async () => {},
+    challengeSettleMs: 0,
+    waitForLoginSettled: async () => "settled",
+    macVaultLogin: async (key) => {
+      vaultCalls += 1;
+      challenge = false;
+      f.state.url = "https://one.alimama.com/index.html";
+      f.state.authenticated = true;
+      return vaultSubmitted(key);
+    },
+    solveSlider: async () => { sliderCalls += 1; challenge = false; return { status: "solved", attempts: 1, detail: "ok" }; },
+  });
+  assert.deepEqual([vaultCalls, sliderCalls], [1, 1]);
+});
+
+test("Mac vault: a slider that reports success but leaves the challenge visible is not dragged again", async () => {
+  const f = fixture("https://login.taobao.com/member/login.jhtml");
+  let sliderCalls = 0, vaultCalls = 0;
+  await assert.rejects(ensureAlimamaLogin(f.page, macStore, f.identity, {
+    inspect: async () => ({ ...clean, challengePresent: true }),
+    wait: async () => {},
+    challengeSettleMs: 0,
+    waitForLoginSettled: async () => "settled",
+    macVaultLogin: async () => { vaultCalls += 1; assert.fail("must not submit while challenge remains"); },
+    solveSlider: async () => { sliderCalls += 1; return { status: "solved", attempts: 1, detail: "ok" }; },
+  }), TmallAlimamaLoginInspectionError);
+  assert.deepEqual([vaultCalls, sliderCalls], [0, 1]);
+});
+

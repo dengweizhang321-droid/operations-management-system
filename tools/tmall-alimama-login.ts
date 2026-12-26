@@ -2,6 +2,7 @@ import type { Page } from "playwright-core";
 import { authenticateMacVaultSession } from "../lib/jackyun/mac-vault";
 import type { TmallStore } from "../lib/netshop/tmall-store-registry";
 import { autoLoginTmallWithWindowsDpapiCredential, inspectTmallLoginPageState, TmallAlimamaLoginInspectionError, trackTmallChallenge } from "./tmall-saved-login";
+import { trySolve as trySolveTmallSlider, type TmallSliderSolver } from "./tmall-slider-assist";
 
 // Inspection payload and its error live in the leaf module so the helper
 // pipeline can `instanceof` them without eagerly loading this file.
@@ -151,6 +152,8 @@ export async function ensureAlimamaLogin(
     challengeSettleMs?: number;
     openSignIn?: (page: Page) => Promise<void>;
     waitForLoginSettled?: typeof waitForAlimamaLoginSettled;
+    /** Tests inject a deterministic slider result; production uses the Playwright implementation. */
+    solveSlider?: TmallSliderSolver;
   } = {},
 ) {
   const deadline = Date.now() + (options.timeoutMs ?? 60_000);
@@ -162,6 +165,7 @@ export async function ensureAlimamaLogin(
   let loginSettleChecked = false;
   let signInOpened = false;
   let mismatchSince: number | null = null;
+  let sliderAttempted = false;
   const challengePersisted = trackTmallChallenge(options.challengeSettleMs);
   do {
     if (!trustedAlimamaLoginUrl(page.url())) throw new Error("waiting_login：阿里妈妈登录页面来源未经许可");
@@ -169,6 +173,21 @@ export async function ensureAlimamaLogin(
     // A challenge that has not settled yet never stops a page that already
     // proves the store identity, but it does block every credential step below.
     if (challengePersisted(state.challengePresent) || state.credentialRejected || state.temporarilyLocked) {
+      // Only the Mac vault login is in scope; Windows DPAPI keeps its fail-closed rule for every challenge.
+      if (store.loginMode === "macos_workflow_vault" && state.challengePresent && !state.credentialRejected && !state.temporarilyLocked && !sliderAttempted) {
+        sliderAttempted = true;
+        const slider = await (options.solveSlider ?? trySolveTmallSlider)(page, { waitS: 1, maxAttempts: 2 });
+        if (slider.status === "solved") {
+          // A solved slider starts a fresh settle window: a stale challenge must clear, and if it
+          // stays visible the next settled inspection still stops for a person.
+          challengePersisted.reset();
+          await pause();
+          continue;
+        }
+        if (slider.status === "failed") {
+          throw new Error("waiting_login：阿里妈妈登录出现天猫向右滑动验证且未通过，需要人工处理");
+        }
+      }
       // Attribution is attached to the same inspection that decided to stop.
       // The page is never re-read after the fact: it may already have changed.
       // Message text is unchanged so existing matchers keep working.

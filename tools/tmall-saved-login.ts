@@ -284,10 +284,13 @@ export const tmallChallengeSettleMs = 5_000;
 /** Feed it every inspection; true once the challenge has persisted. */
 export function trackTmallChallenge(settleMs = tmallChallengeSettleMs) {
   let since: number | null = null;
-  return (present: boolean) => {
+  const track = (present: boolean) => {
     since = present ? since ?? Date.now() : null;
     return since !== null && Date.now() - since >= settleMs;
   };
+  /** A solved slider starts a fresh settle window; a challenge still showing must persist again. */
+  track.reset = () => { since = null; };
+  return track;
 }
 
 /**

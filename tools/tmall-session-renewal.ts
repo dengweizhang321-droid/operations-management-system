@@ -4,8 +4,9 @@ import { authenticateMacVaultSession } from "../lib/jackyun/mac-vault";
 import { connectPlaywrightBrowser } from "../lib/jackyun/playwright-client";
 import { openOwnedJdPage } from "../lib/jd/owned-page";
 import type { TmallStore } from "../lib/netshop/tmall-store-registry";
-import { ensureTmallSellerSession, isTmallSellerBusinessUrl, launchStoreChrome, tmallAutomationProjectRoot, TMALL_SELLER_ON_SALE_URL } from "./tmall-product-master-export";
+import { ensureTmallSellerSession, isTmallSellerBusinessUrl, launchStoreChrome, tmallAutomationProjectRoot, TMALL_SELLER_ON_SALE_URL, waitForTmallSellerBusinessUrl } from "./tmall-product-master-export";
 import { describeTmallLoginRefusal, markTmallSessionRenewalTried, observeTmallSession, readTmallSessionDigest, readTmallSessionState, tmallSessionRenewalDue, tmallSessionRenewalWaiting } from "./tmall-session-state";
+import { runTmallVaultLoginWithSlider, type TmallSliderSolver } from "./tmall-slider-assist";
 
 /** Shows the sign-in form even while the current login is still valid. */
 export const tmallSellerLoginUrl = "https://loginmyseller.taobao.com/?from=&f=top&style=&sub=true&redirect_url=https%3A%2F%2Fmyseller.taobao.com%2Fhome.htm%2FQnworkbenchHome%2F";
@@ -45,6 +46,10 @@ export async function renewTmallSellerSession(store: TmallStore, options: {
   open?: (store: TmallStore) => Promise<{ context: BrowserContext; page: Page } | null>;
   formVisible?: (page: Page) => Promise<boolean>; signIn?: typeof authenticateMacVaultSession;
   confirm?: (page: Page, store: TmallStore) => Promise<unknown>; wait?: (milliseconds: number) => Promise<void>;
+  /** Tests inject a deterministic slider result; production uses the Playwright implementation. */
+  solveSlider?: TmallSliderSolver;
+  /** Bounded wait for Taobao's redirect after the slider passes. */
+  businessUrlWaitMs?: number;
 }): Promise<TmallSessionRenewalResult> {
   if (store.loginMode !== "macos_workflow_vault") return { status: "skipped" };
   const root = options.root ?? tmallAutomationProjectRoot, now = options.now ?? (() => new Date()), wait = options.wait ?? pause;
@@ -63,11 +68,22 @@ export async function renewTmallSellerSession(store: TmallStore, options: {
     // Recorded before the submit: a crash afterwards must not submit again tomorrow.
     await markTmallSessionRenewalTried(root, store.storeKey);
     if (!visible) return { status: "no_form" };
-    try {
-      await (options.signIn ?? authenticateMacVaultSession)(store.storeKey, { launchIfNeeded: false, waitSeconds: 20, afterSubmitWaitSeconds: 30 });
-    } catch (error) {
+    const attempt = await runTmallVaultLoginWithSlider(page, store.storeKey, {
+      vaultOptions: { launchIfNeeded: false, waitSeconds: 20, afterSubmitWaitSeconds: 30 },
+      signIn: options.signIn,
+      solveSlider: options.solveSlider,
+    });
+    if (attempt.status === "slider_failed") {
+      return { status: "needs_human", error: new Error("waiting_login：天猫向右滑动验证未通过，需要人工处理") };
+    }
+    if (attempt.status === "slider_solved") {
+      // The slider passed, but only a real seller page proves the login was renewed.
+      if (!await waitForTmallSellerBusinessUrl(page, options.businessUrlWaitMs ?? 15_000, wait)) {
+        return { status: "needs_human", error: new Error("waiting_login：天猫向右滑动验证已通过但登录尚未确认，需要人工处理") };
+      }
+    } else if (attempt.status === "vault_failed") {
       await wait(2_500); // Taobao's silent check can still pass by itself.
-      if (!isTmallSellerBusinessUrl(page.url())) return { status: "needs_human", error: await describeTmallLoginRefusal(root, store.storeKey, page, error, now()) };
+      if (!isTmallSellerBusinessUrl(page.url())) return { status: "needs_human", error: await describeTmallLoginRefusal(root, store.storeKey, page, attempt.error, now()) };
     }
     await page.goto(TMALL_SELLER_ON_SALE_URL, { waitUntil: "domcontentloaded", timeout: 60_000 });
     await (options.confirm ?? ensureTmallSellerSession)(page, store);

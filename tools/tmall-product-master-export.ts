@@ -27,6 +27,7 @@ import {
   hasExactTmallImportVerification,
   type TmallImportVerificationProof,
 } from "./tmall-import-verification";
+import { runTmallVaultLoginWithSlider } from "./tmall-slider-assist";
 
 export const TMALL_SELLER_ON_SALE_URL = "https://myseller.taobao.com/home.htm/SellManage/on_sale?current=1&pageSize=20";
 export const TMALL_MASTER_EXPORT_PROMPT = "导出全部商品";
@@ -49,7 +50,6 @@ const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "
 export const tmallAutomationProjectRoot = projectRoot;
 const artifactDirectory = path.join(projectRoot, "outputs", "tmall-product-master-export");
 const directMtopArtifactDirectory = path.join(projectRoot, "outputs", "tmall-direct-product-master-export");
-import { authenticateMacVaultSession } from "../lib/jackyun/mac-vault";
 const defaultChromeExecutable = process.platform === "darwin"
   ? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
   : "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe";
@@ -1722,6 +1722,21 @@ export function isTmallSellerBusinessUrl(url: string) {
   }
 }
 
+/** After a slider passes, Taobao redirects asynchronously; wait boundedly for the seller origin. */
+export async function waitForTmallSellerBusinessUrl(
+  page: Pick<Page, "url">,
+  timeoutMs = 15_000,
+  wait: (milliseconds: number) => Promise<void> = async (milliseconds) => {
+    await new Promise((resolve) => setTimeout(resolve, milliseconds));
+  },
+) {
+  const deadline = Date.now() + Math.max(0, timeoutMs);
+  while (!isTmallSellerBusinessUrl(page.url()) && Date.now() < deadline) {
+    await wait(Math.min(500, Math.max(0, deadline - Date.now())));
+  }
+  return isTmallSellerBusinessUrl(page.url());
+}
+
 export async function waitForTmallSellerSessionUrl(
   readUrl: () => string,
   wait: (milliseconds: number) => Promise<void> = async (milliseconds) => {
@@ -1814,17 +1829,23 @@ export async function ensureTmallSellerSession(page: Page, store: TmallStore) {
       && !initialText.includes("出售中");
   if (loginRequired) {
     if (store.loginMode === "macos_workflow_vault") {
-      try {
-        const vaultResult = await authenticateMacVaultSession(store.storeKey, {
-          launchIfNeeded: false,
-          waitSeconds: 20,
-          afterSubmitWaitSeconds: 30,
-        });
-        authentication = vaultResult.authentication === "existing_session" ? "existing_session" : "macos_workflow_vault";
-      } catch (vaultError) {
+      const attempt = await runTmallVaultLoginWithSlider(page, store.storeKey, {
+        vaultOptions: { launchIfNeeded: false, waitSeconds: 20, afterSubmitWaitSeconds: 30 },
+      });
+      if (attempt.status === "slider_failed") {
+        throw new Error(`waiting_login：${store.shopName} 天猫向右滑动验证未通过，需要人工处理`);
+      }
+      if (attempt.status === "slider_solved") {
+        authentication = "macos_workflow_vault";
+        if (!await waitForTmallSellerBusinessUrl(page, 15_000)) {
+          throw new Error(`waiting_login：${store.shopName} 天猫向右滑动验证已通过但登录尚未确认，需要人工处理`);
+        }
+      } else if (attempt.status === "vault_ok") {
+        authentication = attempt.vault.authentication === "existing_session" ? "existing_session" : "macos_workflow_vault";
+      } else {
         // Taobao's silent background risk-check iframe can take ~2s before auto-redirecting into myseller.
         await new Promise((resolve) => setTimeout(resolve, 2_500));
-        if (!isTmallSellerBusinessUrl(page.url())) throw await describeTmallLoginRefusal(tmallAutomationProjectRoot, store.storeKey, page, vaultError);
+        if (!isTmallSellerBusinessUrl(page.url())) throw await describeTmallLoginRefusal(tmallAutomationProjectRoot, store.storeKey, page, attempt.error);
         authentication = "macos_workflow_vault";
       }
       if (!/\/sellmanage\/on_sale/i.test(page.url())) {
