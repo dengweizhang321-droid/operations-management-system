@@ -112,6 +112,7 @@ import { tmallDailyAutoimportRoute, tmallDailyHelperRequestError, tmallDailyAuto
 import { jackyunDailyAutoimportRoute, jackyunDailyHelperRequestError, parseJackyunDailyAutoimportTaskHeaders, runJackyunDailyAutoimportTask, AttemptNotCurrent as JackyunDailyAttemptNotCurrent,
   type ReportAbandonEvent as JackyunDailyReportAbandonEvent, type ReportFinalEvent as JackyunDailyReportFinalEvent, type ReportSourceEvent as JackyunDailyReportSourceEvent } from "./autoimport/jackyun-daily-runner";
 import { startAutoimportScheduler } from "./autoimport/scheduler";
+import { createHelperRecovery } from "./autoimport/helper-recovery";
 import { notifyNeedsHuman, withNeedsHumanAlert } from "./autoimport/needs-human-alert";
 import { createTmallLoginAssistTick, requestTmallLoginAssist, requeueAutoimportTask, tmallSessionRenewalFailedCode, withTmallLoginAssist } from "./autoimport/tmall-login-assist";
 import { renewTmallSellerSession, tmallSellerLoginUrl } from "./tmall-session-renewal";
@@ -1388,10 +1389,12 @@ async function serveCommand(argv: string[]) {
     // mechanism and is still mutually exclusive with any concurrent n8n
     // execution.
     const log = (message: string) => { process.stderr.write(`${message}\n`); };
+    const signInStores = stores.filter(store => store.loginMode === "macos_workflow_vault");
     startAutoimportScheduler({ helperPort, runInternalTask: result.runInternalTask, log,
       tmallStoreKeys: stores.map(store => store.storeKey),
+      recovery: createHelperRecovery({ root: projectRoot, log, slots: result.slots, signInStoreKeys: signInStores.map(store => store.storeKey) }),
       ...(process.platform === "darwin" ? { loginAssist: createTmallLoginAssistTick({ root: projectRoot, log,
-        stores: stores.filter(store => store.loginMode === "macos_workflow_vault"),
+        stores: signInStores,
         openWindow: (store, signIn) => launchStoreChrome(store, true, signIn ? tmallSellerLoginUrl : undefined), taskRunning: result.isStoreRunning,
         requeue: logicalRunId => requeueAutoimportTask(process.env.OPERATIONS_SYSTEM_URL ?? "http://localhost:3000", logicalRunId) }) } : {}) });
     return result;

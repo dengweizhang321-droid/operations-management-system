@@ -17,6 +17,7 @@ import {
 } from "../lib/jd/browser-mode";
 import { withJdChromiumRunLock } from "../lib/jd/chromium-run-lock";
 import { openOwnedJdPage } from "../lib/jd/owned-page";
+import { withJdPageRequestTimeout } from "../lib/jd/page-limits";
 import {
   assertJdSelfOperatedDownloadUrl,
   assertSelfOperatedTaskManifest,
@@ -203,7 +204,8 @@ async function jdszFetchJson(
   sessionHeaders: Record<string, string>,
   request: { url: string; method?: "GET" | "POST"; body?: Record<string, unknown> },
 ): Promise<unknown> {
-  const response = await page.evaluate(
+  // A timeout on the report POST leaves the "submitting" manifest, which the next run checks against JD first.
+  const response = await withJdPageRequestTimeout("JD_SELF_OPERATED_EXPORT", page.evaluate(
     async (input: {
       url: string;
       method: "GET" | "POST";
@@ -238,7 +240,7 @@ async function jdszFetchJson(
       headers: sessionHeaders,
       bodyJson: request.body ? JSON.stringify(request.body) : null,
     },
-  );
+  ));
 
   if (
     response.status === 401

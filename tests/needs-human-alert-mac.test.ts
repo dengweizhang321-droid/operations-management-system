@@ -42,9 +42,18 @@ test("tables stay identical to the PS1 source they were ported from", async () =
   const ps1 = await readFile(new URL("../tools/n8n-manual-action-alert.ps1", import.meta.url), "utf8");
   const block = (name: string) => ps1.slice(ps1.indexOf(`$${name}=@{`), ps1.indexOf("\n  }", ps1.indexOf(`$${name}=@{`)));
   const pairs = (name: string) => Object.fromEntries([...block(name).matchAll(/'([^']+)'='([^']+)'/g)].map(match => [match[1], match[2]]));
-  assert.deepEqual(taskRules, pairs("taskRules"));
-  assert.deepEqual(taskReasons, pairs("taskReasons"));
-  assert.deepEqual(taskHints, Object.fromEntries([...block("taskHints").matchAll(/'([^']+)'=@\('([^']+)','([^']+)'\)/g)].map(match => [match[1], [match[2], match[3]]])));
+  // The stuck-helper alert exists only on the Mac.
+  const ported = (table: Record<string, unknown>, macOnly: string) => Object.fromEntries(Object.entries(table).filter(([key]) => key !== macOnly));
+  assert.deepEqual(ported(taskRules, "autoimport-helper"), pairs("taskRules"));
+  assert.deepEqual(ported(taskReasons, "AUTOIMPORT_HELPER_SLOT_STUCK"), pairs("taskReasons"));
+  assert.deepEqual(ported(taskHints, "helperStuck"), Object.fromEntries([...block("taskHints").matchAll(/'([^']+)'=@\('([^']+)','([^']+)'\)/g)].map(match => [match[1], [match[2], match[3]]])));
+});
+
+test("the stuck-helper alert names the program and what to do", () => {
+  const { message } = buildTaskQueueAlert(encode({ ...payload, ruleKey: "autoimport-helper", errorClass: "AUTOIMPORT_HELPER_SLOT_STUCK" }),
+    new Date("2026-12-12T03:00:00Z"));
+  assert.deepEqual(message.split("\n"), ["【运营自动化】需要人工处理", "流程：自动取数程序（京东、吉客云、入仓）", "上海时间：2026-12-12 11:00:00",
+    "原因：取数程序卡住，暂时没能自动恢复（仍会继续尝试），京东、吉客云和入仓任务已停下", "请你处理：让 AI 检查并重启自动取数程序（5791）", "下一步：恢复后，当天没跑的任务会自动接着跑"]);
 });
 
 test("sends once as the bot to the verified owner; a replay of the same attempt is suppressed", async () => withState(async stateRoot => {
