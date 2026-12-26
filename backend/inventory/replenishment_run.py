@@ -723,6 +723,19 @@ class Engine:
         _save(submission, status="cancelled", error="", detail=_with_notice(submission.detail, "cancelled", message))
         return True
 
+    def _sync(self, submission, plan_id: str) -> None:
+        try:
+            sync_replenishment_plan(plan_id, submission.confirmed_by, gateway=self.table.gateway)
+        except InventoryApiError as error:
+            plan = ReplenishmentPlanItem.objects.filter(id=plan_id).first()
+            if plan and plan.status != "confirmed":
+                raise InventoryApiError(
+                    f"{plan.product_code} 已经取消或完成，没有写进备货表。回复“重新出图”按剩下的计划重做",
+                    code="conflict", status=409) from error
+            raise InventoryApiError(
+                f"{plan.product_code if plan else plan_id} 没能写进备货表：{error}",
+                code=error.code, status=error.status) from error
+
     def _step(self, submission) -> str:
         approvals = approvals_of(submission.id)
         if (submission.group_status not in {"sent", "skipped", "uncertain"}
@@ -756,13 +769,7 @@ class Engine:
                 if item.plan_id in synced:
                     continue
                 submission.step = "sync"
-                try:
-                    sync_replenishment_plan(item.plan_id, submission.confirmed_by, gateway=self.table.gateway)
-                except InventoryApiError as error:
-                    plan = ReplenishmentPlanItem.objects.filter(id=item.plan_id).first()
-                    raise InventoryApiError(
-                        f"{plan.product_code if plan else item.plan_id} 没能写进备货表：{error}",
-                        code=error.code, status=error.status) from error
+                self._sync(submission, item.plan_id)
                 _save(submission, step="sync", detail={**submission.detail, "synced": [*synced, item.plan_id]})
                 return MORE
 
@@ -772,7 +779,7 @@ class Engine:
                 self._settle(approval, items[approval.id])
                 return MORE
             if len(items[approval.id]) > 1 and not approval.progress.get("noted"):
-                sync_replenishment_plan(approval.main_plan_id, submission.confirmed_by, gateway=self.table.gateway)
+                self._sync(submission, approval.main_plan_id)
                 self._progress(approval, noted=True)
                 return MORE
 
@@ -919,9 +926,13 @@ class Engine:
         try:
             self.table.mark(items[0].record_id, own[0] if approval.mode == "click" else LAUNCHING_MARK, previous=own)
         except InventoryApiError as error:
-            if error.status == 409:  # 那一格里是别人的字，没写
-                self._progress(approval, askedClick=False)
-            raise
+            if error.status != 409:
+                raise
+            self._progress(approval, askedClick=False)  # 那一格里是别人的字，没写
+            found = states[items[0].record_id][0]
+            raise InventoryApiError(
+                f"{number} 那一行的审批状态是“{found}”，不是这次写的，没有覆盖。"
+                "请在备货表把这一行的审批状态清空后回复“继续”", code="conflict", status=409) from error
         self._progress(approval, marked=True)
         return MORE
 
@@ -1492,6 +1503,8 @@ def rebuild(approval_id: int, actor_email: str, *, engine: Engine) -> None:
     if maybe_clicked(approval):
         raise InventoryApiError(question(main_no(approval)), code="conflict", status=409)
     pairs = list(zip(items, _plans_of(items)))
+    for item, plan in pairs:  # 重做到一半的那张还没读回表，行号记在计划上
+        item.record_id = item.record_id or plan.dingtalk_record_id
     kept = [item for item, plan in pairs if plan.status == "confirmed"]
     removed = [item for item, plan in pairs if plan.status != "confirmed"]
     if not kept:
