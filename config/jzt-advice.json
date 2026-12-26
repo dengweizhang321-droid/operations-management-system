@@ -10,6 +10,7 @@
     "activeSpend7dCents": 2000,
     "addMinOrders": 5,
     "addHeadroom": 1.2,
+    "minSpendDays": 7,
     "financeMonths": 3,
     "financeMaxAgeMonths": 3,
     "messageTop": 3

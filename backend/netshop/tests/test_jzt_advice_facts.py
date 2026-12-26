@@ -88,6 +88,19 @@ class JztAdviceFactsTests(TestCase):
         self.assertEqual(facts["recent"]["missingDays"][0], "2026-12-21")
         self.assertNotIn("2026-12-27", facts["recent"]["missingDays"])
 
+    def test_spend_days_count_days_of_the_window_not_rows_or_recent_days(self):
+        sku("100", "P1", "A")
+        sku("101", "P1", "B")
+        ad("a1", "2026-12-01", "100", 900)
+        ad("a2", "2026-12-01", "101", 900)      # 同一天两个规格算一天。
+        ad("a3", "2026-12-02", "101", 900)
+        ad("a4", "2026-12-03", "101", 0, 500, 1)  # 没花钱的一天不算。
+        ad("a5", "2026-12-27", "100", 900)      # 近 7 天不在汇总窗口里。
+
+        (product,) = self.read()["products"]
+
+        self.assertEqual(product["spendDays"], 2)
+
     def test_unassigned_and_unmapped_spend_is_never_a_product(self):
         sku("100", "P1", "A")
         sku("300", "", "C")

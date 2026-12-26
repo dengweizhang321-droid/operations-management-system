@@ -30,7 +30,7 @@ MESSAGE_LIMIT = 2500
 PEAKS = {"6·18": "6·18", "双11": "双 11", "双12": "双 12"}
 INTEGER_RULES = (
     "windowDays", "minSpendCents", "minSpendWithOrdersCents", "zeroOrderCostMultiple", "activeSpend7dCents",
-    "addMinOrders", "financeMonths", "financeMaxAgeMonths", "messageTop",
+    "addMinOrders", "financeMonths", "financeMaxAgeMonths", "messageTop", "minSpendDays",
 )
 TITLE = "【每周推广建议】"
 NO_CHANGE = "只是建议，系统不会改京准通"
@@ -208,6 +208,9 @@ def _stock_line(item: dict, label: str) -> str:
 
 
 
+
+
+
 SHORT_RISKS = frozenset({"no_stock", "urgent", "warning"})
 
 
@@ -261,17 +264,23 @@ def classify(product: dict, stock: str, average_cents: float | None, line: dict,
         average_cents is None or spend >= values["zeroOrderCostMultiple"] * average_cents)
     losing_money = (orders > 0 and spend >= values["minSpendWithOrdersCents"] and low is not None and roi < low)
     may_reduce = line["state"] != "losing"
+    # 推广没开几天时花费和成交还看不出好坏，不下减和加的结论。
+    settled = product["spendDays"] >= values["minSpendDays"]
     if not product["onSale"]:
         if active and may_reduce:
             return "reduce", "已下架，还在花钱"
         return ("unclear", "已下架，近 7 天几乎没花") if big and low is not None else None
     if active and stock == "hold":
         reason = "快断货，补货到之前先别加"
-        if losing_money:
+        if settled and losing_money:
             reason += f"；推广也在亏（ROI {roi}，保本要 {low}）"
-        elif zero and may_reduce:
+        elif settled and zero and may_reduce:
             reason += f"；这 30 天花了 {_yuan(spend)}，没有成交"
         return "stock_hold", reason
+    if not settled:
+        if big and (low is not None or (orders == 0 and may_reduce)):
+            return "unclear", f"数据不足，先不判断（30 天里只有 {product['spendDays']} 天花过钱）"
+        return None
     if active and zero and may_reduce:
         return "reduce", f"花了 {_yuan(spend)}，没有成交"
     if active and losing_money:

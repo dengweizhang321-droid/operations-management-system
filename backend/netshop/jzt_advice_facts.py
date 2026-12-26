@@ -1,7 +1,7 @@
 """每周推广建议要的京准通事实（只读，仅签名内部调用）。
 
 花费、成交、订单行按商品（SPU）合并：SKU 对 SPU 取最新京东商品主数据快照。汇总窗口是末日为
-归因成熟截止日的 30 天；近 7 天只用花费。日汇总沿用 ``jzt_maturity.mature_daily``。记在空、
+归因成熟截止日的 30 天，并数出其中有花费的天数；近 7 天只用花费。日汇总沿用 ``jzt_maturity.mature_daily``。记在空、
 ``0``、``-1`` 上的花费和主数据里对不上商品的 SKU 归入“没有分到商品”。
 """
 from __future__ import annotations
@@ -62,7 +62,7 @@ def _product(spu_id: str, siblings: list[dict]) -> dict:
         # 有一个在卖规格缺货品编码，就没法说整个商品有货。
         "codeMissing": any(not sibling["code"] for sibling in selling),
         "onSale": bool(on_sale),
-        "spendCents": 0, "gmvCents": 0, "orders": 0, "recentSpendCents": 0,
+        "spendCents": 0, "gmvCents": 0, "orders": 0, "recentSpendCents": 0, "spendDays": 0,
     }
 
 
@@ -70,13 +70,15 @@ def _summarize(window_rows: list[dict], recent_rows: list[dict], master: dict[st
     by_sku: dict[str, dict] = {}
     for rows, recent in ((window_rows, False), (recent_rows, True)):
         for row in rows:
-            item = by_sku.setdefault(row["skuId"].strip(), {"spend": 0, "gmv": 0, "orders": 0, "recent": 0})
+            item = by_sku.setdefault(row["skuId"].strip(), {"spend": 0, "gmv": 0, "orders": 0, "recent": 0, "days": set()})
             if recent:
                 item["recent"] += row["spendCents"]
             else:
                 item["spend"] += row["spendCents"]
                 item["gmv"] += row["amountRawCents"]
                 item["orders"] += row["ordersRaw"]
+                if row["spendCents"] > 0:
+                    item["days"].add(row["date"])
 
     siblings_of: dict[str, list[dict]] = {}
     for info in master.values():
@@ -87,6 +89,7 @@ def _summarize(window_rows: list[dict], recent_rows: list[dict], master: dict[st
                   "unmappedSkuCount": 0, "unmappedSpendCents": 0}
     products: dict[str, dict] = {}
     names: dict[str, tuple[int, str]] = {}
+    spend_days: dict[str, set[str]] = {}
     for sku_id, item in by_sku.items():
         info = None if sku_id in NO_PRODUCT_SKUS else master.get(sku_id)
         spu_id = info["spuId"] if info else ""
@@ -104,9 +107,11 @@ def _summarize(window_rows: list[dict], recent_rows: list[dict], master: dict[st
         product["gmvCents"] += item["gmv"]
         product["orders"] += item["orders"]
         product["recentSpendCents"] += item["recent"]
+        spend_days.setdefault(spu_id, set()).update(item["days"])
         # 名字取花费最多的那个规格。
         names[spu_id] = max(names.get(spu_id, (-1, "")), (item["spend"] + item["recent"], info["name"]))
     for spu_id, product in products.items():
+        product["spendDays"] = len(spend_days[spu_id])
         product["productName"] = names[spu_id][1] or next(
             (info["name"] for info in siblings_of[spu_id] if info["name"]), "")
     result = sorted(products.values(), key=lambda item: (-item["spendCents"], item["spuId"]))

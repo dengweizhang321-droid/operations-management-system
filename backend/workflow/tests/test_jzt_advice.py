@@ -37,10 +37,12 @@ def three(metrics, months=("2026-09", "2026-10", "2026-11")):
     return [(month, metrics) for month in months]
 
 
-def product(spu="P1", spend=100_000, gmv=0, orders=0, recent=5_000, on_sale=True, codes=("A",), name="切菜机"):
+def product(spu="P1", spend=100_000, gmv=0, orders=0, recent=5_000, on_sale=True, codes=("A",), name="切菜机",
+            days=30):
     return {
         "spuId": spu, "productName": name, "skuCount": 1, "merchantCodes": list(codes), "codeMissing": False,
         "onSale": on_sale, "spendCents": spend, "gmvCents": gmv, "orders": orders, "recentSpendCents": recent,
+        "spendDays": days,
     }
 
 
@@ -167,6 +169,22 @@ class ClassifyTests(SimpleTestCase):
         # 不算推广也在亏的店：减和加都不出。
         self.assertEqual(self.kind(product(spend=20_000), line=LOSING), None)
         self.assertEqual(self.kind(product(spend=20_000), "hold", line=LOSING), "stock_hold")
+
+    def test_a_product_with_few_spend_days_is_not_judged(self):
+        few = "数据不足，先不判断（30 天里只有 2 天花过钱）"
+        for item in (product(spend=24_000, days=2),                                  # 没成交。
+                     product(spend=32_000, gmv=38_400, orders=1, days=2),            # ROI 1.2。
+                     product(spend=24_000, gmv=319_200, orders=6, days=2)):          # ROI 13.3。
+            self.assertEqual(jzt_advice.classify(item, "normal", 4_000, LINE, VALUES), ("unclear", few))
+        self.assertEqual(self.kind(product(spend=32_000, gmv=38_400, orders=1, days=6)), "unclear")
+        self.assertEqual(self.kind(product(spend=32_000, gmv=38_400, orders=1, days=7)), "reduce")
+        self.assertEqual(self.kind(product(spend=20_000, gmv=237_600, orders=5, days=7)), "add")
+        # 快断货照样提醒先别加，但不顺带下“推广在亏”的结论。
+        self.assertEqual(jzt_advice.classify(product(spend=100_000, gmv=310_000, orders=9, days=2), "hold", 5_000,
+                                             LINE, VALUES), ("stock_hold", "快断货，补货到之前先别加"))
+        # 不够金额门槛的照旧不列；已下架还在花钱不看天数。
+        self.assertIsNone(self.kind(product(spend=19_999, days=2)))
+        self.assertEqual(self.kind(product(spend=1_000, on_sale=False, days=1)), "reduce")
 
     def test_without_a_high_line_nothing_is_added(self):
         line = {**LINE, "high": None}
