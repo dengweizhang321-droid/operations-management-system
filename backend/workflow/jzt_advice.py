@@ -19,14 +19,14 @@ from .shop_followup_config import FollowupConfigError, _read
 logger = logging.getLogger(__name__)
 
 CONFIG_NAME = "jzt-advice.json"
-PUSH_MODES = ("notice", "full", "off")
 # 网页代理最多等 60 秒，这里留几秒余量。
 TOTAL_SECONDS = 55
 INVENTORY_SECONDS = 20
 MAX_MISSING_DAYS = 3
 RECENT_DAYS = 7
 UNASSIGNED_NOTICE_SHARE = 0.2
-MESSAGE_LIMIT = 3500
+# 钉钉单条上限 3000 字（超了会被截断），还要给前面的巡检结果留位置。
+MESSAGE_LIMIT = 2500
 PEAKS = {"6·18": "6·18", "双11": "双 11", "双12": "双 12"}
 INTEGER_RULES = (
     "windowDays", "minSpendCents", "minSpendWithOrdersCents", "zeroOrderCostMultiple", "activeSpend7dCents",
@@ -35,7 +35,6 @@ INTEGER_RULES = (
 TITLE = "【每周推广建议】"
 NO_CHANGE = "只是建议，系统不会改京准通"
 WHERE = "“网店分析 → 推广分析”"
-FAILED_LINE = f"本周推广建议没算出来，可在{WHERE}重试"
 SEARCH_WORDS = "先看搜索词，把不相关的词否掉；一周后没好转再降预算。"
 
 
@@ -52,8 +51,6 @@ def load_config() -> dict:
         # 汇总窗口在网店接口里固定为 30 天，改这里不会生效，所以直接当写错。
         if values["windowDays"] != 30 or type(values["addHeadroom"]) not in (int, float) or values["addHeadroom"] < 1:
             raise ValueError("rules")
-        if type(config["pushEnabled"]) is not bool or config["pushMode"] not in PUSH_MODES:
-            raise ValueError("push")
         names = [shop["shopName"] for shop in config["shops"]]
         if not names or len(set(names)) != len(names) or any(
                 not isinstance(value, str) or not value.strip()
@@ -63,11 +60,6 @@ def load_config() -> dict:
         logger.warning("jzt advice config invalid", exc_info=True)
         raise AdviceConfigError("配置文件 jzt-advice.json 写错了") from error
     return config
-
-
-def push_mode(config: dict) -> str:
-    """群消息里接什么；``pushEnabled`` 是总开关，用户同意发之前保持关闭。"""
-    return config["pushMode"] if config["pushEnabled"] else "off"
 
 
 def can_view(principal) -> bool:
@@ -442,13 +434,6 @@ def message(reports: list[dict], peak: str, top: int) -> str:
         if len(text) <= MESSAGE_LIMIT:
             break
     return text
-
-
-def notice_text(config: dict) -> str:
-    """群消息默认只提醒：不算建议，不带数字、条数和商品名。"""
-    names = "、".join(shop["shopName"] for shop in config["shops"])
-    return (f"{TITLE}\n{names}的本周推广建议可以看了。\n"
-            f"在{WHERE}里点“查看本周建议”。\n{NO_CHANGE}。")
 
 
 # ---- 取数 ----

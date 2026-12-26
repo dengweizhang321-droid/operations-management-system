@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import re
 import urllib.error
 from datetime import date
 from types import SimpleNamespace
@@ -268,16 +267,8 @@ class MessageTests(SimpleTestCase):
                          "这 30 天含双 11，ROI 会比平时高。")
         self.assertEqual(jzt_advice.peak_note({"start": "2026-07-01", "end": "2026-07-30"}), "")
 
-    def test_the_notice_carries_no_figures_and_push_is_off_until_enabled(self):
-        text = jzt_advice.notice_text(CONFIG)
-        self.assertIsNone(re.search(r"\d|ROI|保本", text), text)
-        self.assertIn(f"{CUT}、{EQUIPMENT}的本周推广建议可以看了。", text)
-        self.assertEqual(jzt_advice.push_mode(CONFIG), "off")
-        self.assertEqual(CONFIG["pushMode"], "notice")
-        self.assertEqual(jzt_advice.push_mode({**CONFIG, "pushEnabled": True}), "notice")
-
     def test_a_wrong_config_is_refused(self):
-        for change in ({"pushMode": "all"}, {"pushEnabled": "no"}, {"shops": []},
+        for change in ({"shops": []},
                        {"rules": {**VALUES, "windowDays": 14}}, {"rules": {**VALUES, "addMinOrders": "5"}}):
             with patch("workflow.jzt_advice._read", return_value={**CONFIG, **change}):
                 with self.assertRaises(jzt_advice.AdviceConfigError, msg=change):

@@ -6,7 +6,7 @@ import base64
 import hashlib
 import io
 import json
-from datetime import datetime, timedelta, timezone as dt_timezone
+from datetime import date, datetime, timedelta, timezone as dt_timezone
 from pathlib import Path
 from unittest.mock import Mock, patch
 from zoneinfo import ZoneInfo
@@ -23,6 +23,7 @@ from market import views as market_views
 from netshop import views as netshop_views
 from netshop.models import JztAutopilotConfig, NetshopExclusion
 from workflow import autoimport_views as workflow_autoimport_views
+from workflow import jzt_advice_views
 
 from . import (
     action_drafts,
@@ -30,6 +31,7 @@ from . import (
     dingtalk_schedules as schedules,
     dingtalk_settings,
     dingtalk_transport as platform,
+    jzt_advice_push,
     models as m,
     pi_full_auto,
     pi_service,
@@ -1428,3 +1430,62 @@ class Stage23DeterministicSchedulesTests(TestCase):
         self.assertIn("网店写入服务连接超时", json.loads(run_err.facts_json).get("exclusionScanWarning", ""))
         self.assertIn("网店异常订单自动扫描告警", sender.call_args.args[1])
         self.assertIn("网店写入服务连接超时", sender.call_args.args[1])
+
+    def test_weekly_promotion_advice_is_appended_only_on_mondays_and_only_when_enabled(self):
+        monday, tuesday = date(2026, 12, 28), date(2026, 12, 29)
+        config = json.loads(jzt_advice_push.CONFIG_PATH.read_text(encoding="utf-8"))
+        # 仓库里的配置默认关闭，文案按“只提醒”备好。
+        self.assertEqual((config["pushEnabled"], config["pushMode"]), (False, "notice"))
+        self.assertEqual(jzt_advice_push.monday_section(self.l1_admin, monday), "")
+        names = [shop["shopName"] for shop in config["shops"]]
+        routes = {("GET", "/api/workflow/jzt-advice"): jzt_advice_views.advice}
+
+        def pushing(mode):
+            return patch("ai_assistant.jzt_advice_push.load_push", return_value=(mode, names))
+
+        with patch("workflow.jzt_advice.advise", return_value={"text": "【每周推广建议】全文"}) as advise, \
+                patch("workflow.jzt_advice_views.revision_value", return_value="1:abcdef123456"), \
+                patch("ai_assistant.system_actions.urllib.request.urlopen",
+                      side_effect=_route_map(self.rf, routes)) as opened:
+            with pushing("notice"):
+                notice = jzt_advice_push.monday_section(self.l1_admin, monday)
+                self.assertIn(f"{'、'.join(names)}的本周推广建议可以看了。", notice)
+                self.assertNotRegex(notice, r"\d|ROI|保本")
+                self.assertEqual(jzt_advice_push.monday_section(self.l1_admin, tuesday), "")
+            opened.assert_not_called()
+            with pushing("full"):
+                self.assertEqual(jzt_advice_push.monday_section(self.l1_admin, tuesday), "")
+                self.assertEqual(jzt_advice_push.monday_section(self.l1_admin, monday), "【每周推广建议】全文")
+                self.assertEqual(advise.call_args.args[1], monday)
+                advise.side_effect = TimeoutError("timeout")
+                self.assertEqual(jzt_advice_push.monday_section(self.l1_admin, monday), jzt_advice_push.FAILED_LINE)
+
+    def test_the_push_switch_stays_closed_for_anything_but_an_explicit_yes(self):
+        config = json.loads(jzt_advice_push.CONFIG_PATH.read_text(encoding="utf-8"))
+        for change, mode in (({"pushEnabled": True}, "notice"), ({"pushEnabled": True, "pushMode": "full"}, "full"),
+                             ({"pushEnabled": "true"}, "off"), ({"pushEnabled": True, "pushMode": "off"}, "off"),
+                             ({"pushEnabled": True, "pushMode": "all"}, "off"), ({"pushEnabled": True, "shops": []}, "off")):
+            with patch("pathlib.Path.read_text", return_value=json.dumps({**config, **change})):
+                self.assertEqual(jzt_advice_push.load_push()[0], mode, change)
+        with patch("pathlib.Path.read_text", return_value="{"):
+            self.assertEqual(jzt_advice_push.load_push(), ("off", []))
+
+    def test_patrol_message_keeps_its_content_and_takes_the_advice_after_it(self):
+        reader = lambda: dingtalk_settings.effective(self.config)
+        sender = Mock(side_effect=_accepted_delivery)
+        routes = {("POST", "/api/netshop/jzt/patrol"): netshop_views.jzt_patrol}
+        run = {"shopName": "志高商用设备旗舰店", "dryRun": True, "status": "shadow_logged",
+               "matureRoi": {"maturedRoi": 2.45}, "fuse": {"fused": False}, "blockedProtectedTerms": []}
+        for minute, runs, advice in ((30, [run], ""), (31, [run], "建议段落"), (32, [], "建议段落")):
+            _, queued = self._create_and_queue("jzt_daily_patrol", hour=10, minute=minute)
+            sender.reset_mock()
+            result = {"ok": True, "patrolDate": "2026-12-28", "runCount": len(runs), "runs": runs}
+            with patch("netshop.jzt_autopilot.run_daily_patrol", return_value=result), \
+                    patch("ai_assistant.jzt_advice_push.monday_section", return_value=advice), \
+                    patch("ai_assistant.system_actions.urllib.request.urlopen",
+                          side_effect=_route_map(self.rf, routes)):
+                schedules.step(reader, sender)
+            self.assertEqual(m.AiDingTalkScheduleRun.objects.get(pk=queued["id"]).status, "sent")
+            text = sender.call_args.args[1]
+            self.assertEqual("京准通每日巡检" in text, bool(runs), text)
+            self.assertEqual(text.endswith("\n\n建议段落") if runs else text == "建议段落", bool(advice), text)

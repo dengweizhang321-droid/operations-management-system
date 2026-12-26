@@ -649,6 +649,20 @@ def fetch_replenishment_summary(payload: dict[str, Any], principal) -> dict[str,
     )
 
 
+def read_jzt_advice(principal, as_of: str) -> dict[str, Any]:
+    """每周推广建议。只给定时任务用，不登记成 AI 工具（里面带保本线）。"""
+    require_unscoped_operator_or_admin(principal, "读取每周推广建议")
+    return _signed_get_json(
+        _workflow_reader_base(),
+        "/api/workflow/jzt-advice",
+        urlencode({"asOf": as_of}),
+        principal,
+        timeout=60,
+        error_code="jzt_advice_read_failed",
+        service_label="工作流读取服务",
+    )
+
+
 def run_jzt_patrol(payload: dict[str, Any], principal) -> dict[str, Any]:
     require_unscoped_operator_or_admin(principal, "执行京准通巡检")
     body = {k: v for k, v in (payload or {}).items() if k in {"shopName", "asOf", "dryRun"}}
