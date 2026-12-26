@@ -188,14 +188,45 @@ def _stock_line(item: dict, label: str) -> str:
     return f"{label}可用 {available} 台{cover}"
 
 
+
+
+
+
+
+
+
+
+
+SHORT_RISKS = frozenset({"no_stock", "urgent", "warning"})
+
+
+def _shortage(item: dict) -> str:
+    """``hold|unknown|normal``，只用来决定能不能加推广。
+
+    第三步的结论是为了不重复提醒补货；这里更保守：仓库空了、仓库页判紧急或预警的都先别加，
+    人工标“库存健康”盖不过。
+    """
+    available = item.get("availableQuantity")
+    if available is not None and available <= 0:
+        return "hold"
+    if SHORT_RISKS & {item.get("autoRisk"), item.get("riskOverride")}:
+        return "hold"
+    if item.get("riskOverride") == "healthy":
+        item = {**item, "riskOverride": None}
+    verdict = followup_rules.stock_verdict(item)
+    if verdict in ("no_stock", "urgent", "planned"):
+        return "hold"
+    return "unknown" if verdict == "unknown" else "normal"
+
+
 def stock_of(product: dict, stock: dict) -> tuple[str, str]:
     """``(hold|normal|unknown|unread, 显示文字)``；判不了的绝不当正常。"""
     if not stock["usable"]:
         return "unread", "没读到"
     codes = product["merchantCodes"]
     watched = [stock["items"].get(code) for code in codes]
-    verdicts = [followup_rules.stock_verdict(item) if item else "unknown" for item in watched]
-    out = [item for item, verdict in zip(watched, verdicts) if verdict in ("no_stock", "urgent", "planned")]
+    verdicts = [_shortage(item) if item else "unknown" for item in watched]
+    out = [item for item, verdict in zip(watched, verdicts) if verdict == "hold"]
     if out:
         several = len(codes) > 1
         lines = [_stock_line(item, followup_rules.short_name(item.get("productName") or item["productCode"], 12) + " "

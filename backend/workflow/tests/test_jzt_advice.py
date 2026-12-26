@@ -184,6 +184,20 @@ class StockTests(SimpleTestCase):
         self.assertEqual(self.of(("P",), view)[0], "hold")
         self.assertEqual(self.of(("U", "Z", "P"), view)[1][-8:], " 等 3 个规格")
 
+    def test_a_warning_or_an_empty_shelf_is_never_stocked_enough(self):
+        view = stock(stock_item("W", available=8, risk="warning", turnover=12),
+                     stock_item("H", available=0, risk="no_stock", turnover=0, riskOverride="healthy"),
+                     stock_item("U", available=3, risk="urgent", turnover=1, riskOverride="healthy"),
+                     stock_item("M", available=50, riskOverride="warning"),
+                     stock_item("E", available=None, riskOverride="healthy"),
+                     stock_item("OK", available=80, riskOverride="healthy"))
+        for code in ("W", "H", "U", "M"):
+            self.assertEqual(self.of((code,), view)[0], "hold", code)
+        self.assertEqual(self.of(("W",), view)[1], "可用 8 台，够卖 12 天")
+        self.assertEqual(self.of(("H",), view)[1], "没货了（可用 0）")
+        self.assertEqual(self.of(("E",), view)[0], "unknown")
+        self.assertEqual(self.of(("OK",), view), ("normal", "正常"))
+
     def test_old_or_missing_inventory_is_unread(self):
         self.assertFalse(stock(stock_item("A"), day="2026-12-26")["usable"])
         self.assertTrue(stock(stock_item("A"), day="2026-12-27")["usable"])
