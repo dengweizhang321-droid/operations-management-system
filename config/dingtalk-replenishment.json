@@ -28,5 +28,16 @@
     "warehouse": { "id": "Ai998Ib", "name": "入库仓库", "type": "singleSelect" },
     "department": { "id": "eIi7pMz", "name": "部门", "type": "department" },
     "requiresInspection": { "id": "PTUCVgS", "name": "是否验货", "type": "singleSelect" }
+  },
+  "approval": {
+    "enabled": false,
+    "systemLaunch": false,
+    "workflowId": "G-FLOW-1039BC3A7DD3212C7D5D000Z",
+    "fields": {
+      "recordNo": { "id": "lC9pI5f", "name": "备货编号", "type": "autoNumber" },
+      "approvalStatus": { "id": "djVrd93", "name": "备货审批状态", "type": "text" },
+      "approvalUrl": { "id": "NQQwPJx", "name": "查看审批单", "type": "url" },
+      "attachments": { "id": "dhF1JtD", "name": "批量附图", "type": "attachment" }
+    }
   }
 }

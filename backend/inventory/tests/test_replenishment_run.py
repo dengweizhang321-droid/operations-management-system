@@ -495,6 +495,18 @@ class SystemLaunchTests(RunCase):
         self.assertEqual(len(self.flow_calls()), 1)
 
 
+class SchemaTests(RunCase):
+    def test_a_changed_column_stops_before_anything_is_written(self):
+        submission = self.submit(self.plans("P1", "P2"))
+        self.table = table_module.ApprovalTable(self.gateway, {**APPROVAL_CONFIG, "fields": {
+            **APPROVAL_CONFIG["fields"],
+            "attachments": {"id": "gone", "name": "批量附图", "type": "attachment"}}}, put=self.fake.put)
+        submission = self.drive(submission)
+        self.assertEqual(submission.status, "stopped")
+        self.assertIn("批量附图", submission.error)
+        self.assertEqual(self.fake.writes(), [])
+
+
 class TickTests(RunCase):
     """定时进程敲一下走一段；开关关着什么都不做；结果各通知一次。"""
 

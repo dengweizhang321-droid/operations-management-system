@@ -20,6 +20,7 @@ from .models import ReplenishmentPlanItem
 
 APPROVAL_FIELDS = ("recordNo", "approvalStatus", "approvalUrl", "attachments")
 UPLOAD_TIMEOUT_SECONDS = 60
+RECORD_NO_RE = re.compile(r"备货\d+")
 logger = logging.getLogger(__name__)
 
 
@@ -196,9 +197,11 @@ class ApprovalTable:
             except InventoryApiError as error:
                 raise RowChanged(f"{plan.product_code}：{error}", code="conflict", status=409) from error
             read = lambda key: cells.get(fields[key]["id"])
-            number = self._text("recordNo", cells.get(self._id("recordNo")))
-            if not re.search(r"\d+$", number):
-                raise _unavailable(f"{plan.product_code} 在备货表里读不到备货编号")
+            number = cells.get(self._id("recordNo"))
+            # 自动编号读回来的写法本机文档没有说明，只认设计里的这一种，别的停下，不猜。
+            if not isinstance(number, str) or not RECORD_NO_RE.fullmatch(number.strip()):
+                raise _unavailable(f"{plan.product_code} 在备货表里读不到备货编号（读到的写法认不出）")
+            number = number.strip()
             brand = read("brand")
             rows.append({
                 "planId": plan.id, "recordId": plan.dingtalk_record_id, "no": number,

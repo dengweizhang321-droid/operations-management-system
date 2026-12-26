@@ -67,6 +67,23 @@ class ReadRowsTests(TableCase):
         with self.assertRaisesMessage(InventoryApiError, "读不到"):
             self.table.read_rows([plan])
 
+    def test_the_shipped_config_names_the_real_columns_and_stays_switched_off(self):
+        config = table_module.approval_config()
+        self.assertEqual(config.workflow_id, "G-FLOW-1039BC3A7DD3212C7D5D000Z")
+        self.assertEqual(
+            {key: (field["id"], field["type"]) for key, field in config.fields.items()},
+            {"recordNo": ("lC9pI5f", "autoNumber"), "approvalStatus": ("djVrd93", "text"),
+             "approvalUrl": ("NQQwPJx", "url"), "attachments": ("dhF1JtD", "attachment")})
+        self.assertEqual(table_module.switches(), {"enabled": False, "systemLaunch": False})
+
+    def test_a_number_written_any_other_way_stops(self):
+        plan = self.synced()
+        for value in ("3021", "BH-3021", 3021, {"number": 3021}):
+            with self.subTest(value=value):
+                self.fake.records[plan.dingtalk_record_id]["fldNo"] = value
+                with self.assertRaisesMessage(InventoryApiError, "备货编号"):
+                    self.table.read_rows([plan])
+
     def test_unconfigured_or_changed_columns_are_refused(self):
         with self.assertRaisesMessage(InventoryApiError, "还没有配置"):
             table_module.approval_config({"version": 1})

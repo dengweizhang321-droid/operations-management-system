@@ -375,6 +375,13 @@ class Engine:
         self.renderer = renderer
         self.now = now
         self.owner = uuid.uuid4().hex
+        self._verified = False
+
+    def _schema(self) -> None:
+        """读写备货表之前核对这几列的 ID、名称、类型，对不上就停。一个执行器核对一次。"""
+        if not self._verified:
+            self.table.verify_schema()
+            self._verified = True
 
     @property
     def table(self) -> ApprovalTable:
@@ -432,6 +439,9 @@ class Engine:
     def _step(self, submission) -> str:
         approvals = approvals_of(submission.id)
         items = {approval.id: items_of(approval) for approval in approvals}
+
+        if not all(approval.status in {"waiting_click", "launching"} for approval in approvals):
+            self._schema()
 
         # 1. 全部行写进备货表；有一行不成就全部停。
         synced = list(submission.detail.get("synced", []))
