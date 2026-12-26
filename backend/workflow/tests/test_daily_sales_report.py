@@ -655,9 +655,9 @@ class DailySalesReportTests(TestCase):
             if ds == "rows_netshop_import_batches":
                 return FakeResp({"rows": [{"id": "nb-1", "status": "completed"}], "hasMore": False})
             if ds == "rows_netshop_promotion_shop_daily":
-                return FakeResp({"rows": [{"id": 1, "shop_name": "志高商用设备旗舰店", "business_date": "2026-12-01", "spend_cents": 15_000, "net_transaction_amount_cents": 90_000}], "hasMore": False})
+                return FakeResp({"rows": [{"id": 1, "platform": "京东", "shop_name": "志高商用设备旗舰店", "business_date": "2026-12-01", "spend_cents": 15_000, "net_transaction_amount_cents": 90_000}], "hasMore": False})
             if ds == "rows_netshop_rows":
-                return FakeResp({"rows": [{"last_import_batch_id": "nb-1", "shop_name": "志高商用设备旗舰店", "source": "jd_shop_overview", "dataset": "trade_overview", "business_date": "2026-12-01", "visitors": 100, "transaction_customers": 5}], "hasMore": False})
+                return FakeResp({"rows": [{"last_import_batch_id": "nb-1", "platform": "京东", "shop_name": "志高商用设备旗舰店", "source": "jd_shop_overview", "dataset": "trade_overview", "business_date": "2026-12-01", "visitors": 100, "transaction_customers": 5}], "hasMore": False})
             raise AssertionError(f"Unexpected HTTP call: {method} {url} {body}")
 
         with (
@@ -705,6 +705,106 @@ class DailySalesReportTests(TestCase):
         ):
             with self.assertRaises(RuntimeError):
                 dsr._fetch_sales_report_consumer_http(self.day1, self.day1)
+
+    def _add_jd_equipment_netshop_data(self) -> None:
+        _add_netshop_product_day(
+            batch_id="ns-jd-ov",
+            source="jd_shop_overview",
+            dataset="trade_overview",
+            platform="京东",
+            shop="志高商用设备旗舰店",
+            bdate=self.day1,
+            visitors=100,
+            buyers=5,
+        )
+        NetshopPromotionShopDaily.objects.create(
+            platform="京东",
+            shop_name="志高商用设备旗舰店",
+            business_date=self.day1.isoformat(),
+            source="jd_promotion",
+            spend_cents=10_000,
+            net_transaction_amount_cents=100_000,
+            source_batch_id="promo-jd-alias",
+            rebuilt_at="2026-12-02 10:00:00",
+        )
+
+    def _assert_no_netshop_data(self, shop: dict) -> None:
+        self.assertEqual((shop["ad_day"], shop["ad_mtd"], shop["flags"]["ad_source"]), (0.0, 0.0, "none"))
+        self.assertIsNone(shop["visitors"])
+        self.assertEqual(shop["missing_days"], 1)
+
+    def test_bracketed_jd_store_keeps_its_data_from_same_name_pdd_store(self) -> None:
+        erp_jd = "志高商用设备旗舰店（亿用）"
+        _add_sale(key="pdd", bdate=self.day1, platform="拼多多", shop="志高商用设备旗舰店")
+        _add_sale(key="jd", bdate=self.day1, platform="京东", shop=erp_jd)
+        self._add_jd_equipment_netshop_data()
+
+        shops = {s["shop"]: s for s in dsr.build(self.day1)["shops"]}
+        self.assertEqual((shops[erp_jd]["ad_day"], shops[erp_jd]["visitors"]), (100.0, 100))
+        self._assert_no_netshop_data(shops["志高商用设备旗舰店"])
+
+        # The canonical name stays reserved for the JD store in a month where it sold nothing.
+        SalesOrderLine.objects.filter(source_line_key="jd").delete()
+        shops = {s["shop"]: s for s in dsr.build(self.day1)["shops"]}
+        self.assertNotIn(erp_jd, shops)
+        self._assert_no_netshop_data(shops["志高商用设备旗舰店"])
+
+    def test_split_role_matches_stores_by_platform_and_name(self) -> None:
+        erp_jd = "志高商用设备旗舰店（亿用）"
+        shop_platforms = [(erp_jd, "京东"), ("志高商用设备旗舰店", "拼多多")]
+        netshop = {"platform": "京东", "shop_name": "志高商用设备旗舰店", "business_date": "2026-12-01"}
+        promotion_rows: list[dict] = [{**netshop, "spend_cents": 15_000, "net_transaction_amount_cents": 90_000}]
+        overview = {
+            **netshop, "last_import_batch_id": "nb-1", "source": "jd_shop_overview",
+            "dataset": "trade_overview", "visitors": 100, "transaction_customers": 5,
+        }
+        raw_promotion = {
+            **netshop, "last_import_batch_id": "nb-1", "source": "jd_promotion",
+            "dataset": "ad", "spend_cents": 7_000, "net_transaction_amount_cents": 20_000,
+        }
+
+        def fake_query(_base, dataset_id, *, columns, filters, max_pages=2000):
+            if dataset_id == "rows_netshop_import_batches":
+                return [{"id": "nb-1", "status": "completed"}]
+            if dataset_id == "rows_netshop_promotion_shop_daily":
+                rows = promotion_rows
+            else:
+                rows = [raw_promotion] if "spend_cents" in columns else [overview]
+            return [{key: row.get(key) for key in columns} for row in rows]
+
+        with (
+            patch.object(dsr, "_netshop_reader_base", return_value="http://127.0.0.1:8021"),
+            patch.object(dsr, "_query_dataset_records_all", side_effect=fake_query),
+        ):
+            ads = dsr._load_promotion_metrics_http(shop_platforms, self.day1, self.day1)
+            visitors = dsr._load_visitor_conversion_http(shop_platforms, self.day1, self.day1)
+            promotion_rows.clear()
+            raw_ads = dsr._load_promotion_metrics_http(shop_platforms, self.day1, self.day1)
+
+        self.assertEqual((ads[erp_jd]["day_spend_cents"], raw_ads[erp_jd]["day_spend_cents"]), (15_000, 7_000))
+        self.assertEqual(visitors[erp_jd]["visitors"], 100)
+        for result in (ads, raw_ads):
+            self.assertFalse(result["志高商用设备旗舰店"]["has_source"])
+        self.assertIsNone(visitors["志高商用设备旗舰店"]["visitors"])
+
+    def test_unbracketed_jd_and_unprefixed_tmall_stores_still_match(self) -> None:
+        kitchen, tmall = "志高商用厨电旗舰店", "志高亿玖专卖店"
+        _add_sale(key="jd", bdate=self.day1, platform="京东", shop=kitchen)
+        _add_sale(key="tm", bdate=self.day1, platform="天猫", shop=tmall)
+        for platform, shop, spend in (("京东", kitchen, 10_000), ("天猫", f"天猫-{tmall}", 20_000)):
+            NetshopPromotionShopDaily.objects.create(
+                platform=platform,
+                shop_name=shop,
+                business_date=self.day1.isoformat(),
+                source="promo",
+                spend_cents=spend,
+                net_transaction_amount_cents=spend,
+                source_batch_id=f"promo-{spend}",
+                rebuilt_at="2026-12-02 10:00:00",
+            )
+
+        shops = {s["shop"]: s for s in dsr.build(self.day1)["shops"]}
+        self.assertEqual((shops[kitchen]["ad_day"], shops[tmall]["ad_day"]), (100.0, 200.0))
 
     def test_render_html_compacts_long_tail_categories_within_safe_png_height(self) -> None:
         # 25 shops x 30 categories = 750+ rows would exceed 16384px without folding
