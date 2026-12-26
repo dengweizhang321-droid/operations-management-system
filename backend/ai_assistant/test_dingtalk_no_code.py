@@ -88,3 +88,54 @@ class NoCodeDraftTests(QuickConfirmCase):
                 "sourceChannel": "dingtalk"}, self.a)["item"]
         schedules._withhold_answer_codes({"draftIds": [item["id"]]})
         self.assertEqual(self.codes(), [""])
+
+
+class LongReplyTests(QuickConfirmCase):
+    """Only the model's text gives way when a reply is too long; every draft stays answerable."""
+
+    def body(self, size):
+        return "经营结论\n\n" + "\n\n".join(["这是一段很长的分析正文。" * 8] * (size // 96))
+
+    def assert_fits(self, reply):
+        self.assertLessEqual(len(reply), 3000)
+        self.assertEqual(reply.count("<font"), reply.count("</font>"))
+
+    def test_a_long_answer_keeps_the_code_of_a_todo(self):
+        self.model_reply = self.body(4200)
+        reply = self.order(TODO)
+        self.assert_fits(reply)
+        self.assertIn("正文已缩短", reply)
+        self.assertIn(f"确认 {self.codes()[0]}", reply)
+        self.assertIn("跟进到货", reply)
+
+    def test_a_todo_keeps_its_code_next_to_a_long_mail(self):
+        self.model_reply = self.body(2500)
+        mail = ("dingtalk_mail_draft", {"to": "boss@example.invalid", "subject": "周报", "content": "正" * 1800})
+        reply = self.order(TODO, mail)
+        self.assert_fits(reply)
+        for code in self.codes():
+            self.assertIn(f"确认 {code}", reply)
+
+    def test_pending_drafts_too_long_to_show_get_no_code(self):
+        def answer(body, principal, request_id, *, dingtalk_session, **_):
+            for index in range(3):
+                schedules._create_schedule_draft(
+                    action_kind="netshop_exclusion_draft", title=f"剔除草稿{index}" + "长" * 190,
+                    summary="明细", payload={"exclusions": [{**EXCLUSIONS[index]}]}, principal=principal)
+            for index in range(3):
+                action_drafts.create_draft({
+                    "actionKind": "dingtalk_todo_draft", "title": f"长待办{index}" + "长" * 190,
+                    "payload": {"title": "t"}, "sourceChannel": "dingtalk"}, principal)
+            return {"reply": self.body(2500)}
+        self.answer = answer
+        reply = self.order()
+        self.assert_fits(reply)
+        for row in AiConfirmedActionDraft.objects.all():
+            if row.confirm_code:
+                self.assertIn(f"确认 {row.confirm_code}", reply)
+        self.assertIn("网页", reply)
+
+    def test_a_link_in_a_draft_title_is_not_sent(self):
+        reply = self.order(("dingtalk_todo_draft", {"title": "看 [这里](http://example.invalid/x) <b>"}))
+        self.assertNotIn("http://", reply)
+        self.assertNotIn("<b>", reply)

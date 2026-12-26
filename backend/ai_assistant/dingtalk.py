@@ -518,8 +518,13 @@ def _business_drafts_footer(principal, session, since_dt, draft_ids=None) -> str
     return text_out
 
 
-def _pending_drafts_footer(owner_email: str, since_dt, draft_ids=None) -> str:
-    """The other drafts this DingTalk answer created; web drafts belong to the web page."""
+def _pending_drafts_footer(owner_email: str, since_dt, draft_ids=None, room: int | None = None) -> str:
+    """The other drafts this DingTalk answer created; web drafts belong to the web page.
+
+    Laid out as it is sent and appended after the model's text is formatted, so
+    that shortening the text never loses a code. A draft that does not fit in
+    ``room`` is named without one.
+    """
     from .action_cards import CARD_KINDS
     from .business_actions import BUSINESS_KINDS
     from .project_models import AiConfirmedActionDraft
@@ -535,18 +540,46 @@ def _pending_drafts_footer(owner_email: str, since_dt, draft_ids=None) -> str:
     hidden, drafts = max(0, len(drafts) - 5), drafts[:5]
     if not drafts:
         return ""
-    lines = ["", "【待确认动作（15 分钟内有效）】"]
+    text_out = (f'\n\n---\n\n#### <font color="{dingtalk_format._COLOR_NAVY}">'
+                '🔐 待确认动作（15 分钟内有效）</font>')
+    # Room for the line about the drafts that are not listed.
+    limit = None if room is None else room - 60
     for d in drafts:
-        code = d.confirm_code or d.id[-6:]
+        code = d.confirm_code
+        title = " ".join(d.title.split())
+        lines = []
         if d.action_kind in {"replenishment_dispatch_draft", "inventory_plan_action"}:
             # Orders: the system shows the whole summary itself (a stale-stock warning is its first line).
             lines.append(dingtalk_display.chat_lines(d.summary))
-        lines.append(f"- {d.title}（确认码：{code}）")
+        lines.append(f"- {title}（确认码：{code}）")
         lines.append(f"**群内请回复「@志高助手 确认 {code}」（私聊直接回复「确认 {code}」）；取消请回复「@志高助手 取消 {code}」。**")
+        # Paragraphs: DingTalk joins single newlines.
+        block = "\n\n" + defuse("\n\n".join(lines))
+        if limit is not None and len(text_out) + len(block) > limit:
+            block = "\n\n" + defuse(f"- 【{title[:60]}】内容太长，钉钉里放不下，这里不给确认码。"
+                                    "请在 15 分钟内到网页 AI 助手的待确认动作里处理。")
+            if len(text_out) + len(block) > limit:
+                hidden += 1
+                continue
+        text_out += block
     if hidden:
-        lines.append(f"另有 {hidden} 条待确认没有列出，请在 15 分钟内到网页 AI 助手的待确认动作里查看。")
-    # Paragraphs: DingTalk joins single newlines.
-    return "\n\n".join(lines)
+        text_out += f"\n\n另有 {hidden} 条待确认没有列出，请在 15 分钟内到网页 AI 助手的待确认动作里查看。"
+    return text_out
+
+
+_BODY_CUT = "\n\n（正文已缩短）"
+
+
+def _shortened_body(body: str, room: int) -> str:
+    """The model's text cut to ``room``, never inside a tag. What the system appends is not cut."""
+    if len(body) <= room:
+        return body
+    head = body[:max(0, room - len(_BODY_CUT))]
+    if head.rfind("<") > head.rfind(">"):
+        head = head[:head.rfind("<")]
+    if head.rfind("<font") > head.rfind("</font>"):
+        head = head[:head.rfind("<font")]
+    return head.rstrip() + _BODY_CUT
 
 
 def _withhold_unshown_codes(owner_email: str, session, since_dt, draft_ids, shown: str) -> None:
@@ -750,21 +783,19 @@ def _step_authorized(
                 channel_time=row.created_at,
             )
         check()
-        reply_full = answer["reply"]
-        pending = business = ""
-        if principal.role in {"admin", "operator"} and principal.scope is None:
-            pending = _pending_drafts_footer(principal.email, turn_started, answer.get("draftIds"))
-            reply_full += pending
         deliveries = answer.get("deliveries") or []
-        formatted_reply, final_deliveries = _format_and_render_reply(reply_full, principal, deliveries)
+        formatted_reply, final_deliveries = _format_and_render_reply(answer["reply"], principal, deliveries)
+        pending = business = ""
         if principal.role == "admin" and principal.scope is None:
-            # Appended after formatting so the summaries are never rewritten or cut.
             business = _business_drafts_footer(principal, session, turn_started, answer.get("draftIds"))
-            if business:
-                if len(formatted_reply) + len(business) > _REPLY_LIMIT:
-                    formatted_reply = formatted_reply[:max(0, _REPLY_LIMIT - len(business) - 12)] + "\n\n（正文已缩短）"
-                formatted_reply += business
-        _withhold_unshown_codes(principal.email, session, turn_started, answer.get("draftIds"), pending + business)
+        if principal.role in {"admin", "operator"} and principal.scope is None:
+            pending = _pending_drafts_footer(principal.email, turn_started, answer.get("draftIds"),
+                                             room=_REPLY_LIMIT - len(business) - len(_BODY_CUT))
+        # Appended after formatting so the drafts are never rewritten or cut.
+        footers = pending + business
+        if footers:
+            formatted_reply = _shortened_body(formatted_reply, _REPLY_LIMIT - len(footers)) + footers
+        _withhold_unshown_codes(principal.email, session, turn_started, answer.get("draftIds"), footers)
         with mutation(principal):
             row.reply = formatted_reply
             row.prompt = ""  # Canonical user message is now in the AI conversation.
