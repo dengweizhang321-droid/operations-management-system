@@ -423,9 +423,10 @@ def _with_answer_drafts(content: str, answer: dict, principal) -> str:
     return _compose_push([content], drafts) if drafts else content
 
 
-def _withhold_answer_codes(answer: dict) -> None:
-    """A monitor report lists none of the drafts its analysis prepared."""
-    action_drafts.withhold_codes(answer.get("draftIds") or [])
+def _withhold_run_codes(principal, session, run, draft_ids=None, shown: str = "") -> None:
+    """Drafts this run made whose code its message does not carry were never given one."""
+    dingtalk._withhold_unshown_codes(principal.email, session.external_conversation_id, run.created_at,
+                                     draft_ids, shown, run_id=run.id)
 
 
 def _split_finance_candidates(header: str, candidates: list[dict]) -> tuple[list[dict], list[str]]:
@@ -965,6 +966,7 @@ def step(config_reader, sender, media_sender=None, *, min_dispatch_interval_seco
     snapshot = None
     facts = None
     post_delivery_commit = None
+    principal = session = None
     try:
         config, principal = live()
         if row.content_type != "text" and (principal.email.lower() != row.owner_email.lower() or principal.role != "admin" or principal.scope is not None):
@@ -1084,9 +1086,10 @@ def step(config_reader, sender, media_sender=None, *, min_dispatch_interval_seco
                         run.save(update_fields=["model_snapshot_json"])
                 if facts:
                     content = dingtalk.plain_reply(schedule_monitor.render(facts, answer["reply"]), truncate=False)
-                    _withhold_answer_codes(answer)
+                    _withhold_run_codes(principal, session, run, answer.get("draftIds"))
                 else:
                     content = dingtalk.plain_reply(_with_answer_drafts(answer["reply"], answer, principal))
+                    _withhold_run_codes(principal, session, run, answer.get("draftIds"), content)
                 stage(run, "analysis", "succeeded")
                 attachment = None
         elif row.content_type == "screenshot":
@@ -1189,4 +1192,10 @@ def step(config_reader, sender, media_sender=None, *, min_dispatch_interval_seco
             locked.status = "unknown" if unknown else "denied" if known and error.status == 403 else "failed"
             locked.error_code, locked.completed_at = code, timezone.now()
             locked.save(update_fields=["status", "error_code", "completed_at"])
+        if active_phase != "delivery" and session is not None:
+            # Failed before anything went out. A lost delivery keeps its codes: it may have arrived.
+            try:
+                _withhold_run_codes(principal, session, run)
+            except Exception as failure:
+                logger.warning("dingtalk_code_withhold_failed error=%s", type(failure).__name__)
     return True

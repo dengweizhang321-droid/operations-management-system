@@ -210,7 +210,11 @@ class QuickConfirmTests(QuickConfirmCase):
         self.reply_fails = True
         self.order(ONE)
         self.reply_fails = False
-        self.assert_needs_code(self.say("确认"), reason="没有成功发到")
+        reply = self.say("确认")
+        self.assertIn("这次没有执行", reply)
+        self.assertIn("确认码没有成功发到钉钉，请到网页", reply)
+        self.assertNotIn(self.codes()[0], reply)
+        self.assertEqual(self.statuses(), ["draft"])
 
     def test_a_word_sent_before_the_summary_was_delivered(self):
         self.orders["帮我办"] = [ONE]
@@ -298,7 +302,12 @@ class QuickConfirmTests(QuickConfirmCase):
 
         with patch.object(business_actions, "changes_since_draft", side_effect=meanwhile):
             reply = self.say("确认")
-        self.assert_needs_code(reply, pending=2, reason="2 条待确认")
+        # The one made on the web was never given a code in DingTalk.
+        sent, never_sent = self.codes()
+        self.assertIn("2 条待确认", reply)
+        self.assertIn(f"确认码 {sent}", reply)
+        self.assertNotIn(never_sent, reply)
+        self.assertEqual(self.statuses(), ["draft", "draft"])
         self.assertEqual(self.sent, [])
 
     def test_changed_values_are_still_reread_first(self):

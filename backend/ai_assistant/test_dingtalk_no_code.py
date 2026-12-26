@@ -3,9 +3,12 @@ from unittest.mock import patch
 
 from django.utils import timezone
 
-from . import action_drafts, dingtalk_schedules as schedules
+from . import action_drafts, dingtalk, dingtalk_schedules as schedules, models as m
+from .policy import AiError
 from .project_models import AiConfirmedActionDraft
 from .test_dingtalk_quick_confirm import TODO, QuickConfirmCase
+
+MAIL = ("dingtalk_mail_draft", {"to": "boss@example.invalid", "subject": "付款", "content": "请付款 8 万"})
 
 LONG_MAIL = ("dingtalk_mail_draft", {"to": "boss@example.invalid", "subject": "周报", "content": "正" * 5000})
 EXCLUSIONS = [{
@@ -83,13 +86,86 @@ class NoCodeDraftTests(QuickConfirmCase):
         self.assertIn("这里不给确认码", content)
         self.assertNotIn("确认码：）", content)
 
-    def test_drafts_of_a_scheduled_report_that_lists_none_have_no_code(self):
-        with self.codes_given("ABCD"):
-            item = action_drafts.create_draft({
-                "actionKind": "dingtalk_todo_draft", "title": "跟进到货", "payload": {"title": "跟进到货"},
-                "sourceChannel": "dingtalk"}, self.a)["item"]
-        schedules._withhold_answer_codes({"draftIds": [item["id"]]})
+
+class UndeliveredReplyTests(QuickConfirmCase):
+    """A later 「确认」 only repeats a code that a delivered message already carried."""
+
+    def draft_mail(self, principal):
+        return action_drafts.create_draft({
+            "actionKind": MAIL[0], "title": "付款通知", "payload": MAIL[1], "sourceChannel": "dingtalk",
+        }, principal)["item"]
+
+    def model_that(self, *, error=None, result=None):
+        def answer(body, principal, request_id, **_):
+            self.draft_mail(principal)
+            if error:
+                raise error
+            return result
+        self.answer = answer
+
+    def assert_listed_without(self, code):
+        del self.answer
+        listed = self.say("确认")
+        self.assertIn("发送邮件", listed)
+        self.assertNotIn(code, listed)
+        self.assertNotIn("确认 XXXX", listed)
+        self.assertIn("网页", listed)
+
+    def undelivered(self, send):
+        self.say("你好")
+        with patch.object(action_drafts, "_generate_confirm_code", return_value="ABCD"), \
+                patch.object(self, "send", side_effect=send):
+            self.orders["发信"] = [MAIL]
+            self.accept("发信")
+            self.work()
+        self.later()
+        self.assertEqual(self.codes(), ["ABCD"], "the message may have arrived: the code still works")
+        listed = self.say("确认")
+        self.assertIn("发送邮件", listed)
+        self.assertNotIn("ABCD", listed)
+        self.assertIn("网页", listed)
+
+    def test_a_reply_that_was_not_sent(self):
+        def send(content, *, reply=False):
+            if reply:
+                raise AiError("发送失败", "dingtalk_send_failed", 502)
+        self.undelivered(send)
+
+    def test_a_reply_whose_delivery_is_unknown(self):
+        def send(content, *, reply=False):
+            if reply:
+                raise TimeoutError()
+        self.undelivered(send)
+
+    def test_a_delivered_reply_lets_its_code_be_listed_again(self):
+        with patch.object(action_drafts, "_generate_confirm_code", return_value="ABCD"):
+            self.order(MAIL)
+        self.assertIn("确认码 ABCD", self.say("确认"))
+
+    def test_the_model_fails_after_the_draft_was_made(self):
+        for error in (AiError("模型超时", "provider_timeout", 504), RuntimeError("boom")):
+            AiConfirmedActionDraft.objects.all().delete()
+            self.model_that(error=error)
+            self.say(f"发信 {type(error).__name__}")
+            self.assertEqual(self.codes(), [""])
+            self.assert_listed_without("确认码 ")
+
+    def test_a_draft_the_answer_does_not_list(self):
+        self.model_that(result={"reply": "生成草稿超时了", "draftIds": []})
+        reply = self.say("发信")
+        self.assertIn("超时", reply)
         self.assertEqual(self.codes(), [""])
+        self.assert_listed_without("确认码 ")
+
+    def test_a_draft_another_chat_may_still_be_preparing_keeps_its_code(self):
+        self.say("群里问", group=True)
+        other = m.AiDingTalkReceipt.objects.get()
+        m.AiDingTalkReceipt.objects.filter(pk=other.pk).update(status="running")
+        with patch.object(action_drafts, "_generate_confirm_code", return_value="ABCD"):
+            self.model_that(error=RuntimeError("boom"))
+            self.say("发信")
+        self.assertEqual(self.codes(), ["ABCD"])
+        self.assert_listed_without("ABCD")
 
 
 class LongReplyTests(QuickConfirmCase):

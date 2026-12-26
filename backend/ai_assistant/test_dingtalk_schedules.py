@@ -6,8 +6,9 @@ from unittest.mock import Mock, patch
 from types import SimpleNamespace
 from django.test import TestCase, override_settings
 
-from . import dingtalk_schedules as schedules, dingtalk_settings, dingtalk_transport as platform, models as m
+from . import action_drafts, dingtalk_schedules as schedules, dingtalk_settings, dingtalk_transport as platform, models as m
 from .policy import AiError
+from .project_models import AiConfirmedActionDraft
 from . import tests
 from .test_dingtalk_transport import fake_dingtalk_wire
 from .tests import ADMIN
@@ -125,6 +126,42 @@ class DingTalkScheduleTests(TestCase):
         self.assertEqual((run.status, run.error_code, run.analysis_status), ("failed", "provider_timeout", "failed"))
         sender.assert_not_called()
         self.assertEqual(schedules.transport.remaining_budget(default=1_000_000), 1_000_000)
+
+    def run_that_drafts(self, sender, *, error=None, listed=True, channel=None):
+        """A scheduled analysis that prepares a todo draft, then answers or fails."""
+        def answer(body, principal, *args, **kwargs):
+            item = action_drafts.create_draft({
+                "actionKind": "dingtalk_todo_draft", "title": "跟进到货", "payload": {"title": "跟进到货"},
+                "sourceChannel": "dingtalk"}, ADMIN)["item"]
+            # The bound person of this fixture may not draft; only who owns the row matters here.
+            AiConfirmedActionDraft.objects.filter(pk=item["id"]).update(owner_email=principal.email.lower())
+            if error:
+                raise error
+            return {"reply": "经营结论", "draftIds": [item["id"]] if listed else []}
+        item = schedules.save(self.payload, ADMIN)["item"]
+        schedules.run_now({"id": item["id"], "expectedVersion": item["version"]}, ADMIN)
+        with patch("ai_assistant.transport.edge", side_effect=background), \
+                patch.object(action_drafts, "_generate_confirm_code", return_value="ABCD"), \
+                patch.object(schedules.chat, "answer", side_effect=answer):
+            self.assertTrue(schedules.step(lambda: dingtalk_settings.effective(self.config), sender))
+        return AiConfirmedActionDraft.objects.get()
+
+    def test_a_failed_analysis_leaves_no_code_for_what_it_drafted(self):
+        sender = Mock()
+        row = self.run_that_drafts(sender, error=AiError("模型超时", "provider_timeout", 503))
+        sender.assert_not_called()
+        self.assertEqual((row.status, row.confirm_code), ("draft", ""))
+
+    def test_a_draft_the_scheduled_answer_does_not_list_has_no_code(self):
+        sender = Mock(side_effect=accepted_delivery)
+        row = self.run_that_drafts(sender, listed=False)
+        self.assertNotIn("ABCD", sender.call_args.args[1])
+        self.assertEqual(row.confirm_code, "")
+
+    def test_a_listed_draft_keeps_its_code_when_delivery_is_lost(self):
+        row = self.run_that_drafts(lost_delivery)
+        self.assertEqual(m.AiDingTalkScheduleRun.objects.get().status, "unknown")
+        self.assertEqual(row.confirm_code, "ABCD")
 
     def test_manual_runs_on_same_clock_tick_get_distinct_slots(self):
         item = schedules.save(self.payload, ADMIN)["item"]

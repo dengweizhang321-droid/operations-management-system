@@ -34,6 +34,8 @@ _IN_PROGRESS = ("queued", "running", "ready", "sending")
 _IN_FLIGHT = timedelta(minutes=10)
 # The alert record is written before its send; dws is given 25 seconds.
 _ALERT_SEND = timedelta(seconds=60)
+# How far back a message that carried a draft's code is looked for.
+_CODE_SEARCH = timedelta(hours=1)
 # How long after a draft is closed the word still gets the system's own answer.
 _EXPIRED_NOTE = timedelta(minutes=30)
 _CLOSED_NOTE = timedelta(minutes=15)
@@ -67,6 +69,17 @@ def listable(session, owner_email: str) -> list:
         if (here if group else not elsewhere):
             found.append(row)
     return found
+
+
+def code_was_sent(row, statuses: tuple[str, ...] = ("sent",)) -> bool:
+    """Whether a reply or scheduled push that went out carried this draft's code."""
+    if not row.confirm_code:
+        return False
+    marker, since = f"确认 {row.confirm_code}", row.created_at - _CODE_SEARCH
+    return (m.AiDingTalkReceipt.objects.filter(
+        status__in=statuses, updated_at__gte=since, reply__contains=marker).exists()
+        or m.AiDingTalkScheduleRun.objects.filter(
+            status__in=statuses, created_at__gte=since, content_text__contains=marker).exists())
 
 
 def _why_not(row, session) -> str:
@@ -230,14 +243,17 @@ def refusal_reply(word: str, reason: str, rows: list, prefix: str) -> str:
     lines = [f"⚠️ 这次没有{'执行' if word == '确认' else '取消'}：{reason}。"]
     if rows:
         lines.append("待确认的有：")
+        answerable = False
         for row in rows:
             if row.action_kind == "browser_action_draft":
                 how = "只能在网页上确认"
+            elif code_was_sent(row):
+                how, answerable = f"确认码 {row.confirm_code}", True
             elif row.confirm_code:
-                how = f"确认码 {row.confirm_code}"
+                how = "确认码没有成功发到钉钉，请到网页看完全文再确认"
             else:
                 how = "没给确认码，请到网页看完全文再确认"
             lines.append(f"- {row.title}（{how}）")
-        if any(row.confirm_code for row in rows):
+        if answerable:
             lines.append(f"回复「{prefix}确认 XXXX」执行，「{prefix}取消 XXXX」放弃。")
     return "\n".join(lines)

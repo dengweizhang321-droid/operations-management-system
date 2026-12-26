@@ -582,27 +582,40 @@ def _shortened_body(body: str, room: int) -> str:
     return head.rstrip() + _BODY_CUT
 
 
-def _withhold_unshown_codes(owner_email: str, session, since_dt, draft_ids, shown: str) -> None:
-    """A draft of this answer whose code the system did not put in the reply was never given one.
+# A receipt or run in one of these states may have put its text in front of the person.
+_MAY_HAVE_ARRIVED = ("ready", "sending", "sent", "unknown")
 
-    ``shown`` is what the system wrote under the reply; a code the model repeats does not count.
+
+def _withhold_unshown_codes(owner_email: str, conversation_id: str, since_dt, draft_ids, shown: str,
+                            *, receipt_id: str = "", run_id: str = "") -> None:
+    """A draft made in this turn whose code the system did not put in what it sends was never given one.
+
+    ``shown`` is what the system wrote; a code the model repeats does not count. A non-business
+    draft does not say which chat asked for it: while another turn of this person is running, one
+    the answer does not name may be that turn's, so it is left (the listing hides an unsent code).
     """
     from . import action_drafts, business_actions
     from .project_models import AiConfirmedActionDraft
+    owner = owner_email.lower()
     rows = AiConfirmedActionDraft.objects.filter(
-        owner_email=owner_email.lower(), status="draft", source_channel="dingtalk", created_at__gte=since_dt,
-    )
+        owner_email=owner, status="draft", source_channel="dingtalk", created_at__gte=since_dt,
+    ).exclude(confirm_code="")
+    others_running = (
+        m.AiDingTalkReceipt.objects.filter(session__owner_email__iexact=owner, status="running")
+        .exclude(pk=receipt_id).exists()
+        or m.AiDingTalkScheduleRun.objects.filter(schedule__owner_email__iexact=owner, status="running")
+        .exclude(pk=run_id).exists())
 
-    def of_this_answer(row) -> bool:
-        if business_actions.bound_to(row, session.external_conversation_id):
+    def of_this_turn(row) -> bool:
+        if business_actions.bound_to(row, conversation_id) or row.id in (draft_ids or ()):
             return True
-        if draft_ids is not None:
-            return row.id in draft_ids
-        # Without the list, never reach into a business draft another chat asked for meanwhile.
-        return row.action_kind not in business_actions.BUSINESS_KINDS
+        # Never a business draft another chat asked for meanwhile.
+        return row.action_kind not in business_actions.BUSINESS_KINDS and not others_running
 
-    action_drafts.withhold_codes(
-        row.id for row in rows if of_this_answer(row) and f"确认 {row.confirm_code}" not in shown)
+    action_drafts.withhold_codes([
+        row.id for row in rows
+        if of_this_turn(row) and f"确认 {row.confirm_code}" not in shown
+        and not dingtalk_confirm.code_was_sent(row, _MAY_HAVE_ARRIVED)])
 
 
 def _deliver_queued_attachments(session, deliveries_json: str, principal, media_sender) -> None:
@@ -718,6 +731,53 @@ def _shortcut_reply(receipt, principal, config_reader, session):
     return dingtalk_display.paragraphs(formatted), deliveries
 
 
+def _answer_turn(row, session, config_reader, principal, turn_started, images, documents) -> None:
+    """Ask the model and save the finished reply on the receipt, ready to be sent."""
+    check = lambda: guard(session, config_reader())
+    chat_body = {
+        "clientRequestId": "ding-" + row.id,
+        "message": row.prompt,
+        "conversationId": session.conversation_id,
+        "workspaceModule": "ai",
+        "title": "志高助手 · 钉钉问数",
+    }
+    if images:
+        chat_body["images"] = images
+    if documents:
+        chat_body["documents"] = documents
+    with transport.request_budget(DINGTALK_REQUEST_BUDGET_SECONDS):
+        answer = chat.answer(
+            chat_body,
+            principal,
+            "ding-" + row.id,
+            dingtalk_session=session,
+            dingtalk_unbounded_total=True,
+            channel_guard=check,
+            channel_time=row.created_at,
+        )
+    check()
+    deliveries = answer.get("deliveries") or []
+    formatted_reply, final_deliveries = _format_and_render_reply(answer["reply"], principal, deliveries)
+    pending = business = ""
+    if principal.role == "admin" and principal.scope is None:
+        business = _business_drafts_footer(principal, session, turn_started, answer.get("draftIds"))
+    if principal.role in {"admin", "operator"} and principal.scope is None:
+        pending = _pending_drafts_footer(principal.email, turn_started, answer.get("draftIds"),
+                                         room=_REPLY_LIMIT - len(business) - len(_BODY_CUT))
+    # Appended after formatting so the drafts are never rewritten or cut.
+    footers = pending + business
+    if footers:
+        formatted_reply = _shortened_body(formatted_reply, _REPLY_LIMIT - len(footers)) + footers
+    _withhold_unshown_codes(principal.email, session.external_conversation_id, turn_started,
+                            answer.get("draftIds"), footers, receipt_id=row.id)
+    with mutation(principal):
+        row.reply = formatted_reply
+        row.prompt = ""  # Canonical user message is now in the AI conversation.
+        row.deliveries_json = canonical(final_deliveries) if final_deliveries else "[]"
+        row.status = "ready"
+        row.save(update_fields=["reply", "prompt", "deliveries_json", "status"])
+
+
 def _step_authorized(
     row,
     session,
@@ -767,48 +827,16 @@ def _step_authorized(
 
         images, documents = _load_inbound_attachments(config, getattr(row, "attachments_json", "[]"), media_downloader)
         turn_started = timezone.now()
-        check = lambda: guard(session, config_reader())
-        chat_body = {
-            "clientRequestId": "ding-" + row.id,
-            "message": row.prompt,
-            "conversationId": session.conversation_id,
-            "workspaceModule": "ai",
-            "title": "志高助手 · 钉钉问数",
-        }
-        if images:
-            chat_body["images"] = images
-        if documents:
-            chat_body["documents"] = documents
-        with transport.request_budget(DINGTALK_REQUEST_BUDGET_SECONDS):
-            answer = chat.answer(
-                chat_body,
-                principal,
-                "ding-" + row.id,
-                dingtalk_session=session,
-                dingtalk_unbounded_total=True,
-                channel_guard=check,
-                channel_time=row.created_at,
-            )
-        check()
-        deliveries = answer.get("deliveries") or []
-        formatted_reply, final_deliveries = _format_and_render_reply(answer["reply"], principal, deliveries)
-        pending = business = ""
-        if principal.role == "admin" and principal.scope is None:
-            business = _business_drafts_footer(principal, session, turn_started, answer.get("draftIds"))
-        if principal.role in {"admin", "operator"} and principal.scope is None:
-            pending = _pending_drafts_footer(principal.email, turn_started, answer.get("draftIds"),
-                                             room=_REPLY_LIMIT - len(business) - len(_BODY_CUT))
-        # Appended after formatting so the drafts are never rewritten or cut.
-        footers = pending + business
-        if footers:
-            formatted_reply = _shortened_body(formatted_reply, _REPLY_LIMIT - len(footers)) + footers
-        _withhold_unshown_codes(principal.email, session, turn_started, answer.get("draftIds"), footers)
-        with mutation(principal):
-            row.reply = formatted_reply
-            row.prompt = ""  # Canonical user message is now in the AI conversation.
-            row.deliveries_json = canonical(final_deliveries) if final_deliveries else "[]"
-            row.status = "ready"
-            row.save(update_fields=["reply", "prompt", "deliveries_json", "status"])
+        try:
+            _answer_turn(row, session, config_reader, principal, turn_started, images, documents)
+        except Exception:
+            # No reply of this turn will carry a code, so none was given.
+            try:
+                _withhold_unshown_codes(principal.email, session.external_conversation_id, turn_started,
+                                        None, "", receipt_id=row.id)
+            except Exception as error:
+                logger.warning("dingtalk_code_withhold_failed error=%s", type(error).__name__)
+            raise
         return True
     # Sending was durably reserved before the external effect. No retry on ambiguity.
     if markdown_sender is not None:
