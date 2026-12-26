@@ -26,7 +26,7 @@ from urllib.parse import urlencode
 
 from django.utils import timezone
 
-from . import action_outcomes, business_actions
+from . import action_outcomes, business_actions, replenishment_actions
 from . import dingtalk, dingtalk_settings, dingtalk_transport, dws_bridge, file_generator, system_actions
 from .policy import (
     AiError,
@@ -428,6 +428,8 @@ def _validate_kind_payload(action_kind: str, payload: dict[str, Any]) -> dict[st
                 "update_plan_status",
                 "sync_plan_to_dingtalk",
                 "notify_replenishment_group",
+                "submit_replenishment",
+                "replenishment_followup",
                 "update_guangdong_item",
                 "update_guangdong_supplier",
                 "update_guangdong_category_rules",
@@ -901,6 +903,9 @@ def confirm_and_execute(
 
     pins: dict[str, Any] = {}
     if row.action_kind in business_actions.BUSINESS_KINDS:
+        if payload.get("subAction") in replenishment_actions.ACTIONS:
+            pins["confirmerUserId"] = replenishment_actions.confirmer_for(
+                row, principal, conversation_type, conversation_id)
         message = ""
         if not business_actions.has_basis(payload):
             # Made before the system wrote the summaries: its wording is the model's and nothing can be compared.

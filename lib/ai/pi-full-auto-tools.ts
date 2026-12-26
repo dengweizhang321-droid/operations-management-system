@@ -15,6 +15,7 @@ export const executeInventoryPlanInputSchema = {
         "update_plan_status",
         "sync_plan_to_dingtalk",
         "notify_replenishment_group",
+        "submit_replenishment",
         "update_guangdong_item",
         "update_guangdong_supplier",
         "update_guangdong_category_rules",
@@ -22,7 +23,7 @@ export const executeInventoryPlanInputSchema = {
         "update_inventory_settings",
       ],
       description:
-        "库存备货计划与广东入仓监控辅助配置动作（严禁修改底层库存/库龄原始快照）：batch_create_plans=批量新建1-200项备货计划，create_single_plan=单条新建备货计划，update_plan_status=流转或调整已有备货计划状态/数量，sync_plan_to_dingtalk=同步备货计划至钉钉，notify_replenishment_group=发送备货计划汇总至备货群并@采购员，update_guangdong_item/supplier/category_rules/watchlist=维护广东仓监控配置，update_inventory_settings=调整库存补货运营参数。",
+        "库存备货计划与广东入仓监控辅助配置动作（严禁修改底层库存/库龄原始快照）：batch_create_plans=批量新建1-200项备货计划，create_single_plan=单条新建备货计划，update_plan_status=流转或调整已有备货计划状态/数量，sync_plan_to_dingtalk=同步备货计划至钉钉，notify_replenishment_group=发送备货计划汇总至备货群并@采购员，submit_replenishment=新建备货计划并提交钉钉审批再发备货群（仅钉钉私聊、必须本人输确认码，一次1-20条，字段同 batch_create_plans；仅当用户明确要求“提交审批”时使用），update_guangdong_item/supplier/category_rules/watchlist=维护广东仓监控配置，update_inventory_settings=调整库存补货运营参数。",
     },
     title: { type: "string", minLength: 1, maxLength: 200, description: "操作标题（便于展示在回执卡或待确认卡）。" },
     summary: { type: "string", maxLength: 600, description: "操作摘要（仓库、采购员、品项数、总件数等）。" },

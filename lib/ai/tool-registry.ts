@@ -2257,7 +2257,7 @@ export const aiToolRegistry = [
     name: "prepare_inventory_plan_action_draft",
     title: "生成备货计划与库存监控操作草稿",
     shortDescription: "钉钉专用：新建/流转备货计划、同步钉钉表、发备货群通知、维护广东仓监控与库存设置，只生成待确认草稿。",
-    description: "超级管理员在钉钉里下达备货类指令时调用：批量/单条新建备货计划、修改计划状态、同步钉钉备货表、向备货群发通知、维护广东仓监控型号/供应商/品类/清单、修改库存运营设置。只生成草稿，不执行；系统在回复末尾附完整摘要与 4 位确认码，用户回复「确认 XXXX」才执行。计划 ID、货品编码须来自查询结果或用户原话，不得编造。一张草稿最多 20 个品项或计划、30 行清单，超出请分批。库存快照过期时默认停下，只有用户明确要求继续才设 acknowledgeStale。",
+    description: "超级管理员在钉钉里下达备货类指令时调用：批量/单条新建备货计划、修改计划状态、同步钉钉备货表、向备货群发通知、新建计划并提交钉钉审批（subAction=submit_replenishment，仅私聊，仅当用户明确要求“提交审批”时使用，审批与群消息发出后收不回）、维护广东仓监控型号/供应商/品类/清单、修改库存运营设置。只生成草稿，不执行；系统在回复末尾附完整摘要与 4 位确认码，用户回复「确认 XXXX」才执行。计划 ID、货品编码须来自查询结果或用户原话，不得编造。一张草稿最多 20 个品项或计划、30 行清单，超出请分批。库存快照过期时默认停下，只有用户明确要求继续才设 acknowledgeStale。",
     inputSchema: executeInventoryPlanInputSchema,
     annotations: { ...readOnlyAnnotations, idempotentHint: false },
     risk: "read_only",

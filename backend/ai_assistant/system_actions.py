@@ -27,7 +27,7 @@ import uuid
 from django.conf import settings
 from django.utils import timezone
 
-from . import configuration, knowledge_rag, models as m, space
+from . import configuration, knowledge_rag, models as m, replenishment_actions, space
 from .action_outcomes import is_unknown, mark_unknown
 from .policy import AiError, canonical, current_principal, identifier, mutation, text, uid
 
@@ -951,6 +951,9 @@ def execute_inventory_plan_action(
                 # One item of a batch: the others may well have run.
                 raise AiError("内容刚被改过，请重新下指令。这一项没有执行。", "conflict", 409) from error
             raise
+
+    if sub_action in replenishment_actions.ACTIONS:
+        return replenishment_actions.execute(payload, principal, request_id=request_id, pins=pins)
 
     if sub_action == "batch_create_plans":
         rows = batch_plan_rows(payload)

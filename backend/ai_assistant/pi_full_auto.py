@@ -25,6 +25,7 @@ from django.db.models import Q
 from django.utils import timezone
 
 from . import action_drafts, action_outcomes, business_actions, dws_bridge, pi_service as service
+from . import replenishment_actions
 from .chat import audit
 from .pi_models import PiOperation, PiSession, PiWorkspace
 from .policy import AiError, canonical, choice, current_principal, digest, mutation, text, uid
@@ -290,7 +291,9 @@ def run_command(name: str, args: dict[str, Any], operation: PiOperation, princip
 
     # Ordering on out-of-date stock takes a person: the model setting the flag is not consent.
     ignores_stale = clean_payload.get("acknowledgeStale") is True or clean_payload.get("skipFreshnessCheck") is True
-    if not full_auto or ignores_stale:
+    # 发审批、发群收不回：全程授权也要本人输确认码（网页上出不了这张草稿，会直接拒绝）。
+    needs_code = clean_payload.get("subAction") in replenishment_actions.ACTIONS
+    if not full_auto or ignores_stale or needs_code:
         # Read before the lock: it is the one row every AI write waits on.
         stock_warning = action_drafts.stale_stock_warning(action_kind, clean_payload, principal)
         described = None

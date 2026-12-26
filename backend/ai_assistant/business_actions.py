@@ -18,7 +18,7 @@ import unicodedata
 from urllib.parse import quote, urlencode
 import uuid
 
-from . import action_outcomes
+from . import action_outcomes, replenishment_actions
 from .policy import AiError, canonical, digest, mutation
 from .project_models import AiConfirmedActionDraft
 
@@ -47,6 +47,8 @@ _ALLOWED = {
     "update_plan_status": {"planId", "planIds", "status", "plannedQuantity"},
     "sync_plan_to_dingtalk": {"planId", "planIds"},
     "notify_replenishment_group": {"planIds", "targetGroupName", "robotName"},
+    "submit_replenishment": {"items", "acknowledgeStale", *_PLAN_COMMON},
+    "replenishment_followup": {"step", "approvalId"},
     "update_guangdong_item": {"productCode", "leadDays", "bufferDays", "operatorName", "buyer", "risk", "riskReason"},
     "update_guangdong_supplier": {"supplier", "leadDays", "bufferDays"},
     "update_guangdong_category_rules": {"supplementCategories"},
@@ -74,6 +76,7 @@ _KIND_ACTIONS = {
         "batch_create_plans", "create_single_plan", "update_plan_status", "sync_plan_to_dingtalk",
         "notify_replenishment_group", "update_guangdong_item", "update_guangdong_supplier",
         "update_guangdong_category_rules", "update_guangdong_watchlist", "update_inventory_settings",
+        "submit_replenishment", "replenishment_followup",
     ),
     "workflow_operation_action": (
         "create_work_plan", "update_work_plan", "add_task_comment", "add_task_reminder",
@@ -91,6 +94,8 @@ _TITLES = {
     "update_plan_status": "修改备货计划状态",
     "sync_plan_to_dingtalk": "备货计划同步到钉钉表",
     "notify_replenishment_group": "发备货群通知",
+    "submit_replenishment": "新建备货计划并提交审批",
+    "replenishment_followup": "备货审批后续处理",
     "update_guangdong_item": "修改广东仓监控型号设置",
     "update_guangdong_supplier": "修改广东仓监控供应商周期",
     "update_guangdong_category_rules": "修改广东仓监控补充品类",
@@ -486,6 +491,10 @@ def _inventory(action: str, payload: dict[str, Any], principal, pins: dict[str, 
             principal, "/api/inventory/guangdong-monitor/watchlist", timeout=20).get("version")
     if action in {"batch_create_plans", "create_single_plan"}:
         return _creation_lines(action, payload)
+    if action == replenishment_actions.SUBMIT:
+        return replenishment_actions.submit_lines(payload, principal, pins)
+    if action == replenishment_actions.FOLLOWUP:
+        return replenishment_actions.followup_lines(payload, principal)
     if action == "update_plan_status":
         status = str(payload.get("status") or "")
         if status not in {"draft", "confirmed", "completed", "cancelled"}:
@@ -809,6 +818,8 @@ _ONE_RECORD = {"create_single_plan", "update_guangdong_item",
 def why_code_only(payload: dict[str, Any]) -> str:
     """Why a chat may not run this on a bare 「确认」, or "" for a single ordinary change."""
     action = str(payload.get("subAction") or "")
+    if action in replenishment_actions.ACTIONS:
+        return "它会发起审批、发群消息"
     if action == "notify_replenishment_group":
         return "它会发群消息"
     if action == "update_new_product_weekly_report_config":
@@ -836,6 +847,8 @@ def why_code_only(payload: dict[str, Any]) -> str:
 def describe(action_kind: str, payload: object, principal, *, web: bool = False,
              pins: dict[str, Any] | None = None) -> tuple[str, str, dict[str, Any]]:
     """Validate one request and return (title, summary, payload that will run)."""
+    if web and isinstance(payload, dict) and payload.get("subAction") in replenishment_actions.ACTIONS:
+        raise _bad(replenishment_actions.PRIVATE_ONLY)
     token = _limits.set(_CARD_LIMITS if web else _CHAT_LIMITS)
     try:
         return _describe(action_kind, payload, principal, pins)

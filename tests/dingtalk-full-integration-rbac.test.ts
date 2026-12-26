@@ -103,7 +103,7 @@ test("DingTalk business drafts share the web schemas and stay L1-only, draft-onl
       }
     }
   }
-  assert.equal(subActions, 26);
+  assert.equal(subActions, 27);
   const dingtalk = getToolsForPrincipal(l1Admin, "dingtalk_chat").map((t) => t.name);
   assert.equal(new Set(dingtalk).size, dingtalk.length);
   assert.ok(dingtalk.length <= 100, `dingtalk_chat catalog has ${dingtalk.length} tools`);

@@ -13,7 +13,7 @@ import time
 from django.db import connection
 from django.utils import timezone
 from sales.auth import Principal
-from . import models as m, chat, dingtalk_confirm, dingtalk_display, dingtalk_format, transport
+from . import models as m, chat, dingtalk_confirm, dingtalk_display, dingtalk_format, replenishment_actions, transport
 from .policy import (
     AiError,
     EMPTY_BUSINESS_SCOPE,
@@ -418,6 +418,9 @@ def _handle_confirm_shortcut(
                         "fileName": stored["fileName"],
                         "kind": stored["kind"],
                     })
+            spoken = replenishment_actions.confirmed_reply(item, code, res, principal)
+            if spoken:
+                return dingtalk_display.chat_lines(spoken), deliveries
             if res.get("reconciled"):
                 status_note = "（查到了上次执行的实际结果，本次没有重做）"
             else:
@@ -631,6 +634,10 @@ def _shortcut_reply(receipt, principal, config_reader, session):
         result = _handle_bare_word(receipt, word, principal, config_reader, session)
     else:
         result = _handle_confirm_shortcut(receipt.prompt, principal, config_reader, session=session)
+        if result is None:
+            spoken = replenishment_actions.handle_reply(receipt, principal, session)
+            if spoken is not None:  # 摘要已经排好版，不能再改写或截断
+                return dingtalk_display.paragraphs(spoken), []
     if result is None:
         return None
     formatted, deliveries = _format_and_render_reply(result[0], principal, result[1])

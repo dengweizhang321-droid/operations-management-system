@@ -1,0 +1,271 @@
+"""“新建备货计划并提交审批”在钉钉里的样子。库存写入服务用假的，钉钉收发走真实队列。"""
+from __future__ import annotations
+
+from datetime import timedelta
+import json
+from unittest.mock import patch
+
+from django.utils import timezone
+
+from . import action_drafts, action_outcomes, business_actions, dingtalk, models as m, pi_full_auto
+from . import replenishment_actions, replenishment_ticker, system_actions
+from .policy import AiError
+from .project_models import AiConfirmedActionDraft
+from .test_business_actions import INV
+from .test_dingtalk_quick_confirm import QuickConfirmCase
+
+PATH = "/api/inventory/replenishment/submissions"
+ORDER = (INV, {
+    "subAction": "submit_replenishment", "warehouse": "广东仓", "buyer": "张采购", "operatorName": "李运营",
+    "department": "运营组", "planType": "日常备货", "orderDate": "2026-12-26",
+    "items": [{"productCode": "A", "plannedQuantity": 38}, {"productCode": "B", "plannedQuantity": 21}],
+})
+
+
+class FakeWriter:
+    """库存写入服务的提交接口：只记下收到了什么。"""
+
+    def __init__(self):
+        self.calls, self.submitted, self.followups, self.acked = [], {}, [], []
+        self.problems, self.notices = [], []
+        self.answer = {"handled": False, "text": "", "followup": None}
+        self.lose_submit = False
+
+    def of(self, action):
+        return [payload for payload in self.calls if payload["action"] == action]
+
+    def __call__(self, payload):
+        self.calls.append(payload)
+        action = payload["action"]
+        if action == "preview":
+            rows = [{"productCode": row["productCode"], "productName": "货品" + row["productCode"],
+                     "supplier": "供应商甲", "warehouse": row["warehouse"],
+                     "plannedQuantity": row["plannedQuantity"]} for row in payload["rows"]]
+            total = sum(row["plannedQuantity"] for row in rows)
+            return {
+                "ok": not self.problems, "problems": self.problems, "contentSha256": "a" * 64,
+                "totalQuantity": total, "rows": rows,
+                "approvals": [{
+                    "buyer": "张采购", "operator": "李运营", "warehouse": "广东仓", "supplier": "供应商甲",
+                    "count": len(rows), "quantity": total, "mode": "click", "mainProductCode": rows[0]["productCode"],
+                    "productCodes": [row["productCode"] for row in rows],
+                }],
+                "group": {"name": "志高/特睿思备货计划群", "robot": "志高助手", "mentions": ["张采购"]},
+            }
+        if action == "submit":
+            self.submitted.setdefault(payload["sourceKey"], payload)
+            if self.lose_submit:
+                raise action_outcomes.mark_unknown(AiError("库存写入服务没有回应", "writer_timeout", 503))
+            return {"ok": True, "submissionId": "s1", "importedCount": len(payload["rows"]), "planIds": []}
+        if action == "status":
+            found = payload["sourceKey"] in self.submitted
+            return {"found": found, "status": "completed" if found else "",
+                    "text": "这次备货已经提交过，没有再发起，也没有再发群。" if found else ""}
+        if action == "reply":
+            return self.answer
+        if action == "followup":
+            return {"lines": ["影响：按“已发起”处理备货3021，只补发群消息，不会再发起审批。"]}
+        if action == "followupRun":
+            self.followups.append(payload)
+            return {"text": "已按“已发起”处理，不会再发起审批。群消息发出后告诉你。"}
+        if action == "tick":
+            return {"enabled": True, "retryAfter": 60, "notices": self.notices}
+        if action == "ack":
+            self.acked.append((payload["submissionId"], payload["seq"]))
+            return {"ok": True}
+        raise AssertionError("unexpected " + action)
+
+
+class SubmitCase(QuickConfirmCase):
+    def setUp(self):
+        super().setUp()
+        self.writer = FakeWriter()
+        for target in (replenishment_actions, replenishment_ticker):
+            patcher = patch.object(target, "switches", return_value={"enabled": True, "systemLaunch": False})
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _request(self, method, base, path, principal, *, payload=None, query="", **kwargs):
+        if path == PATH:
+            return self.writer(payload)
+        return super()._request(method, base, path, principal, payload=payload, query=query, **kwargs)
+
+    def ordered(self, **where):
+        return self.order(ORDER, **where)
+
+    def confirm(self):
+        return self.say(f"确认 {self.codes()[-1]}")
+
+
+class SummaryTests(SubmitCase):
+    def test_the_summary_says_what_goes_out_and_that_it_cannot_be_taken_back(self):
+        summary = self.ordered()
+        for expected in (
+            "新建备货计划并提交审批",
+            "影响：新建 2 条计划 → 写进备货表 → 发起 1 张审批 → 发 1 条群消息。审批和群消息发出后，系统收不回。",
+            "发群时审批还没通过。之后被驳回，群消息也收不回。",
+            "数量：2 个货品，共 59 件",
+            "A 货品A｜38 件", "B 货品B｜21 件",
+            "供应商甲，2 个货品，59 件。用 A 这一行发起，全部明细做成 1 张图附上",
+            "发起人 李运营，要本人在备货表点“备货流程发起”",
+            "由「志高助手」发到「志高/特睿思备货计划群」，@张采购",
+        ):
+            with self.subTest(expected=expected):
+                self.assertIn(expected, summary.replace("＠", "@"))
+        self.assertNotIn("直接回复「确认」", summary)
+        self.assertEqual((self.writer.of("submit"), self.statuses()), ([], ["draft"]))
+
+    def test_a_bare_word_never_submits(self):
+        self.ordered()
+        reply = self.say("确认")
+        self.assertIn("这次没有执行", reply)
+        self.assertIn("发起审批", reply)
+        self.assertEqual(self.writer.of("submit"), [])
+
+    def test_what_cannot_be_submitted_is_said_before_there_is_anything_to_confirm(self):
+        self.writer.problems = ["A：缺部门、下单日期", "B：是草稿，只能提交已确认的计划"]
+        with self.assertRaisesMessage(AiError, "A：缺部门、下单日期"):
+            self.draft(*ORDER)
+        self.assertEqual(self.statuses(), [])
+
+    def test_too_much_for_one_summary_is_refused_not_cut(self):
+        items = [{"productCode": code, "plannedQuantity": 1, "notes": code * 190} for code in ("A", "B", "C")] * 6
+        with self.assertRaisesMessage(AiError, "放不下完整摘要"):
+            self.draft(INV, {**ORDER[1], "items": items})
+
+    def test_the_web_cannot_draft_it(self):
+        with self.assertRaisesMessage(AiError, "钉钉私聊"):
+            action_drafts.create_draft(
+                {"actionKind": INV, "title": "t", "sourceChannel": "web", "payload": dict(ORDER[1])}, self.a)
+        self.assertEqual(self.writer.calls, [])
+
+
+class ConfirmTests(SubmitCase):
+    def test_the_code_starts_it_once_and_answers_started(self):
+        self.ordered()
+        reply = self.confirm()
+        self.assertIn("已开始，做完在这里告诉你", reply)
+        self.assertNotIn("执行状态", reply)
+        (sent,) = self.writer.of("submit")
+        draft = AiConfirmedActionDraft.objects.get()
+        self.assertEqual(
+            (sent["sourceKey"], sent["contentSha256"], sent["confirmerUserId"], len(sent["rows"])),
+            (f"ai-act-{draft.id}", "a" * 64, "a", 2))
+        again = self.confirm()
+        self.assertIn("已经提交过，没有再发起，也没有再发群", again)
+        self.assertEqual(len(self.writer.of("submit")), 1)
+
+    def test_a_group_or_the_web_cannot_confirm_it(self):
+        self.ordered(group=True)
+        reply = self.say(f"@志高助手 确认 {self.codes()[-1]}", group=True)
+        self.assertIn("私聊", reply)
+        draft = AiConfirmedActionDraft.objects.get()
+        with self.assertRaises(AiError):
+            action_drafts.confirm_and_execute(
+                {"action": "confirm", "id": draft.id, "expectedDigest": draft.payload_digest}, self.a)
+        self.assertEqual((self.writer.of("submit"), self.statuses()), ([], ["draft"]))
+
+    def test_a_lost_answer_is_looked_up_not_resent(self):
+        self.ordered()
+        self.writer.lose_submit = True
+        first = self.confirm()
+        self.assertIn("⚠️", first)
+        self.writer.lose_submit = False
+        again = self.confirm()
+        self.assertIn("已经提交过", again)
+        self.assertEqual((len(self.writer.of("submit")), self.statuses()), (1, ["executed"]))
+
+    def test_full_authorization_still_cannot_skip_the_code(self):
+        with patch.object(pi_full_auto, "is_operation_full_auto", return_value=True), \
+                patch.object(action_drafts, "dispatch_action_payload") as write:
+            with self.assertRaisesMessage(AiError, "钉钉私聊"):
+                pi_full_auto.run_command(
+                    "execute_inventory_plan_action", {**ORDER[1], "title": "备货"}, _operation(self.a), self.a, "r1")
+        write.assert_not_called()
+
+
+class ReplyTests(SubmitCase):
+    def test_words_nothing_is_waiting_for_reach_the_model_as_usual(self):
+        self.say("继续")
+        self.assertEqual(self.asked, ["继续"])
+        self.assertEqual([call["word"] for call in self.writer.of("reply")], ["continue"])
+
+    def test_a_word_is_answered_by_the_writer_without_the_model(self):
+        self.writer.answer = {"handled": True, "text": "好的，从没做完的地方接着做。", "followup": None}
+        self.assertIn("接着做", self.say("继续。"))
+        self.assertEqual(self.asked, [])
+
+    def test_in_a_group_the_word_is_ordinary(self):
+        self.say("@志高助手 继续", group=True)
+        self.assertEqual(self.writer.of("reply"), [])
+
+    def test_switched_off_the_word_is_ordinary(self):
+        with patch.object(replenishment_actions, "switches", return_value={"enabled": False, "systemLaunch": False}):
+            self.say("继续")
+        self.assertEqual((self.writer.calls, self.asked), ([], ["继续"]))
+
+    def test_sending_only_the_group_message_takes_a_code(self):
+        self.writer.answer = {
+            "handled": True, "text": "表里还没有链接。要按“已发起”处理，只补发群消息吗？",
+            "followup": {"step": "declare_launched", "approvalId": 7},
+        }
+        reply = self.say("已经发起了")
+        self.assertIn("只补发群消息吗", reply)
+        self.assertIn("不会再发起审批", reply)
+        self.assertIn(f"确认 {self.codes()[0]}", reply)
+        self.assertIn("这次没有执行", self.say("确认"))
+        self.assertEqual(self.writer.followups, [])
+        self.assertIn("已按“已发起”处理", self.confirm())
+        self.assertEqual(
+            [(call["step"], call["approvalId"]) for call in self.writer.followups], [("declare_launched", 7)])
+
+
+class NoticeTests(SubmitCase):
+    def notify(self):
+        draft = AiConfirmedActionDraft.objects.order_by("created_at").first()
+        self.writer.notices = [{
+            "submissionId": "s1", "sourceKey": f"ai-act-{draft.id}", "confirmedBy": self.a.email,
+            "seq": 1, "kind": "completed", "text": "备货3021 的审批已发起，群消息已发",
+        }]
+        replenishment_ticker.tick_once(post=system_actions._signed_request_json, config_reader=lambda: self.config)
+
+    def test_the_result_comes_back_to_the_same_private_chat_once(self):
+        self.ordered()
+        self.confirm()
+        sent = len(self.outbox)
+        self.notify()
+        self.notify()
+        self.work()
+        self.assertEqual(len(self.outbox), sent + 1)
+        self.assertIn("备货3021 的审批已发起，群消息已发", self.outbox[-1])
+        self.assertEqual(self.writer.acked, [("s1", 1), ("s1", 1)])
+
+    def test_after_a_notice_a_bare_word_no_longer_means_the_earlier_summary(self):
+        self.ordered()
+        self.confirm()
+        self.order((INV, {"subAction": "sync_plan_to_dingtalk", "planIds": ["p1"]}), words="同步一下")
+        self.notify()
+        self.work()
+        self.later()
+        self.assertIn("这次没有执行", self.say("确认"))
+
+    def test_a_notice_without_a_chat_to_go_to_stays_unacknowledged(self):
+        self.ordered()
+        self.confirm()
+        self.config["groups"] = []  # 配置变了，旧会话不能再发
+        self.notify()
+        self.assertEqual(self.writer.acked, [])
+
+
+def _operation(principal):
+    import json as _json
+
+    from . import pi_service
+    from .pi_models import PiOperation, PiSession
+
+    created = pi_service.create_session(
+        {"clientRequestId": "req-submit-fa", "engine": "codex", "executionAuthorization": "full_auto"}, principal)
+    return PiOperation.objects.create(
+        id="pi-op-submit", session=PiSession.objects.get(pk=created["session"]["id"]),
+        client_request_id="c-submit", request_digest="d", epoch=1, generation=1, seq=1, actor_role="admin",
+        scope_json="null", payload_json=_json.dumps({"engine": "codex", "message": "建备货", "fullAuto": True}))

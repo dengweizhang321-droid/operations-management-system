@@ -63,8 +63,11 @@ class Command(BaseCommand):
                 dingtalk_schedules.recover_interrupted()
                 self.stdout.write('{"status":"started","worker":"schedules"}')
                 # 备货提交审批单独一个线程：上传附图要几十秒，不能拖住定时发送。
-                threading.Thread(target=replenishment_ticker.run_forever, daemon=True,
-                                 name="replenishment-ticker").start()
+                threading.Thread(
+                    target=replenishment_ticker.run_forever, daemon=True, name="replenishment-ticker",
+                    # 锁连接只给主线程用，这里单独读配置。
+                    kwargs={"config_reader": lambda: dingtalk_settings.effective(
+                        dingtalk.load_config(options["config"]))}).start()
                 self.run_schedules(reader)
         except KeyboardInterrupt:
             self.stdout.write('{"status":"stopped"}')

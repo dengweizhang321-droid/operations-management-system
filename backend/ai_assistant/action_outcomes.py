@@ -237,6 +237,30 @@ def _query_receipts(ids: list[str], principal) -> dict[str, Any]:
     return receipts if isinstance(receipts, dict) else {}
 
 
+def _reconcile_submission(row, principal) -> None:
+    """建计划和登记是一个事务：按来源标识查得到就是做了，过了时限还查不到就是没做。"""
+    from . import replenishment_actions
+
+    try:
+        found = replenishment_actions.status(row.id, principal)
+    except AiError as error:
+        raise mark_unknown(AiError(
+            _unknown_message(row, f"暂时查不到库存服务的记录：{error}"), RESULT_UNKNOWN_CODE, 503)) from error
+    if found.get("found"):
+        _store(row, "executed", receipt={
+            "channel": "inventory_writer_hmac", "actionKind": row.action_kind,
+            "confirmedBy": principal.email.lower(), "reconciled": True,
+            "result": {"ok": True, "subAction": "submit_replenishment"},
+        })
+        return
+    if row.confirmed_at and timezone.now() - row.confirmed_at > STALE_CONFIRMED:
+        message = "库存服务没有这次提交的记录，没有建计划；请重新下指令"
+        _store(row, "failed", error_message=message, receipt={"outcome": "failed"})
+        raise AiError(message, "action_failed", 409)
+    raise mark_unknown(AiError(
+        _unknown_message(row, "库存服务还没有这次提交的记录，过一会儿回同一个确认码查"), RESULT_UNKNOWN_CODE, 503))
+
+
 def reconcile(row, principal) -> None:
     """Find out what an unfinished draft did, without running anything.
 
@@ -245,6 +269,9 @@ def reconcile(row, principal) -> None:
     # First, so that a receipt stuck at "processing" cannot keep the draft open forever.
     if _is_stale(row):
         _store(row, "failed", error_message=_unknown_message(row, "执行中断，没有留下结果"), receipt={"outcome": "unknown"})
+    if _payload(row).get("subAction") == "submit_replenishment":
+        _reconcile_submission(row, principal)
+        return
     ids = receipt_ids(row)
     detail = "这类操作无法自动查询结果"
     if ids:

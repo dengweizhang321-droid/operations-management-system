@@ -1,0 +1,264 @@
+"""“新建备货计划并提交审批”的钉钉那一半：写摘要、确认后交给库存服务、回话和通知。
+
+建计划、写备货表、发起审批、发群都在库存写入服务里做，这里只通过内部接口调用。
+只能在和机器人的私聊里下达和确认：结果、提醒都回到同一个私聊。
+"""
+from __future__ import annotations
+
+from datetime import timedelta
+import json
+import logging
+import math
+import re
+
+from django.utils import timezone
+
+from inventory.replenishment_table import switches
+
+from . import models as m
+from .policy import AiError, digest, dingtalk_colleague_scope, mutation
+
+
+SUBMIT = "submit_replenishment"
+FOLLOWUP = "replenishment_followup"
+ACTIONS = (SUBMIT, FOLLOWUP)
+PATH = "/api/inventory/replenishment/submissions"
+PRIVATE_ONLY = "备货提交审批只能在和志高助手的钉钉私聊里下达和确认"
+REPLY_WORDS = {
+    "继续": "continue", "已经发起了": "declared", "已发起": "declared",
+    "没有发起": "not_launched", "没发起": "not_launched", "重新出图": "rebuild",
+}
+_SENTENCE_END = "。．.！!～~"
+ROWS_PER_IMAGE = 15
+_NOTICE_MARK = {"completed": "📦 ", "stopped": "⚠️ ", "uncertain": "⚠️ "}
+# 每一项在全部行里都一样时只写一次。
+_FIELDS = (
+    ("buyer", "采购"), ("operatorName", "运营"), ("warehouse", "仓库"), ("department", "部门"),
+    ("requiresInspection", "验货"), ("orderDate", "下单日期"), ("supplier", "供应商"), ("planType", "备货类型"),
+    ("expectedArrivalDate", "预计到货日"), ("expectedConsumptionDays", "预计消耗天数"), ("notes", "备注"),
+)
+logger = logging.getLogger(__name__)
+
+
+def _post(principal, payload: dict, *, timeout: int = 90, request_id: str | None = None) -> dict:
+    from . import system_actions
+
+    return system_actions._signed_request_json(
+        "POST", system_actions._inventory_writer_base(), PATH, principal, payload=payload, request_id=request_id,
+        timeout=timeout, error_code="replenishment_submission_failed", service_label="库存写入服务")
+
+
+# -- 摘要 ------------------------------------------------------------------
+
+def _bound_sender(principal) -> str:
+    """出摘要时还拿不到发消息的人：账号只绑了一个钉钉用户时按它算。"""
+    from . import action_drafts
+
+    try:
+        config = action_drafts._default_dingtalk_config_reader()()
+        found = [item["senderId"] for item in config["bindings"] if item["ownerEmail"] == principal.email.lower()]
+    except Exception:
+        return ""
+    return found[0] if len(found) == 1 else ""
+
+
+def confirmer_for(row, principal, conversation_type: str, conversation_id: str) -> str:
+    """确认这一步只认本人私聊；返回私聊里那个人的钉钉用户号。"""
+    if row.source_channel != "dingtalk" or conversation_type != "1" or not conversation_id:
+        raise AiError(f"{PRIVATE_ONLY}；这次没有执行", "access_denied", 403)
+    sender = (m.AiDingTalkSession.objects
+              .filter(conversation_type="1", external_conversation_id=conversation_id,
+                      owner_email=principal.email.lower())
+              .order_by("-created_at").values_list("sender_id", flat=True).first())
+    return sender or ""
+
+
+def _value(key: str, value) -> str:
+    from .business_actions import _show
+
+    if key == "requiresInspection":
+        return "需验货" if value else "不验货"
+    return _show(value)
+
+
+def submit_lines(payload: dict, principal, pins: dict | None) -> list[str]:
+    from . import business_actions
+
+    rows = business_actions._creation_rows("batch_create_plans", payload)
+    confirmer = (pins or {}).get("confirmerUserId") or _bound_sender(principal)
+    preview = _post(principal, {
+        "action": "preview", "rows": rows, "acknowledgeStale": payload.get("acknowledgeStale") is True,
+        "confirmerUserId": confirmer,
+    })
+    clean = business_actions._clean
+    if not preview.get("ok"):
+        problems = preview.get("problems") or ["库存服务没有说明原因"]
+        raise business_actions._bad("不能提交审批：\n" + "\n".join(clean(str(item)) for item in problems))
+    if pins is not None:
+        pins["submission"] = {"contentSha256": preview["contentSha256"], "confirmerUserId": confirmer}
+
+    facts = {(item["productCode"], item["warehouse"]): item for item in preview["rows"]}
+    detail = {}
+    for row in rows:
+        key = (row["productCode"], row["warehouse"])
+        detail[key] = {**row, "productName": facts[key]["productName"], "supplier": facts[key]["supplier"]}
+    values = list(detail.values())
+    common = [(key, label) for key, label in _FIELDS
+              if values[0].get(key) not in (None, "") and len({str(row.get(key)) for row in values}) == 1]
+    shared = {key for key, _label in common}
+
+    def line(row: dict) -> str:
+        extra = "".join(
+            f"｜{label} {_value(key, row.get(key))}" for key, label in _FIELDS
+            if key not in shared and key != "supplier" and row.get(key) not in (None, ""))
+        return (f"  {clean(row['productCode'])} {clean(row['productName'])}｜{row['plannedQuantity']} 件{extra}")
+
+    approvals, total = preview["approvals"], preview["totalQuantity"]
+    lines = [
+        f"影响：新建 {len(values)} 条计划 → 写进备货表 → 发起 {len(approvals)} 张审批 → 发 1 条群消息。"
+        "审批和群消息发出后，系统收不回。",
+        "注意：发群时审批还没通过。之后被驳回，群消息也收不回。",
+        f"数量：{len(values)} 个货品，共 {total} 件",
+    ]
+    for approval in approvals:
+        if len(approvals) > 1:
+            lines.append(f"{clean(approval['supplier'])}：")
+        lines.extend(line(detail[code, approval["warehouse"]]) for code in approval["productCodes"])
+    if common:
+        lines.append("每条相同：" + "；".join(f"{label} {_value(key, values[0][key])}" for key, label in common))
+    lines.append(f"发起审批：{len(approvals)} 张")
+    for index, approval in enumerate(approvals, start=1):
+        count, operator = approval["count"], clean(approval["operator"])
+        pictures = (f"全部明细做成 {math.ceil(count / ROWS_PER_IMAGE)} 张图附上"
+                    if count > 1 else "只有一个货品，不附图")
+        who = (f"发起人 {operator}（就是你本人），由系统发起" if approval["mode"] == "system"
+               else f"发起人 {operator}，要本人在备货表点“备货流程发起”")
+        lines.append(f"  第 {index} 张：{clean(approval['supplier'])}，{count} 个货品，{approval['quantity']} 件。"
+                     f"用 {clean(approval['mainProductCode'])} 这一行发起，{pictures}。{who}")
+    group = preview["group"]
+    mentions = "、".join("@" + clean(name) for name in group["mentions"])
+    lines.append(f"发群消息：1 条，审批发起后马上发，不等通过。由「{group['robot']}」发到「{group['name']}」，{mentions}。"
+                 "内容是上面的清单，按采购和工厂分段，末尾写“审批中，通过后再下单”")
+    return lines
+
+
+def followup_lines(payload: dict, principal) -> list[str]:
+    from .business_actions import _clean
+
+    answered = _post(principal, {
+        "action": "followup", "step": str(payload.get("step") or ""), "approvalId": payload.get("approvalId")})
+    return [_clean(str(line)) if not str(line).startswith("  ") else "  " + _clean(str(line).strip())
+            for line in answered["lines"]]
+
+
+# -- 执行和结果 -------------------------------------------------------------
+
+def execute(payload: dict, principal, *, request_id: str | None, pins: dict | None) -> dict:
+    from . import system_actions
+
+    if payload.get("subAction") == FOLLOWUP:
+        answered = _post(
+            principal, {"action": "followupRun", "step": payload["step"], "approvalId": payload["approvalId"]},
+            request_id=system_actions._sub_request_id(request_id, "inv-follow"))
+        return {"ok": True, "subAction": FOLLOWUP, "text": answered["text"]}
+    approved = (pins or {}).get("submission")
+    if not approved or not request_id:
+        raise AiError("这张草稿没有经过内容核对，本次没有执行", "conflict", 409)
+    result = _post(principal, {
+        "action": "submit", "rows": system_actions.batch_plan_rows(payload),
+        "acknowledgeStale": payload.get("acknowledgeStale") is True,
+        "confirmerUserId": approved["confirmerUserId"], "confirmerName": "",
+        "sourceKey": request_id, "contentSha256": approved["contentSha256"],
+    }, timeout=150, request_id=system_actions._sub_request_id(request_id, "inv-submit"))
+    return {"ok": True, "subAction": SUBMIT, "submissionId": result.get("submissionId"),
+            "planIds": result.get("planIds") or [], "importedCount": result.get("importedCount")}
+
+
+def source_key(draft_id: str) -> str:
+    """和执行时给库存服务的来源标识一致。"""
+    return f"ai-act-{draft_id[:96]}"
+
+
+def status(draft_id: str, principal) -> dict:
+    return _post(principal, {"action": "status", "sourceKey": source_key(draft_id)}, timeout=15)
+
+
+def confirmed_reply(item: dict, code: str, result: dict, principal) -> str:
+    """确认码回过去之后说的话；不是这类动作返回空串。"""
+    receipt = item.get("receipt") if isinstance(item.get("receipt"), dict) else {}
+    done = receipt.get("result") if isinstance(receipt.get("result"), dict) else {}
+    action = done.get("subAction")
+    if action == FOLLOWUP:
+        return str(done.get("text") or "已处理")
+    if action != SUBMIT:
+        return ""
+    if result.get("replayed"):
+        try:
+            found = status(item["id"], principal)
+        except AiError:
+            return f"这次备货已经确认过了（确认码 {code}），没有再做一遍。"
+        return str(found.get("text") or "这次备货已经确认过了，没有再做一遍。")
+    return f"已开始，做完在这里告诉你，大约几分钟。（确认码 {code}）"
+
+
+# -- 私聊里的几句话 ---------------------------------------------------------
+
+def handle_reply(receipt, principal, session) -> str | None:
+    """“继续”“已经发起了”等。没有等着的事时返回 None，按普通聊天处理。返回的文字已排好版。"""
+    from . import action_drafts, business_actions, dingtalk_display
+    from .project_models import AiConfirmedActionDraft
+
+    if session.conversation_type != "1" or receipt.attachments_json != "[]":
+        return None
+    word = REPLY_WORDS.get(re.sub(r"\s+", "", receipt.prompt or "").rstrip(_SENTENCE_END))
+    if not word or principal.role != "admin" or principal.scope is not None or not switches()["enabled"]:
+        return None
+    try:
+        answered = _post(principal, {"action": "reply", "word": word}, timeout=60)
+    except AiError as error:
+        return f"⚠️ 这次没有处理：{dingtalk_display.chat_lines(str(error))}"
+    if not answered.get("handled"):
+        return None
+    text = dingtalk_display.chat_lines(str(answered["text"]))
+    followup = answered.get("followup")
+    if not followup:
+        return text
+    try:
+        item = action_drafts.create_draft({
+            "actionKind": "inventory_plan_action", "title": "备货审批后续", "sourceChannel": "dingtalk",
+            "payload": {"subAction": FOLLOWUP, "step": followup["step"], "approvalId": followup["approvalId"]},
+        }, principal)["item"]
+    except AiError as error:
+        return f"{text}\n\n⚠️ 这次没能出确认摘要：{dingtalk_display.chat_lines(str(error))}"
+    business_actions.bind_conversation(item["id"], session.external_conversation_id, principal)
+    row = AiConfirmedActionDraft.objects.get(id=item["id"])
+    return text + dingtalk_display.business_block(row, "", False)
+
+
+# -- 后台做完之后告诉确认人 -------------------------------------------------
+
+def queue_notice(notice: dict, config: dict) -> bool:
+    """放进机器人的发送队列，发回下单的那个私聊。放进去了（或早已放过）返回 True。"""
+    from .dingtalk import guard, plain_reply
+    from .dingtalk_display import chat_lines, paragraphs
+    from .project_models import AiConfirmedActionDraft
+
+    key = str(notice.get("sourceKey") or "")
+    row = AiConfirmedActionDraft.objects.filter(id=key.removeprefix("ai-act-")).first()
+    if not key.startswith("ai-act-") or row is None:
+        return False
+    conversation = str(json.loads(row.payload_json or "{}").get("sourceConversationId") or "")
+    session = (m.AiDingTalkSession.objects.filter(
+        conversation_type="1", external_conversation_id=conversation, owner_email=row.owner_email,
+        config_digest=digest(config),
+    ).order_by("-created_at").first())
+    if session is None:
+        return False  # 配置变过，等这个人下一次发消息建出新会话再送
+    identifier = digest(["replenishment-notice", notice["submissionId"], notice["seq"]])
+    message = paragraphs(chat_lines(plain_reply(_NOTICE_MARK.get(notice.get("kind"), "") + str(notice["text"]))))
+    with dingtalk_colleague_scope(), mutation(guard(session, config)):
+        m.AiDingTalkReceipt.objects.get_or_create(pk=identifier, defaults={
+            "session": session, "payload_digest": identifier, "prompt": "", "reply": message,
+            "status": "ready", "ack_status": "sent",
+        })
+    return True
