@@ -29,6 +29,7 @@ read_patterns = [
     path("replenishment", views.replenishment, name="inventory-replenishment"),
     path("replenishment/summary", views.replenishment_summary_view, name="inventory-replenishment-summary"),
     path("replenishment/arrivals", arrival_views.endpoint, name="inventory-replenishment-arrivals"),
+    path("purchase-sheet", views.purchase_sheet_view, name="inventory-purchase-sheet"),
     path("bulk-holds", views.bulk_holds, name="inventory-bulk-holds"),
     path("settings", views.settings_view, name="inventory-settings"),
     path("warehouse-mappings", views.warehouse_mappings, name="inventory-warehouse-mappings"),

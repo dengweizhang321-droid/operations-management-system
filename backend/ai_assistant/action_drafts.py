@@ -349,12 +349,23 @@ def _validate_kind_payload(action_kind: str, payload: dict[str, Any]) -> dict[st
         return out
     if action_kind == "dingtalk_bot_notify_draft":
         target_kind = choice(str(payload.get("targetKind") or ""), ["staff", "group"], "targetKind")
-        return {
+        out = {
             "targetKind": target_kind,
             "targetId": text(str(payload.get("targetId") or ""), "targetId", 256),
             "targetLabel": text(str(payload.get("targetLabel") or ""), "targetLabel", 120, empty=True),
             "content": text(str(payload.get("content") or ""), "content", 6000),
         }
+        if payload.get("purpose") == "purchase_sheet_group_notify":
+            out["purpose"] = "purchase_sheet_group_notify"
+            for key in ("totalQuantity", "supplierCount", "itemCount"):
+                val = payload.get(key)
+                if type(val) is int and val >= 0:
+                    out[key] = val
+            if payload.get("generatedDate"):
+                out["generatedDate"] = text(str(payload["generatedDate"]), "generatedDate", 32, empty=True)
+            if type(payload.get("suppressed")) is bool:
+                out["suppressed"] = payload["suppressed"]
+        return out
     if action_kind == "system_autoimport_trigger_draft":
         out = {}
         if payload.get("logicalRunId"):
@@ -616,6 +627,11 @@ def create_draft(body: dict[str, Any], principal, *, stock_warning: str | None =
     with mutation(principal):
         now = timezone.now()
         confirm_code = _generate_confirm_code(principal.email)
+        risk_level = (
+            "high"
+            if clean_payload.get("purpose") == "purchase_sheet_group_notify"
+            else RISK_BY_KIND[action_kind]
+        )
         row = AiConfirmedActionDraft.objects.create(
             id=uid("ai-act-draft"),
             owner_email=principal.email.lower(),
@@ -628,7 +644,7 @@ def create_draft(body: dict[str, Any], principal, *, stock_warning: str | None =
             confirm_code=confirm_code,
             source_channel=source_channel,
             expires_at=now + timedelta(minutes=DRAFT_TTL_MINUTES),
-            risk_level=RISK_BY_KIND[action_kind],
+            risk_level=risk_level,
             status="draft",
             created_at=now,
             updated_at=now,

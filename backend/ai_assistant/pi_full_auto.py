@@ -24,7 +24,7 @@ from typing import Any
 from django.db.models import Q
 from django.utils import timezone
 
-from . import action_cards, action_drafts, action_outcomes, business_actions, dws_bridge, pi_service as service
+from . import action_cards, action_drafts, action_outcomes, business_actions, dws_bridge, execution_guardrails, pi_service as service
 from . import replenishment_actions
 from .chat import audit
 from .pi_models import PiOperation, PiSession, PiWorkspace
@@ -290,11 +290,29 @@ def run_command(name: str, args: dict[str, Any], operation: PiOperation, princip
     owner_email = principal.email.lower()
     started = timezone.now()
 
+    # Step 6-2: Emergency stop hard-blocks ALL automatic execution and auto-triggered drafts immediately.
+    execution_guardrails.check_emergency_stop(
+        principal=principal,
+        action_kind=action_kind,
+        request_id=request_id,
+        source="pi_full_auto" if full_auto else "pi_auto_trigger",
+    )
+
     # Ordering on out-of-date stock takes a person: the model setting the flag is not consent.
     ignores_stale = clean_payload.get("acknowledgeStale") is True or clean_payload.get("skipFreshnessCheck") is True
-    # 发审批、发群收不回：全程授权也要本人输确认码（网页上出不了这张草稿，会直接拒绝）。
-    needs_code = clean_payload.get("subAction") in replenishment_actions.ACTIONS
-    if not full_auto or ignores_stale or needs_code:
+    # 发审批、发群收不回，采购清单发群草稿永久禁止免确认：全程授权也要本人输确认码。
+    needs_code = (
+        clean_payload.get("subAction") in replenishment_actions.ACTIONS
+        or clean_payload.get("purpose") == "purchase_sheet_group_notify"
+    )
+    # Step 6-4: Optional low-risk whitelist auto-approval (default OFF; hard-excludes high-risk actions in code).
+    low_risk_auto = (
+        not full_auto
+        and not ignores_stale
+        and not needs_code
+        and execution_guardrails.is_low_risk_auto_approved(action_kind, clean_payload)
+    )
+    if (not full_auto and not low_risk_auto) or ignores_stale or needs_code:
         # Read before the lock: it is the one row every AI write waits on.
         stock_warning = action_drafts.stale_stock_warning(action_kind, clean_payload, principal)
         described = None
@@ -351,7 +369,18 @@ def run_command(name: str, args: dict[str, Any], operation: PiOperation, princip
             "message": f"已生成待确认动作草稿（确认码 {confirm_code}，15 分钟内有效，尚未直接落库）。{next_step}",
         }
 
-    # Full-auto path: Phase 1 (inside mutation) — idempotency check + reserve confirmed ledger row
+    # Step 6-2: Hard guardrails before claiming ledger row (emergency stop -> per-turn cap A10 -> daily count & qty quota).
+    execution_guardrails.guard_automated_action(
+        action_kind,
+        clean_payload,
+        principal=principal,
+        operation_id=operation.id,
+        request_id=request_id,
+        source="low_risk_auto_approve" if low_risk_auto else "pi_full_auto",
+    )
+
+    # Full-auto / low-risk auto-approve path: Phase 1 (inside mutation) — idempotency check + reserve confirmed ledger row
+    exec_mode = "low_risk_auto_approve" if low_risk_auto else "full_auto"
     with mutation(principal):
         # By what would be written, not by its wording: a retry after a timeout renames it.
         content = action_outcomes.content_digest(action_kind, clean_payload)
@@ -470,6 +499,8 @@ def run_command(name: str, args: dict[str, Any], operation: PiOperation, princip
     receipt_with_meta = {
         **receipt,
         "autoConfirmed": True,
+        "lowRiskAutoApproved": bool(low_risk_auto),
+        "executionMode": exec_mode,
         "operationId": operation.id,
         "requestId": request_id,
     }
@@ -530,8 +561,9 @@ def run_command(name: str, args: dict[str, Any], operation: PiOperation, princip
     return {
         "ok": True,
         "complete": not missed,
-        "mode": "full_auto",
+        "mode": exec_mode,
         "autoExecuted": True,
+        "lowRiskAutoApproved": bool(low_risk_auto),
         "replayed": False,
         "draftId": draft_id,
         "actionKind": action_kind,

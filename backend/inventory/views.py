@@ -1043,3 +1043,23 @@ def replenishment_dispatch_confirm(request: HttpRequest) -> JsonResponse:
         )
     except Exception as error:
         return _error(error, "备货派单确认执行失败")
+
+
+@require_GET
+def purchase_sheet_view(request: HttpRequest) -> JsonResponse:
+    """Step 6-3: Read-only supplier-grouped purchase sheet (never mutates plans)."""
+    try:
+        from .purchase_sheet import build_purchase_sheet
+        principal = _principal(request, {"viewer", "analyst", "operator", "admin"})
+        _unknown(request, {"supplier", "warehouse"}, "采购清单汇总")
+        options: dict[str, object] = {}
+        supplier = _one(request, "supplier")
+        if supplier:
+            options["supplier"] = supplier
+        warehouse = _one(request, "warehouse")
+        if warehouse:
+            options["warehouse"] = warehouse
+        payload, revision = _consistent_read(lambda: build_purchase_sheet(principal, options))
+        return _json(payload, revision=revision)
+    except Exception as error:
+        return _error(error, "采购清单汇总生成失败")
