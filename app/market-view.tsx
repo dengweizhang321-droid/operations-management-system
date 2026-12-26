@@ -668,6 +668,7 @@ type BenchmarkMemberItem = {
   conversionBps: number | null;
   imageUrl: string;
   productUrl: string;
+  days21: number;
 };
 
 type BenchmarkGroupItem = {
@@ -691,22 +692,67 @@ type BenchmarkGroupItem = {
 };
 
 type SentinelResult = {
-  asOfDate: string;
+  dataDate: string | null;
   groupsScanned: number;
+  insufficientCount: number;
   anomalyCount: number;
   digest: string;
 };
 
+type BenchmarkCandidate = { skuCode: string; name: string; brand: string; days21: number; days7: number; medianRank: number | null; isOwnBrand: boolean };
+type BenchmarkCandidates = { key: string; categoryFound: boolean; items: BenchmarkCandidate[]; error: string };
+
+type BenchmarkForm = {
+  id: number | null;
+  name: string;
+  category: string;
+  scope: string;
+  dimension: "SKU" | "SPU";
+  own: string;
+  competitors: string;
+  rank: number;
+  price: string;
+  gmv: string;
+  notes: Record<string, string>;
+};
+
+// 上榜天数少于这个数，周比较时多半比不了。
+const BENCHMARK_REGULAR_DAYS = 10;
+
+const splitSkuCodes = (raw: string) => [...new Set(raw.split(/[\s,，;；]+/).map((code) => code.trim()).filter(Boolean))];
+
+function useBenchmarkCandidates(form: BenchmarkForm | null, skus: string[] | null) {
+  const [result, setResult] = useState<BenchmarkCandidates | null>(null);
+  let key = "";
+  if (form?.category && (skus === null || (skus.length > 0 && skus.length <= 50))) {
+    const params = new URLSearchParams({ action: "candidates", category: form.category, scope: form.scope || "pop", rankingDimension: form.dimension });
+    if (skus) params.set("skus", skus.join(","));
+    key = params.toString();
+  }
+  useEffect(() => {
+    if (!key) return;
+    const controller = new AbortController();
+    // 输 SKU 时等停手再查。
+    const timer = window.setTimeout(() => {
+      void readMarketJson<{ categoryFound: boolean; items: BenchmarkCandidate[] }>(`/api/market/benchmark-groups?${key}`, controller.signal)
+        .then((payload) => { if (!controller.signal.aborted) setResult({ key, categoryFound: payload.categoryFound, items: payload.items, error: "" }); })
+        .catch((reason) => { if (!controller.signal.aborted) setResult({ key, categoryFound: true, items: [], error: reason instanceof Error ? reason.message : "读取上榜情况失败" }); });
+    }, 400);
+    return () => { window.clearTimeout(timer); controller.abort(); };
+  }, [key]);
+  return key && result?.key === key ? result : null;
+}
+
 function MarketBenchmarkGroupsPanel({
   currentUser,
   selections,
-  defaultCategory,
+  categoryOptions,
   defaultScope,
   defaultDimension,
 }: {
   currentUser: CurrentUser;
   selections: MarketCompareSelection[];
-  defaultCategory: string;
+  categoryOptions: string[];
   defaultScope: string;
   defaultDimension: "SKU" | "SPU";
 }) {
@@ -718,24 +764,14 @@ function MarketBenchmarkGroupsPanel({
   const [error, setError] = useState("");
   const [feedback, setFeedback] = useState("");
   const [sentinelResult, setSentinelResult] = useState<SentinelResult | null>(null);
-  const [showCreate, setShowCreate] = useState(false);
+  const [form, setForm] = useState<BenchmarkForm | null>(null);
+  const [showCandidates, setShowCandidates] = useState(false);
 
-  const [formName, setFormName] = useState("");
-  const [formCategory, setFormCategory] = useState(defaultCategory || "商用净饮水设备");
-  const [formScope, setFormScope] = useState(defaultScope || "pop");
-  const [formDimension, setFormDimension] = useState<"SKU" | "SPU">(defaultDimension || "SKU");
-  const [formOwnSkus, setFormOwnSkus] = useState("");
-  const [formCompSkus, setFormCompSkus] = useState("");
-  const [formRankThreshold, setFormRankThreshold] = useState(10);
-  const [formPricePct, setFormPricePct] = useState("10.00");
-  const [formGmvPct, setFormGmvPct] = useState("25.00");
-
-  useEffect(() => {
-    if (defaultCategory) setFormCategory(defaultCategory);
-  }, [defaultCategory]);
-  useEffect(() => {
-    if (defaultScope) setFormScope(defaultScope);
-  }, [defaultScope]);
+  const ownCodes = splitSkuCodes(form?.own ?? "");
+  const competitorCodes = splitSkuCodes(form?.competitors ?? "").filter((code) => !ownCodes.includes(code));
+  const skuDays = useBenchmarkCandidates(form, [...ownCodes, ...competitorCodes]);
+  const candidates = useBenchmarkCandidates(showCandidates ? form : null, null);
+  const patchForm = (patch: Partial<BenchmarkForm>) => setForm((current) => (current ? { ...current, ...patch } : current));
 
   const loadGroups = useCallback(async (signal?: AbortSignal) => {
     setLoading(true);
@@ -763,57 +799,78 @@ function MarketBenchmarkGroupsPanel({
     [groups, selectedId],
   );
 
-  const prefillFromSelections = () => {
-    const codes = selections.map((s) => s.skuCode).filter(Boolean);
-    if (codes.length > 0) {
-      setFormOwnSkus(codes[0] ?? "");
-      setFormCompSkus(codes.slice(1).join(", "));
-      if (selections[0]?.category) setFormCategory(selections[0].category);
-      if (selections[0]?.scope) setFormScope(selections[0].scope);
-      if (selections[0]?.rankingDimension) setFormDimension(selections[0].rankingDimension);
-    }
-    setShowCreate(true);
+  const openCreate = () => {
+    const codes = selections.map((item) => item.skuCode).filter(Boolean);
+    const first = selections[0];
+    setForm({
+      id: null,
+      name: "",
+      category: first?.category ?? "",
+      scope: first?.scope || defaultScope || "pop",
+      dimension: first?.rankingDimension || defaultDimension || "SKU",
+      own: codes[0] ?? "",
+      competitors: codes.slice(1).join(", "),
+      rank: 20,
+      price: "10.00",
+      gmv: "30",
+      notes: {},
+    });
+    setShowCandidates(false);
   };
 
-  const createGroup = async () => {
-    if (!canManage || busy) return;
-    const splitCodes = (raw: string) => raw.split(/[\s,，;；]+/).map((s) => s.trim()).filter(Boolean);
-    const ownCodes = splitCodes(formOwnSkus);
-    const compCodes = splitCodes(formCompSkus);
+  const openEdit = (group: BenchmarkGroupItem) => {
+    const codesOf = (role: "own" | "competitor") => group.members.filter((m) => m.role === role).map((m) => m.skuCode).join(", ");
+    setForm({
+      id: group.id,
+      name: group.name,
+      category: group.category,
+      scope: group.scope,
+      dimension: group.rankingDimension,
+      own: codesOf("own"),
+      competitors: codesOf("competitor"),
+      rank: group.rankDropThreshold,
+      price: String(group.priceChangePctThreshold),
+      gmv: String(group.gmvChangePctThreshold),
+      notes: Object.fromEntries(group.members.map((m) => [m.skuCode, m.note])),
+    });
+    setShowCandidates(false);
+  };
+
+  const saveGroup = async () => {
+    if (!canManage || busy || !form) return;
     const members = [
-      ...ownCodes.map((skuCode) => ({ skuCode, role: "own" as const, note: "" })),
-      ...compCodes.filter((c) => !ownCodes.includes(c)).map((skuCode) => ({ skuCode, role: "competitor" as const, note: "" })),
+      ...ownCodes.map((skuCode) => ({ skuCode, role: "own" as const, note: form.notes[skuCode] ?? "" })),
+      ...competitorCodes.map((skuCode) => ({ skuCode, role: "competitor" as const, note: form.notes[skuCode] ?? "" })),
     ];
+    const editing = form.id !== null;
     setBusy(true);
     setError("");
     setFeedback("");
     try {
       const response = await fetch("/api/market/benchmark-groups", {
-        method: "POST",
+        method: editing ? "PATCH" : "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
-          name: formName.trim(),
-          category: formCategory.trim(),
-          scope: formScope.trim() || "pop",
-          rankingDimension: formDimension,
-          rankDropThreshold: formRankThreshold,
-          priceChangePctThreshold: formPricePct,
-          gmvChangePctThreshold: formGmvPct,
-          sentinelEnabled: true,
+          ...(editing ? { id: form.id } : { sentinelEnabled: true }),
+          name: form.name.trim(),
+          category: form.category.trim(),
+          scope: form.scope.trim() || "pop",
+          rankingDimension: form.dimension,
+          rankDropThreshold: form.rank,
+          priceChangePctThreshold: form.price,
+          gmvChangePctThreshold: form.gmv,
           members,
         }),
       });
       const payload = await response.json().catch(() => null) as { item?: BenchmarkGroupItem; error?: string } | null;
-      if (!response.ok || !payload?.item) throw new Error(payload?.error || "创建对标组失败");
-      setShowCreate(false);
-      setFormName("");
-      setFormOwnSkus("");
-      setFormCompSkus("");
-      setFeedback(`已创建对标组「${payload.item.name}」`);
+      if (!response.ok || !payload?.item) throw new Error(payload?.error || (editing ? "保存对标组失败" : "创建对标组失败"));
+      setForm(null);
+      setSentinelResult(null);
+      setFeedback(`${editing ? "已保存" : "已创建"}对标组「${payload.item.name}」`);
       await loadGroups();
       setSelectedId(payload.item.id);
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "创建对标组失败");
+      setError(reason instanceof Error ? reason.message : "保存对标组失败");
     } finally {
       setBusy(false);
     }
@@ -871,36 +928,80 @@ function MarketBenchmarkGroupsPanel({
     }
   };
 
+  const notCompared = Boolean(sentinelResult && sentinelResult.groupsScanned > 0 && sentinelResult.insufficientCount === sentinelResult.groupsScanned);
+  const quiet = Boolean(sentinelResult && sentinelResult.groupsScanned > 0 && !sentinelResult.anomalyCount && !sentinelResult.insufficientCount);
+  const skuHints = skuDays && !skuDays.error ? skuDays.items.filter((item) => item.days21 < BENCHMARK_REGULAR_DAYS) : [];
+  const hintsFor = (codes: string[]) => {
+    const low = skuHints.filter((item) => codes.includes(item.skuCode));
+    return low.length > 0 && <small className="bench-hint is-warn">{low.map((item) => item.days21
+      ? `${item.skuCode} 近 21 天只上榜 ${item.days21} 天，可能比不了` : `${item.skuCode} 近 21 天没上过榜，比不了`).join("；")}</small>;
+  };
+  const formCategories = form?.category && !categoryOptions.includes(form.category) ? [form.category, ...categoryOptions] : categoryOptions;
+  const categoryMissing = Boolean(form?.category && (skuDays?.categoryFound === false || candidates?.categoryFound === false));
+
   return <section className="panel market-section">
     <div className="section-header">
       <div>
-        <span className="eyebrow">BENCHMARK GROUPS &amp; 10:50 SENTINEL</span>
+        <span className="eyebrow">BENCHMARK GROUPS &amp; SENTINEL</span>
         <h2>持久化对标组与异动哨兵</h2>
-        <p>固定跟踪重点自有 SKU 与竞品 SKU 组合；每日 10:50 自动巡检价格、排名、销额异动与新黑马入榜，支持导出带图对标表。</p>
+        <p>固定跟踪自有 SKU 与竞品 SKU。每周对比一次名次和估算销额，也会找新冒出来的对手；支持导出带图对标表。自动发送要在“AI 助理 → 定时任务”里另外开启。</p>
       </div>
       <div className="market-ranking-actions">
         <button type="button" className="secondary-button" disabled={busy} onClick={() => void previewSentinel()}>运行哨兵预览</button>
-        {canManage && <button type="button" className="primary-button" onClick={prefillFromSelections}>新建对标组</button>}
+        {canManage && <button type="button" className="primary-button" onClick={openCreate}>新建对标组</button>}
       </div>
     </div>
     {(feedback || error) && <div className={`market-feedback ${error ? "error" : "success"}`}>{error || feedback}</div>}
-    {sentinelResult && <div className="market-feedback success" style={{ whiteSpace: "pre-wrap" }}>
-      <strong>哨兵检查结果（{sentinelResult.asOfDate} · 扫描 {count(sentinelResult.groupsScanned)} 组 · 发现 {count(sentinelResult.anomalyCount)} 条异动）</strong>
-      <div>{sentinelResult.digest}</div>
+    {sentinelResult && <div className={`market-feedback ${notCompared ? "error" : "success"}`} style={{ whiteSpace: "pre-wrap" }}>
+      <strong>哨兵检查结果（{sentinelResult.dataDate ? `数据到 ${sentinelResult.dataDate} · ` : ""}扫描 {count(sentinelResult.groupsScanned)} 组 · {notCompared ? "没比" : `发现 ${count(sentinelResult.anomalyCount)} 条异动`}）</strong>
+      <div>{quiet ? "这周没有明显变化。自动发送时，没有变化就不发消息。" : sentinelResult.digest}</div>
     </div>}
-    {showCreate && canManage && <div className="market-import-form" style={{ marginBottom: "1rem" }}>
-      <label><span>对标组名称</span><input value={formName} onChange={(e) => setFormName(e.target.value)} placeholder="如：主力双胆直饮机对标组" /></label>
-      <label><span>类目</span><input value={formCategory} onChange={(e) => setFormCategory(e.target.value)} placeholder="商用净饮水设备" /></label>
-      <label><span>榜单范围</span><input value={formScope} onChange={(e) => setFormScope(e.target.value)} placeholder="pop / self / 全部SKU" /></label>
-      <label><span>榜单维度</span><select value={formDimension} onChange={(e) => setFormDimension(e.target.value === "SPU" ? "SPU" : "SKU")}><option value="SKU">SKU</option><option value="SPU">SPU</option></select></label>
-      <label><span>自有 SKU（逗号分隔）</span><input value={formOwnSkus} onChange={(e) => setFormOwnSkus(e.target.value)} placeholder="1001, 1002" /></label>
-      <label><span>竞品 SKU（逗号分隔）</span><input value={formCompSkus} onChange={(e) => setFormCompSkus(e.target.value)} placeholder="2001, 2002" /></label>
-      <label><span>排名异动阈值</span><input type="number" min={1} max={200} value={formRankThreshold} onChange={(e) => setFormRankThreshold(Number(e.target.value) || 10)} /></label>
-      <label><span>价格异动阈值(%)</span><input value={formPricePct} onChange={(e) => setFormPricePct(e.target.value)} /></label>
-      <label><span>销额异动阈值(%)</span><input value={formGmvPct} onChange={(e) => setFormGmvPct(e.target.value)} /></label>
+    {form && canManage && <div className="market-import-form" style={{ marginBottom: "1rem" }}>
+      <h3 className="bench-form-title">{form.id === null ? "新建对标组" : "编辑对标组"}</h3>
+      <label><span>对标组名称</span><input value={form.name} onChange={(e) => patchForm({ name: e.target.value })} placeholder="如：主力双胆直饮机对标组" /></label>
+      <label><span>类目</span><select value={form.category} onChange={(e) => patchForm({ category: e.target.value })}>
+        <option value="">请选择</option>
+        {formCategories.map((value) => <option key={value} value={value}>{value}</option>)}
+      </select>{categoryMissing && <small className="bench-hint is-warn">这个类目没有榜单数据</small>}</label>
+      <label><span>榜单范围</span><input value={form.scope} readOnly /></label>
+      <label><span>榜单维度</span><select value={form.dimension} disabled><option value="SKU">SKU</option><option value="SPU">SPU</option></select></label>
+      <label><span>自有 SKU（逗号分隔）</span><input value={form.own} onChange={(e) => patchForm({ own: e.target.value })} placeholder="1001, 1002" />{hintsFor(ownCodes)}</label>
+      <label><span>竞品 SKU（逗号分隔）</span><input value={form.competitors} onChange={(e) => patchForm({ competitors: e.target.value })} placeholder="2001, 2002" />{hintsFor(competitorCodes)}</label>
+      <label><span>排名异动阈值</span><input type="number" min={1} max={200} value={form.rank} onChange={(e) => patchForm({ rank: Number(e.target.value) || 20 })} /></label>
+      <label><span>价格异动阈值(%)</span><input value={form.price} readOnly /><small className="bench-hint">榜单不带价格，现在不起作用</small></label>
+      <label><span>销额异动阈值(%)</span><input value={form.gmv} onChange={(e) => patchForm({ gmv: e.target.value })} /></label>
+      <div style={{ gridColumn: "1 / -1" }}>
+        <button type="button" className="secondary-button" aria-expanded={showCandidates} onClick={() => setShowCandidates((open) => !open)}>{showCandidates ? "收起常上榜的商品" : "看常上榜的商品"}</button>
+        <small className="bench-hint">一个组放 1 个自己的商品，加 5 到 8 个竞品。选价位和用途差不多的，不用选卖得最好的那个。</small>
+      </div>
+      {showCandidates && <div className="bench-cand">
+        <header><strong>常上榜的商品</strong><span>近 21 天上榜最多的 30 个。上榜满 {BENCHMARK_REGULAR_DAYS} 天的才比得准。</span></header>
+        {!form.category ? <div className="table-state">先选类目。</div>
+          : !candidates ? <div className="table-state"><span className="state-spinner" />正在读取常上榜的商品…</div>
+            : candidates.error ? <div className="table-state">{candidates.error}</div>
+              : !candidates.categoryFound ? <div className="table-state">这个类目没有榜单数据，换一个类目。</div>
+                : <div className="data-table-wrap"><table className="data-table"><thead><tr>
+                  <th>商品</th><th>SKU</th><th>品牌</th><th>近 21 天上榜</th><th>近 7 天上榜</th><th>名次（中间值）</th><th>操作</th>
+                </tr></thead><tbody>
+                  {candidates.items.map((item) => <tr key={item.skuCode}>
+                    <td>{item.name || "-"}</td>
+                    <td>{item.skuCode}</td>
+                    <td>{item.brand || "-"}</td>
+                    <td>{item.days21} 天</td>
+                    <td>{item.days7} 天</td>
+                    <td>{item.medianRank === null ? "-" : `#${item.medianRank}`}</td>
+                    <td>{ownCodes.includes(item.skuCode) ? <span className="soft-tag">已是自有</span>
+                      : competitorCodes.includes(item.skuCode) ? <span className="soft-tag">已是竞品</span>
+                        : <>
+                          <button type="button" className="row-action" onClick={() => patchForm({ own: [...ownCodes, item.skuCode].join(", ") })}>设为自有</button>
+                          <button type="button" className="row-action" onClick={() => patchForm({ competitors: [...competitorCodes, item.skuCode].join(", ") })}>加为竞品</button>
+                        </>}</td>
+                  </tr>)}
+                </tbody></table></div>}
+      </div>}
       <div style={{ display: "flex", gap: "0.5rem", alignItems: "end" }}>
-        <button type="button" className="primary-button" disabled={busy || !formName.trim() || !formCategory.trim()} onClick={() => void createGroup()}>保存对标组</button>
-        <button type="button" className="secondary-button" onClick={() => setShowCreate(false)}>取消</button>
+        <button type="button" className="primary-button" disabled={busy || !form.name.trim() || !form.category.trim()} onClick={() => void saveGroup()}>{form.id === null ? "保存对标组" : "保存修改"}</button>
+        <button type="button" className="secondary-button" onClick={() => setForm(null)}>取消</button>
       </div>
     </div>}
     {loading ? <div className="table-state"><span className="state-spinner" />正在读取对标组…</div> : groups.length === 0 ? <div className="table-state">暂无持久化对标组。可先从上方榜单勾选商品或点击“新建对标组”。</div> : <>
@@ -918,18 +1019,20 @@ function MarketBenchmarkGroupsPanel({
           </small>
           <div style={{ display: "flex", gap: "0.5rem" }}>
             <a className="secondary-button" href={`/api/market/benchmark-groups?groupId=${selectedGroup.id}&export=xlsx`}>导出对标 XLSX</a>
+            {canManage && <button type="button" className="secondary-button" disabled={busy} onClick={() => openEdit(selectedGroup)}>编辑</button>}
             {canManage && <button type="button" className="secondary-button" disabled={busy} onClick={() => void toggleSentinel(selectedGroup)}>{selectedGroup.sentinelEnabled ? "暂停哨兵" : "开启哨兵"}</button>}
             {canManage && <button type="button" className="row-action" disabled={busy} onClick={() => void removeGroup(selectedGroup)}>删除</button>}
           </div>
         </div>
         <div className="data-table-wrap"><table className="data-table"><thead><tr>
-          <th>类型</th><th>SKU</th><th>商品名称</th><th>品牌</th><th>最新排名</th><th>上期排名</th><th>排名变化</th><th>主图定位价</th><th>估算销售额</th><th>成交件数</th><th>转化率</th><th>备注</th>
+          <th>类型</th><th>SKU</th><th>商品名称</th><th>品牌</th><th>近 21 天上榜</th><th>最新排名</th><th>上期排名</th><th>排名变化</th><th>主图定位价</th><th>估算销售额</th><th>成交件数</th><th>转化率</th><th>备注</th>
         </tr></thead><tbody>
           {selectedGroup.members.map((m) => <tr key={m.id}>
             <td><span className="soft-tag">{m.role === "own" ? "自有" : "竞品"}</span></td>
             <td>{m.skuCode}</td>
             <td>{m.productName || "-"}</td>
             <td>{m.brand || "-"}</td>
+            <td>{m.days21 < BENCHMARK_REGULAR_DAYS ? <span className="bench-days is-low">{m.days21} 天，可能比不了</span> : `${m.days21} 天`}</td>
             <td>{m.rank ? `#${m.rank}` : "未上榜"}</td>
             <td>{m.previousRank ? `#${m.previousRank}` : "-"}</td>
             <td>{m.rankChange === null ? "-" : m.rankChange > 0 ? `↑${m.rankChange}` : m.rankChange < 0 ? `↓${Math.abs(m.rankChange)}` : "持平"}</td>
@@ -939,19 +1042,20 @@ function MarketBenchmarkGroupsPanel({
             <td>{percent(m.conversionBps)}</td>
             <td>{m.note || "-"}</td>
           </tr>)}
-          {selectedGroup.members.length === 0 && <tr><td colSpan={12}><div className="table-state">该对标组尚无成员 SKU。</div></td></tr>}
+          {selectedGroup.members.length === 0 && <tr><td colSpan={13}><div className="table-state">该对标组尚无成员 SKU。</div></td></tr>}
         </tbody></table></div>
       </div>}
     </>}
   </section>;
 }
 
-function CompareWorkspace({ currentUser, selections, onClear, onRemoveCompare, onGoRanking, query, categories, scopes, rankingDimensions, operationModes, brands, subcategories, priceBands, startDate, endDate, refreshKey }: {
+function CompareWorkspace({ currentUser, selections, onClear, onRemoveCompare, onGoRanking, categoryOptions, query, categories, scopes, rankingDimensions, operationModes, brands, subcategories, priceBands, startDate, endDate, refreshKey }: {
   currentUser: CurrentUser;
   selections: MarketCompareSelection[]; onClear: () => void; onRemoveCompare: (sku: string) => void; onGoRanking: () => void;
   query: string; categories: string[]; scopes: string[]; rankingDimensions: string[]; operationModes: string[]; brands: string[]; subcategories: string[]; priceBands: string[];
   startDate: string; endDate: string;
   refreshKey: number;
+  categoryOptions: string[];
 }) {
   const request = useMemo(() => {
     const params = new URLSearchParams({ view: "compare" });
@@ -1003,7 +1107,7 @@ function CompareWorkspace({ currentUser, selections, onClear, onRemoveCompare, o
     <MarketBenchmarkGroupsPanel
       currentUser={currentUser}
       selections={selections}
-      defaultCategory={categories[0] ?? ""}
+      categoryOptions={categoryOptions}
       defaultScope={scopes[0] ?? "pop"}
       defaultDimension={rankingDimensions[0] === "SPU" ? "SPU" : "SKU"}
     />
@@ -1031,7 +1135,7 @@ function CompareWorkspace({ currentUser, selections, onClear, onRemoveCompare, o
     <MarketBenchmarkGroupsPanel
       currentUser={currentUser}
       selections={selections}
-      defaultCategory={categories[0] ?? ""}
+      categoryOptions={categoryOptions}
       defaultScope={scopes[0] ?? "pop"}
       defaultDimension={rankingDimensions[0] === "SPU" ? "SPU" : "SKU"}
     />
@@ -1611,7 +1715,7 @@ function MarketWorkspace({ customStartDate, customEndDate, currentUser, moduleVi
         <IndustryDataGapSection data={data} />
       </div>
     </>}
-    {activeSection === "compare" && <CompareWorkspace currentUser={currentUser} selections={compareSelections} onClear={() => setCompareSelections([])} onRemoveCompare={removeCompare} onGoRanking={() => selectMarketSection("ranking")} query={query} categories={categories} scopes={scopes} rankingDimensions={dimensions} operationModes={operationModes} brands={brands} subcategories={subcategories} priceBands={priceBands} startDate={marketStartDate} endDate={marketEndDate} refreshKey={reloadKey} />}
+    {activeSection === "compare" && <CompareWorkspace currentUser={currentUser} selections={compareSelections} onClear={() => setCompareSelections([])} onRemoveCompare={removeCompare} onGoRanking={() => selectMarketSection("ranking")} categoryOptions={filterOptions.categories.map((item) => item.value)} query={query} categories={categories} scopes={scopes} rankingDimensions={dimensions} operationModes={operationModes} brands={brands} subcategories={subcategories} priceBands={priceBands} startDate={marketStartDate} endDate={marketEndDate} refreshKey={reloadKey} />}
     {activeSection === "settings" && settingsStatusLoading && !settingsData && <section className="panel data-state" role="status"><span className="state-spinner" /><strong>正在读取市场设置状态</strong><p>正在同步导入记录、图片缓存和业务日期…</p></section>}
     {activeSection === "settings" && settingsStatusError && <div className="market-feedback error" role="alert">{settingsStatusError}<button type="button" className="row-action" onClick={() => setReloadKey((key) => key + 1)}>重新加载</button></div>}
     {activeSection === "settings" && <MarketSettingsWorkspace currentUser={currentUser} data={settingsData} onImported={() => setReloadKey((key) => key + 1)} />}
