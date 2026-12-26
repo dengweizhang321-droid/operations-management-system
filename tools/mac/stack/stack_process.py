@@ -34,6 +34,19 @@ def listener_pids(port: int) -> list[int]:
     return [int(pid) for pid in res.stdout.split()]
 
 
+def confirmed_listeners(port: int) -> list[int]:
+    """Listening pids, or raise: a query that failed must not read as "the port is free"."""
+    try:
+        res = subprocess.run(["/usr/sbin/lsof", "-nP", "-w", "-t", f"-iTCP:{port}", "-sTCP:LISTEN"],
+                             capture_output=True, text=True, check=False, timeout=10)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError(f"无法查询端口 {port} 的监听进程（{type(exc).__name__}）") from exc
+    # lsof exits 1 and says nothing when nobody listens.
+    if res.returncode == 0 or (res.returncode == 1 and not res.stdout.strip() and not res.stderr.strip()):
+        return [int(pid) for pid in res.stdout.split()]
+    raise RuntimeError(f"无法查询端口 {port} 的监听进程（lsof 退出码 {res.returncode}）")
+
+
 def command_line(pid: int) -> str:
     # Without a UTF-8 locale ps prints the Chinese part of the path as M-hM-?... and nothing matches.
     res = subprocess.run(["/bin/ps", "-ww", "-p", str(pid), "-o", "command="],

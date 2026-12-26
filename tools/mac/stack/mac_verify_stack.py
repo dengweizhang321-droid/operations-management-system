@@ -25,7 +25,8 @@ from urllib.request import ProxyHandler, Request, build_opener
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import stack_layout  # noqa: E402
-from stack_process import FrontendWorker, command_line, django_owned, is_port_listening  # noqa: E402
+from stack_process import (FrontendWorker, command_line, confirmed_listeners, django_owned,  # noqa: E402
+                           is_port_listening)
 
 os.umask(0o077)
 
@@ -561,12 +562,14 @@ def start_stack() -> None:
 
     for name, port, db_role, process_role, read_only, expected_field, auth_prefix in SERVICES:
         existing = django_pids.get(name)
-        if existing and pid_alive(existing["pid"]) and is_port_listening(port):
+        # The listener decides whether the port is free; a failed connect does not.
+        owners = confirmed_listeners(port)
+        if existing and owners == [existing["pid"]]:
             ok, _ = probe_django_ready(port, expected_field, process_role)
             if ok:
                 continue
 
-        if is_port_listening(port):
+        if owners or is_port_listening(port):
             raise RuntimeError(f"端口 {port} ({name}) 已被其他进程占用")
 
         env = build_service_env((name, port, db_role, process_role, read_only, expected_field, auth_prefix), ctx)

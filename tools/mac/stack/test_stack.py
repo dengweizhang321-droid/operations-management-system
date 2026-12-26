@@ -697,6 +697,134 @@ class StartWorkerTests(WorkerCase):
         self.assertIsNone(proc.poll())
 
 
+# ---------------------------------------------------------------- Django pid records
+
+FAKE_WAITRESS = r"""
+import http.server, json, pathlib, sys
+port = int(next(a for a in sys.argv if a.startswith("--listen=")).rsplit(":", 1)[1])
+if pathlib.Path(f"fail-{port}").exists():
+    sys.exit(1)
+class Health(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200); self.end_headers()
+        self.wfile.write(json.dumps(dict.fromkeys(("status", "database", "reader", "writer"), "ready")).encode())
+    def log_message(self, *args): pass
+try:
+    server = http.server.HTTPServer(("127.0.0.1", port), Health)
+except OSError:
+    sys.exit("Error: Port is already in use")
+server.serve_forever()
+"""
+
+
+class DjangoStackCase(TreeCase):
+    """Real stand-ins for the Django services on free loopback ports; the live ports are never touched."""
+
+    def fake_backend(self, root):
+        package = root / "waitress"
+        package.mkdir(parents=True, exist_ok=True)
+        (package / "__init__.py").write_text("", encoding="utf-8")
+        (package / "__main__.py").write_text(FAKE_WAITRESS, encoding="utf-8")
+        return root
+
+    def fake_services(self, vs, count):
+        return [(item[0], free_port(), *item[2:]) for item in vs.SERVICES[:count]]
+
+    def spawn_service(self, service, cwd=None):
+        _, port, _, role, *_ = service
+        proc = subprocess.Popen(
+            [sys.executable, "-B", "-m", "waitress", f"--listen=127.0.0.1:{port}", f"--ident=teruisi-mac-{role}",
+             "teruisi_backend.wsgi:application"],
+            cwd=cwd or self.backend, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        self.addCleanup(proc.wait)
+        self.addCleanup(proc.kill)
+        self.assertTrue(stack_process.wait_until(lambda: stack_process.is_port_listening(port), 10))
+        return proc
+
+    def dead_pid(self):
+        proc = subprocess.Popen(["/usr/bin/true"])
+        proc.wait()
+        return proc.pid
+
+    def record(self, service, pid):
+        return {"pid": pid, "port": service[1], "processRole": service[3]}
+
+
+class ListenerQueryTests(unittest.TestCase):
+    def test_a_failed_query_is_not_an_empty_port(self):
+        def lsof(code, out="", err=""):
+            return patch.object(stack_process.subprocess, "run",
+                                return_value=subprocess.CompletedProcess([], code, stdout=out, stderr=err))
+
+        with lsof(1):
+            self.assertEqual(stack_process.confirmed_listeners(8001), [])
+        with lsof(0, "123\n"):
+            self.assertEqual(stack_process.confirmed_listeners(8001), [123])
+        for failure in (lsof(1, err="lsof: can't read\n"), lsof(2),
+                        patch.object(stack_process.subprocess, "run", side_effect=OSError("no more processes"))):
+            with failure, self.assertRaisesRegex(RuntimeError, "无法查询端口 8001"):
+                stack_process.confirmed_listeners(8001)
+
+
+class StartStackRecordTests(DjangoStackCase):
+    def setUp(self):
+        super().setUp()
+        self.vs = self.tree.load("mac_verify_stack")
+        self.vs.LOGS_DIR.mkdir(parents=True)
+        self.backend = self.fake_backend(self.vs.BACKEND)
+        self.services = self.fake_services(self.vs, 2)
+        ctx = dict(CTX, role_passwords={item[2]: "p" for item in self.vs.SERVICES})
+        secrets_file = {"TERUISI_DJANGO_INTERNAL_SECRET": "i" * 40, "AI_SECRET_ENCRYPTION_KEY": "k" * 40}
+        for name, value in (("SERVICES", self.services), ("VENV_PYTHON", Path(sys.executable))):
+            self.patch(self.vs, name, value)
+        for name in ("ensure_postgres_running", "stop_conflicting_old_sqlite_dev_ports", "ensure_dws_bridge",
+                     "ensure_ai_browser", "start_worker", "ensure_ai_runtime"):
+            self.patch(self.vs, name, lambda *a, **k: None)
+        self.patch(self.vs, "parse_dev_vars", lambda: secrets_file)
+        self.patch(self.vs, "stack_context", lambda: ctx)
+        self.patch(self.vs, "ai_env", lambda role: {})
+        self.spawned, popen = [], subprocess.Popen
+
+        def remember(args, *rest, **kwargs):
+            proc = popen(args, *rest, **kwargs)
+            if "waitress" in args and kwargs.get("env"):  # only start_stack passes a service environment
+                self.spawned.append(proc)
+                self.addCleanup(proc.wait)
+                self.addCleanup(proc.kill)
+            return proc
+
+        self.patch(self.vs.subprocess, "Popen", remember)
+
+    def patch(self, target, name, value):
+        patcher = patch.object(target, name, value)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def start(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.vs.start_stack()
+
+    def saved(self):
+        return {name: rec["pid"] for name, rec in self.vs.load_pids().get("django", {}).items()}
+
+    def test_failed_connect_probe_does_not_replace_the_record_of_a_live_listener(self):
+        # 2026-12-26 01:45: ports exhausted, every connect failed, the old services kept listening.
+        old = {s[0]: self.spawn_service(s).pid for s in self.services}
+        self.vs.save_pids({"django": {s[0]: self.record(s, old[s[0]]) for s in self.services}})
+        with patch.object(self.vs, "is_port_listening", return_value=False), \
+                patch.object(stack_process, "is_port_listening", return_value=False):
+            self.start()
+        self.assertEqual(self.saved(), old)
+        self.assertEqual(self.spawned, [])
+
+    def test_nothing_starts_when_the_listeners_cannot_be_queried(self):
+        with patch.object(self.vs, "confirmed_listeners", side_effect=RuntimeError("无法查询端口 1 的监听进程")), \
+                self.assertRaisesRegex(RuntimeError, "无法查询端口"):
+            self.start()
+        self.assertEqual(self.spawned, [])
+        self.assertEqual(self.saved(), {})
+
+
 # ---------------------------------------------------------------- publish
 
 def git(repo, *args):
