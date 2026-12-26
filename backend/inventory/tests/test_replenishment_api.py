@@ -57,11 +57,11 @@ class SubmitApiTests(RunCase):
         })
 
     def preview(self, rows, **extra):
-        return self.post({"action": "preview", "rows": rows, "acknowledgeStale": False,
+        return self.post({"action": "preview", "rows": rows, "acknowledgeStale": False, "allowRepeat": False,
                           "confirmerUserId": "user-胡博", **extra})
 
     def submit(self, rows, digest, key="draft-1", **extra):
-        return self.post({"action": "submit", "rows": rows, "acknowledgeStale": False,
+        return self.post({"action": "submit", "rows": rows, "acknowledgeStale": False, "allowRepeat": False,
                           "confirmerUserId": "user-胡博", "confirmerName": "胡博", "sourceKey": key,
                           "contentSha256": digest, **extra})
 
@@ -127,10 +127,14 @@ class SubmitApiTests(RunCase):
         digest = self.preview(rows).json()["contentSha256"]
         self.submit(rows, digest)
         self.drive(ReplenishmentSubmission.objects.get())
-        (problem,) = self.preview(rows).json()["problems"]
-        self.assertIn("已经随 备货3021 提交过", problem)
+        problems = self.preview(rows).json()["problems"]
+        self.assertIn("P1（广东仓）：", problems[0])
+        self.assertIn("已随 备货3021 提交 10 件", problems[0])
+        self.assertIn("再备一次", problems[-1])
         self.assertEqual(self.submit(rows, digest, key="draft-2").status_code, 409)
         self.assertEqual(ReplenishmentSubmission.objects.count(), 1)
+        again = self.preview(rows, allowRepeat=True).json()
+        self.assertEqual((again["problems"], len(again["repeats"])), ([], 2))
         ReplenishmentPlanItem.objects.update(status="cancelled")
         self.assertEqual(self.preview(rows).json()["problems"], [])
 
@@ -157,6 +161,6 @@ class SubmitApiTests(RunCase):
 
     def test_requests_with_extra_or_missing_parts_are_rejected(self):
         for payload in ({"action": "preview", "rows": []}, {"action": "submit", "rows": [self.row()]},
-                        {"action": "preview", "rows": [self.row()], "acknowledgeStale": False,
+                        {"action": "preview", "rows": [self.row()], "acknowledgeStale": False, "allowRepeat": False,
                          "confirmerUserId": "", "extra": 1}):
             self.assertEqual(self.post(payload).status_code, 400)

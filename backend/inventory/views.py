@@ -619,7 +619,7 @@ def _import_payloads(
 def _submission_request(principal: Principal, body: dict) -> dict[str, object]:
     """提交审批的预览和确认。行的格式和导入接口一样。"""
     action = body.get("action")
-    common = {"action", "rows", "acknowledgeStale", "confirmerUserId"}
+    common = {"action", "rows", "acknowledgeStale", "confirmerUserId", "allowRepeat"}
     extra = {"sourceKey", "contentSha256", "confirmerName"} if action == "submit" else set()
     if set(body) != common | extra:
         raise InventoryApiError("备货提交请求无效")
@@ -628,11 +628,14 @@ def _submission_request(principal: Principal, body: dict) -> dict[str, object]:
         raise InventoryApiError("一次提交 1 到 20 条备货计划")
     if not isinstance(body["acknowledgeStale"], bool):
         raise InventoryApiError("acknowledgeStale 必须是布尔值")
+    if not isinstance(body["allowRepeat"], bool):
+        raise InventoryApiError("allowRepeat 必须是布尔值")
     confirmer = _body_text(body, "confirmerUserId", "确认人", 128)
     sources, payloads = _import_payloads(
         principal, _unique_import_rows(raw_rows), body["acknowledgeStale"], "钉钉下单提交审批")
     if action == "preview":
-        return {**replenishment_run.examine(payloads, confirmer_user_id=confirmer),
+        return {**replenishment_run.examine(
+                    payloads, confirmer_user_id=confirmer, allow_repeat=body["allowRepeat"]),
                 "inventoryAsOf": sources["inventoryAsOf"]}
     source_key = _body_text(body, "sourceKey", "来源标识", 128)
     digest = body["contentSha256"]
@@ -641,7 +644,7 @@ def _submission_request(principal: Principal, body: dict) -> dict[str, object]:
     return replenishment_run.submit(
         payloads, source_key=source_key, actor_email=principal.email.strip().lower(), content_sha256=digest,
         source_batch_id=str(sources["latestBatchId"]), confirmer_user_id=confirmer,
-        confirmer_name=_body_text(body, "confirmerName", "确认人姓名", 200))
+        confirmer_name=_body_text(body, "confirmerName", "确认人姓名", 200), allow_repeat=body["allowRepeat"])
 
 
 @require_POST

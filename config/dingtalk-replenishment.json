@@ -33,7 +33,7 @@
     "enabled": false,
     "systemLaunch": false,
     "workflowId": "G-FLOW-1039BC3A7DD3212C7D5D000Z",
-    "rejectedStatuses": ["已撤销"],
+    "rejectedStatuses": ["审批拒绝", "已撤销"],
     "fields": {
       "recordNo": { "id": "lC9pI5f", "name": "备货编号", "type": "autoNumber" },
       "approvalStatus": { "id": "djVrd93", "name": "备货审批状态", "type": "text" },

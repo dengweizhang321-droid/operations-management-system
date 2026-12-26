@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from datetime import time, timedelta
 import logging
+import re
 
 from sales.auth import Principal
 
@@ -55,7 +56,9 @@ def with_submitted(payloads: list[dict]) -> list[dict]:
 # -- 定时读结果 ------------------------------------------------------------
 
 def _own_mark(status: str) -> bool:
-    return not status or status == run.LAUNCHING_MARK or status.startswith("待发起")
+    """系统自己写进这一列的字，不是审批状态。"""
+    return (not status or status in {run.LAUNCHING_MARK, run.HOLD_MARK} or status.startswith("待发起")
+            or re.fullmatch(r"已?随 备货\d+ 一起提交(，不用点)?", status) is not None)
 
 
 def _sent_at(submission) -> str:
@@ -75,8 +78,8 @@ def _facts(approval) -> tuple[list, str, int]:
 def _rejection_text(approval, submission, status: str) -> str:
     plans, supplier, quantity = _facts(approval)
     number, waiting = run.main_no(approval), sum(plan.status == "confirmed" for plan in plans)
-    word = "撤销" if "撤销" in status else "驳回"
-    lines = [f"{number} 的审批被{word}（{supplier}，{len(plans)} 个货品，{quantity} 件）。"]
+    word = "已撤销" if "撤销" in status else "被驳回"
+    lines = [f"{number} 的审批{word}（{supplier}，{len(plans)} 个货品，{quantity} 件）。"]
     told = submission.group_status in {"sent", "skipped"}
     if submission.group_status == "sent":
         lines.append(f"群消息 {_sent_at(submission)} 已经发过，采购可能已经看到。")
@@ -296,7 +299,8 @@ def preview(step: str, approval_id: int, actor_email: str, *, engine) -> dict[st
             "重新出图、发起审批、发群消息。审批和群消息发出后系统收不回。",
             "注意：原来那次作废留底。要改的内容请先改好。",
             *(f"  {plan.product_code}｜{plan.planned_quantity} 件" for plan in waiting),
-            f"发群消息：1 条，第一行写“{_resubmit_header(_sent_at(submission))}”",
+            f"发群消息：1 条，第一行写“{_resubmit_header(_sent_at(submission))}”"
+            if submission.group_status in {"sent", "skipped"} else "发群消息：1 条（原来那次群里还没发过）",
         ]
     else:
         from .arrivals import describe, is_tracked
@@ -352,7 +356,7 @@ def _resubmit(approval_id: int, actor_email: str, source_key: str, engine) -> st
     items = run.items_of(approval)
     plans = run._plans_of(items)
     waiting = [plan for plan in plans if plan.status == "confirmed"]
-    files = [name for name in engine._page_names(approval)] if approval.snapshot else []
+    files = [*(engine._page_names(approval) if approval.snapshot else []), *engine._earlier_names(approval)]
     clear = [
         {"recordId": item.record_id, "url": approval.approval_url, "files": files if position == 0 else []}
         for position, item in enumerate(items) if item.record_id
@@ -366,13 +370,27 @@ def _resubmit(approval_id: int, actor_email: str, source_key: str, engine) -> st
         ReplenishmentApprovalItem.objects.filter(approval_id=approval.id).update(active=False)
         again = run.create_submission(
             source_key, actor_email, [plan.id for plan in waiting],
-            confirmer_name=submission.confirmer_name, system_launch=False)
+            confirmer_name=submission.confirmer_name, system_launch=False, resubmitting=True)
         fresh = run.approvals_of(again.id)[0]
         run._save(fresh, replaces_id=approval.id, mode="system" if system else "click")
-        run._save(again, detail={**again.detail, "clear": clear, "replaces": {
+        # 上一次群里说过了，新消息才写“代替”、才不按“单独发过”跳过。
+        replaces = {} if submission.group_status not in {"sent", "skipped"} else {"replaces": {
             "submissionId": submission.id, "approvalId": approval.id, "groupAt": _sent_at(submission),
-        }})
+        }}
+        run._save(again, detail={**again.detail, "clear": clear, **replaces})
+        _close_if_empty(submission)
     return started
+
+
+def _close_if_empty(submission) -> None:
+    """停着没发群的那次，里面已经没有要做的事了：收掉，免得“继续”又把它捡起来。"""
+    if submission.status == "completed":
+        return
+    open_plans = any(
+        plan.status == "confirmed"
+        for approval in run.approvals_of(submission.id) for plan in run._plans_of(run.items_of(approval)))
+    if not open_plans:
+        run._save(submission, status="cancelled")
 
 
 def _cancel(approval, principal: Principal) -> str:
@@ -386,4 +404,5 @@ def _cancel(approval, principal: Principal) -> str:
     with run._write():
         for plan in waiting:
             update_plan(plan.id, "cancelled", None, actor_email=principal.email)
+        _close_if_empty(ReplenishmentSubmission.objects.get(id=approval.submission_id))
     return f"已取消 {len(waiting)} 条计划，它们不再算在途。审批单和发过的群消息不会变。"

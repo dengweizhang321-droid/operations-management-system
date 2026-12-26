@@ -1,6 +1,8 @@
 """备货审批的附图：分页、合计、只有一个货品不出图。画图本身用假的渲染函数。"""
 from __future__ import annotations
 
+import re
+
 from html.parser import HTMLParser
 
 from django.core.management.base import CommandError
@@ -74,7 +76,7 @@ class PagingTests(SimpleTestCase):
     def test_every_row_appears_once_with_the_same_numbers_and_totals_add_up(self):
         data = snapshot(20)
         pages = image.pages(data, "2026-12-26 10:32")
-        self.assertEqual([page.file_name for page in pages],
+        self.assertEqual([re.sub(r"_[0-9a-f]{8}_", "_", page.file_name) for page in pages],
                          ["备货3021_共20个货品_1of2.png", "备货3021_共20个货品_2of2.png"])
         shown = [cells for page in pages for cells in Cells(page.html).body()]
         self.assertEqual(len(shown), 20)
@@ -161,8 +163,8 @@ class RenderTests(SimpleTestCase):
             return f"png-{len(calls)}".encode(), {}
 
         files = image.render(snapshot(16), "2026-12-26 10:32", renderer=renderer)
-        self.assertEqual(files, [("备货3021_共16个货品_1of2.png", b"png-1"),
-                                 ("备货3021_共16个货品_2of2.png", b"png-2")])
+        self.assertEqual([(re.sub(r"_[0-9a-f]{8}_", "_", name), content) for name, content in files],
+                         [("备货3021_共16个货品_1of2.png", b"png-1"), ("备货3021_共16个货品_2of2.png", b"png-2")])
         self.assertGreater(calls[0][1], calls[1][1])  # 第二页只有 1 行
         self.assertEqual(image.render(snapshot(1), "2026-12-26 10:32", renderer=renderer), [])
         self.assertEqual(len(calls), 2)

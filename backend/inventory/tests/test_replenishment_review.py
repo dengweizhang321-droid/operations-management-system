@@ -76,7 +76,7 @@ class CheckTests(ReviewCase):
         (notice,) = self.tick(31)
         self.assertEqual((notice["kind"], notice["confirmedBy"]), ("review", ACTOR))
         text = notice["text"]
-        self.assertIn("备货3021 的审批被撤销（供应商甲，2 个货品，6 件）", text)
+        self.assertIn("备货3021 的审批已撤销（供应商甲，2 个货品，6 件）", text)
         self.assertRegex(text, r"群消息 \d\d-\d\d \d\d:\d\d 已经发过，采购可能已经看到")
         self.assertIn("这 2 条计划还算在途，补货建议会少算这些数", text)
         for line in ("回复「通知采购」", "回复「重新提交 备货3021」", "回复「取消 备货3021 的计划」"):
@@ -124,14 +124,27 @@ class CheckTests(ReviewCase):
         self.assertEqual(notice["text"], "备货3021 的审批状态变成“审批挂起”，请看一下")
         self.assertEqual(self.tick(31), [])
         self.answer(approval, "已撤销")
-        self.assertIn("备货3021 的审批被撤销", self.tick(31)[0]["text"])
+        self.assertIn("备货3021 的审批已撤销", self.tick(31)[0]["text"])
 
-    def test_the_rejection_word_can_be_added_in_the_settings(self):
-        self.table = table_module.ApprovalTable(
-            self.gateway, {**APPROVAL_CONFIG, "rejectedStatuses": ["已撤销", "审批拒绝"]}, put=self.fake.put)
+    def test_refused_is_said_differently_from_withdrawn(self):
         submission = self.launched("P1")
         self.answer(self.approvals(submission)[0], "审批拒绝")
-        self.assertIn("备货3021 的审批被驳回", self.tick(31)[0]["text"])
+        self.assertIn("备货3021 的审批被驳回（", self.tick(31)[0]["text"])
+
+    def test_more_words_can_be_added_in_the_settings(self):
+        self.table = table_module.ApprovalTable(
+            self.gateway, {**APPROVAL_CONFIG, "rejectedStatuses": ["审批拒绝", "已撤销", "已终止"]}, put=self.fake.put)
+        submission = self.launched("P1")
+        self.answer(self.approvals(submission)[0], "已终止")
+        self.assertIn("备货3021 的审批被驳回（", self.tick(31)[0]["text"])
+
+    def test_the_systems_own_marks_are_not_reported_as_unknown(self):
+        submission = self.launched("P1", "P2")
+        (approval,) = self.approvals(submission)
+        for mark in ("待发起：点这一行（共 2 个货品）", "系统发起中，不要点", "先不要点，数据有变化",
+                     "随 备货3021 一起提交，不用点", "已随 备货3021 一起提交"):
+            self.answer(approval, mark)
+            self.assertEqual(self.tick(31), [])
 
     def test_nothing_after_60_days_is_said_once_then_dropped(self):
         self.launched("P1")
@@ -147,7 +160,7 @@ class CheckTests(ReviewCase):
         first, second = self.approvals(submission)
         self.answer(second, "已撤销")
         (notice,) = self.tick(31)
-        self.assertIn(f"{run.main_no(second)} 的审批被撤销（供应商乙，1 个货品，3 件）", notice["text"])
+        self.assertIn(f"{run.main_no(second)} 的审批已撤销（供应商乙，1 个货品，3 件）", notice["text"])
         self.assertNotIn(run.main_no(first), notice["text"])
 
     def test_two_rejected_at_once_arrive_in_one_message(self):
@@ -155,8 +168,8 @@ class CheckTests(ReviewCase):
         for approval in self.approvals(submission):
             self.answer(approval, "已撤销")
         (notice,) = self.tick(31)
-        self.assertIn("备货3021 的审批被撤销", notice["text"])
-        self.assertIn("备货3022 的审批被撤销", notice["text"])
+        self.assertIn("备货3021 的审批已撤销", notice["text"])
+        self.assertIn("备货3022 的审批已撤销", notice["text"])
 
     def test_a_failed_read_is_tried_again_half_an_hour_later(self):
         submission = self.launched("P1")
@@ -166,7 +179,7 @@ class CheckTests(ReviewCase):
         before = len(self.reads())
         self.assertEqual(self.tick(5), [])
         self.assertEqual(len(self.reads()), before)
-        self.assertIn("被撤销", self.tick(26)[0]["text"])
+        self.assertIn("已撤销", self.tick(26)[0]["text"])
 
 
 class NotifyPurchaseTests(ReviewCase):
@@ -262,6 +275,30 @@ class ResubmitTests(ReviewCase):
         self.assertIn("请手工清空", again.error)
         self.assertEqual(self.flow_calls(), [])
         self.assertEqual(len(self.group.sends), 1)
+
+
+class ResubmitBeforeTheGroupWentOutTests(ReviewCase):
+    def test_nothing_is_said_to_be_replaced_and_the_old_one_is_closed(self):
+        submission = self.drive(self.submit(self.plans("P1", "P2")))
+        (approval,) = self.approvals(submission)
+        main, second = self.records(approval)
+        self.fake.set_cell(second, "plannedQuantity", 999)
+        self.fake.click(main)
+        submission = self.drive(submission)
+        self.assertEqual((submission.status, submission.group_status), ("stopped", ""))
+        self.fake.set_cell(second, "plannedQuantity", 3)
+        self.answer(approval, "已撤销")
+        self.tick(31)
+        followup = self.said("resubmit", "备货3021")["followup"]
+        self.assertIn("原来那次群里还没发过", "\n".join(self.preview(followup)))
+        self.act(followup)
+        submission.refresh_from_db()
+        self.assertEqual(submission.status, "cancelled")
+        again = self.drive(ReplenishmentSubmission.objects.get(source_key="follow-1"))
+        self.fake.click(self.main_record(self.approvals(again)[0]))
+        again = self.drive(again)
+        self.assertEqual((again.status, again.group_status, len(self.group.sends)), ("completed", "sent", 1))
+        self.assertNotIn("重新提交", self.group.sends[0]["message"])
 
 
 class CancelTests(ReviewCase):

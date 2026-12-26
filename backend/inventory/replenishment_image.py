@@ -6,7 +6,9 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+import hashlib
 import html
+import json
 import logging
 import re
 
@@ -106,6 +108,11 @@ def pages(snapshot: dict, generated_at: str) -> list[Page]:
         return (f'<tr class="sum"><td colspan="{quantity_at}">{label}</td><td>{value}</td>'
                 f'<td colspan="{len(columns) - quantity_at - 1}"></td></tr>')
 
+    # 文件名带上数据校验值：数变了名字就变，旧图不会被当成“已经传过”。
+    data = [{key: value for key, value in row.items() if key not in {"approvalStatus", "approvalUrl"}}
+            for row in rows]
+    mark = hashlib.sha256(
+        json.dumps([common, data], ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")).hexdigest()[:8]
     result = []
     for page in range(count):
         part = rows[page * ROWS_PER_IMAGE:(page + 1) * ROWS_PER_IMAGE]
@@ -142,7 +149,8 @@ footer{{display:flex;justify-content:space-between;height:32px;align-items:cente
 <footer><span>数量取自钉钉备货表</span><span>图 {page + 1}/{count} · {html.escape(generated_at)} 生成</span></footer></main></body></html>"""
         # 上下留白、标题、共同信息、表头、各行、合计、页脚，再留一点余量。
         height = 20 + 34 + 60 + 41 + sum(value + 1 for value in heights) + len(sums) * 37 + 32 + 12 + 16
-        result.append(Page(f"{main_no}_共{len(rows)}个货品_{page + 1}of{count}.png", document, width, height))
+        result.append(Page(
+            f"{main_no}_共{len(rows)}个货品_{mark}_{page + 1}of{count}.png", document, width, height))
     return result
 
 

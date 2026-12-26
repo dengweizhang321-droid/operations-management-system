@@ -204,7 +204,7 @@ class FailureTests(RunCase):
         for prefix, how in (("put", "error"), ("aitable attachment upload", "error"),
                             ("aitable record update", "lost")):
             with self.subTest(step=prefix, how=how):
-                submission = self.submit(self.plans("P1", "P2"))
+                submission = self.submit(self.plans("P1", "P2"), allow_repeat=True)
                 engine = self.engine()
                 for _ in range(20):
                     approval = self.approvals(submission)[0]
@@ -281,7 +281,7 @@ class FailureTests(RunCase):
         self.assertIn("别人写的", submission.error)
 
     def test_followers_that_cannot_be_marked_do_not_hold_up_the_group(self):
-        submission = self.drive(self.submit(self.plans("P1", "P2")))
+        submission = self.drive(self.submit(self.plans("P1", "P2"), allow_repeat=True))
         approval = self.approvals(submission)[0]
         self.fake.click(self.main_record(approval))
         self.fake.set_cell(self.records(approval)[1], "approvalStatus", "别人写的")
@@ -292,7 +292,7 @@ class FailureTests(RunCase):
 
     def test_group_preflight_failure_can_be_retried_but_an_unknown_send_cannot(self):
         def clicked():
-            submission = self.drive(self.submit(self.plans("P1")))
+            submission = self.drive(self.submit(self.plans("P1"), allow_repeat=True))
             self.fake.click(self.main_record(self.approvals(submission)[0]))
             return submission
 
@@ -374,11 +374,11 @@ class SystemLaunchTests(RunCase):
         return self.submit(self.plans("P1", "P2"), operator_user_id=lambda name: f"user-{name}", **values)
 
     def test_system_launch_needs_the_switch_the_bound_operator_and_their_own_confirmation(self):
-        self.assertEqual(self.approvals(self.launchable())[0].mode, "system")
+        self.assertEqual(self.approvals(self.launchable(allow_repeat=True, ))[0].mode, "system")
         for options in ({"system_launch": False}, {"bound_user_id": "user-别人"},
                         {"confirmer_user_id": "user-别人"}, {"confirmer_user_id": ""}):
             with self.subTest(options=options):
-                self.assertEqual(self.approvals(self.launchable(**options))[0].mode, "click")
+                self.assertEqual(self.approvals(self.launchable(allow_repeat=True, **options))[0].mode, "click")
 
     def test_the_flow_runs_once_and_the_group_follows_the_link(self):
         submission = self.drive(self.launchable())

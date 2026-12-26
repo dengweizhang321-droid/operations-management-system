@@ -40,8 +40,9 @@ class RowChanged(InventoryApiError):
 class ApprovalConfig:
     workflow_id: str
     fields: dict[str, dict[str, str]]
-    # 表里写什么算“没通过”。实际见过的只有“已撤销”；驳回时写什么见到了再加进配置。
-    rejected: tuple[str, ...] = ("已撤销",)
+    # 表里写什么算“没通过”（2026-12-26 整列统计过：审批通过、审批中、已撤销、审批拒绝、空白）。
+    # 这些字是钉钉流程自动回填的，将来可能变，所以放在配置里。
+    rejected: tuple[str, ...] = ("审批拒绝", "已撤销")
 
 
 def approval_config(raw: object | None = None) -> ApprovalConfig:
@@ -251,8 +252,9 @@ class ApprovalTable:
         """
         names = [name for name, _ in files]
         existing = self._attached(record_id)
-        if existing and not (replaceable and {name for name, _ in existing} <= set(replaceable)):
-            if not replaceable and sorted(name for name, _ in existing) == sorted(names):
+        have = {name for name, _ in existing}
+        if existing and not have <= set(replaceable):
+            if sorted(name for name, _ in existing) == sorted(names):
                 return
             raise _unavailable(f"备货表这一行的“{self._name('attachments')}”已经有别的附件，没有覆盖", status=409)
         tokens = []
