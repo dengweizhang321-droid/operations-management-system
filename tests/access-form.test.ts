@@ -177,3 +177,31 @@ test("swapping a shop manager's store keeps the cost choice either way round", (
   assert.equal(toggleStore(chooseJob(filled({}), "店长"), STORE_A, true).cost, true);
   assert.match(read("app/access-control/user-form.tsx"), /aria-checked=\{form\.cost && hasStore\}/);
 });
+
+test("5-1B-6: adding or swapping a store on an already-bound account never auto-opens pages or cost", () => {
+  // Bound shop manager with cleared pages and cost off.
+  const clearedManager = { ...manager(), pages: [], canViewCost: false };
+  const added = toggleStore(formFromUser(clearedManager), STORE_B, true);
+  assert.deepEqual(added.stores, [STORE_A, STORE_B]);
+  assert.deepEqual(added.pages, []);
+  assert.equal(added.cost, false);
+
+  // Removing all stores then ticking another on an already-bound account still leaves pages/cost alone.
+  const swapped = toggleStore(toggleStore(formFromUser(clearedManager), STORE_A, false), STORE_B, true);
+  assert.deepEqual(swapped.stores, [STORE_B]);
+  assert.deepEqual(swapped.pages, []);
+  assert.equal(swapped.cost, false);
+
+  // Unticking one of two stores never triggers preset even when pages are empty.
+  const twoStores = { ...clearedManager, scope: { ...NONE, stores: [STORE_A, STORE_B] } };
+  const narrowed = toggleStore(formFromUser(twoStores), STORE_B, false);
+  assert.deepEqual(narrowed.stores, [STORE_A]);
+  assert.deepEqual(narrowed.pages, []);
+  assert.equal(narrowed.cost, false);
+
+  // An account opened with no bound stores DOES apply preset on ticking the first store.
+  const unbound = account({ scope: { ...NONE }, jobLabel: "店长", pages: [], canViewCost: false });
+  const firstBound = toggleStore(formFromUser(unbound), STORE_A, true);
+  assert.deepEqual(firstBound.pages, ["store-panorama", "cs-manager"]);
+  assert.equal(firstBound.cost, true);
+});

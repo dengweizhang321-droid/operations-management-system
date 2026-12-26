@@ -151,6 +151,27 @@ class VerifyPrincipalTests(SimpleTestCase):
             with patch.dict("os.environ", {"TERUISI_DJANGO_STAFF_SECRET": staff_secret}):
                 self.refused(503, secret=staff_secret or "x", key="staff")
 
+    def test_5_1b_8_missing_scope_key_is_refused_while_explicit_null_is_unrestricted(self):
+        principal_without_scope = {"email": ADMIN, "displayName": "管理员", "role": "admin"}
+        encoded = base64.urlsafe_b64encode(
+            json.dumps(principal_without_scope, ensure_ascii=False).encode()
+        ).decode().rstrip("=")
+        stamp = str(int(time.time()))
+        digest = hashlib.sha256(b"").hexdigest()
+        canonical = "\n".join(["v1", stamp, "missing-scope-1", "GET", "/x", "", digest, encoded])
+        sig = "v1=" + hmac.new(TEST_SECRET.encode(), canonical.encode(), hashlib.sha256).hexdigest()
+        req = RequestFactory().get("/x", headers={
+            "X-Teruisi-Principal": encoded, "X-Teruisi-Timestamp": stamp,
+            "X-Teruisi-Request-Id": "missing-scope-1", "X-Teruisi-Content-SHA256": digest,
+            "X-Teruisi-Signature": sig,
+        })
+        with self.assertRaises(PrincipalEnvelopeError) as caught:
+            verify_principal(req)
+        self.assertEqual(caught.exception.status, 403)
+        # Explicit scope=None still passes as unrestricted.
+        ok_req = RequestFactory().get("/x", headers=headers("/x", email=ADMIN, role="admin", scope=None))
+        self.assertIsNone(verify_principal(ok_req).scope)
+
 
 @patch.dict("os.environ", SECRETS)
 class StoreAccountRecordTests(TestCase):

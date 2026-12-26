@@ -39,6 +39,7 @@ export type AccessForm = {
   reason: string;
   expectedVersion?: number;
   savedLists?: Record<ListKey, string[]>;
+  hadBoundStores?: boolean;
 };
 
 type ListKey = "platforms" | "channels" | "warehouses";
@@ -102,6 +103,7 @@ export function formFromUser(user: AccessUser): AccessForm {
     reason: "",
     expectedVersion: user.version,
     savedLists: { platforms: [...(scope?.platforms ?? [])], channels: [...(scope?.channels ?? [])], warehouses: [...(scope?.warehouses ?? [])] },
+    hadBoundStores: Boolean(scope?.stores?.length),
   };
 }
 
@@ -121,7 +123,8 @@ export function toggleStore(form: AccessForm, storeKey: string, checked: boolean
   const stores = checked ? [...form.stores, storeKey] : form.stores.filter((key) => key !== storeKey);
   // Swapping stores passes through "none ticked"; the cost choice survives it.
   if (!stores.length) return { ...form, stores };
-  const preset = !form.pages.length ? JOB_PRESETS[form.job] : undefined;
+  // Only apply job presets when ticking the first store on an account that had no bound stores when opened.
+  const preset = checked && !form.hadBoundStores && !form.stores.length && !form.pages.length ? JOB_PRESETS[form.job] : undefined;
   return preset ? { ...form, stores, pages: [...preset.pages], cost: preset.cost } : { ...form, stores };
 }
 

@@ -83,6 +83,8 @@ def _decode_principal(encoded: str) -> Principal:
     email = value.get("email")
     display_name = value.get("displayName")
     role = value.get("role")
+    if "scope" not in value:
+        raise PrincipalEnvelopeError("身份数据范围缺失", status=403, code="access_denied")
     scope = value.get("scope")
     if not isinstance(email, str) or not email.strip() or len(email) > 320:
         raise PrincipalEnvelopeError("身份邮箱无效")
