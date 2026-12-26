@@ -15,9 +15,9 @@ import { prefersReducedMotion } from "./ui/charts/chart-utils";
 
 type MultiFilterOption = string | { value: string; label: string };
 
-export function MultiFilterSelect({ label, allLabel, ariaLabel, options, selected, onChange }: { label: string; allLabel: string; ariaLabel: string; options: MultiFilterOption[]; selected: string[]; onChange: (next: string[]) => void }) {
+export function MultiFilterSelect({ label, allLabel, ariaLabel, options, selected, onChange, maxSelections }: { maxSelections?: number; label: string; allLabel: string; ariaLabel: string; options: MultiFilterOption[]; selected: string[]; onChange: (next: string[]) => void }) {
   return <SearchableMultiSelect className="multi-filter-select" ariaLabel={ariaLabel}
-    menuAriaLabel={`${ariaLabel}多选`} allLabel={allLabel} values={selected} onChange={onChange}
+    menuAriaLabel={`${ariaLabel}多选`} allLabel={allLabel} values={selected} onChange={onChange} maxSelections={maxSelections}
     searchPlaceholder={`搜索${label}`} options={options.map(option => typeof option === "string" ? { value: option, label: option } : option)} />;
 }
 
