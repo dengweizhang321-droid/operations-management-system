@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+from datetime import date, timedelta
 from decimal import Decimal
 import io
 import json
@@ -17,6 +18,7 @@ from market.models import (
     MarketBenchmarkGroup,
     MarketBenchmarkMember,
     MarketDataRevision,
+    MarketMasterAuditLog,
     MarketPriceSnapshot,
     MarketRankingEntry,
     MarketWriteAuthority,
@@ -161,149 +163,6 @@ class BenchmarkGroupsTests(TestCase):
         self.assertEqual(del_resp.status_code, 200, del_resp.content)
         self.assertEqual(MarketBenchmarkGroup.objects.count(), 0)
         self.assertEqual(MarketBenchmarkMember.objects.count(), 0)
-
-    def test_anomaly_sentinel_detects_price_rank_gmv_and_dark_horse(self):
-        group = MarketBenchmarkGroup.objects.create(
-            name="哨兵测试组",
-            category="商用净饮水设备",
-            scope="pop",
-            ranking_dimension="SKU",
-            price_band_filter="全部",
-            sentinel_enabled=True,
-            rank_drop_threshold=10,
-            price_change_pct_threshold=Decimal("10.00"),
-            gmv_change_pct_threshold=Decimal("25.00"),
-        )
-        MarketBenchmarkMember.objects.create(group=group, sku_code="OWN-1", role="own")
-        MarketBenchmarkMember.objects.create(group=group, sku_code="COMP-1", role="competitor")
-
-        # Previous period (2026-12-20)
-        MarketRankingEntry.objects.create(
-            natural_key="prev-own-1",
-            source_row_number=1,
-            period_start="2026-12-20",
-            period_end="2026-12-20",
-            category="商用净饮水设备",
-            scope="pop",
-            price_band_filter="全部",
-            ranking_dimension="SKU",
-            sku_code="OWN-1",
-            product_name="自有主力机",
-            rank=5,
-            price_cents=200000,
-            gmv_cents=1000000,
-            last_import_batch_id="b-prev",
-        )
-        MarketRankingEntry.objects.create(
-            natural_key="prev-comp-1",
-            source_row_number=2,
-            period_start="2026-12-20",
-            period_end="2026-12-20",
-            category="商用净饮水设备",
-            scope="pop",
-            price_band_filter="全部",
-            ranking_dimension="SKU",
-            sku_code="COMP-1",
-            product_name="竞品A",
-            rank=8,
-            price_cents=200000,
-            gmv_cents=800000,
-            last_import_batch_id="b-prev",
-        )
-
-        # Current period (2026-12-21):
-        # - OWN-1 rank dropped 5 -> 20 (delta -15 >= 10), GMV spiked 10000 -> 15000 (+50% >= 25%)
-        # - COMP-1 price dropped 2000 -> 1500 (-25% >= 10%)
-        # - DARK-9 new entrant at rank #4 (not in previous Top 50)
-        MarketRankingEntry.objects.create(
-            natural_key="curr-own-1",
-            source_row_number=1,
-            period_start="2026-12-21",
-            period_end="2026-12-21",
-            category="商用净饮水设备",
-            scope="pop",
-            price_band_filter="全部",
-            ranking_dimension="SKU",
-            sku_code="OWN-1",
-            product_name="自有主力机",
-            rank=20,
-            price_cents=200000,
-            gmv_cents=1500000,
-            last_import_batch_id="b-curr",
-        )
-        MarketRankingEntry.objects.create(
-            natural_key="curr-comp-1",
-            source_row_number=2,
-            period_start="2026-12-21",
-            period_end="2026-12-21",
-            category="商用净饮水设备",
-            scope="pop",
-            price_band_filter="全部",
-            ranking_dimension="SKU",
-            sku_code="COMP-1",
-            product_name="竞品A",
-            rank=9,
-            price_cents=150000,
-            gmv_cents=850000,
-            last_import_batch_id="b-curr",
-        )
-        MarketRankingEntry.objects.create(
-            natural_key="curr-dark-9",
-            source_row_number=3,
-            period_start="2026-12-21",
-            period_end="2026-12-21",
-            category="商用净饮水设备",
-            scope="pop",
-            price_band_filter="全部",
-            ranking_dimension="SKU",
-            sku_code="DARK-9",
-            product_name="黑马新机",
-            rank=4,
-            price_cents=180000,
-            gmv_cents=1900000,
-            last_import_batch_id="b-curr",
-        )
-
-        # Also verify price snapshot override is honored
-        MarketPriceSnapshot.objects.create(
-            id="snap-comp-1",
-            category="商用净饮水设备",
-            scope="pop",
-            sku_code="COMP-1",
-            ranking_dimension="SKU",
-            month="2026-12",
-            confirmed_market_price_cents=150000,
-            confirmation_status="confirmed",
-        )
-
-        # Multi-day/monthly board rows sharing the same period_end must NOT pollute single-day benchmark periods
-        MarketRankingEntry.objects.create(
-            natural_key="month-pollute-own-1",
-            source_row_number=1,
-            period_start="2026-12-01",
-            period_end="2026-12-21",
-            category="商用净饮水设备",
-            scope="pop",
-            price_band_filter="全部",
-            ranking_dimension="SKU",
-            sku_code="OWN-1",
-            product_name="自有主力机",
-            rank=1,
-            price_cents=200000,
-            gmv_cents=99_000_000,
-            last_import_batch_id="b-month",
-        )
-        detail = benchmarks.get_benchmark_group(group.id)["item"]
-        self.assertEqual(detail["latestPeriod"], {"start": "2026-12-21", "end": "2026-12-21"})
-        self.assertEqual(detail["previousPeriod"], {"start": "2026-12-20", "end": "2026-12-20"})
-
-        res = benchmarks.run_benchmark_anomaly_sentinel(as_of_date="2026-12-21")
-        self.assertEqual(res["groupsScanned"], 1)
-        kinds = {a["kind"] for a in res["anomalies"]}
-        self.assertEqual(kinds, {"price_change", "rank_move", "gmv_spike", "dark_horse"})
-        self.assertLessEqual(res["digestChars"], benchmarks.MAX_DIGEST_CHARS)
-        self.assertLessEqual(res["digestBytes"], benchmarks.MAX_DIGEST_BYTES)
-        self.assertIn("DARK-9", res["digest"])
 
     def test_embedded_thumbnail_xlsx_export(self):
         group = MarketBenchmarkGroup.objects.create(
@@ -504,3 +363,154 @@ class BenchmarkGroupsTests(TestCase):
             headers=signed_headers(bad_asof_url, method="GET", role="viewer", request_id="bg-asof-bad-1"),
         )
         self.assertEqual(bad_asof_resp.status_code, 400)
+
+
+CATEGORY = "商用绞肉机/切肉机/切片机"
+TODAY = "2026-12-28"
+LAST = date(2026, 12, 27)  # 本期 12-21 至 12-27，上期 12-14 至 12-20。
+
+
+def _board(sku, offset, rank, gmv=100_000, name="", brand="", category=CATEGORY):
+    """``offset``：距榜单最新一天几天（0 = 12-27，13 = 上期第一天）。"""
+    day = (LAST - timedelta(days=offset)).isoformat()
+    MarketRankingEntry.objects.create(
+        natural_key=f"{category}-{sku}-{day}", source_row_number=1, period_start=day, period_end=day,
+        category=category, scope="pop", price_band_filter="全部", ranking_dimension="SKU", sku_code=sku,
+        product_name=name or f"商品 {sku}", brand=brand, rank=rank, gmv_cents=gmv, last_import_batch_id="b")
+
+
+def _two_weeks(sku, before, now, **extra):
+    """``before`` / ``now``：(名次, 销额[, 天数])。"""
+    for base, spec in ((7, before), (0, now)):
+        if spec is None:
+            continue
+        rank, gmv, days = (*spec, 7)[:3]
+        for offset in range(days):
+            _board(sku, base + offset, rank, gmv, **extra)
+
+
+def _group(own=("OWN",), competitors=(), category=CATEGORY, name="切肉机", **extra):
+    group = MarketBenchmarkGroup.objects.create(
+        name=name, category=category, scope="pop", ranking_dimension="SKU", price_band_filter="全部",
+        rank_drop_threshold=20, gmv_change_pct_threshold=Decimal("30.00"), **extra)
+    for role, codes in (("own", own), ("competitor", competitors)):
+        for code in codes:
+            MarketBenchmarkMember.objects.create(group=group, sku_code=code, role=role)
+    return group
+
+
+def _run(as_of=TODAY):
+    return benchmarks.run_benchmark_anomaly_sentinel(as_of_date=as_of)
+
+
+class WeeklySentinelTests(TestCase):
+    def one(self):
+        return _run()["groups"][0]
+
+    def test_rank_and_sales_must_both_move_the_same_way(self):
+        _two_weeks("OWN", (31, 100_000), (33, 104_000))
+        _two_weeks("RANK-ONLY", (60, 100_000), (35, 110_000))
+        _two_weeks("OPPOSITE", (60, 100_000), (35, 40_000))
+        _two_weeks("UP", (47, 100_000), (18, 162_000), name="绞切两用机", brand="某某牌")
+        _two_weeks("DOWN", (22, 100_000), (51, 55_000))
+        _group(competitors=("RANK-ONLY", "OPPOSITE", "UP", "DOWN"))
+        group = self.one()
+        self.assertEqual([(c["skuCode"], c["kind"], c["rankBefore"], c["rankNow"], c["gmvChangePct"])
+                          for c in group["changes"]],
+                         [("UP", "up", 47, 18, 62), ("DOWN", "down", 22, 51, -45)])
+        self.assertEqual((group["comparable"], group["memberCount"]), (5, 5))
+        digest = _run()["digest"]
+        for part in ("【竞品周报】12 月 21 日–27 日，和前 7 天比", "切肉机（5 个商品，能比 5 个）",
+                     "变强\n· 某某牌 绞切两用机：名次 47→18，销额约 +62%", "变弱\n· 商品 DOWN：名次 22→51，销额约 -45%",
+                     "我们自己\n· 商品 OWN：没有明显变化", "价格没比：榜单不带价格。"):
+            self.assertIn(part, digest)
+        self.assertNotIn("元", digest)
+
+    def test_too_few_days_is_not_read_as_unchanged_and_missing_or_new_is_said(self):
+        _two_weeks("OWN", (30, 100_000), (30, 100_000))
+        _two_weeks("SHORT", (60, 100_000), (10, 900_000, 4))
+        _two_weeks("GONE", (40, 100_000, 5), None)
+        _two_weeks("NEW", None, (18, 100_000, 6))
+        _two_weeks("ZERO", (60, 0), (10, 900_000))
+        _group(competitors=("SHORT", "GONE", "NEW", "ZERO", "NEVER"))
+        group = self.one()
+        self.assertEqual({item["skuCode"]: item["reason"] for item in group["notComparable"]},
+                         {"SHORT": "本期只上榜 4 天", "ZERO": "上期没有销额估算", "NEVER": "两期都没上榜"})
+        self.assertEqual({c["skuCode"]: c["kind"] for c in group["changes"]}, {"GONE": "dropped", "NEW": "entered"})
+        digest = _run()["digest"]
+        for part in ("掉出榜单\n· 商品 GONE：上期上榜 5 天，本期没上榜", "新上榜\n· 商品 NEW：本期上榜 6 天，名次约 18",
+                     "没比的 3 个：上榜天数不够或缺名次、销额。"):
+            self.assertIn(part, digest)
+
+    def test_newcomers_are_outsiders_not_seen_near_the_top_before(self):
+        _two_weeks("OWN", (30, 100_000), (30, 100_000))
+        _two_weeks("MEMBER", None, (1, 100_000, 3))
+        for n in range(1, 6):
+            _two_weeks(f"N{n}", None, (10 + n, 100_000, 3))
+        _two_weeks("TWICE", None, (2, 100_000, 2))     # 进前 20 不到 3 天。
+        _two_weeks("KNOWN", (50, 100_000, 1), (3, 100_000, 3))  # 上期进过前 50。
+        _two_weeks("WAS-LOW", (51, 100_000, 7), (19, 100_000, 3))
+        _group(competitors=("MEMBER",))
+        group = self.one()
+        self.assertEqual([(n["skuCode"], n["bestRank"], n["topDays"]) for n in group["newcomers"]],
+                         [("N1", 11, 3), ("N2", 12, 3), ("N3", 13, 3)])
+        self.assertIn("新冒出来的\n· 商品 N1：最高第 11 名，进前 20 共 3 天", _run()["digest"])
+
+    def test_a_stale_or_thin_board_is_not_judged_and_is_said(self):
+        _two_weeks("OWN", (30, 100_000), (10, 900_000))
+        _group()
+        stale = _run("2026-12-30")
+        self.assertEqual((stale["groups"][0]["state"], stale["insufficientCount"], stale["anomalyCount"]),
+                         ("insufficient", 1, 0))
+        self.assertEqual(stale["digest"], "【竞品周报】这周没比：京东榜单只到 12 月 27 日。榜单补齐后可在“市场分析 → 竞品对比”点“运行哨兵预览”查看。")
+        self.assertEqual(_run("2026-12-29")["groups"][0]["state"], "done")
+        MarketRankingEntry.objects.filter(period_end__in=["2026-12-15", "2026-12-16", "2026-12-17"]).delete()
+        self.assertEqual(self.one()["note"], "上期只有 4 天榜单")
+        _group(category="没有榜单的类目", name="空组")
+        notes = _run()["digest"]
+        self.assertIn("· 切肉机：上期只有 4 天榜单", notes)
+        self.assertIn("· 空组：类目“没有榜单的类目”没有单日榜单", notes)
+
+    def test_missing_days_inside_the_week_are_counted_not_guessed(self):
+        _two_weeks("OWN", (60, 100_000), (10, 200_000))
+        MarketRankingEntry.objects.filter(period_end="2026-12-24").delete()
+        _group()
+        self.assertIn("本期 6 天有榜单", _run()["digest"])
+
+    def test_quiet_and_no_groups_are_not_errors_and_nothing_is_written(self):
+        self.assertEqual((_run()["groupsScanned"], _run()["anomalyCount"], _run()["insufficientCount"]), (0, 0, 0))
+        _two_weeks("OWN", (30, 100_000), (30, 100_000))
+        _group()
+        revision = MarketDataRevision.objects.filter(domain="market").values_list("revision", flat=True).first()
+        first, second = _run(), _run()
+        self.assertEqual(first, second)
+        self.assertEqual((first["anomalyCount"], first["digest"]), (0, "这周没有明显变化。"))
+        self.assertEqual(MarketDataRevision.objects.filter(domain="market").values_list("revision", flat=True).first(),
+                         revision)
+        self.assertFalse(MarketMasterAuditLog.objects.exists())
+
+    def test_a_long_digest_keeps_the_biggest_moves(self):
+        for g in range(8):
+            category = f"类目{g}"
+            codes = [f"C{g}-{n}" for n in range(12)]
+            for n, code in enumerate(codes):
+                _two_weeks(code, (80, 100_000), (20, 140_000 + n * 1000), name="很长很长的商品名称" * 2, category=category)
+            _group(own=(), competitors=codes, category=category, name=f"组{g}")
+        result = _run()
+        self.assertEqual(result["anomalyCount"], 96)
+        self.assertLessEqual(result["digestChars"], benchmarks.MAX_DIGEST_CHARS)
+        self.assertLessEqual(result["digestBytes"], benchmarks.MAX_DIGEST_BYTES)
+        self.assertRegex(result["digest"], r"还有 \d+ 条，看市场分析页。")
+        self.assertIn("销额约 +51%", result["digest"])
+
+    def test_new_groups_default_to_the_weekly_thresholds(self):
+        MarketDataRevision.objects.get_or_create(domain="market", defaults={"revision": 1, "source_digest": "a" * 64})
+        item = benchmarks.create_benchmark_group({"name": "新组", "category": CATEGORY}, "a@b.c")["item"]
+        self.assertEqual((item["rankDropThreshold"], item["gmvChangePctThreshold"]), (20, 30.0))
+        edited = benchmarks.update_benchmark_group({
+            "id": item["id"], "name": "改名", "rankDropThreshold": 25, "gmvChangePctThreshold": "40",
+            "members": [{"skuCode": "1", "role": "own", "note": "主推"}, {"skuCode": "2", "role": "competitor"}],
+        }, "a@b.c")["item"]
+        self.assertEqual((edited["name"], edited["rankDropThreshold"], edited["gmvChangePctThreshold"],
+                          [(m["skuCode"], m["role"], m["note"]) for m in edited["members"]]),
+                         ("改名", 25, 40.0, [("1", "own", "主推"), ("2", "competitor", "")]))

@@ -603,8 +603,10 @@ def _run_deterministic_schedule(row, run, principal, channel_guard, session=None
             "asOfDate": res.get("asOfDate"),
             "groupsScanned": res.get("groupsScanned"),
             "anomalyCount": res.get("anomalyCount"),
+            "insufficientCount": res.get("insufficientCount"),
         }
-        if int(res.get("anomalyCount") or 0) == 0:
+        # 数据不够没比也要说，否则会以为没有变化。
+        if not int(res.get("anomalyCount") or 0) and not int(res.get("insufficientCount") or 0):
             return "schedule_no_alerts", facts, "", None, {}
         return None, facts, dingtalk.plain_reply(str(res.get("digest") or ""), truncate=True), None, {}
 

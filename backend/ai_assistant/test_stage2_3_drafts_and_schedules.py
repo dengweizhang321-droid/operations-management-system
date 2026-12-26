@@ -1087,6 +1087,20 @@ class Stage23DeterministicSchedulesTests(TestCase):
         self.assertEqual(m.AiDingTalkScheduleRun.objects.get(pk=q4["id"]).status, "sent")
         self.assertIn("价格异动", sender.call_args.args[1])
 
+        # 没有变化但有组没比成：照样要说；两样都没有才静默。
+        for minute, insufficient in ((51, 1), (52, 0)):
+            _, queued = self._create_and_queue("market_benchmark_sentinel", hour=10, minute=minute)
+            sender.reset_mock()
+            with patch("market.benchmarks.run_benchmark_anomaly_sentinel", return_value={"status": "ok", "asOfDate": "2026-12-23", "groupsScanned": 1, "anomalyCount": 0, "insufficientCount": insufficient, "digest": "【竞品周报】这周没比：京东榜单只到 12 月 19 日。"}), \
+                    patch("ai_assistant.system_actions.urllib.request.urlopen", side_effect=_route_map(self.rf, routes)):
+                schedules.step(reader, sender)
+            run = m.AiDingTalkScheduleRun.objects.get(pk=queued["id"])
+            self.assertEqual(sender.called, bool(insufficient), run.stage_details_json)
+            if insufficient:
+                self.assertEqual(run.status, "sent")
+            else:
+                self.assertEqual(run.error_code, "schedule_no_alerts")
+
     def test_daily_sales_report_wait_retry_and_png_delivery(self):
         reader = lambda: dingtalk_settings.effective(self.config)
         routes = {("POST", "/api/workflow/reports/daily-sales"): workflow_autoimport_views.reports_daily_sales}
