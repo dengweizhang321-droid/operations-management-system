@@ -26,7 +26,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import stack_layout  # noqa: E402
 from stack_process import (FrontendWorker, command_line, confirmed_listeners, django_owned,  # noqa: E402
-                           is_port_listening, verified_django)
+                           is_port_listening, port_released, verified_django)
 
 os.umask(0o077)
 
@@ -578,7 +578,9 @@ def repair_django_records(note=print) -> None:
 
 def record_spawned(records: dict, spawned: dict, deadline: float) -> dict[str, str]:
     """Record each new child once it is alive and the only listener of its port.
-    Returns {name: why} for the others; no pid of theirs is recorded."""
+    Returns {name: why} for the others; no pid of theirs is recorded. A child still alive at the
+    deadline is left running, since it may only be slow or lsof may be failing, and the next start
+    adopts it once it listens. It is ended only when another process is confirmed to hold its port."""
     waiting, failed = dict(spawned), {}
     while waiting:
         for name, (proc, port, process_role) in list(waiting.items()):
@@ -598,8 +600,16 @@ def record_spawned(records: dict, spawned: dict, deadline: float) -> dict[str, s
                 break
             time.sleep(0.2)
     for name, (proc, port, _) in waiting.items():
-        proc.terminate()  # as for the Worker: leave no process behind that is not recorded
-        failed[name] = f"未成为端口 {port} 的唯一监听者"
+        owners, why = [], f"尚未成为端口 {port} 的唯一监听者"
+        try:
+            owners = confirmed_listeners(port)
+        except RuntimeError as exc:
+            why = str(exc)
+        if owners and proc.pid not in owners:
+            proc.terminate()
+            failed[name] = f"端口 {port} 已被其他进程（PID {owners}）占用，已结束本次启动的进程"
+        else:
+            failed[name] = f"{why}；进程 {proc.pid} 仍在运行，未结束、未登记，下一次启动再认领"
     return failed
 
 
@@ -736,8 +746,9 @@ def ensure_dws_bridge(records: dict, ctx: dict) -> None:
             pass
     stop_dws_bridge(records)
     save_pids(records)
-    if is_port_listening(DWS_BRIDGE_PORT):
-        print(f"Warning: port {DWS_BRIDGE_PORT} already in use by external DWS bridge process", flush=True)
+    if not port_released(DWS_BRIDGE_PORT):
+        print(f"Warning: port {DWS_BRIDGE_PORT} is still held (or cannot be queried), DWS bridge not restarted",
+              flush=True)
         return
     bridge_env = {
         "PATH": f"{LAYOUT.home / '.local/bin'}:{NODE_BIN_DIR}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
@@ -771,7 +782,7 @@ def ensure_dws_bridge(records: dict, ctx: dict) -> None:
             return
         try:
             ok, data = probe_dws_bridge()
-            if ok:
+            if ok and int(data.get("pid") or 0) == proc.pid:  # not an older bridge answering for it
                 records["dwsBridge"] = {"pid": proc.pid, "port": DWS_BRIDGE_PORT, "dwsFound": bool(data.get("dwsFound"))}
                 save_pids(records)
                 print(f"DWS loopback bridge READY on 127.0.0.1:{DWS_BRIDGE_PORT} (dwsFound={data.get('dwsFound')})", flush=True)
@@ -825,7 +836,7 @@ def ensure_ai_browser(records: dict, ctx: dict) -> None:
                 pass
         stop_ai_browser(records)
         save_pids(records)
-        if is_port_listening(AI_BROWSER_PORT):
+        if not port_released(AI_BROWSER_PORT):
             print(f"Warning: port {AI_BROWSER_PORT} already in use, AI browser service not started", flush=True)
             return
         service_env = {
