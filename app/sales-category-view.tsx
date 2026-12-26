@@ -550,7 +550,8 @@ export default function SalesCategoryView({ identity, range, startDate, endDate,
   const requestGenerationRef = useRef(0);
 
   useAiPageDetails("sales", {
-    period: { startDate, endDate },
+    // The days the page really shows, so an answer covers the same ones.
+    period: { startDate: data?.effectiveRange.startDate ?? startDate, endDate: data?.effectiveRange.endDate ?? endDate },
     filters: { dataset: "sales_category", query: filters.productQuery.trim(), platforms: filters.platforms, outletKeys: filters.outletKeys, channels: filters.channels, categories: detailCategory ? [detailCategory] : filters.categories },
   });
 
