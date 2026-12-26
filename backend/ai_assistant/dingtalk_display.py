@@ -79,6 +79,26 @@ def paragraphs(message: str) -> str:
     return "\n\n".join(line for line in message.split("\n") if line.strip())
 
 
+def _heading(row) -> tuple[str, str]:
+    """A stale-stock warning goes above the title; returns (heading, remaining summary)."""
+    first, _, rest = (row.summary or "").partition("\n")
+    if first.startswith("⚠️"):
+        return f"{first}\n【待确认：{row.title}】", rest
+    return f"【待确认：{row.title}】", row.summary
+
+
+def business_block(row, prefix: str, one_word: bool) -> str:
+    """One business draft as it appears at the end of a reply, with how to answer it."""
+    code = row.confirm_code
+    if one_word:
+        how = (f"直接回复「确认」执行，「取消」放弃（也可回复「确认 {code}」「取消 {code}」；"
+               "只能由发起人本人回复，15 分钟内有效）。")
+    else:
+        how = (f"回复「{prefix}确认 {code}」执行，「{prefix}取消 {code}」放弃"
+               "（只能由发起人本人回复，15 分钟内有效）。")
+    return f"\n\n{chat_lines(chr(10).join(_heading(row)))}\n\n**{how}**"
+
+
 def chat_lines(text: str) -> str:
     """One paragraph per line, with coded values named."""
     found = []

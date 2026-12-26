@@ -758,7 +758,8 @@ class DingTalkLayoutTests(BusinessDraftCase):
         return found
 
     def shortcut(self, prompt):
-        return dingtalk._shortcut_reply(prompt, self.a, lambda: self.config, self.session())[0]
+        receipt = m.AiDingTalkReceipt(prompt=prompt)
+        return dingtalk._shortcut_reply(receipt, self.a, lambda: self.config, self.session())[0]
 
     def test_every_item_of_a_confirmation_is_its_own_paragraph(self):
         row = self.draft(WF, {"subAction": "create_work_plan", "data": {"title": "盘点", "workContent": "核对库存"}})

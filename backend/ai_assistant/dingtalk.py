@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+from contextlib import nullcontext
 from datetime import timedelta, datetime, UTC
 import hashlib
 import json
@@ -12,7 +13,7 @@ import time
 from django.db import connection
 from django.utils import timezone
 from sales.auth import Principal
-from . import models as m, chat, dingtalk_display, dingtalk_format, transport
+from . import models as m, chat, dingtalk_confirm, dingtalk_display, dingtalk_format, transport
 from .policy import (
     AiError,
     EMPTY_BUSINESS_SCOPE,
@@ -47,6 +48,16 @@ def _strip_at_mentions(prompt: str) -> str:
 def _is_confirm_shortcut(prompt: str) -> bool:
     stripped = _strip_at_mentions(prompt)
     return bool(_CONFIRM_CMD_RE.match(stripped) or _CANCEL_CMD_RE.match(stripped))
+
+
+def _bare_word(prompt: str, conversation_type: str) -> str:
+    return dingtalk_confirm.bare_word(_strip_at_mentions(prompt) if conversation_type == "2" else prompt)
+
+
+def _bare_word_with_pending(item) -> bool:
+    session = item.session
+    return bool(_bare_word(item.prompt, session.conversation_type)
+                and dingtalk_confirm.listable(session, session.owner_email))
 
 
 def opaque(value, name, maximum=160):
@@ -207,6 +218,11 @@ def accept(config, data):
         raise AiError("只接收指定群内 @ 机器人的提问", "dingtalk_group_not_allowed", 403)
     message_id = opaque(data.get("msgId"), "msgId", 256)
     prompt, attachments = _extract_inbound_message(data)
+    body = data.get("text") if isinstance(data.get("text"), dict) else {}
+    typed = data.get("msgtype") == "text" and not (body.get("isReplyMsg") or body.get("repliedMsg"))
+    if not attachments and not typed and _bare_word(prompt, kind):
+        # A transcription, or an answer to some quoted message we do not keep: it needs the code.
+        attachments = [{"kind": "not_typed"}]
     config_sha = digest(config)
     session_key = digest([config_sha, sender, kind, external, principal.email, principal.scope])
     receipt_key = digest([config["corpId"], config["robotCode"], message_id])
@@ -235,7 +251,8 @@ def accept(config, data):
             payload_digest=payload_sha,
             prompt=prompt,
             attachments_json=canonical(attachments) if attachments else "[]",
-            created_at=datetime.fromtimestamp(created / 1000, UTC),
+            # The send time. A clock ahead of ours cannot put it after the moment it arrived.
+            created_at=min(datetime.fromtimestamp(created / 1000, UTC), timezone.now()),
         )
     return receipt_key
 
@@ -331,6 +348,7 @@ def _handle_confirm_shortcut(
     config_reader,
     *,
     session=None,
+    claim_check=None,
 ) -> tuple[str, list[dict]] | None:
     """Handle in-DingTalk `确认 XXXX` / `取消 XXXX` (including `@志高助手 确认 XXXX` in groups)
     with exact per-draft RBAC enforcement via `action_drafts`."""
@@ -354,6 +372,7 @@ def _handle_confirm_shortcut(
                 config_reader=config_reader,
                 conversation_type=conv_type,
                 conversation_id=conv_id,
+                claim_check=claim_check,
             )
             item = res["item"]
             deliveries = []
@@ -412,6 +431,8 @@ def _handle_confirm_shortcut(
             )
             summary = action_outcomes.result_summary(item.get("receipt"))
             return dingtalk_display.chat_lines(f"{reply}\n{summary}" if summary else reply), deliveries
+        except dingtalk_confirm.Refused:
+            raise
         except AiError as err:
             if action_outcomes.is_unknown(err):
                 return dingtalk_display.chat_lines(f"确认码 {code}：{err}"), []
@@ -419,16 +440,21 @@ def _handle_confirm_shortcut(
 
     code = m_cancel.group(1).upper()
     try:
-        res = action_drafts.reject_by_code(
-            code,
-            principal,
-            reason=f"{principal.email} 在钉钉内回复取消",
-            config_reader=config_reader,
-            conversation_type=conv_type,
-            conversation_id=conv_id,
-        )
+        with mutation(principal) if claim_check else nullcontext():
+            if claim_check:
+                claim_check()
+            res = action_drafts.reject_by_code(
+                code,
+                principal,
+                reason=f"{principal.email} 在钉钉内回复取消",
+                config_reader=config_reader,
+                conversation_type=conv_type,
+                conversation_id=conv_id,
+            )
         item = res["item"]
         return f"已取消待确认草稿【{item['title']}】（确认码 {code}），未执行任何外部或系统写入。", []
+    except dingtalk_confirm.Refused:
+        raise
     except AiError as err:
         return dingtalk_display.chat_lines(f"取消确认码 {code} 失败：{err}"), []
 
@@ -436,14 +462,6 @@ def _handle_confirm_shortcut(
 # Room left for the business summaries inside one message (plain_reply cuts at 3000).
 _BUSINESS_FOOTER_LIMIT = 2600
 _REPLY_LIMIT = 2900
-
-
-def _draft_heading(row) -> tuple[str, str]:
-    """A stale-stock warning goes above the title; returns (heading, remaining summary)."""
-    first, _, rest = (row.summary or "").partition("\n")
-    if first.startswith("⚠️"):
-        return f"{first}\n【待确认：{row.title}】", rest
-    return f"【待确认：{row.title}】", row.summary
 
 
 def _business_drafts_footer(principal, session, since_dt) -> str:
@@ -460,13 +478,9 @@ def _business_drafts_footer(principal, session, since_dt) -> str:
     prefix = "@志高助手 " if session.conversation_type == "2" else ""
     text_out, dropped = "", 0
     for row in drafts:
-        heading, detail = _draft_heading(row)
+        one_word = len(drafts) == 1 and dingtalk_confirm.offers_one_word(row, session, principal.email)
         # Laid out before measuring: the limit is about what is actually sent.
-        shown = dingtalk_display.chat_lines("\n".join((heading, detail)))
-        block = (
-            f"\n\n{shown}\n\n"
-            f"**回复「{prefix}确认 {row.confirm_code}」执行，「{prefix}取消 {row.confirm_code}」放弃（只能由发起人本人回复，15 分钟内有效）。**"
-        )
+        block = dingtalk_display.business_block(row, prefix, one_word)
         if len(text_out) + len(block) > _BUSINESS_FOOTER_LIMIT:
             # A draft whose summary was not shown must not stay confirmable.
             action_drafts.reject_draft(
@@ -579,9 +593,39 @@ def _format_and_render_reply(raw_reply: str, principal, existing_deliveries: lis
     return chosen_markdown, deliveries
 
 
-def _shortcut_reply(prompt, principal, config_reader, session):
+def _handle_bare_word(receipt, word, principal, config_reader, session):
+    """「确认」/「取消」 with no code. None when nothing is waiting, so it stays an ordinary message."""
+    if principal.role not in {"operator", "admin"} or principal.scope is not None:
+        return None
+    rows = dingtalk_confirm.listable(session, principal.email)
+    if not rows:
+        return None
+
+    def check():
+        current = dingtalk_confirm.listable(session, principal.email)
+        reason = dingtalk_confirm.refusal(receipt, session, current)
+        if not reason and current[0].id != rows[0].id:
+            reason = "待确认的草稿刚刚变了"
+        if reason:
+            raise dingtalk_confirm.Refused(reason)
+
+    try:
+        check()
+        return _handle_confirm_shortcut(f"{word} {rows[0].confirm_code}", principal, config_reader,
+                                        session=session, claim_check=check)
+    except dingtalk_confirm.Refused as error:
+        prefix = "@志高助手 " if session.conversation_type == "2" else ""
+        waiting = dingtalk_confirm.listable(session, principal.email)
+        return dingtalk_confirm.refusal_reply(word, str(error), waiting, prefix), []
+
+
+def _shortcut_reply(receipt, principal, config_reader, session):
     """The finished reply to 确认/取消, or None when the message is something else."""
-    result = _handle_confirm_shortcut(prompt, principal, config_reader, session=session)
+    word = _bare_word(receipt.prompt, session.conversation_type)
+    if word:
+        result = _handle_bare_word(receipt, word, principal, config_reader, session)
+    else:
+        result = _handle_confirm_shortcut(receipt.prompt, principal, config_reader, session=session)
     if result is None:
         return None
     formatted, deliveries = _format_and_render_reply(result[0], principal, result[1])
@@ -601,7 +645,7 @@ def _step_authorized(
     markdown_sender=None,
 ):
     if row.status == "running":
-        shortcut = _shortcut_reply(row.prompt, principal, config_reader, session)
+        shortcut = _shortcut_reply(row, principal, config_reader, session)
         if shortcut is not None:
             formatted_reply, final_deliveries = shortcut
             with mutation(principal):
@@ -719,7 +763,8 @@ def _claim_receipt(mode: str = "any"):
         busy = m.AiDingTalkReceipt.objects.filter(status__in=["running", "ready", "sending"]).values("session_id")
         if mode == "delivery":
             candidates = qs.filter(status="queued").exclude(session_id__in=busy).order_by("created_at")[:12]
-            row = next((item for item in candidates if _is_confirm_shortcut(item.prompt)), None)
+            row = next((item for item in candidates
+                        if _is_confirm_shortcut(item.prompt) or _bare_word_with_pending(item)), None)
             if row is None:
                 return None
             row.status = "running"
