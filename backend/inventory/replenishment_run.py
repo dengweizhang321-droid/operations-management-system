@@ -214,7 +214,7 @@ def examine(
     repeats = [text for text, _rejected in found]
     if repeats and not allow_repeat:
         # 驳回或撤销的另有出路（重新提交），不引人去“再备一次”。
-        hint = [] if all(rejected for _text, rejected in found) else ["确实要再备一次，请在指令里说明“再备一次”"]
+        hint = [] if all(rejected for _text, rejected in found) else ["确实要再备一次，请在指令里直接写：再备一次"]
         problems = [*repeats, *hint]
     groups = group_rows(rows) if rows else []
     system_operators = (

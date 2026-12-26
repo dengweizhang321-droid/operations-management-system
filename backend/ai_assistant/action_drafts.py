@@ -554,6 +554,8 @@ def create_draft(body: dict[str, Any], principal, *, stock_warning: str | None =
         web = source_channel == "web"
         if web:
             note = business_actions.ai_note(title, summary)
+        if not web:
+            requested = replenishment_actions.drop_unsaid_repeat(requested, principal)
         title, summary, payload = described or business_actions.describe(action_kind, requested, principal, web=web)
         # What it was written from, so that confirming can tell whether anything moved.
         requested = {**payload, "basis": {"request": requested, "summary": summary, "web": web}}

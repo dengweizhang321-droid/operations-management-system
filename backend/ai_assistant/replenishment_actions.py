@@ -130,7 +130,8 @@ def submit_lines(payload: dict, principal, pins: dict | None) -> list[str]:
         f"数量：{len(values)} 个货品，共 {total} 件",
     ]
     if preview.get("repeats"):
-        lines.append("这次是明说要再备一次：" + "；".join(clean(str(item)) for item in preview["repeats"]))
+        lines.append("⚠️ 这些货品已经提交过，确认后会再备一次，两次的数量加在一起："
+                     + "；".join(clean(str(item)) for item in preview["repeats"]))
     for approval in approvals:
         if len(approvals) > 1:
             lines.append(f"{clean(approval['supplier'])}：")
@@ -225,6 +226,55 @@ def _understood(prompt: str) -> tuple[str, str]:
         if matched := pattern.fullmatch(said):
             return word, matched.group(1) or ""
     return "", ""
+
+
+# -- “再备一次”只认本人这一句里明说的 --------------------------------------
+
+_QUOTED = re.compile(r"“[^”]*”|\"[^\"]*\"|「[^」]*」|『[^』]*』|‘[^’]*’|'[^']*'|《[^》]*》")
+_COUNT = r"[0-9一二两三四五六七八九十百]"
+_AGAIN = re.compile(
+    r"再次?备(?![案注份忘])"
+    rf"|再次?(订|采购|下单|下)(一[次遍批单笔回轮]|货|{_COUNT}+[件个台套箱])"
+    rf"|再来(一[批单笔]|{_COUNT}+[件个台套箱])"
+    r"|再次?(帮我)?(给|帮|为|把)[^，。！？]{0,24}?(备|下单|订)"
+    r"|追加"
+    r"|重复(备|下单|订|提交|报)|(可以|允许|确认|确定|就是要)重复")
+_NO = re.compile(r"不|别|勿|莫|甭|禁止|无需|取消")
+# 出现在同一小句里就不算数：没决定、有条件、在问、在转述。
+_UNSURE = re.compile(r"吗|么|[？?]|如果|要是|假如|若|是否|能否|能不能|要不要|会不会|是不是|通过|之后|以后|下次|回头|等|才|说|讲|问|消息|原话|写着")
+
+
+def said_again(words: str) -> bool:
+    """这句话是不是明确要把提交过的货再备一次。拿不准一律不算。"""
+    text = re.sub(r"\s+", "", words or "")
+    if re.search(r"(说|讲|问|写道|回复|发)[：:，,]", text):
+        return False  # 在转述别人的话
+    clauses = [clause for clause in re.split(r"(?<=[？?])|[，,。！!；;：:、\n]", _QUOTED.sub("", text)) if clause]
+    asked = [clause for clause in clauses if _AGAIN.search(clause)]
+    if any(_NO.search(clause) for clause in asked):
+        return False
+    return any(not _UNSURE.search(clause) for clause in asked)
+
+
+def _words_of(principal) -> str:
+    """这个人在私聊里正在处理的那一句原话；认不准是哪一句时返回空。"""
+    from .dingtalk_models import AiDingTalkReceipt
+
+    rows = list(AiDingTalkReceipt.objects.filter(
+        status="running", session__owner_email__iexact=principal.email, session__conversation_type="1",
+    ).values_list("prompt", "attachments_json")[:2])
+    if len(rows) != 1 or "not_typed" in rows[0][1]:
+        return ""
+    return rows[0][0]
+
+
+def drop_unsaid_repeat(payload, principal):
+    """模型自己带上的“再备一次”不认：原话里没明说就去掉。建草稿时查一次。"""
+    if not isinstance(payload, dict) or payload.get("subAction") != SUBMIT or payload.get("allowRepeat") is not True:
+        return payload
+    if said_again(_words_of(principal)):
+        return payload
+    return {key: value for key, value in payload.items() if key != "allowRepeat"}
 
 
 def why_code_only(payload: dict) -> str:

@@ -42,9 +42,10 @@ class FakeWriter:
                      "supplier": "供应商甲", "warehouse": row["warehouse"],
                      "plannedQuantity": row["plannedQuantity"]} for row in payload["rows"]]
             total = sum(row["plannedQuantity"] for row in rows)
-            repeats = self.repeats if payload.get("allowRepeat") else []
+            repeats = self.repeats
+            problems = self.problems or ([] if payload.get("allowRepeat") else repeats)
             return {
-                "ok": not self.problems, "problems": self.problems, "contentSha256": "a" * 64,
+                "ok": not problems, "problems": problems, "contentSha256": "a" * 64,
                 "repeats": repeats,
                 "totalQuantity": total, "rows": rows,
                 "approvals": [{
@@ -117,14 +118,46 @@ class SummaryTests(SubmitCase):
         self.assertNotIn("直接回复「确认」", summary)
         self.assertEqual((self.writer.of("submit"), self.statuses()), ([], ["draft"]))
 
+    def again(self, words):
+        return self.order((ORDER[0], {**ORDER[1], "allowRepeat": True}), words=words)
+
     def test_asking_for_the_same_goods_again_is_said_in_the_summary_and_carried_to_the_submit(self):
         self.writer.repeats = ["A（广东仓）：12-26 已随 备货3021 提交 38 件"]
-        summary = self.order((ORDER[0], {**ORDER[1], "allowRepeat": True}))
-        self.assertIn("这次是明说要再备一次：", summary)
+        summary = self.again("A 38 件、B 21 件，再备一次")
+        self.assertIn("⚠️ 这些货品已经提交过，确认后会再备一次，两次的数量加在一起", summary)
         self.assertIn("已随 备货3021 提交 38 件", summary)
         self.confirm()
         self.assertEqual([call["allowRepeat"] for call in self.writer.of("preview")[-1:]
                           + self.writer.of("submit")], [True, True])
+
+    def test_the_flag_the_model_adds_by_itself_is_not_taken(self):
+        self.writer.repeats = ["A（广东仓）：12-26 已随 备货3021 提交 38 件"]
+        self.again("按建议给 A 备 38 件、B 备 21 件")
+        self.assertEqual([call["allowRepeat"] for call in self.writer.of("preview")], [False])
+        self.assertEqual((self.statuses(), self.writer.of("submit")), ([], []))
+
+    def test_without_an_earlier_one_the_unasked_flag_changes_nothing(self):
+        summary = self.again("按建议给 A 备 38 件、B 备 21 件")
+        self.assertNotIn("再备一次", summary)
+        self.confirm()
+        self.assertEqual([call["allowRepeat"] for call in self.writer.of("submit")], [False])
+
+    def test_only_clear_requests_to_order_again_count(self):
+        for words in (
+            "再备一次", "P1 再备一次。", "给P1再备10件", "再给 P1 备 10 件，提交审批", "再帮我给P1下单20件", "追加 20 件",
+            "P1 追加备货", "这个货再下一单", "可以重复提交，给P1备10件", "再来一批", "再订50件",
+            "这个不用验货，P1 再备 10 件", "备 10 件，不走空运，再备一次",
+        ):
+            with self.subTest(words=words):
+                self.assertTrue(replenishment_actions.said_again(words))
+        for words in (
+            "按建议给 P1 备 10 件", "不要重复", "不要重复提交", "别再备了", "P1 通过后再下单", "审批中，通过后再下单",
+            "张三说“再备一次”，先别动", "他说再备一次", "张三说：再备一次", "要不要再备一次？", "能再备一次吗",
+            "等到货了再备", "不用再备一次", "下次再备", "再备份一下表格", "“再备一次”是什么意思",
+            "这条「追加 20 件」的消息是谁发的", "如果缺货就再备一次", "帮我看看有没有重复的", "再来一次", "",
+        ):
+            with self.subTest(words=words):
+                self.assertFalse(replenishment_actions.said_again(words))
 
     def test_without_being_asked_the_flag_is_off(self):
         self.ordered()
