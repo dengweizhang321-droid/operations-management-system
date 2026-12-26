@@ -205,6 +205,11 @@ def closed_note(word: str, session, owner_email: str) -> str:
         return ""
     _, state, row = latest
     verb = "执行" if word == "确认" else "取消"
+    if state == "handled" and action_outcomes.stored_outcome(row) == "unknown":
+        # It may well have run: never called a failure, or it gets ordered twice.
+        prefix = "@志高助手 " if group else ""
+        return (f"⚠️ 上一条「{row.title}」的结果还不确定，请先核对，不要重做；"
+                f"回复「{prefix}确认 {row.confirm_code}」可以查询结果。")
     if state == "handled":
         missed = action_outcomes.row_shortfall(row)
         state = f"部分完成，{missed}" if missed else dingtalk_display.status_name(row.status)
