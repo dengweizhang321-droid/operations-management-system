@@ -27,9 +27,12 @@ PRIVATE_ONLY = "备货提交审批只能在和志高助手的钉钉私聊里下�
 REPLY_WORDS = {
     "继续": "continue", "已经发起了": "declared", "已发起": "declared",
     "没有发起": "not_launched", "没发起": "not_launched", "重新出图": "rebuild",
+    "群里有了": "group_sent", "群里没有": "group_missing",
 }
-# 审批被驳回后的三句；备货编号写在话里（比对时空格已经去掉）。
+# 带备货编号的几句（比对时空格已经去掉）。
 _COMMANDS = (
+    (re.compile(r"群里有了(备货\d{1,12})"), "group_sent"),
+    (re.compile(r"群里没有(备货\d{1,12})"), "group_missing"),
     (re.compile(r"通知采购(备货\d{1,12})?"), "notify"),
     (re.compile(r"重新提交(备货\d{1,12})"), "resubmit"),
     (re.compile(r"取消(备货\d{1,12})的计划"), "cancel_plans"),
@@ -226,7 +229,7 @@ def _understood(prompt: str) -> tuple[str, str]:
 
 def why_code_only(payload: dict) -> str:
     step = payload.get("step") if payload.get("subAction") == FOLLOWUP else ""
-    if step == "notify_purchase":
+    if step in {"notify_purchase", "resend_group"}:
         return "它会发群消息"
     if step == "cancel_plans":
         return "它一次取消整张审批的计划"

@@ -19,8 +19,9 @@ from .models import ReplenishmentApproval, ReplenishmentGroupDelivery, Replenish
 from .replenishment_submit import names
 
 
-WORDS = ("continue", "declared", "not_launched", "rebuild", *review.WORDS)
-STEPS = ("declare_launched", "relaunch", "rebuild", *review.STEPS)
+GROUP_WORDS = ("group_sent", "group_missing")
+WORDS = ("continue", "declared", "not_launched", "rebuild", *GROUP_WORDS, *review.WORDS)
+STEPS = ("declare_launched", "relaunch", "rebuild", "resend_group", *review.STEPS)
 _RECENT = timedelta(days=7)
 _NOT_LAUNCHED = ("preparing", "waiting_click", "failed")
 
@@ -75,11 +76,15 @@ def reply(
         return _continue(actor_email, engine)
     if word == "rebuild":
         return _rebuild_asked(actor_email, engine)
+    if word in GROUP_WORDS:
+        return _group_answered(word, number, actor_email, engine)
     if word not in {"declared", "not_launched"}:
         raise InventoryApiError("备货回话无效")
-    submission = _latest(actor_email, "uncertain")
-    approval = submission and next(
-        (item for item in run.approvals_of(submission.id) if item.status == "uncertain"), None)
+    approval = next((
+        item for submission in ReplenishmentSubmission.objects.filter(
+            confirmed_by=actor_email, status="uncertain", updated_at__gte=timezone.now() - _RECENT,
+        ).order_by("-updated_at")
+        for item in run.approvals_of(submission.id) if item.status == "uncertain"), None)
     if not approval:
         return dict(_IGNORED)
     number = run.main_no(approval)
@@ -101,13 +106,66 @@ def _continue(actor_email: str, engine: run.Engine) -> dict[str, object]:
     if stopped is not None:
         run.resume(stopped.id, actor_email)
         return _answer("好的，从没做完的地方接着做，做完在这里告诉你。")
-    if _latest(actor_email, "uncertain") is not None:
+    if (unclear := _latest(actor_email, "uncertain")) is not None:
+        if unclear.group_status == "uncertain":
+            return _answer("群消息不确定有没有发出。请先看群里：有就回“群里有了”，没有就回“群里没有”。")
         return _answer("结果还不确定，要先核对：发起了就回“已经发起了”，没有就回“没有发起”。")
     if _latest(actor_email, "waiting_click") is not None:
         return _answer("还在等你在备货表点“备货流程发起”。我每分钟看一次，点完会自动往下做。")
     if _latest(actor_email, "running") is not None:
         return _answer("正在做，做完在这里告诉你。")
     return dict(_IGNORED)
+
+
+def _group_answered(word: str, number: str, actor_email: str, engine: run.Engine) -> dict[str, object]:
+    waiting = [
+        (submission, run.approvals_of(submission.id))
+        for submission in ReplenishmentSubmission.objects.filter(
+            confirmed_by=actor_email, status="uncertain", group_status="uncertain").order_by("created_at")[:50]
+    ]
+    if number:
+        waiting = [(submission, approvals) for submission, approvals in waiting
+                   if number in {run.main_no(approval) for approval in approvals}]
+        if not waiting:
+            return _answer(f"{number} 没有要核对群消息的。")
+    if not waiting:
+        return dict(_IGNORED)
+    if len(waiting) > 1:
+        listed = "、".join(_numbers(approvals) for _submission, approvals in waiting)
+        said = "群里有了" if word == "group_sent" else "群里没有"
+        first = run.main_no(waiting[0][1][0])
+        return _answer(f"有 {len(waiting)} 次备货的群消息不确定：{listed}。回复“{said} {first}”这样指明哪一次。")
+    submission, approvals = waiting[0]
+    if word == "group_sent":
+        run.confirm_group_sent(submission.id)
+        return _answer("好的，按群里已经有了记下，不再发。做完在这里告诉你。")
+    if rejected := _rejected_now(approvals, engine):
+        because = (f"{_numbers(rejected)} 的审批已驳回或撤销，群消息没有补发。"
+                   f"回复“重新提交 {run.main_no(rejected[0])}”或“取消 {run.main_no(rejected[0])} 的计划”")
+        if len(rejected) < len(approvals):
+            because += "，处理完回复“继续”发剩下的"
+        run.record_group_missing(submission.id, stop_because=because)
+        return _answer(f"记下了：群里没有。{because}。")
+    return _answer("记下了：群里没有。要补发，请看下面这份确认。", "resend_group", approvals[0].id)
+
+
+def _rejected_now(approvals, engine: run.Engine) -> list:
+    """这会儿读一遍：哪几张审批已经驳回或撤销。"""
+    records = {run.items_of(approval)[0].record_id: approval for approval in approvals}
+    states = engine.table.approval_states(list(records))
+    return [approval for record_id, approval in records.items()
+            if states[record_id][0] in engine.table.config.rejected]
+
+
+def _resend_target(approval_id: int, actor_email: str) -> ReplenishmentSubmission:
+    approval = ReplenishmentApproval.objects.filter(id=approval_id).first()
+    submission = approval and ReplenishmentSubmission.objects.filter(
+        id=approval.submission_id, confirmed_by=actor_email).first()
+    if not submission:
+        raise InventoryApiError("这张审批不存在", code="not_found", status=404)
+    if submission.status != "uncertain" or submission.group_status != "uncertain":
+        raise InventoryApiError("这次备货的群消息刚被处理过，没有执行", code="conflict", status=409)
+    return submission
 
 
 def _rebuild_asked(actor_email: str, engine: run.Engine) -> dict[str, object]:
@@ -161,6 +219,15 @@ def followup_preview(step: str, approval_id: int, actor_email: str, *, engine: r
     engine = engine or run.Engine()
     if step in review.STEPS:
         return review.preview(step, approval_id, actor_email, engine=engine)
+    if step == "resend_group":
+        submission = _resend_target(approval_id, actor_email)
+        delivery = ReplenishmentGroupDelivery.objects.filter(idempotency_key=run.group_key(submission)).first()
+        return {"lines": [
+            f"影响：由「{APPROVED_ROBOT_NAME}」在「{APPROVED_GROUP_NAME}」补发备货群消息，"
+            "只补发这一次，发出后系统收不回。",
+            "注意：请先确认群里确实没有上次那条。",
+            *(["内容：", *delivery.message_text.split("\n")] if delivery else []),
+        ]}
     approval, items = _target(step, approval_id, actor_email)
     number = run.main_no(approval)
     if items[0].record_id and engine.table.approval_state(items[0].record_id)[1]:
@@ -200,6 +267,9 @@ def followup_run(
     if step in review.STEPS:
         return review.execute(step, approval_id, actor_email, engine=engine, source_key=source_key,
                               principal=principal)
+    if step == "resend_group":
+        run.record_group_missing(_resend_target(approval_id, actor_email).id)
+        return {"text": "已开始补发，发出后告诉你。"}
     approval, _items = _target(step, approval_id, actor_email)
     if step == "declare_launched":
         run.confirm_declared(approval.id, actor_email)

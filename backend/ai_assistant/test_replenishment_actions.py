@@ -287,11 +287,12 @@ def _operation(principal):
         client_request_id="c-submit", request_digest="d", epoch=1, generation=1, seq=1, actor_role="admin",
         scope_json="null", payload_json=_json.dumps({"engine": "codex", "message": "建备货", "fullAuto": True}))
 
-    def test_the_three_answers_to_a_rejection_reach_the_writer_with_the_number(self):
+    def test_the_review_and_group_answers_reach_the_writer_with_the_number(self):
         self.writer.answer = {"handled": True, "text": "收到。", "followup": None}
         for words, word, number in (
             ("通知采购", "notify", ""), ("通知采购 备货3021。", "notify", "备货3021"),
             ("重新提交 备货3021", "resubmit", "备货3021"), ("取消 备货3021 的计划", "cancel_plans", "备货3021"),
+            ("群里有了", "group_sent", ""), ("群里没有 备货3021。", "group_missing", "备货3021"),
         ):
             with self.subTest(words=words):
                 self.assertIn("收到", self.say(words))
@@ -305,6 +306,7 @@ class FollowupTests(SubmitCase):
         for step, why in (
             ("notify_purchase", "它会发群消息"), ("cancel_plans", "它一次取消整张审批的计划"),
             ("resubmit", "它会发起审批、发群消息"),
+            ("resend_group", "它会发群消息"),
         ):
             with self.subTest(step=step):
                 self.writer.followups.clear()
@@ -321,7 +323,7 @@ class FollowupTests(SubmitCase):
                 self.assertEqual((sent["step"], sent["approvalId"], sent["sourceKey"]), (step, 7, f"ai-act-{draft.id}"))
 
 
-class NoticeTests(SubmitCase):
+class ReviewNoticeTests(SubmitCase):
     def test_a_rejection_reminder_is_queued_back_to_the_private_chat(self):
         self.ordered()
         self.confirm()

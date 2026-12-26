@@ -49,7 +49,8 @@ REPEAT_WINDOW = timedelta(days=7)  # 这么久以内又下同一个货品，要�
 MORE, WAIT, DONE = "more", "wait", "done"
 LAUNCHING_MARK = "系统发起中，不要点"
 HOLD_MARK = "先不要点，数据有变化"
-GROUP_UNKNOWN = "审批已发起，群消息不确定有没有发出，没有重发。请先看群里有没有"
+GROUP_UNKNOWN = ("审批已发起，群消息不确定有没有发出，没有重发。"
+                 "请先看群里有没有：有就回“群里有了”，没有就回“群里没有”")
 logger = logging.getLogger(__name__)
 
 
@@ -1086,6 +1087,43 @@ def resume(submission_id: str, actor_email: str) -> ReplenishmentSubmission:
             submission.group_status = ""
         submission.save(update_fields=["status", "error", "detail", "group_status", "updated_at"])
     return submission
+
+
+def _unclear_group(submission_id: str) -> ReplenishmentSubmission:
+    submission = ReplenishmentSubmission.objects.select_for_update().filter(
+        id=submission_id, status="uncertain", group_status="uncertain").first()
+    if submission is None:
+        raise InventoryApiError("这次备货的群消息刚被处理过，没有执行", code="conflict", status=409)
+    return submission
+
+
+def confirm_group_sent(submission_id: str) -> None:
+    """确认人说群里已经有了：按发过收尾，不再发。"""
+    with _write():
+        submission = _unclear_group(submission_id)
+        delivery = ReplenishmentGroupDelivery.objects.filter(idempotency_key=group_key(submission)).first()
+        if delivery is not None:
+            delivery.status, delivery.error_code = "delivered", "confirmed_by_person"
+            delivery.delivered_at = delivery.delivered_at or delivery.created_at
+            delivery.save(update_fields=["status", "error_code", "delivered_at", "updated_at"])
+            submission.group_delivery_id = str(delivery.id)
+            bump_revision({"kind": "replenishment_group_delivered", "deliveryId": str(delivery.id)})
+        submission.group_status, submission.status, submission.error = "sent", "running", ""
+        submission.save(update_fields=["group_delivery_id", "group_status", "status", "error", "updated_at"])
+
+
+def record_group_missing(submission_id: str, *, stop_because: str = "") -> None:
+    """确认人说群里没有：上次那条记为没发出，换一个单号。给了原因就停着，不接着发。"""
+    with _write():
+        submission = _unclear_group(submission_id)
+        ReplenishmentGroupDelivery.objects.filter(
+            idempotency_key=group_key(submission), status__in=["sending", "uncertain"],
+        ).update(status="missing", updated_at=timezone.now())
+        submission.detail = {
+            **submission.detail, "groupGeneration": int(submission.detail.get("groupGeneration", 0)) + 1}
+        submission.group_status, submission.error = "", stop_because[:500]
+        submission.status = "stopped" if stop_because else "running"
+        submission.save(update_fields=["detail", "group_status", "status", "error", "updated_at"])
 
 
 def _uncertain(approval_id: int):

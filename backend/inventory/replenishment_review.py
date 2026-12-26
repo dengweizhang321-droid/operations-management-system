@@ -75,6 +75,14 @@ def _facts(approval) -> tuple[list, str, int]:
     return plans, supplier, sum(plan.planned_quantity for plan in plans)
 
 
+_UNCLEAR = "群消息不确定有没有发出。请先看群里：有就回“群里有了”，没有就回“群里没有”。"
+
+
+def _group_unclear(approval) -> bool:
+    return ReplenishmentSubmission.objects.filter(
+        id=approval.submission_id, group_status="uncertain").exists()
+
+
 def _rejection_text(approval, submission, status: str) -> str:
     plans, supplier, quantity = _facts(approval)
     number, waiting = run.main_no(approval), sum(plan.status == "confirmed" for plan in plans)
@@ -85,6 +93,8 @@ def _rejection_text(approval, submission, status: str) -> str:
         lines.append(f"群消息 {_sent_at(submission)} 已经发过，采购可能已经看到。")
     elif submission.group_status == "skipped":
         lines.append("这些计划之前单独发过备货群，采购可能已经看到。")
+    elif submission.group_status == "uncertain":
+        lines.append(_UNCLEAR)
     else:
         lines.append("群消息还没发。")
     lines.append(f"这 {waiting} 条计划还算在途，补货建议会少算这些数。" if waiting else "这批计划已经不算在途了。")
@@ -204,6 +214,8 @@ def reply(word: str, number: str, actor_email: str, *, engine) -> dict[str, obje
             return _answer(f"{number} 已经在重新提交了，不用再发。")
         return _answer(f"没有找到你提交过的{number}。")
     if word == "notify":
+        if number and _group_unclear(live[0]):
+            return _answer(f"{_UNCLEAR}答完再回“通知采购 {number}”。")
         return _notify_asked(live, number, engine)
     approval = live[0]
     status = _refresh(approval, engine)
@@ -216,6 +228,8 @@ def reply(word: str, number: str, actor_email: str, *, engine) -> dict[str, obje
         return _answer(f"{number} 的审批还没有被驳回或撤销。要取消计划，请在备货计划页面操作。")
     if not waiting:
         return _answer(f"{number} 里没有还在途的计划了，没有可以重新提交的。")
+    if word == "resubmit" and _group_unclear(approval):  # 写不写“代替”要看上次发没发出去
+        return _answer(f"{_UNCLEAR}答完再回“重新提交 {number}”。")
     return _answer(
         f"{number} 要{'重新提交' if word == 'resubmit' else '取消计划'}，请看下面这份确认。",
         _STEP_OF[word], approval.id)
@@ -238,6 +252,8 @@ def _notify_asked(live, number: str, engine) -> dict[str, object]:
         first = run.main_no(pending[-1])
         return _answer(f"有 {len(pending)} 张没通过：{listed}。回复“通知采购 {first}”这样指明哪一张。")
     submission = ReplenishmentSubmission.objects.get(id=pending[0].submission_id)
+    if submission.group_status == "uncertain":
+        return _answer(f"{_UNCLEAR}答完再回“通知采购”。")
     if submission.group_status not in {"sent", "skipped"}:
         return _answer("群消息还没发过，不用通知采购。")
     return _answer(f"要在群里说{run.main_no(pending[0])} 没通过，请看下面这份确认。",
@@ -256,6 +272,8 @@ def _target(step: str, approval_id: int, actor_email: str, engine):
     if approval.status != "launched":
         raise InventoryApiError(f"{number} 刚被处理过，没有执行", code="conflict", status=409)
     if step == "resubmit":
+        if submission.group_status == "uncertain":
+            raise InventoryApiError(f"{_UNCLEAR}答完再重新提交", code="conflict", status=409)
         _refresh(approval, engine)
     if approval.approval_status not in engine.table.config.rejected:
         raise InventoryApiError(f"{number} 的审批没有被驳回或撤销，没有执行", code="conflict", status=409)
@@ -384,8 +402,8 @@ def _resubmit(approval_id: int, actor_email: str, source_key: str, engine) -> st
 
 def _close_if_empty(submission) -> None:
     """停着没发群的那次，里面已经没有要做的事了：收掉，免得“继续”又把它捡起来。"""
-    if submission.status == "completed":
-        return
+    if submission.status == "completed" or submission.group_status == "uncertain":
+        return  # 群消息还没核对清楚的不收
     open_plans = any(
         plan.status == "confirmed"
         for approval in run.approvals_of(submission.id) for plan in run._plans_of(run.items_of(approval)))

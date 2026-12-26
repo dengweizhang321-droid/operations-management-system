@@ -5,7 +5,9 @@ from datetime import timedelta
 from unittest.mock import patch
 
 from inventory import replenishment_run as run
-from inventory.models import ReplenishmentApproval, ReplenishmentPlanItem, ReplenishmentSubmission
+from inventory.errors import InventoryApiError
+from inventory.models import (
+    ReplenishmentApproval, ReplenishmentGroupDelivery, ReplenishmentPlanItem, ReplenishmentSubmission)
 from inventory.tests.test_replenishment_review import ReviewCase
 from inventory.tests.test_replenishment_run import ACTOR
 
@@ -169,3 +171,112 @@ class RepeatWordingTests(Case):
         with patch.object(run, "approval_table", return_value=self.table), \
                 patch.object(run, "DingTalkDirectory"), patch.object(run, "check_rows", return_value=[]):
             return run.examine([payload])
+
+
+class GroupUnclearTests(Case):
+    def unclear(self, *codes, sent=False):
+        """审批已点、发群那一下没有回应。sent=True 时群里其实收到了。"""
+        submission, approval, _plans = self.waiting(*(codes or ("P1",)))
+        self.fake.click(self.records(approval)[0])
+        real = self.group.send
+
+        def lost(**options):
+            if sent:
+                real(**options)
+            raise InventoryApiError("请求超时", code="service_unavailable", status=503)
+
+        with patch.object(self.group, "send", side_effect=lost):
+            submission = self.drive(submission)
+        self.assertEqual((submission.status, submission.group_status), ("uncertain", "uncertain"))
+        self.tick()
+        return submission, approval
+
+    def test_it_asks_to_look_in_the_group_and_continue_says_the_same(self):
+        submission, _approval = self.unclear()
+        for text in (submission.error, self.said("continue")["text"]):
+            self.assertIn("群里有了", text)
+            self.assertIn("群里没有", text)
+            self.assertNotIn("已经发起了", text)
+        self.assertFalse(self.said("declared")["handled"])
+        self.assertEqual(self.tick(5), [])
+        self.assertEqual(len(self.group.sends), 0)
+
+    def test_it_is_in_the_group_so_it_finishes_without_sending(self):
+        submission, _approval = self.unclear(sent=True)
+        answered = self.said("group_sent")
+        self.assertIsNone(answered["followup"])
+        self.assertIn("不再发", answered["text"])
+        submission = self.drive(submission)
+        self.assertEqual((submission.status, submission.group_status, len(self.group.sends)),
+                         ("completed", "sent", 1))
+        delivery = ReplenishmentGroupDelivery.objects.get(id=submission.group_delivery_id)
+        self.assertEqual(delivery.status, "delivered")
+        self.assertFalse(self.said("group_missing")["handled"])
+
+    def test_it_is_not_in_the_group_so_it_is_sent_once_more_after_the_summary(self):
+        submission, _approval = self.unclear()
+        answered = self.said("group_missing")
+        self.assertEqual(answered["followup"]["step"], "resend_group")
+        self.tick(5)
+        self.assertEqual(len(self.group.sends), 0)  # 没输码之前什么也不发
+        lines = "\n".join(self.preview(answered["followup"]))
+        self.assertIn("只补发这一次", lines)
+        self.assertIn("P1", lines)
+        self.act(answered["followup"])
+        with self.assertRaises(InventoryApiError):  # 同一份确认不能用两次
+            self.act(answered["followup"])
+        submission = self.drive(submission)
+        self.assertEqual((submission.status, submission.group_status, len(self.group.sends)),
+                         ("completed", "sent", 1))
+        self.tick(5)
+        self.assertEqual(len(self.group.sends), 1)
+
+    def test_a_second_unclear_send_asks_again(self):
+        submission, _approval = self.unclear()
+        self.act(self.said("group_missing")["followup"])
+        with patch.object(self.group, "send", side_effect=InventoryApiError("超时", status=503)):
+            submission = self.drive(submission)
+        self.assertEqual((submission.status, submission.group_status), ("uncertain", "uncertain"))
+        self.act(self.said("group_missing")["followup"])
+        submission = self.drive(submission)
+        self.assertEqual((submission.status, len(self.group.sends)), ("completed", 1))
+
+    def test_a_rejection_meanwhile_says_unclear_and_resubmit_waits_for_the_answer(self):
+        submission, approval = self.unclear()
+        self.answer(approval, "已撤销")
+        (notice,) = self.tick(31)
+        self.assertIn("群消息不确定有没有发出", notice["text"])
+        self.assertNotIn("群消息还没发。", notice["text"])
+        number = run.main_no(approval)
+        for word in ("resubmit", "notify"):
+            answered = self.said(word, number)
+            self.assertIsNone(answered["followup"], word)
+            self.assertIn("群里有了", answered["text"], word)
+        # 撤销了的不用再补发：记下没发出去，转去重新提交。
+        answered = self.said("group_missing")
+        self.assertIsNone(answered["followup"])
+        self.assertIn(f"重新提交 {number}", answered["text"])
+        self.assertEqual(self.said("resubmit", number)["followup"]["step"], "resubmit")
+
+    def test_cancelling_the_plans_does_not_drop_the_open_question(self):
+        submission, approval = self.unclear(sent=True)
+        self.answer(approval, "已撤销")
+        self.tick(31)
+        self.act(self.said("cancel_plans", run.main_no(approval))["followup"])
+        submission.refresh_from_db()
+        self.assertEqual(submission.status, "uncertain")
+        self.said("group_sent")
+        self.assertEqual(self.drive(submission).status, "completed")
+
+    def test_two_unclear_ones_must_be_named(self):
+        first, first_approval = self.unclear("P1")
+        second, second_approval = self.unclear("P2")
+        answered = self.said("group_sent")
+        for approval in (first_approval, second_approval):
+            self.assertIn(run.main_no(approval), answered["text"])
+        first.refresh_from_db()
+        self.assertEqual(first.status, "uncertain")
+        self.said("group_sent", run.main_no(first_approval))
+        first.refresh_from_db()
+        second.refresh_from_db()
+        self.assertEqual((first.status, second.status), ("running", "uncertain"))
