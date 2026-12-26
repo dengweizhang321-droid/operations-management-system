@@ -31,7 +31,9 @@ MAX_CONTENT_LENGTH = 2800
 LATE_READ_FAILED = "晚到计划这次没读到"
 # 没有库存预警、晚到计划又没读到：不能当成“没事”悄悄跳过。
 NO_ALERTS_LATE_UNREAD = "广东仓库存监控：今天没有库存预警；晚到计划没读到，请到备货计划页查看。"
-LATE_TRUNCATED = "其余见备货计划页"
+LATE_TRUNCATED = "还有 {} 条没列出，见备货计划页"
+# 预警快占满时也要给晚到留下段头和“还有几条没列出”：晚到按固定日子提，当天丢了不会补。
+LATE_HEAD_ROOM = 60
 NOT_LISTED = "还有 {} 个没列出（{}），见广东仓监控页"
 # 和 ALERT_LABELS 同序：少列的是哪一类要让人看得出来。
 NOT_LISTED_NAMES = ("无库存", "紧急", "补货")
@@ -375,7 +377,7 @@ def render(facts, reply, keep_free=0):
     sync = facts["data"]["sync"]
     footer = "来源：广东仓人工启用监控清单；库存 " + sync["inventoryAsOf"] + "；销售截至 " + sync["salesThrough"] + "；库龄 " + (sync["inventoryAgeAsOf"] or "未覆盖")
     content = "\n".join([*(text for text, _block, _rank in lines), footer])
-    if len(content) > MAX_CONTENT_LENGTH:
+    if len(content) > MAX_CONTENT_LENGTH - min(keep_free, LATE_HEAD_ROOM):
         content = _shorten(lines, footer, MAX_CONTENT_LENGTH - keep_free)
     return content
 
@@ -419,12 +421,13 @@ def render_late(late, limit):
         through = min(date.fromisoformat(item["coveredThrough"]) for item in items[:shown])
         parts = [header, *lines[:shown]]
         if shown < late["dueCount"]:
-            parts.append(LATE_TRUNCATED)
+            parts.append(LATE_TRUNCATED.format(late["dueCount"] - shown))
         parts.append("到货按库存推算，算到 " + through.strftime("%m-%d"))
         section = "\n".join(parts)
         if len(section) <= limit:
             return section
-    return header if len(header) <= limit else ""
+    short = header + "\n" + LATE_TRUNCATED.format(late["dueCount"])
+    return short if len(short) <= limit else ""
 
 
 def with_late(content, late):
