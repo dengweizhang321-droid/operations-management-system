@@ -222,6 +222,8 @@ def render_html_to_png(
             "--disable-background-networking",
             "--disable-sync",
             "--no-first-run",
+            # 一次性空白配置里没有要读的登录；不加这条，HOME 不是本人的环境会弹钥匙串窗口。
+            "--use-mock-keychain",
             "--hide-scrollbars",
             f"--force-device-scale-factor={scale_factor}",
             f"--window-size={width},{height}",
