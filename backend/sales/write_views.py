@@ -95,6 +95,7 @@ def _service_error_payload(error: SalesImportServiceError) -> dict[str, object]:
         "code": error.code,
         "errors": issues,
         "errorCount": len(issues),
+        **error.details,
     }
 
 
@@ -396,6 +397,7 @@ def staged_imports(request: HttpRequest) -> JsonResponse:
                     "parserWarnings",
                     "parserErrors",
                     "systemCostSnapshot",
+                    "checkRemoval",
                 },
             )
             return {
@@ -410,12 +412,15 @@ def staged_imports(request: HttpRequest) -> JsonResponse:
             }, 200
         if action == "complete":
             _reject_unknown_fields(
-                payload, {"action", "sessionId", "rawUploadOwnerToken"}
+                payload,
+                {"action", "sessionId", "rawUploadOwnerToken", "checkRemoval", "confirmRemovalToken"},
             )
             result = complete_staged_import(
                 payload.get("sessionId"),
                 principal.email,
                 payload.get("rawUploadOwnerToken"),
+                check_removal=payload.get("checkRemoval") is True,
+                confirm_removal_token=str(payload.get("confirmRemovalToken") or ""),
             )
             return result, 201 if result.get("status") == "imported" else 200
         raise SalesImportServiceError("未知的规范化导入操作", status=400)
