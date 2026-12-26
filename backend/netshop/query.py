@@ -471,12 +471,16 @@ def product_catalog(
             )
         item_dict, sales_code = _catalog_item(row, asset, include_source_snapshots=filter_binding is not None)
         if shop_goods_index is not None:
+            from .shop_goods_mapping import mapping_visibility_for_principal
+            _hide_cost, _hide_inventory = mapping_visibility_for_principal(principal)
             resolved_mapping = shop_goods_index.resolve(
                 platform=row.platform,
                 shop_name=row.shop_name,
                 sku_id=row.sku_id,
                 spu_id=row.spu_id,
                 merchant_code=sales_code or str(item_dict.get("productCode") or ""),
+                hide_cost=_hide_cost,
+                hide_inventory=_hide_inventory,
             )
             item_dict["erpMapping"] = resolved_mapping
             if resolved_mapping["status"] == "verified" and resolved_mapping["erpProductCode"]:

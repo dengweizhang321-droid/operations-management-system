@@ -277,8 +277,6 @@ function comparison(value: unknown): MetricComparison {
 }
 function salesMetrics(value: unknown): PanoramaSalesMetrics {
   const input = record(value), result = {} as PanoramaSalesMetrics;
-  if (Object.hasOwn(data, "costHidden") && data.costHidden !== true) return reject("ERP成本隐藏标记无效");
-  if (decodedOwners.previous?.costHidden === true && data.costHidden !== true) return reject("ERP成本已隐藏时须保留costHidden标记");
   for (const key of salesMetricKeys) {
     const raw = record(input[key]);
     if (key === "orderAverageValue") {
@@ -420,7 +418,7 @@ function capabilityHasSource(section: PanoramaSectionKey, id: string, sources: S
   if (id === "visitor_value") return available(p?.efficiency.visitorValue);
   if (id === "platform_trend" || id === "traffic_trend") return !!series && series.series.current.some(point => available(restoreProductScopeSeriesMetric(series, point, id === "platform_trend" ? "payment" : "visitors")));
   if (id === "platform_day_detail") return !!series && series.series.current.some(point => productSeriesColumns.some(column => ["available", "partial"].includes(restoreProductScopeSeriesMetric(series, point, column).status)));
-  if (id === "erp_trend" || id === "erp_detail") return !!sales && [sales.owning.previous, sales.owning.yearAgo].some(owner => owner?.series?.items.some(item => item.current.some(point => restoreSalesPeriodSeriesPoint(point).facts.rowPresence)));
+  if (id === "erp_trend" || id === "erp_detail") return !!sales && [sales.owning.previous, sales.owning.yearAgo].some(owner => owner?.series?.items.some(item => item.current.some(point => restoreSalesPeriodSeriesPoint(point, owner.costHidden === true || owner.series?.costHidden === true).facts.rowPresence)));
   if (id === "product_changes" || id === "growth_decline") return p?.growth.state === "ready" && available(p.comparisons.payment.previous);
   if (id === "traded_products") return available(p?.counts.tradedProducts);
   if (id === "category_contribution") return available(p?.structure.denominator);

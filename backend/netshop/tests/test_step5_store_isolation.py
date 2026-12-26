@@ -273,11 +273,11 @@ class Step5StoreIsolationTests(TestCase):
             gross_profit_cents=amt // 2,
         ).save()
 
-    def _get(self, path: str, *, email=STAFF_EMAIL, role="viewer", scope=None, pages=ALL_PAGES, staff_key=False, req_id="req-1"):
+    def _get(self, path: str, *, email=STAFF_EMAIL, role="viewer", scope=None, pages=ALL_PAGES, can_view_cost=False, staff_key=False, req_id="req-1"):
         use_scope = self.scope_a if scope is None and email == STAFF_EMAIL else scope
         return self.client.get(
             path,
-            **_signed_headers(path, email=email, role=role, scope=use_scope, pages=pages, staff_key=staff_key, req_id=req_id),
+            **_signed_headers(path, email=email, role=role, scope=use_scope, pages=pages, can_view_cost=can_view_cost, staff_key=staff_key, req_id=req_id),
         )
 
     def _assert_zero_sibling_leak(self, body_text: str):
@@ -647,3 +647,105 @@ class Step5StoreIsolationTests(TestCase):
                 mock_get.assert_called_once()
                 mock_post.assert_called_once()
         importlib.reload(ac_urls)
+
+    def test_erp_mapping_redacts_cost_and_shared_inventory_end_to_end(self):
+        # Seed a real completed jackyun_shop_goods / shop_goods_mapping batch with non-zero cost & inventory.
+        digest = hashlib.sha256(b"jackyun-shop-goods-step5").hexdigest()
+        now_iso = timezone.now().isoformat()
+        batch = NetshopImportBatch.objects.create(
+            id="batch-shop-goods-a",
+            source="jackyun_shop_goods",
+            dataset="shop_goods_mapping",
+            platform=self.store_a.platform,
+            shop_name=self.store_a.netshop_shop_name,
+            file_name="shop-goods.xlsx",
+            file_size_bytes=120,
+            file_hash=digest,
+            raw_file_hash=digest,
+            content_hash=digest,
+            scope_key=digest,
+            status="completed",
+            row_count=1,
+            snapshot_date=DAY,
+            created_at=now_iso,
+            completed_at=now_iso,
+        )
+        NetshopRow.objects.create(
+            source="jackyun_shop_goods",
+            dataset="shop_goods_mapping",
+            platform=self.store_a.platform,
+            shop_name=self.store_a.netshop_shop_name,
+            warehouse_type="京东",
+            first_import_batch_id=batch.id,
+            last_import_batch_id=batch.id,
+            source_row_hash=digest,
+            source_row_key="sgm:a:1001",
+            source_row_number=1,
+            business_date=DAY,
+            sku_id="SKU-A-1001",
+            spu_id="SPU-A-1001",
+            product_code="ERP-A-1001",
+            product_name="吉客云货品A",
+            sale_attribute="标准款",
+            price_cents=45600,
+            inventory_quantity=78,
+            raw_json={"平台": "京东", "网店名称": self.store_a.netshop_shop_name, "网店规格编码": "SKU-A-1001"},
+        )
+
+        def collect_verified_mappings(obj):
+            found = []
+            if isinstance(obj, dict):
+                mapping = obj.get("erpMapping")
+                if isinstance(mapping, dict) and mapping.get("status") == "verified":
+                    found.append(mapping)
+                for v in obj.values():
+                    found.extend(collect_verified_mappings(v))
+            elif isinstance(obj, list):
+                for item in obj:
+                    found.extend(collect_verified_mappings(item))
+            return found
+
+        outlet_a = f"{self.store_a.platform}\x1f{self.store_a.netshop_shop_name}"
+        endpoints = [
+            f"/api/netshop/products?startDate={DAY}&endDate={DAY}",
+            f"/api/netshop/product-insights?dimension=sku&startDate={DAY}&endDate={DAY}",
+            f"/api/netshop/product-insights?dimension=spu&startDate={DAY}&endDate={DAY}",
+            f"/api/netshop/store-panorama?dimension=sku&startDate={DAY}&endDate={DAY}",
+        ]
+        admin_endpoints = [
+            f"/api/netshop/products?startDate={DAY}&endDate={DAY}&{urlencode({'platform': '京东', 'outlet': outlet_a})}",
+            f"/api/netshop/product-insights?dimension=sku&startDate={DAY}&endDate={DAY}&{urlencode({'platform': '京东', 'outlet': outlet_a})}",
+            f"/api/netshop/product-insights?dimension=spu&startDate={DAY}&endDate={DAY}&{urlencode({'platform': '京东', 'outlet': outlet_a})}",
+            f"/api/netshop/store-panorama?dimension=sku&startDate={DAY}&endDate={DAY}&{urlencode({'platform': '京东', 'outlet': outlet_a})}",
+        ]
+
+        # 1. Store account with can_view_cost=False: costPriceCents is None AND availableInventory is None
+        for path in endpoints:
+            r = self._get(path, can_view_cost=False, staff_key=True, req_id="sgm-nocost")
+            self.assertEqual(r.status_code, 200, f"{path} -> {r.status_code}: {r.content}")
+            mappings = collect_verified_mappings(r.json())
+            self.assertGreater(len(mappings), 0, f"Expected verified erpMapping on {path}")
+            for m in mappings:
+                self.assertIsNone(m["costPriceCents"], f"costPriceCents leaked on {path}: {m}")
+                self.assertIsNone(m["availableInventory"], f"availableInventory leaked on {path}: {m}")
+            self.assertNotIn("45600", r.content.decode("utf-8"))
+
+        # 2. Store account with can_view_cost=True: costPriceCents == 45600 BUT availableInventory is STILL None
+        for path in endpoints:
+            r = self._get(path, can_view_cost=True, staff_key=True, req_id="sgm-cost")
+            self.assertEqual(r.status_code, 200, f"{path} -> {r.status_code}: {r.content}")
+            mappings = collect_verified_mappings(r.json())
+            self.assertGreater(len(mappings), 0, f"Expected verified erpMapping on {path}")
+            for m in mappings:
+                self.assertEqual(m["costPriceCents"], 45600, f"Expected costPriceCents on {path}: {m}")
+                self.assertIsNone(m["availableInventory"], f"Shared availableInventory leaked to store account on {path}: {m}")
+
+        # 3. Admin account sees BOTH original costPriceCents and shared availableInventory
+        for path in admin_endpoints:
+            r = self._get(path, email=ADMIN_EMAIL, role="admin", scope=None, req_id="sgm-admin")
+            self.assertEqual(r.status_code, 200, f"{path} -> {r.status_code}: {r.content}")
+            mappings = collect_verified_mappings(r.json())
+            self.assertGreater(len(mappings), 0, f"Expected verified erpMapping on admin {path}")
+            for m in mappings:
+                self.assertEqual(m["costPriceCents"], 45600, f"Expected admin costPriceCents on {path}: {m}")
+                self.assertEqual(m["availableInventory"], 78, f"Expected admin availableInventory on {path}: {m}")

@@ -356,3 +356,76 @@ test("access-events POST checks expectedOrigin from staff public origin for HTTP
     Object.assign(env, prevEnv);
   }
 });
+
+test("decodeStorePanorama handles ready sales source with visible cost and costHidden:true without runtime error", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { decodeStorePanorama } = await import("@/app/netshop/panorama/contract");
+  const { salesPeriodCostMetrics, salesPeriodMetrics } = await import("@/lib/netshop/sales-periods-contract");
+
+  const load = () => {
+    const value = JSON.parse(readFileSync(new URL("./fixtures/netshop-panorama/response-sales-temporal.json", import.meta.url), "utf8"));
+    const c = value.context, table = value.tableScope;
+    const query = new URLSearchParams({
+      platform: c.requestedScope.platforms[0],
+      outlet: c.requestedScope.shopKeys[0],
+      dimension: c.requestedScope.dimension,
+      startDate: c.periods.current.startDate,
+      endDate: c.periods.current.endDate,
+      periodKind: c.requestedScope.periodKind,
+      ...Object.fromEntries(Object.entries(table).map(([key, field]) => [key, String(field)])),
+    });
+    const revision = c.sourceRevisions.find((ref: { kind: string }) => ref.kind === "owning_revision").revision;
+    return { value, query, revision };
+  };
+
+  // 1. Visible cost (admin / authorized manager) decodes cleanly with sales ready
+  const visible = load();
+  const decodedVisible = decodeStorePanorama(visible.value, visible.query, visible.revision);
+  assert.equal(decodedVisible.sources.sales.state, "ready");
+  assert.equal(decodedVisible.costHidden, undefined);
+
+  // 2. Redacted cost (costHidden:true across owning envelopes, sales data, and panorama top level)
+  const hidden = load();
+  const costIndices = salesPeriodMetrics
+    .map((key, idx) => ((salesPeriodCostMetrics as readonly string[]).includes(key) ? idx : -1))
+    .filter((idx) => idx >= 0);
+  const redactOwner = (owner: any) => {
+    if (!owner) return;
+    for (const kind of ["current", "baseline"] as const) {
+      for (const k of salesPeriodCostMetrics) owner.periodTotals[kind].values[k] = null;
+      for (const item of owner.items ?? []) {
+        for (const k of salesPeriodCostMetrics) item[kind].values[k] = null;
+      }
+    }
+    if (owner.series) {
+      for (const item of owner.series.items ?? []) {
+        for (const kind of ["current", "baseline"] as const) {
+          for (const pt of item[kind] ?? []) {
+            for (const idx of costIndices) pt[1][idx] = null;
+          }
+        }
+      }
+      owner.series.costHidden = true;
+    }
+    owner.costHidden = true;
+  };
+  redactOwner(hidden.value.sources.sales.data.owning.previous);
+  redactOwner(hidden.value.sources.sales.data.owning.yearAgo);
+  hidden.value.sources.sales.data.costHidden = true;
+  hidden.value.costHidden = true;
+
+  const decodedHidden = decodeStorePanorama(hidden.value, hidden.query, hidden.revision);
+  assert.equal(decodedHidden.costHidden, true);
+  assert.equal(decodedHidden.sources.sales.state, "ready");
+  assert.equal(decodedHidden.sources.sales.data.costHidden, true);
+  assert.equal(decodedHidden.sources.sales.data.owning.previous.periodTotals.current.values.costCents, null);
+
+  // 3. costHidden:false rejected; missing sales.data.costHidden when owning is redacted rejected
+  const badTop = structuredClone(hidden.value);
+  badTop.costHidden = false;
+  assert.throws(() => decodeStorePanorama(badTop, hidden.query, hidden.revision));
+
+  const badSalesFlag = structuredClone(hidden.value);
+  delete badSalesFlag.sources.sales.data.costHidden;
+  assert.throws(() => decodeStorePanorama(badSalesFlag, hidden.query, hidden.revision));
+});
