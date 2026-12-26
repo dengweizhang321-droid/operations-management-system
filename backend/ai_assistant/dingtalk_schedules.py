@@ -366,6 +366,9 @@ def _format_draft_confirm_block(draft_item: dict) -> list[str]:
 _VISIBLE_REPLY_CHARS = 2900
 _CUT_NOTE = "…（内容过长，这里只显示开头）"
 _NO_CODE_NOTE = "内容太长，钉钉里放不下全文，这里不给确认码。请在 15 分钟内到网页 AI 助手的待确认动作里看完全文再确认。"
+# Only the task's creator sees the draft on the web, so a group is told whom it is for. Not longer
+# than the note it replaces: the push has already been sized.
+_GROUP_NO_CODE_NOTE = "内容太长，钉钉里放不下全文，这里不给确认码。请任务创建人 15 分钟内到网页待确认动作里看全文再确认。"
 
 
 def _shortened(value: str, room: int) -> str:
@@ -1110,6 +1113,8 @@ def step(config_reader, sender, media_sender=None, *, min_dispatch_interval_seco
             stage(run, "analysis", "not_required")
         active_phase = "delivery"
         channel_guard()
+        if row.target_type == "group":
+            content = content.replace(_NO_CODE_NOTE, _GROUP_NO_CODE_NOTE)
         with mutation(principal):
             ready = m.AiDingTalkScheduleRun.objects.select_for_update().get(pk=run.id)
             if ready.status != "running":

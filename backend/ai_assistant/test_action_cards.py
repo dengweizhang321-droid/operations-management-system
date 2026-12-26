@@ -335,3 +335,17 @@ class ActionCardTests(TestCase):
         with self.read_returns({"ok": True, "result": {"result": {"eventId": "e", "recurrence": {"pattern": {}}}}}):
             item = self.draft("dingtalk_calendar_cancel_draft", {"eventId": "e"})
         self.assert_opens_with((item,), "⚠️ 这是重复日程，会影响整个系列")
+
+    def test_a_write_dingtalk_only_partly_did_is_not_called_done(self):
+        for answer in ({"result": {"failedCount": 2, "successCount": 1}}, {"failures": [{"index": 0}]},
+                       {"data": {"failedCount": "1"}}, {"success": True, "failedCount": 1}):
+            with self.subTest(answer=answer):
+                row, error = self.confirm_answering(answer)
+                self.assertEqual(row.status, "failed")
+                self.assertIn("部分没有写入", error)
+                self.assertIn("结果不确定", error)
+                self.assertEqual(json.loads(row.receipt_json)["outcome"], "unknown")
+        for answer in ({"failedCount": 0, "failures": []}, {"result": {"failedCount": "0"}}):
+            with self.subTest(answer=answer):
+                row, _ = self.confirm_answering(answer)
+                self.assertEqual(row.status, "executed")

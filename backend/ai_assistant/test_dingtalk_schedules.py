@@ -127,7 +127,7 @@ class DingTalkScheduleTests(TestCase):
         sender.assert_not_called()
         self.assertEqual(schedules.transport.remaining_budget(default=1_000_000), 1_000_000)
 
-    def run_that_drafts(self, sender, *, error=None, listed=True, channel=None):
+    def run_that_drafts(self, sender, *, error=None, listed=True, summary=None, **task):
         """A scheduled analysis that prepares a todo draft, then answers or fails."""
         def answer(body, principal, *args, **kwargs):
             item = action_drafts.create_draft({
@@ -135,10 +135,12 @@ class DingTalkScheduleTests(TestCase):
                 "sourceChannel": "dingtalk"}, ADMIN)["item"]
             # The bound person of this fixture may not draft; only who owns the row matters here.
             AiConfirmedActionDraft.objects.filter(pk=item["id"]).update(owner_email=principal.email.lower())
+            if summary:
+                AiConfirmedActionDraft.objects.filter(pk=item["id"]).update(summary=summary)
             if error:
                 raise error
             return {"reply": "经营结论", "draftIds": [item["id"]] if listed else []}
-        item = schedules.save(self.payload, ADMIN)["item"]
+        item = schedules.save({**self.payload, **task}, ADMIN)["item"]
         schedules.run_now({"id": item["id"], "expectedVersion": item["version"]}, ADMIN)
         with patch("ai_assistant.transport.edge", side_effect=background), \
                 patch.object(action_drafts, "_generate_confirm_code", return_value="ABCD"), \
@@ -162,6 +164,20 @@ class DingTalkScheduleTests(TestCase):
         row = self.run_that_drafts(lost_delivery)
         self.assertEqual(m.AiDingTalkScheduleRun.objects.get().status, "unknown")
         self.assertEqual(row.confirm_code, "ABCD")
+
+    def test_a_group_push_without_the_code_says_who_is_to_handle_it(self):
+        sender = Mock(side_effect=accepted_delivery)
+        row = self.run_that_drafts(sender, summary="长" * 4000, targetType="group", targetId="group")
+        content = sender.call_args.args[1]
+        self.assertIn("这里不给确认码。请任务创建人", content)
+        self.assertEqual(row.confirm_code, "")
+
+    def test_a_private_push_without_the_code_points_at_the_web_page(self):
+        sender = Mock(side_effect=accepted_delivery)
+        self.run_that_drafts(sender, summary="长" * 4000)
+        content = sender.call_args.args[1]
+        self.assertIn("这里不给确认码。请在 15 分钟内到网页", content)
+        self.assertNotIn("任务创建人", content)
 
     def test_manual_runs_on_same_clock_tick_get_distinct_slots(self):
         item = schedules.save(self.payload, ADMIN)["item"]

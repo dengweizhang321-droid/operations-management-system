@@ -200,6 +200,15 @@ def unreadable(answer: Any) -> bool:
     return answer is None or (isinstance(answer, dict) and set(answer) == {"rawOutput"})
 
 
+def partly_failed(answer: Any) -> bool:
+    """A batch write (AI table records) may exit 0 and still name what it did not write."""
+    if not isinstance(answer, dict):
+        return False
+    return any(
+        isinstance(node, dict) and (str(node.get("failedCount") or 0) != "0" or bool(node.get("failures")))
+        for node in (answer, answer.get("result"), answer.get("data")))
+
+
 def check_write_answer(response: Any) -> None:
     """A write counts as done only when what DingTalk answered does not say otherwise."""
     if not isinstance(response, dict) or "result" not in response:
@@ -209,6 +218,9 @@ def check_write_answer(response: Any) -> None:
         raise AiError(f"钉钉返回没有成功{'：' + words if words else ''}", "dws_write_rejected", 409)
     if unreadable(response["result"]):
         raise mark_unknown(AiError("钉钉返回的内容看不懂，不知道有没有成功", "dws_write_unreadable", 502))
+    if partly_failed(response["result"]):
+        # Some of it may be there: calling it failed invites writing the rest twice.
+        raise mark_unknown(AiError("钉钉返回有部分没有写入，请到钉钉里核对", "dws_write_partial", 502))
 
 
 def call_readonly(command: str, params: dict[str, Any], principal) -> dict[str, Any]:
