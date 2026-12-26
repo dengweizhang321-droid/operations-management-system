@@ -11,6 +11,12 @@ import {
   isLoopbackRequestHost,
 } from "@/lib/auth/local-direct-access";
 import { isPageId, type PageId } from "@/lib/auth/page-catalog";
+import {
+  STAFF_SESSION_COOKIE_NAME,
+  isStaffEntryMisconfigured,
+  isStaffEntryMode,
+  readCookieValue,
+} from "@/lib/auth/staff-entry";
 
 export const BOOTSTRAP_ADMIN_EMAIL = "dengweizhang321@gmail.com";
 
@@ -80,6 +86,67 @@ export async function requireAppPrincipal(
       };
     }
   ).env;
+  const viteLocalBuild =
+    viteEnvironment?.VITE_TERUISI_LOCAL_BUILD?.trim().toLowerCase() === "true"
+    || (typeof env.VITE_TERUISI_LOCAL_BUILD === "string"
+      && env.VITE_TERUISI_LOCAL_BUILD.trim().toLowerCase() === "true");
+
+  // Staff entry: strictly session-cookie only; local direct access and oai-* headers are unreachable.
+  if (isStaffEntryMode(env)) {
+    if (isStaffEntryMisconfigured(env, viteLocalBuild)) {
+      throw new AuthorizationError(503, "service_unavailable", "员工入口配置不安全，已暂停服务");
+    }
+    const requestHeaders = await headers();
+    const sessionToken = readCookieValue(requestHeaders.get("cookie"), STAFF_SESSION_COOKIE_NAME);
+    if (!sessionToken) {
+      throw new AuthorizationError(401, "authentication_required", "请先使用钉钉扫码登录");
+    }
+    let row: ResolvedUser;
+    try {
+      const result = await createDjangoAccessControlService().request<{ user?: unknown }>(
+        { email: "staff-session@teruisi.internal", displayName: "Staff Session", role: "viewer", scope: null },
+        {
+          method: "POST",
+          path: "/api/access-control/session/resolve",
+          service: "reader",
+          payload: { token: sessionToken },
+          staffAuth: true,
+        },
+      );
+      row = parseResolvedStaffUser(result.data.user);
+    } catch (error) {
+      if (error instanceof AccessControlServiceError && (error.status === 401 || error.status === 403)) {
+        throw new AuthorizationError(401, "authentication_required", "登录已失效，请重新扫码登录");
+      }
+      throw new AuthorizationError(503, "service_unavailable", "登录验证服务暂时不可用，请稍后重试");
+    }
+    if (row.role !== "viewer" || !row.scope?.stores?.length) {
+      throw new AuthorizationError(403, "access_denied", "员工入口仅支持已分配店铺的只读账号");
+    }
+    if (!allowedRoles.includes("viewer")) {
+      throw new AuthorizationError(403, "insufficient_role", "当前账号没有执行此操作的权限");
+    }
+    const page = requirement.storeScoped?.page;
+    if (!page || !row.pages.includes(page)) {
+      throw new AuthorizationError(403, "access_denied", "当前账号只能访问已开放的本店页面");
+    }
+    const { resolvePrincipalStores, StoreScopeError } = await import("@/lib/auth/store-scope");
+    try {
+      resolvePrincipalStores(row.scope.stores);
+    } catch (error) {
+      if (error instanceof StoreScopeError) throw new AuthorizationError(403, "access_denied", error.message);
+      throw new AuthorizationError(503, "service_unavailable", "店铺名单暂时不可用，请稍后重试");
+    }
+    return {
+      email: row.email,
+      displayName: row.displayName,
+      role: "viewer",
+      scope: row.scope,
+      pages: row.pages,
+      canViewCost: row.canViewCost,
+    };
+  }
+
   const localAccess = decideLocalDirectAccess(allowedRoles, {
     enabled:
       typeof env.TERUISI_LOCAL_DIRECT_ACCESS === "string"
@@ -92,11 +159,7 @@ export async function requireAppPrincipal(
     viteDevelopment: viteEnvironment?.DEV === true,
     viteProduction: viteEnvironment?.PROD === true,
     nodeEnvironment: process.env.NODE_ENV,
-    localBuild:
-      viteEnvironment?.VITE_TERUISI_LOCAL_BUILD?.trim().toLowerCase() ===
-        "true" ||
-      (typeof env.VITE_TERUISI_LOCAL_BUILD === "string" &&
-        env.VITE_TERUISI_LOCAL_BUILD.trim().toLowerCase() === "true"),
+    localBuild: viteLocalBuild,
   });
 
   if (localAccess === "allowed") {
@@ -227,6 +290,17 @@ type ResolvedUser = {
   pages: PageId[];
   canViewCost: boolean;
 };
+
+function parseResolvedStaffUser(value: unknown): ResolvedUser {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error("invalid access-control staff session response");
+  }
+  const row = value as Record<string, unknown>;
+  if (typeof row.email !== "string" || !row.email.trim()) {
+    throw new Error("invalid access-control staff session response");
+  }
+  return parseResolvedUser(value, row.email.trim().toLowerCase());
+}
 
 function parseResolvedUser(value: unknown, expectedEmail: string): ResolvedUser {
   if (!value || typeof value !== "object" || Array.isArray(value)) {

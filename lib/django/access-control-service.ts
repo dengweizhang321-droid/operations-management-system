@@ -12,6 +12,11 @@ export const ACCESS_CONTROL_BACKGROUND_PATH = "/api/access-control/principal/aut
 export const ACCESS_CONTROL_ROLES_PATH = "/api/access-control/roles";
 export const ACCESS_CONTROL_USERS_PATH = "/api/access-control/users";
 export const ACCESS_CONTROL_AUDITS_PATH = "/api/access-control/audits";
+export const ACCESS_CONTROL_SESSION_RESOLVE_PATH = "/api/access-control/session/resolve";
+export const ACCESS_CONTROL_SESSION_REVOKE_PATH = "/api/access-control/session/revoke";
+export const ACCESS_CONTROL_LOGIN_START_PATH = "/api/access-control/login/start";
+export const ACCESS_CONTROL_LOGIN_COMPLETE_PATH = "/api/access-control/login/complete";
+export const ACCESS_CONTROL_ACCESS_EVENTS_PATH = "/api/access-control/access-events";
 
 const encoder = new TextEncoder();
 const DEFAULT_TIMEOUT_MS = 8_000;
@@ -27,6 +32,7 @@ export type DjangoAccessControlServiceConfig = {
   readerBaseUrl: string;
   writerBaseUrl: string;
   internalSecret: string;
+  staffSecret?: string;
   timeoutMs?: number;
   maxRequestBytes?: number;
   maxResponseBytes?: number;
@@ -84,6 +90,7 @@ async function loadConfig(): Promise<DjangoAccessControlServiceConfig> {
     readerBaseUrl: environment.TERUISI_DJANGO_ACCESS_CONTROL_READER_BASE_URL ?? "",
     writerBaseUrl: environment.TERUISI_DJANGO_ACCESS_CONTROL_WRITER_BASE_URL ?? "",
     internalSecret: environment.TERUISI_DJANGO_INTERNAL_SECRET ?? "",
+    staffSecret: environment.TERUISI_DJANGO_STAFF_SECRET ?? "",
     timeoutMs: environmentInteger(environment.TERUISI_DJANGO_ACCESS_CONTROL_TIMEOUT_MS, DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS),
     maxRequestBytes: environmentInteger(environment.TERUISI_DJANGO_ACCESS_CONTROL_MAX_REQUEST_BYTES, DEFAULT_MAX_REQUEST_BYTES, MAX_REQUEST_BYTES),
     maxResponseBytes: environmentInteger(environment.TERUISI_DJANGO_ACCESS_CONTROL_MAX_RESPONSE_BYTES, DEFAULT_MAX_RESPONSE_BYTES, MAX_RESPONSE_BYTES),
@@ -107,15 +114,16 @@ function normalizeBaseUrl(value: string): URL {
   return parsed;
 }
 
-function normalizedConfig(config: DjangoAccessControlServiceConfig) {
-  if (encoder.encode(config.internalSecret).byteLength < 32) throw unavailable("Django 权限服务配置不完整。");
+function normalizedConfig(config: DjangoAccessControlServiceConfig, staffAuth = false) {
+  const signingSecret = staffAuth ? (config.staffSecret ?? "") : config.internalSecret;
+  if (encoder.encode(signingSecret).byteLength < 32) throw unavailable("Django 权限服务配置不完整。");
   const readerBaseUrl = normalizeBaseUrl(config.readerBaseUrl);
   const writerBaseUrl = normalizeBaseUrl(config.writerBaseUrl);
   if (readerBaseUrl.origin === writerBaseUrl.origin) throw unavailable("Django 权限读写服务必须使用独立端点。");
   return {
     readerBaseUrl,
     writerBaseUrl,
-    internalSecret: config.internalSecret,
+    signingSecret,
     timeoutMs: boundedInteger(config.timeoutMs, DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS),
     maxRequestBytes: boundedInteger(config.maxRequestBytes, DEFAULT_MAX_REQUEST_BYTES, MAX_REQUEST_BYTES),
     maxResponseBytes: boundedInteger(config.maxResponseBytes, DEFAULT_MAX_RESPONSE_BYTES, MAX_RESPONSE_BYTES),
@@ -126,13 +134,18 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
+const USER_SESSIONS_REVOKE_RE = /^\/api\/access-control\/users\/[^/]+\/sessions\/revoke$/;
+
 function allowedRequest(input: { method: string; path: string; service: "reader" | "writer" }): boolean {
   if (input.service === "reader") {
-    return input.method === "GET" && [ACCESS_CONTROL_ROLES_PATH, ACCESS_CONTROL_USERS_PATH, ACCESS_CONTROL_AUDITS_PATH, SYSTEM_BACKUPS_PATH].includes(input.path)
-      || input.method === "POST" && [ACCESS_CONTROL_RESOLVE_PATH, ACCESS_CONTROL_BACKGROUND_PATH].includes(input.path);
+    return input.method === "GET" && [ACCESS_CONTROL_ROLES_PATH, ACCESS_CONTROL_USERS_PATH, ACCESS_CONTROL_AUDITS_PATH, ACCESS_CONTROL_ACCESS_EVENTS_PATH, SYSTEM_BACKUPS_PATH].includes(input.path)
+      || input.method === "POST" && [ACCESS_CONTROL_RESOLVE_PATH, ACCESS_CONTROL_BACKGROUND_PATH, ACCESS_CONTROL_SESSION_RESOLVE_PATH].includes(input.path);
   }
-  return (input.method === "POST" || input.method === "PUT")
-    && (input.path === ACCESS_CONTROL_USERS_PATH || input.method === "POST" && input.path === SYSTEM_BACKUPS_PATH);
+  return (input.method === "POST" || input.method === "PUT") && input.path === ACCESS_CONTROL_USERS_PATH
+    || input.method === "POST" && (
+      [SYSTEM_BACKUPS_PATH, ACCESS_CONTROL_LOGIN_START_PATH, ACCESS_CONTROL_LOGIN_COMPLETE_PATH, ACCESS_CONTROL_SESSION_REVOKE_PATH, ACCESS_CONTROL_ACCESS_EVENTS_PATH].includes(input.path)
+      || USER_SESSIONS_REVOKE_RE.test(input.path)
+    );
 }
 
 export async function requestDjangoAccessControl<T>(
@@ -143,6 +156,7 @@ export async function requestDjangoAccessControl<T>(
     query?: URLSearchParams;
     payload?: Record<string, unknown>;
     service: "reader" | "writer";
+    staffAuth?: boolean;
   },
   options: {
     config?: DjangoAccessControlServiceConfig;
@@ -155,7 +169,8 @@ export async function requestDjangoAccessControl<T>(
   if (!allowedRequest(input)) throw unavailable();
   if (input.method === "GET" && input.payload !== undefined) throw unavailable();
   if (input.method !== "GET" && input.payload === undefined) throw unavailable();
-  const config = normalizedConfig(options.config ?? await loadConfig());
+  const useStaffAuth = Boolean(input.staffAuth);
+  const config = normalizedConfig(options.config ?? await loadConfig(), useStaffAuth);
   const rawQuery = input.query?.toString() ?? "";
   const body = input.payload === undefined ? undefined : encoder.encode(JSON.stringify(input.payload));
   if (body && body.byteLength > config.maxRequestBytes) {
@@ -163,7 +178,7 @@ export async function requestDjangoAccessControl<T>(
   }
   const bodySha256 = body ? await salesGatewayBodySha256(body) : EMPTY_SHA256;
   const headers = await createAccessControlGatewayAuthHeaders({
-    secret: config.internalSecret,
+    secret: config.signingSecret,
     principal,
     method: input.method,
     path: input.path,
@@ -171,6 +186,7 @@ export async function requestDjangoAccessControl<T>(
     bodySha256,
     timestamp: Math.floor((options.now ?? Date.now)() / 1_000),
     requestId: (options.requestId ?? (() => crypto.randomUUID()))(),
+    ...(useStaffAuth ? { keyName: "staff" as const } : {}),
   });
   if (body) headers.set("content-type", "application/json; charset=utf-8");
   const baseUrl = input.service === "writer" ? config.writerBaseUrl : config.readerBaseUrl;

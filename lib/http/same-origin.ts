@@ -11,7 +11,10 @@
  * own PublicApiError — they stay in place as defense in depth and are not
  * rewired to call this function.
  */
-export function isSameOriginWriteRequest(request: Request): boolean {
+export function isSameOriginWriteRequest(
+  request: Request,
+  options: { expectedOrigin?: string } = {},
+): boolean {
   const fetchSite = request.headers.get("sec-fetch-site")?.trim().toLowerCase();
   if (fetchSite && fetchSite !== "same-origin") {
     return false;
@@ -21,7 +24,9 @@ export function isSameOriginWriteRequest(request: Request): boolean {
     return fetchSite === "same-origin";
   }
   try {
-    const requestOrigin = new URL(request.url).origin;
+    const requestOrigin = options.expectedOrigin
+      ? new URL(options.expectedOrigin).origin
+      : new URL(request.url).origin;
     const suppliedOrigin = new URL(origin).origin;
     if (origin === "null" || origin !== suppliedOrigin || suppliedOrigin !== requestOrigin) {
       return false;

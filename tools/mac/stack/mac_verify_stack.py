@@ -25,6 +25,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import stack_layout  # noqa: E402
+import staff_entry_control  # noqa: E402
 from stack_process import FrontendWorker, command_line, django_owned, is_port_listening  # noqa: E402
 
 os.umask(0o077)
@@ -929,6 +930,10 @@ def status_stack() -> None:
         print("AI runtime:", json.dumps(rt.status(rt.Lima()), ensure_ascii=False))
     except Exception as exc:
         print(f"AI runtime: unavailable ({type(exc).__name__})")
+    try:
+        print(staff_entry_control.status_summary(LAYOUT))
+    except Exception as exc:
+        print(f"Staff entry: error ({type(exc).__name__})")
 
 
 def stop_ai_worker_only() -> None:
@@ -964,7 +969,7 @@ def restart_dws_bridge_only() -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=("start", "stop", "status", "ai-ensure", "ai-stop-worker", "dws-restart", "manage"))
+    parser.add_argument("action", choices=("start", "stop", "status", "ai-ensure", "ai-stop-worker", "dws-restart", "staff-ensure", "staff-stop", "staff-status", "manage"))
     parser.add_argument("--with-postgres", action="store_true")
     args, extra = parser.parse_known_args()
     LAYOUT.require_running_copy()
@@ -979,6 +984,16 @@ def main() -> None:
         return
     if args.action == "dws-restart":
         restart_dws_bridge_only()
+        return
+    if args.action == "staff-ensure":
+        ok, msg = staff_entry_control.ensure_running(LAYOUT)
+        print(json.dumps({"ok": ok, "detail": msg}, ensure_ascii=False))
+        return
+    if args.action == "staff-stop":
+        print(json.dumps({"ok": True, **staff_entry_control.stop(LAYOUT)}, ensure_ascii=False))
+        return
+    if args.action == "staff-status":
+        print(staff_entry_control.status_summary(LAYOUT))
         return
     if args.action == "start":
         start_stack()

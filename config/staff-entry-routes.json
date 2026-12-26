@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "description": "Shared allowlist for the isolated staff entry gateway (tools/mac/staff_gateway.mjs), Worker (worker/index.ts), and tests.",
+  "exactRoutes": [
+    { "method": "GET", "path": "/" },
+    { "method": "GET", "path": "/staff-login" },
+    { "method": "GET", "path": "/favicon.ico" },
+    { "method": "GET", "path": "/favicon.png" },
+    { "method": "GET", "path": "/favicon.svg" },
+    { "method": "GET", "path": "/apple-touch-icon.png" },
+    { "method": "GET", "path": "/api/auth/me" },
+    { "method": "GET", "path": "/api/auth/dingtalk/start" },
+    { "method": "GET", "path": "/api/auth/dingtalk/callback" },
+    { "method": "POST", "path": "/api/auth/logout" }
+  ],
+  "prefixRoutes": [
+    { "method": "GET", "pathPrefix": "/assets/", "cacheable": true }
+  ],
+  "rateLimitedPaths": [
+    "/api/auth/dingtalk/start",
+    "/api/auth/dingtalk/callback",
+    "/api/auth/logout"
+  ],
+  "reservedBatch53Routes": []
+}

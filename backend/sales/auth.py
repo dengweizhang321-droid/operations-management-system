@@ -212,3 +212,51 @@ def verify_principal(request: HttpRequest, *, store_page: str | None = None) -> 
     if principal.store_keys:
         _require_store_page(principal, store_page)
     return principal
+
+
+def verify_service_signature(request: HttpRequest) -> bool:
+    """Verify HMAC signature only (no identity claims) for pre-auth login/session endpoints.
+
+    Returns True when signed with the separate staff-entry key, False with the main key.
+    """
+    secret, staff = _signing_secret(request)
+    principal_b64 = request.headers.get("X-Teruisi-Principal", "").strip()
+    timestamp_text = _required_header(request, "X-Teruisi-Timestamp")
+    request_id = _required_header(request, "X-Teruisi-Request-Id")
+    body_digest = _required_header(request, "X-Teruisi-Content-SHA256").lower()
+    signature = _required_header(request, "X-Teruisi-Signature")
+    if not REQUEST_ID_RE.fullmatch(request_id) or not HEX_64_RE.fullmatch(body_digest):
+        raise PrincipalEnvelopeError("内部请求标识或摘要无效")
+    try:
+        timestamp = int(timestamp_text)
+    except ValueError as error:
+        raise PrincipalEnvelopeError("签名时间无效") from error
+    try:
+        configured_maximum_age = int(os.getenv("TERUISI_DJANGO_SIGNATURE_MAX_AGE_SECONDS", "60"))
+    except ValueError as error:
+        raise PrincipalEnvelopeError(
+            "Django 内部签名时限配置无效", status=503, code="service_unavailable"
+        ) from error
+    maximum_age = max(1, min(300, configured_maximum_age))
+    if abs(int(time.time()) - timestamp) > maximum_age:
+        raise PrincipalEnvelopeError("内部身份签名已过期")
+    actual_body_digest = hashlib.sha256(request.body).hexdigest()
+    if not hmac.compare_digest(actual_body_digest, body_digest):
+        raise PrincipalEnvelopeError("请求正文摘要不匹配")
+    canonical = "\n".join(
+        [
+            "v1",
+            timestamp_text,
+            request_id,
+            request.method.upper(),
+            request.path,
+            request.META.get("QUERY_STRING", ""),
+            body_digest,
+            principal_b64,
+        ]
+    )
+    expected = hmac.new(secret.encode("utf-8"), canonical.encode("utf-8"), hashlib.sha256).hexdigest()
+    supplied = signature[3:].lower() if signature.startswith("v1=") else ""
+    if not HEX_64_RE.fullmatch(supplied) or not hmac.compare_digest(expected, supplied):
+        raise PrincipalEnvelopeError("内部身份签名无效")
+    return staff
