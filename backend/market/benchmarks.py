@@ -39,6 +39,7 @@ MIN_BOARD_DAYS = 5
 MIN_MEMBER_DAYS = 5
 MAX_BOARD_LAG_DAYS = 2
 NEWCOMER_TOP, NEWCOMER_DAYS, PREVIOUS_TOP, MAX_NEWCOMERS = 20, 3, 50, 3
+CATEGORY_MOVED = "换了类目，没比"
 DEFAULT_RANK_THRESHOLD, DEFAULT_GMV_PCT = 20, Decimal("30.00")
 CANDIDATE_DAYS = 21
 MAX_CANDIDATES = 30
@@ -802,6 +803,16 @@ def _period(start: str, end: str) -> str:
     return f"{_month_day(first)}–{tail}"
 
 
+def _listed_elsewhere(group: MarketBenchmarkGroup, skus: Sequence[str], window: tuple[str, str]) -> set[str]:
+    """这段时间上过别的类目单日榜的商品。本类目榜上没有它时，多半是换了类目。"""
+    if not skus:
+        return set()
+    return set(MarketRankingEntry.objects.filter(
+        ranking_dimension=group.ranking_dimension, period_start=F("period_end"),
+        period_end__gte=window[0], period_end__lte=window[1], sku_code__in=list(skus),
+    ).exclude(category=group.category).values_list("sku_code", flat=True).distinct())
+
+
 def _member_verdict(group, current: dict, previous: dict) -> tuple[str, dict, str]:
     """(“up/down/dropped/entered/steady/skip”, 数字, 不能比的原因)。"""
     now_days, before_days = len(current), len(previous)
@@ -843,7 +854,7 @@ def _compare_group(group: MarketBenchmarkGroup, today: date) -> dict[str, object
         "groupId": group.id, "name": group.name, "category": group.category, "state": "insufficient", "note": "",
         "ownSkus": [member.sku_code for member in members if member.role == "own"],
         "memberCount": len(members), "comparable": 0, "notComparable": [], "changes": [], "newcomers": [],
-        "ownSteady": [], "current": None, "previous": None, "latestDate": None,
+        "ownSteady": [], "categoryMoved": [], "current": None, "previous": None, "latestDate": None,
     }
     board = _group_board(group)
     latest = _latest_day(board, today.isoformat())
@@ -866,10 +877,18 @@ def _compare_group(group: MarketBenchmarkGroup, today: date) -> dict[str, object
     split = {sku: ({day: row for day, row in days.items() if day >= current[0]},
                    {day: row for day, row in days.items() if day < current[0]}) for sku, days in rows.items()}
     member_skus = {member.sku_code for member in members}
+    # 只有一期在本类目榜上的商品，才需要查缺的那一期是不是在别的类目。
+    absent_now = [sku for sku in member_skus if not split.get(sku, ({}, {}))[0]]
+    absent_before = [sku for sku in member_skus | set(split) if not split.get(sku, ({}, {}))[1]]
+    moved_out = _listed_elsewhere(group, absent_now, current)
+    moved_in = _listed_elsewhere(group, absent_before, previous)
     for member in members:
         now, before = split.get(member.sku_code, ({}, {}))
         kind, numbers, reason = _member_verdict(group, now, before)
         identity = _identity(now or before)
+        if (kind == "dropped" and member.sku_code in moved_out) or (kind == "entered" and member.sku_code in moved_in):
+            kind, reason = "skip", CATEGORY_MOVED
+            result["categoryMoved"].append({"skuCode": member.sku_code, **identity})
         if kind == "skip":
             result["notComparable"].append({"skuCode": member.sku_code, "reason": reason})
         elif kind == "steady":
@@ -885,7 +904,11 @@ def _compare_group(group: MarketBenchmarkGroup, today: date) -> dict[str, object
         if sku in member_skus or any(row["rank"] is not None and row["rank"] <= PREVIOUS_TOP for row in before.values()):
             continue
         top = [row["rank"] for row in now.values() if row["rank"] is not None and row["rank"] <= NEWCOMER_TOP]
-        if len(top) >= NEWCOMER_DAYS:
+        if len(top) < NEWCOMER_DAYS:
+            continue
+        if sku in moved_in:
+            result["categoryMoved"].append({"skuCode": sku, **_identity(now)})
+        else:
             newcomers.append({"skuCode": sku, "bestRank": min(top), "topDays": len(top), **_identity(now)})
     newcomers.sort(key=lambda item: (item["bestRank"], -item["topDays"], item["skuCode"]))
     result["newcomers"] = newcomers[:MAX_NEWCOMERS]
@@ -934,12 +957,13 @@ def _group_lines(group: Mapping[str, object], header_period: str, kept: set) -> 
     own += [f"· {_label(item)}：没有明显变化" for item in group["ownSteady"]]
     if own:
         lines += ["我们自己", *own]
-    if not group["changes"] and not group["newcomers"] and not group["ownSteady"]:
+    if not (group["changes"] or group["newcomers"] or group["ownSteady"] or group["categoryMoved"]):
         lines.append("没有明显变化")
-    skipped = len(group["notComparable"])
-    if skipped:
-        by_days = all("上榜" in item["reason"] for item in group["notComparable"])
-        lines.append(f"没比的 {skipped} 个：{'上榜天数不够' if by_days else '上榜天数不够或缺名次、销额'}。")
+    lines += [f"· {_label(item)}：{CATEGORY_MOVED}" for item in group["categoryMoved"]]
+    others = [item for item in group["notComparable"] if item["reason"] != CATEGORY_MOVED]
+    if others:
+        by_days = all("上榜" in item["reason"] for item in others)
+        lines.append(f"没比的 {len(others)} 个：{'上榜天数不够' if by_days else '上榜天数不够或缺名次、销额'}。")
     return lines
 
 
@@ -957,7 +981,7 @@ def _format_weekly_digest(groups: Sequence[Mapping[str, object]]) -> str:
     for group in done:
         entries += [(abs(c.get("gmvChangePct", 100)), (group["groupId"], i)) for i, c in enumerate(group["changes"])]
         entries += [(100, (group["groupId"], f"new{i}")) for i in range(len(group["newcomers"]))]
-    if not entries and len(done) == len(groups):
+    if not entries and len(done) == len(groups) and not any(group["categoryMoved"] for group in done):
         return "这周没有明显变化。"
     latest = max(done, key=lambda group: group["current"]["end"])["current"]
     header_period = _period(latest["start"], latest["end"])

@@ -463,6 +463,27 @@ class WeeklySentinelTests(TestCase):
                          [("N1", 11, 3), ("N2", 12, 3), ("N3", 13, 3)])
         self.assertIn("新冒出来的\n· 商品 N1：最高第 11 名，进前 20 共 3 天", _run()["digest"])
 
+    def test_a_product_that_changed_category_is_not_an_anomaly(self):
+        other = "别的类目"
+        _two_weeks("KEEP", (30, 100_000), (30, 100_000))
+        # 自己的商品换出本类目；竞品换进本类目；组外商品换进本类目。名次和销额都没变。
+        _two_weeks("OWN", (5, 900_000), None)
+        _two_weeks("OWN", None, (5, 900_000), category=other)
+        for sku, rank in (("RIVAL", 3), ("OUTSIDER", 4)):
+            _two_weeks(sku, (rank, 900_000), None, category=other)
+            _two_weeks(sku, None, (rank, 900_000))
+        _group(competitors=("KEEP", "RIVAL"))
+        result = _run()
+        group = result["groups"][0]
+        self.assertEqual((group["changes"], group["newcomers"], result["anomalyCount"]), ([], [], 0))
+        self.assertEqual({item["skuCode"]: item["reason"] for item in group["notComparable"]},
+                         {"OWN": "换了类目，没比", "RIVAL": "换了类目，没比"})
+        self.assertEqual(sorted(item["skuCode"] for item in group["categoryMoved"]), ["OUTSIDER", "OWN", "RIVAL"])
+        for name in ("OWN", "RIVAL", "OUTSIDER"):
+            self.assertIn(f"· 商品 {name}：换了类目，没比", result["digest"])
+        for word in ("掉出榜单", "新上榜", "新冒出来", "没比的"):
+            self.assertNotIn(word, result["digest"])
+
     def test_a_stale_or_thin_board_is_not_judged_and_is_said(self):
         _two_weeks("OWN", (30, 100_000), (10, 900_000))
         _group()

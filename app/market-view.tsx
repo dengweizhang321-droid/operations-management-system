@@ -954,7 +954,7 @@ function MarketBenchmarkGroupsPanel({
     {(feedback || error) && <div className={`market-feedback ${error ? "error" : "success"}`}>{error || feedback}</div>}
     {sentinelResult && <div className={`market-feedback ${notCompared ? "error" : "success"}`} style={{ whiteSpace: "pre-wrap" }}>
       <strong>哨兵检查结果（{sentinelResult.dataDate ? `数据到 ${sentinelResult.dataDate} · ` : ""}扫描 {count(sentinelResult.groupsScanned)} 组 · {notCompared ? "没比" : `发现 ${count(sentinelResult.anomalyCount)} 条异动`}）</strong>
-      <div>{quiet ? "这周没有明显变化。自动发送时，没有变化就不发消息。" : sentinelResult.digest}</div>
+      <div>{sentinelResult.digest}{quiet ? `${sentinelResult.digest.includes("\n") ? "\n\n" : ""}自动发送时，没有变化就不发消息。` : ""}</div>
     </div>}
     {form && canManage && <div className="market-import-form" style={{ marginBottom: "1rem" }}>
       <h3 className="bench-form-title">{form.id === null ? "新建对标组" : "编辑对标组"}</h3>
