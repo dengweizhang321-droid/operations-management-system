@@ -67,7 +67,8 @@ class SchedulePushLengthTests(TestCase):
 
     def test_a_summary_that_does_not_fit_gets_no_code_and_says_so(self):
         text, draft = self.replenishment("备货明细一行\n" * 600)
-        self.assertNotIn(draft.confirm_code, text)
+        # The code was never sent, so it is withdrawn: only the web page can confirm.
+        self.assertEqual(draft.confirm_code, "")
         self.assertNotIn("确认 ", text)
         for word in ("这里不给确认码", "网页", "备货明细一行"):
             self.assertIn(word, text)

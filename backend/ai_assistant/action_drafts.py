@@ -135,6 +135,15 @@ _BROWSER_NOT_EXECUTED = frozenset({
 })
 
 
+def withhold_codes(draft_ids) -> None:
+    """No DingTalk message carried these codes: the drafts can only be confirmed on the web page."""
+    wanted = [str(item) for item in draft_ids if item]
+    if not wanted:
+        return
+    with mutation():
+        AiConfirmedActionDraft.objects.filter(id__in=wanted, status="draft").update(confirm_code="")
+
+
 def _generate_confirm_code(owner_email: str) -> str:
     active_codes = set(
         AiConfirmedActionDraft.objects.filter(

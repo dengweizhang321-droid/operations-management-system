@@ -71,6 +71,8 @@ def listable(session, owner_email: str) -> list:
 
 def _why_not(row, session) -> str:
     """What about the draft itself rules out a one-word reply."""
+    if not row.confirm_code and row.action_kind != "browser_action_draft":
+        return "这条草稿的全文钉钉里放不下，没给确认码，要到网页上处理"
     if row.action_kind not in business_actions.BUSINESS_KINDS:
         return "这是审批、发邮件这类非业务动作"
     if row.source_channel != "dingtalk" or not business_actions.bound_to(row, session.external_conversation_id):
@@ -208,8 +210,8 @@ def closed_note(word: str, session, owner_email: str) -> str:
     if state == "handled" and action_outcomes.stored_outcome(row) == "unknown":
         # It may well have run: never called a failure, or it gets ordered twice.
         prefix = "@志高助手 " if group else ""
-        return (f"⚠️ 上一条「{row.title}」的结果还不确定，请先核对，不要重做；"
-                f"回复「{prefix}确认 {row.confirm_code}」可以查询结果。")
+        lookup = f"回复「{prefix}确认 {row.confirm_code}」可以查询结果。" if row.confirm_code else ""
+        return f"⚠️ 上一条「{row.title}」的结果还不确定，请先核对，不要重做；{lookup}".rstrip("；")
     if state == "handled":
         missed = action_outcomes.row_shortfall(row)
         state = f"部分完成，{missed}" if missed else dingtalk_display.status_name(row.status)
@@ -227,7 +229,13 @@ def refusal_reply(word: str, reason: str, rows: list, prefix: str) -> str:
     if rows:
         lines.append("待确认的有：")
         for row in rows:
-            web_only = "，只能在网页上确认" if row.action_kind == "browser_action_draft" else ""
-            lines.append(f"- {row.title}（确认码 {row.confirm_code}{web_only}）")
-        lines.append(f"回复「{prefix}确认 XXXX」执行，「{prefix}取消 XXXX」放弃。")
+            if row.action_kind == "browser_action_draft":
+                how = "只能在网页上确认"
+            elif row.confirm_code:
+                how = f"确认码 {row.confirm_code}"
+            else:
+                how = "没给确认码，请到网页看完全文再确认"
+            lines.append(f"- {row.title}（{how}）")
+        if any(row.confirm_code for row in rows):
+            lines.append(f"回复「{prefix}确认 XXXX」执行，「{prefix}取消 XXXX」放弃。")
     return "\n".join(lines)

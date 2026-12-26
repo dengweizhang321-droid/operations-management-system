@@ -549,6 +549,22 @@ def _pending_drafts_footer(owner_email: str, since_dt, draft_ids=None) -> str:
     return "\n\n".join(lines)
 
 
+def _withhold_unshown_codes(owner_email: str, session, since_dt, draft_ids, shown: str) -> None:
+    """A draft of this answer whose code the system did not put in the reply was never given one.
+
+    ``shown`` is what the system wrote under the reply; a code the model repeats does not count.
+    """
+    from . import action_drafts, business_actions
+    from .project_models import AiConfirmedActionDraft
+    rows = AiConfirmedActionDraft.objects.filter(
+        owner_email=owner_email.lower(), status="draft", source_channel="dingtalk", created_at__gte=since_dt,
+    )
+    action_drafts.withhold_codes(
+        row.id for row in rows
+        if (draft_ids is None or row.id in draft_ids or business_actions.bound_to(row, session.external_conversation_id))
+        and f"确认 {row.confirm_code}" not in shown)
+
+
 def _deliver_queued_attachments(session, deliveries_json: str, principal, media_sender) -> None:
     if not media_sender:
         return
@@ -735,8 +751,10 @@ def _step_authorized(
             )
         check()
         reply_full = answer["reply"]
+        pending = business = ""
         if principal.role in {"admin", "operator"} and principal.scope is None:
-            reply_full += _pending_drafts_footer(principal.email, turn_started, answer.get("draftIds"))
+            pending = _pending_drafts_footer(principal.email, turn_started, answer.get("draftIds"))
+            reply_full += pending
         deliveries = answer.get("deliveries") or []
         formatted_reply, final_deliveries = _format_and_render_reply(reply_full, principal, deliveries)
         if principal.role == "admin" and principal.scope is None:
@@ -746,6 +764,7 @@ def _step_authorized(
                 if len(formatted_reply) + len(business) > _REPLY_LIMIT:
                     formatted_reply = formatted_reply[:max(0, _REPLY_LIMIT - len(business) - 12)] + "\n\n（正文已缩短）"
                 formatted_reply += business
+        _withhold_unshown_codes(principal.email, session, turn_started, answer.get("draftIds"), pending + business)
         with mutation(principal):
             row.reply = formatted_reply
             row.prompt = ""  # Canonical user message is now in the AI conversation.

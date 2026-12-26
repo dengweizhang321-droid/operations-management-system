@@ -392,10 +392,12 @@ def _compose_push(before: list[str], drafts: list[dict], after: list[str] = (), 
         whole = dingtalk.defuse("\n".join(_format_draft_confirm_block(draft)))
         extra = len(whole) - len(blocks[index])
         # Room is kept for the notes of the shortened information around the drafts.
-        if used + extra <= _VISIBLE_REPLY_CHARS - 4 * len(_CUT_NOTE):
+        # A draft found again may have been left without a code last time.
+        if draft.get("confirmCode") != "" and used + extra <= _VISIBLE_REPLY_CHARS - 4 * len(_CUT_NOTE):
             blocks[index], used = whole, used + extra
         else:
             withheld.append(index)
+    action_drafts.withhold_codes(drafts[index].get("id") for index in withheld)
     room = _VISIBLE_REPLY_CHARS - used - 4
     tail_text = _shortened(tail_text, max(len(_CUT_NOTE), room))
     room -= len(tail_text)
@@ -419,6 +421,11 @@ def _with_answer_drafts(content: str, answer: dict, principal) -> str:
     ).order_by("created_at")
     drafts = [action_drafts.draft_record(row) for row in rows]
     return _compose_push([content], drafts) if drafts else content
+
+
+def _withhold_answer_codes(answer: dict) -> None:
+    """A monitor report lists none of the drafts its analysis prepared."""
+    action_drafts.withhold_codes(answer.get("draftIds") or [])
 
 
 def _split_finance_candidates(header: str, candidates: list[dict]) -> tuple[list[dict], list[str]]:
@@ -1075,8 +1082,11 @@ def step(config_reader, sender, media_sender=None, *, min_dispatch_interval_seco
                             "requestedThinkingLevel": row.thinking_level,
                             "effectiveThinkingLevel": (answer.get("scheduledThinkingLevel") or {}).get("effective")})
                         run.save(update_fields=["model_snapshot_json"])
-                content = dingtalk.plain_reply(schedule_monitor.render(facts, answer["reply"]), truncate=False) if facts else dingtalk.plain_reply(
-                    _with_answer_drafts(answer["reply"], answer, principal))
+                if facts:
+                    content = dingtalk.plain_reply(schedule_monitor.render(facts, answer["reply"]), truncate=False)
+                    _withhold_answer_codes(answer)
+                else:
+                    content = dingtalk.plain_reply(_with_answer_drafts(answer["reply"], answer, principal))
                 stage(run, "analysis", "succeeded")
                 attachment = None
         elif row.content_type == "screenshot":
