@@ -10,7 +10,7 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from django.conf import settings
-from django.db import connection
+from django.db import DatabaseError, connection
 from django.http import JsonResponse
 from django.views.decorators.http import require_GET
 
@@ -559,7 +559,7 @@ REQUIRED_BI_INVENTORY_COLUMNS = {
     },
     "inventory_stock_lines": {
         "batch_id", "row_key", "snapshot_date", "warehouse", "product_code",
-        "available_quantity", "unit_cost_cents", "migration_generation",
+        "available_quantity", "unit_cost_cents", "migration_generation", "stock_in_quantity",
     },
     "inventory_age_lines": {
         "batch_id", "row_key", "snapshot_date", "warehouse", "product_code",
@@ -591,6 +591,34 @@ REQUIRED_INVENTORY_COLUMNS = {
         "id", "warehouse_type", "shop_name", "sku_code", "product_code",
         "hold_reason", "note", "active", "created_by", "created_at",
         "released_at", "relock_exempt",
+    },
+    "inventory_arrival_segments": {
+        "id", "warehouse", "product_code", "segment_start", "segment_end", "start_batch_id",
+        "end_batch_id", "opening_quantity", "closing_quantity", "outbound_quantity",
+        "raw_quantity", "received_quantity", "status", "computed_at",
+    },
+    "replenishment_plan_arrival_allocations": {
+        "id", "plan_id", "product_code", "source", "source_key", "arrival_date", "quantity",
+        "basis", "uncertain", "doubts", "computed_at",
+    },
+    "replenishment_plan_arrival_overrides": {
+        "id", "plan_id", "kind", "active", "received_quantity", "through_date",
+        "recognized_quantity", "manual_quantity", "manual_through_date",
+        "planned_quantity", "cancelled_quantity", "previous_received", "previous_status",
+        "next_status", "reason", "actor", "created_at", "ledger",
+    },
+    "inventory_arrival_states": {
+        "id", "warehouse", "product_code", "status", "rule_version", "plans_digest", "plan_ids",
+        "override_ids", "source_token",
+        "covered_through", "sales_as_of", "error_code", "computed_at",
+    },
+    "replenishment_plan_events": {
+        "id", "plan_id", "action", "actor", "from_status", "to_status", "planned_before",
+        "planned_after", "received_quantity", "reason", "detail", "created_at",
+    },
+    "replenishment_plan_baselines": {
+        "plan_id", "lead_days", "lead_source", "lead_set_at", "due_date", "due_source",
+        "grace_until", "recorded_at",
     },
 }
 REQUIRED_INVENTORY_WRITER_COLUMNS = {
@@ -682,12 +710,21 @@ INVENTORY_WRITER_TABLE_PRIVILEGES = {
     "inventory_replenishment_group_deliveries": ("SELECT", "INSERT", "UPDATE"),
     "inventory_operating_settings": ("SELECT", "UPDATE"),
     "inventory_bulk_holds": ("SELECT", "INSERT", "UPDATE"),
+    "inventory_arrival_segments": ("SELECT", "INSERT", "UPDATE", "DELETE"),
+    "replenishment_plan_arrival_allocations": ("SELECT", "INSERT", "UPDATE", "DELETE"),
+    "replenishment_plan_arrival_overrides": ("SELECT", "INSERT", "UPDATE"),
+    "inventory_arrival_states": ("SELECT", "INSERT", "UPDATE"),
+    "replenishment_plan_events": ("SELECT", "INSERT"),
+    "replenishment_plan_baselines": ("SELECT", "INSERT"),
 }
 INVENTORY_WRITER_AUTO_ID_TABLES = (
     "inventory_tmall_warehouse_facts",
     "inventory_stock_lines", "inventory_age_lines", "inventory_import_fingerprints",
     "inventory_raw_upload_chunks",
     "inventory_bulk_holds",
+    "inventory_arrival_segments", "replenishment_plan_arrival_allocations",
+    "replenishment_plan_arrival_overrides", "inventory_arrival_states",
+    "replenishment_plan_events",
 )
 REQUIRED_WORKFLOW_COLUMNS = {
     "workflow_data_revisions": {"domain", "revision", "source_digest"},
@@ -1901,6 +1938,11 @@ def _validate_inventory_schema(cursor, *, writer: bool, bi_consumer: bool = Fals
             validate_jd_sku_mapping_read(cursor)
         except ValueError as error:
             raise ReadinessError("inventory_reader_jd_sku_mapping_columns_missing") from error
+        from inventory.arrival_permissions import validate_group_delivery_read
+        try:
+            validate_group_delivery_read(cursor)
+        except ValueError as error:
+            raise ReadinessError("inventory_reader_group_delivery_columns_missing") from error
     tables = set(connection.introspection.table_names(cursor))
     expected = (REQUIRED_BI_INVENTORY_COLUMNS if bi_consumer else
                 REQUIRED_INVENTORY_WRITER_COLUMNS if writer else REQUIRED_INVENTORY_COLUMNS)
@@ -1945,6 +1987,18 @@ def _validate_inventory_revision(cursor) -> None:
     row = cursor.fetchone()
     if row is None or int(row[0]) < 1 or not HEX_64.fullmatch(str(row[1] or "")):
         raise ReadinessError("inventory_reader_revision_invalid")
+
+
+def _validate_inventory_arrival_read() -> None:
+    # 整表结构检查管不到只按列授权的表；到货汇总要读这样的表，所以照实读一遍。
+    if connection.vendor != "postgresql":
+        return
+    from inventory.arrivals import summary
+
+    try:
+        summary()
+    except DatabaseError as error:
+        raise ReadinessError("inventory_reader_arrival_read_denied") from error
 
 
 def _validate_bi_reader_state(cursor) -> None:
@@ -3027,6 +3081,7 @@ def ready(_request):
                 _validate_inventory_schema(cursor, writer=False)
                 _validate_inventory_revision(cursor)
                 _validate_reader_state(cursor)
+                _validate_inventory_arrival_read()
                 if settings.DJANGO_EXPECT_READ_ONLY:
                     if connection.vendor != "postgresql":
                         raise ReadinessError("database_role_not_read_only")

@@ -143,6 +143,8 @@ class InventoryStockLine(models.Model):
     inventory_age_days = models.IntegerField(null=True, blank=True)
     sales_7d_quantity = models.BigIntegerField(null=True, blank=True)
     sales_30d_quantity = models.BigIntegerField(null=True, blank=True)
+    # 吉客云“入库申请”，仅作参考，不参与任何计算；列缺失时为空。
+    stock_in_quantity = models.BigIntegerField(null=True, blank=True)
     migration_generation = models.CharField(max_length=64, default="", db_index=True)
 
     class Meta:
@@ -553,3 +555,178 @@ class InventoryBulkHold(models.Model):
                 name="inv_bulk_hold_scope_idx",
             ),
         ]
+
+
+# ───── 到货核销 ─────
+# 段和分摊是可从库存快照、发货量和计划重算的派生数据；人工记录只增不改（仅把旧行置为不生效）。
+
+
+class InventoryArrivalSegment(models.Model):
+    """相邻两份可用快照之间认到的到货，覆盖 segment_start 到 segment_end 的前一天。"""
+
+    id = models.BigAutoField(primary_key=True)
+    warehouse = models.CharField(max_length=240)
+    product_code = models.CharField(max_length=512)
+    segment_start = models.DateField()
+    segment_end = models.DateField()
+    start_batch_id = models.CharField(max_length=128)
+    end_batch_id = models.CharField(max_length=128)
+    opening_quantity = models.BigIntegerField()
+    closing_quantity = models.BigIntegerField()
+    outbound_quantity = models.BigIntegerField()
+    raw_quantity = models.BigIntegerField()
+    received_quantity = models.BigIntegerField()
+    status = models.CharField(max_length=16)
+    computed_at = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        db_table = "inventory_arrival_segments"
+        constraints = [
+            models.UniqueConstraint(
+                fields=["warehouse", "product_code", "segment_end"], name="inv_arrival_segment_uq"
+            ),
+            models.CheckConstraint(
+                condition=models.Q(segment_start__lt=models.F("segment_end")), name="inv_arrival_segment_range_ck"
+            ),
+            models.CheckConstraint(condition=models.Q(received_quantity__gte=0), name="inv_arrival_segment_recv_ck"),
+            models.CheckConstraint(condition=models.Q(outbound_quantity__gte=0), name="inv_arrival_segment_out_ck"),
+            models.CheckConstraint(
+                condition=models.Q(status__in=["ok", "waiting_sales"]), name="inv_arrival_segment_status_ck"
+            ),
+        ]
+
+
+class PlanArrivalAllocation(models.Model):
+    """某条计划从某个来源分到的到货。"""
+
+    id = models.BigAutoField(primary_key=True)
+    plan_id = models.CharField(max_length=128, db_index=True)
+    product_code = models.CharField(max_length=512)
+    source = models.CharField(max_length=16)
+    source_key = models.CharField(max_length=128)
+    arrival_date = models.DateField()
+    quantity = models.BigIntegerField()
+    # only 当时只有它在等 / matched 件数对得上 / order 按下单先后 / overdue 过门槛后才轮到 / manual 人工
+    basis = models.CharField(max_length=16, blank=True, default="")
+    uncertain = models.BooleanField(default=False)
+    doubts = models.CharField(max_length=64, blank=True, default="")  # 推算的原因，见 arrival_rules
+    computed_at = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        db_table = "replenishment_plan_arrival_allocations"
+        constraints = [
+            models.UniqueConstraint(fields=["plan_id", "source", "source_key"], name="inv_plan_arrival_alloc_uq"),
+            models.CheckConstraint(
+                condition=models.Q(source__in=["estimated", "manual"]), name="inv_plan_arrival_source_ck"
+            ),
+            models.CheckConstraint(condition=models.Q(quantity__gt=0), name="inv_plan_arrival_qty_ck"),
+        ]
+
+
+class PlanArrivalOverride(models.Model):
+    """人工改到货数、恢复自动、结单的记录。重算不改这张表。"""
+
+    id = models.BigAutoField(primary_key=True)
+    plan_id = models.CharField(max_length=128, db_index=True)
+    kind = models.CharField(max_length=16)
+    active = models.BooleanField()
+    received_quantity = models.BigIntegerField(null=True, blank=True)
+    through_date = models.DateField(null=True, blank=True)
+    # 以下三列只用于点“完成”“取消”时的记录（kind=close），此时 through_date 是当时算到哪天。
+    recognized_quantity = models.BigIntegerField(null=True, blank=True)  # 当时库存里认到、分给这条的件数
+    manual_quantity = models.BigIntegerField(null=True, blank=True)  # 当时生效的人工数
+    manual_through_date = models.DateField(null=True, blank=True)
+    planned_quantity = models.BigIntegerField()
+    cancelled_quantity = models.BigIntegerField(default=0)
+    previous_received = models.BigIntegerField(null=True, blank=True)
+    previous_status = models.CharField(max_length=32)
+    next_status = models.CharField(max_length=32)
+    reason = models.CharField(max_length=500, default="", blank=True)
+    actor = models.CharField(max_length=320)
+    created_at = models.DateTimeField(default=timezone.now)
+    # 做这次操作时定下的整个货品的分摊（见 arrival_rules.Ledger），重算照原样用。
+    ledger = models.JSONField(null=True, blank=True)
+
+    class Meta:
+        db_table = "replenishment_plan_arrival_overrides"
+        constraints = [
+            models.UniqueConstraint(
+                fields=["plan_id"], condition=models.Q(active=True), name="inv_plan_override_active_uq"
+            ),
+            models.CheckConstraint(
+                condition=(
+                    models.Q(received_quantity__isnull=True)
+                    | models.Q(received_quantity__gte=0, received_quantity__lte=models.F("planned_quantity"))
+                ),
+                name="inv_plan_override_qty_ck",
+            ),
+            models.CheckConstraint(condition=models.Q(cancelled_quantity__gte=0), name="inv_plan_override_cancel_ck"),
+            models.CheckConstraint(
+                condition=models.Q(kind__in=["set", "clear", "close"]), name="inv_plan_override_kind_ck"
+            ),
+        ]
+
+
+class InventoryArrivalState(models.Model):
+    """每个货品到货算到哪了；重算时只锁这一行。"""
+
+    id = models.BigAutoField(primary_key=True)
+    warehouse = models.CharField(max_length=240)
+    product_code = models.CharField(max_length=512)
+    status = models.CharField(max_length=16)
+    rule_version = models.CharField(max_length=16)
+    plans_digest = models.CharField(max_length=64)
+    plan_ids = models.JSONField(default=list)  # 上次参与分摊的计划
+    override_ids = models.JSONField(default=list)  # 上次计算用到的人工记录
+    source_token = models.CharField(max_length=64, default="", blank=True)  # 上次用的库存和销售版本
+    covered_through = models.DateField(null=True, blank=True)
+    sales_as_of = models.DateField(null=True, blank=True)
+    error_code = models.CharField(max_length=64, default="", blank=True)
+    computed_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        db_table = "inventory_arrival_states"
+        constraints = [
+            models.UniqueConstraint(fields=["warehouse", "product_code"], name="inv_arrival_state_uq"),
+        ]
+
+
+class PlanEvent(models.Model):
+    """备货计划的操作记录。只增不改。"""
+
+    id = models.BigAutoField(primary_key=True)
+    plan_id = models.CharField(max_length=128, db_index=True)
+    action = models.CharField(max_length=24)
+    actor = models.CharField(max_length=320, blank=True, default="")
+    from_status = models.CharField(max_length=32, blank=True, default="")
+    to_status = models.CharField(max_length=32, blank=True, default="")
+    planned_before = models.BigIntegerField(null=True, blank=True)
+    planned_after = models.BigIntegerField(null=True, blank=True)
+    received_quantity = models.BigIntegerField(null=True, blank=True)
+    reason = models.CharField(max_length=500, blank=True, default="")
+    detail = models.JSONField(default=dict)
+    created_at = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        db_table = "replenishment_plan_events"
+        constraints = [models.CheckConstraint(
+            condition=models.Q(action__in=[
+                "created", "edited", "confirmed", "completed", "cancelled", "dingtalk_synced"]),
+            name="inv_plan_event_action_ck",
+        )]
+
+
+class PlanArrivalBaseline(models.Model):
+    """计划确认或首次核算时定下的应到日和门槛。只增不改。"""
+
+    plan_id = models.CharField(max_length=128, primary_key=True)
+    lead_days = models.PositiveSmallIntegerField(null=True, blank=True)
+    lead_source = models.CharField(max_length=16, blank=True, default="")
+    lead_set_at = models.DateTimeField(null=True, blank=True)
+    due_date = models.DateField(null=True, blank=True)
+    due_source = models.CharField(max_length=16, blank=True, default="")
+    grace_until = models.DateField()
+    recorded_at = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        db_table = "replenishment_plan_baselines"
