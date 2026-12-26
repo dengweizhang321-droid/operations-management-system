@@ -72,7 +72,7 @@ def reply(
     if word in review.WORDS:
         return review.reply(word, number, actor_email, engine=engine)
     if word == "continue":
-        return _continue(actor_email)
+        return _continue(actor_email, engine)
     if word == "rebuild":
         return _rebuild_asked(actor_email, engine)
     if word not in {"declared", "not_launched"}:
@@ -92,8 +92,12 @@ def reply(
     return _answer(f"我又读了一遍，{number} 这一行还没有审批链接。要重新发起，请看下面这份确认。", "relaunch", approval.id)
 
 
-def _continue(actor_email: str) -> dict[str, object]:
-    stopped = _latest(actor_email, "stopped")
+def _continue(actor_email: str, engine: run.Engine) -> dict[str, object]:
+    closed = []
+    while (stopped := _latest(actor_email, "stopped")) is not None and engine.retire(stopped.id):
+        closed.append(stopped.id)
+    if closed and stopped is None:
+        return _answer("那次备货的计划都取消或完成了，已经收掉，没有要接着做的。")
     if stopped is not None:
         run.resume(stopped.id, actor_email)
         return _answer("好的，从没做完的地方接着做，做完在这里告诉你。")
@@ -107,25 +111,34 @@ def _continue(actor_email: str) -> dict[str, object]:
 
 
 def _rebuild_asked(actor_email: str, engine: run.Engine) -> dict[str, object]:
-    submission = _latest(actor_email, "stopped")
+    submission = _latest(actor_email, "stopped") or _latest(actor_email, "waiting_click")
     if submission is None:
         return dict(_IGNORED)
-    candidates = [item for item in run.approvals_of(submission.id)
-                  if item.status in _NOT_LAUNCHED and item.snapshot]
-    if not candidates:
-        return dict(_IGNORED)
-    for approval in candidates:
-        plans = run._plans_of(run.items_of(approval))
-        if any(plan.status != "confirmed" for plan in plans):
-            return _answer(f"{run.main_no(approval)} 里有计划已经取消或完成，不能重新出图。")
+    found = False
+    for approval in run.approvals_of(submission.id):
+        if approval.status not in run.NOT_LAUNCHED:
+            continue
+        items = run.items_of(approval)
+        plans = run._plans_of(items)
+        open_count = sum(plan.status == "confirmed" for plan in plans)
+        number = run.main_no(approval) or "这张审批"
+        if open_count and open_count < len(plans):
+            return _answer(
+                f"{number} 里有 {len(plans) - open_count} 条已经取消或完成。"
+                f"要按剩下的 {open_count} 条重做，请看下面这份确认。", "rebuild", approval.id)
+        if not open_count or not approval.snapshot:
+            continue
+        found = True
         try:
-            engine._verify(approval, run.items_of(approval))
+            engine._verify(approval, items)
         except InventoryApiError as error:
             if error.status != 409:
                 raise
-            return _answer(f"{run.main_no(approval)} 的数和图对不上了。要重新出图，请看下面这份确认。",
-                           "rebuild", approval.id)
-    return _answer("图和现在的数一致，不用重新出图。回复“继续”接着做。")
+            return _answer(f"{number} 的数和图对不上了。要重新出图，请看下面这份确认。", "rebuild", approval.id)
+    if not found:
+        return dict(_IGNORED)
+    how = "回复“继续”接着做" if submission.status == "stopped" else "在备货表点“备货流程发起”就行"
+    return _answer(f"图和现在的数一致，不用重新出图。{how}。")
 
 
 def _target(step: str, approval_id: int, actor_email: str) -> tuple[ReplenishmentApproval, list]:
@@ -154,6 +167,13 @@ def followup_preview(step: str, approval_id: int, actor_email: str, *, engine: r
         hint = "回复“已经发起了”接着做" if approval.status == "uncertain" else "不能重新出图"
         raise InventoryApiError(f"{number} 这一行已经有审批单了，{hint}", code="conflict", status=409)
     plans = run._plans_of(items)
+    dropped = 0
+    if step == "rebuild":  # 取消或完成了的不再提交
+        dropped = len(plans)
+        plans = [plan for plan in plans if plan.status == "confirmed"]
+        dropped -= len(plans)
+        if not plans:
+            raise InventoryApiError("里面没有还在途的计划了", code="conflict", status=409)
     size = f"{len(plans)} 个货品，{sum(plan.planned_quantity for plan in plans)} 件"
     buyers = list(dict.fromkeys(name for plan in plans for name in names(plan.buyer)))
     group = (f"发群消息：1 条，由「{APPROVED_ROBOT_NAME}」发到「{APPROVED_GROUP_NAME}」，"
@@ -167,6 +187,7 @@ def followup_preview(step: str, approval_id: int, actor_email: str, *, engine: r
                  "注意：请先确认钉钉“审批 → 我发起的”里没有这张单。", *rows, group]
     else:
         lines = [f"影响：按现在的数量重新出图、重新走一遍{number}（{size}）。审批和群消息发出后系统收不回。",
+                 *([f"注意：已经取消或完成的 {dropped} 条不再提交。"] if dropped else []),
                  *rows, group]
     return {"lines": lines}
 
