@@ -518,6 +518,32 @@ class ComparisonInsightsTests(TestCase):
         self.assertIsNone(metric["value"])
         self.assertEqual((metric["status"], metric["reasonCode"]), ("invalid", "unsafe_integer"))
 
+    def test_promotion_scope_aggregates_current_shop_days_without_three_window_sku_explosion(self):
+        from netshop import promotion_insights as A
+        for day in ("2026-09-01", "2026-09-02", "2026-08-30", "2026-08-31", "2025-09-01", "2025-09-02"):
+            self.fact(shop="JD1", day=day, platform="京东", dimension="spu", product="SPU-1")
+            for idx in range(12):
+                self.fact(shop="JD1", day=day, platform="京东", dimension="sku", product=f"SKU-{idx:02d}")
+            add_day(self, shop="JD1", day=day, platform="京东", rows=[{"id": "SKU-00", "values": {"spendCents": 200, "netTransactionAmountCents": 1000, "impressions": 100, "clicks": 10, "netOrders": 1}}])
+            self.fact(shop="TM1", day=day, platform="天猫", dimension="spu", product="TM-SPU-0")
+            for idx in range(1, 12):
+                self.fact(shop="TM1", day=day, platform="天猫", dimension="spu", product=f"TM-SPU-{idx:02d}")
+            add_day(self, shop="TM1", day=day, platform="天猫", rows=[{"id": "TM-SPU-0", "values": {"spendCents": 300, "netTransactionAmountCents": 1500, "impressions": 200, "clicks": 20, "netOrders": 2}}])
+        # 12 SKUs * 6 days across current/previous/yearAgo = 72 per-object product groups (> 20),
+        # whereas comparison only needs current-window shop-day totals (2 shop-days + 2 promo rows = 4 <= 20).
+        with patch.object(A, "MAX_GROUPS", 20):
+            result = self.read(
+                platform=["京东", "天猫"],
+                startDate="2026-09-01",
+                endDate="2026-09-02",
+                comparisonScope=self.scope(mode="platform", metricSource="platform"),
+            )
+        rows = {r["platform"]: r for r in result["sections"]["scale"]["items"]}
+        self.assertEqual(rows["京东"]["current"]["spend"]["value"], 400)
+        self.assertEqual(rows["天猫"]["current"]["spend"]["value"], 600)
+        self.assertEqual(rows["京东"]["current"]["spendRate"]["status"], "available")
+        self.assertEqual(rows["天猫"]["current"]["spendRate"]["status"], "available")
+
     def test_representative_60000_facts_50_shops_30_day_two_periods(self):
         dates = [(date(2026, month, 1)+timedelta(days=i)).isoformat() for month in (8, 9) for i in range(30)]
         for shop in range(50):

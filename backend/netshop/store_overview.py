@@ -32,6 +32,26 @@ KEYS = ("payment", "visitors", "customers", "spend", "promotionPayment", "spendR
 PRODUCT = {"payment": ("transaction_amount_cents", ("transactionAmountCents", "成交金额")), "visitors": ("visitors", ("visitors", "商品访客数")), "customers": ("transaction_customers", ("transactionCustomers", "成交客户数"))}
 PROMOTION = {"spend": ("spend_cents", ("spendCents", "花费")), "promotionPayment": ("net_transaction_amount_cents", ("netTransactionAmountCents", "总订单金额"))}
 SOURCES = {"京东": ("jd_sku_daily", "sku_daily", "jd_promotion", "ad"), "天猫": ("tmall_product_daily", "spu_daily", "tmall_promotion", "promotion_daily")}
+# JD Business Intelligence offline SKU/SPU daily workbooks leave additive
+# count/amount cells blank (<c/> -> raw_json[header] is JSON null, omitted from
+# metrics_json, typed integer column projected as 0) when a product has 0 events
+# on that day. Ratio/mean columns and absent headers (such as refundAmountCents)
+# are intentionally excluded.
+JD_DAILY_EMPTY_ZERO_RAW_HEADERS = frozenset({
+    "商品浏览量",
+    "商品访客数",
+    "搜索曝光次数",
+    "搜索点击次数",
+    "加购客户数",
+    "加购商品件数",
+    "下单客户数",
+    "下单商品件数",
+    "下单金额",
+    "成交单量",
+    "成交金额",
+    "成交商品件数",
+    "成交客户数",
+})
 
 
 def days(start, end):
@@ -120,20 +140,30 @@ class NumericMetricPresent(Func):
         result = super().resolve_expression(query, allow_joins, reuse, summarize, for_save)
         source = result.source_expressions[0]
         result._cache_bit = None
-        if (BITS.get(self.names) and isinstance(source, Col) and source.target.model is NetshopRow
-                and source.target.name == "metrics_json"):
-            # Register real source expressions *before* aggregate/subquery
-            # projection and alias relabeling. SQL-only Col creation is unsafe.
-            result._cache_bit = BITS[self.names]
-            result.source_expressions = [source, *[
-                Col(source.alias, NetshopRow._meta.get_field(name))
-                for name in self.CACHE_COLUMNS
-            ]]
+        result._jd_empty_headers = ()
+        if isinstance(source, Col) and source.target.model is NetshopRow and source.target.name == "metrics_json":
+            if BITS.get(self.names):
+                # Register real source expressions *before* aggregate/subquery
+                # projection and alias relabeling. SQL-only Col creation is unsafe.
+                result._cache_bit = BITS[self.names]
+                result.source_expressions = [source, *[
+                    Col(source.alias, NetshopRow._meta.get_field(name))
+                    for name in self.CACHE_COLUMNS
+                ]]
+            else:
+                jd_headers = tuple(name for name in self.names if name in JD_DAILY_EMPTY_ZERO_RAW_HEADERS)
+                if jd_headers:
+                    result._jd_empty_headers = jd_headers
+                    result.source_expressions = [source, *[
+                        Col(source.alias, NetshopRow._meta.get_field(name))
+                        for name in self.JD_EMPTY_ZERO_COLUMNS
+                    ]]
         return result
 
     CACHE_COLUMNS = ("source", "dataset", "numeric_presence_rule", "numeric_presence_mask",
                      "numeric_presence_null_mask", "numeric_presence_row_hash", "source_row_hash",
                      "numeric_presence_batch_id", "last_import_batch_id")
+    JD_EMPTY_ZERO_COLUMNS = ("source", "dataset", "raw_json")
 
     def as_postgresql(self, compiler, connection, **extra):
         column, params = compiler.compile(self.source_expressions[0])
@@ -142,6 +172,24 @@ class NumericMetricPresent(Func):
         expr = "COALESCE(" + ",".join(f"{column} -> %s" for _ in self.names) + ")"
         original = f"jsonb_typeof({expr}) = 'number'"
         values = [v for name in self.names for v in [*params, name]]
+        jd_headers = getattr(self, "_jd_empty_headers", ())
+        if jd_headers and len(self.source_expressions) == len(self.JD_EMPTY_ZERO_COLUMNS) + 1:
+            columns = dict(zip(self.JD_EMPTY_ZERO_COLUMNS, self.source_expressions[1:]))
+            aux_params = []
+            def jd_col(name):
+                sql, bound = compiler.compile(columns[name])
+                aux_params.extend(bound)
+                return sql
+            source_sql, dataset_sql, raw_sql = jd_col("source"), jd_col("dataset"), jd_col("raw_json")
+            if aux_params:
+                raise ValueError("jd empty-zero columns must be parameter-free")
+            raw_null = " OR ".join(f"jsonb_typeof({raw_sql} -> %s) = 'null'" for _ in jd_headers)
+            return (
+                f"COALESCE({original}, CASE WHEN {source_sql} COLLATE \"C\" = %s "
+                f"AND {dataset_sql} COLLATE \"C\" IN (%s, %s) AND ({raw_null}) "
+                f"THEN TRUE ELSE NULL::boolean END)",
+                [*values, "jd_sku_daily", "sku_daily", "spu_daily", *jd_headers],
+            )
         bit = getattr(self, "_cache_bit", None)
         # Expressions, other models/sources and unknown ordered aliases retain
         # the original JSON predicate. A cache hit preserves TRUE/FALSE/NULL.
@@ -180,7 +228,37 @@ class NumericMetricPresent(Func):
             path = "$." + json.dumps(name, ensure_ascii=False)
             clauses.append(f"JSON_TYPE({column}, %s) IN ('integer','real')")
             values.extend([*params, path])
-        return "(" + " OR ".join(clauses) + ")", values
+        base_sql = "(" + " OR ".join(clauses) + ")"
+        jd_headers = getattr(self, "_jd_empty_headers", ())
+        if not jd_headers or len(self.source_expressions) != len(self.JD_EMPTY_ZERO_COLUMNS) + 1:
+            return base_sql, values
+        columns = dict(zip(self.JD_EMPTY_ZERO_COLUMNS, self.source_expressions[1:]))
+        aux_params = []
+        def col(name):
+            sql, bound = compiler.compile(columns[name])
+            aux_params.extend(bound)
+            return sql
+        source_sql, dataset_sql, raw_sql = col("source"), col("dataset"), col("raw_json")
+        if aux_params:
+            raise ValueError("jd empty-zero columns must be parameter-free")
+        absent_clauses, absent_values = [], []
+        for name in self.names:
+            path = "$." + json.dumps(name, ensure_ascii=False)
+            absent_clauses.append(f"JSON_TYPE({column}, %s) IS NULL")
+            absent_values.extend([*params, path])
+        raw_clauses, raw_values = [], []
+        for name in jd_headers:
+            path = "$." + json.dumps(name, ensure_ascii=False)
+            raw_clauses.append(f"JSON_TYPE({raw_sql}, %s) = 'null'")
+            raw_values.append(path)
+        fallback_sql = (
+            "(" + " AND ".join(absent_clauses)
+            + f" AND {source_sql} = %s AND {dataset_sql} IN (%s, %s)"
+            + " AND (" + " OR ".join(raw_clauses) + "))"
+        )
+        return f"({base_sql} OR {fallback_sql})", [
+            *values, *absent_values, "jd_sku_daily", "sku_daily", "spu_daily", *raw_values,
+        ]
 
 
 def aggregate(queryset, fields):
