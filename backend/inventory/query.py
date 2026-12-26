@@ -567,8 +567,10 @@ def _uncached_overview_items(principal: Principal, options: dict[str, object]) -
         for row in ErpProductMaster.objects.filter(product_code__in=product_codes)
     }
     from .guangdong import overview_risks
-    from .plan_supply import closed_supply, confirmed_supply
-    guangdong = overview_risks(principal, sorted({row.product_code for row in stock_rows if row.warehouse == "广东仓"}))
+    from .plan_supply import closed_supply, confirmed_supply, unseen_arrivals
+    gd_codes = sorted({row.product_code for row in stock_rows if row.warehouse == "广东仓"})
+    guangdong = overview_risks(principal, gd_codes)
+    unseen_by_code = unseen_arrivals(gd_codes, include_today=False, latest_stock_batch=latest)
     # 草稿和本批次刚完成的按订货数扣；已确认的只扣还算在途的部分。
     plans = defaultdict(lambda: {"quantity": 0, "draft": False, "overdue": 0, "estimated": False})
     confirmed_plans, counted = [], set()
@@ -670,6 +672,11 @@ def _uncached_overview_items(principal: Principal, options: dict[str, object]) -
         if hold:
             suggested = None
             reason = f"{reason}；{hold_note}"
+        unseen = (
+            unseen_by_code.get(row.product_code)
+            if row.warehouse == "广东仓" and suggested is not None and suggested > 0
+            else None
+        )
         master = erp.get(row.product_code)
         supplier = row.supplier.strip() or (master.supplier.strip() if master and master.supplier.strip() else "未映射供应商")
         supplier_source = "jikexyun_inventory" if row.supplier.strip() else "erp_fallback" if master and master.supplier.strip() else "missing"
@@ -719,6 +726,7 @@ def _uncached_overview_items(principal: Principal, options: dict[str, object]) -
                 "suggestedQuantity": suggested,
                 "suggestionHold": hold,
                 "suggestionNote": hold_note,
+                "unseenArrival": unseen,
                 "status": status,
                 "statusLabel": label,
                 "reason": reason,
@@ -887,7 +895,16 @@ def _mapping_samples(
             else None
         )
         suggested_values = [int(item["suggestedQuantity"]) for item in included if item["suggestedQuantity"] is not None]
+        suggested_total = None if suppressed or not suggested_values else sum(suggested_values)
+        unseen_sample = (
+            next((item["unseenArrival"] for item in included if item.get("unseenArrival")), None)
+            if suggested_total is not None and suggested_total > 0
+            else None
+        )
         alert_item = min(included or ordered, key=lambda item: HEALTH_STATUSES.index(str(item["status"])))
+        alert_reason = _with_supply_note(str(alert_item["reason"]), included or ordered)
+        if unseen_sample:
+            alert_reason = f"{alert_reason}；{unseen_sample['fullNote']}"
         samples.append(
             {
                 "key": product_code,
@@ -906,6 +923,7 @@ def _mapping_samples(
                         "coverageDays": item["coverageDays"],
                         "suggestedQuantity": item["suggestedQuantity"],
                         "inDraftPlan": item["inDraftPlan"],
+                        **({"unseenArrival": item["unseenArrival"]} if item.get("unseenArrival") else {}),
                     }
                     for item in included
                 ],
@@ -914,11 +932,12 @@ def _mapping_samples(
                 "totalInTransitQuantity": total_in_transit,
                 "totalSalesQuantity": product_sales,
                 "totalTurnoverDays": total_turnover,
-                "suggestedQuantity": None if suppressed or not suggested_values else sum(suggested_values),
+                "suggestedQuantity": suggested_total,
                 "manualReviewCount": 0 if suppressed else sum(item.get("suggestionHold") == "manual_review" for item in included),
+                **({"unseenArrival": unseen_sample} if unseen_sample else {}),
                 "alertStatus": alert_item["status"],
                 "alertLabel": alert_item["statusLabel"],
-                "alertReason": _with_supply_note(str(alert_item["reason"]), included or ordered),
+                "alertReason": alert_reason,
                 "unmatchedWarehouseCount": sum(item["sales30d"] is None for item in ordered),
             }
         )

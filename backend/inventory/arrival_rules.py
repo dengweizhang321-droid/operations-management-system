@@ -17,6 +17,8 @@ MATCH_FROM = 20  # 未到数达到这个件数才允许“几乎相等”
 MATCH_PERCENT = 2
 REBOUND_DAYS = 7  # 这些天内有过对不上的减少、数量又接近时，增加的部分可能不是到货
 REBOUND_PERCENT = 20
+PENDING_STOCKIN_WAIT_DAYS = 3  # 填了到货数但还没入库时，最多继续算在途几天
+UNSEEN_REMINDER_DAYS = 7       # 到货日之后几天内提醒“可能没入库”
 
 
 @dataclass(frozen=True)
@@ -201,6 +203,32 @@ def match_tolerance(outstanding: int) -> int:
     return 0 if outstanding < MATCH_FROM else max(1, outstanding * MATCH_PERCENT // 100)
 
 
+def _wait_until(override: Override | None) -> date | None:
+    if override is None or override.through_date is None:
+        return None
+    return override.through_date + timedelta(days=PENDING_STOCKIN_WAIT_DAYS)
+
+
+def _in_pending_window(plan: Plan, segment: Segment) -> bool:
+    """已完成、已取消的计划，如果填过到货数且没过 T+3 等待期，晚入库的货只抵它的人工数，不给别人。"""
+    wait_until = _wait_until(plan.override)
+    return (
+        plan.status != "confirmed"
+        and wait_until is not None
+        and segment.start <= wait_until
+    )
+
+
+def _manual_basis(plan: Plan, segment: Segment) -> str:
+    if (
+        plan.override is not None
+        and plan.override.through_date is not None
+        and segment.start > plan.override.through_date
+    ):
+        return "manual_offset"
+    return "manual"
+
+
 def _still_open(plan: Plan, segment: Segment) -> bool:
     """已完成、已取消的计划只参与结束时算过的那些段（段初不晚于截止日）。"""
     return plan.status == "confirmed" or (
@@ -210,23 +238,29 @@ def _still_open(plan: Plan, segment: Segment) -> bool:
 def _capacity(plan: Plan, segment: Segment, manual: int, estimated: int) -> tuple[int, int]:
     """这条计划在这一段最多还能拿几件：（算进人工数的，算系统分的）。
 
-    已完成、已取消的计划在结束时算过的那些段里照原样参与，这样别的计划分到的一件不变；
-    之后认到的货不再给它。
+    人工填数后 T 到 T+3 以内的段先补满人工数，多出来的才算新到的（跨段或晚入库都不会加两遍）。
+    已完成、已取消的计划在结束时算过的那些段里照原样参与；超过截止日但仍在 T+3 等待期内的，
+    只抵人工数、不再拿系统分的新到货。
     """
     if not _still_open(plan, segment):
-        return 0, 0
+        if not _in_pending_window(plan, segment):
+            return 0, 0
+        fixed = int(plan.override.received or 0) if plan.override is not None else 0
+        room = min(plan.planned, plan.closed_received) - manual - estimated
+        return max(0, min(room, fixed - manual)), 0
     outstanding = plan.planned - manual - estimated
     override = plan.override
     if override is None:
         return 0, max(0, outstanding)
     fixed = int(override.received or 0)
     through = override.through_date or date.max
-    if segment.start > through:
+    wait_until = _wait_until(override) or date.max
+    if segment.start > wait_until:
         return 0, max(0, min(outstanding, plan.planned - fixed - estimated))
     confirmed = max(0, min(outstanding, fixed - manual))
     if segment.end - timedelta(days=1) <= through:
         return confirmed, 0
-    # 这一段跨过了人工数算到的那天：先补满人工数，剩下的仍是新到的货。
+    # 这一段跨过了人工数算到的那天，或在等待期 T+1..T+3 内：先补满人工数，剩下的仍是新到的货。
     return confirmed, max(0, min(outstanding - confirmed, plan.planned - fixed - estimated))
 
 
@@ -296,7 +330,8 @@ def _allocate_once(
             left -= quantity
             if counted:
                 manual[plan.id] += counted
-                allocations.append(Allocation(plan.id, index, "manual", counted, "manual", False))
+                basis = entry.basis if entry.source == "manual" and entry.basis else _manual_basis(plan, segment)
+                allocations.append(Allocation(plan.id, index, "manual", counted, basis, False))
             if quantity > counted:
                 estimated[plan.id] += quantity - counted
                 doubts = entry.doubts if entry.source == "estimated" else ""
@@ -316,7 +351,9 @@ def _allocate_once(
         key=lambda plan: (plan.status == "confirmed", plan.order_date, plan.created_at, plan.id))
     for plan in short_of:
         for index in changed_segments:
-            if not started(plan, segments[index]) or not _still_open(plan, segments[index]):
+            if not started(plan, segments[index]) or (
+                not _still_open(plan, segments[index]) and not _in_pending_window(plan, segments[index])
+            ):
                 continue
             quantity = min(
                 lost[plan.id], left_by_segment[index], int(plan.override.received or 0) - manual[plan.id],
@@ -328,7 +365,7 @@ def _allocate_once(
             lost[plan.id] -= quantity
             left_by_segment[index] -= quantity
             manual[plan.id] += quantity
-            allocations.append(Allocation(plan.id, index, "manual", quantity, "manual", False))
+            allocations.append(Allocation(plan.id, index, "manual", quantity, _manual_basis(plan, segments[index]), False))
 
     for index in order:
         segment = segments[index]
@@ -379,7 +416,7 @@ def _allocate_once(
             counted = min(quantity, confirmed)
             if counted:
                 manual[plan.id] += counted
-                allocations.append(Allocation(plan.id, index, "manual", counted, "manual", False))
+                allocations.append(Allocation(plan.id, index, "manual", counted, _manual_basis(plan, segment), False))
             if quantity > counted:
                 # 跨过人工日期的那一段里多出来的，分不清是哪天到的，标推算。
                 crosses = plan.override is not None and segment.start <= (plan.override.through_date or date.max)
@@ -394,7 +431,7 @@ def _allocate_once(
             if plan.id in closed_first:
                 give(plan, confirmed, extra, "order")
             elif confirmed and plan.id in first_in_line:
-                give(plan, confirmed, 0, "manual")
+                give(plan, confirmed, 0, _manual_basis(plan, segment))
                 if extra:
                     rest.append((plan, 0, extra))
             else:

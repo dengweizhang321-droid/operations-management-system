@@ -16,8 +16,15 @@ from datetime import date, timedelta
 
 from django.db.models import Sum
 
-from . import arrivals, plan_evidence
-from .models import PlanArrivalAllocation, PlanArrivalOverride, ReplenishmentPlanItem
+from . import arrival_rules as rules, arrivals, plan_evidence
+from .models import (
+    InventoryArrivalSegment,
+    InventoryArrivalState,
+    InventoryStockLine,
+    PlanArrivalAllocation,
+    PlanArrivalOverride,
+    ReplenishmentPlanItem,
+)
 from .selfop_restock_gates import DEFAULT_REPLENISHMENT_CYCLE_DAYS
 
 
@@ -81,7 +88,8 @@ def confirmed_supply(plans: list[ReplenishmentPlanItem], as_of: date) -> list[Pl
             open_quantity = planned if received is None else max(0, planned - received)
             expired = today > grace[plan.id]
             through = (value["override"] or {}).get("throughDate")
-            if day and received is not None and through and date.fromisoformat(through) >= day:
+            wait_days = timedelta(days=rules.PENDING_STOCKIN_WAIT_DAYS)
+            if day and received is not None and through and date.fromisoformat(through) + wait_days >= day:
                 pending = max(0, received - allocated.get(plan.id, 0))
         else:
             open_quantity = planned
@@ -98,25 +106,211 @@ def confirmed_supply(plans: list[ReplenishmentPlanItem], as_of: date) -> list[Pl
 
 
 def closed_supply(product_codes: list[str] | None = None) -> list[PlanSupply]:
-    """已完成、已取消的计划里，结束前刚填、当前库存还没有的到货。下一份库存进来就没有了。"""
+    """已完成、已取消的计划里，结束前填的、库存还没对上的到货（最多等 3 天）。原记录不改。"""
     day = stock_day()
     if day is None:
         return []
+    cutoff = day - timedelta(days=rules.PENDING_STOCKIN_WAIT_DAYS)
     records = {row["plan_id"]: row for row in PlanArrivalOverride.objects.filter(
-        active=True, kind="close", manual_through_date__gte=day,
+        active=True, kind="close", manual_through_date__gte=cutoff,
     ).values("plan_id", "received_quantity", "recognized_quantity")}
     plans = ReplenishmentPlanItem.objects.filter(id__in=list(records), status__in=["completed", "cancelled"])
     if product_codes is not None:
         plans = plans.filter(product_code__in=product_codes)
+    plan_list = list(plans)
+    allocated = _allocated([plan.id for plan in plan_list]) if plan_list else {}
     result = []
-    for plan in plans:
+    for plan in plan_list:
         record = records[plan.id]
         received = int(record["received_quantity"] or 0)
-        pending = received - int(record["recognized_quantity"] or 0)
+        pending = received - allocated.get(plan.id, 0)
         if pending > 0:
             result.append(PlanSupply(
                 plan.id, plan.warehouse, plan.product_code, int(plan.planned_quantity),
                 pending, 0, received, False, pending))
+    return result
+
+
+def _format_unseen(
+    dates: list[date], unseen_qty: int, manual_qty: int, multiple: bool,
+    status: str, available: int | None,
+) -> dict[str, object]:
+    """后端统一拼好小字、有建议数全文、无建议数全文和 9 点消息行。"""
+    date_text = "、".join(day.strftime("%m-%d") for day in dates)
+    partial = unseen_qty < manual_qty
+    if partial:
+        prefix = f"{date_text} 填的到货里，有 {unseen_qty} 件"
+        brief = f"{date_text} 填的到货里有 {unseen_qty} 件"
+    elif multiple:
+        prefix = f"{date_text} 共填了到货 {unseen_qty} 件，"
+        brief = f"{date_text} 共填了 {unseen_qty} 件"
+    else:
+        prefix = f"{date_text} 填了到货 {unseen_qty} 件，"
+        brief = f"{date_text} 填了 {unseen_qty} 件"
+    if status == "waiting":
+        short_note = f"{unseen_qty} 件等入库"
+        full_note = f"{prefix}还没入库，仍算在途"
+        plain_note = full_note
+        group_tail = "还没入库，仍算在途"
+    else:
+        short_note = f"{unseen_qty} 件可能没入库"
+        tail = f"过了 {rules.PENDING_STOCKIN_WAIT_DAYS} 天库存仍没加上，已不算在途"
+        full_note = f"{prefix}{tail}，建议可能偏多，下单前先核对"
+        plain_note = f"{prefix}{tail}，先核对再补货"
+        group_tail = "先核对再补货"
+    avail_text = "待核算" if available is None else str(available)
+    return {
+        "quantity": unseen_qty,
+        "manualQuantity": manual_qty,
+        "partial": partial,
+        "status": status,
+        "dates": [day.isoformat() for day in dates],
+        "shortNote": short_note,
+        "fullNote": full_note,
+        "plainNote": plain_note,
+        "groupNote": f"{brief}，可用还是 {avail_text}，{group_tail}",
+    }
+
+
+def unseen_arrivals(
+    product_codes: list[str], *, include_today: bool = False, latest_stock_batch=None,
+) -> dict[str, dict[str, object]]:
+    """人工填了到货数、当前库存还没对上的货品（只看广东仓，最多回溯 7 天）。
+
+    只读 0025 已授权给驾驶舱只读账号的 5 张表及原有库存/计划表，不新增迁移，也不读 unbackedQuantity。
+    include_today=False（总览/弹窗/AI 草稿）：当天填的不提醒，只看 T < stock_date <= T+7。
+    include_today=True（广东仓监控 T7 和 9 点独立段）：当天填的也算，看 T <= T+7 >= stock_date。
+    """
+    codes = sorted({str(code).strip() for code in product_codes if str(code).strip()})
+    if not codes:
+        return {}
+    if latest_stock_batch is None:
+        from .query import _latest_batch
+        latest_stock_batch = _latest_batch("stock")
+    if latest_stock_batch is None:
+        return {}
+    day = latest_stock_batch.snapshot_date
+    oldest = day - timedelta(days=rules.UNSEEN_REMINDER_DAYS)
+
+    gd_plans = [
+        plan for plan in ReplenishmentPlanItem.objects.filter(
+            product_code__in=codes, status__in=["confirmed", "completed", "cancelled"],
+        ).only("id", "product_code", "warehouse", "status")
+        if arrivals.is_tracked(plan.warehouse)
+    ]
+    if not gd_plans:
+        return {}
+    plan_by_id = {plan.id: plan for plan in gd_plans}
+    overrides = list(PlanArrivalOverride.objects.filter(
+        plan_id__in=list(plan_by_id), active=True, kind__in=["set", "close"],
+    ).only("id", "plan_id", "kind", "received_quantity", "through_date", "manual_quantity", "manual_through_date"))
+
+    candidates: dict[str, list[tuple[date, str, int, int, str]]] = defaultdict(list)
+    for override in overrides:
+        plan = plan_by_id[override.plan_id]
+        if plan.status == "confirmed" and override.kind == "set":
+            manual_qty = override.received_quantity
+            through = override.through_date
+        elif plan.status in {"completed", "cancelled"} and override.kind == "close":
+            manual_qty = override.manual_quantity
+            through = override.manual_through_date
+        else:
+            continue
+        if manual_qty is None or through is None or int(manual_qty) <= 0:
+            continue
+        if through < oldest:
+            continue
+        if not include_today and through >= day:
+            continue
+        candidates[plan.product_code].append((through, plan.id, int(manual_qty), override.id, override.kind))
+    if not candidates:
+        return {}
+
+    affected = sorted(candidates)
+    states = {
+        state.product_code: state
+        for state in InventoryArrivalState.objects.filter(warehouse=arrivals.WAREHOUSE, product_code__in=affected)
+    }
+    allocs_by_code: dict[str, list[tuple[str, str, str, int]]] = defaultdict(list)
+    for code, plan_id, source, source_key, qty in PlanArrivalAllocation.objects.filter(
+        product_code__in=affected,
+    ).values_list("product_code", "plan_id", "source", "source_key", "quantity"):
+        allocs_by_code[code].append((plan_id, source, source_key, int(qty)))
+
+    segs_by_code: dict[str, list[tuple[date, int, int, int, str]]] = defaultdict(list)
+    for code, seg_end, opening_qty, closing_qty, recv_qty, seg_status in InventoryArrivalSegment.objects.filter(
+        warehouse=arrivals.WAREHOUSE, product_code__in=affected,
+    ).order_by("segment_end").values_list(
+        "product_code", "segment_end", "opening_quantity", "closing_quantity", "received_quantity", "status",
+    ):
+        segs_by_code[code].append((seg_end, int(opening_qty), int(closing_qty), int(recv_qty), seg_status))
+
+    latest_on_hand: dict[str, int] = defaultdict(int)
+    latest_available: dict[str, int] = {}
+    for code, on_hand, avail in InventoryStockLine.objects.filter(
+        batch_id=latest_stock_batch.id, warehouse=arrivals.WAREHOUSE, product_code__in=affected,
+    ).values_list("product_code", "on_hand_quantity", "available_quantity"):
+        latest_on_hand[code] += int(on_hand)
+        latest_available[code] = latest_available.get(code, 0) + int(avail)
+
+    result: dict[str, dict[str, object]] = {}
+    for code in affected:
+        state = states.get(code)
+        state_override_ids = set(state.override_ids or []) if state is not None else set()
+        allocs = allocs_by_code.get(code, [])
+        manual_by_plan: dict[str, int] = defaultdict(int)
+        manual_by_seg: dict[str, int] = defaultdict(int)
+        for plan_id, source, source_key, qty in allocs:
+            if source == "manual":
+                manual_by_plan[plan_id] += qty
+                manual_by_seg[source_key] += qty
+
+        all_segs = segs_by_code.get(code, [])
+        ok_segs = [(seg_end, closing, recv) for seg_end, _opening, closing, recv, seg_status in all_segs if seg_status == "ok"]
+        seg_pool = {seg_end: max(0, recv - manual_by_seg.get(seg_end.isoformat(), 0)) for seg_end, _closing, recv in ok_segs}
+        if ok_segs:
+            tail_pool = max(0, latest_on_hand.get(code, 0) - ok_segs[-1][1])
+        elif all_segs:
+            # 全部段都在等销售数据时，用最早段的期初库存作为净增基线，避免误挂提醒。
+            tail_pool = max(0, latest_on_hand.get(code, 0) - all_segs[0][1])
+        else:
+            tail_pool = 0
+
+        remaining: list[tuple[date, int, int]] = []
+        for through, plan_id, manual_qty, override_id, kind in sorted(candidates[code]):
+            outdated = kind == "set" and (state is None or override_id not in state_override_ids)
+            matched = 0 if outdated else manual_by_plan.get(plan_id, 0)
+            rem = manual_qty - matched
+            if rem <= 0:
+                continue
+            for seg_end, _closing, _recv in ok_segs:
+                if rem <= 0:
+                    break
+                if seg_end - timedelta(days=1) > through:
+                    available_pool = seg_pool[seg_end]
+                    if available_pool > 0:
+                        take = min(rem, available_pool)
+                        rem -= take
+                        seg_pool[seg_end] -= take
+            if rem > 0 and tail_pool > 0:
+                take = min(rem, tail_pool)
+                rem -= take
+                tail_pool -= take
+            if rem > 0:
+                remaining.append((through, manual_qty, rem))
+
+        if not remaining:
+            continue
+        unseen_qty = sum(item[2] for item in remaining)
+        total_manual_qty = sum(item[1] for item in remaining)
+        if unseen_qty <= rules.match_tolerance(total_manual_qty):
+            continue
+        dates = sorted({item[0] for item in remaining})
+        wait_days = timedelta(days=rules.PENDING_STOCKIN_WAIT_DAYS)
+        status = "overdue" if any(d + wait_days < day for d in dates) else "waiting"
+        result[code] = _format_unseen(
+            dates, unseen_qty, total_manual_qty, len(remaining) > 1, status, latest_available.get(code),
+        )
     return result
 
 

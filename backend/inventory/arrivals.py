@@ -44,7 +44,7 @@ from .write_requests import lock_active_authority
 logger = logging.getLogger(__name__)
 
 WAREHOUSE = "广东仓"
-RULE_VERSION = "v1"
+RULE_VERSION = "v2"
 DEFAULT_LIMIT = 20
 MAX_LIMIT = 25
 SALES_SPAN_DAYS = 366
@@ -284,8 +284,16 @@ def _load_context(principal: Principal, codes: list[str], extra_dates: tuple[dat
 def _range_start(
     plans: list[rules.Plan], usable: list[rules.Usable], anchor_dates: tuple[date, ...]
 ) -> date | None:
-    """从已确认计划最早的起点开始；已结束计划算过的段落在范围内时，把范围提前到它的起点。"""
-    dates = [plan.order_date for plan in plans if plan.status == "confirmed"] + list(anchor_dates)
+    """从已确认计划最早的起点开始；已结束计划算过的段落在范围内时，把范围提前到它的起点。
+    只剩已完成/已取消计划、且填过到货数还在 7 天提醒期内的货品也要继续算，才能看到晚入库的货。
+    """
+    anchor = usable[-1].day if usable else None
+    recent_closed = [
+        plan.order_date for plan in plans
+        if plan.status != "confirmed" and plan.override is not None and plan.override.through_date is not None
+        and (anchor is None or plan.override.through_date + timedelta(days=rules.UNSEEN_REMINDER_DAYS) >= anchor)
+    ]
+    dates = [plan.order_date for plan in plans if plan.status == "confirmed"] + recent_closed + list(anchor_dates)
     starts = [start for start in (rules.plan_start(usable, day) for day in dates) if start]
     if not starts:
         return None
@@ -518,8 +526,26 @@ def _mark_failed(code: str, error_code: str) -> None:
             _bump(code)
 
 
+def _recent_closed_manual_codes() -> set[str]:
+    """只剩已完成/已取消计划、但人工到货日后 7 天内的货品，继续重算以发现晚入库的货。"""
+    from .plan_supply import stock_day
+
+    today = shanghai_today()
+    latest = stock_day()
+    anchor = min(today, latest) if latest is not None else today
+    cutoff = anchor - timedelta(days=rules.UNSEEN_REMINDER_DAYS)
+    ids = PlanArrivalOverride.objects.filter(
+        active=True, kind="close", manual_quantity__isnull=False, manual_through_date__gte=cutoff,
+    ).values("plan_id")
+    return set(
+        participant_queryset().filter(id__in=ids).exclude(status="confirmed").values_list("product_code", flat=True)
+    )
+
+
 def target_codes() -> list[str]:
-    return sorted(set(plan_queryset("confirmed").values_list("product_code", flat=True)))
+    codes = set(plan_queryset("confirmed").values_list("product_code", flat=True))
+    codes.update(_recent_closed_manual_codes())
+    return sorted(codes)
 
 
 def _needs_calculation(codes: list[str]) -> list[str]:

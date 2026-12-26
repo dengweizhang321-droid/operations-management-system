@@ -154,7 +154,10 @@ class NotYetInStockTests(SupplyFixtures):
         self.assertEqual(self.supply("A"), (6, 0))
 
     def test_the_day_before_the_snapshot_is_in_it(self):
+        # 14.3：T 到 T+3（相对库存快照日 -1）仍算在途；过了 T+3（如 -5）才从在途去掉。
         self.confirm(10, -2)
+        self.assertEqual(self.supply("A"), (6, 0))
+        self.confirm(10, -5)
         self.assertEqual(self.supply("A"), (0, 0))
 
     def test_a_second_import_on_the_same_day_does_not_take_it_off_early(self):

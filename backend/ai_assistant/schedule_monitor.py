@@ -34,6 +34,8 @@ NO_ALERTS_LATE_UNREAD = "广东仓库存监控：今天没有库存预警；晚�
 LATE_TRUNCATED = "还有 {} 条没列出，见备货计划页"
 # 预警快占满时也要给晚到留下段头和“还有几条没列出”：晚到按固定日子提，当天丢了不会补。
 LATE_HEAD_ROOM = 60
+UNSEEN_MAX_ITEMS = 5
+UNSEEN_TRUNCATED = "还有 {} 个，见广东仓监控页"
 NOT_LISTED = "还有 {} 个没列出（{}），见广东仓监控页"
 # 和 ALERT_LABELS 同序：少列的是哪一类要让人看得出来。
 NOT_LISTED_NAMES = ("无库存", "紧急", "补货")
@@ -47,6 +49,7 @@ SOURCE_DIGEST_FIELDS = (
     "replenishmentQuantity", "replenishmentPlanStatus", "latestReplenishmentOrderDate",
     "replenishmentRemainingQuantity", "replenishmentRemainingReason",
     "statusTag", "statusTagCode", "replenished",
+    "unseenArrivalQuantity", "unseenArrivalStatus", "unseenArrivalPlainNote", "unseenArrivalGroupNote",
 )
 ITEM_FIELDS = (
     "productCode", "productName", "specification", "warehouse", "risk", "riskSource",
@@ -179,9 +182,27 @@ def collect(principal, run_id, business_date, guard, *, verify=False):
         invalid(reason="alert_items_exceeded")
     # Only unreplenished alert items and render-safe fields enter the stored
     # fact pack and model context.
-    projected_alerts = [{key: row.get(key) for key in ITEM_FIELDS} for row in alert_rows]
-    for index, row in enumerate(projected_alerts):
-        row["evidenceId"] = "gd-" + str(index + 1)
+    projected_alerts = []
+    for index, row in enumerate(alert_rows):
+        projected = {key: row.get(key) for key in ITEM_FIELDS}
+        projected["evidenceId"] = "gd-" + str(index + 1)
+        if row.get("unseenArrivalPlainNote"):
+            projected["unseenArrivalPlainNote"] = str(row["unseenArrivalPlainNote"])
+        projected_alerts.append(projected)
+    alert_codes = {row["productCode"] for row in alert_rows}
+    unseen_rows = sorted(
+        (row for row in items if (row.get("unseenArrivalQuantity") or 0) > 0 and row["productCode"] not in alert_codes),
+        key=lambda row: row["productCode"],
+    )
+    unseen_items = [
+        {
+            "productCode": row["productCode"],
+            "productName": row["productName"],
+            "availableQuantity": row.get("availableQuantity"),
+            "groupNote": str(row.get("unseenArrivalGroupNote") or ""),
+        }
+        for row in unseen_rows
+    ]
     alert_counts = {
         risk: sum(row["risk"] == risk for row in projected_alerts)
         for risk in ALERT_LABELS
@@ -197,6 +218,7 @@ def collect(principal, run_id, business_date, guard, *, verify=False):
         "distribution": distribution,
         "pagination": pagination,
         "items": projected_alerts,
+        **({"unseenArrivals": unseen_items} if unseen_items else {}),
     }
     facts = {
         "businessDate": business_date,
@@ -363,12 +385,20 @@ def render(facts, reply, keep_free=0):
                 return list(ALERT_LABELS).index(rows[row_id]["risk"])
             if kind == "table":
                 lines.append((" | ".join(FIELD_LABELS[field] for field in columns), len(seen), None))
-                lines.extend((" | ".join(cell(rows[row_id], field) for field in columns), len(seen), rank(row_id)) for row_id in ids)
+                lines.extend((
+                    " | ".join(cell(rows[row_id], field) for field in columns)
+                    + (f"   {rows[row_id]['unseenArrivalPlainNote']}" if rows[row_id].get("unseenArrivalPlainNote") else ""),
+                    len(seen), rank(row_id),
+                ) for row_id in ids)
             else:
                 if block["layout"] not in ("single_line", "multi_line"):
                     invalid("schedule_analysis_invalid")
                 separator = "；" if block["layout"] == "single_line" else "\n"
-                lines.extend((separator.join(FIELD_LABELS[field] + "：" + cell(rows[row_id], field) for field in columns), len(seen), rank(row_id)) for row_id in ids)
+                lines.extend((
+                    separator.join(FIELD_LABELS[field] + "：" + cell(rows[row_id], field) for field in columns)
+                    + (f"   {rows[row_id]['unseenArrivalPlainNote']}" if rows[row_id].get("unseenArrivalPlainNote") else ""),
+                    len(seen), rank(row_id),
+                ) for row_id in ids)
             seen.update(ids)
         else:
             invalid("schedule_analysis_invalid")
@@ -433,9 +463,49 @@ def render_late(late, limit):
     return short if len(short) <= limit else ""
 
 
+def unseen_arrivals(facts):
+    items = (facts.get("data") or {}).get("unseenArrivals")
+    return items if isinstance(items, list) else []
+
+
+def render_unseen(facts, limit):
+    """已填到货、库存可能还没加上这一段（没算进缺货）。最多列 5 个，超长时先缩这段。"""
+    items = unseen_arrivals(facts)
+    if not items or limit <= 0:
+        return ""
+    header = f"已填到货、库存可能还没加上：{len(items)} 个（没算进上面的缺货）"
+    lines = [
+        dingtalk.plain_reply(f"{number}. {item['productCode']} {item['productName']}：{item['groupNote']}")
+        for number, item in enumerate(items[:UNSEEN_MAX_ITEMS], 1)
+    ]
+    for shown in range(len(lines), 0, -1):
+        parts = [header, *lines[:shown]]
+        if shown < len(items):
+            parts.append(UNSEEN_TRUNCATED.format(len(items) - shown))
+        section = "\n".join(parts)
+        if len(section) <= limit:
+            return section
+    short = header + "\n" + UNSEEN_TRUNCATED.format(len(items))
+    return short if len(short) <= limit else ""
+
+
 def with_late(content, late):
     """把晚到这一段接在预警后面。late 为 None 表示没读到。"""
     if late is None:
         return content + "\n" + LATE_READ_FAILED
     section = render_late(late, MAX_CONTENT_LENGTH - len(content) - 1)
     return content + "\n" + section if section else content
+
+
+def with_extras(content, facts, late):
+    """预警后依次接上“已填到货未加上”和“晚到计划”。长度不够时先缩前者，不挤掉缺货。"""
+    late_section = LATE_READ_FAILED if late is None else render_late(late, MAX_CONTENT_LENGTH - len(content) - 1)
+    late_cost = len(late_section) + 1 if late_section else 0
+    unseen_limit = MAX_CONTENT_LENGTH - len(content) - late_cost - 1
+    unseen_section = render_unseen(facts, unseen_limit) if unseen_limit > 0 else ""
+    parts = [content]
+    if unseen_section:
+        parts.append(unseen_section)
+    if late_section:
+        parts.append(late_section)
+    return "\n".join(parts)

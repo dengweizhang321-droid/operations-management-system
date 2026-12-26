@@ -995,8 +995,18 @@ def step(config_reader, sender, media_sender=None, *, min_dispatch_interval_seco
                     if late is None:
                         stage(run, "data", "succeeded", "schedule_late_unavailable")
                     if not schedule_monitor.alerts(facts):
-                        late_only = (schedule_monitor.NO_ALERTS_LATE_UNREAD if late is None
-                                     else schedule_monitor.render_late(late, schedule_monitor.MAX_CONTENT_LENGTH))
+                        has_unseen = bool(schedule_monitor.unseen_arrivals(facts))
+                        if has_unseen:
+                            late_part = (
+                                schedule_monitor.LATE_READ_FAILED if late is None
+                                else schedule_monitor.render_late(late, schedule_monitor.MAX_CONTENT_LENGTH // 2)
+                            )
+                            unseen_limit = schedule_monitor.MAX_CONTENT_LENGTH - (len(late_part) + 1 if late_part else 0)
+                            unseen_part = schedule_monitor.render_unseen(facts, unseen_limit)
+                            late_only = "\n".join(part for part in (unseen_part, late_part) if part)
+                        else:
+                            late_only = (schedule_monitor.NO_ALERTS_LATE_UNREAD if late is None
+                                         else schedule_monitor.render_late(late, schedule_monitor.MAX_CONTENT_LENGTH))
                     if not schedule_monitor.alerts(facts) and not late_only:
                         # Existing terminal denied state represents this explicit
                         # no-op; never claim a message was sent or call the model.
@@ -1042,7 +1052,7 @@ def step(config_reader, sender, media_sender=None, *, min_dispatch_interval_seco
                             run.save(update_fields=["model_snapshot_json"])
                     content = dingtalk.plain_reply(schedule_monitor.render(facts, answer["reply"], schedule_monitor.late_room(late)), truncate=False) if facts else dingtalk.plain_reply(answer["reply"])
                     if facts:
-                        content = schedule_monitor.with_late(content, late)
+                        content = schedule_monitor.with_extras(content, facts, late)
                     stage(run, "analysis", "succeeded")
                 attachment = None
         elif row.content_type == "screenshot":

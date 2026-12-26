@@ -593,14 +593,45 @@ def risk_fields(*, available, sales30, lead, buffer, snapshot):
     return {"risk": risk, "riskLabel": RISK_LABELS[risk], "riskReasons": reasons, "turnoverDays": turnover, "latestOrderDate": order_date}
 
 
+def apply_unseen_arrival_followup(item, unseen, *, available, sales30, snapshot, stale, has_override):
+    """T7：填了到货但库存还没对上的货品，加回 N 后用同一套风险规则重算。
+    原来标“跟进”或人工设过风险的不改；加上还是缺的照常报缺货并带提醒。
+    """
+    if not unseen:
+        return False
+    item["unseenArrivalQuantity"] = unseen["quantity"]
+    item["unseenArrivalStatus"] = unseen["status"]
+    item["unseenArrivalShortNote"] = unseen["shortNote"]
+    item["unseenArrivalFullNote"] = unseen["fullNote"]
+    item["unseenArrivalPlainNote"] = unseen["plainNote"]
+    item["unseenArrivalGroupNote"] = unseen["groupNote"]
+    if has_override or item.get("riskSource") == "备货跟进" or item.get("risk") not in SHORTAGE_RISKS:
+        return False
+    adjusted = (available + unseen["quantity"]) if available is not None else None
+    rechecked = risk_fields(
+        available=adjusted, sales30=sales30, lead=item["leadDays"], buffer=item["bufferDays"], snapshot=snapshot,
+    )
+    new_risk = rechecked["risk"]
+    if stale and new_risk == "healthy":
+        new_risk = "unknown"
+    if new_risk in SHORTAGE_RISKS:
+        return False
+    item.update(
+        risk="healthy", riskLabel=RISK_LABELS["healthy"], riskSource="备货跟进",
+        riskReasons=["已填到货、库存可能还没加上；等待广东仓实物库存增加后重新检测"],
+    )
+    return True
+
+
 def _uncached_project_items(principal, watched):
     codes = [row.product_code for row in watched]
     latest, stock = _stock(codes)
     age_latest, ages = _ages(codes)
     plans = _latest_plans(codes)
-    from .plan_supply import released_follow_ids  # plan_supply 依赖的到货核销又依赖本模块
+    from .plan_supply import released_follow_ids, unseen_arrivals  # plan_supply 依赖的到货核销又依赖本模块
 
     released = released_follow_ids(list(plans.values()))
+    unseen_by_code = unseen_arrivals(codes, include_today=True, latest_stock_batch=latest)
     identities = _identity(codes, stock)
     sales = {"rows": [], "asOfDate": None, "dataStartDate": None, "truncated": False}
     if codes:
@@ -712,6 +743,17 @@ def _uncached_project_items(principal, watched):
                 risk="healthy", riskLabel=RISK_LABELS["healthy"], riskSource="备货跟进",
                 riskReasons=["已增加备货数量，已关注并下单备货；等待广东仓实物库存首次增加后重新检测库存健康状态"],
             )
+        t7_followup = apply_unseen_arrival_followup(
+            item,
+            unseen_by_code.get(code),
+            available=available,
+            sales30=s30,
+            snapshot=latest.snapshot_date if latest else None,
+            stale=stale,
+            has_override=bool(watched_row.risk_override),
+        )
+        if t7_followup:
+            item["replenishmentReleased"] = False
         item["riskReason"] = "；".join(item["riskReasons"])
         items.append(item)
     return items, latest, age_latest, sales, stale
