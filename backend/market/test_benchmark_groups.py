@@ -5,6 +5,7 @@ from datetime import date, timedelta
 from decimal import Decimal
 import io
 import json
+import re
 from unittest.mock import MagicMock, patch
 from xml.etree import ElementTree
 import zipfile
@@ -485,6 +486,31 @@ class WeeklySentinelTests(TestCase):
         for word in ("掉出榜单", "新上榜", "新冒出来", "没比的"):
             self.assertNotIn(word, result["digest"])
 
+    def test_a_product_listed_in_two_categories_at_once_still_drops_out(self):
+        other = "别的类目"
+        _two_weeks("KEEP", (30, 100_000), (30, 100_000))
+        # DUAL 两期都在别的类目上榜，本期从本类目掉出去；NEW 和组外的 OUT 反过来刚进本类目。
+        _two_weeks("DUAL", (5, 900_000), None)
+        for sku in ("NEW", "OUT"):
+            _two_weeks(sku, None, (5, 900_000))
+        for sku in ("DUAL", "NEW", "OUT"):
+            _two_weeks(sku, (5, 900_000), (5, 900_000), category=other)
+        # SWITCH 上期中途换过去：没有哪一天两个类目同时在榜，还是换类目。
+        for offset in range(14):
+            _board("SWITCH", offset, 5, 900_000, category=CATEGORY if offset >= 9 else other)
+        _group(competitors=("KEEP", "DUAL", "NEW", "SWITCH"))
+        group = _run()["groups"][0]
+        self.assertEqual({c["skuCode"]: c["kind"] for c in group["changes"]}, {"DUAL": "dropped", "NEW": "entered"})
+        self.assertEqual([item["skuCode"] for item in group["newcomers"]], ["OUT"])
+        self.assertEqual([item["skuCode"] for item in group["categoryMoved"]], ["SWITCH"])
+
+    def test_own_products_of_paused_groups_are_reported(self):
+        _two_weeks("OWN", (30, 100_000), (30, 100_000))
+        _group(own=("OWN",))
+        _group(own=("P1", "P2"), competitors=("R",), name="停了的组", sentinel_enabled=False)
+        result = _run()
+        self.assertEqual((result["groupsScanned"], result["pausedOwnSkus"]), (1, ["P1", "P2"]))
+
     def test_every_member_price_says_where_it_came_from(self):
         # 没确认的 AI 识别价可能是定金：数值保留，来源必须跟着走。
         cases = {
@@ -573,6 +599,27 @@ class WeeklySentinelTests(TestCase):
         self.assertLessEqual(result["digestBytes"], benchmarks.MAX_DIGEST_BYTES)
         self.assertRegex(result["digest"], r"还有 \d+ 条，看市场分析页。")
         self.assertIn("销额约 +51%", result["digest"])
+
+    def test_a_digest_too_long_even_without_changes_still_ends_properly(self):
+        # 钉钉超过 3000 字会截掉结尾，所以这里必须自己放得下。
+        _two_weeks("OWN", (30, 100_000), (30, 100_000))
+        _two_weeks("UP", (80, 100_000), (20, 140_000))
+        for g in range(120):
+            _group(competitors=("UP",), name=f"组{g}")
+        digest = _run()["digest"]
+        self.assertLessEqual(len(digest), 2800)
+        self.assertTrue(digest.endswith("价格没比：榜单不带价格。"), digest[-80:])
+        hidden = int(re.search(r"还有 (\d+) 条，看市场分析页。", digest).group(1))
+        self.assertEqual(hidden + digest.count("\n· "), 240)  # 每组一条变化、一条自己的商品。
+
+        MarketBenchmarkGroup.objects.all().delete()
+        for g in range(150):
+            _group(category=f"没有榜单的类目{g}", name=f"组{g}")
+        digest = _run()["digest"]
+        self.assertLessEqual(len(digest), 2800)
+        self.assertTrue(digest.endswith("点“运行哨兵预览”查看。"), digest[-80:])
+        hidden = int(re.search(r"还有 (\d+) 条，看市场分析页。", digest).group(1))
+        self.assertEqual(hidden + digest.count("\n· "), 150)
 
     def test_candidates_list_regulars_first_and_answer_for_asked_skus(self):
         _two_weeks("OFTEN", (20, 100_000), (18, 100_000), brand="甲")

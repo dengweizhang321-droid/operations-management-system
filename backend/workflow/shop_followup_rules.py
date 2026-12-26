@@ -468,7 +468,7 @@ def _rival_group(facts: dict) -> tuple[dict | None, str]:
     if payload is None:
         return None, "市场榜单没读到"
     groups = payload.get("groups") or []
-    if not groups:
+    if not groups and not payload.get("pausedOwnSkus"):
         return None, ""
     netshop = facts.get("netshop")
     if netshop is None:
@@ -482,8 +482,12 @@ def _rival_group(facts: dict) -> tuple[dict | None, str]:
 def _competitor_cause(facts: dict) -> dict:
     group, problem = _rival_group(facts)
     if group is None:
-        return (_cause("competitor", "竞品", "missing", note=problem) if problem
-                else _cause("competitor", "竞品", "unavailable", note="还没给这家店选竞品，查不了"))
+        if problem:
+            return _cause("competitor", "竞品", "missing", note=problem)
+        paused = set((facts.get("competitors") or {}).get("pausedOwnSkus") or [])
+        sold = {sku["skuId"] for sku in (facts.get("netshop") or {}).get("skus") or []}
+        return _cause("competitor", "竞品", "unavailable", note="对标组已暂停，没比"
+                      if facts.get("platform") != TMALL and paused & sold else "还没给这家店选竞品，查不了")
     if group["state"] != "done":
         return _cause("competitor", "竞品", "missing", note=f"这周没比，{group['note']}")
     rivals = [item for item in group["changes"] if item["role"] != "own"]
