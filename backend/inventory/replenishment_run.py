@@ -155,8 +155,9 @@ def examine(payloads: list[dict], *, confirmer_user_id: str = "", source_key: st
         "contentSha256": digest,
         "totalQuantity": sum(int(row["plannedQuantity"]) for row in rows),
         "rows": [
-            {key: row[key] for key in (
-                "productCode", "productName", "supplier", "warehouse", "buyer", "operatorName", "plannedQuantity")}
+            {key: row.get(key) for key in (
+                "productCode", "productName", "supplier", "warehouse", "buyer", "operatorName", "plannedQuantity",
+                "department", "planType", "orderDate", "requiresInspection", "notes")}
             for row in rows
         ],
         "approvals": [
@@ -167,6 +168,7 @@ def examine(payloads: list[dict], *, confirmer_user_id: str = "", source_key: st
                 "quantity": sum(int(row["plannedQuantity"]) for row in group.rows),
                 "mode": "system" if group.operator in system_operators else "click",
                 "mainProductCode": group.rows[0]["productCode"],
+                "productCodes": [row["productCode"] for row in group.rows],
             }
             for group in groups
         ],
@@ -596,11 +598,13 @@ class Engine:
         try:
             rows = self.table.read_rows(plans)
         except RowChanged as error:
-            raise InventoryApiError(f"备货表{stopped}。{error}", code="conflict", status=409) from error
+            raise InventoryApiError(
+                f"备货表{stopped}。{error}。回复“重新出图”按现在的数量重做", code="conflict", status=409) from error
         before, after = _comparable(approval.snapshot["rows"]), _comparable(rows)
         changed = [before[key]["no"] for key in before if before[key] != after.get(key)]
         if changed:
-            raise InventoryApiError(f"{'、'.join(changed)} {stopped}", code="conflict", status=409)
+            raise InventoryApiError(
+                f"{'、'.join(changed)} {stopped}。回复“重新出图”按现在的数量重做", code="conflict", status=409)
         names_ = self._page_names(approval)
         if names_ and not self.table.attached(items[0].record_id, names_):
             raise InventoryApiError(f"{number} 的附图不在了，没有发起审批", code="conflict", status=409)

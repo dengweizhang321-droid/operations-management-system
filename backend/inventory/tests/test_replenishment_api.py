@@ -134,6 +134,27 @@ class SubmitApiTests(RunCase):
         ReplenishmentPlanItem.objects.update(status="cancelled")
         self.assertEqual(self.preview(rows).json()["problems"], [])
 
+    def test_status_and_replies_go_through_the_same_door(self):
+        rows = [self.row("P1"), self.row("P2")]
+        preview = self.preview(rows).json()
+        self.assertEqual(
+            [(row["planType"], row["orderDate"], row["department"], row["notes"]) for row in preview["rows"]],
+            [("日常备货", "2026-12-26", "志高项目组", "")] * 2)
+        self.assertEqual(preview["approvals"][0]["productCodes"], ["P1", "P2"])
+        self.submit(rows, preview["contentSha256"])
+        self.assertIn("正在做", self.post({"action": "status", "sourceKey": "draft-1"}).json()["text"])
+        waiting = self.drive(ReplenishmentSubmission.objects.get())
+        with patch.object(run, "Engine", return_value=self.engine()):
+            self.assertIn("备货流程发起", self.post({"action": "reply", "word": "continue"}).json()["text"])
+            self.assertFalse(self.post({"action": "reply", "word": "declared"}).json()["handled"])
+            approval = self.approvals(waiting)[0]
+            for action in ("followup", "followupRun"):
+                response = self.post({"action": action, "step": "relaunch", "approvalId": approval.id})
+                self.assertEqual(response.status_code, 409, response.content)
+        for bad in ({"action": "reply", "word": "再来"}, {"action": "status"},
+                    {"action": "followup", "step": "relaunch", "approvalId": "1"}):
+            self.assertEqual(self.post(bad).status_code, 400, bad)
+
     def test_requests_with_extra_or_missing_parts_are_rejected(self):
         for payload in ({"action": "preview", "rows": []}, {"action": "submit", "rows": [self.row()]},
                         {"action": "preview", "rows": [self.row()], "acknowledgeStale": False,

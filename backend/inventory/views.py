@@ -15,7 +15,7 @@ from django.views.decorators.http import require_GET, require_POST, require_http
 
 from sales.auth import Principal, PrincipalEnvelopeError, verify_principal
 
-from . import bulk_hold, replenishment_run
+from . import bulk_hold, replenishment_reply, replenishment_run
 from .consumers import execute_consumer_query, validate_consumer_request
 from .dingtalk_sync import sync_replenishment_plan
 from .dingtalk_group_message import preview_group_message, send_group_message
@@ -714,6 +714,17 @@ def replenishment_submissions(request: HttpRequest) -> JsonResponse:
                 and isinstance(body["submissionId"], str) and type(body["seq"]) is int):
             replenishment_run.acknowledge(body["submissionId"], body["seq"])
             return _json({"ok": True}, revision=revision_value())
+        actor = principal.email.strip().lower()
+        action = body.get("action")
+        if action == "status" and set(body) == {"action", "sourceKey"} and isinstance(body["sourceKey"], str):
+            return _json(replenishment_reply.status_text(body["sourceKey"]), revision=revision_value())
+        if action == "reply" and set(body) == {"action", "word"} and body["word"] in replenishment_reply.WORDS:
+            return _json(replenishment_reply.reply(body["word"], actor), revision=revision_value())
+        if (action in {"followup", "followupRun"} and set(body) == {"action", "step", "approvalId"}
+                and body["step"] in replenishment_reply.STEPS and type(body["approvalId"]) is int):
+            call = (replenishment_reply.followup_preview if action == "followup"
+                    else replenishment_reply.followup_run)
+            return _json(call(body["step"], body["approvalId"], actor), revision=revision_value())
         raise InventoryApiError("备货提交操作无效")
     except Exception as error:
         return _error(error, "备货提交处理失败")
