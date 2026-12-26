@@ -410,6 +410,19 @@ class BrowserGroupParallelSchedulingTests(TestCase):
         self.assertIsNotNone(second)
         self.assertEqual(second["logicalRunId"], first["logicalRunId"])
 
+    def test_second_heartbeat_loss_lets_other_tasks_go_first(self):
+        # A task that hangs every time is the oldest one, so without a delay it
+        # would be claimed again before every other task of its group.
+        rules = {"rules": [MARKET_RULE]}
+        claimed = []
+        for hour, minute in ((10, 30), (10, 46), (11, 2), (12, 3)):
+            with _rules_file(rules), _frozen_beijing_time(_beijing(2026, 12, 4, hour, minute)):
+                claimed.append(autoimport.tick_and_claim("helper-5791"))
+        first, once, twice, later = claimed
+        self.assertEqual(once["logicalRunId"], first["logicalRunId"])  # The first loss is taken up at once.
+        self.assertIsNone(twice)  # The second waits for the rule's retry interval (60 minutes).
+        self.assertEqual(later["logicalRunId"], first["logicalRunId"])
+
     def test_claimed_task_carries_its_rules_browser_group(self):
         with _rules_file({"rules": [MARKET_RULE]}), _frozen_beijing_time(_beijing(2026, 12, 4, 10, 30)):
             claimed = autoimport.tick_and_claim("helper-5791")

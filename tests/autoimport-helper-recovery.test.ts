@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
+import { execFileSync, spawn } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 
-import { alertRetryMs, createHelperRecovery, projectChildProcesses, restartWindowMs, stuckAlertAfterMs,
+import { alertRetryMs, createHelperRecovery, endThisProcess, projectChildProcesses, restartWindowMs, stuckAlertAfterMs,
   type HelperRecoveryDependencies } from "../tools/autoimport/helper-recovery";
 import type { NeedsHumanTask } from "../tools/autoimport/needs-human-alert";
 import { hasOpenTmallLoginRequest } from "../tools/autoimport/tmall-login-assist";
@@ -24,7 +25,7 @@ async function fixture(t: TestContext, overrides: Partial<HelperRecoveryDependen
     draining: () => state.drain, pendingClaims: () => state.pending, signInWindowOpen: async () => state.window,
     listProcesses: async () => { events.push(`list:${await readFile(stateFile, "utf8").then(() => "recorded", () => "unrecorded")}`); return []; },
     kill: () => { throw new Error("nothing to kill"); }, isAlive: () => false, sleep: async () => undefined,
-    exit: code => { events.push(`exit:${code}`); }, alert: async task => { alerts.push(task); return state.sent; },
+    exit: () => { events.push("exit"); }, alert: async task => { alerts.push(task); return state.sent; },
     ...overrides,
   });
   const tick = async (times = 1) => {
@@ -44,7 +45,7 @@ test("two ticks in a row, then the restart is recorded before children are ended
   await f.tick(); // The streak starts again after a release.
   assert.deepEqual(f.events, []);
   await f.tick();
-  assert.deepEqual(f.events, ["list:recorded", "exit:1"]);
+  assert.deepEqual(f.events, ["list:recorded", "exit"]);
   assert.equal(f.recovery.holdsClaims(), true);
   await f.tick(3);
   assert.equal(f.events.length, 2);
@@ -91,7 +92,7 @@ test("each unfinished thing delays the restart while claiming is held back", asy
     blockers[index]![1]();
   }
   await f.tick();
-  assert.equal(f.events.at(-1), "exit:1");
+  assert.equal(f.events.at(-1), "exit");
 });
 
 test("open and requested sign-in windows of looked-after stores count, finished ones do not", async t => {
@@ -111,10 +112,10 @@ test("at most three restarts in six hours; then one alert and no more holding", 
   const at = (hoursAgo: number) => new Date(f.state.at - hoursAgo * 3_600_000).toISOString();
   await writeFile(f.stateFile, JSON.stringify({ version: 1, restarts: [at(5), at(2), at(1)] }));
   await f.tick(4);
-  assert.deepEqual([f.events, f.alerts.length, f.recovery.holdsClaims()], [[], 1, false]);
+  assert.deepEqual([f.events, f.alerts.length, f.recovery.holdsClaims()], [["list:recorded"], 1, false]); // Only leftover children are ended.
   f.state.at += 2 * 3_600_000; // The oldest restart has left the window.
   await f.tick();
-  assert.equal(f.events.at(-1), "exit:1");
+  assert.equal(f.events.at(-1), "exit");
   assert.equal(f.alerts.length, 1);
   const { restarts } = JSON.parse(await readFile(f.stateFile, "utf8"));
   assert.equal(restarts.length, 3);
@@ -135,7 +136,7 @@ test("after thirty minutes without a chance to restart: one alert, claiming resu
   assert.equal(f.alerts[0]!.planDate, "2026-12-26");
   f.state.window = false;
   await f.tick();
-  assert.equal(f.events.at(-1), "exit:1");
+  assert.equal(f.events.at(-1), "exit");
 });
 
 test("a failed alert is retried every ten minutes with the same identity, six times at most, and stops once sent", async t => {
@@ -163,7 +164,7 @@ test("a state file that cannot be written or read means no restart", async t => 
   const corrupt = await fixture(t);
   await writeFile(corrupt.stateFile, "{");
   await corrupt.tick(4);
-  assert.deepEqual([corrupt.events, corrupt.alerts.length, corrupt.recovery.holdsClaims()], [[], 1, false]);
+  assert.deepEqual([corrupt.events, corrupt.alerts.length, corrupt.recovery.holdsClaims()], [["list:recorded"], 1, false]);
 });
 
 test("leftover children get SIGTERM, then SIGKILL if they stay", async t => {
@@ -180,7 +181,7 @@ test("leftover children get SIGTERM, then SIGKILL if they stay", async t => {
   root.value = f.root;
   await f.tick(2);
   assert.deepEqual(signals, ["900001:SIGTERM", "900002:SIGTERM", "900002:SIGKILL"]);
-  assert.deepEqual(f.events, ["exit:1"]);
+  assert.deepEqual(f.events, ["exit"]);
 });
 
 test("only the project's own Node scripts below this process are selected", () => {
@@ -205,4 +206,32 @@ test("does nothing outside the running copy or off macOS", async t => {
     await f.tick(5);
     assert.deepEqual([f.events, f.alerts, f.recovery.holdsClaims()], [[], [], false]);
   }
+});
+
+test("the process ends even while a worker thread is stuck in a system call", async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "helper-recovery-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const pipe = path.join(root, "pipe");
+  execFileSync("mkfifo", [pipe]); // Opening it for reading blocks until somebody writes.
+  const child = spawn(process.execPath, ["-e", `
+    const { Worker } = require("node:worker_threads");
+    new Worker('const { workerData, parentPort } = require("node:worker_threads"); parentPort.postMessage(1); require("node:fs").readFileSync(workerData);', { eval: true, workerData: ${JSON.stringify(pipe)} })
+      .once("message", () => setTimeout(() => (${endThisProcess.toString()})(), 300));
+  `], { stdio: "ignore" });
+  const guard = setTimeout(() => child.kill("SIGTERM"), 15_000);
+  const signal = await new Promise(resolve => child.once("exit", (_code, name) => resolve(name)));
+  clearTimeout(guard);
+  assert.equal(signal, "SIGKILL");
+});
+
+test("at the limit, leftover children are ended once, and only while nothing runs", async t => {
+  const f = await fixture(t);
+  const recent = new Date(f.state.at - 60_000).toISOString();
+  await writeFile(f.stateFile, JSON.stringify({ version: 1, restarts: [recent, recent, recent] }));
+  f.inFlight.add("attempt");
+  await f.tick(3);
+  assert.deepEqual(f.events, []);
+  f.inFlight.clear();
+  await f.tick(3);
+  assert.deepEqual(f.events, ["list:recorded"]);
 });

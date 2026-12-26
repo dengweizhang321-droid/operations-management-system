@@ -41,18 +41,22 @@ export type HelperRecoveryDependencies = {
   kill?: (pid: number, signal: NodeJS.Signals) => void;
   isAlive?: (pid: number) => boolean;
   sleep?: (ms: number) => Promise<void>;
-  exit?: (code: number) => void;
+  exit?: () => void;
   alert?: (task: NeedsHumanTask) => Promise<boolean>;
   writeState?: (file: string, value: unknown) => Promise<void>;
 };
 
 async function listProcesses(): Promise<ProcessInfo[]> {
-  const { stdout } = await promisify(execFile)("ps", ["-axww", "-o", "pid=,ppid=,args="], { maxBuffer: 16 * 1024 * 1024 });
+  const { stdout } = await promisify(execFile)("ps", ["-axww", "-o", "pid=,ppid=,args="], { maxBuffer: 16 * 1024 * 1024, timeout: 10_000 });
   return stdout.split("\n").flatMap(line => {
     const match = /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(line);
     return match ? [{ pid: Number(match[1]), ppid: Number(match[2]), args: match[3]!.trim() }] : [];
   });
 }
+
+/** `process.exit` waits for every worker thread, and one stuck in a system call
+ * never ends: the process would stay, its port open, with nothing running in it. */
+export function endThisProcess() { process.kill(process.pid, "SIGKILL"); }
 
 /** Descendants of this process that run one of the project's own scripts with
  * Node. Chrome, caffeinate and the alert process are never among them. */
@@ -85,7 +89,7 @@ export function createHelperRecovery(deps: HelperRecoveryDependencies): HelperRe
   const isAlive = deps.isAlive ?? (pid => { try { process.kill(pid, 0); return true; } catch { return false; } });
   const sleep = deps.sleep ?? (ms => new Promise<void>(resolve => setTimeout(resolve, ms)));
 
-  let stuckTicks = 0, stuckSince: number | null = null, gaveUp = false, restarting = false, ticking = false;
+  let stuckTicks = 0, stuckSince: number | null = null, gaveUp = false, childrenEnded = false, restarting = false, ticking = false;
   let incident: NeedsHumanTask | null = null, alerted = false, alerting = false, alertAttempts = 0, nextAlertAt = 0;
 
   /** Restart times inside the window; null when the record cannot be trusted. */
@@ -114,9 +118,14 @@ export function createHelperRecovery(deps: HelperRecoveryDependencies): HelperRe
       restarting = false;
       return false;
     }
-    await endChildren().catch(() => log("helper recovery could not end child processes"));
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      endChildren().catch(() => log("helper recovery could not end child processes")),
+      new Promise<void>(resolve => { timer = setTimeout(resolve, 20_000); }), // Claiming is on hold: never wait for good.
+    ]);
+    clearTimeout(timer);
     log("restarting the helper to clear the stuck slot");
-    (deps.exit ?? (code => process.exit(code)))(1);
+    (deps.exit ?? endThisProcess)();
     return true;
   }
 
@@ -137,7 +146,7 @@ export function createHelperRecovery(deps: HelperRecoveryDependencies): HelperRe
   async function check(inFlight: { size: number }) {
     if (!deps.slots().some(slot => slot.storeKey === null && slot.status === "quarantined")) {
       // Released after all: claiming must not stay on hold for a slot that is gone.
-      stuckTicks = 0; stuckSince = null; gaveUp = false;
+      stuckTicks = 0; stuckSince = null; gaveUp = false; childrenEnded = false;
       incident = null; alerted = false; alertAttempts = 0; nextAlertAt = 0;
       return;
     }
@@ -146,11 +155,17 @@ export function createHelperRecovery(deps: HelperRecoveryDependencies): HelperRe
     const restarts = await recentRestarts();
     const allowed = restarts !== null && restarts.length < restartLimit;
     let cannotRecover = !allowed;
+    const idle = () => inFlight.size === 0 && (deps.pendingClaims ?? pendingClaims)() === 0
+      && deps.slots().every(slot => slot.status === "quarantined");
+    // A leftover child can hold the browser lock with its own process id, also across a restart by hand.
+    if (!allowed && !childrenEnded && idle()) {
+      childrenEnded = true;
+      await endChildren().catch(() => log("helper recovery could not end child processes"));
+    }
     if (allowed) {
       const windowOpen = await (deps.signInWindowOpen ?? (() => hasOpenTmallLoginRequest(deps.root, deps.signInStoreKeys)))();
       // Checked after the last await, so nothing can start between these and the hold in restart().
-      if (!windowOpen && !draining() && inFlight.size === 0 && (deps.pendingClaims ?? pendingClaims)() === 0
-        && deps.slots().every(slot => slot.status === "quarantined")) {
+      if (!windowOpen && !draining() && idle()) {
         if (await restart(restarts)) return;
         cannotRecover = true;
       }

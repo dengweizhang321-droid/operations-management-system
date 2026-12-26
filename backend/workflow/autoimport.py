@@ -727,6 +727,13 @@ def _reclaim_stale_running(now: datetime, rules_by_key: dict[str, dict[str, obje
             run.overall_status = "failed"
         else:
             run.overall_status = "pending_claim"
+            # Claiming goes by creation time: a task that hangs every time would always go first
+            # and keep its whole browser group waiting. Once may be a sleep or a restart.
+            losses = int(plan_summary.get("staleReclaims") or 0) + 1
+            plan_summary["staleReclaims"] = losses
+            rule = rules_by_key.get(plan_summary.get("ruleKey"))
+            if losses > 1 and rule:
+                plan_summary["notBeforeAt"] = (now + timedelta(minutes=rule["retry"]["intervalMinutes"])).isoformat()
         run.plan_summary = plan_summary
         run.save(update_fields=["overall_status", "plan_summary", "updated_at"])
 

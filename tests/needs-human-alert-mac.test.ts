@@ -53,7 +53,7 @@ test("the stuck-helper alert names the program and what to do", () => {
   const { message } = buildTaskQueueAlert(encode({ ...payload, ruleKey: "autoimport-helper", errorClass: "AUTOIMPORT_HELPER_SLOT_STUCK" }),
     new Date("2026-12-12T03:00:00Z"));
   assert.deepEqual(message.split("\n"), ["【运营自动化】需要人工处理", "流程：自动取数程序（京东、吉客云、入仓）", "上海时间：2026-12-12 11:00:00",
-    "原因：取数程序卡住，自动恢复没有成功，京东、吉客云和入仓任务已停下", "请你处理：让 AI 检查并重启自动取数程序（5791）", "下一步：恢复后，当天没跑的任务会自动接着跑"]);
+    "原因：取数程序卡住，暂时没能自动恢复（仍会继续尝试），京东、吉客云和入仓任务已停下", "请你处理：让 AI 检查并重启自动取数程序（5791）", "下一步：恢复后，当天没跑的任务会自动接着跑"]);
 });
 
 test("sends once as the bot to the verified owner; a replay of the same attempt is suppressed", async () => withState(async stateRoot => {

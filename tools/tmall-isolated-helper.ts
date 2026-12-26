@@ -396,7 +396,7 @@ export async function runBounded<T>(slot: Pick<SlotRecord, "key" | "ready" | "st
     let awake = 0, last = now();
     timer = setInterval(() => {
       const at = now();
-      awake += Math.min(at - last, step * 2);
+      awake += Math.max(0, Math.min(at - last, step * 2)); // The clock may also be set back.
       last = at;
       if (awake >= timeoutMs) resolve("expired");
     }, step);
