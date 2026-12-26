@@ -2775,6 +2775,9 @@ body { font-size: var(--font-size-body); line-height: var(--line-height-body); }
 .arrival-muted { margin: 6px 0 0; color: var(--color-text-muted); font-size: var(--font-size-caption); line-height: 1.6; }
 .arrival-muted:empty, .arrival-error:empty { display: none; }
 .arrival-error { margin: 6px 0 0; color: var(--red); font-size: var(--font-size-caption); }
+.arrival-edit input.arrival-date-required { border-color: #c26d15; background: #fffaf2; }
+.stock-wait { display: block; color: #955510; white-space: normal; font-size: var(--font-size-caption); line-height: 1.45; }
+.data-table td .stock-wait { max-width: 120px; }
 .arrival-log { margin: 0; padding: 0; list-style: none; display: grid; gap: 6px; }
 .arrival-log li { display: grid; grid-template-columns: 92px minmax(0, 176px) minmax(0, 1fr); gap: 8px; padding-bottom: 6px; border-bottom: 1px solid var(--line); }
 .arrival-log li > span { min-width: 0; overflow-wrap: anywhere; }

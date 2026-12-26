@@ -53,6 +53,9 @@ export type GuangdongItem = GuangdongIdentity & {
   autoRisk: GuangdongRisk; autoRiskLabel: string; autoRiskReasons: string[];
   riskOverride: GuangdongRisk | null; riskReasonOverride: string | null; riskSource: "型号设置" | "系统判定" | "备货跟进";
   statusTag?: string; statusTagCode?: GuangdongStatusTagCode; replenished?: boolean;
+  unseenArrivalQuantity?: number; unseenArrivalStatus?: "waiting" | "overdue";
+  unseenArrivalShortNote?: string; unseenArrivalFullNote?: string;
+  unseenArrivalPlainNote?: string; unseenArrivalGroupNote?: string;
 };
 export type GuangdongSelfOperated = {
   businessDate: string | null; mappingDate: string | null;

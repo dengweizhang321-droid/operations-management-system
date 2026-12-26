@@ -580,6 +580,7 @@ export default function GuangdongInventoryView({ identity, canManage, filters, o
                             <strong>{tagCode === "followup" ? "已备货跟进" : item.riskLabel}</strong>
                           </div>
                           <small className="cell-note">{item.riskSource} · {item.riskReasons.join("；") || "可售天数充足"}</small>
+                          {item.unseenArrivalPlainNote && <small className="cell-note stock-wait" style={{ maxWidth: "none" }}>{item.unseenArrivalPlainNote}</small>}
                         </td>
                         <td>
                           {canManage ? (
