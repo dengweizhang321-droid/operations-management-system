@@ -1,0 +1,13 @@
+/* Pure-platform Enterprise Purchase (B2B) Analysis scoped styles */
+.netshop-b2b.nr-root .b2b-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+  min-width: 0;
+}
+
+@media (max-width: 1024px) {
+  .netshop-b2b.nr-root .b2b-kpi-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}

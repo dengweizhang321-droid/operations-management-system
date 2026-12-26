@@ -20,11 +20,16 @@ export function NetshopNavigation({
   active,
   onChange,
   onPrepareView,
+  b2bActive = false,
+  onOpenB2b,
   onOpenCustomerService,
 }: {
   active: NetshopView;
   onChange: (view: NetshopView) => void;
   onPrepareView?: (view: NetshopView) => void;
+  /** 企业购分析独立子视图激活态（不改动 navigation-catalog.ts） */
+  b2bActive?: boolean;
+  onOpenB2b?: () => void;
   /** 打开「客服分析 › 客服管家」；未提供时按钮保持灰色。 */
   onOpenCustomerService?: () => void;
 }) {
@@ -33,13 +38,22 @@ export function NetshopNavigation({
       type="button"
       key={view}
       role="tab"
-      aria-selected={active === view}
-      className={active === view ? "active" : ""}
+      aria-selected={!b2bActive && active === view}
+      className={!b2bActive && active === view ? "active" : ""}
       onMouseEnter={() => onPrepareView?.(view)}
       onFocus={() => onPrepareView?.(view)}
       onClick={() => onChange(view)}
     >{labels[i]}</button>)}
-    <button type="button" disabled title="待接入企业购明细">企业购分析</button>
+    {onOpenB2b
+      ? <button
+          type="button"
+          role="tab"
+          aria-selected={b2bActive}
+          className={b2bActive ? "active" : ""}
+          title="京东商智企业购分析（独立子集）"
+          onClick={onOpenB2b}
+        >企业购分析</button>
+      : <button type="button" disabled title="待接入企业购明细">企业购分析</button>}
     {onOpenCustomerService
       ? <button type="button" title="打开客服分析 › 客服管家" onClick={onOpenCustomerService}>客服分析</button>
       : <button type="button" disabled title="待接入客服报表">客服分析</button>}
