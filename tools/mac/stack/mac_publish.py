@@ -41,7 +41,8 @@ from urllib.request import ProxyHandler, Request, build_opener
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import mac_verify_stack as stack_script  # noqa: E402
 import stack_layout  # noqa: E402
-from stack_process import FrontendWorker, django_owned, acquire_lock, is_port_listening, wait_until, listener_pids  # noqa: E402
+from stack_process import (FrontendWorker, django_owned, acquire_lock, is_port_listening, wait_until,  # noqa: E402
+                           listener_pids, port_released)
 
 os.umask(0o077)
 
@@ -375,10 +376,17 @@ def restart_django_and_worker(keep_worker: bool = False) -> None:
             os.kill(int(rec["pid"]), signal.SIGTERM)
         except OSError:
             pass
-    # A service still answering here would be taken as ready by start and keep running the old code.
-    if not wait_until(lambda: not any(is_port_listening(int(rec["port"])) for rec in django), DJANGO_STOP_SECONDS):
-        busy = [rec["port"] for rec in django if is_port_listening(int(rec["port"]))]
-        raise RuntimeError(f"Django 端口 {busy} 在 {DJANGO_STOP_SECONDS} 秒内未释放")
+    # Start keeps a verified listener, so one surviving here would go on running the old code while the
+    # publish reports success. Every service port is checked, not only the recorded ones.
+    waiting = {int(rec["port"]) for rec in django} | {service[1] for service in stack_script.SERVICES}
+
+    def released() -> bool:
+        waiting.difference_update([port for port in waiting if port_released(port)])
+        return not waiting
+
+    if not wait_until(released, DJANGO_STOP_SECONDS):
+        raise RuntimeError(f"Django 端口 {sorted(waiting)} 在 {DJANGO_STOP_SECONDS} 秒内未释放"
+                           "（仍有监听者，或查不出监听者）")
     start_stack()
 
 

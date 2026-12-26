@@ -760,6 +760,12 @@ class ListenerQueryTests(unittest.TestCase):
             self.assertEqual(stack_process.confirmed_listeners(8001), [])
         with lsof(0, "123\n"):
             self.assertEqual(stack_process.confirmed_listeners(8001), [123])
+        with patch.object(stack_process, "is_port_listening", return_value=False):
+            with lsof(1):
+                self.assertTrue(stack_process.port_released(8001))
+            for held in (lsof(0, "123\n"), lsof(2)):
+                with held:
+                    self.assertFalse(stack_process.port_released(8001))
         for failure in (lsof(1, err="lsof: can't read\n"), lsof(2),
                         patch.object(stack_process.subprocess, "run", side_effect=OSError("no more processes"))):
             with failure, self.assertRaisesRegex(RuntimeError, "无法查询端口 8001"):
@@ -1003,16 +1009,16 @@ class PublishTests(DjangoStackCase):
         self.pub.PIDS_PATH.write_text(json.dumps({"django": {"x": {"pid": 111, "port": 1}}, "worker": {"pid": 222}}),
                                       encoding="utf-8")
         events = []
-        answers = iter([True, True, False])
+        answers = iter([False, False, True])
         with patch.object(stack_process.FrontendWorker, "stop", side_effect=lambda pid: events.append(("worker", pid)) or []), \
                 patch.object(self.pub, "django_owned", return_value=True), \
                 patch.object(self.pub.os, "kill", side_effect=lambda pid, sig: events.append(("django", pid))), \
-                patch.object(self.pub, "is_port_listening", side_effect=lambda port: next(answers)), \
+                patch.object(self.pub, "port_released", side_effect=lambda port: next(answers)), \
                 patch.object(self.pub, "start_stack", side_effect=lambda: events.append(("start", next(answers, "free")))):
             self.pub.restart_django_and_worker()
         self.assertEqual(events, [("worker", 222), ("django", 111), ("start", "free")])
         with patch.object(self.pub, "django_owned", return_value=True), patch.object(self.pub.os, "kill"), \
-                patch.object(self.pub, "is_port_listening", return_value=True), \
+                patch.object(self.pub, "port_released", return_value=False), \
                 patch.object(self.pub, "DJANGO_STOP_SECONDS", 0), patch.object(self.pub, "start_stack") as start, \
                 self.assertRaisesRegex(RuntimeError, "未释放"):
             self.pub.restart_django_and_worker(keep_worker=True)
@@ -1189,6 +1195,52 @@ class PublishTests(DjangoStackCase):
         self.assertFalse(self.pub.PAUSE_FILE.exists())
         self.assertTrue(self.stack_lock_free())
         self.assertEqual(script.load_pids()["django"]["sales.reader"]["pid"], procs[0].pid)
+
+
+class RestartDjangoTests(DjangoStackCase):
+    """restart_django_and_worker, as used by a publish and by mac_control restart-full."""
+
+    def setUp(self):
+        super().setUp()
+        self.pub = self.tree.load("mac_publish")
+        self.pub.WORKER = stack_process.FrontendWorker(self.pub.WORKER.vite_bin, free_port())
+        self.script = self.pub.stack_script
+        self.backend = self.fake_backend(self.script.BACKEND)
+        self.services = self.fake_services(self.script.SERVICES, 2)
+        self.script.SERVICES = self.services
+        self.pub.RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+
+    def restart(self, **patches):
+        """With the Worker, the Pi worker and the start faked; returns (start_stack, stop_worker)."""
+        with patch.object(self.pub, "stop_worker") as stop_worker, \
+                patch.object(self.pub.subprocess, "run", side_effect=self.only_the_identity_checks), \
+                patch.object(self.pub, "start_stack") as start, \
+                patch.object(self.pub, "DJANGO_STOP_SECONDS", 2), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.start_stack, self.stop_worker = start, stop_worker
+            self.pub.restart_django_and_worker()
+
+    def only_the_identity_checks(self, argv, *args, **kwargs):
+        if argv[0] in ("/usr/sbin/lsof", "/bin/ps"):  # subprocess is one module for every script
+            return REAL_RUN(argv, *args, **kwargs)
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    def test_a_service_that_does_not_exit_fails_the_restart_even_if_connecting_fails(self):
+        proc = self.spawn_service(self.services[0])
+        self.script.save_pids({"django": {self.services[0][0]: self.record(self.services[0], proc.pid)}})
+        with patch.object(self.pub.os, "kill"), \
+                patch.object(self.pub, "is_port_listening", return_value=False), \
+                patch.object(stack_process, "is_port_listening", return_value=False), \
+                self.assertRaisesRegex(RuntimeError, f"{self.services[0][1]}.*未释放"):
+            self.restart()
+        self.start_stack.assert_not_called()
+
+    def test_every_old_service_is_gone_before_the_start(self):
+        procs = [self.spawn_service(s) for s in self.services]
+        self.script.save_pids({"django": {s[0]: self.record(s, p.pid) for s, p in zip(self.services, procs)}})
+        self.restart()
+        self.assertEqual([proc.wait(5) for proc in procs], [-signal.SIGTERM] * 2)
+        self.start_stack.assert_called_once()
 
 
 # ---------------------------------------------------------------- supervisor

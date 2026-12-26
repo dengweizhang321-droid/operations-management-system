@@ -47,6 +47,14 @@ def confirmed_listeners(port: int) -> list[int]:
     raise RuntimeError(f"无法查询端口 {port} 的监听进程（lsof 退出码 {res.returncode}）")
 
 
+def port_released(port: int) -> bool:
+    """True only when lsof says nobody listens and nothing answers; a failed query is not a release."""
+    try:
+        return not confirmed_listeners(port) and not is_port_listening(port)
+    except RuntimeError:
+        return False
+
+
 def command_line(pid: int) -> str:
     # Without a UTF-8 locale ps prints the Chinese part of the path as M-hM-?... and nothing matches.
     res = subprocess.run(["/bin/ps", "-ww", "-p", str(pid), "-o", "command="],
