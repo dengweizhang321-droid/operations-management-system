@@ -147,6 +147,27 @@ function routeFiles(directory: string): string[] {
 
 // Machine callbacks with their own credential: they never read a user identity.
 const OWN_CREDENTIAL = new Set(["app/mcp", "app/api/market/annotations/worker", "app/api/ai/webhooks/[channelId]", "app/api/ai/internal/edge"]);
+// Staff DingTalk login/logout lifecycle routes (5-2B): only active in staff-entry mode and handle unauthenticated login handshakes.
+const STAFF_AUTH_ROUTES = new Set(["app/api/auth/dingtalk/start", "app/api/auth/dingtalk/callback", "app/api/auth/logout"]);
+// Routes deliberately opened to store-scoped accounts in 5-3 (with strict storeKey + page gating).
+const OPENED_53_ROUTES = new Set([
+  "app/api/netshop/cs-manager",
+  "app/api/netshop/insights-context",
+  "app/api/netshop/product-insights",
+  "app/api/netshop/product-insights/detail",
+  "app/api/netshop/product-performance",
+  "app/api/netshop/products",
+  "app/api/netshop/promotion-insights",
+  "app/api/netshop/promotion-insights/detail",
+  "app/api/netshop/promotion-performance",
+  "app/api/netshop/promotion-performance/items",
+  "app/api/netshop/promotion-performance/overview",
+  "app/api/netshop/store-panorama",
+  "app/api/sales/category-analysis",
+  "app/api/sales/category-analysis/detail",
+  "app/api/sales/category-analysis/subdivisions",
+  "app/api/sales/shop-detail",
+]);
 // Routes that check the shape of a parameter or a header first: a placeholder would
 // be turned away as malformed before anyone asked who is calling.
 const PARAMETERS: Record<string, string> = { ledgerId: "a".repeat(64), format: "html", volumeIndex: "0", seq: "0" };
@@ -157,8 +178,7 @@ const OPERATIONS: Record<string, string[]> = {
   "app/api/workflow/autoimport/[action]": ["trial-state", "enqueue", "claim", "start", "heartbeat", "finish", "requeue"],
 };
 
-test("no route serves a store account or calls a backend for it", { timeout: 120_000 }, async () => {
-  account({ pages: ["store-panorama", "cs-manager"], canViewCost: true });
+test("no unopened route serves a store account, and opened 5-3 routes refuse ungranted pages", { timeout: 120_000 }, async () => {
   const files = routeFiles(path.join(root, "app")).sort();
   assert.ok(files.length > 200, `only ${files.length} routes found`);
   const problems: string[] = [];
@@ -168,6 +188,13 @@ test("no route serves a store account or calls a backend for it", { timeout: 120
     const loaded = await import(pathToFileURL(file).href) as Record<string, unknown>;
     const template = `http://localhost:3000/${route.replace(/^app\//, "")}`;
     const checksBefore = state.identityChecks;
+    // For unopened routes, grant all 5 store pages + cost so we prove default-deny regardless of granted pages.
+    // For opened 5-3 routes, grant zero pages so we prove ungranted pages are still refused with 403.
+    account(
+      OPENED_53_ROUTES.has(route)
+        ? { pages: [], canViewCost: false }
+        : { pages: ["store-panorama", "cs-manager", "product-performance", "promotion", "sales-category"], canViewCost: true },
+    );
     for (const operation of OPERATIONS[route] ?? ["x"]) {
       for (const method of ["GET", "POST", "PUT", "PATCH", "DELETE"]) {
         const handler = loaded[method] as ((request: Request, context: unknown) => Promise<Response>) | undefined;
@@ -188,12 +215,12 @@ test("no route serves a store account or calls a backend for it", { timeout: 120
         if (status === 403) refused += 1;
         if (state.outbound.length) problems.push(`${label} called ${state.outbound[0]}`);
         if (status >= 200 && status < 300) problems.push(`${label} answered`);
-        // 404/405 means the request was rejected as malformed before anything was read.
-        else if (status !== 403 && status !== 404 && status !== 405 && !OWN_CREDENTIAL.has(route)) problems.push(label);
+        // 404/405 means the request was rejected as malformed (or disabled outside staff-entry mode) before anything was read.
+        else if (status !== 403 && status !== 404 && status !== 405 && !OWN_CREDENTIAL.has(route) && !STAFF_AUTH_ROUTES.has(route)) problems.push(label);
       }
     }
     // A route that only ever answered "malformed" was never shown to check who is asking.
-    if (state.identityChecks === checksBefore && !OWN_CREDENTIAL.has(route)) problems.push(`${route} never checked the identity`);
+    if (state.identityChecks === checksBefore && !OWN_CREDENTIAL.has(route) && !STAFF_AUTH_ROUTES.has(route)) problems.push(`${route} never checked the identity`);
   }
   assert.ok(refused > 300, `only ${refused} requests reached the identity check`);
   assert.deepEqual(problems, []);
@@ -226,8 +253,26 @@ test("the internal AI entry refuses a correctly signed store identity", async ()
   await assert.rejects(signed({ ...identity, scope: store, pages: ["store-panorama"], canViewCost: false }));
 });
 
-// Opening a page is a deliberate act: add the route here together with its own store filtering.
-test("no route has opened itself to store accounts yet", () => {
+// Opening a page is a deliberate act: only the audited 5-3 files may declare `storeScoped`.
+const EXPECTED_STORE_SCOPED_FILES = [
+  "app/api/netshop/insights-context/route.ts",
+  "app/api/netshop/product-performance/route.ts",
+  "app/api/netshop/products/route.ts",
+  "app/api/netshop/promotion-insights/detail/route.ts",
+  "app/api/netshop/promotion-insights/route.ts",
+  "app/api/netshop/promotion-performance/items/route.ts",
+  "app/api/netshop/promotion-performance/overview/route.ts",
+  "app/api/netshop/promotion-performance/route.ts",
+  "app/api/sales/category-analysis/detail/route.ts",
+  "app/api/sales/category-analysis/route.ts",
+  "app/api/sales/category-analysis/subdivisions/route.ts",
+  "app/api/sales/shop-detail/route.ts",
+  "app/netshop/panorama/api.ts",
+  "app/netshop/products/api.ts",
+  "lib/netshop/jd-batch3-read.ts",
+];
+
+test("only deliberately audited 5-3 files declare storeScoped", () => {
   const sources = (directory: string): string[] => readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
     const file = path.join(directory, entry.name);
     if (entry.isDirectory()) return sources(file);
@@ -235,8 +280,9 @@ test("no route has opened itself to store accounts yet", () => {
   });
   const opened = ["app", "lib", "worker"].flatMap((directory) => sources(path.join(root, directory)))
     .filter((file) => /storeScoped\s*:/.test(readFileSync(file, "utf8")))
-    .map((file) => path.relative(root, file));
-  assert.deepEqual(opened, []);
+    .map((file) => path.relative(root, file))
+    .sort();
+  assert.deepEqual(opened, EXPECTED_STORE_SCOPED_FILES);
 });
 
 test("the store list for the settings page is read-only and for an unrestricted admin", () => {
