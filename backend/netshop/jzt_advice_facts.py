@@ -145,7 +145,8 @@ def read_facts(shop_name: str, as_of: date) -> dict:
 def view(request: HttpRequest) -> JsonResponse:
     from .views import _error, _json, _principal
     try:
-        principal = _principal(request, {"operator", "admin"})
+        # 不限范围的只读账号也能看推广建议（成本权限由 workflow 接口先判断），这里只放平台数据。
+        principal = _principal(request, {"viewer", "analyst", "operator", "admin"})
         if principal.scope is not None:
             raise NetshopApiError("推广建议仅支持未受限数据范围账号", code="access_denied", status=403)
         if set(request.GET) != {"shopName", "asOf"}:

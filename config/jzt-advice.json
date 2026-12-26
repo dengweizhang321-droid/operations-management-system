@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "pushEnabled": false,
+  "pushMode": "notice",
+  "rules": {
+    "windowDays": 30,
+    "minSpendCents": 20000,
+    "minSpendWithOrdersCents": 30000,
+    "zeroOrderCostMultiple": 3,
+    "activeSpend7dCents": 2000,
+    "addMinOrders": 5,
+    "addHeadroom": 1.2,
+    "financeMonths": 3,
+    "financeMaxAgeMonths": 3,
+    "messageTop": 3
+  },
+  "shops": [
+    { "shopName": "志高切肉机旗舰店", "financeShop": "[\"志高京东组\",\"京东-志高切肉机旗舰店（志高迈德豪）\"]" },
+    { "shopName": "志高商用设备旗舰店", "financeShop": "[\"志高京东组\",\"京东-志高商用设备旗舰店（亿用）\"]" }
+  ]
+}

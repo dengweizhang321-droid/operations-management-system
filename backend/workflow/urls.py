@@ -4,7 +4,7 @@ from django.views.decorators.http import require_GET
 
 from . import (
     automation_run_views, autoimport_views, import_chain_views, operations_views, views,
-    bi_status, pi_business, pi_business_n8n, shop_followup_views,
+    bi_status, jzt_advice_views, pi_business, pi_business_n8n, shop_followup_views,
 )
 
 
@@ -50,6 +50,8 @@ read_patterns = [
     path("operations-records/<str:record_id>", operations_views.operation_record, name="workflow-operation-record"),
     path("operations-records/<str:record_id>/activity", operations_views.operation_record_activity, name="workflow-operation-record-activity"),
     path("shop-followup", shop_followup_views.overview, name="workflow-shop-followup"),
+    path("jzt-advice", jzt_advice_views.advice, name="workflow-jzt-advice"),
+    path("jzt-advice/access", jzt_advice_views.access, name="workflow-jzt-advice-access"),
 ]
 write_patterns = [
     path("autoimport/claim", autoimport_views.claim, name="workflow-autoimport-claim"),

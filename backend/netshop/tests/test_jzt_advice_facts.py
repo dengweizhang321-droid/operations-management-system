@@ -131,11 +131,11 @@ class JztAdviceFactsTests(TestCase):
             with self.assertRaises(jzt_advice_facts.NetshopApiError):
                 jzt_advice_facts.read_facts(SHOP, AS_OF)
 
-    def test_only_unrestricted_operators_can_read_it(self):
+    def test_only_unrestricted_accounts_can_read_it(self):
         with patch.dict("os.environ", {"TERUISI_DJANGO_INTERNAL_SECRET": TEST_SECRET}):
             path = "/api/netshop/jzt-advice-facts?" + urlencode({"shopName": SHOP, "asOf": AS_OF.isoformat()})
             self.assertEqual(self.client.get(path).status_code, 401)
-            for role, scope, status in (("viewer", None, 403), ("operator", {"platforms": [], "shops": []}, 403),
+            for role, scope, status in (("viewer", None, 200), ("operator", {"warehouses": [], "channels": [], "platforms": ["京东"]}, 403),
                                         ("operator", None, 200)):
                 response = self.client.get(path, headers=signed_headers(path, role=role, scope=scope))
                 self.assertEqual(response.status_code, status, (role, scope, response.content))
