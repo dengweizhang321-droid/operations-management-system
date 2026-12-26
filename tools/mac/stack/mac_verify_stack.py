@@ -24,6 +24,7 @@ from urllib.parse import quote
 from urllib.request import ProxyHandler, Request, build_opener
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import listen_audit  # noqa: E402
 import stack_layout  # noqa: E402
 from stack_process import (FrontendWorker, command_line, confirmed_listeners, django_owned,  # noqa: E402
                            is_port_listening, port_released, verified_django)
@@ -1010,6 +1011,12 @@ def status_stack() -> None:
         print("AI runtime:", json.dumps(rt.status(rt.Lima()), ensure_ascii=False))
     except Exception as exc:
         print(f"AI runtime: unavailable ({type(exc).__name__})")
+    try:
+        audit_report = listen_audit.audit_system_listeners()
+        for line in audit_report.format_lines():
+            print(line)
+    except Exception as exc:
+        print(f"Listen audit: unavailable ({type(exc).__name__})")
 
 
 def stop_ai_worker_only() -> None:

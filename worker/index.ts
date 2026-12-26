@@ -8,6 +8,7 @@ import { runDjangoMarketImageCacheBatch } from "../lib/market/django-image-cache
 import { runScheduledCustomerServiceAnalysis } from "../lib/customer-service/auto-analysis-scheduled";
 import { enforceDynamicCachePolicy } from "./cache-policy";
 import { evaluateSameOriginWriteGate } from "./same-origin-write-gate";
+import { evaluateProxyHeaderGuard } from "./proxy-header-guard";
 import { bootWarmupSkipFor, isBootWarmupRequest, type BootWarmupSkip } from "./boot-warmup";
 import { warmHomeCaches } from "./home-cache-warmup";
 
@@ -16,6 +17,7 @@ interface Env {
   [key: string]: unknown;
   SALES_IMPORT_FILES?: R2Bucket;
   TERUISI_LOCAL_DIRECT_ACCESS?: string;
+  TERUISI_PROXY_HEADER_GUARD?: string;
   TERUISI_RUNTIME_ENV?: string;
   IMAGES: {
     info(stream: ReadableStream): Promise<{ width?: number; height?: number }>;
@@ -147,6 +149,11 @@ const worker = {
     // must never be reachable through a LAN address, hostile Host, or DNS rebinding.
     if (localDirectAccessRequested(env) && !allowsLoopbackDevelopmentRequest(request, env)) {
       return new Response(null, { status: 404, headers: { "cache-control": "no-store" } });
+    }
+
+    if (localDirectAccessRequested(env)) {
+      const proxyHeaderRejection = evaluateProxyHeaderGuard(request, env.TERUISI_PROXY_HEADER_GUARD);
+      if (proxyHeaderRejection) return proxyHeaderRejection;
     }
 
     if (url.pathname === localLivenessPath) {
