@@ -214,7 +214,7 @@ def examine(
     repeats = [text for text, _rejected in found]
     if repeats and not allow_repeat:
         # 驳回或撤销的另有出路（重新提交），不引人去“再备一次”。
-        hint = [] if all(rejected for _text, rejected in found) else ["确实要再备一次，请在指令里直接写：再备一次"]
+        hint = [] if all(rejected for _text, rejected in found) else ["确实要再备一次，请回复：再备一次"]
         problems = [*repeats, *hint]
     groups = group_rows(rows) if rows else []
     system_operators = (
@@ -1116,23 +1116,37 @@ def resubmit_header(replaces: dict, engine: Engine) -> str:
     sent_at = replaces.get("groupAt")
     old = ReplenishmentApproval.objects.filter(id=replaces["approvalId"]).first()
     number = main_no(old) if old else ""
-    listed = {  # 原来那条消息里有哪几张：发过群的都发起过
-        main_no(item) for item in ReplenishmentApproval.objects.filter(
-            submission_id=replaces["submissionId"], launched_at__isnull=False)} - {number, ""}
+    listed = [  # 原来那条消息里的另外几张：发过群的都发起过
+        item for item in ReplenishmentApproval.objects.filter(
+            submission_id=replaces["submissionId"], launched_at__isnull=False).order_by("sequence", "id")
+        if main_no(item) not in {number, ""}
+    ]
     if not listed:
         return "重新提交，以这条为准" + (f"，代替 {sent_at} 的消息" if sent_at else "")
-    standing = [item for item in approvals_of(replaces["submissionId"])
-                if main_no(item) in listed and _alive(item)
-                and item.approval_status not in engine.table.config.rejected]
-    if standing:
-        records = {items_of(item)[0].record_id: item for item in standing}
-        states = engine.table.approval_states(list(records))
-        standing = [item for record_id, item in records.items()
-                    if states[record_id][0] not in engine.table.config.rejected]
+    latest = [(item, _latest_of(item)) for item in listed]  # 后来又重报过的，看最新那张
+    records = {approval.id: items_of(approval)[0].record_id for _item, approval in latest
+               if approval.status == "launched" and _alive(approval)}
+    states = engine.table.approval_states(list(records.values())) if records else {}
+    standing, dropped = [], []
+    for item, approval in latest:
+        status = states.get(records.get(approval.id), (approval.approval_status, ""))[0]
+        if not _alive(approval) or status in engine.table.config.rejected:
+            dropped.append(main_no(approval))
+        elif approval.id == item.id:
+            standing.append(main_no(item))
     where = f"{sent_at} 那条" if sent_at else "之前那条"
-    others = "、".join(main_no(item) for item in standing)
+    notes = [f"{'、'.join(standing)} 不变"] if standing else []
+    if dropped:  # 不点名的话，采购会当成照旧
+        notes.append(f"{'、'.join(dropped)} 没通过或不要了，先不要下单")
     head = f"{number} 重新提交，以这条为准"
-    return f"{head}。{where}里的 {others} 不变" if others else f"{head}（{where}里只换掉 {number}）"
+    return f"{head}。{where}里的 {'；'.join(notes)}" if notes else f"{head}（{where}里只换掉 {number}）"
+
+
+def _latest_of(approval: ReplenishmentApproval) -> ReplenishmentApproval:
+    """这张审批重新提交过几次后，现在算数的那一张。"""
+    while newer := ReplenishmentApproval.objects.filter(replaces_id=approval.id).order_by("-id").first():
+        approval = newer
+    return approval
 
 
 def _click_text(waiting, items) -> str:

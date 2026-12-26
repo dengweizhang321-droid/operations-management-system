@@ -23,6 +23,7 @@ GROUP_WORDS = ("group_sent", "group_missing")
 WORDS = ("continue", "declared", "not_launched", "rebuild", *GROUP_WORDS, *review.WORDS)
 STEPS = ("declare_launched", "relaunch", "rebuild", "resend_group", *review.STEPS)
 _RECENT = timedelta(days=7)
+_SETTLED = "群消息刚处理过，不用再确认"
 _NOT_LAUNCHED = ("preparing", "waiting_click", "failed")
 
 
@@ -243,7 +244,12 @@ def followup_preview(step: str, approval_id: int, actor_email: str, *, engine: r
     if step in review.STEPS:
         return review.preview(step, approval_id, actor_email, engine=engine)
     if step == "resend_group":
-        submission = _resend_target(approval_id, actor_email)
+        try:
+            submission = _resend_target(approval_id, actor_email)
+        except InventoryApiError as error:
+            if error.status != 409:
+                raise
+            return {"lines": [_SETTLED], "closed": _SETTLED}  # 旧确认码不会再有用了
         delivery = ReplenishmentGroupDelivery.objects.filter(idempotency_key=run.group_key(submission)).first()
         return {"lines": [
             f"影响：由「{APPROVED_ROBOT_NAME}」在「{APPROVED_GROUP_NAME}」补发备货群消息，"

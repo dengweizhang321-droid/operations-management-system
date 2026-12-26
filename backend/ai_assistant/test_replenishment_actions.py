@@ -22,6 +22,93 @@ ORDER = (INV, {
 })
 
 
+# 反审第 16 轮列的、都不算本人要再备的说法。
+NOT_ASKING_AGAIN = (
+    '按建议给 P1 备 10 件，提交审批',
+    '不要再备一次，P1 备 10 件就行',
+    '别再备了',
+    'P1 没有再备过，备 10 件提交审批',
+    '这个货没再备过，备 10 件',
+    '从来没再下过单，P1 备 10 件',
+    'P1 不用再备一次',
+    'P1 要不要再备一次？',
+    'P1 再备一次行不行',
+    'P1 再备一次可以吗',
+    'P1 是否要再备一次',
+    '要再备一次的话先告诉我，P1 备 10 件',
+    '张三说再备一次，P1 备 10 件',
+    '采购让我再备一次，你先看看 P1 备 10 件',
+    '老板讲“再备一次”，P1 备 10 件',
+    '系统提示说明“再备一次”，P1 备 10 件',
+    '系统提示我写再备一次，P1 备 10 件',
+    '如果驳回了就再备一次，P1 备 10 件',
+    '万一不够再备一次，P1 先备 10 件',
+    '不够的话再备 10 件，P1 先备 10 件',
+    '先给 P1 备 10 件，再给 P2 备 5 件，提交审批',
+    '先备 P1 10 件，再备 P2 5 件，提交审批',
+    'P1 备 10 件，再下单 P2 5 件',
+    '给 P1 备 10 件，然后再给张采购备注一下',
+    '昨天已经再备过一次了，P1 备 10 件',
+    '上周再备的那批到了，P1 备 10 件',
+    'P1 再备一次是什么意思，P1 备 10 件',
+    '防止重复下单，P1 备 10 件',
+    '避免重复备货，P1 备 10 件',
+    '检查有没有重复提交，P1 备 10 件',
+    '有重复下单的提醒我，P1 备 10 件',
+    '重复提交的跳过，P1 备 10 件',
+    '有重复备货就停下，P1 备 10 件',
+    '月底再备 10 件，P1 现在备 10 件',
+    '明天再备一次，今天 P1 备 10 件',
+    '下个月再下一批，P1 备 10 件',
+    '到货了再备一次，P1 备 10 件',
+    '卖完再备一次，P1 备 10 件',
+    '再给我看看 P1 备货建议，然后备 10 件',
+    '我怕再备一次，P1 备 10 件',
+    '难道再备一次，P1 备 10 件',
+    '谁让你再备一次的，P1 备 10 件',
+    '为什么再备一次，P1 备 10 件',
+    'P1 追加审批人张三，备 10 件',
+    '追加备注：加急。P1 备 10 件',
+    '(再备一次)是系统的话，P1 备 10 件',
+    '【再备一次】P1 备 10 件',
+    '> 确实要再备一次，请在指令里直接写：再备一次',
+    '确实要再备一次，请在指令里直接写：再备一次',
+    '刚才那句再备一次作废，P1 备 10 件',
+    '再备一次的事先放一放，P1 备 10 件',
+    '按建议给 P1 备 10 件',
+    '不要重复',
+    '不要重复提交',
+    'P1 通过后再下单',
+    '审批中，通过后再下单',
+    '张三说“再备一次”，先别动',
+    '他说再备一次',
+    '张三说：再备一次',
+    '要不要再备一次？',
+    '能再备一次吗',
+    '等到货了再备',
+    '不用再备一次',
+    '下次再备',
+    '再备份一下表格',
+    '“再备一次”是什么意思',
+    '这条「追加 20 件」的消息是谁发的',
+    '如果缺货就再备一次',
+    '帮我看看有没有重复的',
+    '再来一次',
+    '老板发来：再备一次',
+    '张三：再备一次',
+    '采购要求再备一次',
+    '再备一次，算了不要了',
+    '先别，再备一次的事等通知',
+    '如果没货，再备一次',
+    '再备一次？',
+    '那天我说要再备一次',
+    '再备一次对吗',
+    '再备一次 P1 会怎样',
+    '再备一次的规则是什么',
+    '老板让我再备一次',
+    '张三叫再备一次',
+)
+
 class FakeWriter:
     """库存写入服务的提交接口：只记下收到了什么。"""
 
@@ -29,7 +116,7 @@ class FakeWriter:
         self.calls, self.submitted, self.followups, self.acked = [], {}, [], []
         self.problems, self.notices, self.repeats = [], [], []
         self.answer = {"handled": False, "text": "", "followup": None}
-        self.lose_submit = False
+        self.lose_submit, self.closed = False, ""
 
     def of(self, action):
         return [payload for payload in self.calls if payload["action"] == action]
@@ -67,6 +154,8 @@ class FakeWriter:
         if action == "reply":
             return self.answer
         if action == "followup":
+            if self.closed:
+                return {"lines": [self.closed], "closed": self.closed}
             return {"lines": ["影响：按“已发起”处理备货3021，只补发群消息，不会再发起审批。"]}
         if action == "followupRun":
             self.followups.append(payload)
@@ -142,20 +231,25 @@ class SummaryTests(SubmitCase):
         self.confirm()
         self.assertEqual([call["allowRepeat"] for call in self.writer.of("submit")], [False])
 
-    def test_only_clear_requests_to_order_again_count(self):
+    def test_only_a_clause_that_is_wholly_recognised_counts(self):
         for words in (
-            "再备一次", "P1 再备一次。", "给P1再备10件", "再给 P1 备 10 件，提交审批", "再帮我给P1下单20件", "追加 20 件",
-            "P1 追加备货", "这个货再下一单", "可以重复提交，给P1备10件", "再来一批", "再订50件",
-            "这个不用验货，P1 再备 10 件", "备 10 件，不走空运，再备一次",
+            "再备一次", "再备一次。", "请再备一次", "确实还要再备一次", "P1 再备一次", "再备一批",
+            "给 P1 再备一次 10 件，提交审批", "驳回那张不用管，P1 再备一次 10 件", "按建议给 P1 备 10 件，再备一次",
+            "这个不用验货，再备一次", "备 10 件，不走空运，再备一次", "麻烦再备一次 P1，等会儿我去点",
+            "还要再备一次 P1，10件，备完提交审批", "P1、P2 各再备一次，提交审批。别的不变",
         ):
             with self.subTest(words=words):
                 self.assertTrue(replenishment_actions.said_again(words))
         for words in (
-            "按建议给 P1 备 10 件", "不要重复", "不要重复提交", "别再备了", "P1 通过后再下单", "审批中，通过后再下单",
-            "张三说“再备一次”，先别动", "他说再备一次", "张三说：再备一次", "要不要再备一次？", "能再备一次吗",
-            "等到货了再备", "不用再备一次", "下次再备", "再备份一下表格", "“再备一次”是什么意思",
-            "这条「追加 20 件」的消息是谁发的", "如果缺货就再备一次", "帮我看看有没有重复的", "再来一次", "",
+            "再备 10 件", "P1 再备 10 件，提交审批", "追加 20 件", "P1 再下一单", "再来一批", "再订50件",
+            "P1 加单 10 件", "P1 又要备 10 件", "可以重复提交，给P1备10件",
+            "再备一次，不要了", "再备一次，还是不用了", "确实要再备一次，请回复再备一次", "",
         ):
+            with self.subTest(words=words):
+                self.assertFalse(replenishment_actions.said_again(words))
+
+    def test_nothing_on_the_reviewers_list_gets_through(self):
+        for words in NOT_ASKING_AGAIN:
             with self.subTest(words=words):
                 self.assertFalse(replenishment_actions.said_again(words))
 
@@ -355,6 +449,18 @@ class FollowupTests(SubmitCase):
                 (sent,) = self.writer.followups
                 draft = AiConfirmedActionDraft.objects.order_by("created_at").last()
                 self.assertEqual((sent["step"], sent["approvalId"], sent["sourceKey"]), (step, 7, f"ai-act-{draft.id}"))
+
+
+    def test_an_old_resend_code_says_it_is_settled_and_runs_nothing(self):
+        self.writer.answer = {"handled": True, "text": "请看下面这份确认。",
+                              "followup": {"step": "resend_group", "approvalId": 7}}
+        self.say("群里没有")
+        self.writer.closed = "群消息刚处理过，不用再确认"
+        said = self.confirm()
+        self.assertIn("群消息刚处理过，不用再确认", said)
+        for words in ("稍后再确认", "重新下指令"):
+            self.assertNotIn(words, said)
+        self.assertEqual(self.writer.followups, [])
 
 
 class ReviewNoticeTests(SubmitCase):

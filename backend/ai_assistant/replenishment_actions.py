@@ -77,6 +77,7 @@ def confirmer_for(row, principal, conversation_type: str, conversation_id: str) 
     """确认这一步只认本人私聊；返回私聊里那个人的钉钉用户号。"""
     if row.source_channel != "dingtalk" or conversation_type != "1" or not conversation_id:
         raise AiError(f"{PRIVATE_ONLY}；这次没有执行", "access_denied", 403)
+    _refuse_settled(json.loads(row.payload_json or "{}"), principal)
     sender = (m.AiDingTalkSession.objects
               .filter(conversation_type="1", external_conversation_id=conversation_id,
                       owner_email=principal.email.lower())
@@ -156,11 +157,27 @@ def submit_lines(payload: dict, principal, pins: dict | None) -> list[str]:
     return lines
 
 
+def _followup(payload: dict, principal) -> dict:
+    return _post(principal, {
+        "action": "followup", "step": str(payload.get("step") or ""), "approvalId": payload.get("approvalId")})
+
+
+def _refuse_settled(payload: dict, principal) -> None:
+    """补发的确认码：群消息已经另有结论时直接说清楚，别让他以为等一会儿还能确认。"""
+    if payload.get("subAction") != FOLLOWUP or payload.get("step") != "resend_group":
+        return
+    try:
+        closed = _followup(payload, principal).get("closed")
+    except AiError:
+        return  # 读不到的照原来的路走
+    if closed:
+        raise AiError(str(closed), "conflict", 409)
+
+
 def followup_lines(payload: dict, principal) -> list[str]:
     from .business_actions import _clean
 
-    answered = _post(principal, {
-        "action": "followup", "step": str(payload.get("step") or ""), "approvalId": payload.get("approvalId")})
+    answered = _followup(payload, principal)
     return [_clean(str(line)) if not str(line).startswith("  ") else "  " + _clean(str(line).strip())
             for line in answered["lines"]]
 
@@ -232,30 +249,30 @@ def _understood(prompt: str) -> tuple[str, str]:
 
 # -- “再备一次”只认本人这一句里明说的 --------------------------------------
 
-_QUOTED = re.compile(r"“[^”]*”|\"[^\"]*\"|「[^」]*」|『[^』]*』|‘[^’]*’|'[^']*'|《[^》]*》")
-_COUNT = r"[0-9一二两三四五六七八九十百]"
+# 只认得出的才放行：整个小句除了“再备一次／一批”，只剩货号、件数和几个客套、指代的词。
+_QUOTED = re.compile(
+    r"“[^”]*”|\"[^\"]*\"|「[^」]*」|『[^』]*』|‘[^’]*’|'[^']*'|《[^》]*》|（[^）]*）|\([^)]*\)|【[^】]*】")
+_FILLER = (r"(?:那就|那|请|麻烦你?|帮我|我们|我|还是|还|就是|就|确实|确认|确定|明确|是|要|需要|各|给|把|这个|这批|货品|货"
+           r"|[A-Za-z0-9][A-Za-z0-9\-_/.]*|[、和件台套个箱])*")
 _AGAIN = re.compile(
-    r"再次?备(?![案注份忘])"
-    rf"|再次?(订|采购|下单|下)(一[次遍批单笔回轮]|货|{_COUNT}+[件个台套箱])"
-    rf"|再来(一[批单笔]|{_COUNT}+[件个台套箱])"
-    r"|再次?(帮我)?(给|帮|为|把)[^，。！？]{0,24}?(备|下单|订)"
-    r"|追加"
-    r"|重复(备|下单|订|提交|报)|(可以|允许|确认|确定|就是要)重复")
-_NO = re.compile(r"不|别|勿|莫|甭|禁止|无需|取消")
-# 出现在同一小句里就不算数：没决定、有条件、在问、在转述。
-_UNSURE = re.compile(r"吗|么|[？?]|如果|要是|假如|若|是否|能否|能不能|要不要|会不会|是不是|通过|之后|以后|下次|回头|等|才|说|讲|问|消息|原话|写着")
+    _FILLER + r"再(?:给|把)?" + _FILLER + r"备(?:一次|一批)" + _FILLER + r"(?:吧|啊|哈)?(?:提交审批)?")
+# 任何一个小句里出现这些，整句都不算：在收回、在设条件、在照抄系统的提示。
+_TAKEN_BACK = re.compile(
+    r"请在指令里|请回复|算了|作废|先别|先不|取消|不要了|不用了|通知$|^(不要|不用|别)$|^如果|^要是|^假如|^万一")
+_RELAYED = re.compile(r"(说|讲|问|写道|回复|发|发来|要求)[：:，,]|^[^，。]{1,8}[：:]")  # 在转述别人的话
 
 
 def said_again(words: str) -> bool:
-    """这句话是不是明确要把提交过的货再备一次。拿不准一律不算。"""
-    text = re.sub(r"\s+", "", words or "")
-    if re.search(r"(说|讲|问|写道|回复|发)[：:，,]", text):
-        return False  # 在转述别人的话
-    clauses = [clause for clause in re.split(r"(?<=[？?])|[，,。！!；;：:、\n]", _QUOTED.sub("", text)) if clause]
-    asked = [clause for clause in clauses if _AGAIN.search(clause)]
-    if any(_NO.search(clause) for clause in asked):
+    """这句话是不是本人明说要再备一次。拿不准一律不算，让他照提示回“再备一次”。"""
+    if re.search(r"^\s*>", words or "", re.M):
         return False
-    return any(not _UNSURE.search(clause) for clause in asked)
+    text = re.sub(r"\s+", "", _QUOTED.sub("＃", words or ""))
+    if _RELAYED.search(text) or "？" in text or "?" in text:
+        return False
+    clauses = [clause for clause in re.split(r"[，,。！!；;：:、\n]", text) if clause]
+    if any(_TAKEN_BACK.search(clause) for clause in clauses):
+        return False
+    return any(_AGAIN.fullmatch(clause) for clause in clauses)
 
 
 def _words_of(principal) -> str:

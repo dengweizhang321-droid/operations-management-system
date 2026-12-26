@@ -346,7 +346,9 @@ class ApprovalTable:
         """重新提交前清掉上一次的审批状态、链接和图。链接换过就不动。"""
         status, url = self.approval_state(record_id)
         if url and url != old_url:
-            raise _unavailable("备货表这一行的审批单换过了，没有清，请看一下", status=409)
+            raise _unavailable(
+                "备货表这一行的审批单换过了，没有清，请看一下。撤销那张单后，把这一行的审批状态和审批单两格清空，再回“继续”",
+                status=409)
         if status or url:
             self._update(record_id, {self._id("approvalStatus"): "", self._id("approvalUrl"): ""})
             if any(self.approval_state(record_id)):
