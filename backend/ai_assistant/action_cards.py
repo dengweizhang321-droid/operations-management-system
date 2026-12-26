@@ -16,12 +16,13 @@ from .business_actions import _clean
 from .policy import AiError, canonical
 
 OA_KINDS = frozenset({"dingtalk_oa_approve_draft", "dingtalk_oa_reject_draft"})
-CARD_KINDS = OA_KINDS | {
-    "dingtalk_mail_draft", "dingtalk_bot_notify_draft", "dingtalk_calendar_cancel_draft",
-    "system_config_update_draft", "dingtalk_drive_archive_draft",
-}
 # Writing these cards reads DingTalk first, so no write lock may be held around it.
-READING_KINDS = OA_KINDS | {"dingtalk_calendar_cancel_draft"}
+READING_KINDS = OA_KINDS | {
+    "dingtalk_calendar_cancel_draft", "dingtalk_calendar_reschedule_draft", "dingtalk_todo_complete_draft",
+}
+CARD_KINDS = READING_KINDS | {
+    "dingtalk_mail_draft", "dingtalk_bot_notify_draft", "system_config_update_draft", "dingtalk_drive_archive_draft",
+}
 
 _ADDRESSES = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+(?:\s*[,;，；]\s*[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+)*")
 
@@ -133,23 +134,49 @@ def _bot(payload: dict[str, Any], principal) -> tuple[str, list[str]]:
     ]
 
 
-def _cancel(payload: dict[str, Any], principal) -> tuple[str, list[str]]:
+def _event(payload: dict[str, Any], principal) -> tuple[str, list[str]]:
+    """Name (or the raw answer when it has none) and lines describing the event as it is now."""
     found = _read("calendar.get", {"eventId": payload["eventId"]}, principal, "这个日程")
     name = _find(found, "summary", "title")
-    lines = ["确认后取消这个日程。"]
+    if not name:
+        return "", [f"钉钉返回的内容：{_clean(canonical(found))[:1500]}"]
+    people = _find(found, "attendees", "participants")
+    names = [str(p.get("displayName") or p.get("name") or "") for p in people if isinstance(p, dict)] \
+        if isinstance(people, list) else []
+    when = f"{_time(_find(found, 'start', 'startTime'))} 至 {_time(_find(found, 'end', 'endTime'))}"
+    return str(name), [
+        f"日程：{_clean(str(name))}",
+        f"原时间：{when}",
+        f"参与人：{_clean('、'.join(n for n in names if n)) or '（未读到）'}",
+    ]
+
+
+def _cancel(payload: dict[str, Any], principal) -> tuple[str, list[str]]:
+    name, lines = _event(payload, principal)
+    return f"取消日程：{_clean(name or payload['eventId'])}", [
+        "确认后取消这个日程。", *lines, f"日程 ID：{_clean(payload['eventId'])}"]
+
+
+def _reschedule(payload: dict[str, Any], principal) -> tuple[str, list[str]]:
+    name, lines = _event(payload, principal)
+    return f"改期日程：{_clean(name or payload['eventId'])}", [
+        "确认后把这个日程改到新时间。", *lines,
+        f"改为：{_time(payload['start'])} 至 {_time(payload['end'])}",
+        f"日程 ID：{_clean(payload['eventId'])}"]
+
+
+def _complete_todo(payload: dict[str, Any], principal) -> tuple[str, list[str]]:
+    found = _read("todo.get", {"taskId": payload["taskId"]}, principal, "这条待办")
+    name = _find(found, "subject", "title")
+    lines = ["确认后把这条待办标记为已完成。"]
     if name:
-        people = _find(found, "attendees", "participants")
-        names = [str(p.get("displayName") or p.get("name") or "") for p in people if isinstance(p, dict)] \
-            if isinstance(people, list) else []
-        lines += [
-            f"日程：{_clean(str(name))}",
-            f"时间：{_time(_find(found, 'start', 'startTime'))} 至 {_time(_find(found, 'end', 'endTime'))}",
-            f"参与人：{_clean('、'.join(n for n in names if n)) or '（未读到）'}",
-        ]
+        lines.append(f"待办：{_clean(str(name))}")
+        due = _find(found, "dueTime", "dueDate", "due")
+        lines.append(f"截止时间：{_time(due) if due else '（未设置或未读到）'}")
     else:
         lines.append(f"钉钉返回的内容：{_clean(canonical(found))[:1500]}")
-    lines.append(f"日程 ID：{_clean(payload['eventId'])}")
-    return f"取消日程：{_clean(str(name or payload['eventId']))}", lines
+    lines.append(f"待办 ID：{_clean(payload['taskId'])}")
+    return f"完成待办：{_clean(str(name or payload['taskId']))}", lines
 
 
 def _switch(value: object) -> str:
@@ -212,6 +239,8 @@ def describe(action_kind: str, payload: dict[str, Any], principal) -> tuple[str,
             "dingtalk_mail_draft": _mail,
             "dingtalk_bot_notify_draft": _bot,
             "dingtalk_calendar_cancel_draft": _cancel,
+            "dingtalk_calendar_reschedule_draft": _reschedule,
+            "dingtalk_todo_complete_draft": _complete_todo,
             "system_config_update_draft": _config,
             "dingtalk_drive_archive_draft": _archive,
         }[action_kind](payload, principal)

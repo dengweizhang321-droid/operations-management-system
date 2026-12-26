@@ -41,6 +41,7 @@ READONLY_COMMANDS = frozenset({
     "calendar.free_slots",
     "calendar.conflicts",
     "todo.list",
+    "todo.get",
     "minutes.latest",
     "minutes.search",
     "minutes.read",

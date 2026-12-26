@@ -102,6 +102,29 @@ class ActionCardTests(TestCase):
         self.assert_shows(item, "取消日程", "月度经营复盘会", "2026-12-28T14:00", "李四", "王五")
         self.assertIn("calendar.get", dws_bridge.READONLY_COMMANDS)
 
+    def test_rescheduling_says_which_event_and_both_times(self):
+        with self.read_returns(EVENT) as read:
+            item = self.draft("dingtalk_calendar_reschedule_draft", {
+                "eventId": "evt-9", "start": "2026-12-30T09:00:00+08:00", "end": "2026-12-30T10:00:00+08:00"})
+        self.assertEqual(read.call_args.args[:2], ("calendar.get", {"eventId": "evt-9"}))
+        self.assert_shows(item, "改期日程", "月度经营复盘会", "原时间：2026-12-28T14:00:00+08:00 至 2026-12-28T15:00",
+                          "改为：2026-12-30T09:00:00+08:00 至 2026-12-30T10:00", "李四", "evt-9")
+        self.assertNotIn("例行操作", item["summary"])
+
+    def test_completing_a_todo_says_which_todo(self):
+        todo = {"ok": True, "result": {"result": {
+            "taskId": "t-7", "subject": "核对 12 月对账单", "dueTime": "2026-12-28T18:00:00+08:00"}}}
+        with self.read_returns(todo) as read:
+            item = self.draft("dingtalk_todo_complete_draft", {"taskId": "t-7"})
+        self.assertEqual(read.call_args.args[:2], ("todo.get", {"taskId": "t-7"}))
+        self.assert_shows(item, "完成待办", "核对 12 月对账单", "2026-12-28T18:00", "t-7")
+        self.assertIn("todo.get", dws_bridge.READONLY_COMMANDS)
+        before = AiConfirmedActionDraft.objects.count()
+        with patch.object(dws_bridge, "call_readonly", side_effect=AiError("待办不存在", "dws_request_rejected", 404)):
+            with self.assertRaisesMessage(AiError, "没有生成草稿"):
+                self.draft("dingtalk_todo_complete_draft", {"taskId": "nope"})
+        self.assertEqual(AiConfirmedActionDraft.objects.count(), before)
+
     def test_system_switch_says_what_changes(self):
         dingtalk_settings.initialize({
             "enabled": True, "profile": "corp:operator", "corpId": "corp", "unifiedAppId": "app",
