@@ -29,7 +29,9 @@ from workflow.models import (
     NewProductWeeklyReportConfig, WorkflowTask, WorkflowTaskTemplate, WorkflowWriteAuthority,
 )
 
-from . import action_drafts, business_actions, dingtalk, dingtalk_settings, models as m, system_actions, tests
+from . import (
+    action_drafts, business_actions, dingtalk, dingtalk_display, dingtalk_settings, models as m, system_actions, tests,
+)
 from .policy import AiError, canonical, digest
 from .project_models import AiConfirmedActionDraft
 
@@ -740,3 +742,91 @@ class OwnerAndTextTests(BusinessDraftCase):
         footer = dingtalk._business_drafts_footer(self.a, session, row.created_at)
         self.assertNotIn("<font", footer)
         self.assertIn("只能由发起人本人回复", footer)
+
+
+class DingTalkLayoutTests(BusinessDraftCase):
+    """What DingTalk receives. Its Markdown joins single newlines into one line."""
+
+    def session(self):
+        return m.AiDingTalkSession(conversation_type="2", external_conversation_id="g1")
+
+    def paragraphs(self, message):
+        self.assertNotIn("\n", message.replace("\n\n", ""), "a single newline would be joined: " + repr(message))
+        found = [part for part in message.split("\n\n") if part]
+        for part in found:
+            self.assertFalse(part.startswith("    "), "four spaces make a code block: " + repr(part))
+        return found
+
+    def shortcut(self, prompt):
+        return dingtalk._shortcut_reply(prompt, self.a, lambda: self.config, self.session())[0]
+
+    def test_every_item_of_a_confirmation_is_its_own_paragraph(self):
+        row = self.draft(WF, {"subAction": "create_work_plan", "data": {"title": "盘点", "workContent": "核对库存"}})
+        stored = row.summary
+        parts = self.paragraphs(dingtalk._business_drafts_footer(self.a, self.session(), row.created_at))
+        self.assertEqual(parts[:2], ["【待确认：新建工作计划】", "影响：新增一条工作计划"])
+        for line in ("内容：", "　标题：盘点", "　工作内容：核对库存", "　优先级：普通", "　状态：待开始"):
+            self.assertIn(line, parts)
+        self.assertEqual(parts[-1], f"**回复「@志高助手 确认 {row.confirm_code}」执行，「@志高助手 取消 {row.confirm_code}」"
+                                    "放弃（只能由发起人本人回复，15 分钟内有效）。**")
+        # Display only: what the system keeps and the web card shows is as before.
+        self.assertEqual(AiConfirmedActionDraft.objects.get(id=row.id).summary, stored)
+        self.assertIn("优先级：normal", stored)
+
+    def test_replies_after_confirming_and_cancelling_keep_their_lines(self):
+        for plan_id, status in (("open", "confirmed"), ("done", "completed")):
+            ReplenishmentPlanItem.objects.create(
+                id=plan_id, source_batch_id="b", warehouse="京东仓", product_code="P", product_name="p",
+                status=status, planned_quantity=30, suggested_quantity=30, current_stock_quantity=0,
+                created_by="t@example.invalid")
+        body = {"subAction": "update_plan_status", "planIds": ["open", "done"], "status": "cancelled"}
+        parts = self.paragraphs(self.shortcut(f"确认 {self.draft(INV, body).confirm_code}"))
+        text = "\n".join(parts)
+        self.assertIn("动作类型：库存备货与监控操作", parts)
+        self.assertIn("执行状态：已执行", parts)
+        self.assertIn("已更新 1 条备货计划状态为 已取消", text)
+        self.assertIn("不能将已完成状态的备货计划更新为已取消", text)
+        for raw in ("inventory_plan_action", "executed", "cancelled", "completed"):
+            self.assertNotIn(raw, text)
+
+        row = self.draft(INV, {**body, "planIds": ["p1"]})
+        self.plan["plannedQuantity"] = 999
+        parts = self.paragraphs(self.shortcut(f"确认 {row.confirm_code}"))
+        self.assertTrue(any(part.startswith("草稿时：") for part in parts), parts)
+        self.assertTrue(any(part.startswith("现在：") and part.endswith("现状态 已确认") for part in parts), parts)
+
+        row = self.draft(INV, {**body, "planIds": ["p2"]})
+        self.assertIn("已取消待确认草稿", self.shortcut(f"取消 {row.confirm_code}"))
+
+    def test_other_pending_drafts_keep_their_lines_too(self):
+        item = action_drafts.create_draft(
+            {"actionKind": "dingtalk_todo_draft", "title": "跟进到货", "summary": "给张三\n周五前",
+             "payload": {"title": "跟进到货"}, "sourceChannel": "web"}, self.a)["item"]
+        row = AiConfirmedActionDraft.objects.get(id=item["id"])
+        reply = "已准备好草稿。" + dingtalk._pending_drafts_footer(self.a.email, row.created_at)
+        sent = dingtalk._format_and_render_reply(reply, self.a, [])[0]
+        self.assertRegex(sent, f"- 跟进到货（确认码：{row.confirm_code}）\n\n\\*\\*群内请回复「＠志高助手 确认")
+
+    def test_coded_values_read_in_chinese_and_unknown_ones_stay(self):
+        for stored, shown in (
+            ("  优先级：high", "优先级：紧急"),
+            ("  优先级：p0", "优先级：p0"),
+            ("  项目状态：paused", "项目状态：暂停"),
+            ("  状态：not_started（原：blocked）", "状态：未开始（原：受阻）"),
+            ("  风险标记：urgent（不变）", "风险标记：紧急补货（不变）"),
+            ("  type：review", "类型：评价维护"),
+            ("  对象类型：product", "对象类型：商品"),
+            ("  targetDays：30", "目标库存天数：30"),
+            ("  brandNew：x", "brandNew：x"),
+            ("  A 产品｜广东仓｜5 件｜现状态 draft", "A 产品｜广东仓｜5 件｜现状态 草稿"),
+            ("  B｜广东仓｜5 件｜备货类型 new_product｜采购 张三", "B｜广东仓｜5 件｜备货类型 新品首单｜采购 张三"),
+            ("  新增店铺 天猫/甲（status pending）", "新增店铺 天猫/甲（状态 待准备）"),
+            ("  店铺 天猫/甲：channel （空）→直播；status pending→listed", "店铺 天猫/甲：渠道 （空）→直播；状态 待准备→已上架"),
+            ('  目标店铺：［{"platform":"天猫","shopName":"甲","status":"ready"}］', "目标店铺：天猫/甲（状态 可上架）"),
+            ('  产品代码：［{"productCode":"A"},{"productCode":"B"}］', "产品代码：A、B"),
+            ('  匹配词：［"甲","乙"］', "匹配词：甲、乙"),
+            ("  匹配词：［坏的", "匹配词：［坏的"),
+            ("  备注：status normal", "备注：status normal"),
+        ):
+            with self.subTest(stored):
+                self.assertEqual(dingtalk_display.chat_lines(stored), "　" + shown)

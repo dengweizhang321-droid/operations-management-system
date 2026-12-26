@@ -12,7 +12,7 @@ import time
 from django.db import connection
 from django.utils import timezone
 from sales.auth import Principal
-from . import models as m, chat, dingtalk_format, transport
+from . import models as m, chat, dingtalk_display, dingtalk_format, transport
 from .policy import (
     AiError,
     EMPTY_BUSINESS_SCOPE,
@@ -406,14 +406,16 @@ def _handle_confirm_shortcut(
             )
             reply = (
                 f"已确认并执行【{item['title']}】（确认码 {code}）{status_note}。\n"
-                f"动作类型：{item['actionKind']}；执行状态：{item['status']}；确认人：{principal.email}。{attach_note}"
+                f"动作类型：{dingtalk_display.kind_name(item['actionKind'])}\n"
+                f"执行状态：{dingtalk_display.status_name(item['status'])}\n"
+                f"确认人：{principal.email}。{attach_note}"
             )
             summary = action_outcomes.result_summary(item.get("receipt"))
-            return (f"{reply}\n{summary}" if summary else reply), deliveries
+            return dingtalk_display.chat_lines(f"{reply}\n{summary}" if summary else reply), deliveries
         except AiError as err:
             if action_outcomes.is_unknown(err):
-                return f"确认码 {code}：{err}", []
-            return f"确认码 {code} 执行未完成：{err}", []
+                return dingtalk_display.chat_lines(f"确认码 {code}：{err}"), []
+            return dingtalk_display.chat_lines(f"确认码 {code} 执行未完成：{err}"), []
 
     code = m_cancel.group(1).upper()
     try:
@@ -428,7 +430,7 @@ def _handle_confirm_shortcut(
         item = res["item"]
         return f"已取消待确认草稿【{item['title']}】（确认码 {code}），未执行任何外部或系统写入。", []
     except AiError as err:
-        return f"取消确认码 {code} 失败：{err}", []
+        return dingtalk_display.chat_lines(f"取消确认码 {code} 失败：{err}"), []
 
 
 # Room left for the business summaries inside one message (plain_reply cuts at 3000).
@@ -459,9 +461,11 @@ def _business_drafts_footer(principal, session, since_dt) -> str:
     text_out, dropped = "", 0
     for row in drafts:
         heading, detail = _draft_heading(row)
+        # Laid out before measuring: the limit is about what is actually sent.
+        shown = dingtalk_display.chat_lines("\n".join((heading, detail)))
         block = (
-            f"\n\n{heading}\n{detail}\n"
-            f"回复「{prefix}确认 {row.confirm_code}」执行，「{prefix}取消 {row.confirm_code}」放弃（只能由发起人本人回复，15 分钟内有效）。"
+            f"\n\n{shown}\n\n"
+            f"**回复「{prefix}确认 {row.confirm_code}」执行，「{prefix}取消 {row.confirm_code}」放弃（只能由发起人本人回复，15 分钟内有效）。**"
         )
         if len(text_out) + len(block) > _BUSINESS_FOOTER_LIMIT:
             # A draft whose summary was not shown must not stay confirmable.
@@ -496,10 +500,11 @@ def _pending_drafts_footer(owner_email: str, since_dt) -> str:
         code = d.confirm_code or d.id[-6:]
         if d.action_kind in {"replenishment_dispatch_draft", "inventory_plan_action"}:
             # Orders: the system shows the whole summary itself (a stale-stock warning is its first line).
-            lines.append(d.summary)
+            lines.append(dingtalk_display.chat_lines(d.summary))
         lines.append(f"- {d.title}（确认码：{code}）")
-        lines.append(f"  群内请回复「@志高助手 确认 {code}」（私聊直接回复「确认 {code}」）；取消请回复「@志高助手 取消 {code}」。")
-    return "\n".join(lines)
+        lines.append(f"**群内请回复「@志高助手 确认 {code}」（私聊直接回复「确认 {code}」）；取消请回复「@志高助手 取消 {code}」。**")
+    # Paragraphs: DingTalk joins single newlines.
+    return "\n\n".join(lines)
 
 
 def _deliver_queued_attachments(session, deliveries_json: str, principal, media_sender) -> None:
@@ -574,6 +579,16 @@ def _format_and_render_reply(raw_reply: str, principal, existing_deliveries: lis
     return chosen_markdown, deliveries
 
 
+def _shortcut_reply(prompt, principal, config_reader, session):
+    """The finished reply to 确认/取消, or None when the message is something else."""
+    result = _handle_confirm_shortcut(prompt, principal, config_reader, session=session)
+    if result is None:
+        return None
+    formatted, deliveries = _format_and_render_reply(result[0], principal, result[1])
+    # After formatting, which puts its headline and quote lines together with single newlines.
+    return dingtalk_display.paragraphs(formatted), deliveries
+
+
 def _step_authorized(
     row,
     session,
@@ -586,10 +601,9 @@ def _step_authorized(
     markdown_sender=None,
 ):
     if row.status == "running":
-        shortcut_res = _handle_confirm_shortcut(row.prompt, principal, config_reader, session=session)
-        if shortcut_res is not None:
-            reply_text, deliveries = shortcut_res
-            formatted_reply, final_deliveries = _format_and_render_reply(reply_text, principal, deliveries)
+        shortcut = _shortcut_reply(row.prompt, principal, config_reader, session)
+        if shortcut is not None:
+            formatted_reply, final_deliveries = shortcut
             with mutation(principal):
                 row.reply = formatted_reply
                 row.prompt = ""
@@ -657,7 +671,7 @@ def _step_authorized(
             business = _business_drafts_footer(principal, session, turn_started)
             if business:
                 if len(formatted_reply) + len(business) > _REPLY_LIMIT:
-                    formatted_reply = formatted_reply[:max(0, _REPLY_LIMIT - len(business) - 10)] + "\n（正文已缩短）"
+                    formatted_reply = formatted_reply[:max(0, _REPLY_LIMIT - len(business) - 12)] + "\n\n（正文已缩短）"
                 formatted_reply += business
         with mutation(principal):
             row.reply = formatted_reply
