@@ -13,7 +13,7 @@ from zoneinfo import ZoneInfo
 import zipfile
 
 from django.db import IntegrityError, transaction
-from django.db.models import F, Max
+from django.db.models import Count, F, Max, Q
 from django.utils import timezone
 
 from .errors import MarketApiError
@@ -25,6 +25,7 @@ from .models import (
     MarketPriceSnapshot,
     MarketRankingEntry,
 )
+from .own_sales import owned_codes
 from .revisions import bump_revision, iso
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
@@ -39,6 +40,9 @@ MIN_MEMBER_DAYS = 5
 MAX_BOARD_LAG_DAYS = 2
 NEWCOMER_TOP, NEWCOMER_DAYS, PREVIOUS_TOP, MAX_NEWCOMERS = 20, 3, 50, 3
 DEFAULT_RANK_THRESHOLD, DEFAULT_GMV_PCT = 20, Decimal("30.00")
+CANDIDATE_DAYS = 21
+MAX_CANDIDATES = 30
+MAX_CANDIDATE_SKUS = 50
 MAX_DIGEST_CHARS = 3500
 MAX_DIGEST_BYTES = 10 * 1024
 FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
@@ -225,6 +229,7 @@ def _serialize_member_with_metrics(
     prev_entry: MarketRankingEntry | None,
     curr_snap: MarketPriceSnapshot | None,
     cache_by_url: Mapping[str, MarketImageCache],
+    days21: int = 0,
 ) -> dict[str, object]:
     rank_now = int(curr_entry.rank) if curr_entry and curr_entry.rank is not None else None
     rank_prev = int(prev_entry.rank) if prev_entry and prev_entry.rank is not None else None
@@ -237,6 +242,7 @@ def _serialize_member_with_metrics(
         "skuCode": member.sku_code,
         "role": member.role,
         "note": member.note,
+        "days21": days21,
         "createdAt": iso(member.created_at),
         "productName": curr_entry.product_name if curr_entry else "",
         "brand": curr_entry.brand if curr_entry else "",
@@ -272,6 +278,7 @@ def _serialize_group(
     snap_map = _snapshot_map_for_period(group, curr_period, skus) if include_metrics else {}
     urls = {e.image_url for e in curr_map.values() if e.image_url}
     caches = MarketImageCache.objects.in_bulk(urls) if urls else {}
+    days21 = _board_days(group, skus, as_of_date) if include_metrics else {}
 
     serialized_members = [
         _serialize_member_with_metrics(
@@ -280,6 +287,7 @@ def _serialize_group(
             prev_map.get(m.sku_code),
             snap_map.get(m.sku_code),
             caches,
+            days21.get(m.sku_code, 0),
         )
         for m in members
     ]
@@ -746,6 +754,17 @@ def _window(end: date, days: int) -> tuple[str, str]:
     return (end - timedelta(days=days - 1)).isoformat(), end.isoformat()
 
 
+def _board_days(group: MarketBenchmarkGroup, skus: Sequence[str], as_of_date: str | None) -> dict[str, int]:
+    """成员在最近 21 天榜单里上榜的天数。"""
+    board = _group_board(group)
+    latest = _latest_day(board, as_of_date or "9999-12-31") if skus else None
+    if latest is None:
+        return {}
+    start, end = _window(latest, CANDIDATE_DAYS)
+    return dict(board.filter(period_end__gte=start, period_end__lte=end, sku_code__in=list(skus))
+                .values_list("sku_code").annotate(days=Count("period_end", distinct=True)))
+
+
 def _daily_rows(board, start: str, end: str, skus: Sequence[str] | None = None) -> dict[str, dict[str, dict]]:
     """``{sku: {日期: 行}}``；同一天多行时和原来一样取名次最前的那行。"""
     qs = board.filter(period_end__gte=start, period_end__lte=end)
@@ -992,6 +1011,54 @@ def run_benchmark_anomaly_sentinel(
         "digestChars": len(digest),
         "digestBytes": len(digest.encode("utf-8")),
     }
+
+
+def list_benchmark_candidates(
+    *,
+    category: str,
+    scope: str = "pop",
+    ranking_dimension: str = "SKU",
+    skus: Sequence[str] | None = None,
+) -> dict[str, object]:
+    """常上榜的商品（不带 ``skus``），或指定商品各上榜几天（没上过榜的记 0）。"""
+    cat = _text(category, "类目", 200)
+    scp = _text(scope or "pop", "榜单范围", 100)
+    dim = _text(ranking_dimension or "SKU", "榜单维度", 8).upper()
+    if dim not in VALID_DIMENSIONS:
+        raise MarketApiError("榜单维度必须为 SKU 或 SPU")
+    wanted = None
+    if skus is not None:
+        wanted = list(dict.fromkeys(_text(sku, "SKU 编码", 128) for sku in skus))
+        if len(wanted) > MAX_CANDIDATE_SKUS:
+            raise MarketApiError(f"一次最多查 {MAX_CANDIDATE_SKUS} 个 SKU")
+    board = _daily_board(cat, scp, dim, "全部")
+    latest = _latest_day(board, "9999-12-31")
+    result: dict[str, object] = {"categoryFound": latest is not None,
+                                 "latestDate": latest.isoformat() if latest else None, "items": []}
+    days: dict[str, dict[str, dict]] = {}
+    codes = wanted or []
+    week_start = ""
+    if latest is not None:
+        start, end = _window(latest, CANDIDATE_DAYS)
+        week_start = _window(latest, WINDOW_DAYS)[0]
+        if wanted is None:
+            codes = list(board.filter(period_end__gte=start, period_end__lte=end).values("sku_code").annotate(
+                days21=Count("period_end", distinct=True),
+                days7=Count("period_end", distinct=True, filter=Q(period_end__gte=week_start)),
+            ).order_by("-days21", "-days7", "sku_code").values_list("sku_code", flat=True)[:MAX_CANDIDATES])
+        days = _daily_rows(board, start, end, codes) if codes else {}
+    owned = owned_codes(set(codes) if dim == "SKU" else set(), set(codes) if dim == "SPU" else set())
+    items = []
+    for code in codes:
+        rows = days.get(code, {})
+        week = {day: row for day, row in rows.items() if day >= week_start}
+        rank = _median_rank(week or rows)
+        items.append({"skuCode": code, **_identity(rows), "days21": len(rows), "days7": len(week),
+                      "medianRank": None if rank is None else _whole(rank), "isOwnBrand": code in owned})
+    if wanted is None:
+        items.sort(key=lambda item: (-item["days21"], -item["days7"], item["medianRank"] or 10**9, item["skuCode"]))
+    result["items"] = items
+    return result
 
 
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")

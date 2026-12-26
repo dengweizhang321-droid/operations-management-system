@@ -523,6 +523,7 @@ def benchmark_groups(request: HttpRequest) -> JsonResponse:
         delete_benchmark_group,
         export_benchmark_group_xlsx,
         get_benchmark_group,
+        list_benchmark_candidates,
         list_benchmark_groups,
         run_benchmark_anomaly_sentinel,
         update_benchmark_group,
@@ -539,6 +540,15 @@ def benchmark_groups(request: HttpRequest) -> JsonResponse:
             as_of_date = (request.GET.get("asOfDate") or "").strip() or None
             if action == "sentinel":
                 payload, revision = _consistent_read(lambda: run_benchmark_anomaly_sentinel(as_of_date=as_of_date))
+                return _json(payload, revision=revision)
+            if action == "candidates":
+                raw_skus = [sku.strip() for sku in (request.GET.get("skus") or "").split(",") if sku.strip()]
+                payload, revision = _consistent_read(lambda: list_benchmark_candidates(
+                    category=(request.GET.get("category") or "").strip(),
+                    scope=(request.GET.get("scope") or "").strip() or "pop",
+                    ranking_dimension=(request.GET.get("rankingDimension") or "").strip() or "SKU",
+                    skus=raw_skus or None,
+                ))
                 return _json(payload, revision=revision)
             if raw_group_id:
                 group_id = _parse_group_id(raw_group_id)

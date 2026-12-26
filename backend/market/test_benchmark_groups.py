@@ -298,6 +298,13 @@ class BenchmarkGroupsTests(TestCase):
         self.assertEqual(sent_resp.status_code, 200, sent_resp.content)
         self.assertEqual(sent_resp.json()["status"], "ok")
 
+        cand_url = f"{URL}?action=candidates&category=%E5%95%86%E7%94%A8%E5%87%80%E9%A5%AE%E6%B0%B4%E8%AE%BE%E5%A4%87&scope=pop&skus=SKU-DAILY-1,NONE"
+        cand_resp = self.client.get(
+            cand_url, headers=signed_headers(cand_url, method="GET", role="viewer", request_id="bg-cand-1"))
+        self.assertEqual(cand_resp.status_code, 200, cand_resp.content)
+        self.assertEqual([(i["skuCode"], i["days21"]) for i in cand_resp.json()["items"]],
+                         [("SKU-DAILY-1", 1), ("NONE", 0)])
+
         # Verify price_band_filter="全部" group falls back cleanly when entries store ""
         grp = MarketBenchmarkGroup.objects.create(
             name="空价格带回落组",
@@ -502,6 +509,25 @@ class WeeklySentinelTests(TestCase):
         self.assertLessEqual(result["digestBytes"], benchmarks.MAX_DIGEST_BYTES)
         self.assertRegex(result["digest"], r"还有 \d+ 条，看市场分析页。")
         self.assertIn("销额约 +51%", result["digest"])
+
+    def test_candidates_list_regulars_first_and_answer_for_asked_skus(self):
+        _two_weeks("OFTEN", (20, 100_000), (18, 100_000), brand="甲")
+        _two_weeks("SOMETIMES", None, (5, 100_000, 3))
+        for offset in range(14, 21):
+            _board("OLD", offset, 7)
+        _board("TOO-OLD", 21, 1)
+        result = benchmarks.list_benchmark_candidates(category=CATEGORY)
+        self.assertEqual((result["categoryFound"], result["latestDate"]), (True, "2026-12-27"))
+        self.assertEqual([(i["skuCode"], i["days21"], i["days7"], i["medianRank"]) for i in result["items"]],
+                         [("OFTEN", 14, 7, 18), ("OLD", 7, 0, 7), ("SOMETIMES", 3, 3, 5)])
+        asked = benchmarks.list_benchmark_candidates(category=CATEGORY, skus=["SOMETIMES", "NEVER"])
+        self.assertEqual([(i["skuCode"], i["days21"], i["medianRank"]) for i in asked["items"]],
+                         [("SOMETIMES", 3, 5), ("NEVER", 0, None)])
+        missing = benchmarks.list_benchmark_candidates(category="旧类目")
+        self.assertEqual((missing["categoryFound"], missing["items"]), (False, []))
+        group = _group(competitors=("OFTEN", "NEVER"))
+        members = benchmarks.get_benchmark_group(group.id)["item"]["members"]
+        self.assertEqual({m["skuCode"]: m["days21"] for m in members}, {"OWN": 0, "OFTEN": 14, "NEVER": 0})
 
     def test_new_groups_default_to_the_weekly_thresholds(self):
         MarketDataRevision.objects.get_or_create(domain="market", defaults={"revision": 1, "source_digest": "a" * 64})
