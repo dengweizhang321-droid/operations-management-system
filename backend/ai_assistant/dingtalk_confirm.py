@@ -3,17 +3,25 @@
 One word runs a draft only when nothing about it can be mistaken: it is the only thing waiting,
 it changes one thing, the word was typed, and the summary with that offer is the last message the
 robot sent this person before they sent it. Anything else needs the confirm code, as before.
+
+The robot also writes to people outside the chat replies (scheduled pushes, bot notices, report
+deliveries, needs-human alerts), so each of those is looked up too. When one cannot be read, the
+code is required.
 """
 from __future__ import annotations
 
 from datetime import timedelta
 import json
+import logging
+import os
+from pathlib import Path
 import re
 
 from django.db.models import Q
 from django.utils import timezone
 
 from . import business_actions, dingtalk_display, models as m
+from .pi_models import PiBusinessAudit
 from .policy import AiError
 from .project_models import AiConfirmedActionDraft
 
@@ -22,6 +30,15 @@ _SENTENCE_END = "。．.！!～~"  # Not a question mark: 「确认？」 is ask
 # A reply takes longer than this to read and type; it also covers small clock differences.
 _READ_MARGIN = timedelta(seconds=2)
 _IN_PROGRESS = ("queued", "running", "ready", "sending")
+# Past this a send that never reported back is taken to be over.
+_IN_FLIGHT = timedelta(minutes=10)
+# The alert record is written before its send; dws is given 25 seconds.
+_ALERT_SEND = timedelta(seconds=60)
+# How long after a draft is closed the word still gets the system's own answer.
+_EXPIRED_NOTE = timedelta(minutes=30)
+_CLOSED_NOTE = timedelta(minutes=15)
+
+logger = logging.getLogger(__name__)
 
 
 class Refused(AiError):
@@ -96,15 +113,110 @@ def refusal(receipt, session, rows: list) -> str:
         if chat.filter(status="sent", updated_at__lte=seen_by, reply__contains=offer).exists():
             return "这条摘要之后我又发过别的消息"
         return "这条草稿的完整摘要和“直接回复确认”的提示没有成功发到这里"
-    pushed = m.AiDingTalkScheduleRun.objects.filter(
-        Q(completed_at__gt=last.updated_at) | Q(delivery_status="running"),
+    return _said_since(session, last.updated_at - _READ_MARGIN)
+
+
+def _pushed_since(session, moment) -> bool:
+    """Scheduled pushes to this person."""
+    return m.AiDingTalkScheduleRun.objects.filter(
+        Q(completed_at__gt=moment) | Q(delivery_status="running"),
         schedule__sender_id=session.sender_id,
-    ).exclude(schedule__target_type="group").exclude(status="denied")
-    return "这条摘要之后我又发过定时消息" if pushed.exists() else ""
+    ).exclude(schedule__target_type="group").exclude(status="denied").exists()
+
+
+def _notified_since(session, moment) -> bool:
+    """Bot notices to this person, whoever confirmed them: sent, failed, uncertain or still going."""
+    rows = AiConfirmedActionDraft.objects.filter(
+        Q(updated_at__gt=moment) | Q(status="confirmed", confirmed_at__gt=timezone.now() - _IN_FLIGHT),
+        action_kind="dingtalk_bot_notify_draft", confirmed_at__isnull=False,
+    )
+    for row in rows:
+        payload = json.loads(row.payload_json)
+        if payload["targetKind"] == "staff" and payload["targetId"].strip() == session.sender_id:
+            return True
+    return False
+
+
+def _reported_since(session, moment) -> bool:
+    """Reports this person had delivered from the web. A private one only goes to its requester."""
+    audits = PiBusinessAudit.objects.filter(
+        event_type__startswith="report_delivery_", action__owner_email=session.owner_email.lower())
+    if audits.filter(created_at__gt=moment).exists():
+        return True
+    # Dispatched with no receipt yet: the upload may still be on its way.
+    recent = audits.filter(created_at__gt=timezone.now() - _IN_FLIGHT)
+    return any(
+        recent.filter(event_type=f"report_delivery_{part}_dispatch").exclude(
+            action_id__in=audits.filter(event_type=f"report_delivery_{part}_receipt").values("action_id"),
+        ).exists()
+        for part in ("body", "attachment")
+    )
+
+
+def _alerted_since(session, moment) -> bool:
+    """tools/needs-human-alert-mac.mjs keeps one file per alert it sends, beside the runtime."""
+    base = os.getenv("TERUISI_MAC_SUPPORT_DIR", "").strip() or Path.home() / "Library/Application Support/TeruisiMac"
+    if not Path(base).is_dir():
+        raise FileNotFoundError("support directory")
+    after = (moment - _ALERT_SEND).timestamp()
+    try:
+        with os.scandir(Path(base) / "needs-human-alert") as entries:
+            return any(entry.name.endswith(".json") and entry.stat().st_mtime > after for entry in entries)
+    except FileNotFoundError:
+        return False  # No alert has ever been sent from this machine.
+
+
+def _said_since(session, moment) -> str:
+    """Why the summary may no longer be the last thing the robot said to this person, or ""."""
+    try:
+        for kind, said in (("定时消息", _pushed_since), ("通知", _notified_since),
+                           ("报告", _reported_since), ("人工处理提醒", _alerted_since)):
+            if said(session, moment):
+                return f"这条摘要之后我又发过{kind}"
+    except Exception as error:
+        logger.warning("dingtalk_quick_confirm_lookup_failed error=%s", type(error).__name__)
+        return "暂时查不到这条摘要之后我有没有发过别的消息"
+    return ""
+
+
+def closed_note(word: str, session, owner_email: str) -> str:
+    """Nothing is waiting: what became of the draft the word was probably meant for, or "".
+
+    Said by the system, so the model can never answer as if something had just run."""
+    now = timezone.now()
+    group = session.conversation_type == "2"
+    latest = None
+    for row in AiConfirmedActionDraft.objects.filter(
+        Q(updated_at__gt=now - _CLOSED_NOTE) | Q(expires_at__gt=now - _EXPIRED_NOTE),
+        owner_email=owner_email.lower(), source_channel="dingtalk",
+    ):
+        here = business_actions.bound_to(row, session.external_conversation_id)
+        if not here and (group or row.action_kind in business_actions.BUSINESS_KINDS):
+            continue
+        if row.confirmed_at:
+            moment, state = row.confirmed_at, "handled" if row.confirmed_at > now - _CLOSED_NOTE else ""
+        elif row.expires_at and row.expires_at <= now:
+            moment, state = row.expires_at, "expired" if row.expires_at > now - _EXPIRED_NOTE else ""
+        else:
+            moment, state = row.updated_at, "dropped" if row.status == "rejected" else ""
+        if state and (latest is None or moment > latest[0]):
+            latest = (moment, state, row)
+    if latest is None:
+        return ""
+    _, state, row = latest
+    verb = "执行" if word == "确认" else "取消"
+    if state == "handled":
+        return (f"⚠️ 这次没有{verb}：上一条「{row.title}」刚才已经确认过了"
+                f"（状态：{dingtalk_display.status_name(row.status)}），不会再处理一次。")
+    if state == "expired":
+        return f"⚠️ 这次没有{verb}：上一条「{row.title}」已过期，没有执行。需要的话请重新下指令。"
+    icon = "⚠️" if word == "确认" else "📌"
+    return f"{icon} 这次没有{verb}：上一条「{row.title}」已经取消或作废，没有执行。需要的话请重新下指令。"
 
 
 def refusal_reply(word: str, reason: str, rows: list, prefix: str) -> str:
-    lines = [f"这次没有{'执行' if word == '确认' else '取消'}：{reason}。"]
+    # The mark is given here: a headline without one gets a tick for words like 「成功」.
+    lines = [f"⚠️ 这次没有{'执行' if word == '确认' else '取消'}：{reason}。"]
     if rows:
         lines.append("待确认的有：")
         for row in rows:

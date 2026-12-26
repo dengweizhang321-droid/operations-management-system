@@ -802,7 +802,7 @@ def _auxiliary(action: str, payload: dict[str, Any], data: dict[str, Any], princ
 
 
 # Actions on one record; anything not named here or counted below needs the confirm code.
-_ONE_RECORD = {"create_single_plan", "update_guangdong_item", "update_cs_auto_analysis_settings",
+_ONE_RECORD = {"create_single_plan", "update_guangdong_item",
                "create_work_template", "update_work_template", *_KIND_ACTIONS["workflow_operation_action"]}
 
 
@@ -813,6 +813,8 @@ def why_code_only(payload: dict[str, Any]) -> str:
         return "它会发群消息"
     if action == "update_new_product_weekly_report_config":
         return "它会影响群消息"
+    if action == "update_cs_auto_analysis_settings":
+        return "它开关客服自动分析，影响之后的自动运行"
     if payload.get("acknowledgeStale"):
         return "这是按过期库存建单"
     if action in {"update_guangdong_supplier", "update_guangdong_category_rules", "update_inventory_settings"}:

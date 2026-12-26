@@ -219,7 +219,11 @@ def accept(config, data):
     message_id = opaque(data.get("msgId"), "msgId", 256)
     prompt, attachments = _extract_inbound_message(data)
     body = data.get("text") if isinstance(data.get("text"), dict) else {}
-    typed = data.get("msgtype") == "text" and not (body.get("isReplyMsg") or body.get("repliedMsg"))
+    content = data.get("content") if isinstance(data.get("content"), dict) else {}
+    # Only plain typed words count. Anything extra may be a quote of an older message.
+    typed = (data.get("msgtype") == "text" and set(body) <= {"content"}
+             and not (data.get("originalMsgId") or data.get("originalProcessQueryKey")
+                      or content.get("isReplyMsg") or content.get("repliedMsg")))
     if not attachments and not typed and _bare_word(prompt, kind):
         # A transcription, or an answer to some quoted message we do not keep: it needs the code.
         attachments = [{"kind": "not_typed"}]
@@ -358,7 +362,7 @@ def _handle_confirm_shortcut(
     if not m_confirm and not m_cancel:
         return None
     if principal.role not in {"operator", "admin"} or principal.scope is not None:
-        return "仅无数据范围限制的管理员或运营人员可在钉钉内确认或取消系统与业务操作草稿。", []
+        return "⚠️ 仅无数据范围限制的管理员或运营人员可在钉钉内确认或取消系统与业务操作草稿。", []
 
     conv_type = str(getattr(session, "conversation_type", "") or "")
     conv_id = str(getattr(session, "external_conversation_id", "") or "")
@@ -435,8 +439,8 @@ def _handle_confirm_shortcut(
             raise
         except AiError as err:
             if action_outcomes.is_unknown(err):
-                return dingtalk_display.chat_lines(f"确认码 {code}：{err}"), []
-            return dingtalk_display.chat_lines(f"确认码 {code} 执行未完成：{err}"), []
+                return dingtalk_display.chat_lines(f"⚠️ 确认码 {code}：{err}"), []
+            return dingtalk_display.chat_lines(f"⚠️ 确认码 {code} 执行未完成：{err}"), []
 
     code = m_cancel.group(1).upper()
     try:
@@ -452,11 +456,11 @@ def _handle_confirm_shortcut(
                 conversation_id=conv_id,
             )
         item = res["item"]
-        return f"已取消待确认草稿【{item['title']}】（确认码 {code}），未执行任何外部或系统写入。", []
+        return f"📌 已取消待确认草稿【{item['title']}】（确认码 {code}），未执行任何外部或系统写入。", []
     except dingtalk_confirm.Refused:
         raise
     except AiError as err:
-        return dingtalk_display.chat_lines(f"取消确认码 {code} 失败：{err}"), []
+        return dingtalk_display.chat_lines(f"⚠️ 取消确认码 {code} 失败：{err}"), []
 
 
 # Room left for the business summaries inside one message (plain_reply cuts at 3000).
@@ -594,12 +598,13 @@ def _format_and_render_reply(raw_reply: str, principal, existing_deliveries: lis
 
 
 def _handle_bare_word(receipt, word, principal, config_reader, session):
-    """「确认」/「取消」 with no code. None when nothing is waiting, so it stays an ordinary message."""
+    """「确认」/「取消」 with no code. None when nothing is or was lately waiting, so it stays an ordinary message."""
     if principal.role not in {"operator", "admin"} or principal.scope is not None:
         return None
     rows = dingtalk_confirm.listable(session, principal.email)
     if not rows:
-        return None
+        note = dingtalk_confirm.closed_note(word, session, principal.email)
+        return (note, []) if note else None
 
     def check():
         current = dingtalk_confirm.listable(session, principal.email)

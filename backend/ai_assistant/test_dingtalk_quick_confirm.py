@@ -1,12 +1,17 @@
 """Replying 「确认」 or 「取消」 without a code, driven through the real queue: accept, run, send."""
 from datetime import timedelta
+import os
+from pathlib import Path
+import tempfile
 from unittest.mock import patch
 
 from django.db.models import F
 from django.utils import timezone
 
-from . import action_drafts, business_actions, dingtalk, dingtalk_confirm, models as m
-from .policy import AiError
+from . import action_drafts, business_actions, dingtalk, dingtalk_confirm, dingtalk_transport, models as m
+from . import pi_business_report
+from .pi_models import PiBusinessAction, PiBusinessIntent, PiOperation, PiSession
+from .policy import AiError, digest
 from .project_models import AiConfirmedActionDraft
 from .test_business_actions import AUX, INV, WF, BusinessDraftCase
 
@@ -20,6 +25,13 @@ class QuickConfirmCase(BusinessDraftCase):
         super().setUp()
         self.outbox, self.asked, self.orders = [], [], {}
         self.model_reply, self.reply_fails, self.count = "好的", False, 0
+        # The alert records live beside the production runtime; tests get their own folder.
+        support = tempfile.TemporaryDirectory(prefix="quick-confirm-")
+        self.addCleanup(support.cleanup)
+        self.support = Path(support.name)
+        env = patch.dict(os.environ, {"TERUISI_MAC_SUPPORT_DIR": support.name})
+        env.start()
+        self.addCleanup(env.stop)
 
     # -- the channel -------------------------------------------------------
     def accept(self, words, *, group=False, sender="a", **extra):
@@ -153,9 +165,9 @@ class QuickConfirmTests(QuickConfirmCase):
     def test_an_expired_draft_is_not_confirmed(self):
         self.order(ONE)
         AiConfirmedActionDraft.objects.update(expires_at=timezone.now() - timedelta(seconds=1))
-        self.say("确认")
+        self.assertIn("已过期", self.say("确认"))
         self.assertEqual(self.statuses(), ["draft"])
-        self.assertEqual((self.sent, self.asked[-1]), ([], "确认"))
+        self.assertEqual((self.sent, self.asked), ([], ["帮我办"]))
 
     def test_sending_it_twice_runs_once(self):
         self.order(ONE)
@@ -353,7 +365,6 @@ class NeedsCodeTests(QuickConfirmCase):
             {"subAction": "update_plan_status", **plan}, {"subAction": "sync_plan_to_dingtalk", **plan},
             {"subAction": "update_guangdong_item"}, {"subAction": "update_guangdong_watchlist", "rows": [{}]},
             {"subAction": "create_product_line", "data": {"codes": ["A"]}},
-            {"subAction": "update_cs_auto_analysis_settings", "data": {}},
             *({"subAction": action} for action in business_actions._KIND_ACTIONS["workflow_operation_action"]),
             {"subAction": "create_work_template", "data": {}}, {"subAction": "update_work_template", "data": {}},
         ]
@@ -367,6 +378,7 @@ class NeedsCodeTests(QuickConfirmCase):
             {"subAction": "update_inventory_settings"}, {"subAction": "update_product_line", "data": {
                 "codes": ["A", "B"]}},
             {"subAction": "create_single_plan", "acknowledgeStale": True}, {"subAction": "something_new"},
+            {"subAction": "update_cs_auto_analysis_settings", "data": {}},
         ]
         for payload in direct:
             with self.subTest(payload):
@@ -377,3 +389,248 @@ class NeedsCodeTests(QuickConfirmCase):
         self.assertEqual(dingtalk_confirm.WORDS, ("确认", "取消"))
         with self.assertRaises(AiError):
             raise dingtalk_confirm.Refused("x")
+
+
+class SaidElsewhereTests(QuickConfirmCase):
+    """The robot also writes to a person outside the chat replies: the word may be answering that."""
+
+    def assert_needs_code(self, reply, reason):
+        self.assertIn("这次没有执行", reply)
+        self.assertIn(reason, reply)
+        self.assertIn(f"确认码 {self.codes()[0]}", reply)
+        self.assertEqual(self.statuses()[0], "draft")
+        self.assertEqual(self.sent, [])
+
+    def fresh(self):
+        """Start over: after a refusal the summary is no longer the last message anyway."""
+        AiConfirmedActionDraft.objects.all().delete()
+        m.AiDingTalkReceipt.objects.all().delete()
+        for model in (pi_business_report.PiBusinessAudit, PiBusinessAction, PiBusinessIntent, PiOperation, PiSession):
+            model.objects.all().delete()
+        self.count += 1
+        self.order(ONE, words=f"办{self.count}")
+
+    def notice(self, target="a", *, fail=False):
+        """An administrator confirms a proactive bot message on the web."""
+        item = action_drafts.create_draft(
+            {"actionKind": "dingtalk_bot_notify_draft", "title": "通知", "sourceChannel": "web",
+             "payload": {"title": "通知", "targetKind": "staff", "targetId": target,
+                         "content": "明天盘点，收到请回复确认"}}, self.a)["item"]
+        with patch.object(dingtalk_transport, "send_proactive_bot_message",
+                          side_effect=RuntimeError("lost") if fail else None, return_value={"ok": True}):
+            try:
+                action_drafts.confirm_and_execute(
+                    {"action": "confirm", "id": item["id"], "expectedDigest": item["payloadDigest"]},
+                    self.a, config_reader=lambda: self.config)
+            except Exception:
+                self.assertTrue(fail)
+        return AiConfirmedActionDraft.objects.get(id=item["id"])
+
+    def test_a_bot_notice_to_this_person_takes_the_word_away(self):
+        self.order(ONE)
+        self.notice()
+        self.assert_needs_code(self.say("确认"), "通知")
+
+    def test_a_bot_notice_that_failed_or_is_still_going_also_counts(self):
+        self.order(ONE)
+        row = self.notice(fail=True)
+        self.assertNotEqual(row.status, "executed")
+        self.assert_needs_code(self.say("确认"), "通知")
+        AiConfirmedActionDraft.objects.filter(id=row.id).delete()
+        self.fresh()
+        row = self.notice()
+        # Claimed before the summary arrived and still sending: it can land after it.
+        AiConfirmedActionDraft.objects.filter(id=row.id).update(
+            status="confirmed", updated_at=timezone.now() - timedelta(minutes=5),
+            confirmed_at=timezone.now() - timedelta(minutes=5))
+        self.assert_needs_code(self.say("确认"), "通知")
+
+    def test_a_notice_to_someone_else_or_before_the_summary_does_not_count(self):
+        self.notice()
+        AiConfirmedActionDraft.objects.update(updated_at=timezone.now() - timedelta(minutes=30))
+        self.order(ONE)
+        self.notice(target="b")
+        self.assertIn("已确认并执行", self.say("确认"))
+
+    def alert(self, *, age=0, name="k.json"):
+        folder = self.support / "needs-human-alert"
+        folder.mkdir(exist_ok=True)
+        record = folder / name
+        record.write_text('{"version":1,"status":"sent"}')
+        moment = timezone.now().timestamp() - age
+        os.utime(record, (moment, moment))
+        return folder
+
+    def test_a_needs_human_alert_takes_the_word_away(self):
+        self.order(ONE)
+        self.alert()
+        self.assert_needs_code(self.say("确认"), "人工处理")
+
+    def test_an_old_alert_does_not_count(self):
+        self.alert(age=3600)
+        self.order(ONE)
+        self.assertIn("已确认并执行", self.say("确认"))
+
+    def test_alert_records_that_cannot_be_read_need_the_code(self):
+        self.order(ONE)
+        folder = self.alert(age=3600)
+        folder.chmod(0)
+        self.addCleanup(folder.chmod, 0o700)
+        self.assert_needs_code(self.say("确认"), "查不到")
+        folder.chmod(0o700)
+        self.fresh()
+        with patch.dict(os.environ, {"TERUISI_MAC_SUPPORT_DIR": str(self.support / "nowhere")}):
+            self.assert_needs_code(self.say("确认"), "查不到")
+
+    def delivery(self, *phases, owner=None):
+        """A report confirmed on the web is being sent to its requester."""
+        owner = owner or self.a.email
+        session = PiSession.objects.create(id="ps", owner_email=owner, client_request_id="c", request_digest="d",
+                                           actor_role="admin")
+        operation = PiOperation.objects.create(id="po", session=session, client_request_id="c", request_digest="d",
+                                               epoch=1, generation=1, seq=1, actor_role="admin", status="succeeded")
+        intent = PiBusinessIntent.objects.create(
+            id="pi", session=session, parent_operation=operation, action_id="pa", action_type="deliver_report",
+            owner_email=owner, actor_role="admin", scope_json="null", epoch=1, generation=1,
+            user_message_digest="d", expires_at=timezone.now())
+        action = PiBusinessAction.objects.create(
+            id="pa", session=session, parent_operation=operation, user_intent=intent, invocation_id="i",
+            action_type="deliver_report", owner_email=owner, actor_role="admin", scope_json="null", epoch=1,
+            generation=1, request_digest="d")
+        for phase in phases:
+            pi_business_report._save(action, phase, {"sha": digest(phase)})
+
+    def test_a_report_delivery_takes_the_word_away(self):
+        for phase in ("body_dispatch", "attachment_dispatch"):
+            with self.subTest(phase):
+                self.fresh()
+                self.delivery(phase)
+                self.assert_needs_code(self.say("确认"), "报告")
+
+    def test_a_finished_delivery_counts_only_if_it_came_after_the_summary(self):
+        self.order(ONE)
+        self.delivery("body_dispatch", "body_receipt")
+        self.assert_needs_code(self.say("确认"), "报告")
+        pi_business_report.PiBusinessAudit.objects.update(created_at=timezone.now() - timedelta(minutes=5))
+        AiConfirmedActionDraft.objects.all().delete()
+        self.order(OTHER, words="再办")
+        self.assertIn("已确认并执行", self.say("确认"))
+
+    def test_someone_elses_report_delivery_does_not_count(self):
+        self.order(ONE)
+        self.delivery("body_dispatch", owner=self.b.email)
+        self.assertIn("已确认并执行", self.say("确认"))
+
+    def test_a_source_that_cannot_be_queried_needs_the_code(self):
+        for name in ("_pushed_since", "_notified_since", "_reported_since", "_alerted_since"):
+            self.fresh()
+            with self.subTest(name), patch.object(dingtalk_confirm, name, side_effect=RuntimeError("down")):
+                self.assert_needs_code(self.say("确认"), "查不到")
+
+    def test_a_scheduled_push_still_being_sent_counts(self):
+        self.order(ONE)
+        schedule = m.AiDingTalkSchedule.objects.create(
+            id="s1", name="日报", prompt="x", cadence="daily", hour=9, minute=0, target_type="person",
+            target_id="a", sender_id="a", owner_email=self.a.email)
+        m.AiDingTalkScheduleRun.objects.create(
+            id="r1", schedule=schedule, schedule_version=1, scheduled_at=timezone.now(), status="ready",
+            delivery_status="running")
+        self.assert_needs_code(self.say("确认"), "定时")
+
+    def test_a_word_sent_within_two_seconds_of_the_summary_needs_the_code(self):
+        for seconds, outcome in ((1, "draft"), (5, "executed")):
+            with self.subTest(seconds):
+                self.fresh()
+                m.AiDingTalkReceipt.objects.update(created_at=timezone.now() - timedelta(seconds=30),
+                                                   updated_at=timezone.now() - timedelta(seconds=seconds))
+                self.accept("确认")
+                self.work()
+                self.assertEqual(self.statuses(), [outcome])
+
+
+class NothingWaitingTests(QuickConfirmCase):
+    def assert_fixed_reply(self, words, expected, icon="⚠️"):
+        before = len(self.asked)
+        reply = self.say(words)
+        self.assertEqual(len(self.asked), before, "the word must not reach the model")
+        self.assertIn(expected, reply)
+        self.assertIn(icon, reply)
+        self.assertNotIn("✅", reply)
+        return reply
+
+    def test_an_expired_draft_is_answered_by_the_system(self):
+        self.order(ONE)
+        AiConfirmedActionDraft.objects.update(expires_at=timezone.now() - timedelta(seconds=1))
+        self.assert_fixed_reply("确认", "已过期")
+        self.assert_fixed_reply("取消", "已过期")
+        self.assertEqual(self.sent, [])
+
+    def test_a_long_expired_draft_is_left_to_the_model(self):
+        self.order(ONE)
+        AiConfirmedActionDraft.objects.update(expires_at=timezone.now() - timedelta(hours=1))
+        self.say("确认")
+        self.assertEqual(self.asked[-1], "确认")
+
+    def test_the_word_again_after_it_ran(self):
+        self.order(ONE)
+        self.say("确认")
+        self.assert_fixed_reply("确认", "已经")
+        self.assert_fixed_reply("取消", "已经")
+        self.assertEqual(self.statuses(), ["executed"])
+        self.assertEqual(len(self.sent), 1)
+
+    def test_the_word_again_after_it_was_cancelled(self):
+        self.order(ONE)
+        self.assertNotIn("✅", self.say("取消"))
+        self.assertIn("📌", self.outbox[-1])
+        self.assert_fixed_reply("确认", "取消或作废")
+
+    def test_a_draft_of_another_chat_is_not_mentioned(self):
+        self.order(ONE, group=True)
+        AiConfirmedActionDraft.objects.update(expires_at=timezone.now() - timedelta(seconds=1))
+        self.say("确认")
+        self.assertEqual(self.asked[-1], "确认")
+
+
+class NoGreenTickTests(QuickConfirmCase):
+    def test_every_way_of_not_running_is_marked_as_a_warning(self):
+        # 「成功」 in the reason must not turn into a tick.
+        self.reply_fails = True
+        self.order(ONE)
+        self.reply_fails = False
+        reply = self.say("确认")
+        self.assertIn("没有成功发到这里", reply)
+        self.assertIn("⚠️", reply)
+        self.assertNotIn("✅", reply)
+
+    def test_a_coded_command_that_fails_and_a_cancel(self):
+        self.order(ONE, OTHER)
+        with patch.object(action_drafts, "confirm_by_code",
+                          side_effect=AiError("写入结果不确定，可能已经成功", "conflict", 409)):
+            reply = self.say(f"确认 {self.codes()[0]}")
+        self.assertIn("⚠️", reply)
+        self.assertNotIn("✅", reply)
+        reply = self.say(f"取消 {self.codes()[1]}")
+        self.assertIn("📌", reply)
+        self.assertNotIn("✅", reply)
+
+
+class QuoteTests(QuickConfirmCase):
+    def test_anything_besides_the_typed_words_needs_the_code(self):
+        base = {"robotCode": "robot", "senderCorpId": "corp", "senderStaffId": "a", "conversationType": "1",
+                "conversationId": "p-a", "msgtype": "text"}
+        for number, extra in enumerate((
+                {"text": {"content": "确认", "quoteMessage": {"msgId": "x"}}},
+                {"text": {"content": "确认"}, "originalMsgId": "x"},
+                {"text": {"content": "确认"}, "originalProcessQueryKey": "x"},
+                {"text": {"content": "确认"}, "content": {"isReplyMsg": True, "repliedMsg": {}}})):
+            with self.subTest(number):
+                AiConfirmedActionDraft.objects.all().delete()
+                m.AiDingTalkReceipt.objects.all().delete()
+                self.order(ONE, words=f"办{number}")
+                dingtalk.accept(self.config, {**base, **extra, "msgId": f"q{number}",
+                                              "createAt": int(timezone.now().timestamp() * 1000)})
+                self.work()
+                self.assertEqual(self.statuses(), ["draft"])
+                self.assertIn("引用回复", self.outbox[-1])
+                self.later()
