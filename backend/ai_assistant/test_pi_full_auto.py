@@ -178,6 +178,42 @@ class PiFullAutoAuthorizationTests(TestCase):
             self.assertEqual(dispatch.call_count, 2)
             self.assertFalse(again["replayed"])
 
+    def test_switching_back_within_a_turn_is_written_again(self):
+        session, _ = self._create_codex_session(self.admin, tag="toggle", executionAuthorization="full_auto")
+        operation = self._full_auto_operation(session, 5)
+        receipt = ({"channel": "system_config_update", "result": {"ok": True}}, None)
+
+        def switch(on, number):
+            return pi_full_auto.run_command("prepare_dingtalk_action_draft", {
+                "actionKind": "system_config_update_draft", "title": f"全体同事问答 {number}",
+                "payload": {"target": "dingtalk_colleagues", "allowAllColleagues": on},
+            }, operation, self.admin, f"req-switch-{number}")
+
+        def status(value, number):
+            return pi_full_auto.run_command("execute_inventory_plan_action", {
+                "subAction": "update_plan_status", "title": "改状态", "planIds": ["p1"], "status": value,
+            }, operation, self.admin, f"req-status-{number}")
+
+        for change, first, second in ((switch, True, False), (status, "ordered", "cancelled")):
+            with self.subTest(change=change.__name__), mock.patch(
+                    "ai_assistant.action_drafts.dispatch_action_payload", return_value=receipt) as dispatch:
+                replies = [change(value, number) for number, value in enumerate((first, second, first, first))]
+                self.assertEqual(dispatch.call_count, 3)
+                self.assertEqual([reply["replayed"] for reply in replies], [False, False, False, True])
+                self.assertIn("已经是这个状态", replies[-1]["message"])
+
+    def test_a_repeated_send_stays_blocked_after_other_sends(self):
+        session, _ = self._create_codex_session(self.admin, tag="sends", executionAuthorization="full_auto")
+        operation = self._full_auto_operation(session, 6)
+        receipt = ({"channel": "dws_bridge", "result": {"ok": True}}, None)
+        with mock.patch("ai_assistant.action_drafts.dispatch_action_payload", return_value=receipt) as dispatch:
+            for number, content in enumerate(("甲", "乙", "甲")):
+                pi_full_auto.run_command("prepare_dingtalk_action_draft", {
+                    "actionKind": "dingtalk_bot_notify_draft", "title": "通知",
+                    "payload": {"targetKind": "group", "targetId": "cid-ops", "content": content},
+                }, operation, self.admin, f"req-send-{number}")
+        self.assertEqual(dispatch.call_count, 2)
+
     def test_a_partly_failed_batch_is_not_reported_as_success(self):
         session, _ = self._create_codex_session(self.admin, tag="partial", executionAuthorization="full_auto")
         operation = self._full_auto_operation(session, 4)

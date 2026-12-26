@@ -70,6 +70,13 @@ def action_family(payload: dict[str, Any]) -> str:
     return "create_plans" if sub_action in _PLAN_CREATIONS else sub_action
 
 
+def sets_a_value(action_kind: str, payload: dict[str, Any]) -> bool:
+    """A state or switch change, which may rightly run again later (on, off, on). The rest add or send."""
+    if action_kind == "system_config_update_draft":
+        return str(payload.get("target") or "") in {"dingtalk_colleagues", "dingtalk_schedule", "default_model"}
+    return action_kind == "dingtalk_calendar_reschedule_draft" or str(payload.get("subAction") or "").startswith("update_")
+
+
 def content_digest(action_kind: str, payload: dict[str, Any]) -> str:
     """Identity of what would be written: wording, confirmation flags and plan remarks do not count."""
     # A draft written from the system summary holds merged values; what was asked is the comparable part.

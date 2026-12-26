@@ -357,7 +357,10 @@ def run_command(name: str, args: dict[str, Any], operation: PiOperation, princip
             status="executed",
             receipt_json__contains=f'"operationId":"{operation.id}"',
         ).order_by("-created_at")[:200]
-        existing = next((row for row in ran if action_outcomes.row_content_digest(row) == content), None)
+        sets_value = action_outcomes.sets_a_value(action_kind, clean_payload)
+        # A value is already at its target only if nothing of this kind was written since.
+        existing = next((row for row in ran[:1 if sets_value else 200]
+                         if action_outcomes.row_content_digest(row) == content), None)
         if existing is not None:
             rec = action_drafts.draft_record(existing)
             return {
@@ -371,9 +374,10 @@ def run_command(name: str, args: dict[str, Any], operation: PiOperation, princip
                 "summary": rec["summary"],
                 "receipt": rec["receipt"],
                 "complete": not rec["shortfall"],
-                "message": f"本轮已执行过内容相同的动作「{rec['title']}」，这次没有重复写入。"
+                "message": (f"已经是这个状态：本轮刚执行过「{rec['title']}」，这次没有重复写入。" if sets_value
+                            else f"本轮已执行过内容相同的动作「{rec['title']}」，这次没有重复写入。")
                 + (f"上次没有全部成功：{rec['shortfall']}。" if rec["shortfall"] else "")
-                + "用户确实要再建一份时，请他在新消息里说明。",
+                + ("" if sets_value else "用户确实要再建一份时，请他在新消息里说明。"),
             }
         now = timezone.now()
         # A write still running or with an unknown result is never started again, however it
