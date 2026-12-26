@@ -71,3 +71,10 @@ export function resolvePrincipalStores(storeKeys: readonly string[]): StoreRef[]
   if (result.length === 0) throw new StoreScopeError("你负责的店已停用，请联系管理员");
   return result;
 }
+
+/** Every registered store for the permission settings page; disabled ones are marked, not hidden. */
+export function listRegisteredStores(): Array<{ storeKey: string; platform: StorePlatform; name: string; enabled: boolean }> {
+  return [...registeredStores().values()].map((row) => ({
+    storeKey: row.storeKey, platform: row.platform as StorePlatform, name: row.shopName?.trim() || row.storeKey, enabled: row.enabled === true,
+  }));
+}

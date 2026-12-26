@@ -238,3 +238,10 @@ test("no route has opened itself to store accounts yet", () => {
     .map((file) => path.relative(root, file));
   assert.deepEqual(opened, []);
 });
+
+test("the store list for the settings page is read-only and for an unrestricted admin", () => {
+  const route = readFileSync(new URL("../app/api/access-control/stores/route.ts", import.meta.url), "utf8");
+  assert.match(route, /requireAppPrincipal\(\["admin"\]\);\n\s+requireUnrestrictedDataScope\(principal, "用户权限"\);/);
+  assert.doesNotMatch(route, /export async function (POST|PUT|PATCH|DELETE)/);
+});
+
