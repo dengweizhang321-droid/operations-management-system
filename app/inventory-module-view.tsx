@@ -1056,7 +1056,7 @@ export default function InventoryView({ customStartDate, customEndDate, currentU
         const initResponse = await fetch("/api/imports/inventory/chunks", {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({ action: "init", fileName: file.name, fileSizeBytes: file.size, chunkCount, fingerprint }),
+          body: JSON.stringify({ action: "init", fileName: file.name, fileSizeBytes: file.size, chunkCount, fingerprint, snapshotDate }),
         });
         const initPayload = await initResponse.json().catch(() => null) as InventoryChunkUploadResponse | null;
         if (!initResponse.ok || !initPayload?.ok || !initPayload.upload) throw new Error(initPayload?.message || "无法初始化库存分片上传");
