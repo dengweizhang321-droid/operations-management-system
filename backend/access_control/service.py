@@ -7,13 +7,17 @@ from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
 
+import os
+
 from .models import (
     AccessControlDataRevision,
     AccessControlWriteAuthority,
     AccessRole,
     AppUser,
+    LoginIdentity,
     PermissionAuditEvent,
     StaffProfile,
+    StaffSession,
 )
 from .page_catalog import JOB_LABELS, NO_COST_JOBS, STORE_PAGES
 from .policy import (
@@ -34,6 +38,8 @@ from .store_scope import StoreScopeError, resolve_store
 BOOTSTRAP_ADMIN_EMAIL = "dengweizhang321@gmail.com"
 ZERO_DIGEST = "0" * 64
 PROFILE_FIELDS = ("jobLabel", "pages", "canViewCost")
+IDENTITY_FIELDS = ("dingtalkCorpId", "dingtalkStaffId", "botEnabled")
+BOT_ALLOWED_ROLES = ("analyst", "operator", "admin")
 EMPTY_SCOPE = {"warehouses": [], "channels": [], "platforms": []}
 
 
@@ -62,7 +68,88 @@ def user_state(user: AppUser) -> dict[str, Any]:
         "updatedAt": user.updated_at.astimezone(datetime_timezone.utc).isoformat(),
         # Only store-bound accounts carry grants; other records stay as before.
         **(_profile_state(user) if _is_store_scope(scope) else {}),
+        **_identity_state(user),
     }
+
+
+def _identity_state(user: AppUser) -> dict[str, Any]:
+    identity = LoginIdentity.objects.filter(user_id=user.email).first()
+    if identity is None:
+        return {}
+    return {
+        "dingtalkCorpId": identity.corp_id,
+        "dingtalkStaffId": identity.staff_id,
+        "botEnabled": identity.bot_enabled is True,
+        "dingtalkLinked": True,
+    }
+
+
+def _requested_identity(payload: dict[str, Any]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    if "dingtalkCorpId" in payload:
+        corp_id = payload["dingtalkCorpId"]
+        if not isinstance(corp_id, str) or len(corp_id.strip()) > 128:
+            raise AccessControlError("钉钉组织 ID 无效")
+        result["dingtalkCorpId"] = corp_id.strip()
+    if "dingtalkStaffId" in payload:
+        staff_id = payload["dingtalkStaffId"]
+        if not isinstance(staff_id, str) or len(staff_id.strip()) > 128:
+            raise AccessControlError("钉钉工号无效")
+        result["dingtalkStaffId"] = staff_id.strip()
+    if "botEnabled" in payload:
+        if not isinstance(payload["botEnabled"], bool):
+            raise AccessControlError("钉钉机器人开关只能是开或关")
+        result["botEnabled"] = payload["botEnabled"]
+    return result
+
+
+def _validate_and_merge_identity(values: dict[str, Any], user_email: str, existing: LoginIdentity | None) -> dict[str, Any] | None:
+    req = values.get("identity") or {}
+    if not req and existing is None:
+        return None
+    staff_id = req["dingtalkStaffId"] if "dingtalkStaffId" in req else (existing.staff_id if existing else "")
+    corp_id = req["dingtalkCorpId"] if "dingtalkCorpId" in req else (existing.corp_id if existing else os.getenv("TERUISI_DINGTALK_LOGIN_CORP_ID", "").strip())
+    bot_enabled = req["botEnabled"] if "botEnabled" in req else (existing.bot_enabled if existing else False)
+    if bot_enabled:
+        if values["role"] not in BOT_ALLOWED_ROLES or _is_store_scope(values["scope"]):
+            if existing and existing.bot_enabled and "botEnabled" not in req:
+                raise AccessControlError("请先关闭钉钉机器人开关，再降为查看者或绑定店铺")
+            raise AccessControlError("查看者或店铺账号不能开启钉钉机器人")
+        if not staff_id:
+            raise AccessControlError("开启钉钉机器人前必须先填写钉钉工号")
+    if not staff_id:
+        return None
+    if not corp_id:
+        raise AccessControlError("绑定钉钉工号时必须配置组织 ID（corpId）")
+    clash = LoginIdentity.objects.filter(corp_id=corp_id, staff_id=staff_id).exclude(user_id=user_email).exists()
+    if clash:
+        raise AccessControlError("这个钉钉工号已经绑定了其他账号", code="conflict", status=409)
+    return {"corp_id": corp_id, "staff_id": staff_id, "bot_enabled": bot_enabled}
+
+
+def _save_identity(user_email: str, merged: dict[str, Any] | None, *, explicit_clear: bool, actor_email: str, now: datetime) -> None:
+    if merged is None:
+        if explicit_clear:
+            LoginIdentity.objects.filter(user_id=user_email).delete()
+        return
+    existing = LoginIdentity.objects.filter(user_id=user_email).first()
+    if existing is None:
+        LoginIdentity.objects.create(
+            user_id=user_email, provider="dingtalk", corp_id=merged["corp_id"],
+            staff_id=merged["staff_id"], bot_enabled=merged["bot_enabled"],
+            status="active", updated_at=now, updated_by=actor_email,
+        )
+    else:
+        changed_person = existing.corp_id != merged["corp_id"] or existing.staff_id != merged["staff_id"]
+        existing.corp_id = merged["corp_id"]
+        existing.staff_id = merged["staff_id"]
+        existing.bot_enabled = merged["bot_enabled"]
+        existing.status = "active"
+        if changed_person:
+            existing.union_id = None
+        existing.updated_at = now
+        existing.updated_by = actor_email
+        existing.save()
 
 
 def _is_store_scope(scope: dict[str, list[str]] | None) -> bool:
@@ -295,7 +382,7 @@ def list_audits(*, page: int, page_size: int, target_email: str = "", action: st
 
 
 def _validated_mutation(payload: dict[str, Any], *, creating: bool) -> dict[str, Any]:
-    allowed = {"email", "displayName", "role", "status", "scope", "expectedVersion", "reason", *PROFILE_FIELDS}
+    allowed = {"email", "displayName", "role", "status", "scope", "expectedVersion", "reason", *PROFILE_FIELDS, *IDENTITY_FIELDS}
     if not creating:
         allowed.add("unbindStores")
     if set(payload) - allowed:
@@ -314,6 +401,7 @@ def _validated_mutation(payload: dict[str, Any], *, creating: bool) -> dict[str,
             "scope": normalize_scope(payload["scope"]),
             "reason": payload.get("reason", "").strip() if isinstance(payload.get("reason", ""), str) else "",
             "profile": _requested_profile(payload),
+            "identity": _requested_identity(payload),
             "unbind_stores": payload.get("unbindStores", False),
         }
     except PolicyError as error:
@@ -352,12 +440,14 @@ def create_user(payload: dict[str, Any], *, actor_email: str, actor_role: str, r
         if AppUser.objects.filter(email=values["email"]).exists():
             raise AccessControlError("用户已存在", code="conflict", status=409)
         grants = _grants_after(values, {})
+        merged_identity = _validate_and_merge_identity(values, values["email"], None)
         now = timezone.now()
         user = AppUser.objects.create(
             email=values["email"], display_name=values["display_name"], role_id=values["role"],
             status=values["status"], scope=values["scope"], created_at=now, updated_at=now,
         )
         _save_profile(user.email, grants, actor_email=actor_email, now=now)
+        _save_identity(user.email, merged_identity, explicit_clear=False, actor_email=actor_email, now=now)
         after = user_state(user)
         PermissionAuditEvent.objects.create(
             request_id=request_id, actor_email=actor_email, actor_role=actor_role,
@@ -383,12 +473,20 @@ def update_user(target_email: str, payload: dict[str, Any], *, actor_email: str,
         _check_store_binding(values, before["scope"]["stores"] if _is_store_scope(before["scope"]) else [])
         _assert_admin_invariant(user.email, values["role"], values["status"], values["scope"])
         grants = _grants_after(values, before)
+        existing_identity = LoginIdentity.objects.filter(user_id=user.email).first()
+        merged_identity = _validate_and_merge_identity(values, user.email, existing_identity)
+        identity_changed = (
+            ("dingtalkStaffId" in values["identity"] and values["identity"]["dingtalkStaffId"] != (existing_identity.staff_id if existing_identity else ""))
+            or ("dingtalkCorpId" in values["identity"] and values["identity"]["dingtalkCorpId"] != (existing_identity.corp_id if existing_identity else ""))
+            or ("botEnabled" in values["identity"] and values["identity"]["botEnabled"] != (existing_identity.bot_enabled if existing_identity else False))
+        )
         if (
             user.display_name == values["display_name"]
             and user.role_id == values["role"]
             and user.status == values["status"]
             and user.scope == values["scope"]
             and all(before.get(key) == value for key, value in values["profile"].items())
+            and not identity_changed
         ):
             raise AccessControlError("用户权限没有变化")
         user.display_name = values["display_name"]
@@ -399,6 +497,12 @@ def update_user(target_email: str, payload: dict[str, Any], *, actor_email: str,
         user.updated_at = timezone.now()
         user.save()
         _save_profile(user.email, grants, actor_email=actor_email, now=user.updated_at)
+        explicit_clear = "dingtalkStaffId" in values["identity"] and values["identity"]["dingtalkStaffId"] == ""
+        _save_identity(user.email, merged_identity, explicit_clear=explicit_clear, actor_email=actor_email, now=user.updated_at)
+        # Disabling, changing store/pages/cost/role, or updating identity revokes all active sessions immediately.
+        StaffSession.objects.filter(user_id=user.email, revoked_at__isnull=True).update(
+            revoked_at=user.updated_at, revoke_reason="permissions_updated",
+        )
         after = user_state(user)
         PermissionAuditEvent.objects.create(
             request_id=request_id, actor_email=actor_email, actor_role=actor_role,

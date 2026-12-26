@@ -26,7 +26,7 @@ const DATA_MODES: ReadonlyArray<{ mode: DataMode; title: string; note: string }>
   { mode: "store", title: "只看指定店铺", note: "只读，其他店和全公司数据都看不到" },
 ];
 
-export default function AccessUserForm({ form, saved, roles, stores, saving, storesFailed, onChange, onSave, onUnbind, onGenerateEmail, onRetryStores }: {
+export default function AccessUserForm({ form, saved, roles, stores, saving, storesFailed, onChange, onSave, onUnbind, onGenerateEmail, onRetryStores, onRevokeSessions }: {
   form: AccessForm;
   saved: AccessUser | null;
   roles: Role[];
@@ -38,6 +38,7 @@ export default function AccessUserForm({ form, saved, roles, stores, saving, sto
   onSave: () => void;
   onUnbind: () => void;
   onGenerateEmail: () => void;
+  onRevokeSessions?: () => void;
 }) {
   const storeName = storeNamer(stores);
   const bound = boundStores(saved).length > 0;
@@ -66,9 +67,23 @@ export default function AccessUserForm({ form, saved, roles, stores, saving, sto
         <label><span>显示名称</span><input type="text" value={form.displayName} onChange={(event) => set({ displayName: event.target.value })} /></label>
         <label><span>应用角色{store ? "（绑定店铺的只能是查看者）" : ""}</span><select value={store ? "viewer" : form.role} disabled={store} onChange={(event) => set({ role: event.target.value })}>{roles.map((role) => <option key={role.code} value={role.code}>{role.label}</option>)}</select></label>
         <label><span>账号状态</span><select value={form.status} onChange={(event) => set({ status: event.target.value as AccessForm["status"] })}><option value="active">启用</option><option value="disabled">停用</option></select></label>
-        <label className="perm-later"><span>钉钉工号<Later /></span><input type="text" disabled placeholder="钉钉登录做好后，在这里填员工 UserID" /></label>
+        <label><span>钉钉工号（staffId）</span><input type="text" value={form.dingtalkStaffId ?? ""} placeholder="登录和钉钉机器人共用，如 user1234" onChange={(event) => set({ dingtalkStaffId: event.target.value })} /></label>
       </div>
-      <p className="hint">如果这个人在用钉钉机器人，要同时改机器人配置，否则机器人下次重启会启动不了。</p>
+      <div className="toggle-row" style={{ marginTop: "10px" }}>
+        <div>
+          <strong>能用钉钉机器人</strong>
+          <small>{store || form.role === "viewer" ? "查看者或店铺账号不能开启钉钉机器人；降为查看者前需先关闭。" : "需先填钉钉工号。角色、范围、启停实时以权限设置为准。"}</small>
+        </div>
+        <button
+          type="button"
+          role="switch"
+          aria-label="能用钉钉机器人"
+          aria-checked={form.botEnabled === true}
+          className={`toggle ${form.botEnabled ? "on" : ""}`}
+          disabled={(!form.botEnabled && (store || form.role === "viewer" || !(form.dingtalkStaffId ?? "").trim()))}
+          onClick={() => onChange((value) => ({ ...value, botEnabled: !value.botEnabled }))}
+        ><i /></button>
+      </div>
       {!saved && <p className="hint">同事没有邮箱？<button type="button" className="secondary-button" onClick={onGenerateEmail}>自动生成账号名</button></p>}
     </div>
 
@@ -133,10 +148,10 @@ export default function AccessUserForm({ form, saved, roles, stores, saving, sto
       </div> : <p>{form.mode === "all" ? "能看。" : "随数据范围一起开放，不能单独关。"}单独的成本开关只用于“只看指定店铺”的账号。</p>}
     </div>
 
-    <div className="perm-sec perm-later">
-      <h3>登录<Later /></h3>
-      <p>最近登录：暂无　　现在的登录设备：暂无</p>
-      <button type="button" className="secondary-button" disabled>全部踢下线</button>
+    <div className="perm-sec">
+      <h3>登录会话</h3>
+      <p>停用、换店、改权限会自动撤销全部会话；丢失电脑可立即全部踢下线。</p>
+      <button type="button" className="secondary-button perm-danger" disabled={saving || !saved || !onRevokeSessions} onClick={() => onRevokeSessions?.()}>全部踢下线</button>
     </div>
 
     <div className="perm-sec">

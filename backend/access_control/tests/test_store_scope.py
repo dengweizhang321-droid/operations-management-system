@@ -430,8 +430,15 @@ class EveryRouteRefusesStoreAccountsTests(TestCase):
 
     # Local health probes: they take no identity and return no business rows.
     PROBES = {"/health/live", "/health/ready", "/health/business-smoke", "/api/market/health/reads"}
-    # Machine endpoints with their own credential; no user identity is read at all.
-    OWN_CREDENTIAL = {"/api/ai/pi/gateway", "/api/ai/pi/n8n-admission"}
+    # Machine endpoints with their own credential; pre-auth login/session endpoints verify signature only.
+    OWN_CREDENTIAL = {
+        "/api/ai/pi/gateway",
+        "/api/ai/pi/n8n-admission",
+        "/api/access-control/login/start",
+        "/api/access-control/login/complete",
+        "/api/access-control/session/resolve",
+        "/api/access-control/session/revoke",
+    }
     # One upload endpoint checks its binary content type before it reads the identity.
     ATTEMPTS = [("GET", "application/json"), *((method, "application/json") for method in ("POST", "PUT", "PATCH", "DELETE")),
                 ("POST", "application/octet-stream")]

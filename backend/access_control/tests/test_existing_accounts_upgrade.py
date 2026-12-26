@@ -53,7 +53,7 @@ class ExistingAccountsKeepTheirPermissionsTests(TransactionTestCase):
         before = self.rows()
         self.assertEqual(len(before), len(EXISTING) + AppUser.objects.filter(email=ADMIN).count())
 
-        self.migrate("0002_staff_profiles")
+        self.migrate("0003_staff_login_sessions")
         self.assertEqual(self.rows(), before)
 
         # Saving through the upgraded service, changing only the name, changes no permission.

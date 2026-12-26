@@ -10,10 +10,11 @@ from django.http import HttpRequest, JsonResponse
 from django.utils import timezone
 from django.views.decorators.http import require_GET, require_POST, require_http_methods
 
-from sales.auth import Principal, PrincipalEnvelopeError, verify_principal
+from sales.auth import Principal, PrincipalEnvelopeError, verify_principal, verify_service_signature
 
 from .models import AccessControlDataRevision, AccessControlWriteAuthority, AccessControlWriteRequestReceipt
 from .policy import PolicyError, normalize_display_name, normalize_email
+from . import staff_login
 from .service import (
     AccessControlError,
     create_user,
@@ -219,3 +220,101 @@ def audits(request: HttpRequest) -> JsonResponse:
         return _json(payload, revision=revision_header())
     except Exception as error:
         return _error(error, "权限审计读取失败")
+
+
+@require_POST
+def login_start(request: HttpRequest) -> JsonResponse:
+    try:
+        verify_service_signature(request)
+        payload = _body(request)
+        source_ip = str(payload.get("sourceIp") or "")
+        result = staff_login.start_login(source_ip=source_ip)
+        return _json(result, revision=revision_header())
+    except Exception as error:
+        return _error(error, "登录暂时不可用")
+
+
+@require_POST
+def login_complete(request: HttpRequest) -> JsonResponse:
+    try:
+        verify_service_signature(request)
+        payload = _body(request)
+        result = staff_login.complete_login(
+            code=str(payload.get("code") or ""),
+            state=str(payload.get("state") or ""),
+            nonce=str(payload.get("nonce") or ""),
+            source_ip=str(payload.get("sourceIp") or ""),
+            user_agent=str(payload.get("userAgent") or ""),
+        )
+        return _json(result, revision=revision_header())
+    except Exception as error:
+        return _error(error, "没有访问权限，请联系管理员")
+
+
+@require_POST
+def session_resolve(request: HttpRequest) -> JsonResponse:
+    try:
+        verify_service_signature(request)
+        payload = _body(request)
+        result = staff_login.resolve_session(str(payload.get("token") or ""))
+        return _json(result, revision=revision_header())
+    except Exception as error:
+        return _error(error, "登录已失效，请重新扫码登录")
+
+
+@require_POST
+def session_revoke(request: HttpRequest) -> JsonResponse:
+    try:
+        verify_service_signature(request)
+        payload = _body(request)
+        revoked = staff_login.revoke_session(
+            str(payload.get("token") or ""),
+            reason="logout",
+            ip=str(payload.get("sourceIp") or ""),
+        )
+        return _json({"ok": True, "revoked": revoked}, revision=revision_header())
+    except Exception as error:
+        return _error(error, "退出登录失败")
+
+
+@require_POST
+def user_sessions_revoke(request: HttpRequest, email: str) -> JsonResponse:
+    try:
+        _admin(request)
+        normalized = normalize_email(email)
+        count = staff_login.revoke_all_user_sessions(normalized, reason="admin_revoke")
+        return _json({"ok": True, "revokedCount": count}, revision=revision_header())
+    except Exception as error:
+        return _error(error, "踢下线操作失败")
+
+
+@require_http_methods(["GET", "POST"])
+def access_events(request: HttpRequest) -> JsonResponse:
+    try:
+        if request.method == "GET":
+            _admin(request)
+            payload = staff_login.list_access_events(
+                page=_positive(request.GET.get("page"), 1, 10_000),
+                page_size=_positive(request.GET.get("pageSize"), 50, 100),
+                user_email=(request.GET.get("userEmail") or "").strip(),
+                event_type=(request.GET.get("eventType") or "").strip(),
+            )
+            return _json(payload, revision=revision_header())
+        verify_service_signature(request)
+        payload = _body(request)
+        event_type = str(payload.get("eventType") or "").strip()
+        if event_type not in {"page_view", "denied"}:
+            raise AccessControlError("访问事件类型无效")
+        staff_login.record_event(
+            event_type=event_type,
+            user_email=str(payload.get("userEmail") or ""),
+            display_name=str(payload.get("displayName") or ""),
+            page=str(payload.get("page") or ""),
+            store_keys=payload.get("storeKeys") if isinstance(payload.get("storeKeys"), list) else [],
+            reason=str(payload.get("reason") or ""),
+            ip=str(payload.get("ip") or ""),
+            dedupe_page_view=(event_type == "page_view"),
+        )
+        return _json({"ok": True}, revision=revision_header())
+    except Exception as error:
+        return _error(error, "访问记录处理失败")

@@ -18,6 +18,10 @@ export type AccessUser = {
   jobLabel?: string;
   pages?: string[];
   canViewCost?: boolean;
+  dingtalkCorpId?: string;
+  dingtalkStaffId?: string;
+  botEnabled?: boolean;
+  dingtalkLinked?: boolean;
 };
 
 /** all: no limit; scope: platforms, channels, warehouses; store: named stores only. */
@@ -40,6 +44,9 @@ export type AccessForm = {
   expectedVersion?: number;
   savedLists?: Record<ListKey, string[]>;
   hadBoundStores?: boolean;
+  dingtalkCorpId?: string;
+  dingtalkStaffId?: string;
+  botEnabled?: boolean;
 };
 
 type ListKey = "platforms" | "channels" | "warehouses";
@@ -104,6 +111,9 @@ export function formFromUser(user: AccessUser): AccessForm {
     expectedVersion: user.version,
     savedLists: { platforms: [...(scope?.platforms ?? [])], channels: [...(scope?.channels ?? [])], warehouses: [...(scope?.warehouses ?? [])] },
     hadBoundStores: Boolean(scope?.stores?.length),
+    dingtalkCorpId: user.dingtalkCorpId ?? "",
+    dingtalkStaffId: user.dingtalkStaffId ?? "",
+    botEnabled: user.botEnabled === true,
   };
 }
 
@@ -150,6 +160,19 @@ export function buildSubmission(form: AccessForm, saved: AccessUser | null): Sub
     : form.mode === "scope"
       ? { warehouses: formList(form, "warehouses"), channels: formList(form, "channels"), platforms: formList(form, "platforms") }
       : { ...emptyScope(), ...(withStores ? { stores: [...form.stores] } : {}) };
+  const identityFields: Record<string, unknown> = {};
+  const nextStaffId = (form.dingtalkStaffId ?? "").trim();
+  const nextCorpId = (form.dingtalkCorpId ?? "").trim();
+  const nextBot = form.botEnabled === true;
+  if (nextStaffId !== (saved?.dingtalkStaffId ?? "") || (saved?.dingtalkLinked && nextStaffId === "")) {
+    identityFields.dingtalkStaffId = nextStaffId;
+  }
+  if (nextCorpId !== (saved?.dingtalkCorpId ?? "") && nextCorpId) {
+    identityFields.dingtalkCorpId = nextCorpId;
+  }
+  if (nextBot !== (saved?.botEnabled === true)) {
+    identityFields.botEnabled = nextBot;
+  }
   return {
     payload: {
       email: form.email.trim().toLowerCase(),
@@ -160,6 +183,7 @@ export function buildSubmission(form: AccessForm, saved: AccessUser | null): Sub
       reason: form.reason.trim(),
       // The server refuses these three on any account without a store.
       ...(withStores ? { jobLabel: form.job, pages: form.pages, canViewCost: form.cost } : {}),
+      ...identityFields,
       ...(saved ? { expectedVersion: form.expectedVersion } : {}),
     },
   };

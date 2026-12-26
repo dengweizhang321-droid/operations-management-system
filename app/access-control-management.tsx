@@ -7,6 +7,7 @@ import {
   type AccessForm, type AccessUser,
 } from "@/lib/auth/access-form";
 import AuditPane from "./access-control/audit-pane";
+import AccessEventsPane from "./access-control/access-events-pane";
 import UnbindDialog from "./access-control/unbind-dialog";
 import AccessUserForm, { storeNamer, type Role, type StoreOption } from "./access-control/user-form";
 import "./access-control-management.css";
@@ -14,7 +15,7 @@ import "./access-control-management.css";
 type Pane = "users" | "access" | "audit";
 const PANES: ReadonlyArray<{ id: Pane; label: string; later?: boolean }> = [
   { id: "users", label: "账号与权限" },
-  { id: "access", label: "登录与访问", later: true },
+  { id: "access", label: "登录与访问" },
   { id: "audit", label: "权限审计" },
 ];
 
@@ -186,6 +187,16 @@ export default function AccessControlManagement({ canManage }: { canManage: bool
     }, saved.email);
   };
 
+  const revokeSessions = () => {
+    if (!saved) return;
+    void run(async () => {
+      const resp = await fetch(`/api/access-control/users/${encodeURIComponent(saved.email)}/sessions/revoke`, { method: "POST" });
+      const data = await resp.json().catch(() => null) as { revokedCount?: number; error?: string } | null;
+      if (!resp.ok) throw new SaveError(errorMessage(data, "踢下线失败"), "");
+      setNotice(`已踢下线 ${data?.revokedCount ?? 0} 个活跃会话。`);
+    }, saved.email);
+  };
+
   // Never retried automatically: the person looks at what changed and decides again.
   const reloadAccount = async (email: string) => {
     setPrompt(null);
@@ -258,17 +269,12 @@ export default function AccessControlManagement({ canManage }: { canManage: bool
           <AccessUserForm form={form} saved={saved} roles={roles} stores={stores} saving={saving} onChange={setForm} onSave={submit}
             storesFailed={Boolean(storeError)} onRetryStores={() => void loadStores()}
             onUnbind={() => setPrompt({ kind: "unbind" })}
+            onRevokeSessions={revokeSessions}
             onGenerateEmail={() => setForm((value) => ({ ...value, email: newStaffEmail(new Set(users.map((user) => user.email)), (length) => crypto.getRandomValues(new Uint8Array(length))) }))} />
         </section>
       </>}
 
-      {pane === "access" && <section className="panel perm-later">
-        <div className="section-header"><div><h2>最近登录和访问<i className="perm-tag later">后续开放</i></h2><p>钉钉登录上线后才会有记录。</p></div></div>
-        <table className="perm-table">
-          <thead><tr><th>时间</th><th>姓名</th><th>店铺</th><th>做了什么</th><th>结果</th></tr></thead>
-          <tbody><tr><td colSpan={5}>暂无记录</td></tr></tbody>
-        </table>
-      </section>}
+      {pane === "access" && <AccessEventsPane storeName={storeName} />}
 
       {pane === "audit" && <AuditPane key={auditVersion} accounts={users} roleName={roleName} storeName={storeName} onRefresh={() => void load()} />}
     </div>
