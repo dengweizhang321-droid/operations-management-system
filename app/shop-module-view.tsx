@@ -11,7 +11,7 @@ import { aggregateStorePeriods, storePeriodKey, type StoreGranularity, type Stor
 import { NetshopNavigation } from "./netshop/shared/navigation";
 import { netshopColumnModules, netshopColumnCapabilities, preloadNetshopColumn, resetNetshopColumnScope } from "./netshop/shared/module-slots";
 import ModuleLoadingState from "./shell/module-loading-state";
-import { NetshopLayoutBoundary, NetshopLayoutSwitcher, useNetshopIntegratedLayout } from "./netshop/shared/integrated-layout";
+import { NetshopLayoutBoundary, useNetshopIntegratedLayout } from "./netshop/shared/integrated-layout";
 import "./netshop/shared/integrated-layout.css";
 import { netshopColumnPageDetails } from "./netshop/shared/page-context";
 import { defaultShopLocationContext, type ShopLocationContext, type ShopDrillScope } from "./shell/shop-context";
@@ -1732,6 +1732,7 @@ function ClassicShopView({ range, customStartDate, customEndDate, periodKind, on
 }
 
 const { Component: BalancedOverview, controller: balancedOverviewCode } = createReloadableLazy("shop-balanced", () => import("./netshop-overview/balanced-overview"));
+const { Component: B2bAnalysisView, controller: b2bAnalysisCode } = createReloadableLazy("shop-b2b", () => import("./netshop/b2b/B2bAnalysisView"));
 function ShopViewContent(props: ShopViewProps & {
   overview: import("./shell/navigation-contract").StoreOverviewLocation;
   onOverviewChange: (next: import("./shell/navigation-contract").StoreOverviewLocation) => void;
@@ -1747,26 +1748,42 @@ function ShopViewContent(props: ShopViewProps & {
   const [classicOutlets, setClassicOutlets] = useState<string[]>([]);
   const [classicPlatforms, setClassicPlatforms] = useState<string[]>([]);
   const [balancedRetry, setBalancedRetry] = useState(0);
+  const [b2bActive, setB2bActive] = useState(false);
+  const [b2bRetry, setB2bRetry] = useState(0);
+  const [classicFallback, setClassicFallback] = useState(false);
   const [columnRetry, setColumnRetry] = useState(0);
+  const handleSelectNetshopView = useCallback((view: OutletTab) => {
+    setB2bActive(false);
+    props.onModuleViewChange(view);
+  }, [props]);
+  const openShopAnalysisDirect = useCallback((platform: "京东" | "天猫", shopKey: string) => {
+    setB2bActive(false);
+    props.onContextChange?.({ platforms: [platform], outlets: [shopKey], dimension: "spu", q: "", page: 1, product: null });
+    props.onModuleViewChange("analysis");
+  }, [props]);
   const prepareNetshopView = useCallback((view: OutletTab) => {
     if (view === "outlets") {
-      if (props.overview.view === "balanced") void balancedOverviewCode.preload();
+      if (props.overview.view === "balanced" || !classicFallback) void balancedOverviewCode.preload();
       return;
     }
     preloadNetshopColumn(view);
-  }, [props.overview.view]);
-  const switcher = props.moduleView === "outlets" ? <div className="overview-view-switch" role="group" aria-label="网店总览视图">{(["classic", "balanced"] as const).map(view => <button type="button" key={view} aria-pressed={props.overview.view === view} onMouseEnter={() => { if (view === "balanced") void balancedOverviewCode.preload(); }} onClick={() => props.onOverviewChange({ ...props.overview, view })}>{view === "classic" ? "旧视图" : "新视图"}</button>)}</div> : !integrated && props.moduleView === "analysis" && netshopColumnModules.analysis && props.onContextChange ? <div className="overview-view-switch" role="group" aria-label="店铺分析视图">{(["panorama", "legacy"] as const).map(mode => <button type="button" key={mode} aria-pressed={(props.context?.analysisMode ?? "panorama") === mode} onClick={() => props.onContextChange!({ analysisMode: mode })}>{mode === "legacy" ? "原ERP分析" : "店铺全景"}</button>)}</div> : null;
+  }, [props.overview.view, classicFallback]);
+  const switcher = !integrated && props.moduleView === "analysis" && netshopColumnModules.analysis && props.onContextChange ? <div className="overview-view-switch" role="group" aria-label="店铺分析视图">{(["panorama", "legacy"] as const).map(mode => <button type="button" key={mode} aria-pressed={(props.context?.analysisMode ?? "panorama") === mode} onClick={() => props.onContextChange!({ analysisMode: mode })}>{mode === "legacy" ? "原ERP分析" : "店铺全景"}</button>)}</div> : null;
   const Column = props.moduleView === "outlets" || props.moduleView === "analysis" && props.context?.analysisMode === "legacy" ? undefined : netshopColumnModules[props.moduleView];
-  useAiPageDetails("shop", netshopColumnPageDetails(props.moduleView, props.context ?? defaultShopLocationContext, props.periodKind ?? salesRangeMap[props.range]), Boolean(Column));
-  const returnNavigation = (props.moduleView === "products" || props.moduleView === "analysis") && props.context?.returnTo && props.onReturn ? <div className="overview-view-switch"><button type="button" onClick={props.onReturn}>返回原范围</button></div> : null;
+  useAiPageDetails("shop", netshopColumnPageDetails(props.moduleView, props.context ?? defaultShopLocationContext, props.periodKind ?? salesRangeMap[props.range]), Boolean(Column) && !b2bActive);
+  const returnNavigation = !b2bActive && (props.moduleView === "products" || props.moduleView === "analysis") && props.context?.returnTo && props.onReturn ? <div className="overview-view-switch"><button type="button" onClick={props.onReturn}>返回原范围</button></div> : null;
+  if (b2bActive) {
+    return <><NetshopNavigation active={props.moduleView} b2bActive onChange={handleSelectNetshopView} onPrepareView={prepareNetshopView} onOpenB2b={() => setB2bActive(true)} onOpenCustomerService={() => props.onNavigate("customer_service", undefined, "manager")} /><ModuleErrorBoundary resetKey={`shop-b2b-${b2bRetry}`} onRetry={() => { resetReloadableLazyScope("shop-b2b"); setB2bRetry(v => v + 1); }} onOpenDashboard={() => setB2bActive(false)} returnLabel="返回网店分析"><Suspense fallback={<ModuleLoadingState title="正在加载企业购分析">正在按需载入京东企业购子集分析…</ModuleLoadingState>}><B2bAnalysisView startDate={props.customStartDate} endDate={props.customEndDate} periodKind={props.periodKind ?? salesRangeMap[props.range]} onApplyPeriod={props.onApplyPeriod} currentUser={props.currentUser} onOpenImport={() => props.onNavigate("import")} onOpenShopAnalysis={openShopAnalysisDirect} /></Suspense></ModuleErrorBoundary></>;
+  }
   if (Column && props.onContextChange && props.onDrill && props.onReturn) {
     const columnView = props.moduleView as Exclude<OutletTab, "outlets">;
     const columnLabel = columnView === "analysis" ? "店铺分析" : columnView === "platforms" ? "平台对比" : columnView === "products" ? "商品表现" : "推广分析";
-    return <><NetshopNavigation active={props.moduleView} onChange={props.onModuleViewChange} onPrepareView={prepareNetshopView} onOpenCustomerService={() => props.onNavigate("customer_service", undefined, "manager")} />{(props.moduleView === "analysis" || props.moduleView === "products" || props.moduleView === "promotion") && <NetshopLayoutSwitcher label={props.moduleView === "analysis" ? "店铺分析" : props.moduleView === "products" ? "商品表现" : "推广分析"} />}{switcher}{returnNavigation}<ModuleErrorBoundary resetKey={`shop-col-${columnView}-${columnRetry}`} onRetry={() => { resetNetshopColumnScope(columnView); setColumnRetry(v => v + 1); }} onOpenDashboard={() => props.onModuleViewChange("outlets")} returnLabel="返回网店总览"><Suspense fallback={<ModuleLoadingState title={`正在加载${columnLabel}`}>正在按需载入网店分析子模块…</ModuleLoadingState>}><Column startDate={props.customStartDate} endDate={props.customEndDate} periodKind={props.periodKind ?? salesRangeMap[props.range]} context={props.context ?? defaultShopLocationContext} onContextChange={props.onContextChange} onDrill={props.onDrill} onReturn={props.onReturn} currentUser={props.currentUser} onModuleViewChange={props.onModuleViewChange} onApplyPeriod={props.onApplyPeriod} onNavigate={props.onNavigate} supportsPromotionProductDrill={Boolean(netshopColumnModules.promotion) && netshopColumnCapabilities.supportsPromotionProductDrill} /></Suspense></ModuleErrorBoundary></>;
+    return <><NetshopNavigation active={props.moduleView} onChange={handleSelectNetshopView} onPrepareView={prepareNetshopView} onOpenB2b={() => { void b2bAnalysisCode.preload(); setB2bActive(true); }} onOpenCustomerService={() => props.onNavigate("customer_service", undefined, "manager")} />{switcher}{returnNavigation}<ModuleErrorBoundary resetKey={`shop-col-${columnView}-${columnRetry}`} onRetry={() => { resetNetshopColumnScope(columnView); setColumnRetry(v => v + 1); }} onOpenDashboard={() => props.onModuleViewChange("outlets")} returnLabel="返回网店总览"><Suspense fallback={<ModuleLoadingState title={`正在加载${columnLabel}`}>正在按需载入网店分析子模块…</ModuleLoadingState>}><Column startDate={props.customStartDate} endDate={props.customEndDate} periodKind={props.periodKind ?? salesRangeMap[props.range]} context={props.context ?? defaultShopLocationContext} onContextChange={props.onContextChange} onDrill={props.onDrill} onReturn={props.onReturn} currentUser={props.currentUser} onModuleViewChange={handleSelectNetshopView} onApplyPeriod={props.onApplyPeriod} onNavigate={props.onNavigate} supportsPromotionProductDrill={Boolean(netshopColumnModules.promotion) && netshopColumnCapabilities.supportsPromotionProductDrill} /></Suspense></ModuleErrorBoundary></>;
   }
-  return <>{props.moduleView === "analysis" && props.onContextChange && <NetshopLayoutSwitcher label="店铺分析" />}{switcher}{props.moduleView === "outlets" && props.overview.view === "balanced" ? <>
-    <NetshopNavigation active={props.moduleView} onChange={props.onModuleViewChange} onPrepareView={prepareNetshopView} onOpenCustomerService={() => props.onNavigate("customer_service", undefined, "manager")} />
-    <ModuleErrorBoundary resetKey={`balanced-${balancedRetry}`} onRetry={() => { resetReloadableLazyScope("shop-balanced"); setBalancedRetry(v => v + 1); }} onOpenDashboard={() => props.onOverviewChange({ ...props.overview, view: "classic" })} returnLabel="返回旧视图"><Suspense fallback={<ModuleLoadingState title="正在加载新视图">正在按需载入均衡网店总览…</ModuleLoadingState>}><BalancedOverview options={props.overview} onChange={props.onOverviewChange} startDate={props.customStartDate} endDate={props.customEndDate} periodKind={props.periodKind ?? salesRangeMap[props.range]} onApplyPeriod={props.onApplyPeriod} currentUser={props.currentUser} onClassic={() => props.onOverviewChange({ ...props.overview, view: "classic" })} /></Suspense></ModuleErrorBoundary>
+  const showPurePlatformOverview = props.moduleView === "outlets" && (!classicFallback || props.overview.view === "balanced");
+  return <>{switcher}{showPurePlatformOverview ? <>
+    <NetshopNavigation active={props.moduleView} onChange={handleSelectNetshopView} onPrepareView={prepareNetshopView} onOpenB2b={() => { void b2bAnalysisCode.preload(); setB2bActive(true); }} onOpenCustomerService={() => props.onNavigate("customer_service", undefined, "manager")} />
+    <ModuleErrorBoundary resetKey={`balanced-${balancedRetry}`} onRetry={() => { resetReloadableLazyScope("shop-balanced"); setBalancedRetry(v => v + 1); }} onOpenDashboard={() => { setClassicFallback(true); props.onOverviewChange({ ...props.overview, view: "classic" }); }} returnLabel="返回旧视图"><Suspense fallback={<ModuleLoadingState title="正在加载网店总览">正在按需载入纯平台网店总览…</ModuleLoadingState>}><BalancedOverview options={props.overview} onChange={props.onOverviewChange} startDate={props.customStartDate} endDate={props.customEndDate} periodKind={props.periodKind ?? salesRangeMap[props.range]} onApplyPeriod={props.onApplyPeriod} currentUser={props.currentUser} onClassic={() => { setClassicFallback(true); props.onOverviewChange({ ...props.overview, view: "classic" }); }} onOpenShopAnalysis={openShopAnalysisDirect} /></Suspense></ModuleErrorBoundary>
   </> : <ClassicShopView {...props} platformSelection={classicPlatforms} onPlatformSelectionChange={setClassicPlatforms} outletSelection={classicOutlets} onOutletSelectionChange={setClassicOutlets} />}</>;
 }
 
