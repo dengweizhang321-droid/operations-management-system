@@ -589,49 +589,55 @@ def start_stack() -> None:
     spawned: dict[str, tuple] = {}
     ai_writer_started = False
 
-    for name, port, db_role, process_role, read_only, expected_field, auth_prefix in SERVICES:
-        existing = django_pids.get(name)
-        # The listener decides whether the port is free; a failed connect does not.
-        owners = confirmed_listeners(port)
-        if existing and owners == [existing["pid"]]:
-            ok, _ = probe_django_ready(port, expected_field, process_role)
-            if ok:
-                continue
+    error = None
+    try:
+        for name, port, db_role, process_role, read_only, expected_field, auth_prefix in SERVICES:
+            existing = django_pids.get(name)
+            # The listener decides whether the port is free; a failed connect does not.
+            owners = confirmed_listeners(port)
+            if existing and owners == [existing["pid"]]:
+                ok, _ = probe_django_ready(port, expected_field, process_role)
+                if ok:
+                    continue
 
-        if owners or is_port_listening(port):
-            raise RuntimeError(f"端口 {port} ({name}) 已被其他进程占用")
+            if owners or is_port_listening(port):
+                raise RuntimeError(f"端口 {port} ({name}) 已被其他进程占用")
 
-        env = build_service_env((name, port, db_role, process_role, read_only, expected_field, auth_prefix), ctx)
-        max_body = int(env["TERUISI_DJANGO_MAX_BODY_BYTES"])
-        if name == "ai.writer":
-            ai_writer_started = True
-        out_path = LOGS_DIR / f"{name}.stdout.log"
-        err_path = LOGS_DIR / f"{name}.stderr.log"
-        args = [
-            str(VENV_PYTHON), "-m", "waitress",
-            f"--listen=127.0.0.1:{port}",
-            "--threads=24" if name == "ai.writer" else "--threads=4",
-            "--connection-limit=40",
-            "--channel-timeout=320" if name == "ai.writer" else "--channel-timeout=35",
-            f"--ident=teruisi-mac-{process_role}",
-            "--max-request-header-size=32768",
-            f"--max-request-body-size={max_body}",
-            "--no-expose-tracebacks",
-            "teruisi_backend.wsgi:application",
-        ]
-        with out_path.open("ab") as out_f, err_path.open("ab") as err_f:
-            proc = subprocess.Popen(
-                args, cwd=str(BACKEND), env=env,
-                stdin=subprocess.DEVNULL, stdout=out_f, stderr=err_f,
-                start_new_session=True,
-            )
-        django_pids.pop(name, None)
-        spawned[name] = (proc, port, process_role)
+            env = build_service_env((name, port, db_role, process_role, read_only, expected_field, auth_prefix), ctx)
+            max_body = int(env["TERUISI_DJANGO_MAX_BODY_BYTES"])
+            if name == "ai.writer":
+                ai_writer_started = True
+            out_path = LOGS_DIR / f"{name}.stdout.log"
+            err_path = LOGS_DIR / f"{name}.stderr.log"
+            args = [
+                str(VENV_PYTHON), "-m", "waitress",
+                f"--listen=127.0.0.1:{port}",
+                "--threads=24" if name == "ai.writer" else "--threads=4",
+                "--connection-limit=40",
+                "--channel-timeout=320" if name == "ai.writer" else "--channel-timeout=35",
+                f"--ident=teruisi-mac-{process_role}",
+                "--max-request-header-size=32768",
+                f"--max-request-body-size={max_body}",
+                "--no-expose-tracebacks",
+                "teruisi_backend.wsgi:application",
+            ]
+            with out_path.open("ab") as out_f, err_path.open("ab") as err_f:
+                proc = subprocess.Popen(
+                    args, cwd=str(BACKEND), env=env,
+                    stdin=subprocess.DEVNULL, stdout=out_f, stderr=err_f,
+                    start_new_session=True,
+                )
+            django_pids.pop(name, None)
+            spawned[name] = (proc, port, process_role)
+    except Exception as exc:
+        error = exc  # what already started is still recorded below
 
     save_pids(records)
     print("Waiting for all 23 Django services to pass /health/ready ...", flush=True)
     deadline = time.monotonic() + 45
     failed = record_spawned(records, spawned, deadline)
+    if error:
+        raise error
     if failed:
         raise RuntimeError(f"以下 Django 服务没有启动成功，未登记进程号（详见各自的 stderr 日志）：{failed}")
     pending = list(SERVICES)

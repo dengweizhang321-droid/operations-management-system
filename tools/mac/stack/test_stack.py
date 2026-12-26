@@ -829,6 +829,15 @@ class StartStackRecordTests(DjangoStackCase):
             self.start()
         self.assertEqual(self.saved(), {"sales.reader": self.spawned[0].pid})
 
+    def test_a_failure_at_the_second_service_keeps_the_first_record(self):
+        # Another checkout's service holds the second port.
+        other = self.spawn_service(self.services[1], cwd=self.fake_backend(self.tree.root / "other-checkout"))
+        with self.assertRaisesRegex(RuntimeError, "sales.writer"):
+            self.start()
+        self.assertEqual(self.saved(), {"sales.reader": self.spawned[0].pid})
+        self.assertEqual(stack_process.confirmed_listeners(self.services[0][1]), [self.spawned[0].pid])
+        self.assertIsNone(other.poll())
+
     def test_nothing_starts_when_the_listeners_cannot_be_queried(self):
         with patch.object(self.vs, "confirmed_listeners", side_effect=RuntimeError("无法查询端口 1 的监听进程")), \
                 self.assertRaisesRegex(RuntimeError, "无法查询端口"):
