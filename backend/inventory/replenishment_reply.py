@@ -272,10 +272,16 @@ def _resend_target(approval_id: int, actor_email: str) -> ReplenishmentSubmissio
 
 
 def _names_of(submission) -> list[str]:
-    """认这次备货的叫法：备货编号；还没排到编号的用下单时刻。"""
+    """认这次备货的叫法：备货编号；还没排到编号的用下单时刻，同一分钟里下过几次的再加序号。"""
     numbers = [run.main_no(approval) for approval in run.approvals_of(submission.id)]
-    return [number for number in numbers if number] or [
-        f"{submission.created_at.astimezone(run.SHANGHAI):%H:%M}"]
+    if named := [number for number in numbers if number]:
+        return named
+    clock = f"{submission.created_at.astimezone(run.SHANGHAI):%H:%M}"
+    start = submission.created_at.replace(second=0, microsecond=0)
+    same = list(ReplenishmentSubmission.objects.filter(  # 做完的也数上，叫法才不会变
+        confirmed_by=submission.confirmed_by, created_at__gte=start, created_at__lt=start + timedelta(minutes=1),
+    ).order_by("created_at", "id").values_list("id", flat=True))
+    return [f"{clock}-{same.index(submission.id) + 1}", clock] if len(same) > 1 else [clock]
 
 
 def _ask_first(submission, approval, engine: run.Engine) -> dict[str, object]:

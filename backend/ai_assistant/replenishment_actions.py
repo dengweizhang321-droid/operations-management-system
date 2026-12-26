@@ -31,8 +31,8 @@ REPLY_WORDS = {
 }
 # 带备货编号的几句（比对时空格已经去掉）。
 _COMMANDS = (
-    (re.compile(r"继续(备货\d{1,12}|\d{2}:\d{2})"), "continue"),
-    (re.compile(r"继续(\d{2})：(\d{2})"), "continue"),
+    (re.compile(r"继续(备货\d{1,12}|\d{2}:\d{2}(?:-\d{1,2})?)"), "continue"),
+    (re.compile(r"继续(\d{2})：(\d{2}(?:-\d{1,2})?)"), "continue"),
     (re.compile(r"(?:已经发起了|已发起)(备货\d{1,12})"), "declared"),
     (re.compile(r"没(?:有)?发起(备货\d{1,12})"), "not_launched"),
     (re.compile(r"群里有了(备货\d{1,12})"), "group_sent"),
