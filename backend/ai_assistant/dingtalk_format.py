@@ -1374,7 +1374,8 @@ def render_executive_chart_png(title: str, analysis: dict[str, Any] | None) -> b
     if not _CHROME_RENDER_SEMAPHORE.acquire(timeout=_CHROME_RENDER_ACQUIRE_TIMEOUT_SECONDS):
         return None
     try:
-        with tempfile.TemporaryDirectory(prefix="teruisi-dt-chart-") as tmpdir:
+        # A helper process of Chrome may still be writing into the profile when it has exited.
+        with tempfile.TemporaryDirectory(prefix="teruisi-dt-chart-", ignore_cleanup_errors=True) as tmpdir:
             html_path = Path(tmpdir) / "card.html"
             png_path = Path(tmpdir) / "card.png"
             html_path.write_text(html_str, encoding="utf-8")
@@ -1382,6 +1383,11 @@ def render_executive_chart_png(title: str, analysis: dict[str, Any] | None) -> b
                 [
                     MAC_CHROME_BIN,
                     "--headless=new",
+                    # Never the user's daily profile. The mock keychain goes only with a throwaway one.
+                    f"--user-data-dir={Path(tmpdir) / 'profile'}",
+                    "--use-mock-keychain",
+                    "--no-first-run",
+                    "--no-default-browser-check",
                     "--disable-gpu",
                     "--no-sandbox",
                     "--hide-scrollbars",

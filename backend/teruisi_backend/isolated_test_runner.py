@@ -12,7 +12,8 @@ from __future__ import annotations
 
 from django.db import connections
 from django.db import transaction
-from django.test.runner import DiscoverRunner
+
+from .test_runner import NoRealChromeRunner
 
 
 PROTECTED_SQL_TABLES = frozenset({
@@ -55,7 +56,7 @@ def _finance_truncate_guard_state(connection, targets):
     return tuple(states)
 
 
-class IsolatedPostgresTestRunner(DiscoverRunner):
+class IsolatedPostgresTestRunner(NoRealChromeRunner):
     def setup_databases(self, **kwargs):
         old_config = super().setup_databases(**kwargs)
         self._patched_flush = []
