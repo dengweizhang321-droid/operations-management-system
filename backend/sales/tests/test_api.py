@@ -135,9 +135,10 @@ class SalesApiContractTests(TransactionTestCase):
         # Count fact reads separately from live authority/revision fences.
         # The combined trend query removes one sales scan; warm page/sort reads
         # additionally reuse the full-range category aggregation and facets.
+        # One of these is the sales data cutoff lookup that aligns the period.
         fact_queries = [row for row in captured if '"sales_order_lines"' in row["sql"]]
-        self.assertLessEqual(len(fact_queries), 6)
-        self.assertLessEqual(len(captured), 20)
+        self.assertLessEqual(len(fact_queries), 7)
+        self.assertLessEqual(len(captured), 21)
 
     @patch.dict("os.environ", {"TERUISI_DJANGO_INTERNAL_SECRET": TEST_SECRET})
     def test_category_detail_uses_platform_plus_shop_identity(self) -> None:

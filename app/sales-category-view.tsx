@@ -43,7 +43,12 @@ type CategoryDetailMetric = CategoryMetric & {
   };
 };
 
-type CategoryAnalysisResponse = {
+type EffectivePeriod = {
+  effectiveRange: { startDate: string; endDate: string; endExclusive: string; timezone: string };
+  periodAdjustedToDataCutoff: boolean;
+};
+
+type CategoryAnalysisResponse = EffectivePeriod & {
   range: { startDate: string; endDate: string; endExclusive: string; timezone: string };
   comparisonPeriods: {
     weekOverWeek: {
@@ -111,7 +116,7 @@ type SubdivisionMetric = CategoryDetailMetric & {
   productsTruncated: boolean;
 };
 
-type CategorySubdivisionsResponse = {
+type CategorySubdivisionsResponse = EffectivePeriod & {
   range: { startDate: string; endDate: string; endExclusive: string; timezone: string };
   comparisonPeriods: CategoryAnalysisResponse["comparisonPeriods"];
   dataCutoffDate: string | null;
@@ -227,6 +232,13 @@ function formatComparison(value: number | null) {
   return `${value > 0 ? "+" : ""}${formatRate(value)}`;
 }
 
+// Alignment ends the period on the sales data cutoff, so the effective end is that cutoff.
+function alignedPeriodNote(data: EffectivePeriod | null) {
+  if (!data?.periodAdjustedToDataCutoff) return "";
+  const { startDate, endDate } = data.effectiveRange;
+  return `（销售数据截止 ${endDate}，实际统计 ${startDate} 至 ${endDate}）`;
+}
+
 function comparisonTone(value: number | null) {
   return value === null || value === 0 ? "muted-text" : value > 0 ? "green-text" : "red-text";
 }
@@ -315,11 +327,11 @@ const sortableColumns: Array<{ key: CategorySortKey; label: string }> = [
 /** "parent" rolls 三级 labels up into their 二级类目; single-level majors look the same either way. */
 type SubdivisionLevel = "parent" | "leaf";
 
-function CategorySubdivisionTab({ identity, startDate, endDate, filters, onFiltersChange, channelOptions }: {
-  identity?: unknown; startDate: string; endDate: string; filters: SalesSharedFilters;
+function CategorySubdivisionTab({ identity, range, startDate, endDate, filters, onFiltersChange, channelOptions }: {
+  identity?: unknown; range?: string; startDate: string; endDate: string; filters: SalesSharedFilters;
   onFiltersChange: (filters: SalesSharedFilters) => void; channelOptions: string[];
 }) {
-  const scopeKey = JSON.stringify([startDate, endDate, filters.channels, filters.platforms, filters.outletKeys, filters.productQuery.trim()]);
+  const scopeKey = JSON.stringify([range, startDate, endDate, filters.channels, filters.platforms, filters.outletKeys, filters.productQuery.trim()]);
   const [view, setView] = useState<{ majorCategory: string; level: SubdivisionLevel; sortBy: SubdivisionSortKey; direction: SortDirection; page: number; scope: string }>(
     { majorCategory: "直饮机", level: "parent", sortBy: "netSalesCents", direction: "desc", page: 1, scope: scopeKey });
   // A changed filter scope always starts from the first page without an extra effect.
@@ -356,6 +368,7 @@ function CategorySubdivisionTab({ identity, startDate, endDate, filters, onFilte
       setError("");
       try {
         const query = new URLSearchParams({ startDate, endDate, majorCategory, level, sortBy, direction, page: String(page), pageSize: String(pageSize) });
+        if (range) query.set("range", range);
         filters.channels.forEach((value) => query.append("channel", value));
         filters.platforms.forEach((value) => query.append("platform", value));
         filters.outletKeys.forEach((value) => query.append("outlet", value));
@@ -373,7 +386,7 @@ function CategorySubdivisionTab({ identity, startDate, endDate, filters, onFilte
       }
     })();
     return () => { window.clearTimeout(timeout); controller.abort(); };
-  }, [startDate, endDate, filters.channels, filters.platforms, filters.outletKeys, filters.productQuery, majorCategory, level, sortBy, direction, page, retryKey, requestKey]);
+  }, [range, startDate, endDate, filters.channels, filters.platforms, filters.outletKeys, filters.productQuery, majorCategory, level, sortBy, direction, page, retryKey, requestKey]);
 
   const patchView = (patch: Partial<typeof view>) => setView({ ...view, page: 1, ...patch, scope: scopeKey });
   const toggleExpanded = (label: string) => {
@@ -421,7 +434,7 @@ function CategorySubdivisionTab({ identity, startDate, endDate, filters, onFilte
   };
 
   const settingsPanel = <section className="panel category-filter-panel category-analysis-settings" aria-label="品类细分设置">
-    <div className="category-filter-heading"><div><span className="eyebrow">SUBDIVISION SETTINGS</span><h2>品类细分设置</h2><p>{startDate} 至 {endDate} · 公共筛选（渠道、平台、店铺、商品搜索）已同步应用；顶部品类多选不作用于品类细分；趋势固定按日。</p></div></div>
+    <div className="category-filter-heading"><div><span className="eyebrow">SUBDIVISION SETTINGS</span><h2>品类细分设置</h2><p>{startDate} 至 {endDate}{alignedPeriodNote(data)} · 公共筛选（渠道、平台、店铺、商品搜索）已同步应用；顶部品类多选不作用于品类细分；趋势固定按日。</p></div></div>
     <div className="category-filter-layout">
       <div className="category-level-field"><span>归集依据</span><strong>货品细分映射</strong><small>按吉客云规格代码归集，手动归类优先</small></div>
       <div className="category-filter-controls">
@@ -510,13 +523,13 @@ function CategorySubdivisionTab({ identity, startDate, endDate, filters, onFilte
       </>;
     })();
 
-  return <>{settingsPanel}<StableReadContent owner={JSON.stringify([startDate, endDate])} identity={identity} pending={loading || !data} complete={Boolean(data)} error={Boolean(error)}>{body}</StableReadContent></>;
+  return <>{settingsPanel}<StableReadContent owner={JSON.stringify([range, startDate, endDate])} identity={identity} pending={loading || !data} complete={Boolean(data)} error={Boolean(error)}>{body}</StableReadContent></>;
 }
 
 export default function SalesCategoryView({ identity, range, startDate, endDate, filters, onFiltersChange, onFilterOptionsChange }: { identity?: unknown; range?: string; startDate: string; endDate: string; filters: SalesSharedFilters; onFiltersChange: (filters: SalesSharedFilters) => void; onFilterOptionsChange?: (options: SalesSharedFilterOptions) => void }) {
   const [urlState, setUrlState] = useState<CategoryUrlState>(readCategoryUrl);
   const [tab, setTab] = useState<CategoryTab>(readCategoryTab);
-  const filterScopeKey = JSON.stringify([startDate, endDate, filters]);
+  const filterScopeKey = JSON.stringify([range, startDate, endDate, filters]);
   const [pageScope, setPageScope] = useState(filterScopeKey);
   const [popStateHref, setPopStateHref] = useState("");
   const isPopStateSync = Boolean(popStateHref) && typeof window !== "undefined" && popStateHref === window.location.href;
@@ -526,9 +539,9 @@ export default function SalesCategoryView({ identity, range, startDate, endDate,
     [effectivePage, urlState],
   );
   const [result, setResult] = useState<{ key: string; payload: CategoryAnalysisResponse } | null>(null);
-  const optionsScopeKey = JSON.stringify([startDate, endDate, identity]);
+  const optionsScopeKey = JSON.stringify([range, startDate, endDate, identity]);
   const [retainedOptions, setRetainedOptions] = useState<{ key: string; options: CategoryAnalysisResponse["filterOptions"] } | null>(null);
-  const requestKey = JSON.stringify([startDate, endDate, filters, effectiveUrlState]);
+  const requestKey = JSON.stringify([range, startDate, endDate, filters, effectiveUrlState]);
   const data = result?.key === requestKey ? result.payload : null;
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -605,6 +618,7 @@ export default function SalesCategoryView({ identity, range, startDate, endDate,
           page: String(effectiveUrlState.page),
           pageSize: String(effectiveUrlState.pageSize),
         });
+        if (range) query.set("range", range);
         filters.categories.forEach((value) => query.append("category", value));
         filters.channels.forEach((value) => query.append("channel", value));
         filters.platforms.forEach((value) => query.append("platform", value));
@@ -625,14 +639,14 @@ export default function SalesCategoryView({ identity, range, startDate, endDate,
       }
     })();
     return () => { window.clearTimeout(timeout); controller.abort(); };
-  }, [endDate, filters.categories, filters.channels, filters.outletKeys, filters.platforms, filters.productQuery, retryKey, startDate, effectiveUrlState, requestKey, optionsScopeKey, onFilterOptionsChange]);
+  }, [range, endDate, filters.categories, filters.channels, filters.outletKeys, filters.platforms, filters.productQuery, retryKey, startDate, effectiveUrlState, requestKey, optionsScopeKey, onFilterOptionsChange]);
 
   const filterOptions = data?.filterOptions
     ?? (retainedOptions?.key === optionsScopeKey ? retainedOptions.options : { categories: [], channels: [], platforms: [], outlets: [], totals: { categories: 0, channels: 0, platforms: 0, outlets: 0 }, truncated: false, limit: 200 });
   const hasChannelFilter = filters.channels.length > 0;
 
   const settingsPanel = (<section className="panel category-filter-panel category-analysis-settings" aria-label="品类分析设置">
-      <div className="category-filter-heading"><div><span className="eyebrow">CATEGORY SETTINGS</span><h2>品类分析设置</h2><p>{startDate} 至 {endDate} · 公共筛选已同步应用，渠道与趋势粒度为品类页专属设置。</p></div><span className="soft-tag">{data?.filtersApplied.dataScope.mode === "restricted" ? "已应用账号数据范围" : "全部授权范围"}</span></div>
+      <div className="category-filter-heading"><div><span className="eyebrow">CATEGORY SETTINGS</span><h2>品类分析设置</h2><p>{startDate} 至 {endDate}{alignedPeriodNote(data)} · 公共筛选已同步应用，渠道与趋势粒度为品类页专属设置。</p></div><span className="soft-tag">{data?.filtersApplied.dataScope.mode === "restricted" ? "已应用账号数据范围" : "全部授权范围"}</span></div>
       <div className="category-filter-layout">
         <div className="category-level-field"><span>当前分析层级</span><strong>一级品类</strong><small>品类以 ERP 商品主数据为准，暂无下级类目</small></div>
         <div className="category-filter-controls">
@@ -649,7 +663,9 @@ export default function SalesCategoryView({ identity, range, startDate, endDate,
       </div>
       {(filterOptions.truncated || loading || error) && <div className={`category-filter-note ${error ? "error" : ""}`} role={error ? "alert" : "status"}>{error || (loading ? "正在读取当前范围，数据通过校验后显示。" : `筛选选项每类最多返回 ${filterOptions.limit} 个，当前已截断。`)}</div>}
     </section>);
-  const detailQuery = new URLSearchParams({ startDate, endDate, identityMode: "category" });
+  // The drawer totals must cover the same days as the table it was opened from.
+  const detailPeriod = data?.effectiveRange ?? { startDate, endDate };
+  const detailQuery = new URLSearchParams({ startDate: detailPeriod.startDate, endDate: detailPeriod.endDate, identityMode: "category" });
   if (range && range !== "custom") detailQuery.set("range", range);
   filters.channels.forEach(value => detailQuery.append("channel", value));
   filters.platforms.forEach(value => detailQuery.append("platform", value));
@@ -659,8 +675,8 @@ export default function SalesCategoryView({ identity, range, startDate, endDate,
   const drawer = detailCategory && <SalesDetailDrawer target={{ kind: "category", category: detailCategory }}
     query={detailQuery.toString()} identity={identity} onClose={closeCategoryDetail} />;
   const tabNav = <div className="subnav outlet-subnav" role="tablist" aria-label="品类分析工作区">{([["operations", "品类经营"], ["subdivision", "品类细分"]] as const).map(([key, label]) => <button type="button" key={key} role="tab" aria-selected={tab === key} className={tab === key ? "active" : ""} onClick={() => selectTab(key)}>{label}</button>)}</div>;
-  const withContent = (content: ReactNode) => <div className="sales-category-view">{tabNav}{settingsPanel}<StableReadContent owner={JSON.stringify([startDate, endDate])} identity={identity} pending={loading || !data} complete={Boolean(data)} error={Boolean(error)}>{content}</StableReadContent>{drawer}</div>;
-  if (tab === "subdivision") return <div className="sales-category-view">{tabNav}<CategorySubdivisionTab identity={identity} startDate={startDate} endDate={endDate} filters={filters} onFiltersChange={onFiltersChange} channelOptions={filterOptions.channels} /></div>;
+  const withContent = (content: ReactNode) => <div className="sales-category-view">{tabNav}{settingsPanel}<StableReadContent owner={JSON.stringify([range, startDate, endDate])} identity={identity} pending={loading || !data} complete={Boolean(data)} error={Boolean(error)}>{content}</StableReadContent>{drawer}</div>;
+  if (tab === "subdivision") return <div className="sales-category-view">{tabNav}<CategorySubdivisionTab identity={identity} range={range} startDate={startDate} endDate={endDate} filters={filters} onFiltersChange={onFiltersChange} channelOptions={filterOptions.channels} /></div>;
   if (!data) return withContent(<section className="panel data-state sales-data-state" role={error ? "alert" : "status"}>
     <strong>{error ? "品类分析加载失败" : "正在汇总品类经营数据"}</strong><p>{error || "正在按当前范围汇总销售、退款和毛利…"}</p>
     {error && <button className="secondary-button" onClick={() => setRetryKey((value) => value + 1)}>重新加载</button>}
