@@ -27,6 +27,7 @@ from django.utils import timezone
 
 from finance.models import FinanceErpTarget, FinanceTarget
 from netshop.models import NetshopImportBatch, NetshopPromotionShopDaily, NetshopRow
+from netshop.sales_client import CONTROLLED_JD_ALIASES
 from sales.models import SalesImportBatch, SalesOrderLine
 
 from . import autoimport
@@ -346,6 +347,34 @@ def _netshop_shop_candidates(shop: str, platform: str = "") -> list[str]:
         if prefixed not in candidates:
             candidates.append(prefixed)
     return candidates
+
+
+def _netshop_shop_index(shop_platforms: list[tuple[str, str]]) -> dict[tuple[str, str], str]:
+    """Map (netshop platform, netshop shop name) to the report shop.
+
+    The name alone is not enough: JD data is stored without the ERP bracket, and another
+    platform can sell under exactly that name.
+    """
+    canonical_by_erp = {erp_shop: name for name, (erp_shop, _channel) in CONTROLLED_JD_ALIASES.items()}
+    index: dict[tuple[str, str], str] = {}
+    # Translated JD names go first, so a target-only row named like the netshop store cannot take the data.
+    for shop, platform in sorted(shop_platforms, key=lambda item: item[0] not in canonical_by_erp):
+        if "京东" in (platform or ""):
+            index.setdefault(("京东", canonical_by_erp.get(shop, shop)), shop)
+        elif "天猫" in (platform or ""):
+            for cand in _netshop_shop_candidates(shop, "天猫"):
+                index.setdefault(("天猫", cand), shop)
+    # Discovery keeps one platform per name, so other rows may still own JD or Tmall data.
+    for shop, platform in shop_platforms:
+        if "京东" in (platform or "") or "天猫" in (platform or ""):
+            continue
+        for cand in _netshop_shop_candidates(shop, platform):
+            # A canonical name with a different ERP name belongs to that JD store, even in a month without sales.
+            if cand not in CONTROLLED_JD_ALIASES or CONTROLLED_JD_ALIASES[cand][0] == shop:
+                index.setdefault(("京东", cand), shop)
+            index.setdefault(("天猫", cand), shop)
+            index.setdefault(("天猫", f"天猫-{cand}"), shop)
+    return index
 
 
 def _config_dir() -> Path:
@@ -995,58 +1024,53 @@ def _load_promotion_metrics_orm(
     if not shops:
         return out
 
-    cand_to_canonical: dict[str, str] = {}
-    all_cands: list[str] = []
-    for s, p in shop_platforms:
-        for cand in _netshop_shop_candidates(s, p):
-            cand_to_canonical.setdefault(cand, s)
-            all_cands.append(cand)
+    index = _netshop_shop_index(shop_platforms)
+    all_names = sorted({name for _platform, name in index})
 
     ms, rd = month_start.isoformat(), report_date.isoformat()
 
     # Prefer aggregated NetshopPromotionShopDaily when available
     for row in NetshopPromotionShopDaily.objects.filter(
-        shop_name__in=all_cands, business_date=rd
-    ).values("shop_name").annotate(spend=Sum("spend_cents")):
-        canon = cand_to_canonical.get(row["shop_name"])
+        shop_name__in=all_names, business_date=rd
+    ).values("platform", "shop_name").annotate(spend=Sum("spend_cents")):
+        canon = index.get((row["platform"], row["shop_name"]))
         if canon in out:
             out[canon]["day_spend_cents"] += int(row["spend"] or 0)
             out[canon]["has_source"] = True
 
     for row in NetshopPromotionShopDaily.objects.filter(
-        shop_name__in=all_cands, business_date__gte=ms, business_date__lte=rd
-    ).values("shop_name").annotate(spend=Sum("spend_cents"), orders=Sum("net_transaction_amount_cents")):
-        canon = cand_to_canonical.get(row["shop_name"])
+        shop_name__in=all_names, business_date__gte=ms, business_date__lte=rd
+    ).values("platform", "shop_name").annotate(spend=Sum("spend_cents"), orders=Sum("net_transaction_amount_cents")):
+        canon = index.get((row["platform"], row["shop_name"]))
         if canon in out:
             out[canon]["mtd_spend_cents"] += int(row["spend"] or 0)
             out[canon]["mtd_order_cents"] += int(row["orders"] or 0)
             out[canon]["has_source"] = True
 
     # Fallback to completed NetshopRow promotion facts for shops without NetshopPromotionShopDaily
-    fallback_cands = [
-        cand for s, p in shop_platforms if not out[s]["has_source"] for cand in _netshop_shop_candidates(s, p)
-    ]
-    if fallback_cands:
+    fallback_shops = {s for s in shops if not out[s]["has_source"]}
+    fallback_names = sorted({name for (_platform, name), s in index.items() if s in fallback_shops})
+    if fallback_names:
         completed = NetshopImportBatch.objects.filter(
             id=OuterRef("last_import_batch_id"), status="completed"
         )
         promo_qs = NetshopRow.objects.filter(
-            shop_name__in=fallback_cands,
+            shop_name__in=fallback_names,
             source__in=["jd_promotion", "tmall_promotion"],
             dataset__in=["ad", "promotion_daily"],
             business_date__gte=ms,
             business_date__lte=rd,
         ).filter(Exists(completed))
-        for row in promo_qs.filter(business_date=rd).values("shop_name").annotate(spend=Sum("spend_cents")):
-            canon = cand_to_canonical.get(row["shop_name"])
-            if canon in out:
+        for row in promo_qs.filter(business_date=rd).values("platform", "shop_name").annotate(spend=Sum("spend_cents")):
+            canon = index.get((row["platform"], row["shop_name"]))
+            if canon in fallback_shops:
                 out[canon]["day_spend_cents"] += int(row["spend"] or 0)
                 out[canon]["has_source"] = True
-        for row in promo_qs.values("shop_name").annotate(
+        for row in promo_qs.values("platform", "shop_name").annotate(
             spend=Sum("spend_cents"), orders=Sum("net_transaction_amount_cents")
         ):
-            canon = cand_to_canonical.get(row["shop_name"])
-            if canon in out:
+            canon = index.get((row["platform"], row["shop_name"]))
+            if canon in fallback_shops:
                 out[canon]["mtd_spend_cents"] += int(row["spend"] or 0)
                 out[canon]["mtd_order_cents"] += int(row["orders"] or 0)
                 out[canon]["has_source"] = True
@@ -1065,26 +1089,21 @@ def _load_promotion_metrics_http(
     if not shops:
         return out
 
-    cand_to_canonical: dict[str, str] = {}
-    all_cands: list[str] = []
-    for s, p in shop_platforms:
-        for cand in _netshop_shop_candidates(s, p):
-            cand_to_canonical.setdefault(cand, s)
-            all_cands.append(cand)
+    index = _netshop_shop_index(shop_platforms)
 
     ms, rd = month_start.isoformat(), report_date.isoformat()
     netshop_base = _netshop_reader_base()
     agg_rows = _query_dataset_records_all(
         netshop_base,
         "rows_netshop_promotion_shop_daily",
-        columns=["shop_name", "business_date", "spend_cents", "net_transaction_amount_cents"],
+        columns=["platform", "shop_name", "business_date", "spend_cents", "net_transaction_amount_cents"],
         filters=[
             {"field": "business_date", "op": "gte", "value": ms},
             {"field": "business_date", "op": "lte", "value": rd},
         ],
     )
     for row in agg_rows:
-        canon = cand_to_canonical.get(str(row.get("shop_name") or "").strip())
+        canon = index.get((str(row.get("platform") or ""), str(row.get("shop_name") or "").strip()))
         if canon not in out:
             continue
         spend = int(row.get("spend_cents") or 0)
@@ -1106,7 +1125,14 @@ def _load_promotion_metrics_http(
         raw_rows = _query_dataset_records_all(
             netshop_base,
             "rows_netshop_rows",
-            columns=["shop_name", "business_date", "spend_cents", "net_transaction_amount_cents", "last_import_batch_id"],
+            columns=[
+                "platform",
+                "shop_name",
+                "business_date",
+                "spend_cents",
+                "net_transaction_amount_cents",
+                "last_import_batch_id",
+            ],
             filters=[
                 {"field": "source", "op": "in", "value": ["jd_promotion", "tmall_promotion"]},
                 {"field": "dataset", "op": "in", "value": ["ad", "promotion_daily"]},
@@ -1118,7 +1144,7 @@ def _load_promotion_metrics_http(
         for row in raw_rows:
             if str(row.get("last_import_batch_id") or "") not in completed_ids:
                 continue
-            canon = cand_to_canonical.get(str(row.get("shop_name") or "").strip())
+            canon = index.get((str(row.get("platform") or ""), str(row.get("shop_name") or "").strip()))
             if canon not in fallback_shops:
                 continue
             spend = int(row.get("spend_cents") or 0)
@@ -1161,12 +1187,15 @@ def _load_visitor_conversion_orm(
         id=OuterRef("last_import_batch_id"), status="completed"
     )
     non_excl_completed = completed.exclude(id__startswith="excl-batch:")
+    index = _netshop_shop_index(shop_platforms)
     out: dict[str, dict[str, object]] = {}
     for shop, platform in shop_platforms:
         is_tmall = "天猫" in (platform or "")
-        candidates = _netshop_shop_candidates(shop, platform)
-        source, dataset = _VISITOR_SOURCES["天猫" if is_tmall else "京东"]
+        wanted = "天猫" if is_tmall else "京东"
+        candidates = [name for (plat, name), owner in index.items() if plat == wanted and owner == shop]
+        source, dataset = _VISITOR_SOURCES[wanted]
         qs = NetshopRow.objects.filter(
+            platform=wanted,
             shop_name__in=candidates,
             source=source,
             dataset=dataset,
@@ -1183,6 +1212,7 @@ def _load_visitor_conversion_orm(
             counted = [
                 real_qs,
                 NetshopRow.objects.filter(
+                    platform=wanted,
                     shop_name__in=candidates,
                     source="jd_sku_daily",
                     dataset="sku_daily",
@@ -1231,6 +1261,7 @@ def _load_visitor_conversion_http(
         netshop_base,
         "rows_netshop_rows",
         columns=[
+            "platform",
             "shop_name",
             "source",
             "dataset",
@@ -1248,15 +1279,18 @@ def _load_visitor_conversion_http(
         ],
         max_pages=2000,
     )
+    index = _netshop_shop_index(shop_platforms)
     out: dict[str, dict[str, object]] = {}
     for shop, platform in shop_platforms:
         is_tmall = "天猫" in (platform or "")
-        candidates = set(_netshop_shop_candidates(shop, platform))
-        source, dataset = _VISITOR_SOURCES["天猫" if is_tmall else "京东"]
+        wanted = "天猫" if is_tmall else "京东"
+        candidates = {name for (plat, name), owner in index.items() if plat == wanted and owner == shop}
+        source, dataset = _VISITOR_SOURCES[wanted]
         shop_rows = [
             r
             for r in rows
             if str(r.get("last_import_batch_id") or "") in completed_ids
+            and r.get("platform") == wanted
             and str(r.get("shop_name") or "").strip() in candidates
         ]
         matched = [r for r in shop_rows if r.get("source") == source and r.get("dataset") == dataset]

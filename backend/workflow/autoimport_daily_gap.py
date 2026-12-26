@@ -35,7 +35,7 @@ from django.conf import settings
 from django.db import Error as DjangoDatabaseError, transaction
 from django.db.models import Exists, Max, OuterRef, Q
 
-from customer_service.models import CustomerServiceConversation, CustomerServiceImportBatch
+from customer_service.models import CustomerServiceConversation
 from erp_reference.models import (
     ErpComboItem,
     ErpProductCostHistory,
@@ -46,7 +46,7 @@ from inventory.jd_logistics_models import JdLogisticsBatch
 from inventory.models import InventoryImportBatch, InventoryStockLine
 from inventory.tmall_warehouse_models import TmallWarehouseBatch
 from market.models import MarketImportBatch, MarketRankingEntry
-from netshop.models import NetshopAssetUpload, NetshopImportBatch, NetshopRow
+from netshop.models import NetshopImportBatch, NetshopRow
 from sales.models import PRICE_ADJUSTMENT_PRODUCT_CODE, SalesImportBatch, SalesOrderLine
 
 from . import alert_digest, autoimport
@@ -552,12 +552,7 @@ def _netshop_batch_exists(
         if shop_candidates:
             qs = qs.filter(shop_name__in=shop_candidates)
         if snapshot:
-            for batch in qs.order_by("-completed_at", "-created_at")[:50]:
-                if batch.snapshot_date in {data_day_str, check_date_str}:
-                    return True
-                if _timestamp_in_beijing_day(batch.completed_at or batch.created_at, check_date):
-                    return True
-            return False
+            return qs.filter(snapshot_date=check_date_str).exists()
         return qs.filter(date_min__lte=data_day_str, date_max__gte=data_day_str).exists()
 
     def _http() -> bool:
@@ -568,32 +563,19 @@ def _netshop_batch_exists(
         ]
         if shop_candidates:
             filters.append({"field": "shop_name", "op": "in", "value": shop_candidates[:50]})
-        if not snapshot:
+        if snapshot:
+            filters.append({"field": "snapshot_date", "op": "eq", "value": check_date_str})
+        else:
             filters.append({"field": "date_min", "op": "lte", "value": data_day_str})
             filters.append({"field": "date_max", "op": "gte", "value": data_day_str})
-            rows = _query_dataset_records_all(
-                "netshop",
-                "rows_netshop_import_batches",
-                columns=["id"],
-                filters=filters,
-                max_pages=20,
-            )
-            return any(not str(b.get("id") or "").startswith("excl-batch:") for b in rows)
         rows = _query_dataset_records_all(
             "netshop",
             "rows_netshop_import_batches",
-            columns=["id", "snapshot_date", "completed_at", "created_at"],
+            columns=["id"],
             filters=filters,
-            max_pages=50,
+            max_pages=20,
         )
-        for batch in rows:
-            if str(batch.get("id") or "").startswith("excl-batch:"):
-                continue
-            if batch.get("snapshot_date") in {data_day_str, check_date_str}:
-                return True
-            if _timestamp_in_beijing_day(batch.get("completed_at") or batch.get("created_at"), check_date):
-                return True
-        return False
+        return any(not str(b.get("id") or "").startswith("excl-batch:") for b in rows)
 
     return bool(_call_orm_or_http(_orm, _http))
 
@@ -609,8 +591,13 @@ def _check_source_batch_imported(
     selfop_accounts: dict,
     market_categories: dict[str, str],
     part: str = "",
+    task_succeeded: bool = False,
 ) -> tuple[bool, bool]:
-    """Return (has_batch, is_not_applicable) for one (rule, source[, part])."""
+    """Return (has_batch, is_not_applicable) for one (rule, source[, part]).
+
+    ``task_succeeded`` covers sources whose unchanged content is answered "duplicate"
+    and may leave no new dated batch.
+    """
     chain = str(rule["chain"])
     account_key = str(rule["accountKey"])
     data_day_str = data_day.isoformat()
@@ -644,7 +631,7 @@ def _check_source_batch_imported(
                     for r in rows
                 )
 
-            return bool(_call_orm_or_http(_orm, _http)), False
+            return task_succeeded or bool(_call_orm_or_http(_orm, _http)), False
         if source in {"inventory", "inventory_age"}:
             dataset = "stock" if source == "inventory" else "age"
 
@@ -652,38 +639,27 @@ def _check_source_batch_imported(
                 return InventoryImportBatch.objects.filter(
                     dataset=dataset,
                     status="completed",
-                ).filter(
-                    Q(snapshot_date__in=[data_day, check_date])
-                    | Q(completed_at__gte=day_start_utc, completed_at__lt=day_end_utc)
+                    snapshot_date=check_date,
                 ).exists()
 
             def _http() -> bool:
                 rows = _query_dataset_records_all(
                     "inventory",
                     "rows_inventory_import_batches",
-                    columns=["id", "snapshot_date", "completed_at", "created_at"],
+                    columns=["id", "snapshot_date"],
                     filters=[
                         {"field": "dataset", "op": "eq", "value": dataset},
                         {"field": "status", "op": "eq", "value": "completed"},
+                        {"field": "snapshot_date", "op": "eq", "value": check_date_str},
                     ],
                     max_pages=20,
                 )
-                for row in rows:
-                    if str(row.get("snapshot_date") or "")[:10] in {data_day_str, check_date_str}:
-                        return True
-                    if _timestamp_in_beijing_day(row.get("completed_at") or row.get("created_at"), check_date):
-                        return True
-                return False
+                return any(str(row.get("snapshot_date") or "")[:10] == check_date_str for row in rows)
 
             return bool(_call_orm_or_http(_orm, _http)), False
         if source == "sales":
             def _orm() -> bool:
-                if SalesOrderLine.objects.filter(business_date=data_day, is_business_row=True).exists():
-                    return True
-                for batch in SalesImportBatch.objects.filter(status="completed").order_by("-completed_at", "-created_at")[:20]:
-                    if _timestamp_in_beijing_day(batch.completed_at or batch.created_at, check_date):
-                        return True
-                return False
+                return SalesOrderLine.objects.filter(business_date=data_day, is_business_row=True).exists()
 
             def _http() -> bool:
                 summary = _post_sales_consumer(
@@ -693,19 +669,7 @@ def _check_source_batch_imported(
                         "endDate": data_day_str,
                     }
                 )
-                if summary.get("hasEndDaySales"):
-                    return True
-                batches = _query_dataset_records_all(
-                    "sales",
-                    "rows_sales_import_batches",
-                    columns=["id", "completed_at", "created_at"],
-                    filters=[{"field": "status", "op": "eq", "value": "completed"}],
-                    max_pages=50,
-                )
-                return any(
-                    _timestamp_in_beijing_day(b.get("completed_at") or b.get("created_at"), check_date)
-                    for b in batches
-                )
+                return bool(summary.get("hasEndDaySales"))
 
             return bool(_call_orm_or_http(_orm, _http)), False
         if source == "shop_goods":
@@ -720,13 +684,16 @@ def _check_source_batch_imported(
             return exists, False
 
     elif chain == "jd_logistics":
+        # Current-state files are dated the collection day, the others end yesterday; range_end is exclusive.
+        covered_day = check_date if source in {"realtime_inventory", "shop_products"} else data_day
+        covered_day_str = covered_day.isoformat()
+
         def _orm() -> bool:
             return JdLogisticsBatch.objects.filter(
                 source_kind=source,
                 status__in=["imported", "completed", "duplicate"],
-            ).filter(
-                Q(range_end__gte=data_day, range_start__lte=check_date)
-                | Q(collected_at__gte=day_start_utc, collected_at__lt=day_end_utc)
+                range_start__lte=covered_day,
+                range_end__gt=covered_day,
             ).exists()
 
         def _http() -> bool:
@@ -741,9 +708,7 @@ def _check_source_batch_imported(
                     continue
                 r_start = str(item.get("rangeStart") or "")[:10]
                 r_end = str(item.get("rangeEnd") or "")[:10]
-                if r_end and r_start and r_end >= data_day_str and r_start <= check_date_str:
-                    return True
-                if _timestamp_in_beijing_day(item.get("collectedAt"), check_date):
+                if r_start and r_start <= covered_day_str < r_end:
                     return True
             return False
 
@@ -755,9 +720,9 @@ def _check_source_batch_imported(
                 return JdLogisticsBatch.objects.filter(
                     source_kind="self_operated",
                     status__in=["imported", "completed", "duplicate"],
-                ).filter(
-                    Q(range_end__gte=data_day)
-                    | Q(collected_at__gte=day_start_utc, collected_at__lt=day_end_utc)
+                    range_start__gte=data_day,
+                    collected_at__gte=day_start_utc,
+                    collected_at__lt=day_end_utc,
                 ).exists()
 
             def _http() -> bool:
@@ -770,10 +735,8 @@ def _check_source_batch_imported(
                 for item in items:
                     if item.get("status") not in {"completed", "duplicate", "imported"}:
                         continue
-                    r_end = str(item.get("rangeEnd") or "")[:10]
-                    if r_end and r_end >= data_day_str:
-                        return True
-                    if _timestamp_in_beijing_day(item.get("collectedAt"), check_date):
+                    business_date = str(item.get("businessDate") or "")[:10]
+                    if business_date >= data_day_str and _timestamp_in_beijing_day(item.get("collectedAt"), check_date):
                         return True
                 return False
 
@@ -794,9 +757,9 @@ def _check_source_batch_imported(
                 return JdLogisticsBatch.objects.filter(
                     source_kind=kind,
                     status__in=["imported", "completed", "duplicate"],
-                ).filter(
-                    Q(range_end__gte=data_day)
-                    | Q(collected_at__gte=day_start_utc, collected_at__lt=day_end_utc)
+                    range_end__gte=data_day,
+                    collected_at__gte=day_start_utc,
+                    collected_at__lt=day_end_utc,
                 ).exists()
 
             def _http() -> bool:
@@ -809,21 +772,17 @@ def _check_source_batch_imported(
                 snap = data.get("snapshot")
                 if isinstance(snap, dict):
                     r_end = str(snap.get("rangeEnd") or "")[:10]
-                    if r_end and r_end >= data_day_str:
-                        return True
-                    if _timestamp_in_beijing_day(snap.get("collectedAt"), check_date):
+                    if r_end >= data_day_str and _timestamp_in_beijing_day(snap.get("collectedAt"), check_date):
                         return True
                 return False
 
-            return bool(_call_orm_or_http(_orm, _http)), False
+            return task_succeeded or bool(_call_orm_or_http(_orm, _http)), False
         if source == "vc_product_master":
             def _orm() -> bool:
                 return JdLogisticsBatch.objects.filter(
                     source_kind="self_operated_product_master",
                     status__in=["imported", "completed", "duplicate"],
-                ).filter(
-                    Q(range_end__gte=data_day)
-                    | Q(collected_at__gte=day_start_utc, collected_at__lt=day_end_utc)
+                    range_start=check_date,
                 ).exists()
 
             def _http() -> bool:
@@ -832,25 +791,24 @@ def _check_source_batch_imported(
                     "/api/inventory/jd-self-operated",
                     {"operation": "product_master", "pageSize": "1"},
                 )
-                data = payload.get("data") or {}
-                snap = data.get("snapshot")
-                if isinstance(snap, dict):
-                    snap_date = str(snap.get("snapshotDate") or snap.get("rangeEnd") or "")[:10]
-                    if snap_date and snap_date >= data_day_str:
-                        return True
-                    if _timestamp_in_beijing_day(snap.get("collectedAt"), check_date):
-                        return True
-                return False
+                snap = (payload.get("data") or {}).get("snapshot")
+                return isinstance(snap, dict) and str(snap.get("snapshotDate") or "")[:10] == check_date_str
 
-            return bool(_call_orm_or_http(_orm, _http)), False
+            return task_succeeded or bool(_call_orm_or_http(_orm, _http)), False
         if source == "enterprise_sales":
-            return _netshop_batch_exists(
-                sources=["jd_b2b"],
-                datasets=["b2b"],
-                shop_candidates=[],
-                data_day=data_day,
-                check_date=check_date,
-                snapshot=False,
+            # A batch only spans its own rows' dates, so a day without any order leaves nothing covering it.
+            # The task result then counts, but only while orders were seen within the collector's 7 days:
+            # a source that silently returns nothing must not read as arrived forever.
+            return any(
+                _netshop_batch_exists(
+                    sources=["jd_b2b"],
+                    datasets=["b2b"],
+                    shop_candidates=[],
+                    data_day=data_day - timedelta(days=back),
+                    check_date=check_date,
+                    snapshot=False,
+                )
+                for back in range(7 if task_succeeded else 1)
             ), False
 
     elif chain == "jd_promotion":
@@ -934,55 +892,27 @@ def _check_source_batch_imported(
 
     elif chain == "jd_customer_service":
         def _orm() -> bool:
-            has_batch = CustomerServiceImportBatch.objects.filter(
-                shop_name__in=shop_candidates,
-                status="completed",
-            ).exists()
-            if not has_batch:
-                return False
-            if CustomerServiceConversation.objects.filter(
+            return CustomerServiceConversation.objects.filter(
                 shop_name__in=shop_candidates,
                 consulted_at__startswith=data_day_str,
-            ).exists():
-                return True
-            return CustomerServiceImportBatch.objects.filter(
-                shop_name__in=shop_candidates,
-                status="completed",
-                completed_at__gte=day_start_utc,
-                completed_at__lt=day_end_utc,
             ).exists()
 
         def _http() -> bool:
-            batches = _query_dataset_records_all(
-                "customer_service",
-                "rows_customer_service_import_batches",
-                columns=["id", "completed_at", "created_at"],
-                filters=[
-                    {"field": "status", "op": "eq", "value": "completed"},
-                    {"field": "shop_name", "op": "in", "value": shop_candidates[:50]},
-                ],
-                max_pages=20,
-            )
-            if not batches:
-                return False
-            if any(
-                _timestamp_in_beijing_day(b.get("completed_at") or b.get("created_at"), check_date)
-                for b in batches
-            ):
-                return True
-            convs = _query_dataset_records_all(
+            return bool(_query_dataset_records_all(
                 "customer_service",
                 "rows_customer_service_conversations",
                 columns=["consulted_at"],
                 filters=[
                     {"field": "shop_name", "op": "in", "value": shop_candidates[:50]},
                     {"field": "consulted_at", "op": "gte", "value": data_day_str},
+                    {"field": "consulted_at", "op": "lt", "value": check_date_str},
                 ],
                 max_pages=10,
-            )
-            return any(str(c.get("consulted_at") or "").startswith(data_day_str) for c in convs)
+                stop_on_first=True,
+            ))
 
-        return bool(_call_orm_or_http(_orm, _http)), False
+        # A day without conversations has no file; the task reports success only when no day failed.
+        return task_succeeded or bool(_call_orm_or_http(_orm, _http)), False
 
     elif chain == "jd_products":
         if source == "product_master":
@@ -995,38 +925,43 @@ def _check_source_batch_imported(
                 snapshot=True,
             ), False
         if source == "sku_assets":
+            # The collector's batches carry no snapshot date, so the completion day is what counts.
             def _orm_assets() -> bool:
-                return NetshopAssetUpload.objects.filter(
-                    shop_name__in=shop_candidates,
-                    snapshot_date__in=[data_day_str, check_date_str],
-                    status="completed",
-                ).exists()
+                stamps = (
+                    NetshopImportBatch.objects.filter(
+                        source="jd_yimei_sku",
+                        dataset="yimei_sku",
+                        shop_name__in=shop_candidates,
+                        status="completed",
+                    )
+                    .exclude(id__startswith="excl-batch:")
+                    .values_list("completed_at", "created_at")
+                )
+                return any(
+                    _timestamp_in_beijing_day(completed or created, check_date)
+                    for completed, created in stamps.iterator()
+                )
 
             def _http_assets() -> bool:
                 rows = _query_dataset_records_all(
                     "netshop",
-                    "rows_netshop_asset_uploads",
-                    columns=["id"],
+                    "rows_netshop_import_batches",
+                    columns=["id", "completed_at", "created_at"],
                     filters=[
+                        {"field": "source", "op": "eq", "value": "jd_yimei_sku"},
+                        {"field": "dataset", "op": "eq", "value": "yimei_sku"},
                         {"field": "shop_name", "op": "in", "value": shop_candidates[:50]},
-                        {"field": "snapshot_date", "op": "in", "value": [data_day_str, check_date_str]},
                         {"field": "status", "op": "eq", "value": "completed"},
                     ],
-                    max_pages=1,
-                    stop_on_first=True,
+                    max_pages=20,
                 )
-                return bool(rows)
+                return any(
+                    not str(b.get("id") or "").startswith("excl-batch:")
+                    and _timestamp_in_beijing_day(b.get("completed_at") or b.get("created_at"), check_date)
+                    for b in rows
+                )
 
-            if _call_orm_or_http(_orm_assets, _http_assets):
-                return True, False
-            return _netshop_batch_exists(
-                sources=["jd_product_master", "jd_sku_assets"],
-                datasets=["product_master", "sku_assets"],
-                shop_candidates=shop_candidates,
-                data_day=data_day,
-                check_date=check_date,
-                snapshot=True,
-            ), False
+            return task_succeeded or bool(_call_orm_or_http(_orm_assets, _http_assets)), False
         if source == "cs_manager":
             def _cs_batch(name: str) -> bool:
                 batch_source, dataset, _ = CS_MANAGER_PARTS[name]
@@ -1069,56 +1004,16 @@ def _check_source_batch_imported(
 
     elif chain == "tmall_daily":
         if source == "product_master":
-            store_cfg = tmall_stores.get(account_key) or {}
-            cadence = store_cfg.get("productMasterCadence") if isinstance(store_cfg.get("productMasterCadence"), dict) else {}
-            interval_days = int(cadence.get("intervalDays") or 1)
-
-            def _orm_tmall_pm() -> list[dict[str, Any]]:
-                return list(
-                    NetshopImportBatch.objects.filter(
-                        source="tmall_product_master",
-                        dataset="product_master",
-                        shop_name__in=shop_candidates,
-                        status="completed",
-                    )
-                    .order_by("-snapshot_date", "-completed_at")
-                    .values("snapshot_date", "completed_at", "created_at")[:20]
-                )
-
-            def _http_tmall_pm() -> list[dict[str, Any]]:
-                rows = _query_dataset_records_all(
-                    "netshop",
-                    "rows_netshop_import_batches",
-                    columns=["snapshot_date", "completed_at", "created_at"],
-                    filters=[
-                        {"field": "source", "op": "eq", "value": "tmall_product_master"},
-                        {"field": "dataset", "op": "eq", "value": "product_master"},
-                        {"field": "shop_name", "op": "in", "value": shop_candidates[:50]},
-                        {"field": "status", "op": "eq", "value": "completed"},
-                    ],
-                    max_pages=10,
-                )
-                rows.sort(
-                    key=lambda r: (str(r.get("snapshot_date") or ""), str(r.get("completed_at") or "")),
-                    reverse=True,
-                )
-                return rows[:20]
-
-            batches = _call_orm_or_http(_orm_tmall_pm, _http_tmall_pm)
-            for batch in batches:
-                snap_str = str(batch.get("snapshot_date") or "")[:10]
-                if snap_str in {data_day_str, check_date_str} or _timestamp_in_beijing_day(
-                    batch.get("completed_at") or batch.get("created_at"), check_date
-                ):
-                    return True, False
-                if interval_days > 1 and snap_str:
-                    try:
-                        snap = date.fromisoformat(snap_str)
-                        if (check_date - snap).days < interval_days:
-                            return False, True
-                    except ValueError:
-                        pass
-            return False, False
+            # The intervalDays in tmall-store-accounts.json is not what runs (the daily policy fetches
+            # every store each day); a fetch that really is not due says so in the task's evidence.
+            return _netshop_batch_exists(
+                sources=["tmall_product_master"],
+                datasets=["product_master"],
+                shop_candidates=shop_candidates,
+                data_day=data_day,
+                check_date=check_date,
+                snapshot=True,
+            ), False
         tmall_map: dict[str, tuple[list[str], list[str]]] = {
             "product_daily": (["tmall_product_daily"], ["spu_daily"]),
             "promotion_daily": (["tmall_promotion"], ["promotion_daily"]),
@@ -1139,9 +1034,7 @@ def _check_source_batch_imported(
         def _orm() -> bool:
             return TmallWarehouseBatch.objects.filter(
                 status__in=["completed", "duplicate"],
-            ).filter(
-                Q(snapshot_date__in=[data_day, check_date])
-                | Q(collected_at__gte=day_start_utc, collected_at__lt=day_end_utc)
+                snapshot_date=check_date,
             ).exists()
 
         def _http() -> bool:
@@ -1154,9 +1047,7 @@ def _check_source_batch_imported(
             for item in items:
                 if item.get("status") not in {"completed", "duplicate", "imported"}:
                     continue
-                if str(item.get("snapshotDate") or "")[:10] in {data_day_str, check_date_str}:
-                    return True
-                if _timestamp_in_beijing_day(item.get("collectedAt"), check_date):
+                if str(item.get("snapshotDate") or "")[:10] == check_date_str:
                     return True
             return False
 
@@ -1318,6 +1209,7 @@ def _load_schedule_runs_for_day(
                 "last_error_class": str(summary.get("needsHumanReason") or summary.get("lastErrorClass") or ""),
                 "next_retry_at": autoimport.next_retry_at(r, rules_by_key.get(summary.get("ruleKey")), current),
                 "retry_sources": set(),
+                "succeeded_sources": set(),
             }
         if runs:
             by_id = {str(run["logical_run_id"]): run for run in runs_map.values()}
@@ -1327,6 +1219,12 @@ def _load_schedule_runs_for_day(
                 run_entry = by_id.get(str(res.logical_run_id))
                 if run_entry and res.import_status != "succeeded" and res.business_state != "verified":
                     run_entry["retry_sources"].add(str(res.dataset))
+                if (
+                    run_entry
+                    and res.import_status == "succeeded"
+                    and res.evidence_source not in NOT_PUBLISHED_EVIDENCE_SOURCES
+                ):
+                    run_entry["succeeded_sources"].add(str(res.dataset))
         return runs_map, evidence_map
 
     def _http() -> tuple[dict[tuple[str, str], dict[str, Any]], dict[tuple[str, str], str]]:
@@ -1365,6 +1263,7 @@ def _load_schedule_runs_for_day(
                 "final_outcome": str(item.get("finalOutcome") or ""),
                 "source_errors": source_errors,
                 "last_error_class": str(item.get("lastErrorClass") or ""),
+                "succeeded_sources": set(),
             }
             if int(item.get("moduleResultCount") or 0) > 0:
                 mod_payload = _get_reader_json(
@@ -1379,6 +1278,11 @@ def _load_schedule_runs_for_day(
                     ev = mod.get("evidence") if isinstance(mod.get("evidence"), dict) else {}
                     if ds:
                         evidence_map[(run_id, ds)] = str(ev.get("evidenceSource") or "")
+                        if (
+                            (mod.get("phaseStatus") or {}).get("import") == "succeeded"
+                            and evidence_map[(run_id, ds)] not in NOT_PUBLISHED_EVIDENCE_SOURCES
+                        ):
+                            runs_map[(chain_key, subject_key)]["succeeded_sources"].add(ds)
         return runs_map, evidence_map
 
     return _call_orm_or_http(_orm, _http, target_domain="workflow")
@@ -1541,6 +1445,7 @@ def run_daily_gap_reconcile(
                 selfop_accounts=selfop_accounts,
                 market_categories=market_categories,
                 part=part.get("part", ""),
+                task_succeeded=bool(run) and src_str in run.get("succeeded_sources", set()),
             )
             if has_batch:
                 ok_items.append({
@@ -1553,7 +1458,7 @@ def run_daily_gap_reconcile(
                 })
                 continue
 
-            if cfg_na or evidence_src == "not_applicable":
+            if cfg_na or evidence_src in {"not_applicable", "not_due"}:
                 not_applicable_items.append({
                     **part,
                     "ruleKey": rule_key,
