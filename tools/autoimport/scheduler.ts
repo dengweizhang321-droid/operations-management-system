@@ -1,5 +1,6 @@
 import { beginClaim, readAutomationDrain } from "../automation-drain";
 import type { RunInternalTask } from "../tmall-isolated-helper";
+import type { HelperRecovery } from "./helper-recovery";
 import { createKeepAwake, createWakeGuard, type KeepAwake, type WakeGuard } from "./sleep-guard";
 import { autoimportTaskScopeHeader } from "./task-scope";
 import { customerServiceStoreHeader } from "../../lib/jd/customer-service-stores";
@@ -327,6 +328,8 @@ export type SchedulerDependencies = {
   tmallStoreKeys?: readonly string[];
   /** Looks after the sign-in windows opened for stopped Tmall tasks (see tmall-login-assist.ts). */
   loginAssist?: () => Promise<void>;
+  /** Restarts a helper whose legacy slot is stuck (see helper-recovery.ts); claiming pauses while it waits for quiet. */
+  recovery?: HelperRecovery;
 };
 
 /** Thrown by claimBackendTask for a claim call that failed with a specific,
@@ -660,10 +663,11 @@ export function startAutoimportScheduler(deps: SchedulerDependencies): Autoimpor
   const keepAwake = createKeepAwake({ log: deps.log });
   const wakeGuard = createWakeGuard({ log: deps.log });
   const tick = createSchedulerTick({
-    poll: () => pollOnce(deps, backendBaseUrl, backoff, inFlight, () => wakeGuard.mayClaim()), inFlight, wakeGuard, keepAwake,
+    poll: () => pollOnce(deps, backendBaseUrl, backoff, inFlight, () => wakeGuard.mayClaim() && !deps.recovery?.holdsClaims()), inFlight, wakeGuard, keepAwake,
   });
   const timer = setInterval(() => {
     void tick();
+    void deps.recovery?.tick(inFlight).catch(() => undefined);
     // Independent of claiming, but never during a maintenance drain: it may put a task back in the queue.
     if (deps.loginAssist && !drainActive()) void deps.loginAssist().catch(() => undefined);
   }, pollIntervalMs);

@@ -34,6 +34,7 @@ test("drain preserves admitted execution, rejects a changed anchor, and never sp
   await pool.claim(next).slot!.ready;
   assert.equal(pool.lookup(next)?.scheduledAt, id.scheduledAt);
   assert.equal(starts, 2);
+  pool.admitBusiness(next); // Only a slot that ran business stays quarantined.
   finish(false);
   assert.match(pool.claim({ ...next, executionId: "3" }).reason!, /manual_action/);
 });

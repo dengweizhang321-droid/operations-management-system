@@ -40,6 +40,8 @@ export const taskRules = {
   "tmall-yiyong-daily": "天猫每日导入 / 天猫-志高亿用专卖店",
   "jackyun-daily": "吉客云五表",
   "tmall-warehouse-daily": "天猫入仓实时库存",
+  // Mac only (tools/autoimport/helper-recovery.ts); the PS1 has no counterpart.
+  "autoimport-helper": "自动取数程序（京东、吉客云、入仓）",
 };
 
 export const taskHints = {
@@ -59,6 +61,7 @@ export const taskHints = {
   taskLost: ["下载任务已失败、丢失或存在多个候选，无法自动恢复", "核对该店铺下载中心与本地活动清单，按原恢复入口处理，禁止猜测接管或重复建任务"],
   jackyunLoginGate: ["吉客云登录失败、验证码、凭据被拒或锁定、专用浏览器未完成首次登录配置", "打开吉客云专用浏览器登录或完成验证"],
   jackyunImportUnknown: ["原导入结果或规则版本无法确认，需人工核对", "到数据导入页核对导入结果后重新排队"],
+  helperStuck: ["取数程序卡住，自动恢复没有成功，京东、吉客云和入仓任务已停下", "让 AI 检查并重启自动取数程序（5791）", "恢复后，当天没跑的任务会自动接着跑"],
 };
 
 export const taskReasons = {
@@ -103,6 +106,7 @@ export const taskReasons = {
   LOGIN_GATE_MANUAL_ACTION: "customerGate",
   MANUAL_ACTION_LOGIN_REQUIRED: "jackyunLoginGate",
   MANUAL_ACTION_IMPORT_RESULT_UNKNOWN: "jackyunImportUnknown",
+  AUTOIMPORT_HELPER_SLOT_STUCK: "helperStuck",
 };
 
 /** On this Mac a stopped Tmall login opens the store's window by itself (tools/autoimport/tmall-login-assist.ts). */
