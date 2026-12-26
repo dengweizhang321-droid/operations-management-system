@@ -109,3 +109,47 @@ class SubdivisionCombosAllocationTests(SimpleTestCase):
         pieces = allocate(lines, defs)
         self.assertEqual(sum(p["sets"] for p in pieces), 0)
         self.assertEqual(sum(p["amounts"]["allocated_amount_cents"] for p in pieces), 0)
+
+    def test_2a_partial_primary_equipment_return_deducts_sets(self) -> None:
+        from fractions import Fraction
+
+        defs = {
+            "COMBO-1": {
+                "name": "开水器+赠品套装",
+                "target": "套装开水器",
+                "ratios": {"BOILER": Fraction(1, 1), "GIFT": Fraction(1, 1)},
+            }
+        }
+        lines = [
+            _line("p1", "BOILER", 1, 10000, order_no="ORD-1", online_order_no="JD-400"),
+            {**_line("p2", "GIFT", 1, 500, order_no="ORD-1", online_order_no="JD-400"), "resolved_category": "赠品配件"},
+            _line("r1", "BOILER", -1, -10500, order_no="RET-1", online_order_no="JD-400"),
+        ]
+        pieces = allocate(lines, defs)
+        self.assertEqual(sum(p["sets"] for p in pieces), 0)
+        self.assertEqual(sum(p["amounts"]["allocated_amount_cents"] for p in pieces), 0)
+
+    def test_1a_online_spec_code_disambiguates_duplicate_ratio_and_handles_substitute_child(self) -> None:
+        from fractions import Fraction
+
+        defs = {
+            "A-COMBO": {
+                "name": "平台A套装",
+                "target": "细分A",
+                "ratios": {"BOILER": Fraction(1, 1), "BASE": Fraction(1, 1)},
+            },
+            "Z-COMBO": {
+                "name": "平台Z套装",
+                "target": "细分Z",
+                "ratios": {"BOILER": Fraction(1, 1), "BASE": Fraction(1, 1)},
+            },
+        }
+        lines = [
+            {**_line("p1", "BOILER", 1, 10000, order_no="ORD-1", online_order_no="JD-500"), "online_spec_code": "Z-COMBO"},
+            {**_line("p2", "SUB-BASE", 1, 2000, order_no="ORD-1", online_order_no="JD-500"), "online_spec_code": "Z-COMBO", "resolved_category": "配件"},
+        ]
+        pieces = allocate(lines, defs)
+        self.assertEqual(len(pieces), 2)
+        self.assertTrue(all(p["parent"] == "Z-COMBO" for p in pieces))
+        self.assertEqual(sum(p["sets"] for p in pieces), 1)
+        self.assertEqual(sum(p["amounts"]["allocated_amount_cents"] for p in pieces), 12000)

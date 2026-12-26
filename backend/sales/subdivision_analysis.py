@@ -151,8 +151,10 @@ def _combo_adjust(params: dict[str, Any], comparisons: dict[str, Any], scope_que
     definitions = subdivision_combos.combo_definitions(target)
     if not definitions:
         return {}
-    lines = list(scope_queryset.filter(product_code__in=subdivision_combos.child_codes(definitions)).order_by()
-                 .values(*subdivision_combos.LINE_FIELDS)[: subdivision_combos.MAX_LINES + 1])
+    lines = list(scope_queryset.filter(
+        Q(product_code__in=subdivision_combos.child_codes(definitions))
+        | Q(online_spec_code__in=sorted(definitions))
+    ).order_by().values(*subdivision_combos.LINE_FIELDS)[: subdivision_combos.MAX_LINES + 1])
     if len(lines) > subdivision_combos.MAX_LINES:
         raise SalesRequestError(f"组合装子件明细超过 {subdivision_combos.MAX_LINES} 行，请缩短统计周期")
     for line in lines:

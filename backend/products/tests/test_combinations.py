@@ -324,3 +324,194 @@ class CombinationScopeTests(TestCase):
         self.assertEqual(combo["filters"]["shops"], single["filters"]["shops"])
         self.assertEqual(combo["filters"]["platforms"], single["filters"]["platforms"])
         self.assertIn("天猫", single["filters"]["platforms"])
+
+
+class ComboCategorySpecAndPartialReturnTests(TestCase):
+    """Covers primary-child category/brand/supplier inheritance, 1A online_spec_code
+    attribution (including substitute SKUs and after-sales parts), and 2A partial
+    return rollback (same-window and cross-window)."""
+
+    def setUp(self):
+        install_fixture()
+        SalesOrderLine.objects.all().delete()
+        ErpComboItem.objects.all().delete()
+        ErpProductMaster.objects.all().delete()
+        ErpProductMaster.objects.bulk_create([
+            ErpProductMaster(
+                product_code="ZG-YJSPK-300-01",
+                product_name="志高SPK-300自动滚筒炒菜机",
+                brand="志高",
+                category="炒菜机",
+                supplier="",
+                source_row_number=1,
+                last_import_batch_id="fixture",
+            ),
+            ErpProductMaster(
+                product_code="PJ-YJDG-03",
+                product_name="樱杰自动炒菜机底柜",
+                brand="",
+                category="配件",
+                supplier="",
+                source_row_number=2,
+                last_import_batch_id="fixture",
+            ),
+            ErpProductMaster(
+                product_code="PJ-YJSQ-01",
+                product_name="自动炒菜机专用水枪",
+                brand="",
+                category="赠品配件",
+                supplier="",
+                source_row_number=3,
+                last_import_batch_id="fixture",
+            ),
+            ErpProductMaster(
+                product_code="PJ-SUB-01",
+                product_name="替代配件",
+                brand="",
+                category="配件",
+                supplier="",
+                source_row_number=4,
+                last_import_batch_id="fixture",
+            ),
+        ])
+        # Note: combo parents intentionally NOT in ErpProductMaster (matches Jackyun reality).
+        # Also put accessory PJ-YJDG-03 BEFORE main machine to verify ordering never leaks.
+        ErpComboItem.objects.bulk_create([
+            ErpComboItem(parent_code="ZHDZZG-YJSPK-300-01", parent_name="志高SPK-300炒菜机+底座",
+                child_code="PJ-YJDG-03", child_name="樱杰自动炒菜机底柜", child_quantity_milli=1000, source_row_number=1),
+            ErpComboItem(parent_code="ZHDZZG-YJSPK-300-01", parent_name="志高SPK-300炒菜机+底座",
+                child_code="ZG-YJSPK-300-01", child_name="志高SPK-300自动滚筒炒菜机", child_quantity_milli=1000, source_row_number=2),
+            # Duplicate-ratio combo under another platform code to test 1A disambiguation
+            ErpComboItem(parent_code="A-DUP-SPK-300", parent_name="重配比平台码",
+                child_code="PJ-YJDG-03", child_name="樱杰自动炒菜机底柜", child_quantity_milli=1000, source_row_number=3),
+            ErpComboItem(parent_code="A-DUP-SPK-300", parent_name="重配比平台码",
+                child_code="ZG-YJSPK-300-01", child_name="志高SPK-300自动滚筒炒菜机", child_quantity_milli=1000, source_row_number=4),
+            # Main machine + gift combo for 2A main-equipment partial return test
+            ErpComboItem(parent_code="ZHZG-SPK-GIFT", parent_name="志高SPK-300炒菜机+水枪",
+                child_code="ZG-YJSPK-300-01", child_name="志高SPK-300自动滚筒炒菜机", child_quantity_milli=1000, source_row_number=5),
+            ErpComboItem(parent_code="ZHZG-SPK-GIFT", parent_name="志高SPK-300炒菜机+水枪",
+                child_code="PJ-YJSQ-01", child_name="自动炒菜机专用水枪", child_quantity_milli=1000, source_row_number=6),
+        ])
+        self.principal = Principal("fixture@example.invalid", "Fixture", "viewer", None)
+        self.options = dict(range="custom", startDate="2026-08-01", endDate="2026-08-10")
+
+    def test_combo_inherits_primary_category_brand_supplier_and_filters_by_category(self):
+        SalesOrderLine.objects.bulk_create([
+            make_line(1, "m1", product_code="ZG-YJSPK-300-01", order_no="JY1", online_order_no="OL-1",
+                online_spec_code="ZHDZZG-YJSPK-300-01", supplier="樱杰智能", category="炒菜机",
+                quantity=1, allocated_amount_cents=360000, cost_amount_cents=180000),
+            make_line(2, "a1", product_code="PJ-YJDG-03", order_no="JY1", online_order_no="OL-1",
+                online_spec_code="ZHDZZG-YJSPK-300-01", supplier="配件厂", category="配件",
+                quantity=1, allocated_amount_cents=40000, cost_amount_cents=20000),
+        ])
+        res = product_summary(self.principal, {**self.options, "productKind": "combo", "categories": ["炒菜机"]})
+        self.assertEqual(res["productMarginMetrics"]["productCount"], 1)
+        self.assertEqual(len(res["items"]), 1)
+        item = res["items"][0]
+        # 1A disambiguated to ZHDZZG-YJSPK-300-01 instead of alphabetical A-DUP-SPK-300
+        self.assertEqual(item["productCode"], "ZHDZZG-YJSPK-300-01")
+        self.assertEqual(item["category"], "炒菜机")
+        self.assertEqual(item["brand"], "志高")
+        self.assertEqual(item["supplierName"], "樱杰智能")
+        self.assertEqual(item["netQuantity"], 1)
+        self.assertEqual(item["netSalesCents"], 400000)
+
+    def test_1a_substitute_sku_conserves_cents_without_double_counting_standalone_sales(self):
+        SalesOrderLine.objects.bulk_create([
+            # Order 1: warehouse shipped substitute PJ-SUB-01 instead of PJ-YJDG-03 under combo online_spec_code
+            make_line(11, "m1", product_code="ZG-YJSPK-300-01", order_no="JY11", online_order_no="OL-11",
+                online_spec_code="ZHDZZG-YJSPK-300-01", supplier="樱杰智能", category="炒菜机",
+                quantity=1, allocated_amount_cents=360000, cost_amount_cents=180000),
+            make_line(12, "sub1", product_code="PJ-SUB-01", order_no="JY11", online_order_no="OL-11",
+                online_spec_code="ZHDZZG-YJSPK-300-01", supplier="配件厂", category="配件",
+                quantity=1, allocated_amount_cents=40000, cost_amount_cents=20000),
+            # Order 2: PJ-SUB-01 sold standalone (must stay single and NOT be dropped or double-counted)
+            make_line(13, "sub2", product_code="PJ-SUB-01", order_no="JY12", online_order_no="OL-12",
+                online_spec_code="PJ-SUB-01", supplier="配件厂", category="配件",
+                quantity=2, allocated_amount_cents=80000, cost_amount_cents=40000),
+            # Order 3: after-sales 0-yuan replacement accessory carrying combo online_spec_code -> 0 sets!
+            make_line(14, "as1", product_code="PJ-SUB-01", order_no="JY13", online_order_no="OL-13",
+                online_spec_code="ZHDZZG-YJSPK-300-01", supplier="配件厂", category="配件",
+                quantity=1, allocated_amount_cents=0, cost_amount_cents=5000),
+        ])
+        legacy = product_summary(self.principal, self.options)
+        combo = product_summary(self.principal, {**self.options, "productKind": "combo"})
+        self.assertEqual(combo["metrics"]["netSalesCents"], legacy["metrics"]["netSalesCents"])
+        self.assertEqual(combo["metrics"]["grossProfitCents"], legacy["metrics"]["grossProfitCents"])
+        by_code = {i["productCode"]: i for i in combo["items"]}
+        kit = by_code["ZHDZZG-YJSPK-300-01"]
+        self.assertEqual(kit["netQuantity"], 1)  # after-sales part did NOT inflate set count to 2
+        self.assertEqual(kit["netSalesCents"], 400000)
+        self.assertEqual(kit["costCents"], 205000)
+        # Child sum conservation for decodeProductRead
+        for field in ("grossSalesCents", "refundAmountCents", "netSalesCents", "costCents", "feeCents", "grossProfitCents"):
+            self.assertEqual(sum(c["sales"][field] for c in kit["components"]), kit[field], field)
+        self.assertEqual(by_code["PJ-SUB-01"]["productKind"], "single")
+        self.assertEqual(by_code["PJ-SUB-01"]["netQuantity"], 2)
+        self.assertEqual(by_code["PJ-SUB-01"]["netSalesCents"], 80000)
+
+    def test_2a_partial_returns_keep_sets_on_accessory_and_deduct_sets_on_primary_equipment(self):
+        SalesOrderLine.objects.bulk_create([
+            # Order A: buy combo (machine + base), return ONLY base -> net sets stays 1, amount reduced
+            make_line(21, "a-m", product_code="ZG-YJSPK-300-01", order_no="JY21", online_order_no="OL-A",
+                online_spec_code="ZHDZZG-YJSPK-300-01", quantity=1, allocated_amount_cents=360000, cost_amount_cents=180000),
+            make_line(22, "a-b", product_code="PJ-YJDG-03", order_no="JY21", online_order_no="OL-A",
+                online_spec_code="ZHDZZG-YJSPK-300-01", quantity=1, allocated_amount_cents=40000, cost_amount_cents=20000),
+            make_line(23, "a-rb", product_code="PJ-YJDG-03", order_no="JY21-RET", online_order_no="OL-A",
+                online_spec_code="", quantity=-1, allocated_amount_cents=-40000, cost_amount_cents=-20000),
+            # Order B: buy machine + gift, return ONLY machine (full refund) -> net sets drops to 0
+            make_line(24, "b-m", product_code="ZG-YJSPK-300-01", order_no="JY22", online_order_no="OL-B",
+                online_spec_code="ZHZG-SPK-GIFT", quantity=1, allocated_amount_cents=350000, cost_amount_cents=170000),
+            make_line(25, "b-g", product_code="PJ-YJSQ-01", order_no="JY22", online_order_no="OL-B",
+                online_spec_code="ZHZG-SPK-GIFT", quantity=1, allocated_amount_cents=5000, cost_amount_cents=1500),
+            make_line(26, "b-rm", product_code="ZG-YJSPK-300-01", order_no="JY22-RET", online_order_no="OL-B",
+                online_spec_code="", quantity=-1, allocated_amount_cents=-355000, cost_amount_cents=-170000),
+        ])
+        combo = product_summary(self.principal, {**self.options, "productKind": "combo"})
+        by_code = {i["productCode"]: i for i in combo["items"]}
+        # Neither return leaked into standalone singles
+        self.assertNotIn("PJ-YJDG-03", by_code)
+        self.assertNotIn("ZG-YJSPK-300-01", by_code)
+        self.assertEqual(by_code["ZHDZZG-YJSPK-300-01"]["netQuantity"], 1)
+        self.assertEqual(by_code["ZHDZZG-YJSPK-300-01"]["netSalesCents"], 360000)
+        self.assertEqual(by_code["ZHDZZG-YJSPK-300-01"]["refundAmountCents"], 40000)
+        self.assertEqual(by_code["ZHZG-SPK-GIFT"]["netQuantity"], 0)
+        self.assertEqual(by_code["ZHZG-SPK-GIFT"]["netSalesCents"], 0)
+        self.assertEqual(by_code["ZHZG-SPK-GIFT"]["costCents"], 1500)
+
+    def test_cross_window_partial_return_rolls_back_via_historical_order_lookup(self):
+        SalesOrderLine.objects.bulk_create([
+            # Pre-window positive order (2026-07-25 < 2026-08-01)
+            make_line(31, "h-m", product_code="ZG-YJSPK-300-01", ship_time="2026-07-25 10:00:00",
+                order_no="JY31", online_order_no="OL-HIST", online_spec_code="ZHDZZG-YJSPK-300-01",
+                quantity=1, allocated_amount_cents=360000, cost_amount_cents=180000),
+            make_line(32, "h-b", product_code="PJ-YJDG-03", ship_time="2026-07-25 10:00:00",
+                order_no="JY31", online_order_no="OL-HIST", online_spec_code="ZHDZZG-YJSPK-300-01",
+                quantity=1, allocated_amount_cents=40000, cost_amount_cents=20000),
+            # In-window partial return of accessory without online_spec_code (2026-08-03) -> 0 sets
+            make_line(33, "h-rb", product_code="PJ-YJDG-03", ship_time="2026-08-03 10:00:00",
+                order_no="JY31-RET", online_order_no="OL-HIST", online_spec_code="",
+                quantity=-1, allocated_amount_cents=-40000, cost_amount_cents=-20000),
+            # Pre-window positive order 2: return ONLY primary equipment in-window -> -1 set
+            make_line(34, "h2-m", product_code="ZG-YJSPK-300-01", ship_time="2026-07-26 10:00:00",
+                order_no="JY32", online_order_no="OL-HIST-2", online_spec_code="ZHZG-SPK-GIFT",
+                quantity=1, allocated_amount_cents=350000, cost_amount_cents=170000),
+            make_line(35, "h2-g", product_code="PJ-YJSQ-01", ship_time="2026-07-26 10:00:00",
+                order_no="JY32", online_order_no="OL-HIST-2", online_spec_code="ZHZG-SPK-GIFT",
+                quantity=1, allocated_amount_cents=5000, cost_amount_cents=1500),
+            make_line(36, "h2-rm", product_code="ZG-YJSPK-300-01", ship_time="2026-08-04 10:00:00",
+                order_no="JY32-RET", online_order_no="OL-HIST-2", online_spec_code="",
+                quantity=-1, allocated_amount_cents=-355000, cost_amount_cents=-170000),
+        ])
+        combo = product_summary(self.principal, {**self.options, "productKind": "combo"})
+        by_code = {i["productCode"]: i for i in combo["items"]}
+        self.assertNotIn("PJ-YJDG-03", by_code)
+        self.assertNotIn("ZG-YJSPK-300-01", by_code)
+        kit = by_code["ZHDZZG-YJSPK-300-01"]
+        self.assertEqual(kit["netQuantity"], 0)
+        self.assertEqual(kit["netSalesCents"], -40000)
+        self.assertEqual(kit["category"], "炒菜机")
+        gift_kit = by_code["ZHZG-SPK-GIFT"]
+        self.assertEqual(gift_kit["netQuantity"], -1)
+        self.assertEqual(gift_kit["netSalesCents"], -355000)
+        self.assertEqual(gift_kit["category"], "炒菜机")

@@ -19,7 +19,7 @@ from .models import (
 )
 from .revisions import revision_value
 from .summary_cache import cached_base
-from .combinations import combination_performance
+from .combinations import combination_performance, rank_combo_children
 
 
 MAX_PRODUCT_KEYS = 20_000
@@ -230,7 +230,7 @@ def _snapshot_token(
 ) -> str:
     raw = json.dumps(
         {
-            "version": 7,
+            "version": 8,
             "salesRevision": sales_revision,
             "productRevision": product_revision,
             "inventoryRevision": control.active_revision,
@@ -342,6 +342,9 @@ def _merge(
     erp: dict[str, object] | None,
     inventory: dict[str, object] | None,
     shipping_rate: float | None,
+    *,
+    erp_map: dict[str, dict[str, object]] | None = None,
+    inventory_map: dict[str, dict[str, object]] | None = None,
 ) -> dict[str, object]:
     available = int(inventory["available_quantity"]) if inventory else None
     priced = int(inventory["priced_available_quantity"]) if inventory else None
@@ -349,13 +352,46 @@ def _merge(
     net_sales = int(sales["netSalesCents"])
     gross_sales = int(sales["grossSalesCents"])
     refund = int(sales["refundAmountCents"])
+    brand = str((erp or {}).get("brand") or (inventory or {}).get("brand") or "").strip()
+    supplier_name = str((erp or {}).get("supplier") or sales.get("supplier") or "").strip()
+    category = str((erp or {}).get("category") or sales.get("category") or "").strip()
+    if sales.get("productKind") == "combo" and (not category or not brand or not supplier_name):
+        components = sales.get("components")
+        if isinstance(components, list) and components:
+            child_meta = sales.get("_childMeta") if isinstance(sales.get("_childMeta"), dict) else {}
+            sales_cats = child_meta.get("category") if isinstance(child_meta.get("category"), dict) else {}
+            sales_sups = child_meta.get("supplier") if isinstance(child_meta.get("supplier"), dict) else {}
+            ranked = rank_combo_children(
+                components,
+                erp_meta=erp_map,
+                inventory_meta=inventory_map,
+                child_meta=child_meta,
+            )
+            for child in ranked:
+                c_code = str(child.get("productCode") or "")
+                c_erp = (erp_map or {}).get(c_code) or {}
+                c_inv = (inventory_map or {}).get(c_code) or {}
+                if not category:
+                    candidate_cat = str(c_erp.get("category") or sales_cats.get(c_code) or "").strip()
+                    if candidate_cat and candidate_cat != "未分类":
+                        category = candidate_cat
+                if not brand:
+                    candidate_brand = str(c_erp.get("brand") or c_inv.get("brand") or "").strip()
+                    if candidate_brand:
+                        brand = candidate_brand
+                if not supplier_name:
+                    candidate_sup = str(c_erp.get("supplier") or sales_sups.get(c_code) or "").strip()
+                    if candidate_sup:
+                        supplier_name = candidate_sup
+                if category and brand and supplier_name:
+                    break
     return {
         "product_code": str(sales["productCode"]),
         "product_name": str((erp or {}).get("product_name") or sales.get("productName") or sales["productCode"]),
-        "brand": str((erp or {}).get("brand") or (inventory or {}).get("brand") or ""),
-        "supplier_name": str((erp or {}).get("supplier") or sales.get("supplier") or ""),
+        "brand": brand,
+        "supplier_name": supplier_name,
         "specification": str((erp or {}).get("specification") or sales.get("specification") or ""),
-        "category": str((erp or {}).get("category") or sales.get("category") or "未分类"),
+        "category": category or "未分类",
         "net_quantity": int(sales["netQuantity"]),
         "gross_sales_cents": gross_sales,
         "refund_amount_cents": refund,
@@ -548,8 +584,10 @@ def product_summary(principal: Principal, raw_options: dict[str, object]) -> dic
             if options["productKind"]:
                 groups, relation_codes = combination_performance(principal, str(period["startDate"]),
                     (date.fromisoformat(str(period["endDate"])) + timedelta(days=1)).isoformat(),
-                    options["platforms"], options["shops"], loaded_control.active_revision)
-                combo_rows = [_merge(row, erp.get(code), inventory.get(code), shipping.get(code))
+                    options["platforms"], options["shops"], loaded_control.active_revision,
+                    erp_meta=erp, inventory_meta=inventory)
+                combo_rows = [_merge(row, erp.get(code), inventory.get(code), shipping.get(code),
+                    erp_map=erp, inventory_map=inventory)
                     for code, row in groups["combo"].items()]
                 if options["productKind"] == "combo":
                     # 关系货品由推断结果（剩余单品+组合装）承担；其余货品直接走 SQL 汇总。
@@ -580,7 +618,8 @@ def product_summary(principal: Principal, raw_options: dict[str, object]) -> dic
                 performance, outlets = _sales_performance(principal, product_codes,
                     str(period["startDate"]), str(period["endDate"]), options["platforms"],
                     options["shops"], freshness.get("latestBatch"))
-            all_rows = [_merge(row, erp.get(code), inventory.get(code), shipping.get(code))
+            all_rows = [_merge(row, erp.get(code), inventory.get(code), shipping.get(code),
+                erp_map=erp, inventory_map=inventory)
                 for code, row in performance.items()]
         return {"freshness": freshness, "period": period, "rows": all_rows, "comboRows": combo_rows, "outlets": outlets, "hasProducts": bool(product_codes)}
 
