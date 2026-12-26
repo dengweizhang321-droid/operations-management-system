@@ -44,7 +44,7 @@ DEFAULT_RANK_THRESHOLD, DEFAULT_GMV_PCT = 20, Decimal("30.00")
 CANDIDATE_DAYS = 21
 MAX_CANDIDATES = 30
 MAX_CANDIDATE_SKUS = 50
-MAX_DIGEST_CHARS = 3500
+MAX_DIGEST_CHARS = 2800  # 钉钉超过 3000 字会截掉结尾。
 MAX_DIGEST_BYTES = 10 * 1024
 FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 _ILLEGAL_XML_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
@@ -815,14 +815,31 @@ def _period(start: str, end: str) -> str:
     return f"{_month_day(first)}–{tail}"
 
 
-def _listed_elsewhere(group: MarketBenchmarkGroup, skus: Sequence[str], window: tuple[str, str]) -> set[str]:
-    """这段时间上过别的类目单日榜的商品。本类目榜上没有它时，多半是换了类目。"""
-    if not skus:
-        return set()
-    return set(MarketRankingEntry.objects.filter(
-        ranking_dimension=group.ranking_dimension, period_start=F("period_end"),
-        period_end__gte=window[0], period_end__lte=window[1], sku_code__in=list(skus),
-    ).exclude(category=group.category).values_list("sku_code", flat=True).distinct())
+def _listed_elsewhere(
+    group: MarketBenchmarkGroup, skus: Sequence[str], window: tuple[str, str],
+) -> dict[str, set[str]]:
+    """这段时间各商品在别的类目单日榜上的日期。"""
+    found: dict[str, set[str]] = {}
+    if skus:
+        for sku, day in MarketRankingEntry.objects.filter(
+            ranking_dimension=group.ranking_dimension, period_start=F("period_end"),
+            period_end__gte=window[0], period_end__lte=window[1], sku_code__in=list(skus),
+        ).exclude(category=group.category).values_list("sku_code", "period_end").distinct():
+            found.setdefault(sku, set()).add(day)
+    return found
+
+
+def _moved(
+    group: MarketBenchmarkGroup, skus: Sequence[str], gone: tuple[str, str], kept: tuple[str, str],
+    days_here: Mapping[str, Mapping],
+) -> set[str]:
+    """本类目榜上缺了 ``gone`` 这一期、那一期在别的类目的商品。
+
+    ``kept`` 期里同一天两个类目都在榜的，本来就同时挂两个类目，掉榜和新上榜照实写。
+    """
+    elsewhere = _listed_elsewhere(group, skus, gone)
+    both = _listed_elsewhere(group, list(elsewhere), kept)
+    return {sku for sku in elsewhere if not both.get(sku, set()) & set(days_here.get(sku, ()))}
 
 
 def _member_verdict(group, current: dict, previous: dict) -> tuple[str, dict, str]:
@@ -892,8 +909,8 @@ def _compare_group(group: MarketBenchmarkGroup, today: date) -> dict[str, object
     # 只有一期在本类目榜上的商品，才需要查缺的那一期是不是在别的类目。
     absent_now = [sku for sku in member_skus if not split.get(sku, ({}, {}))[0]]
     absent_before = [sku for sku in member_skus | set(split) if not split.get(sku, ({}, {}))[1]]
-    moved_out = _listed_elsewhere(group, absent_now, current)
-    moved_in = _listed_elsewhere(group, absent_before, previous)
+    moved_out = _moved(group, absent_now, current, previous, {sku: days[1] for sku, days in split.items()})
+    moved_in = _moved(group, absent_before, previous, current, {sku: days[0] for sku, days in split.items()})
     for member in members:
         now, before = split.get(member.sku_code, ({}, {}))
         kind, numbers, reason = _member_verdict(group, now, before)
@@ -979,15 +996,37 @@ def _group_lines(group: Mapping[str, object], header_period: str, kept: set) -> 
     return lines
 
 
+def _fits(lines: Sequence[str]) -> bool:
+    message = "\n".join(lines)
+    return len(message) <= MAX_DIGEST_CHARS and len(message.encode("utf-8")) <= MAX_DIGEST_BYTES
+
+
+def _capped(body: list[str], tail, hidden: int = 0) -> str:
+    """放不下就从末尾按行去掉；``tail(n)`` 是结尾，写明还有几条，结尾本身不丢。"""
+    body = list(body)
+    headings = {*_HEADINGS.values(), "新冒出来的", "我们自己", ""}
+    cut = False
+    while body and not _fits(body + tail(hidden)):
+        line = body.pop()
+        hidden += line.startswith("· ") or "这周没比" in line
+        cut = True
+    while cut and body and (body[-1] in headings or (
+            len(body) > 1 and body[-2] == "" and "这周没比" not in body[-1])):  # 只剩标题的组。
+        body.pop()
+    return "\n".join(body + tail(hidden))
+
+
 def _format_weekly_digest(groups: Sequence[Mapping[str, object]]) -> str:
     if not groups:
         return "还没有开启哨兵的对标组。"
     done = [group for group in groups if group["state"] == "done"]
     if not done:
         notes = list(dict.fromkeys(group["note"] for group in groups))
-        reason = (f"{notes[0]}。" if len(notes) == 1
-                  else "\n" + "".join(f"· {group['name']}：{group['note']}\n" for group in groups))
-        return f"【竞品周报】这周没比：{reason}榜单补齐后可在“市场分析 → 竞品对比”点“运行哨兵预览”查看。"
+        retry = "榜单补齐后可在“市场分析 → 竞品对比”点“运行哨兵预览”查看。"
+        if len(notes) == 1:
+            return f"【竞品周报】这周没比：{notes[0]}。{retry}"
+        return _capped(["【竞品周报】这周没比：", *[f"· {group['name']}：{group['note']}" for group in groups]],
+                       lambda hidden: ([f"还有 {hidden} 条，看市场分析页。"] if hidden else []) + [retry])
     # (改动幅度, 顺序键)：放不下时先去掉幅度小的。掉榜、新上榜和黑马没有百分比，按 100 算。
     entries = []
     for group in done:
@@ -1000,22 +1039,19 @@ def _format_weekly_digest(groups: Sequence[Mapping[str, object]]) -> str:
     kept = {key for _size, key in entries}
     droppable = [key for _size, key in sorted(entries, key=lambda item: item[0])]
 
-    def render() -> str:
+    def body() -> list[str]:
         lines = [f"【竞品周报】{header_period}，和前 7 天比"]
         for group in groups:
             lines += ["", *_group_lines(group, header_period, kept)]
-        hidden = len(entries) - len(kept)
-        if hidden:
-            lines += ["", f"还有 {hidden} 条，看市场分析页。"]
-        if entries:
-            lines += ["", _METHOD_NOTE]
-        return "\n".join(lines)
+        return lines
 
-    message = render()
-    while droppable and (len(message) > MAX_DIGEST_CHARS or len(message.encode("utf-8")) > MAX_DIGEST_BYTES):
+    def tail(hidden: int) -> list[str]:
+        return ((["", f"还有 {hidden} 条，看市场分析页。"] if hidden else [])
+                + (["", _METHOD_NOTE] if entries else []))
+
+    while droppable and not _fits(body() + tail(len(entries) - len(kept))):
         kept.discard(droppable.pop(0))
-        message = render()
-    return message
+    return _capped(body(), tail, len(entries) - len(kept))
 
 
 def run_benchmark_anomaly_sentinel(
@@ -1033,7 +1069,11 @@ def run_benchmark_anomaly_sentinel(
     done = [group for group in groups if group["state"] == "done"]
     newest = max(done, key=lambda group: group["current"]["end"], default=None)
     digest = _format_weekly_digest(groups)
+    paused = MarketBenchmarkMember.objects.filter(group__sentinel_enabled=False, role="own")
+    if group_ids is not None:
+        paused = paused.filter(group_id__in=list(group_ids))
     return {
+        "pausedOwnSkus": sorted(set(paused.values_list("sku_code", flat=True))),
         "status": "ok",
         "asOfDate": today.isoformat(),
         "dataDate": max((group["latestDate"] for group in groups if group["latestDate"]), default=None),

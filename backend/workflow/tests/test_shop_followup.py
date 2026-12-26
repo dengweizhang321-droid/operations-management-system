@@ -708,6 +708,17 @@ class CompetitorCauseTests(SimpleTestCase):
         self.assertEqual(self.cause([]), ("unavailable", "还没给这家店选竞品，查不了"))
         self.assertEqual(self.cause(None), ("missing", "市场榜单没读到"))
 
+    def test_a_paused_group_is_not_read_as_no_competitors_chosen(self):
+        def paused(groups=(), skus=("s1",), **facts):
+            return self.cause([], competitors={"groups": list(groups), "pausedOwnSkus": list(skus)}, **facts)
+
+        self.assertEqual(paused(), ("unavailable", "对标组已暂停，没比"))
+        self.assertEqual(paused([rival_group(own=("other",))]), ("unavailable", "对标组已暂停，没比"))
+        self.assertEqual(paused(skus=("other",)), ("unavailable", "还没给这家店选竞品，查不了"))
+        self.assertEqual(paused(netshop=None), ("missing", "商品数据没读到，没对上对标组"))
+        # 同时有开着的组时用开着的。
+        self.assertEqual(paused([rival_group()]), ("ok", "6 个竞品都没有明显变化"))
+
     def test_skipped_weaker_and_new_opponents_are_not_called_unchanged(self):
         skipped = [{"skuCode": "c1", "reason": "本期只上榜 4 天"}, {"skuCode": "c2", "reason": "本期没上榜"}]
         self.assertEqual(self.cause([rival_group(notComparable=skipped)]),
