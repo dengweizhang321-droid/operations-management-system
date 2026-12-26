@@ -79,3 +79,18 @@ class ConfirmCardRuleTests(SubmitCase):
         self.assertIn("请重新下指令", listed)
         self.assertNotIn("网页", listed)
         self.assertEqual(self.writer.of("submit"), [])
+
+    def with_notes(self, notes):
+        return (INV, {**ORDER[1], "items": [{**item, "notes": notes} for item in ORDER[1]["items"]]})
+
+    def test_a_replaced_draft_is_said_so_and_its_code_points_to_the_new_one(self):
+        reply = self.order(self.with_notes("发深圳"), self.with_notes("发广州"))
+        first, second = AiConfirmedActionDraft.objects.order_by("created_at")
+        self.assertEqual((first.status, second.status), ("rejected", "draft"))
+        self.assertIn("刚才那张内容相同的已作废，以这张为准", reply)
+        self.assertIn("这张已被新的取代，请用新的确认码", self.say(f"确认 {first.confirm_code}"))
+        self.assertEqual(self.writer.of("submit"), [])
+        self.assertIn("已开始", self.say(f"确认 {second.confirm_code}"))
+
+    def test_a_single_draft_says_nothing_about_replacing(self):
+        self.assertNotIn("已作废", self.order(ORDER))

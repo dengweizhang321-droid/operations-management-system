@@ -946,6 +946,9 @@ def confirm_and_execute(
         action_outcomes.reconcile(row, principal)
         return {"item": draft_record(row), "replayed": True, "reconciled": True}
     if row.status != "draft":
+        if (row.status == "rejected" and row.error_message == business_actions.REPLACED_DRAFT
+                and json.loads(row.payload_json or "{}").get("subAction") in replenishment_actions.ACTIONS):
+            raise AiError("这张已被新的取代，请用新的确认码", "conflict", 409)
         raise AiError(f"当前状态 {row.status} 不允许再次确认执行", "conflict", 409)
     now = timezone.now()
     if row.expires_at and now > row.expires_at:

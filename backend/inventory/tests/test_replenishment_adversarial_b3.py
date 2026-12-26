@@ -38,7 +38,7 @@ class ExistingPlanTests(RunCase):
         facts = self.examine()
         self.assertFalse(facts["ok"])
         self.assertIn("已有确认的计划 40 件", facts["problems"][0])
-        self.assertIn("确实要再备一次，请回复：再备一次", facts["problems"])
+        self.assertIn("确实要再备一次，请回复：再备一次（只是改备注的话，不用再备）", facts["problems"])
         again = self.examine(allow_repeat=True)
         self.assertEqual((again["ok"], len(again["repeats"])), (True, 1))
 

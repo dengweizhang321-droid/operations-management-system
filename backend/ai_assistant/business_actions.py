@@ -962,6 +962,9 @@ def ai_note(title: str, summary: str) -> str:
     return f"附注（AI 填写，系统未核对，以上面的系统摘要为准）：{_clean(words)[:400]}" if words else ""
 
 
+REPLACED_DRAFT = "已被内容相同的新草稿取代"
+
+
 def bind_conversation(draft_id: str, conversation_id: str, principal) -> None:
     """Tie a fresh draft to the DingTalk conversation that asked for it (server side only)."""
     with mutation(principal):
@@ -984,7 +987,10 @@ def bind_conversation(draft_id: str, conversation_id: str, principal) -> None:
         # One live code per request with the same content, so it cannot be run twice.
         replaced = [other.id for other in others.filter(status="draft")[:200]
                     if action_outcomes.row_content_digest(other) == content]
-        others.filter(id__in=replaced).update(status="rejected", error_message="已被内容相同的新草稿取代")
+        others.filter(id__in=replaced).update(status="rejected", error_message=REPLACED_DRAFT)
+        if replaced and payload.get("subAction") in replenishment_actions.ACTIONS:
+            row.summary = action_outcomes.with_warning(
+                row.summary, "⚠️ 刚才那张内容相同的已作废，以这张为准", limit=None)
         row.summary = action_outcomes.with_warning(row.summary, action_outcomes.repeat_warning(
             row.owner_email, row.action_kind, payload, exclude_id=row.id), limit=None)
         row.save(update_fields=["payload_json", "payload_digest", "summary", "updated_at"])
