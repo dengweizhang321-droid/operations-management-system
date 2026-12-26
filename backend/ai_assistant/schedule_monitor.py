@@ -468,12 +468,13 @@ def unseen_arrivals(facts):
     return items if isinstance(items, list) else []
 
 
-def render_unseen(facts, limit):
-    """已填到货、库存可能还没加上这一段（没算进缺货）。最多列 5 个，超长时先缩这段。"""
+def render_unseen(facts, limit, *, has_alerts=True):
+    """已填到货、库存可能还没加上这一段。最多列 5 个，超长时先缩这段。"""
     items = unseen_arrivals(facts)
     if not items or limit <= 0:
         return ""
-    header = f"已填到货、库存可能还没加上：{len(items)} 个（没算进上面的缺货）"
+    suffix = "（没算进上面的缺货）" if has_alerts else ""
+    header = f"已填到货、库存可能还没加上：{len(items)} 个{suffix}"
     lines = [
         dingtalk.plain_reply(f"{number}. {item['productCode']} {item['productName']}：{item['groupNote']}")
         for number, item in enumerate(items[:UNSEEN_MAX_ITEMS], 1)
@@ -502,7 +503,7 @@ def with_extras(content, facts, late):
     late_section = LATE_READ_FAILED if late is None else render_late(late, MAX_CONTENT_LENGTH - len(content) - 1)
     late_cost = len(late_section) + 1 if late_section else 0
     unseen_limit = MAX_CONTENT_LENGTH - len(content) - late_cost - 1
-    unseen_section = render_unseen(facts, unseen_limit) if unseen_limit > 0 else ""
+    unseen_section = render_unseen(facts, unseen_limit, has_alerts=True) if unseen_limit > 0 else ""
     parts = [content]
     if unseen_section:
         parts.append(unseen_section)

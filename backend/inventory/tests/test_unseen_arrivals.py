@@ -373,3 +373,92 @@ class UnseenArrivalsEndToEndTests(TestCase):
         gd_row = next(row for row in gd_data["items"] if row["productCode"] == "CLEAN")
         self.assertNotIn("unseenArrivalQuantity", gd_row)
         self.assertEqual(list(ReplenishmentPlanItem.objects.order_by("id").values()), before_plans)
+
+    def test_summary_does_not_fail_with_only_closed_manual_plan_and_no_covered_through(self):
+        # P0-1：仅剩 7 天内已结束人工填数计划且 covered_through=None 时，summary() 不能抛 KeyError
+        self.publish(-10, 100)
+        self.plan("A", 300, -10)
+        arrivals.recalculate(flow.OPERATOR, start=True)
+        arrivals.set_received(flow.OPERATOR, "A", 300, self.at(-10), "到了", 0)
+        update_plan("A", "completed", None, actor_email="x@example.invalid")
+        state = InventoryArrivalState.objects.get(warehouse=arrivals.WAREHOUSE, product_code="P")
+        state.covered_through = None
+        state.save(update_fields=["covered_through"])
+
+        self.assertIn("P", arrivals.target_codes())
+        result = arrivals.summary()
+        self.assertEqual(result["productCount"], 1)
+        self.assertEqual(result["calculatedCount"], 1)
+        self.assertGreaterEqual(result["laggingCount"], 1)
+
+    def test_waiting_sales_cancelled_manual_plan_absorbs_late_arrival_without_leak(self):
+        # P0-2：waiting_sales / 无 covered_through 时填 300 并取消 CA，次日入库补销售重算后 CA=300、CB=0、closed_supply=0
+        self.publish(-10, 100)
+        self.publish(-9, 100)
+        self.plan("CA", 300, -10)
+        self.plan("CB", 500, -5)
+        with patch.object(arrivals, "_fetch_outflows", return_value=({}, self.at(-11))):
+            arrivals.recalculate(flow.OPERATOR, start=True)
+        state = InventoryArrivalState.objects.get(warehouse=arrivals.WAREHOUSE, product_code="P")
+        self.assertIsNone(state.covered_through)
+
+        arrivals.set_received(flow.OPERATOR, "CA", 300, self.at(-9), "先到了", 0)
+        update_plan("CA", "cancelled", None, actor_email="x@example.invalid")
+        self.assertEqual(sum(p.deducted for p in plan_supply.closed_supply(["P"])), 300)
+        self.assertIn("CA", set(arrivals.participant_queryset().values_list("id", flat=True)))
+
+        # 次日入库 300 并补齐销售（sales_as_of 推到 -1）后重算
+        self.ship(-1, 1, code="OTHER")
+        self.publish(-8, 400)
+        arrivals.recalculate(flow.OPERATOR)
+        ca_alloc = sum(PlanArrivalAllocation.objects.filter(plan_id="CA").values_list("quantity", flat=True))
+        cb_alloc = sum(PlanArrivalAllocation.objects.filter(plan_id="CB").values_list("quantity", flat=True))
+        self.assertEqual((ca_alloc, cb_alloc), (300, 0))
+        self.assertEqual(plan_supply.closed_supply(["P"]), [])
+        self.assertFalse(PlanArrivalAllocation.objects.filter(plan_id="CB", doubts__contains="uncounted").exists())
+
+    def test_mixed_overdue_and_waiting_fills_describe_each_accurately(self):
+        # P1-3：100 件超期（>3 天已不算在途）+ 200 件等待期（≤3 天仍在途）并存时分述，不混为一谈
+        self.publish(-10, 0)
+        self.publish(-1, 0)  # 最新库存日 = -1
+        self.plan("OV", 100, -10)
+        self.plan("WT", 200, -5)
+        arrivals.recalculate(flow.OPERATOR, start=True)
+        arrivals.set_received(flow.OPERATOR, "OV", 100, self.at(-6), "超期批", 0)  # -6 + 3 = -3 < -1 (超期)
+        arrivals.set_received(flow.OPERATOR, "WT", 200, self.at(-3), "等待批", 0)  # -3 + 3 = 0 >= -1 (等待)
+
+        seen = plan_supply.unseen_arrivals(["P"], include_today=False)["P"]
+        ov_md = self.at(-6).strftime("%m-%d")
+        wt_md = self.at(-3).strftime("%m-%d")
+        self.assertEqual(seen["status"], "overdue")
+        self.assertEqual(seen["shortNote"], "100 件可能没入库，200 件等入库")
+        self.assertIn(f"{ov_md} 填了到货 100 件，过了 3 天库存仍没加上，已不算在途", seen["fullNote"])
+        self.assertIn(f"{wt_md} 填了到货 200 件，还没入库，仍算在途", seen["fullNote"])
+        self.assertIn(f"{ov_md} 填了 100 件已不算在途，{wt_md} 填了 200 件还没入库", seen["groupNote"])
+
+    def test_suppressed_overview_never_leaks_unseen_arrival(self):
+        # P1-4：auto_replenishment=False（recommendationsSuppressed=True）时，items 与 warehouseOptions 都不带 unseenArrival
+        InventoryOperatingSettings.objects.filter(id=1).update(auto_replenishment=True, target_days=80)
+        self._seed_sales("P", daily=10)
+        self.publish(-10, 110)
+        self.publish(-9, 100)
+        self.publish(-8, 90)
+        self.plan("A", 500, -10)
+        arrivals.recalculate(flow.OPERATOR, start=True)
+        arrivals.set_received(flow.OPERATOR, "A", 300, self.at(-9), "到了", 0)
+
+        # 确认未屏蔽时有提醒
+        ov_on = query.inventory_overview(flow.OPERATOR, {})
+        self.assertIsNotNone(next(r for r in ov_on["items"] if r["productCode"] == "P")["unseenArrival"])
+
+        # 关闭自动补货建议后，items、samples、warehouseOptions、alertReason 均不含未入库提醒
+        InventoryOperatingSettings.objects.filter(id=1).update(auto_replenishment=False)
+        ov_off = query.inventory_overview(flow.OPERATOR, {})
+        self.assertTrue(ov_off["quality"]["recommendationsSuppressed"])
+        item_off = next(r for r in ov_off["items"] if r["productCode"] == "P")
+        sample_off = next(r for r in ov_off["mapping"]["samples"] if r["productCode"] == "P")
+        self.assertIsNone(item_off["unseenArrival"])
+        self.assertNotIn("unseenArrival", sample_off)
+        for option in sample_off["warehouseOptions"]:
+            self.assertNotIn("unseenArrival", option)
+        self.assertNotIn("还没入库", sample_off["alertReason"])

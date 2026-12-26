@@ -73,9 +73,10 @@ def plan_queryset(*statuses: str):
 
 
 def participant_queryset():
-    """参与分摊的计划：已确认、已完成，以及取消时已经算过到货的。"""
+    """参与分摊的计划：已确认、已完成，以及取消时算过到货或填过人工到货数的。"""
     counted = PlanArrivalOverride.objects.filter(
-        active=True, kind="close", next_status="cancelled", through_date__isnull=False
+        Q(through_date__isnull=False) | Q(manual_through_date__isnull=False),
+        active=True, kind="close", next_status="cancelled",
     ).values("plan_id")
     return plan_queryset(*TRACKED_STATUSES, "cancelled").filter(~Q(status="cancelled") | Q(id__in=counted))
 
@@ -136,8 +137,8 @@ def _rule_plan(
         closed_recognized = int(override.recognized_quantity or 0)
         if override.manual_quantity is not None:
             manual = rules.Override("set", int(override.manual_quantity), override.manual_through_date)
-    if plan.status == "completed" and closed_through is None:
-        # 完成时间没有单独记，用最后修改时间当上限。
+    if plan.status == "completed" and closed_through is None and manual is None:
+        # 完成时间没有单独记，用最后修改时间当上限；有人工到货数的会按 T+3 等待期吸收，不标 uncounted。
         uncounted_until = plan.updated_at.astimezone(rules.SHANGHAI).date()
     return rules.Plan(
         plan.id, plan.status, effective_order_date(plan), plan.created_at,
@@ -1012,7 +1013,7 @@ def summary() -> dict[str, object]:
     done = states.exclude(status="failed").filter(rule_version=RULE_VERSION)
     covered = done.aggregate(covered=Min("covered_through"), sales=Min("sales_as_of"))
     ordered: dict[str, date] = {}
-    for plan in plan_queryset("confirmed").only("product_code", "order_date", "created_at"):
+    for plan in participant_queryset().filter(product_code__in=codes).only("product_code", "order_date", "created_at"):
         day = effective_order_date(plan)
         ordered[plan.product_code] = min(day, ordered.get(plan.product_code, day))
     today, source = shanghai_today(), _current_source()
@@ -1024,7 +1025,11 @@ def summary() -> dict[str, object]:
         "failedProducts": sorted(states.filter(status="failed").values_list("product_code", flat=True)),
         "coveredThrough": _iso(covered["covered"]),
         "salesAsOf": _iso(covered["sales"]),
-        "laggingCount": sum((today - (through or ordered[code])).days > LAG_DAYS for code, through, _ in rows),
+        "laggingCount": sum(
+            (today - base).days > LAG_DAYS
+            for code, through, _ in rows
+            if (base := through or ordered.get(code)) is not None
+        ),
         "outdatedCount": sum(token != source for _code, _through, token in rows),
     }
 

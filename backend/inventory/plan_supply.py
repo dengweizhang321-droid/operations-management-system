@@ -131,34 +131,57 @@ def closed_supply(product_codes: list[str] | None = None) -> list[PlanSupply]:
     return result
 
 
-def _format_unseen(
-    dates: list[date], unseen_qty: int, manual_qty: int, multiple: bool,
-    status: str, available: int | None,
-) -> dict[str, object]:
-    """后端统一拼好小字、有建议数全文、无建议数全文和 9 点消息行。"""
+def _unseen_part_phrases(items: list[tuple[date, int, int]]) -> tuple[str, str, int, int]:
+    """返回 (prefix, group_brief, unseen_qty, manual_qty)。"""
+    dates = sorted({through for through, _manual, _rem in items})
     date_text = "、".join(day.strftime("%m-%d") for day in dates)
+    qty = sum(rem for _through, _manual, rem in items)
+    manual = sum(man for _through, man, _rem in items)
+    if qty < manual:
+        return f"{date_text} 填的到货里，有 {qty} 件", f"{date_text} 填的到货里有 {qty} 件", qty, manual
+    if len(items) > 1:
+        return f"{date_text} 共填了到货 {qty} 件，", f"{date_text} 共填了 {qty} 件", qty, manual
+    return f"{date_text} 填了到货 {qty} 件，", f"{date_text} 填了 {qty} 件", qty, manual
+
+
+def _format_unseen(
+    overdue_items: list[tuple[date, int, int]],
+    waiting_items: list[tuple[date, int, int]],
+    available: int | None,
+) -> dict[str, object]:
+    """后端统一拼好小字、有建议数全文、无建议数全文和 9 点消息行；超期与等待并存时分述，不混为一谈。"""
+    all_items = [*overdue_items, *waiting_items]
+    dates = sorted({through for through, _manual, _rem in all_items})
+    unseen_qty = sum(rem for _through, _manual, rem in all_items)
+    manual_qty = sum(man for _through, man, _rem in all_items)
     partial = unseen_qty < manual_qty
-    if partial:
-        prefix = f"{date_text} 填的到货里，有 {unseen_qty} 件"
-        brief = f"{date_text} 填的到货里有 {unseen_qty} 件"
-    elif multiple:
-        prefix = f"{date_text} 共填了到货 {unseen_qty} 件，"
-        brief = f"{date_text} 共填了 {unseen_qty} 件"
-    else:
-        prefix = f"{date_text} 填了到货 {unseen_qty} 件，"
-        brief = f"{date_text} 填了 {unseen_qty} 件"
-    if status == "waiting":
+    avail_text = "待核算" if available is None else str(available)
+    overdue_tail = f"过了 {rules.PENDING_STOCKIN_WAIT_DAYS} 天库存仍没加上，已不算在途"
+
+    if overdue_items and waiting_items:
+        ov_prefix, ov_brief, ov_qty, _ = _unseen_part_phrases(overdue_items)
+        wt_prefix, wt_brief, wt_qty, _ = _unseen_part_phrases(waiting_items)
+        short_note = f"{ov_qty} 件可能没入库，{wt_qty} 件等入库"
+        body = f"{ov_prefix}{overdue_tail}；{wt_prefix}还没入库，仍算在途"
+        full_note = f"{body}。建议可能偏多，下单前先核对"
+        plain_note = f"{body}。先核对再补货"
+        group_note = f"{ov_brief}已不算在途，{wt_brief}还没入库，可用还是 {avail_text}，先核对再补货"
+        status = "overdue"
+    elif waiting_items:
+        prefix, brief, _qty, _ = _unseen_part_phrases(waiting_items)
         short_note = f"{unseen_qty} 件等入库"
         full_note = f"{prefix}还没入库，仍算在途"
         plain_note = full_note
-        group_tail = "还没入库，仍算在途"
+        group_note = f"{brief}，可用还是 {avail_text}，还没入库，仍算在途"
+        status = "waiting"
     else:
+        prefix, brief, _qty, _ = _unseen_part_phrases(overdue_items)
         short_note = f"{unseen_qty} 件可能没入库"
-        tail = f"过了 {rules.PENDING_STOCKIN_WAIT_DAYS} 天库存仍没加上，已不算在途"
-        full_note = f"{prefix}{tail}，建议可能偏多，下单前先核对"
-        plain_note = f"{prefix}{tail}，先核对再补货"
-        group_tail = "先核对再补货"
-    avail_text = "待核算" if available is None else str(available)
+        full_note = f"{prefix}{overdue_tail}，建议可能偏多，下单前先核对"
+        plain_note = f"{prefix}{overdue_tail}，先核对再补货"
+        group_note = f"{brief}，可用还是 {avail_text}，先核对再补货"
+        status = "overdue"
+
     return {
         "quantity": unseen_qty,
         "manualQuantity": manual_qty,
@@ -168,7 +191,7 @@ def _format_unseen(
         "shortNote": short_note,
         "fullNote": full_note,
         "plainNote": plain_note,
-        "groupNote": f"{brief}，可用还是 {avail_text}，{group_tail}",
+        "groupNote": group_note,
     }
 
 
@@ -305,12 +328,10 @@ def unseen_arrivals(
         total_manual_qty = sum(item[1] for item in remaining)
         if unseen_qty <= rules.match_tolerance(total_manual_qty):
             continue
-        dates = sorted({item[0] for item in remaining})
         wait_days = timedelta(days=rules.PENDING_STOCKIN_WAIT_DAYS)
-        status = "overdue" if any(d + wait_days < day for d in dates) else "waiting"
-        result[code] = _format_unseen(
-            dates, unseen_qty, total_manual_qty, len(remaining) > 1, status, latest_available.get(code),
-        )
+        overdue_items = [item for item in remaining if item[0] + wait_days < day]
+        waiting_items = [item for item in remaining if item[0] + wait_days >= day]
+        result[code] = _format_unseen(overdue_items, waiting_items, latest_available.get(code))
     return result
 
 

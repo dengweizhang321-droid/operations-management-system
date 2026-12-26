@@ -1002,7 +1002,7 @@ def step(config_reader, sender, media_sender=None, *, min_dispatch_interval_seco
                                 else schedule_monitor.render_late(late, schedule_monitor.MAX_CONTENT_LENGTH // 2)
                             )
                             unseen_limit = schedule_monitor.MAX_CONTENT_LENGTH - (len(late_part) + 1 if late_part else 0)
-                            unseen_part = schedule_monitor.render_unseen(facts, unseen_limit)
+                            unseen_part = schedule_monitor.render_unseen(facts, unseen_limit, has_alerts=False)
                             late_only = "\n".join(part for part in (unseen_part, late_part) if part)
                         else:
                             late_only = (schedule_monitor.NO_ALERTS_LATE_UNREAD if late is None

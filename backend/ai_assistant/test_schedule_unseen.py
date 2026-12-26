@@ -112,7 +112,8 @@ class UnseenScheduleDeliveryTests(TestCase):
     def test_only_unseen_section_sends_without_calling_model(self):
         run, called, sent = self._run([_unseen_item()], NOTHING)
         self.assertEqual((run.status, run.analysis_status, called, sent), ("sent", "not_required", 0, 1))
-        self.assertTrue(run.content_text.startswith("已填到货、库存可能还没加上：1 个（没算进上面的缺货）"))
+        self.assertTrue(run.content_text.startswith("已填到货、库存可能还没加上：1 个\n"))
+        self.assertNotIn("没算进上面的缺货", run.content_text)
         self.assertIn("1. DEMO-01 切肉机：12-20 填了 300 件，可用还是 100，先核对再补货", run.content_text)
 
     def test_none_at_all_sends_nothing(self):

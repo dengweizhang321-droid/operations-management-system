@@ -466,15 +466,15 @@ export function resolveArrivalEditDate(params: {
   quantityInput: string;
   typed: boolean;
   picked: string | null;
-}): { through: string; needsDate: boolean } {
+}): { through: string; needsDate: boolean; missingReason: "raised" | "no_default" | null } {
   const { orderDate, coveredThrough, lastManualThrough, receivedQuantity, quantityInput, typed, picked } = params;
   const covered = [coveredThrough, lastManualThrough].filter(Boolean).sort().pop() ?? null;
   const defaultDate = covered && covered >= orderDate ? covered : "";
   const parsed = Number(quantityInput);
   const raised = picked === null && typed && quantityInput.trim() !== "" && Number.isFinite(parsed) && parsed > (receivedQuantity ?? 0);
-  if (picked !== null) return { through: picked, needsDate: false };
-  if (raised) return { through: "", needsDate: true };
-  return { through: defaultDate, needsDate: !defaultDate };
+  if (picked !== null) return { through: picked, needsDate: false, missingReason: null };
+  if (raised) return { through: "", needsDate: true, missingReason: "raised" };
+  return { through: defaultDate, needsDate: !defaultDate, missingReason: defaultDate ? null : "no_default" };
 }
 
 function EditForm({ plan, arrival, onSaved }: {
@@ -488,7 +488,7 @@ function EditForm({ plan, arrival, onSaved }: {
   // T6：不比系统认到的多时，默认系统算到的那天（上次人工日期更晚时用上次的）。
   // 填的数更多且没自己选过日期时，清空必须自己选；已经选过的，再改件数不动日期，保存后才清掉。
   const last = arrival.override?.kind === "set" ? arrival.override.throughDate : null;
-  const { through, needsDate } = resolveArrivalEditDate({
+  const { through, needsDate, missingReason } = resolveArrivalEditDate({
     orderDate: orderDayOf(plan),
     coveredThrough: arrival.coveredThrough,
     lastManualThrough: last,
@@ -551,7 +551,8 @@ function EditForm({ plan, arrival, onSaved }: {
       }}>恢复自动计算</button>}
     </form>
     <p className="arrival-muted">今天到的选今天，以前到的选到货那天；分几次到的，选最后一次。</p>
-    {needsDate && <p className="arrival-muted" role="status">填的数比系统认到的多，请选这批货是哪天到的。{last ? `如果是刚才填错了，选原来那天（${monthDay(last)}）。` : ""}</p>}
+    {missingReason === "raised" && <p className="arrival-muted" role="status">填的数比系统认到的多，请选这批货是哪天到的。{last ? `如果是刚才填错了，选原来那天（${monthDay(last)}）。` : ""}</p>}
+    {missingReason === "no_default" && <p className="arrival-muted" role="status">请选这批货的到货日期。</p>}
     <p className="arrival-error" role="alert">{error}</p>
     <p className="arrival-muted" role="status">{saved}</p>
     {arrival.unbackedQuantity > 0 && <p className="arrival-muted">比库存里认到的多 {arrival.unbackedQuantity} 件，已按你填的记。</p>}

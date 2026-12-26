@@ -923,7 +923,7 @@ def _mapping_samples(
                         "coverageDays": item["coverageDays"],
                         "suggestedQuantity": item["suggestedQuantity"],
                         "inDraftPlan": item["inDraftPlan"],
-                        **({"unseenArrival": item["unseenArrival"]} if item.get("unseenArrival") else {}),
+                        **({"unseenArrival": item["unseenArrival"]} if not suppressed and item.get("unseenArrival") else {}),
                     }
                     for item in included
                 ],
@@ -982,10 +982,12 @@ def inventory_overview(principal: Principal, options: dict[str, object]) -> dict
             if blocking == {"AUTO_REPLENISHMENT_DISABLED"}
             else "库存数据质量门禁未通过，已暂停输出精确补货量；请先修复仓库/货品映射或数据单位"
         )
-        for item in filtered:
-            if item["suggestedQuantity"] is not None:
-                item["suggestedQuantity"] = None
-                item["reason"] = suppressed_reason
+        filtered = [
+            {**item, "suggestedQuantity": None, "reason": suppressed_reason, "unseenArrival": None}
+            if item["suggestedQuantity"] is not None
+            else {**item, "unseenArrival": None}
+            for item in filtered
+        ]
     recommendations = [] if suppressed else sorted(
         [dict(item) for item in filtered if int(item["suggestedQuantity"] or 0) > 0],
         key=lambda item: (-int(item["suggestedQuantity"] or 0), str(item["productCode"]), str(item["warehouse"])),

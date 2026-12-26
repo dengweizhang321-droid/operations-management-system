@@ -1162,6 +1162,7 @@ export default function InventoryView({ customStartDate, customEndDate, currentU
         coverageDays: item.coverageDays,
         suggestedQuantity: item.suggestedQuantity,
         inDraftPlan: item.inDraftPlan,
+        unseenArrival: item.unseenArrival ?? null,
       };
       if (current) {
         if (!current.warehouseOptions.some((candidate) => candidate.key === item.key)) current.warehouseOptions.push(option);
