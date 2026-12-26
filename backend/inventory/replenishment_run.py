@@ -1283,7 +1283,9 @@ class Engine:
                 return self._stop(submission, GROUP_UNKNOWN, status="uncertain")
             _save(submission, group_status="failed")
             return self._stop(submission, f"审批已发起，群消息没发成：{reason}。回复“继续”只补发群消息")
-        _save(submission, group_status="sent", group_delivery_id=str(delivered["deliveryId"]))
+        # 发的时候停太久（电脑睡了），别处可能已把这次记成“不确定”；回执拿到了就接着收尾。
+        _save(submission, group_status="sent", group_delivery_id=str(delivered["deliveryId"]),
+              status="running", error="")
         return MORE
 
 
@@ -1404,13 +1406,23 @@ def confirm_group_sent(submission_id: str) -> None:
         submission = _unclear_group(submission_id)
         delivery = ReplenishmentGroupDelivery.objects.filter(idempotency_key=group_key(submission)).first()
         if delivery is not None:
-            delivery.status, delivery.error_code = "delivered", "confirmed_by_person"
-            delivery.delivered_at = delivery.delivered_at or delivery.created_at
-            delivery.save(update_fields=["status", "error_code", "delivered_at", "updated_at"])
+            if delivery.status != "delivered":
+                delivery.status, delivery.error_code = "delivered", "confirmed_by_person"
+                delivery.delivered_at = delivery.delivered_at or delivery.created_at
+                delivery.save(update_fields=["status", "error_code", "delivered_at", "updated_at"])
             submission.group_delivery_id = str(delivery.id)
             bump_revision({"kind": "replenishment_group_delivered", "deliveryId": str(delivery.id)})
         submission.group_status, submission.status, submission.error = "sent", "running", ""
         submission.save(update_fields=["group_delivery_id", "group_status", "status", "error", "updated_at"])
+
+
+def settle_if_delivered(submission) -> bool:
+    """发送记录写着已经发出的，按发过收尾，不重发。"""
+    if not ReplenishmentGroupDelivery.objects.filter(
+            idempotency_key=group_key(submission), status="delivered").exists():
+        return False
+    confirm_group_sent(submission.id)
+    return True
 
 
 def record_group_missing(submission_id: str, *, stop_because: str = "") -> None:

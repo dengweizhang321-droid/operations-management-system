@@ -24,6 +24,7 @@ WORDS = ("continue", "declared", "not_launched", "rebuild", *GROUP_WORDS, *revie
 STEPS = ("declare_launched", "relaunch", "rebuild", "resend_group", *review.STEPS)
 _RECENT = timedelta(days=7)
 _SETTLED = "群消息刚处理过，不用再确认"
+_ALREADY_OUT = "发送记录显示那条群消息已经发出去了，没有重发。请再看一下群里，做完在这里告诉你。"
 _NOT_LAUNCHED = ("preparing", "waiting_click", "failed")
 
 
@@ -242,6 +243,8 @@ def _group_answered(word: str, number: str, actor_email: str, engine: run.Engine
     if word == "group_sent":
         run.confirm_group_sent(submission.id)
         return _answer("好的，按群里已经有了记下，不再发。做完在这里告诉你。")
+    if run.settle_if_delivered(submission):
+        return _answer(_ALREADY_OUT)
     if rejected := _rejected_now(approvals, engine):
         because = (f"{_numbers(rejected)} 的审批已驳回或撤销，群消息没有补发。"
                    f"回复“重新提交 {run.main_no(rejected[0])}”或“取消 {run.main_no(rejected[0])} 的计划”")
@@ -409,7 +412,10 @@ def followup_run(
         return review.execute(step, approval_id, actor_email, engine=engine, source_key=source_key,
                               principal=principal)
     if step == "resend_group":
-        run.record_group_missing(_resend_target(approval_id, actor_email).id)
+        submission = _resend_target(approval_id, actor_email)
+        if run.settle_if_delivered(submission):
+            return {"text": _ALREADY_OUT}
+        run.record_group_missing(submission.id)
         return {"text": "已开始补发，发出后告诉你。"}
     approval, _items = _target(step, approval_id, actor_email)
     if step == "declare_launched":
