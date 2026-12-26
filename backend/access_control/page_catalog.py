@@ -11,3 +11,5 @@ from __future__ import annotations
 
 STORE_PAGES = ("store-panorama", "cs-manager", "product-performance", "promotion", "sales-category")
 JOB_LABELS = ("店长", "推广", "客服")
+# These jobs never see cost or margin, however the request is put together.
+NO_COST_JOBS = ("推广", "客服")

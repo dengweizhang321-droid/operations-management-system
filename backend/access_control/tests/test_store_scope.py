@@ -287,6 +287,34 @@ class StoreAccountRecordTests(TestCase):
         self.assertEqual(response.json()["user"]["scope"], retired)
         self.assertEqual(self.update(2, scope=retired, status="disabled", unbindStores=True).status_code, 400)
 
+    def test_promotion_and_service_jobs_can_never_see_cost(self):
+        def snapshot():
+            return (list(AppUser.objects.order_by("email").values_list("email", "role", "status", "version")),
+                    list(StaffProfile.objects.values_list("user_id", "job_label", "pages", "can_view_cost")),
+                    PermissionAuditEvent.objects.count(), AccessControlDataRevision.objects.get(domain="access-control").revision)
+
+        def assert_refused(send):
+            before = snapshot()
+            response = send()
+            self.assertEqual(response.status_code, 400, response.content)
+            self.assertIn("推广和客服不能看成本", str(response.json()))
+            self.assertEqual(snapshot(), before)
+
+        for index, job in enumerate(("推广", "客服")):
+            other = f"job{index}@example.test"
+            with self.subTest(job=job, way="create"):
+                assert_refused(lambda: self.create(email=other, jobLabel=job, canViewCost=True))
+            self.assertEqual(self.create(email=other, jobLabel=job, canViewCost=False).status_code, 201)
+            with self.subTest(job=job, way="switch cost on"):
+                assert_refused(lambda: self.update(1, email=other, canViewCost=True))
+            with self.subTest(job=job, way="both together"):
+                assert_refused(lambda: self.update(1, email=other, jobLabel=job, canViewCost=True, pages=[]))
+            manager = f"manager{index}@example.test"
+            self.assertEqual(self.create(email=manager, jobLabel="店长", canViewCost=True).status_code, 201)
+            with self.subTest(job=job, way="change only the job"):
+                assert_refused(lambda: self.update(1, email=manager, jobLabel=job))
+            self.assertEqual(self.update(1, email=manager, jobLabel=job, canViewCost=False).status_code, 200)
+
     def test_last_admin_cannot_become_a_store_account(self):
         response = self.send("PUT", USERS, {
             "email": ADMIN, "displayName": "系统管理员", "role": "viewer", "status": "active",

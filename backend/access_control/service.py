@@ -15,7 +15,7 @@ from .models import (
     PermissionAuditEvent,
     StaffProfile,
 )
-from .page_catalog import JOB_LABELS, STORE_PAGES
+from .page_catalog import JOB_LABELS, NO_COST_JOBS, STORE_PAGES
 from .policy import (
     HEX_64_RE,
     ROLE_CATALOG,
@@ -142,14 +142,22 @@ def _apply_store_binding_rule(current: dict[str, list[str]] | None, values: dict
         values["scope"] = current
 
 
-def _save_profile(email: str, values: dict[str, Any], before: dict[str, Any], *, actor_email: str, now: Any) -> None:
+def _grants_after(values: dict[str, Any], before: dict[str, Any]) -> dict[str, Any] | None:
+    """What the grants will be once this request is saved; None when none are stored."""
+    empty = {"jobLabel": "", "pages": [], "canViewCost": False}
     if _is_store_scope(values["scope"]):
-        grants = {key: before.get(key, default) for key, default in (("jobLabel", ""), ("pages", []), ("canViewCost", False))}
+        grants = {key: before.get(key, default) for key, default in empty.items()}
         grants.update(values["profile"])
-    elif _is_store_scope(before.get("scope")):
-        # Unbound: a later binding starts again from nothing.
-        grants = {"jobLabel": "", "pages": [], "canViewCost": False}
-    else:
+        # Judged on the result, so changing only the job cannot leave cost switched on.
+        if grants["jobLabel"] in NO_COST_JOBS and grants["canViewCost"]:
+            raise AccessControlError("推广和客服不能看成本")
+        return grants
+    # Unbound: a later binding starts again from nothing.
+    return empty if _is_store_scope(before.get("scope")) else None
+
+
+def _save_profile(email: str, grants: dict[str, Any] | None, *, actor_email: str, now: Any) -> None:
+    if grants is None:
         return
     StaffProfile.objects.update_or_create(user_id=email, defaults={
         "job_label": grants["jobLabel"], "pages": grants["pages"],
@@ -340,12 +348,13 @@ def create_user(payload: dict[str, Any], *, actor_email: str, actor_role: str, r
         AccessControlDataRevision.objects.select_for_update().get(domain="access-control")
         if AppUser.objects.filter(email=values["email"]).exists():
             raise AccessControlError("用户已存在", code="conflict", status=409)
+        grants = _grants_after(values, {})
         now = timezone.now()
         user = AppUser.objects.create(
             email=values["email"], display_name=values["display_name"], role_id=values["role"],
             status=values["status"], scope=values["scope"], created_at=now, updated_at=now,
         )
-        _save_profile(user.email, values, {}, actor_email=actor_email, now=now)
+        _save_profile(user.email, grants, actor_email=actor_email, now=now)
         after = user_state(user)
         PermissionAuditEvent.objects.create(
             request_id=request_id, actor_email=actor_email, actor_role=actor_role,
@@ -370,6 +379,7 @@ def update_user(target_email: str, payload: dict[str, Any], *, actor_email: str,
         _apply_store_binding_rule(before["scope"], values)
         _check_store_binding(values, before["scope"]["stores"] if _is_store_scope(before["scope"]) else [])
         _assert_admin_invariant(user.email, values["role"], values["status"], values["scope"])
+        grants = _grants_after(values, before)
         if (
             user.display_name == values["display_name"]
             and user.role_id == values["role"]
@@ -385,7 +395,7 @@ def update_user(target_email: str, payload: dict[str, Any], *, actor_email: str,
         user.version += 1
         user.updated_at = timezone.now()
         user.save()
-        _save_profile(user.email, values, before, actor_email=actor_email, now=user.updated_at)
+        _save_profile(user.email, grants, actor_email=actor_email, now=user.updated_at)
         after = user_state(user)
         PermissionAuditEvent.objects.create(
             request_id=request_id, actor_email=actor_email, actor_role=actor_role,
