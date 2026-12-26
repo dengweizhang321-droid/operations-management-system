@@ -1296,6 +1296,233 @@ button.nr-kpi-card:hover {
   color: #4e6456;
 }
 
+/* Stacked 100% Share Bar (Platform Comparison) */
+.nr-sharebar-wrap {
+  display: grid;
+  gap: 10px;
+}
+
+.nr-sharebar-track {
+  display: flex;
+  height: 22px;
+  width: 100%;
+  border-radius: 7px;
+  overflow: hidden;
+  background: var(--nr-subtle);
+  border: 1px solid var(--nr-line);
+}
+
+.nr-sharebar-seg {
+  height: 100%;
+  min-width: 4px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  transition: opacity 0.15s ease, filter 0.15s ease;
+  cursor: pointer;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.nr-sharebar-seg:hover {
+  filter: brightness(1.06);
+}
+
+.nr-sharebar-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 18px;
+  font-size: 12px;
+  color: var(--nr-ink-2);
+}
+
+.nr-sharebar-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-variant-numeric: tabular-nums;
+}
+
+.nr-sharebar-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 3px;
+  flex-shrink: 0;
+}
+
+/* Grouped Comparison Bars (Price Band / Category Share) */
+.nr-gbar-list {
+  display: grid;
+  gap: 10px;
+}
+
+.nr-gbar-group {
+  display: grid;
+  gap: 4px;
+}
+
+.nr-gbar-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--nr-ink);
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.nr-gbar-rows {
+  display: grid;
+  gap: 4px;
+}
+
+.nr-gbar-line {
+  display: grid;
+  grid-template-columns: 110px minmax(0, 1fr) 92px;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--nr-ink-2);
+}
+
+.nr-gbar-track {
+  height: 8px;
+  border-radius: 999px;
+  background: var(--nr-subtle);
+  overflow: hidden;
+}
+
+.nr-gbar-fill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 0.2s ease;
+}
+
+.nr-gbar-val {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  color: var(--nr-ink);
+}
+
+/* Filter Popover (Wide, for Product Grouping / Category / Item picker) */
+.nr-popover-panel.wide {
+  width: 500px;
+  max-width: calc(100vw - 28px);
+  left: 0;
+  right: auto;
+}
+
+.nr-chip-wrap {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.nr-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--nr-line);
+  border-radius: 999px;
+  background: var(--nr-surface);
+  font-size: 12px;
+  color: var(--nr-ink-2);
+  cursor: pointer;
+  transition: border-color 0.15s ease, background-color 0.15s ease, color 0.15s ease;
+}
+
+.nr-chip:hover {
+  border-color: var(--nr-brand-border);
+  background: var(--nr-brand-soft);
+}
+
+.nr-chip.active {
+  border-color: var(--nr-brand);
+  background: var(--nr-brand);
+  color: #ffffff;
+  font-weight: 600;
+}
+
+/* Sub-tabs (Products: 商品明细 / 排名定位 / 货品档案) */
+.nr-subtabs-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  border-bottom: 1px solid var(--nr-line);
+  padding-bottom: 6px;
+}
+
+.nr-subtabs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.nr-subtab {
+  min-height: 32px;
+  padding: 0 14px;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--nr-muted);
+  cursor: pointer;
+  transition: color 0.15s ease, border-color 0.15s ease;
+}
+
+.nr-subtab:hover {
+  color: var(--nr-ink);
+}
+
+.nr-subtab.active {
+  color: var(--nr-brand);
+  border-bottom-color: var(--nr-brand);
+}
+
+.nr-subtab:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.nr-freshness-dot {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--nr-muted);
+}
+
+.nr-freshness-dot i {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: #16825d;
+  display: inline-block;
+}
+
+/* Inline baseline value inside table cells */
+.nr-cell-stack {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 2px;
+}
+
+.nr-cell-baseline {
+  font-size: 11px;
+  color: var(--nr-muted);
+  font-weight: 400;
+}
+
 /* Responsive */
 @media (max-width: 1240px) {
   .nr-kpi-grid {

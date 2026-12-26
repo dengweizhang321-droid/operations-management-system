@@ -679,3 +679,453 @@ export function NetshopHorizontalBars({
     </div>
   );
 }
+
+export const NETSHOP_SERIES_PALETTE = ["#396149", "#d48a29", "#2d8a7e", "#7c6bb8", "#4b7399", "#c84b58"] as const;
+
+export type NetshopShareSegment = {
+  key: string;
+  label: string;
+  value: number;
+  amountText: string;
+  color?: string;
+  onClick?: () => void;
+};
+
+export function NetshopStackedShareBar({
+  segments,
+  emptyText = "当前范围暂无构成占比数据",
+}: {
+  segments: NetshopShareSegment[];
+  emptyText?: string;
+}) {
+  const valid = segments.filter((s) => Number.isFinite(s.value) && s.value > 0);
+  const total = valid.reduce((acc, s) => acc + s.value, 0);
+  if (!valid.length || total <= 0) return <div className="nr-empty-box">{emptyText}</div>;
+
+  return (
+    <div className="nr-sharebar-wrap">
+      <div className="nr-sharebar-track" role="img" aria-label="渠道与对象成交占比构成条">
+        {valid.map((seg, idx) => {
+          const pct = (seg.value / total) * 100;
+          const color = seg.color ?? NETSHOP_SERIES_PALETTE[idx % NETSHOP_SERIES_PALETTE.length];
+          return (
+            <div
+              key={seg.key}
+              className="nr-sharebar-seg"
+              style={{ width: `${pct.toFixed(2)}%`, background: color }}
+              title={`${seg.label}：${seg.amountText}（${pct.toFixed(1)}%）`}
+              onClick={seg.onClick}
+            >
+              {pct >= 11 ? `${seg.label} ${pct.toFixed(1)}%` : pct >= 6 ? `${pct.toFixed(0)}%` : ""}
+            </div>
+          );
+        })}
+      </div>
+      <div className="nr-sharebar-legend">
+        {valid.map((seg, idx) => {
+          const pct = (seg.value / total) * 100;
+          const color = seg.color ?? NETSHOP_SERIES_PALETTE[idx % NETSHOP_SERIES_PALETTE.length];
+          return (
+            <span className="nr-sharebar-item" key={seg.key}>
+              <i className="nr-sharebar-dot" style={{ background: color }} />
+              <span>{seg.label}</span>
+              <strong>{seg.amountText}</strong>
+              <span style={{ color: "#6e7e74" }}>({pct.toFixed(1)}%)</span>
+            </span>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+export type NetshopMultiSeriesItem = {
+  key: string;
+  label: string;
+  color?: string;
+  dashed?: boolean;
+  points: Array<{ label: string; value: number | null }>;
+};
+
+export function NetshopMultiSeriesChart({
+  series,
+  formatValue,
+  formatAxis,
+  height = 248,
+  emptyText = "当前范围没有可绘制的多对象趋势。",
+}: {
+  series: NetshopMultiSeriesItem[];
+  formatValue: (v: number | null) => string;
+  formatAxis?: (v: number) => string;
+  height?: number;
+  emptyText?: string;
+}) {
+  const stageRef = useRef<HTMLDivElement>(null);
+  const [width, setWidth] = useState(640);
+  const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+
+  useEffect(() => {
+    const el = stageRef.current;
+    if (!el) return;
+    const update = () => setWidth(Math.max(320, Math.floor(el.clientWidth)));
+    update();
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  const activeSeries = series.slice(0, 6);
+  const allValues = activeSeries.flatMap((s) =>
+    s.points.map((p) => p.value).filter((v): v is number => v !== null && Number.isFinite(v)),
+  );
+  const maxLen = Math.max(0, ...activeSeries.map((s) => s.points.length));
+
+  if (!allValues.length || maxLen === 0) {
+    return <div className="nr-empty-box">{emptyText}</div>;
+  }
+
+  const longest = activeSeries.reduce(
+    (best, cur) => (cur.points.length > best.points.length ? cur : best),
+    activeSeries[0],
+  );
+  const minVal = Math.min(0, ...allValues);
+  const rawMax = Math.max(...allValues);
+  const maxVal = rawMax === minVal ? minVal + 1 : rawMax * 1.1;
+
+  const padLeft = 60;
+  const padRight = 18;
+  const padTop = 18;
+  const padBottom = 30;
+  const plotW = Math.max(120, width - padLeft - padRight);
+  const plotH = Math.max(120, height - padTop - padBottom);
+  const cx = (i: number) =>
+    maxLen <= 1 ? padLeft + plotW / 2 : padLeft + (i / (maxLen - 1)) * plotW;
+  const cy = (v: number) => padTop + plotH - ((v - minVal) / (maxVal - minVal)) * plotH;
+  const slotW = plotW / Math.max(1, maxLen);
+  const xStep = Math.max(1, Math.ceil(maxLen / Math.max(4, Math.floor(plotW / 76))));
+  const tooltipOnLeft = hoverIdx !== null && cx(hoverIdx) > padLeft + plotW * 0.56;
+
+  return (
+    <div className="nr-chart-shell">
+      <div className="nr-chart-legend">
+        {activeSeries.map((item, idx) => {
+          const color = item.color ?? NETSHOP_SERIES_PALETTE[idx % NETSHOP_SERIES_PALETTE.length];
+          return (
+            <span className="nr-chart-legend-item" key={item.key}>
+              {item.dashed ? (
+                <i className="nr-legend-dashed" style={{ borderTopColor: color }} />
+              ) : (
+                <i className="nr-legend-line" style={{ background: color }} />
+              )}
+              {item.label}
+            </span>
+          );
+        })}
+      </div>
+
+      <div className="nr-chart-stage" ref={stageRef} onPointerLeave={() => setHoverIdx(null)}>
+        <svg viewBox={`0 0 ${width} ${height}`} role="img" aria-label="多对象趋势对比图">
+          {[0, 1, 2, 3].map((t) => {
+            const val = maxVal - ((maxVal - minVal) * t) / 3;
+            const y = padTop + (plotH * t) / 3;
+            return (
+              <g key={t}>
+                <line
+                  x1={padLeft}
+                  x2={width - padRight}
+                  y1={y}
+                  y2={y}
+                  stroke="#e8eeea"
+                  strokeDasharray={t === 3 ? undefined : "3 3"}
+                />
+                <text x={padLeft - 8} y={y + 4} textAnchor="end">
+                  {formatAxis ? formatAxis(val) : formatValue(val)}
+                </text>
+              </g>
+            );
+          })}
+
+          {activeSeries.map((item, idx) => {
+            const color = item.color ?? NETSHOP_SERIES_PALETTE[idx % NETSHOP_SERIES_PALETTE.length];
+            const d = buildSegmentedPath(
+              item.points.map((p) => p.value),
+              cx,
+              cy,
+            );
+            return (
+              <g key={item.key}>
+                <path
+                  d={d}
+                  fill="none"
+                  stroke={color}
+                  strokeWidth={item.dashed ? 1.7 : 2.3}
+                  strokeDasharray={item.dashed ? "5 4" : undefined}
+                  strokeLinejoin="round"
+                  strokeLinecap="round"
+                />
+                {maxLen <= 35 &&
+                  item.points.map((pt, i) =>
+                    pt.value !== null && Number.isFinite(pt.value) ? (
+                      <circle
+                        key={`${item.key}-${i}`}
+                        cx={cx(i)}
+                        cy={cy(pt.value)}
+                        r={hoverIdx === i ? 4.2 : 2.5}
+                        fill="#ffffff"
+                        stroke={color}
+                        strokeWidth={2}
+                      />
+                    ) : null,
+                  )}
+              </g>
+            );
+          })}
+
+          {hoverIdx !== null && (
+            <line
+              x1={cx(hoverIdx)}
+              x2={cx(hoverIdx)}
+              y1={padTop}
+              y2={padTop + plotH}
+              stroke="#9eb0a5"
+              strokeWidth={1}
+              strokeDasharray="3 3"
+            />
+          )}
+
+          {longest.points.map((pt, i) =>
+            i % xStep === 0 || i === longest.points.length - 1 ? (
+              <text key={`x-${i}`} x={cx(i)} y={height - 8} textAnchor="middle">
+                {pt.label.length > 5 ? pt.label.slice(5) : pt.label}
+              </text>
+            ) : null,
+          )}
+
+          {longest.points.map((pt, i) => (
+            <rect
+              key={`hit-${i}`}
+              x={padLeft + i * slotW}
+              y={padTop}
+              width={Math.max(4, slotW)}
+              height={plotH}
+              fill="transparent"
+              style={{ cursor: "crosshair" }}
+              onPointerEnter={() => setHoverIdx(i)}
+            />
+          ))}
+        </svg>
+
+        {hoverIdx !== null && longest.points[hoverIdx] && (
+          <div
+            className="nr-chart-tooltip"
+            style={tooltipOnLeft ? { left: padLeft + 10 } : { right: padRight + 10 }}
+            role="status"
+          >
+            <div className="nr-chart-tooltip-title">{longest.points[hoverIdx].label}</div>
+            {activeSeries.map((item, idx) => {
+              const color = item.color ?? NETSHOP_SERIES_PALETTE[idx % NETSHOP_SERIES_PALETTE.length];
+              const pt = item.points[hoverIdx];
+              return (
+                <div className="nr-chart-tooltip-row" key={item.key}>
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                    <i className="nr-sharebar-dot" style={{ background: color }} />
+                    {item.label}
+                  </span>
+                  <strong>{formatValue(pt?.value ?? null)}</strong>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      <div className="nr-chart-foot">
+        <span>悬停对比各对象同桶数值 · 缺日保持断点不补零</span>
+      </div>
+    </div>
+  );
+}
+
+export type NetshopScatterPoint = {
+  key: string;
+  title: string;
+  subtitle: string;
+  visitors: number;
+  conversion: number;
+  paymentCents: number;
+  watch: boolean;
+  onSelect: () => void;
+};
+
+export function NetshopQuadrantScatter({
+  points,
+  minVisitorsThreshold,
+  maxConversionThreshold,
+  height = 250,
+  emptyText = "当前页暂无同时具备访客与转化率的商品样本。",
+}: {
+  points: NetshopScatterPoint[];
+  minVisitorsThreshold: number;
+  maxConversionThreshold: number;
+  height?: number;
+  emptyText?: string;
+}) {
+  const stageRef = useRef<HTMLDivElement>(null);
+  const [width, setWidth] = useState(520);
+  const [hovered, setHovered] = useState<NetshopScatterPoint | null>(null);
+
+  useEffect(() => {
+    const el = stageRef.current;
+    if (!el) return;
+    const update = () => setWidth(Math.max(300, Math.floor(el.clientWidth)));
+    update();
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  if (!points.length) return <div className="nr-empty-box">{emptyText}</div>;
+
+  const padLeft = 48;
+  const padRight = 22;
+  const padTop = 22;
+  const padBottom = 32;
+  const plotW = Math.max(140, width - padLeft - padRight);
+  const plotH = Math.max(120, height - padTop - padBottom);
+
+  const maxX = Math.max(minVisitorsThreshold * 1.4, ...points.map((p) => p.visitors)) * 1.08;
+  const maxY = Math.max(maxConversionThreshold * 1.8, ...points.map((p) => p.conversion), 0.01) * 1.1;
+  const maxPay = Math.max(1, ...points.map((p) => Math.max(0, p.paymentCents)));
+
+  const xPos = (v: number) => padLeft + (Math.max(0, v) / maxX) * plotW;
+  const yPos = (v: number) => padTop + plotH - (Math.max(0, v) / maxY) * plotH;
+  const radius = (cents: number) => 5 + Math.sqrt(Math.max(0, cents) / maxPay) * 11;
+
+  const refX = xPos(Math.min(maxX, minVisitorsThreshold));
+  const refY = yPos(Math.min(maxY, maxConversionThreshold));
+
+  return (
+    <div className="nr-chart-shell">
+      <div className="nr-chart-legend">
+        <span className="nr-chart-legend-item">
+          <i className="nr-sharebar-dot" style={{ background: "#396149" }} />
+          常规 / 主力款
+        </span>
+        <span className="nr-chart-legend-item">
+          <i className="nr-sharebar-dot" style={{ background: "#d48a29" }} />
+          高访客低转化关注（访客 ≥ {minVisitorsThreshold} 且转化 &lt; {(maxConversionThreshold * 100).toFixed(1)}%）
+        </span>
+        <span className="nr-chart-legend-item" style={{ color: "#6e7e74" }}>
+          点大小 = 成交金额
+        </span>
+      </div>
+
+      <div className="nr-chart-stage" ref={stageRef} onPointerLeave={() => setHovered(null)}>
+        <svg viewBox={`0 0 ${width} ${height}`} role="img" aria-label="流量与转化四象限散点图">
+          {/* Quadrant subtle background for watch zone (high traffic, low conversion) */}
+          <rect
+            x={refX}
+            y={refY}
+            width={Math.max(0, padLeft + plotW - refX)}
+            height={Math.max(0, padTop + plotH - refY)}
+            fill="rgba(212, 138, 41, 0.07)"
+          />
+          <rect
+            x={refX}
+            y={padTop}
+            width={Math.max(0, padLeft + plotW - refX)}
+            height={Math.max(0, refY - padTop)}
+            fill="rgba(57, 97, 73, 0.05)"
+          />
+
+          {/* Grid & axes */}
+          <line x1={padLeft} x2={padLeft + plotW} y1={padTop + plotH} y2={padTop + plotH} stroke="#d5dfd9" />
+          <line x1={padLeft} x2={padLeft} y1={padTop} y2={padTop + plotH} stroke="#d5dfd9" />
+
+          {/* Threshold reference lines */}
+          <line x1={refX} x2={refX} y1={padTop} y2={padTop + plotH} stroke="#b6c6bc" strokeDasharray="4 3" />
+          <line x1={padLeft} x2={padLeft + plotW} y1={refY} y2={refY} stroke="#b6c6bc" strokeDasharray="4 3" />
+
+          {/* Quadrant labels */}
+          <text x={padLeft + plotW - 6} y={padTop + 13} textAnchor="end" style={{ fontSize: 10, fill: "#396149", fontWeight: 600 }}>
+            高流高转 · 主力
+          </text>
+          <text x={padLeft + plotW - 6} y={padTop + plotH - 6} textAnchor="end" style={{ fontSize: 10, fill: "#a45f12", fontWeight: 600 }}>
+            高流低转 · 待优化
+          </text>
+          <text x={padLeft + 6} y={padTop + 13} textAnchor="start" style={{ fontSize: 10, fill: "#6e7e74" }}>
+            低流高转 · 潜力
+          </text>
+
+          {/* Axis ticks */}
+          {[0, 0.5, 1].map((t) => (
+            <g key={`y-${t}`}>
+              <text x={padLeft - 6} y={yPos(maxY * t) + 4} textAnchor="end">
+                {(maxY * t * 100).toFixed(1)}%
+              </text>
+            </g>
+          ))}
+          <text x={padLeft} y={height - 8} textAnchor="start">0 访客</text>
+          <text x={padLeft + plotW} y={height - 8} textAnchor="end">
+            {Math.round(maxX).toLocaleString("zh-CN")} 访客
+          </text>
+
+          {/* Bubbles */}
+          {points.map((pt) => {
+            const isHover = hovered?.key === pt.key;
+            const fill = pt.watch ? "#d48a29" : "#396149";
+            return (
+              <circle
+                key={pt.key}
+                cx={xPos(pt.visitors)}
+                cy={yPos(pt.conversion)}
+                r={radius(pt.paymentCents)}
+                fill={fill}
+                fillOpacity={isHover ? 0.92 : 0.68}
+                stroke={isHover ? "#1e2e24" : "#ffffff"}
+                strokeWidth={isHover ? 2 : 1.2}
+                style={{ cursor: "pointer" }}
+                role="button"
+                tabIndex={0}
+                aria-label={`${pt.title}，访客 ${pt.visitors}，转化率 ${(pt.conversion * 100).toFixed(2)}%`}
+                onPointerEnter={() => setHovered(pt)}
+                onClick={pt.onSelect}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    pt.onSelect();
+                  }
+                }}
+              />
+            );
+          })}
+        </svg>
+
+        {hovered && (
+          <div className="nr-chart-tooltip" style={{ right: 10, top: 8 }} role="status">
+            <div className="nr-chart-tooltip-title" style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+              {hovered.title}
+            </div>
+            <div style={{ fontSize: 11, color: "#6e7e74" }}>{hovered.subtitle}</div>
+            <div className="nr-chart-tooltip-row">
+              <span>成交金额</span>
+              <strong>¥{(hovered.paymentCents / 100).toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</strong>
+            </div>
+            <div className="nr-chart-tooltip-row">
+              <span>访客累计</span>
+              <strong>{hovered.visitors.toLocaleString("zh-CN")}</strong>
+            </div>
+            <div className="nr-chart-tooltip-row">
+              <span>累计转化率</span>
+              <strong>{(hovered.conversion * 100).toFixed(2)}%</strong>
+            </div>
+          </div>
+        )}
+      </div>
+
+      <div className="nr-chart-foot">
+        <span>当前页有效样本 {points.length} 款 · 点击气泡查看单品详情</span>
+      </div>
+    </div>
+  );
+}
