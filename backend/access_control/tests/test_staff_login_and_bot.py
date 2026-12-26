@@ -396,3 +396,100 @@ class BotUnifiedLookupAndAuditTests(TestCase):
         self.assertTrue(verify_switch_preconditions(report, confirm_hash=report["snapshotHash"], confirmations={}))
         all_confirmed = {f"{e['ownerEmail']}|{e['staffIdMasked']}": True for e in report["discrepancies"]}
         self.assertEqual(verify_switch_preconditions(report, confirm_hash=report["snapshotHash"], confirmations=all_confirmed), [])
+
+    def test_security_review_contracts_grants_sequences_revoke_and_bool_contact_type(self):
+        from unittest.mock import MagicMock
+        from ai_assistant import database_contract
+        from teruisi_backend import health
+        from access_control.staff_login import DingTalkLoginClient
+        from access_control.tests.test_store_scope import headers
+
+        # Fix #3: exact (table, column) sequence pairs for health check
+        self.assertEqual(
+            dict(health.ACCESS_CONTROL_WRITER_AUTO_ID_TABLES),
+            {"access_control_permission_audits": "sequence", "access_control_access_events": "id"},
+        )
+        fake_cursor = MagicMock()
+        fake_cursor.fetchone.side_effect = [("off",), ("public.seq1",), (True,), ("public.seq2",), (True,)]
+        with patch.object(health.connection, "vendor", "postgresql"), \
+                patch.object(health, "_validate_access_control_table_permissions"):
+            health._validate_access_control_writer_permissions(fake_cursor)
+        seq_calls = [c.args[1] for c in fake_cursor.execute.call_args_list if "pg_get_serial_sequence" in c.args[0]]
+        self.assertEqual(seq_calls, [["access_control_permission_audits", "sequence"], ["access_control_access_events", "id"]])
+
+        # Fix #4: AI roles have SELECT only on access_control_login_identities
+        self.assertIn("access_control_login_identities", database_contract.READ_TABLES)
+        self.assertEqual(database_contract.WRITER_PRIVILEGES["access_control_login_identities"], ("SELECT",))
+
+        # Fix #5: writer has DELETE on identities & access_events; reader remains SELECT-only
+        self.assertIn("DELETE", health.ACCESS_CONTROL_WRITER_TABLE_PRIVILEGES["access_control_login_identities"])
+        self.assertIn("DELETE", health.ACCESS_CONTROL_WRITER_TABLE_PRIVILEGES["access_control_access_events"])
+        for tbl, rights in health.ACCESS_CONTROL_READER_TABLE_PRIVILEGES.items():
+            self.assertEqual(rights, ("SELECT",), tbl)
+
+        # Fix #7: fixed-path revoke endpoint handles '@' emails cleanly in JSON body (no %40 HMAC drift)
+        target_email = "staff-abcd1234@staff.teruisi.local"
+        create_user(
+            {
+                "email": target_email, "displayName": "郭子健", "role": "viewer", "status": "active",
+                "scope": bound(STORE_A), "jobLabel": "推广", "pages": ["store-panorama"],
+                "canViewCost": False, "dingtalkCorpId": CORP_ID, "dingtalkStaffId": "revoke-1001", "reason": "开通",
+            },
+            actor_email=ADMIN, actor_role="admin", request_id="req-rev-setup",
+        )
+        s = start_login(source_ip="127.0.0.1", config=LOGIN_CFG)
+        raw_state = _extract_state(s["authorizeUrl"])
+        complete_login(code="c", state=raw_state, nonce=s["nonce"], client=FakeDingTalkClient(staff_id="revoke-1001"))
+        revoke_body = json.dumps({"email": target_email}).encode()
+        with patch.dict("os.environ", SECRETS):
+            resp = self.client.post(
+                "/api/access-control/users/sessions/revoke",
+                data=revoke_body,
+                content_type="application/json",
+                headers=headers("/api/access-control/users/sessions/revoke", method="POST", body=revoke_body, email=ADMIN, role="admin", scope=None, request_id="req-rev-http-1"),
+            )
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.json()["revokedCount"], 1)
+
+        # Hardening #2: reader route rejects POST /api/access-control/access-events
+        from access_control import urls as ac_urls
+        reader_view = next(p.callback for p in ac_urls.reader_patterns if str(p.pattern) == "access-events")
+        self.assertEqual(reader_view.__name__, "access_events_read")
+
+        # Hardening #3: contact_type=False (bool) is rejected strictly
+        client = DingTalkLoginClient(LOGIN_CFG)
+        responses = [
+            {"accessToken": "tok-1", "corpId": CORP_ID},
+            {"unionId": "u-1", "corpId": CORP_ID},
+            {"errcode": 0, "access_token": "app-tok-1"},
+            {"errcode": 0, "result": {"contact_type": False, "userid": "ext-1"}},
+        ]
+        with patch("access_control.staff_login._http_json", side_effect=responses):
+            with self.assertRaises(AccessControlError) as caught:
+                client.exchange_code_for_identity("code-1")
+        self.assertEqual(caught.exception.status, 403)
+
+    def test_dingtalk_schedule_uses_live_account_directory_in_account_mode(self):
+        create_user(
+            {
+                "email": "sched-owner@example.test", "displayName": "排班负责人",
+                "role": "analyst", "status": "active", "scope": {**NO_DIMENSIONS, "platforms": ["京东"]},
+                "dingtalkCorpId": CORP_ID, "dingtalkStaffId": "sched-staff-1", "botEnabled": True, "reason": "开通",
+            },
+            actor_email=ADMIN, actor_role="admin", request_id="req-sched-1",
+        )
+        p = dingtalk.principal_for(self.config, "sched-staff-1")
+        self.assertEqual(p.email, "sched-owner@example.test")
+        self.assertEqual(p.role, "analyst")
+        # Updating account status to disabled immediately blocks subsequent schedule/bot principal lookup
+        update_user(
+            "sched-owner@example.test",
+            {
+                "displayName": "排班负责人", "role": "analyst", "status": "disabled",
+                "scope": {**NO_DIMENSIONS, "platforms": ["京东"]}, "expectedVersion": 1, "reason": "停用",
+            },
+            actor_email=ADMIN, actor_role="admin", request_id="req-sched-2",
+        )
+        with self.assertRaises(AiError) as caught:
+            dingtalk.principal_for(self.config, "sched-staff-1")
+        self.assertEqual(caught.exception.status, 403)

@@ -3,6 +3,7 @@ import { NextResponse } from "next/server";
 import {
   STAFF_IP_HEADER,
   STAFF_NONCE_COOKIE_NAME,
+  getStaffPublicOrigin,
   isStaffEntryMisconfigured,
   isStaffEntryMode,
 } from "@/lib/auth/staff-entry";
@@ -14,11 +15,16 @@ import {
 export const dynamic = "force-dynamic";
 
 export async function GET(request: Request) {
-  if (!isStaffEntryMode(env as Record<string, unknown>)) {
+  const runtimeEnv = env as Record<string, unknown>;
+  if (!isStaffEntryMode(runtimeEnv)) {
     return NextResponse.json({ error: "仅在员工入口模式下可用" }, { status: 404, headers: { "cache-control": "no-store" } });
   }
-  if (isStaffEntryMisconfigured(env as Record<string, unknown>)) {
+  if (isStaffEntryMisconfigured(runtimeEnv)) {
     return NextResponse.json({ error: "员工入口配置不安全" }, { status: 503, headers: { "cache-control": "no-store" } });
+  }
+  const publicOrigin = getStaffPublicOrigin(runtimeEnv);
+  if (!publicOrigin) {
+    return NextResponse.json({ error: "员工入口公开地址未配置" }, { status: 503, headers: { "cache-control": "no-store" } });
   }
   try {
     const sourceIp = request.headers.get(STAFF_IP_HEADER) ?? "";
@@ -43,6 +49,8 @@ export async function GET(request: Request) {
     });
     return response;
   } catch {
-    return NextResponse.redirect(new URL("/staff-login?error=unavailable", "https://placeholder.invalid").pathname + "?error=unavailable", { status: 302 });
+    const response = NextResponse.redirect(new URL("/staff-login?error=unavailable", publicOrigin), { status: 302 });
+    response.headers.set("cache-control", "no-store");
+    return response;
   }
 }

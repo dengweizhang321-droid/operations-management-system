@@ -1,11 +1,12 @@
 export const dynamic = "force-dynamic";
 
-export default function StaffLoginPage({
+export default async function StaffLoginPage({
   searchParams,
 }: {
-  searchParams?: Promise<{ error?: string }> | { error?: string };
+  searchParams: Promise<{ error?: string }>;
 }) {
-  const error = searchParams && "error" in searchParams ? searchParams.error : undefined;
+  const params = await searchParams;
+  const error = params?.error;
   const message =
     error === "unavailable"
       ? "登录暂时不可用，请稍后再试或联系管理员。"

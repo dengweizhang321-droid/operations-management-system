@@ -121,18 +121,39 @@ function ipv4ToInt(ip) {
   return value;
 }
 
+function isAllZeroIp(ip) {
+  const family = net.isIP(ip);
+  if (family === 4) return ip === "0.0.0.0";
+  if (family === 6) {
+    // Handles ::, ::0, 0:0:0:0:0:0:0:0, 0000::0000, and ::ffff:0.0.0.0
+    const normalized = normalizeRemoteIp(ip).toLowerCase();
+    if (normalized === "0.0.0.0") return true;
+    const stripped = normalized.split("%")[0];
+    return /^[0:]+$/.test(stripped);
+  }
+  return true;
+}
+
 export function ipMatchesCidr(rawIp, cidr) {
   const ip = normalizeRemoteIp(rawIp);
+  if (typeof cidr !== "string" || !cidr.trim()) return false;
   const slash = cidr.indexOf("/");
   const base = normalizeRemoteIp(slash >= 0 ? cidr.slice(0, slash) : cidr);
   if (net.isIPv4(ip) && net.isIPv4(base)) {
-    const bits = slash >= 0 ? Number(cidr.slice(slash + 1)) : 32;
-    if (!Number.isInteger(bits) || bits < 0 || bits > 32) return false;
-    const mask = bits === 0 ? 0 : (0xffffffff << (32 - bits)) >>> 0;
+    if (slash < 0) return ip === base;
+    const maskText = cidr.slice(slash + 1);
+    if (!/^\d{1,2}$/.test(maskText)) return false;
+    const bits = Number(maskText);
+    if (!Number.isInteger(bits) || bits < 1 || bits > 32) return false;
+    const mask = (0xffffffff << (32 - bits)) >>> 0;
     return (ipv4ToInt(ip) & mask) === (ipv4ToInt(base) & mask);
   }
-  // Exact match fallback for IPv6 loopback/addresses.
-  if (net.isIPv6(ip) && net.isIPv6(base) && (slash < 0 || Number(cidr.slice(slash + 1)) === 128)) {
+  // Exact match fallback for IPv6 loopback/addresses (/128 or no slash).
+  if (net.isIPv6(ip) && net.isIPv6(base)) {
+    if (slash >= 0) {
+      const maskText = cidr.slice(slash + 1);
+      if (!/^\d{1,3}$/.test(maskText) || Number(maskText) !== 128) return false;
+    }
     return ip.toLowerCase() === base.toLowerCase();
   }
   return false;
@@ -203,7 +224,7 @@ class SlidingWindowLimiter {
 export function validateGatewayConfig(config) {
   if (!config || typeof config !== "object") throw new Error("gateway config must be an object");
   const listenHost = String(config.listenHost ?? "").trim();
-  if (!listenHost || listenHost === "0.0.0.0" || listenHost === "::" || listenHost === "*") {
+  if (!listenHost || net.isIP(listenHost) === 0 || isAllZeroIp(listenHost)) {
     throw new Error("listenHost must be an explicit non-wildcard IP address");
   }
   const listenPort = Number(config.listenPort ?? 8443);

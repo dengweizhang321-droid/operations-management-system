@@ -122,12 +122,15 @@ ACCESS_CONTROL_WRITER_TABLE_PRIVILEGES = {
     "access_control_write_authority": ("SELECT",),
     "access_control_write_request_receipts": ("SELECT", "INSERT", "UPDATE"),
     "access_control_staff_profiles": ("SELECT", "INSERT", "UPDATE"),
-    "access_control_login_identities": ("SELECT", "INSERT", "UPDATE"),
+    "access_control_login_identities": ("SELECT", "INSERT", "UPDATE", "DELETE"),
     "access_control_login_states": ("SELECT", "INSERT", "UPDATE"),
     "access_control_sessions": ("SELECT", "INSERT", "UPDATE"),
-    "access_control_access_events": ("SELECT", "INSERT", "UPDATE"),
+    "access_control_access_events": ("SELECT", "INSERT", "UPDATE", "DELETE"),
 }
-ACCESS_CONTROL_WRITER_AUTO_ID_TABLES = ("access_control_permission_audits", "access_control_access_events")
+ACCESS_CONTROL_WRITER_AUTO_ID_TABLES = (
+    ("access_control_permission_audits", "sequence"),
+    ("access_control_access_events", "id"),
+)
 
 REQUIRED_SALES_OPTIONS_COLUMNS = {
     "sales_analysis_options": {"id", "platform", "shop", "channel", "first_date", "last_date", "row_count", "entry_json", "entry_digest"},
@@ -2929,10 +2932,10 @@ def _validate_access_control_writer_permissions(cursor) -> None:
     if cursor.fetchone()[0] != "off":
         raise ReadinessError("access_control_writer_database_read_only")
     _validate_access_control_table_permissions(cursor, ACCESS_CONTROL_WRITER_TABLE_PRIVILEGES)
-    for table in ACCESS_CONTROL_WRITER_AUTO_ID_TABLES:
+    for table, column in ACCESS_CONTROL_WRITER_AUTO_ID_TABLES:
         cursor.execute(
-            "SELECT pg_get_serial_sequence(%s,'sequence')",
-            [table],
+            "SELECT pg_get_serial_sequence(%s,%s)",
+            [table, column],
         )
         sequence_name = cursor.fetchone()[0]
         if not sequence_name:

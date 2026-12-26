@@ -278,28 +278,35 @@ def session_revoke(request: HttpRequest) -> JsonResponse:
 
 
 @require_POST
-def user_sessions_revoke(request: HttpRequest, email: str) -> JsonResponse:
+def user_sessions_revoke(request: HttpRequest) -> JsonResponse:
     try:
         _admin(request)
-        normalized = normalize_email(email)
+        payload = _body(request)
+        normalized = normalize_email(payload.get("email"))
         count = staff_login.revoke_all_user_sessions(normalized, reason="admin_revoke")
         return _json({"ok": True, "revokedCount": count}, revision=revision_header())
     except Exception as error:
         return _error(error, "踢下线操作失败")
 
 
-@require_http_methods(["GET", "POST"])
-def access_events(request: HttpRequest) -> JsonResponse:
+@require_GET
+def access_events_read(request: HttpRequest) -> JsonResponse:
     try:
-        if request.method == "GET":
-            _admin(request)
-            payload = staff_login.list_access_events(
-                page=_positive(request.GET.get("page"), 1, 10_000),
-                page_size=_positive(request.GET.get("pageSize"), 50, 100),
-                user_email=(request.GET.get("userEmail") or "").strip(),
-                event_type=(request.GET.get("eventType") or "").strip(),
-            )
-            return _json(payload, revision=revision_header())
+        _admin(request)
+        payload = staff_login.list_access_events(
+            page=_positive(request.GET.get("page"), 1, 10_000),
+            page_size=_positive(request.GET.get("pageSize"), 50, 100),
+            user_email=(request.GET.get("userEmail") or "").strip(),
+            event_type=(request.GET.get("eventType") or "").strip(),
+        )
+        return _json(payload, revision=revision_header())
+    except Exception as error:
+        return _error(error, "访问记录读取失败")
+
+
+@require_POST
+def access_events_write(request: HttpRequest) -> JsonResponse:
+    try:
         verify_service_signature(request)
         payload = _body(request)
         event_type = str(payload.get("eventType") or "").strip()
@@ -317,4 +324,4 @@ def access_events(request: HttpRequest) -> JsonResponse:
         )
         return _json({"ok": True}, revision=revision_header())
     except Exception as error:
-        return _error(error, "访问记录处理失败")
+        return _error(error, "访问记录写入失败")

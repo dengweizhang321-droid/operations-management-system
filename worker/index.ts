@@ -154,46 +154,7 @@ function allowsLocalHealthRequest(request: Request, env: Env) {
 const worker = {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     if (isStaffEntryMode(env)) {
-      const viteLocalBuild = (
-        import.meta as ImportMeta & { readonly env?: { readonly VITE_TERUISI_LOCAL_BUILD?: string } }
-      ).env?.VITE_TERUISI_LOCAL_BUILD?.trim().toLowerCase() === "true";
-      if (isStaffEntryMisconfigured(env, viteLocalBuild)) {
-        return Response.json(
-          { error: "员工入口配置不安全，已暂停服务", code: "service_unavailable" },
-          { status: 503, headers: { "cache-control": "no-store" } },
-        );
-      }
-      if (!verifyStaffGateHeader(request, env)) {
-        return Response.json(
-          { error: "请通过员工入口网关访问", code: "access_denied" },
-          { status: 403, headers: { "cache-control": "no-store" } },
-        );
-      }
-      const parsed = new URL(request.url);
-      const rawTarget = `${parsed.pathname}${parsed.search}`;
-      const match = matchStaffRoute(request.method, rawTarget);
-      if (!match.allowed) {
-        return new Response(null, { status: 404, headers: { "cache-control": "no-store" } });
-      }
-      if (request.method.toUpperCase() === "POST") {
-        const publicOrigin = getStaffPublicOrigin(env);
-        if (!publicOrigin) {
-          return Response.json(
-            { error: "员工入口公开地址未配置", code: "service_unavailable" },
-            { status: 503, headers: { "cache-control": "no-store" } },
-          );
-        }
-        const crossSite = evaluateSameOriginWriteGate(request, { expectedOrigin: publicOrigin, allowExempt: false });
-        if (crossSite) return crossSite;
-      }
-      const response = await handler.fetch(request, env, ctx);
-      const headers = new Headers(response.headers);
-      applyStaffSecurityHeaders(headers, match.cacheable);
-      return new Response(response.body, {
-        status: response.status,
-        statusText: response.statusText,
-        headers,
-      });
+      return handleStaffEntryRequest(request, env, ctx);
     }
 
     const url = new URL(request.url);
@@ -271,3 +232,46 @@ const worker = {
 };
 
 export default worker;
+
+async function handleStaffEntryRequest(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+  const viteLocalBuild = (
+    import.meta as ImportMeta & { readonly env?: { readonly VITE_TERUISI_LOCAL_BUILD?: string } }
+  ).env?.VITE_TERUISI_LOCAL_BUILD?.trim().toLowerCase() === "true";
+  if (isStaffEntryMisconfigured(env, viteLocalBuild)) {
+    return Response.json(
+      { error: "员工入口配置不安全，已暂停服务", code: "service_unavailable" },
+      { status: 503, headers: { "cache-control": "no-store" } },
+    );
+  }
+  if (!verifyStaffGateHeader(request, env)) {
+    return Response.json(
+      { error: "请通过员工入口网关访问", code: "access_denied" },
+      { status: 403, headers: { "cache-control": "no-store" } },
+    );
+  }
+  const parsed = new URL(request.url);
+  const rawTarget = `${parsed.pathname}${parsed.search}`;
+  const match = matchStaffRoute(request.method, rawTarget);
+  if (!match.allowed) {
+    return new Response(null, { status: 404, headers: { "cache-control": "no-store" } });
+  }
+  if (request.method.toUpperCase() === "POST") {
+    const publicOrigin = getStaffPublicOrigin(env);
+    if (!publicOrigin) {
+      return Response.json(
+        { error: "员工入口公开地址未配置", code: "service_unavailable" },
+        { status: 503, headers: { "cache-control": "no-store" } },
+      );
+    }
+    const crossSite = evaluateSameOriginWriteGate(request, { expectedOrigin: publicOrigin, allowExempt: false });
+    if (crossSite) return crossSite;
+  }
+  const response = await handler.fetch(request, env, ctx);
+  const headers = new Headers(response.headers);
+  applyStaffSecurityHeaders(headers, match.cacheable);
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}

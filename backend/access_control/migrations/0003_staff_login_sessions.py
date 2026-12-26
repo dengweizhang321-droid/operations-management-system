@@ -14,8 +14,16 @@ TABLES = (
     "access_control_access_events",
 )
 GRANTS = (
-    ("teruisi_access_control_reader", "SELECT"),
-    ("teruisi_access_control_writer", "SELECT, INSERT, UPDATE"),
+    ("teruisi_access_control_reader", {t: "SELECT" for t in TABLES}),
+    ("teruisi_access_control_writer", {
+        "access_control_login_identities": "SELECT, INSERT, UPDATE, DELETE",
+        "access_control_login_states": "SELECT, INSERT, UPDATE",
+        "access_control_sessions": "SELECT, INSERT, UPDATE",
+        "access_control_access_events": "SELECT, INSERT, UPDATE, DELETE",
+    }),
+    # AI bot reads DingTalk identity bindings directly from the unified account table (SELECT only).
+    ("teruisi_ai_reader", {"access_control_login_identities": "SELECT"}),
+    ("teruisi_ai_writer", {"access_control_login_identities": "SELECT"}),
 )
 
 
@@ -23,17 +31,17 @@ def grant_access(apps, schema_editor):
     if schema_editor.connection.vendor != "postgresql":
         return
     with schema_editor.connection.cursor() as cursor:
-        for role, rights in GRANTS:
+        for role, table_rights in GRANTS:
             cursor.execute("SELECT to_regrole(%s)", [role])
             if cursor.fetchone()[0] is not None:
-                for table in TABLES:
+                for table, rights in table_rights.items():
                     cursor.execute(f"REVOKE ALL ON {table} FROM {role}")
                     cursor.execute(f"GRANT {rights} ON {table} TO {role}")
-                if "INSERT" in rights:
-                    cursor.execute("SELECT pg_get_serial_sequence('access_control_access_events', 'id')")
-                    seq = cursor.fetchone()[0]
-                    if seq:
-                        cursor.execute(f"GRANT USAGE, SELECT ON SEQUENCE {seq} TO {role}")
+                    if table == "access_control_access_events" and "INSERT" in rights:
+                        cursor.execute("SELECT pg_get_serial_sequence('access_control_access_events', 'id')")
+                        seq = cursor.fetchone()[0]
+                        if seq:
+                            cursor.execute(f"GRANT USAGE, SELECT ON SEQUENCE {seq} TO {role}")
 
 
 class Migration(migrations.Migration):

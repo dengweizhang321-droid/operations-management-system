@@ -17,6 +17,7 @@ export const ACCESS_CONTROL_SESSION_REVOKE_PATH = "/api/access-control/session/r
 export const ACCESS_CONTROL_LOGIN_START_PATH = "/api/access-control/login/start";
 export const ACCESS_CONTROL_LOGIN_COMPLETE_PATH = "/api/access-control/login/complete";
 export const ACCESS_CONTROL_ACCESS_EVENTS_PATH = "/api/access-control/access-events";
+export const ACCESS_CONTROL_USERS_SESSIONS_REVOKE_PATH = "/api/access-control/users/sessions/revoke";
 
 const encoder = new TextEncoder();
 const DEFAULT_TIMEOUT_MS = 8_000;
@@ -134,18 +135,20 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
-const USER_SESSIONS_REVOKE_RE = /^\/api\/access-control\/users\/[^/]+\/sessions\/revoke$/;
-
 function allowedRequest(input: { method: string; path: string; service: "reader" | "writer" }): boolean {
   if (input.service === "reader") {
     return input.method === "GET" && [ACCESS_CONTROL_ROLES_PATH, ACCESS_CONTROL_USERS_PATH, ACCESS_CONTROL_AUDITS_PATH, ACCESS_CONTROL_ACCESS_EVENTS_PATH, SYSTEM_BACKUPS_PATH].includes(input.path)
       || input.method === "POST" && [ACCESS_CONTROL_RESOLVE_PATH, ACCESS_CONTROL_BACKGROUND_PATH, ACCESS_CONTROL_SESSION_RESOLVE_PATH].includes(input.path);
   }
   return (input.method === "POST" || input.method === "PUT") && input.path === ACCESS_CONTROL_USERS_PATH
-    || input.method === "POST" && (
-      [SYSTEM_BACKUPS_PATH, ACCESS_CONTROL_LOGIN_START_PATH, ACCESS_CONTROL_LOGIN_COMPLETE_PATH, ACCESS_CONTROL_SESSION_REVOKE_PATH, ACCESS_CONTROL_ACCESS_EVENTS_PATH].includes(input.path)
-      || USER_SESSIONS_REVOKE_RE.test(input.path)
-    );
+    || input.method === "POST" && [
+      SYSTEM_BACKUPS_PATH,
+      ACCESS_CONTROL_LOGIN_START_PATH,
+      ACCESS_CONTROL_LOGIN_COMPLETE_PATH,
+      ACCESS_CONTROL_SESSION_REVOKE_PATH,
+      ACCESS_CONTROL_ACCESS_EVENTS_PATH,
+      ACCESS_CONTROL_USERS_SESSIONS_REVOKE_PATH,
+    ].includes(input.path);
 }
 
 export async function requestDjangoAccessControl<T>(
@@ -206,7 +209,7 @@ export async function requestDjangoAccessControl<T>(
     if (response.status < 200 || response.status >= 300) {
       const message = typeof data.error === "string" ? data.error : "权限请求未通过校验。";
       const code = typeof data.code === "string" ? data.code : "invalid_request";
-      if (![400, 403, 404, 409, 413, 415, 503].includes(response.status)) throw unavailable();
+      if (![400, 401, 403, 404, 409, 413, 415, 503].includes(response.status)) throw unavailable();
       throw new AccessControlServiceError(response.status, code, message);
     }
     const revision = response.headers.get("x-access-control-revision") ?? "";

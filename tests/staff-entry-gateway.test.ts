@@ -9,6 +9,7 @@ import {
   verifyStaffGateHeader,
 } from "@/lib/auth/staff-entry";
 import { isSameOriginWriteRequest } from "@/lib/http/same-origin";
+import { readFileSync, existsSync } from "node:fs";
 import {
   createStaffGateway,
   ipMatchesCidr,
@@ -16,6 +17,11 @@ import {
   scrubHeaders,
   validateGatewayConfig,
 } from "@/tools/mac/staff_gateway.mjs";
+import {
+  ACCESS_CONTROL_USERS_SESSIONS_REVOKE_PATH,
+  AccessControlServiceError,
+  requestDjangoAccessControl,
+} from "@/lib/django/access-control-service";
 
 const GATE_SECRET = "g".repeat(40);
 const PUBLIC_HOST = "ops.example.test:8443";
@@ -104,22 +110,92 @@ test("shared staff route allowlist matches Worker and blocks dangerous paths", (
   }
 });
 
-test("gateway config refuses wildcard listenHost and weak gateSecret", () => {
-  assert.throws(() => validateGatewayConfig({
-    listenHost: "0.0.0.0", publicHost: PUBLIC_HOST, allowedCidrs: ["127.0.0.1/32"], gateSecret: GATE_SECRET,
-  }));
-  assert.throws(() => validateGatewayConfig({
-    listenHost: "::", publicHost: PUBLIC_HOST, allowedCidrs: ["127.0.0.1/32"], gateSecret: GATE_SECRET,
-  }));
+test("gateway config refuses wildcard listenHost (IPv4 & IPv6 all-zero forms) and weak gateSecret", () => {
+  for (const badHost of ["0.0.0.0", "::", "::0", "0:0:0:0:0:0:0:0", "not-an-ip", ""]) {
+    assert.throws(() => validateGatewayConfig({
+      listenHost: badHost, publicHost: PUBLIC_HOST, allowedCidrs: ["127.0.0.1/32"], gateSecret: GATE_SECRET,
+    }), badHost);
+  }
   assert.throws(() => validateGatewayConfig({
     listenHost: "127.0.0.1", publicHost: PUBLIC_HOST, allowedCidrs: ["127.0.0.1/32"], gateSecret: "short",
   }));
 });
 
-test("CIDR check handles IPv4 and IPv4-mapped IPv6", () => {
+test("CIDR check handles IPv4 and IPv4-mapped IPv6 and rejects empty/zero/invalid masks", () => {
   assert.equal(ipMatchesCidr("192.168.10.25", "192.168.10.0/24"), true);
   assert.equal(ipMatchesCidr("::ffff:192.168.10.25", "192.168.10.0/24"), true);
   assert.equal(ipMatchesCidr("192.168.11.25", "192.168.10.0/24"), false);
+  assert.equal(ipMatchesCidr("192.168.10.25", "192.168.10.25"), true);
+  for (const badCidr of ["192.168.1.0/", "0.0.0.0/0", "192.168.1.0/0", "192.168.1.0/33", "192.168.1.0/abc", ""]) {
+    assert.equal(ipMatchesCidr("192.168.1.10", badCidr), false, badCidr);
+  }
+});
+
+test("fix #6 & #7: requestDjangoAccessControl passes through 401 and sends fixed revoke path", async () => {
+  const cfg = {
+    readerBaseUrl: "http://127.0.0.1:8101",
+    writerBaseUrl: "http://127.0.0.1:8102",
+    internalSecret: "s".repeat(40),
+    staffSecret: "t".repeat(40),
+  };
+  await assert.rejects(
+    () => requestDjangoAccessControl(
+      { email: "staff-session@teruisi.internal", displayName: "Staff", role: "viewer", scope: null },
+      { method: "POST", path: "/api/access-control/session/resolve", service: "reader", payload: { token: "expired" }, staffAuth: true },
+      {
+        config: cfg,
+        fetchImpl: async () => new Response(JSON.stringify({ error: "登录已失效", code: "authentication_required" }), {
+          status: 401, headers: { "content-type": "application/json" },
+        }),
+      },
+    ),
+    (err: unknown) => err instanceof AccessControlServiceError && err.status === 401,
+  );
+
+  let seenUrl = "";
+  let seenBody = "";
+  await requestDjangoAccessControl(
+    { email: "admin@example.test", displayName: "Admin", role: "admin", scope: null },
+    { method: "POST", path: ACCESS_CONTROL_USERS_SESSIONS_REVOKE_PATH, service: "writer", payload: { email: "user@example.test" } },
+    {
+      config: cfg,
+      fetchImpl: async (url, init) => {
+        seenUrl = String(url);
+        seenBody = new TextDecoder().decode(init?.body as Uint8Array);
+        return new Response(JSON.stringify({ ok: true, revokedCount: 1 }), {
+          status: 200, headers: { "content-type": "application/json", "x-access-control-revision": "1:abcdef012345" },
+        });
+      },
+    },
+  );
+  assert.equal(seenUrl, "http://127.0.0.1:8102/api/access-control/users/sessions/revoke");
+  assert.equal(seenBody, JSON.stringify({ email: "user@example.test" }));
+});
+
+test("fix #1, #2, #9: route structure, non-staff /api/auth/me contract, absolute redirect, and async searchParams", () => {
+  assert.equal(existsSync("app/api/access-control/users/[id]/sessions/revoke/route.ts"), false);
+  assert.equal(existsSync("app/api/access-control/users/[email]/sessions/revoke/route.ts"), true);
+  const eventsSrc = readFileSync("app/api/access-control/access-events/route.ts", "utf8");
+  const revokeSrc = readFileSync("app/api/access-control/users/[email]/sessions/revoke/route.ts", "utf8");
+  assert.match(eventsSrc, /accessControlErrorResponse/);
+  assert.doesNotMatch(eventsSrc, /handleAccessControlError|positiveInteger/);
+  assert.match(revokeSrc, /accessControlErrorResponse/);
+  assert.doesNotMatch(revokeSrc, /handleAccessControlError/);
+  assert.match(revokeSrc, /ACCESS_CONTROL_USERS_SESSIONS_REVOKE_PATH/);
+
+  const meSrc = readFileSync("app/api/auth/me/route.ts", "utf8");
+  assert.match(meSrc, /isStaffEntryMode/);
+  assert.match(meSrc, /requireAppPrincipal\(\)/);
+  assert.match(meSrc, /roleLabel:\s*roleLabels\[principal\.role\]/);
+  assert.match(meSrc, /scopeRestricted:\s*principal\.scope !== null/);
+
+  const startSrc = readFileSync("app/api/auth/dingtalk/start/route.ts", "utf8");
+  assert.match(startSrc, /getStaffPublicOrigin/);
+  assert.doesNotMatch(startSrc, /placeholder\.invalid/);
+
+  const loginPageSrc = readFileSync("app/staff-login/page.tsx", "utf8");
+  assert.match(loginPageSrc, /export default async function StaffLoginPage/);
+  assert.match(loginPageSrc, /await searchParams/);
 });
 
 test("header scrubbing drops spoofed identity and proxy headers and injects gate headers", () => {

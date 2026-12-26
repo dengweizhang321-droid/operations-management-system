@@ -118,8 +118,8 @@ class DingTalkLoginClient:
         if by_union.get("errcode") != 0:
             raise AccessControlError(PUBLIC_DENY_MESSAGE, code="access_denied", status=403)
         result = by_union.get("result") or {}
-        if result.get("contact_type") != 0:
-            # External contact is strictly denied.
+        if type(result.get("contact_type")) is not int or result.get("contact_type") != 0:
+            # External contact is strictly denied (strict int check avoids False == 0).
             raise AccessControlError(PUBLIC_DENY_MESSAGE, code="access_denied", status=403)
         staff_id = str(result.get("userid") or "").strip()
         if not staff_id:
