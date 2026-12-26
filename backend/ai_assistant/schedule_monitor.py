@@ -32,7 +32,9 @@ LATE_READ_FAILED = "晚到计划这次没读到"
 # 没有库存预警、晚到计划又没读到：不能当成“没事”悄悄跳过。
 NO_ALERTS_LATE_UNREAD = "广东仓库存监控：今天没有库存预警；晚到计划没读到，请到备货计划页查看。"
 LATE_TRUNCATED = "其余见备货计划页"
-NOT_LISTED = "还有 {} 个没列出，见广东仓监控页"
+NOT_LISTED = "还有 {} 个没列出（{}），见广东仓监控页"
+# 和 ALERT_LABELS 同序：少列的是哪一类要让人看得出来。
+NOT_LISTED_NAMES = ("无库存", "紧急", "补货")
 MAX_FACTS_BYTES = 160000
 MAX_CHAT_FACTS_BYTES = 200000
 MAX_FACT_ITEMS = 1000
@@ -262,15 +264,18 @@ def _shorten(lines, footer, limit):
     # 先去掉最不急的，同一级从后往前去；货品去完还放不下，再从后往前去标题和说明。
     order = sorted(items, key=lambda index: (lines[index][2], index), reverse=True)
     order += [index for index, line in reversed(list(enumerate(lines))) if line[1] is None]
-    dropped, hidden, content = set(), 0, footer
+    dropped, hidden, content = set(), [0] * len(NOT_LISTED_NAMES), footer
     for index in order:
         dropped.add(index)
-        hidden += lines[index][2] is not None
+        rank = lines[index][2]
+        if rank is not None:
+            hidden[rank] += 1
         # 一个明细块的货品都去掉了，它的分组名和表头也不留。
         blocks = {lines[position][1] for position in items if position not in dropped}
         parts = [text for position, (text, block, _rank) in enumerate(lines)
                  if position not in dropped and (block is None or block in blocks)]
-        content = "\n".join([*parts, NOT_LISTED.format(hidden), footer])
+        groups = "、".join(f"{name} {count} 个" for name, count in zip(NOT_LISTED_NAMES, hidden) if count)
+        content = "\n".join([*parts, NOT_LISTED.format(sum(hidden), groups), footer])
         if len(content) <= limit:
             break
     return content
