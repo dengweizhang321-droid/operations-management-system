@@ -248,6 +248,11 @@ class InventoryActionTests(BusinessDraftCase):
                          [{"id": "p1", "status": "cancelled", "expected": seen},
                           {"id": "p2", "status": "cancelled", "expected": seen}])
 
+    def test_changing_a_plan_that_went_with_an_approval_says_so(self):
+        self.plan = {**self.plan, "submittedApproval": "备货3021"}
+        self.run_action(INV, {"subAction": "update_plan_status", "planIds": ["p1"], "status": "cancelled"},
+                        "P1 直饮机 已随 备货3021 提交审批，改了这里，审批单不会变")
+
     def test_sync_to_sheet(self):
         self.run_action(INV, {"subAction": "sync_plan_to_dingtalk", "planIds": ["p1", "p2"]},
                         "逐条写入或更新钉钉备货计划表")

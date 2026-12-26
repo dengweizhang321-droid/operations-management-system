@@ -28,9 +28,15 @@ REPLY_WORDS = {
     "继续": "continue", "已经发起了": "declared", "已发起": "declared",
     "没有发起": "not_launched", "没发起": "not_launched", "重新出图": "rebuild",
 }
+# 审批被驳回后的三句；备货编号写在话里（比对时空格已经去掉）。
+_COMMANDS = (
+    (re.compile(r"通知采购(备货\d{1,12})?"), "notify"),
+    (re.compile(r"重新提交(备货\d{1,12})"), "resubmit"),
+    (re.compile(r"取消(备货\d{1,12})的计划"), "cancel_plans"),
+)
 _SENTENCE_END = "。．.！!～~"
 ROWS_PER_IMAGE = 15
-_NOTICE_MARK = {"completed": "📦 ", "stopped": "⚠️ ", "uncertain": "⚠️ "}
+_NOTICE_MARK = {"completed": "📦 ", "stopped": "⚠️ ", "uncertain": "⚠️ ", "review": "⚠️ "}
 # 每一项在全部行里都一样时只写一次。
 _FIELDS = (
     ("buyer", "采购"), ("operatorName", "运营"), ("warehouse", "仓库"), ("department", "部门"),
@@ -158,8 +164,9 @@ def execute(payload: dict, principal, *, request_id: str | None, pins: dict | No
 
     if payload.get("subAction") == FOLLOWUP:
         answered = _post(
-            principal, {"action": "followupRun", "step": payload["step"], "approvalId": payload["approvalId"]},
-            request_id=system_actions._sub_request_id(request_id, "inv-follow"))
+            principal, {"action": "followupRun", "step": payload["step"], "approvalId": payload["approvalId"],
+                        "sourceKey": request_id or ""},
+            timeout=150, request_id=system_actions._sub_request_id(request_id, "inv-follow"))
         return {"ok": True, "subAction": FOLLOWUP, "text": answered["text"]}
     approved = (pins or {}).get("submission")
     if not approved or not request_id:
@@ -203,6 +210,26 @@ def confirmed_reply(item: dict, code: str, result: dict, principal) -> str:
 
 # -- 私聊里的几句话 ---------------------------------------------------------
 
+def _understood(prompt: str) -> tuple[str, str]:
+    """（回话的意思, 备货编号）；不是这几句返回两个空串。"""
+    said = re.sub(r"\s+", "", prompt or "").rstrip(_SENTENCE_END)
+    if word := REPLY_WORDS.get(said):
+        return word, ""
+    for pattern, word in _COMMANDS:
+        if matched := pattern.fullmatch(said):
+            return word, matched.group(1) or ""
+    return "", ""
+
+
+def why_code_only(payload: dict) -> str:
+    step = payload.get("step") if payload.get("subAction") == FOLLOWUP else ""
+    if step == "notify_purchase":
+        return "它会发群消息"
+    if step == "cancel_plans":
+        return "它一次取消整张审批的计划"
+    return "它会发起审批、发群消息"
+
+
 def handle_reply(receipt, principal, session) -> str | None:
     """“继续”“已经发起了”等。没有等着的事时返回 None，按普通聊天处理。返回的文字已排好版。"""
     from . import action_drafts, business_actions, dingtalk_display
@@ -210,11 +237,12 @@ def handle_reply(receipt, principal, session) -> str | None:
 
     if session.conversation_type != "1" or receipt.attachments_json != "[]":
         return None
-    word = REPLY_WORDS.get(re.sub(r"\s+", "", receipt.prompt or "").rstrip(_SENTENCE_END))
+    word, number = _understood(receipt.prompt)
     if not word or principal.role != "admin" or principal.scope is not None or not switches()["enabled"]:
         return None
     try:
-        answered = _post(principal, {"action": "reply", "word": word}, timeout=60)
+        answered = _post(
+            principal, {"action": "reply", "word": word, **({"number": number} if number else {})}, timeout=60)
     except AiError as error:
         return f"⚠️ 这次没有处理：{dingtalk_display.chat_lines(str(error))}"
     if not answered.get("handled"):

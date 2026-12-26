@@ -253,6 +253,8 @@ export type ReplenishmentPlanItem = {
   reason: string;
   notes: string;
   status: "draft" | "confirmed" | "completed" | "cancelled";
+  /** 随哪张审批提交出去了（如“备货3021”），没有就是空。 */
+  submittedApproval?: string;
   dingTalkSync: {
     status: "not_synced" | "syncing" | "synced" | "failed";
     syncedAt: string | null;

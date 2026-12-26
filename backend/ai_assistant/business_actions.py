@@ -276,7 +276,9 @@ def _name(item: dict[str, Any]) -> str:
     return str(item.get("name") or item.get("title") or item.get("productName") or item.get("id") or "")
 
 
-def _plan_lines(plan_ids: list[str], principal, pins: dict[str, Any] | None) -> tuple[list[str], int]:
+def _plan_lines(
+    plan_ids: list[str], principal, pins: dict[str, Any] | None, *, submitted: list[str] | None = None,
+) -> tuple[list[str], int]:
     from . import system_actions
 
     lines, total = [], 0
@@ -284,6 +286,10 @@ def _plan_lines(plan_ids: list[str], principal, pins: dict[str, Any] | None) -> 
         plan = _item(_read(principal, system_actions._inventory_reader_base(),
                            "/api/inventory/replenishment", urlencode({"id": plan_id})))
         total += int(plan.get("plannedQuantity") or 0)
+        if submitted is not None and plan.get("submittedApproval"):
+            submitted.append(
+                f"注意：{_show(plan.get('productCode'))} {_show(str(plan.get('productName') or '')[:24])} "
+                f"已随 {_show(plan['submittedApproval'])} 提交审批，改了这里，审批单不会变")
         if pins is not None:
             pins.setdefault("plans", {})[plan_id] = {
                 "status": plan.get("status"), "plannedQuantity": plan.get("plannedQuantity")}
@@ -500,8 +506,9 @@ def _inventory(action: str, payload: dict[str, Any], principal, pins: dict[str, 
         if status not in {"draft", "confirmed", "completed", "cancelled"}:
             raise _bad("status 必须是 draft/confirmed/completed/cancelled")
         ids = _plan_ids(payload)
-        rows, total = _plan_lines(ids, principal, pins)
-        lines = [f"对象：{len(ids)} 条备货计划，共 {total} 件", *rows]
+        submitted: list[str] = []
+        rows, total = _plan_lines(ids, principal, pins, submitted=submitted)
+        lines = [f"对象：{len(ids)} 条备货计划，共 {total} 件", *rows, *submitted]
         label = {"draft": "草稿", "confirmed": "已确认", "completed": "已完成", "cancelled": "已取消"}[status]
         lines.append(f"影响：状态改为「{label}」")
         if payload.get("plannedQuantity") is not None:
@@ -819,7 +826,7 @@ def why_code_only(payload: dict[str, Any]) -> str:
     """Why a chat may not run this on a bare 「确认」, or "" for a single ordinary change."""
     action = str(payload.get("subAction") or "")
     if action in replenishment_actions.ACTIONS:
-        return "它会发起审批、发群消息"
+        return replenishment_actions.why_code_only(payload)
     if action == "notify_replenishment_group":
         return "它会发群消息"
     if action == "update_new_product_weekly_report_config":

@@ -269,3 +269,48 @@ def _operation(principal):
         id="pi-op-submit", session=PiSession.objects.get(pk=created["session"]["id"]),
         client_request_id="c-submit", request_digest="d", epoch=1, generation=1, seq=1, actor_role="admin",
         scope_json="null", payload_json=_json.dumps({"engine": "codex", "message": "建备货", "fullAuto": True}))
+
+    def test_the_three_answers_to_a_rejection_reach_the_writer_with_the_number(self):
+        self.writer.answer = {"handled": True, "text": "收到。", "followup": None}
+        for words, word, number in (
+            ("通知采购", "notify", ""), ("通知采购 备货3021。", "notify", "备货3021"),
+            ("重新提交 备货3021", "resubmit", "备货3021"), ("取消 备货3021 的计划", "cancel_plans", "备货3021"),
+        ):
+            with self.subTest(words=words):
+                self.assertIn("收到", self.say(words))
+                call = self.writer.of("reply")[-1]
+                self.assertEqual((call["word"], call.get("number", "")), (word, number))
+        self.assertEqual(self.asked, [])
+
+
+class FollowupTests(SubmitCase):
+    def test_each_step_needs_the_code_and_carries_the_draft_as_its_source(self):
+        for step, why in (
+            ("notify_purchase", "它会发群消息"), ("cancel_plans", "它一次取消整张审批的计划"),
+            ("resubmit", "它会发起审批、发群消息"),
+        ):
+            with self.subTest(step=step):
+                self.writer.followups.clear()
+                self.writer.answer = {"handled": True, "text": "请看下面这份确认。",
+                                      "followup": {"step": step, "approvalId": 7}}
+                asked = self.say("重新提交 备货3021")
+                self.assertIn("备货审批后续", asked)
+                refused = self.say("确认")
+                self.assertIn(why, refused)
+                self.assertEqual(self.writer.followups, [])
+                self.confirm()
+                (sent,) = self.writer.followups
+                draft = AiConfirmedActionDraft.objects.order_by("created_at").last()
+                self.assertEqual((sent["step"], sent["approvalId"], sent["sourceKey"]), (step, 7, f"ai-act-{draft.id}"))
+
+
+class NoticeTests(SubmitCase):
+    def test_a_rejection_reminder_is_queued_back_to_the_private_chat(self):
+        self.ordered()
+        self.confirm()
+        draft = AiConfirmedActionDraft.objects.get()
+        notice = {"submissionId": "s1", "seq": 2, "kind": "review", "sourceKey": f"ai-act-{draft.id}",
+                  "confirmedBy": self.a.email, "text": "备货3021 的审批被撤销（供应商甲，2 个货品，6 件）。"}
+        self.assertTrue(replenishment_actions.queue_notice(notice, self.config))
+        queued = m.AiDingTalkReceipt.objects.get(status="ready")
+        self.assertIn("⚠️ 备货3021 的审批被撤销", queued.reply)
