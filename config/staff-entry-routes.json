@@ -11,7 +11,24 @@
     { "method": "GET", "path": "/api/auth/me" },
     { "method": "GET", "path": "/api/auth/dingtalk/start" },
     { "method": "GET", "path": "/api/auth/dingtalk/callback" },
-    { "method": "POST", "path": "/api/auth/logout" }
+    { "method": "POST", "path": "/api/auth/logout" },
+    { "method": "POST", "path": "/api/access-control/access-events" },
+    { "method": "GET", "path": "/api/netshop/insights-context" },
+    { "method": "GET", "path": "/api/netshop/store-panorama" },
+    { "method": "GET", "path": "/api/netshop/cs-manager" },
+    { "method": "GET", "path": "/api/netshop/product-insights" },
+    { "method": "GET", "path": "/api/netshop/product-insights/detail" },
+    { "method": "GET", "path": "/api/netshop/products" },
+    { "method": "GET", "path": "/api/netshop/product-performance" },
+    { "method": "GET", "path": "/api/netshop/promotion-insights" },
+    { "method": "GET", "path": "/api/netshop/promotion-insights/detail" },
+    { "method": "GET", "path": "/api/netshop/promotion-performance" },
+    { "method": "GET", "path": "/api/netshop/promotion-performance/items" },
+    { "method": "GET", "path": "/api/netshop/promotion-performance/overview" },
+    { "method": "GET", "path": "/api/sales/category-analysis" },
+    { "method": "GET", "path": "/api/sales/category-analysis/detail" },
+    { "method": "GET", "path": "/api/sales/category-analysis/subdivisions" },
+    { "method": "GET", "path": "/api/sales/shop-detail" }
   ],
   "prefixRoutes": [
     { "method": "GET", "pathPrefix": "/assets/", "cacheable": true }

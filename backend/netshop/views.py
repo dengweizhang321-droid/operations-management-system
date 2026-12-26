@@ -75,11 +75,14 @@ def analysis_records(request: HttpRequest) -> JsonResponse:
 
 @require_GET
 def insights_context(request: HttpRequest) -> JsonResponse:
-    from .insights_common import read_context, validate_context
+    from .insights_common import bind_store_querydict, enforce_netshop_store_scope, read_context, validate_context
     try:
-        principal = _principal(request)
-        spec = validate_context(request.GET)
-        _platforms(principal, spec["platforms"])
+        principal = _principal(request, store_page=("store-panorama", "product-performance", "promotion"))
+        bound_get = bind_store_querydict(principal, request.GET)
+        spec = validate_context(bound_get)
+        platforms = _platforms(principal, spec["platforms"])
+        eff_platforms, eff_outlets = enforce_netshop_store_scope(principal, platforms, spec["outlets"])
+        spec = {**spec, "platforms": eff_platforms, "outlets": eff_outlets}
         payload = read_context(principal, spec)
         return _json(payload, revision=payload["sourceRevisions"][0]["revision"])
     except Exception as error:
@@ -88,10 +91,12 @@ def insights_context(request: HttpRequest) -> JsonResponse:
 
 @require_GET
 def promotion_insights(request: HttpRequest) -> JsonResponse:
+    from .insights_common import bind_store_querydict
     from .promotion_insights import read_promotion_insights
     try:
-        principal = _principal(request)
-        payload = read_promotion_insights(principal, request.GET)
+        principal = _principal(request, store_page="promotion")
+        bound_get = bind_store_querydict(principal, request.GET)
+        payload = read_promotion_insights(principal, bound_get)
         revision = next(item["revision"] for item in payload["context"]["sourceRevisions"]
                         if item["domain"] == "netshop" and item["kind"] == "owning_revision")
         return _json(payload, revision=revision)
@@ -101,10 +106,12 @@ def promotion_insights(request: HttpRequest) -> JsonResponse:
 
 @require_GET
 def promotion_insights_detail(request: HttpRequest) -> JsonResponse:
+    from .insights_common import bind_store_querydict
     from .promotion_insights import read_promotion_detail
     try:
-        principal = _principal(request)
-        payload = read_promotion_detail(principal, request.GET)
+        principal = _principal(request, store_page="promotion")
+        bound_get = bind_store_querydict(principal, request.GET)
+        payload = read_promotion_detail(principal, bound_get)
         revision = next(item["revision"] for item in payload["context"]["sourceRevisions"]
                         if item["domain"] == "netshop" and item["kind"] == "owning_revision")
         return _json(payload, revision=revision)
@@ -114,10 +121,12 @@ def promotion_insights_detail(request: HttpRequest) -> JsonResponse:
 
 @require_GET
 def store_panorama(request: HttpRequest) -> JsonResponse:
+    from .insights_common import bind_store_querydict
     from .store_panorama import read_store_panorama
     try:
-        principal = _principal(request)
-        payload = read_store_panorama(principal, request.GET)
+        principal = _principal(request, store_page="store-panorama")
+        bound_get = bind_store_querydict(principal, request.GET)
+        payload = read_store_panorama(principal, bound_get)
         revision = next(item["revision"] for item in payload["context"]["sourceRevisions"]
                         if item["domain"] == "netshop" and item["kind"] == "owning_revision")
         return _json(payload, revision=revision)
@@ -128,11 +137,21 @@ def store_panorama(request: HttpRequest) -> JsonResponse:
 @require_GET
 def cs_manager(request: HttpRequest) -> JsonResponse:
     from .cs_manager import read_cs_manager, validate_cs_manager_query
+    from .insights_common import authorized_stores
     try:
-        principal = _principal(request)
+        principal = _principal(request, store_page="cs-manager")
         _platforms(principal, ["京东"])
+        stores = authorized_stores(principal)
+        allowed_shop_names: set[str] | None = None
+        if stores is not None:
+            allowed_shop_names = {s.netshop_shop_name for s in stores if s.platform == "京东"}
+            if not allowed_shop_names:
+                raise NetshopApiError("当前账号没有可读取的京东店铺", code="access_denied", status=403)
+            raw_shop = request.GET.get("shop")
+            if raw_shop is not None and raw_shop != "" and raw_shop not in allowed_shop_names:
+                raise NetshopApiError("请求包含当前账号无权读取的店铺", code="access_denied", status=403)
         spec = validate_cs_manager_query(request.GET)
-        payload, revision = _consistent_read(lambda: read_cs_manager(spec))
+        payload, revision = _consistent_read(lambda: read_cs_manager(spec, allowed_stores=allowed_shop_names))
         return _json(payload, revision=revision)
     except Exception as error:
         return _error(error, "客服管家读取失败")
@@ -180,12 +199,16 @@ def comparison_insights(request: HttpRequest) -> JsonResponse:
 
 @require_GET
 def product_insights(request: HttpRequest) -> JsonResponse:
+    from .insights_common import bind_store_querydict, enforce_netshop_store_scope
     from .product_insights import read_product_insights, validate_product_query
     started = time.perf_counter()
     try:
-        principal = _principal(request)
-        spec = validate_product_query(request.GET)
-        _platforms(principal, spec["platforms"])
+        principal = _principal(request, store_page="product-performance")
+        bound_get = bind_store_querydict(principal, request.GET)
+        spec = validate_product_query(bound_get)
+        platforms = _platforms(principal, spec["platforms"])
+        eff_platforms, eff_outlets = enforce_netshop_store_scope(principal, platforms, spec["outlets"])
+        spec = {**spec, "platforms": eff_platforms, "outlets": eff_outlets}
         payload = read_product_insights(principal, spec)
         return _json(payload, revision=payload["context"]["sourceRevisions"][0]["revision"], timing=f"django;dur={(time.perf_counter() - started) * 1000.0:.1f}")
     except Exception as error:
@@ -194,12 +217,16 @@ def product_insights(request: HttpRequest) -> JsonResponse:
 
 @require_GET
 def product_insights_detail(request: HttpRequest) -> JsonResponse:
+    from .insights_common import bind_store_querydict, enforce_netshop_store_scope
     from .product_insights import read_product_detail, validate_product_query
     started = time.perf_counter()
     try:
-        principal = _principal(request)
-        spec = validate_product_query(request.GET, detail=True)
-        _platforms(principal, spec["platforms"])
+        principal = _principal(request, store_page="product-performance")
+        bound_get = bind_store_querydict(principal, request.GET)
+        spec = validate_product_query(bound_get, detail=True)
+        platforms = _platforms(principal, spec["platforms"])
+        eff_platforms, eff_outlets = enforce_netshop_store_scope(principal, platforms, spec["outlets"])
+        spec = {**spec, "platforms": eff_platforms, "outlets": eff_outlets}
         payload = read_product_detail(principal, spec)
         return _json(payload, revision=payload["context"]["sourceRevisions"][0]["revision"], timing=f"django;dur={(time.perf_counter() - started) * 1000.0:.1f}")
     except Exception as error:
@@ -327,8 +354,8 @@ def _json(
     return response
 
 
-def _principal(request: HttpRequest, roles: set[str] | None = None) -> Principal:
-    principal = verify_principal(request)
+def _principal(request: HttpRequest, roles: set[str] | None = None, *, store_page: str | tuple[str, ...] | None = None) -> Principal:
+    principal = verify_principal(request, store_page=store_page)
     if roles is not None and principal.role not in roles:
         raise PrincipalEnvelopeError(
             "当前角色无权访问", status=403, code="insufficient_role"
@@ -396,6 +423,15 @@ def _body(request: HttpRequest) -> dict[str, object]:
 
 
 def _platforms(principal: Principal, requested: Sequence[str]) -> list[str]:
+    from .insights_common import authorized_stores
+    stores = authorized_stores(principal)
+    if stores is not None:
+        allowed = {store.platform for store in stores if store.platform in SUPPORTED_PLATFORMS}
+        if not allowed:
+            raise NetshopApiError("当前账号没有可读取的网店平台范围", code="access_denied", status=403)
+        if any(item not in allowed for item in requested):
+            raise NetshopApiError("请求包含当前账号无权读取的网店平台", code="access_denied", status=403)
+        return normalize_platforms(requested) or sorted(allowed)
     normalized = normalize_platforms(requested)
     if principal.scope is None:
         return normalized
@@ -411,10 +447,17 @@ def _platforms(principal: Principal, requested: Sequence[str]) -> list[str]:
     return normalized or sorted(allowed)
 
 
-def _outlets(request: HttpRequest, platforms: Sequence[str]) -> list[dict[str, str]]:
+def _outlets(request: HttpRequest, platforms: Sequence[str], principal: Principal | None = None) -> list[dict[str, str]]:
     if request.GET.getlist("shop"):
         raise NetshopApiError("店铺筛选必须使用 outlet 平台与店铺复合键")
-    return parse_outlets(request.GET.getlist("outlet"), platforms)
+    raw_outlets = request.GET.getlist("outlet")
+    if principal is not None:
+        from .insights_common import enforce_netshop_store_scope, enforce_raw_outlet_params
+        enforce_raw_outlet_params(principal, raw_outlets)
+        parsed = parse_outlets(raw_outlets, platforms)
+        _eff_platforms, eff_outlets = enforce_netshop_store_scope(principal, platforms, parsed)
+        return eff_outlets
+    return parse_outlets(raw_outlets, platforms)
 
 
 def _single(values: Sequence[str], fallback: str, allowed: set[str], label: str) -> str:
@@ -634,7 +677,7 @@ def overview(request: HttpRequest) -> JsonResponse:
 def products(request: HttpRequest) -> JsonResponse:
     try:
         from .catalog_filters import validate_catalog_filters
-        principal = _principal(request)
+        principal = _principal(request, store_page="product-performance")
         catalog_filters = validate_catalog_filters(request.GET)
         view = _single(request.GET.getlist("view"), "full", {"full", "page"}, "view")
         snapshot = _snapshot(
@@ -643,7 +686,7 @@ def products(request: HttpRequest) -> JsonResponse:
         page = positive(request.GET.get("page"), 1, "page", MAX_PAGE)
         page_size = positive(request.GET.get("pageSize"), 50, "pageSize", MAX_PAGE_SIZE)
         platforms = _platforms(principal, request.GET.getlist("platform"))
-        outlets = _outlets(request, platforms)
+        outlets = _outlets(request, platforms, principal)
         sales_period = period(request.GET.get("startDate"), request.GET.get("endDate"))
         payload, revision = _consistent_read(
             lambda: product_catalog(
@@ -667,7 +710,7 @@ def products(request: HttpRequest) -> JsonResponse:
 @require_GET
 def product_performance(request: HttpRequest) -> JsonResponse:
     try:
-        principal = _principal(request)
+        principal = _principal(request, store_page="product-performance")
         dimension = _single(request.GET.getlist("dimension"), "sku", {"sku", "spu"}, "dimension")
         view = _single(
             request.GET.getlist("view"), "full", {"summary", "full", "page", "identities"}, "view"
@@ -680,7 +723,7 @@ def product_performance(request: HttpRequest) -> JsonResponse:
         platforms = _platforms(principal, request.GET.getlist("platform"))
         if dimension == "sku" and any(item != "京东" for item in platforms):
             raise NetshopApiError("SKU 商品日数据仅支持京东平台")
-        outlets = _outlets(request, platforms)
+        outlets = _outlets(request, platforms, principal)
         requested_period = period(request.GET.get("startDate"), request.GET.get("endDate"))
         identities = []
         source_revision = None
@@ -727,9 +770,9 @@ def product_performance(request: HttpRequest) -> JsonResponse:
 
 def _promotion_inputs(request: HttpRequest, principal: Principal):
     platforms = _platforms(principal, request.GET.getlist("platform"))
-    if not request.GET.getlist("platform"):
+    if not request.GET.getlist("platform") and not principal.store_keys:
         raise NetshopApiError("推广聚合查询必须显式提供 platform")
-    outlets = _outlets(request, platforms)
+    outlets = _outlets(request, platforms, principal)
     requested_period = period(
         request.GET.get("startDate"), request.GET.get("endDate"), required=True
     )
@@ -740,7 +783,7 @@ def _promotion_inputs(request: HttpRequest, principal: Principal):
 @require_GET
 def promotion_overview(request: HttpRequest) -> JsonResponse:
     try:
-        principal = _principal(request)
+        principal = _principal(request, store_page="promotion")
         platforms, outlets, requested_period = _promotion_inputs(request, principal)
         snapshots = request.GET.getlist("snapshotToken")
         expected = _snapshot(snapshots, required=False, allowed=True)
@@ -750,6 +793,7 @@ def promotion_overview(request: HttpRequest) -> JsonResponse:
                 outlets=outlets,
                 requested_period=requested_period,
                 expected_snapshot_token=expected,
+                restrict_filter_options=bool(principal.store_keys),
             )
         )
         return _json(payload, revision=revision)
@@ -791,7 +835,7 @@ def promotion_diagnostic(request: HttpRequest) -> JsonResponse:
 @require_GET
 def promotion_items(request: HttpRequest) -> JsonResponse:
     try:
-        principal = _principal(request)
+        principal = _principal(request, store_page="promotion")
         platforms, outlets, requested_period = _promotion_inputs(request, principal)
         page = positive(request.GET.get("page"), 1, "page", MAX_PAGE)
         page_size = positive(
@@ -815,15 +859,21 @@ def promotion_items(request: HttpRequest) -> JsonResponse:
 @require_GET
 def promotion_performance(request: HttpRequest) -> JsonResponse:
     try:
-        principal = _principal(request)
+        principal = _principal(request, store_page="promotion")
         requested = request.GET.getlist("platform")
         platforms = _platforms(principal, requested)
         if not platforms:
             platforms = list(SUPPORTED_PLATFORMS)
-        outlets = _outlets(request, platforms)
+        outlets = _outlets(request, platforms, principal)
         requested_period = period(request.GET.get("startDate"), request.GET.get("endDate"))
         if requested_period is None:
             scope = NetshopPromotionShopDaily.objects.filter(platform__in=platforms)
+            if outlets:
+                from django.db.models import Q
+                outlet_q = Q()
+                for outlet in outlets:
+                    outlet_q |= Q(platform=outlet["platform"], shop_name=outlet["shopName"])
+                scope = scope.filter(outlet_q)
             latest = scope.order_by("-business_date").values_list("business_date", flat=True).first()
             if latest:
                 end = date.fromisoformat(latest)
@@ -843,6 +893,7 @@ def promotion_performance(request: HttpRequest) -> JsonResponse:
                 platforms=platforms,
                 outlets=outlets,
                 requested_period=requested_period,
+                restrict_filter_options=bool(principal.store_keys),
             )
         )
         return _json(payload, revision=revision)

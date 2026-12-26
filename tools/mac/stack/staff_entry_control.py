@@ -245,6 +245,28 @@ def update_after_publish(
         pointer.parent.mkdir(parents=True, exist_ok=True)
         pointer.write_text(json.dumps({"commit": commit, "path": str(release_dir)}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         _prune_old_releases(layout, keep=2)
+        # If the running 3100 entry worker points at a previous release, stop it so ensure_fn starts the new release.
+        pid_file = layout.runtime_dir / "staff-entry.pids.json"
+        if pid_file.is_file():
+            try:
+                records = json.loads(pid_file.read_text(encoding="utf-8"))
+                entry = records.get("entry") if isinstance(records, dict) else None
+                entry_pid = int((entry or {}).get("pid") or 0)
+                running_release = str((entry or {}).get("release") or "")
+                if entry_pid > 1 and running_release and running_release != str(release_dir):
+                    import signal
+                    try:
+                        os.killpg(entry_pid, signal.SIGTERM)
+                    except OSError:
+                        try:
+                            os.kill(entry_pid, signal.SIGTERM)
+                        except OSError:
+                            pass
+                    records["entry"] = {}
+                    pid_file.write_text(json.dumps(records, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                    os.chmod(pid_file, 0o600)
+            except (OSError, ValueError, TypeError):
+                pass
         return ensure_fn(layout)
     except Exception as exc:
         shutil.rmtree(release_dir, ignore_errors=True)

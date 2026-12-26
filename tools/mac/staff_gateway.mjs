@@ -78,11 +78,16 @@ export function normalizeGatewayPath(rawUrl) {
   return rawPath;
 }
 
+const ALLOWED_STAFF_POST_PATHS = new Set([
+  "/api/auth/logout",
+  "/api/access-control/access-events",
+]);
+
 export function matchGatewayRoute(method, rawUrl, routes) {
   const upperMethod = String(method || "").toUpperCase();
   const normalized = normalizeGatewayPath(rawUrl);
   if (!normalized) return { allowed: false, cacheable: false, path: null };
-  if (upperMethod !== "GET" && !(upperMethod === "POST" && normalized === "/api/auth/logout")) {
+  if (upperMethod !== "GET" && !(upperMethod === "POST" && ALLOWED_STAFF_POST_PATHS.has(normalized))) {
     return { allowed: false, cacheable: false, path: normalized };
   }
   for (const route of routes.exactRoutes) {

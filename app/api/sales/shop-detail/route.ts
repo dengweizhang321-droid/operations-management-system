@@ -20,7 +20,7 @@ function selections(params: URLSearchParams, ...keys: string[]) {
 /** Thin proxy: shape checks only; Django owns the sales calculation and data scope. */
 export async function GET(request: Request) {
   try {
-    const principal = await requireAppPrincipal(["viewer", "analyst", "operator", "admin"]);
+    const principal = await requireAppPrincipal(["viewer", "analyst", "operator", "admin"], { storeScoped: { page: "sales-category" } });
     const params = new URL(request.url).searchParams;
     for (const key of ["startDate", "endDate"]) {
       if (!isoDatePattern.test(params.get(key) ?? "")) throw new SalesReadRequestError("startDate 和 endDate 必须使用 YYYY-MM-DD");

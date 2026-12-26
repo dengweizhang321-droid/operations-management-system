@@ -439,6 +439,25 @@ class EveryRouteRefusesStoreAccountsTests(TestCase):
         "/api/access-control/session/resolve",
         "/api/access-control/session/revoke",
     }
+    # Step 5-3 explicitly opened single-store read-only routes (double-layer storeKey filtered).
+    OPENED_53_ROUTES = {
+        "/api/netshop/insights-context",
+        "/api/netshop/store-panorama",
+        "/api/netshop/cs-manager",
+        "/api/netshop/product-insights",
+        "/api/netshop/product-insights/detail",
+        "/api/netshop/products",
+        "/api/netshop/product-performance",
+        "/api/netshop/promotion-insights",
+        "/api/netshop/promotion-insights/detail",
+        "/api/netshop/promotion-performance",
+        "/api/netshop/promotion-performance/items",
+        "/api/netshop/promotion-performance/overview",
+        "/api/sales/category-analysis",
+        "/api/sales/category-analysis/detail",
+        "/api/sales/category-analysis/subdivisions",
+        "/api/sales/shop-detail",
+    }
     # One upload endpoint checks its binary content type before it reads the identity.
     ATTEMPTS = [("GET", "application/json"), *((method, "application/json") for method in ("POST", "PUT", "PATCH", "DELETE")),
                 ("POST", "application/octet-stream")]
@@ -447,7 +466,11 @@ class EveryRouteRefusesStoreAccountsTests(TestCase):
         claims = {"scope": bound(STORE_A), "pages": ["store-panorama", "cs-manager"], "canViewCost": True}
         ai_paths = _ai_paths()
         self.assertGreater(len(ai_paths), 10)
-        paths = sorted(({_path(route) for route in _routes(get_resolver().url_patterns)} | ai_paths) - self.PROBES)
+        paths = sorted(
+            ({ _path(route) for route in _routes(get_resolver().url_patterns) } | ai_paths)
+            - self.PROBES
+            - self.OPENED_53_ROUTES
+        )
         self.assertGreater(len(paths), 150)
         leaked, unrefused = [], []
         self.client.raise_request_exception = False

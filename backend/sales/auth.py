@@ -114,7 +114,13 @@ def _decode_principal(encoded: str) -> Principal:
                 or any(not isinstance(item, str) or not STORE_KEY_RE.fullmatch(item) for item in stores)
             ):
                 raise PrincipalEnvelopeError("身份数据范围无效", status=403, code="access_denied")
-            normalized["stores"] = list(dict.fromkeys(stores))
+            # Fixed canonical 4-key order so actor_fence never drifts on key order.
+            normalized = {
+                "channels": [],
+                "platforms": [],
+                "stores": list(dict.fromkeys(stores)),
+                "warehouses": [],
+            }
             # A missing grant means none, never all.
             granted = value.get("pages")
             pages = tuple(item for item in granted if isinstance(item, str)) if isinstance(granted, list) else ()
@@ -142,9 +148,12 @@ def _signing_secret(request: HttpRequest) -> tuple[str, bool]:
     return staff_secret, True
 
 
-def _require_store_page(principal: Principal, store_page: str | None) -> None:
+def _require_store_page(principal: Principal, store_page: str | tuple[str, ...] | None) -> None:
     """Store-bound accounts reach only endpoints that name one of their granted pages."""
-    if store_page is None or store_page not in principal.pages:
+    if store_page is None:
+        raise PrincipalEnvelopeError("当前账号只能访问已开放的本店页面", status=403, code="access_denied")
+    allowed = (store_page,) if isinstance(store_page, str) else tuple(store_page)
+    if not any(page in principal.pages for page in allowed):
         raise PrincipalEnvelopeError("当前账号只能访问已开放的本店页面", status=403, code="access_denied")
     # Imported here: the mapping reaches netshop, which imports this module.
     from access_control.store_scope import StoreScopeError, resolve_principal_stores
@@ -155,7 +164,7 @@ def _require_store_page(principal: Principal, store_page: str | None) -> None:
         raise PrincipalEnvelopeError(str(error), status=403, code="access_denied") from error
 
 
-def verify_principal(request: HttpRequest, *, store_page: str | None = None) -> Principal:
+def verify_principal(request: HttpRequest, *, store_page: str | tuple[str, ...] | None = None) -> Principal:
     """Verify the signed identity.
 
     ``store_page`` is how an endpoint opens itself to store-bound accounts; such an

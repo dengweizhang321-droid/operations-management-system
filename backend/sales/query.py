@@ -116,6 +116,17 @@ def _apply_principal_scope(
 ) -> tuple[QuerySet[SalesOrderLine], str]:
     if principal is None or principal.scope is None:
         return queryset, "unrestricted"
+    if principal.store_keys:
+        from access_control.store_scope import StoreScopeError, resolve_principal_stores
+        try:
+            stores = resolve_principal_stores(principal.store_keys)
+        except StoreScopeError as error:
+            raise SalesAccessError(str(error)) from error
+        scoped_channels = list(dict.fromkeys(store.sales_channel for store in stores))
+        if not scoped_channels:
+            raise SalesAccessError("当前账号没有可读取的销售店铺范围")
+        queryset = queryset.filter(channel__in=scoped_channels, channel_key__in=scoped_channels)
+        return queryset, "restricted"
     scope = principal.scope
     warehouses = list(dict.fromkeys(scope["warehouses"]))
     scoped_channels = list(dict.fromkeys(scope["channels"]))

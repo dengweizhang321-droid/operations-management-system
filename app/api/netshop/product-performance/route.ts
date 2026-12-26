@@ -3,7 +3,7 @@ import {
   NETSHOP_PRODUCT_PERFORMANCE_PATH,
 } from "@/lib/django/netshop-service";
 import { authorizationErrorResponse, requireAppPrincipal } from "@/lib/auth/authorization";
-import { netshopOutletsForPrincipal, netshopPlatformsForPrincipal, requireSupportedInsightScope } from "@/lib/netshop/access";
+import { applyNetshopStoreQueryParams, netshopOutletsForPrincipal, netshopPlatformsForPrincipal, requireSupportedInsightScope } from "@/lib/netshop/access";
 import {
   NETSHOP_QUERY_MAX_PAGE,
   NETSHOP_QUERY_MAX_PAGE_SIZE,
@@ -28,8 +28,8 @@ function readDimension(values: readonly string[]): "sku" | "spu" {
 
 export async function GET(request: Request) {
   try {
-    const principal = await requireAppPrincipal();
-    const params = new URL(request.url).searchParams;
+    const principal = await requireAppPrincipal(undefined, { storeScoped: { page: "product-performance" } });
+    const params = applyNetshopStoreQueryParams(principal, new URL(request.url).searchParams);
     const dimension = readDimension(params.getAll("dimension"));
     const view = readNetshopProductPerformanceView(params.getAll("view"));
     readNetshopSnapshotToken(params.getAll("snapshotToken"), view === "page");
@@ -67,7 +67,7 @@ export async function GET(request: Request) {
       { signal: request.signal },
     );
     if (view === "identities") {
-      const current = await requireAppPrincipal();
+      const current = await requireAppPrincipal(undefined, { storeScoped: { page: "product-performance" } });
       if (JSON.stringify([principal.email, principal.role, principal.scope]) !== JSON.stringify([current.email, current.role, current.scope])) throw new AuthorizationError(403, "access_denied", "精确配对期间账号权限已变化");
     }
     return Response.json(result.data, { headers: { "cache-control": "no-store" } });

@@ -3,7 +3,7 @@ import {
   NETSHOP_PRODUCTS_PATH,
 } from "@/lib/django/netshop-service";
 import { AuthorizationError, authorizationErrorResponse, requireAppPrincipal } from "@/lib/auth/authorization";
-import { netshopOutletsForPrincipal, netshopPlatformsForPrincipal } from "@/lib/netshop/access";
+import { applyNetshopStoreQueryParams, netshopOutletsForPrincipal, netshopPlatformsForPrincipal } from "@/lib/netshop/access";
 import {
   NETSHOP_QUERY_MAX_PAGE,
   NETSHOP_QUERY_MAX_PAGE_SIZE,
@@ -19,8 +19,8 @@ import {
 
 export async function GET(request: Request) {
   try {
-    const principal = await requireAppPrincipal();
-    const params = new URL(request.url).searchParams;
+    const principal = await requireAppPrincipal(undefined, { storeScoped: { page: "product-performance" } });
+    const params = applyNetshopStoreQueryParams(principal, new URL(request.url).searchParams);
     readNetshopCatalogFilters(params);
     const view = readNetshopProductCatalogView(params.getAll("view"));
     readNetshopSnapshotToken(params.getAll("snapshotToken"), view === "page");
@@ -42,7 +42,7 @@ export async function GET(request: Request) {
       { method: "GET", path: NETSHOP_PRODUCTS_PATH, query: params, service: "reader" },
       { signal: request.signal },
     );
-    const current = await requireAppPrincipal();
+    const current = await requireAppPrincipal(undefined, { storeScoped: { page: "product-performance" } });
     if (JSON.stringify([principal.email, principal.role, principal.scope]) !== JSON.stringify([current.email, current.role, current.scope])) throw new AuthorizationError(403, "access_denied", "目录取数期间账号权限已变化，请重新读取");
     return Response.json(result.data, { headers: { "cache-control": "no-store", ...(result.revision ? { "X-Netshop-Data-Revision": result.revision } : {}) } });
   } catch (error) {

@@ -635,6 +635,16 @@ def delete_template(template_id: object, expected_version: object) -> bool:
 def _scope_query(principal: Principal) -> Q:
     if principal.scope is None:
         return Q()
+    if principal.store_keys:
+        from access_control.store_scope import StoreScopeError, resolve_principal_stores
+        try:
+            stores = resolve_principal_stores(principal.store_keys)
+        except StoreScopeError as error:
+            raise WorkflowApiError(str(error), code="access_denied", status=403) from error
+        result = Q(pk__in=[])
+        for store in stores:
+            result |= Q(platform=store.platform, shop_name=store.netshop_shop_name)
+        return result & ~Q(shop_name="")
     channels = principal.scope.get("channels", []); platforms = principal.scope.get("platforms", [])
     if not channels and not platforms:
         return Q(pk__in=[])
@@ -645,6 +655,8 @@ def _scope_query(principal: Principal) -> Q:
 
 
 def _assert_record_scope(principal: Principal, platform: str, channel: str) -> None:
+    if principal.store_keys:
+        raise WorkflowApiError("店铺只读账号不能写入运营记录", code="access_denied", status=403)
     if principal.scope is not None and platform not in principal.scope.get("platforms", []) and channel not in principal.scope.get("channels", []):
         raise WorkflowApiError("当前账号不能写入该平台或渠道的运营记录", code="access_denied", status=403)
 

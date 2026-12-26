@@ -22,7 +22,7 @@ function selections(params: URLSearchParams, ...keys: string[]) {
 
 export async function GET(request: Request) {
   try {
-    const principal = await requireAppPrincipal(["viewer", "analyst", "operator", "admin"]);
+    const principal = await requireAppPrincipal(["viewer", "analyst", "operator", "admin"], { storeScoped: { page: "sales-category" } });
     const params = new URL(request.url).searchParams;
     const startDate = params.get("startDate") ?? "";
     const endDate = params.get("endDate") ?? "";

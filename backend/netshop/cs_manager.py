@@ -85,11 +85,13 @@ def validate_cs_manager_query(params) -> dict[str, object]:
     }
 
 
-def _rows(source: tuple[str, str], shop: str, start: date, end: date):
+def _rows(source: tuple[str, str], shop: str, start: date, end: date, allowed_stores: set[str] | None = None):
     qs = NetshopRow.objects.filter(
         source=source[0], dataset=source[1], platform=PLATFORM,
         business_date__gte=start.isoformat(), business_date__lte=end.isoformat(),
     ).filter(_completed())
+    if allowed_stores is not None:
+        qs = qs.filter(shop_name__in=allowed_stores)
     return qs.filter(shop_name=shop) if shop else qs
 
 
@@ -221,9 +223,9 @@ def _order_summary(qs, *, paid: bool) -> dict[str, object]:
     return summary
 
 
-def _waiter_table(shop: str, start: date, end: date, recommended_qs) -> dict[str, object]:
+def _waiter_table(shop: str, start: date, end: date, recommended_qs, allowed_stores: set[str] | None = None) -> dict[str, object]:
     reception_rows = (
-        _rows(RECEPTION, shop, start, end).filter(warehouse_type="客服")
+        _rows(RECEPTION, shop, start, end, allowed_stores).filter(warehouse_type="客服")
         .values_list("shop_name", "product_code", "metrics_json")[:ROW_HARD_LIMIT]
     )
     buckets: dict[tuple[str, str], _Totals] = {}
@@ -347,22 +349,29 @@ def _expected_cs_manager_stores() -> list[str]:
     return sorted(set(store_by_key.values()))
 
 
-def read_cs_manager(spec: dict[str, object]) -> dict[str, object]:
+def read_cs_manager(spec: dict[str, object], *, allowed_stores: set[str] | None = None) -> dict[str, object]:
     shop, start, end = spec["shop"], spec["start"], spec["end"]
+    if allowed_stores is not None:
+        if not allowed_stores:
+            raise NetshopApiError("当前账号没有可读取的京东店铺", code="access_denied", status=403)
+        if shop and shop not in allowed_stores:
+            raise NetshopApiError("请求包含当前账号无权读取的店铺", code="access_denied", status=403)
+        if not shop and len(allowed_stores) == 1:
+            shop = next(iter(allowed_stores))
     days = (end - start).days + 1
     previous_end = start - timedelta(days=1)
     previous_start = previous_end - timedelta(days=days - 1)
 
-    stores = sorted(
-        NetshopRow.objects.filter(source=RECEPTION[0], dataset=RECEPTION[1], platform=PLATFORM)
-        .filter(_completed()).values_list("shop_name", flat=True).distinct()[:50]
-    )
+    stores_qs = NetshopRow.objects.filter(source=RECEPTION[0], dataset=RECEPTION[1], platform=PLATFORM).filter(_completed())
+    if allowed_stores is not None:
+        stores_qs = stores_qs.filter(shop_name__in=allowed_stores)
+    stores = sorted(stores_qs.values_list("shop_name", flat=True).distinct()[:50])
     totals_rows = list(
-        _rows(RECEPTION, shop, start, end).filter(warehouse_type="店铺合计")
+        _rows(RECEPTION, shop, start, end, allowed_stores).filter(warehouse_type="店铺合计")
         .values_list("shop_name", "business_date", "metrics_json")[:ROW_HARD_LIMIT]
     )
     previous_rows = list(
-        _rows(RECEPTION, shop, previous_start, previous_end).filter(warehouse_type="店铺合计")
+        _rows(RECEPTION, shop, previous_start, previous_end, allowed_stores).filter(warehouse_type="店铺合计")
         .values_list("shop_name", "business_date", "metrics_json")[:ROW_HARD_LIMIT]
     )
     dates_by_store: dict[str, set[str]] = defaultdict(set)
@@ -380,6 +389,8 @@ def read_cs_manager(spec: dict[str, object]) -> dict[str, object]:
         covered = sorted(dates_by_store.get(shop, set()))
     else:
         expected_stores = _expected_cs_manager_stores()
+        if allowed_stores is not None:
+            expected_stores = [name for name in expected_stores if name in allowed_stores]
         target_stores = sorted(set(expected_stores) | set(dates_by_store) | set(prev_dates_by_store))
         if expected_stores:
             all_expected_dates = set().union(*(dates_by_store.get(name, set()) for name in expected_stores))
@@ -494,8 +505,8 @@ def read_cs_manager(spec: dict[str, object]) -> dict[str, object]:
             "promotedAmountCents": totals.total("promotedAmountCents") if totals else None,
         })
 
-    promoted_qs = _rows(PROMOTED, shop, start, end)
-    recommended_qs = _rows(RECOMMENDED, shop, start, end)
+    promoted_qs = _rows(PROMOTED, shop, start, end, allowed_stores)
+    recommended_qs = _rows(RECOMMENDED, shop, start, end, allowed_stores)
     overlap = _distinct_orders(promoted_qs.filter(product_code__in=recommended_qs.values("product_code")))
     promoted_summary = _order_summary(promoted_qs, paid=False)
     recommended_summary = _order_summary(recommended_qs, paid=True)
@@ -533,6 +544,6 @@ def read_cs_manager(spec: dict[str, object]) -> dict[str, object]:
             "promoted": promoted_summary, "recommended": recommended_summary, "overlapOrders": overlap,
             "note": "两类订单口径不同、可能重合，不提供推荐与促成的合计。",
         },
-        "waiters": _waiter_table(shop, start, end, recommended_qs),
+        "waiters": _waiter_table(shop, start, end, recommended_qs, allowed_stores),
         "orders": _order_page(spec, promoted_qs, recommended_qs),
     }

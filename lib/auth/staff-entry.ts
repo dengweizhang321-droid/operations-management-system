@@ -77,12 +77,17 @@ export function normalizeStaffPath(rawTarget: string): string | null {
   return rawPath;
 }
 
+const ALLOWED_STAFF_POST_PATHS = new Set([
+  "/api/auth/logout",
+  "/api/access-control/access-events",
+]);
+
 export function matchStaffRoute(method: string, rawTarget: string): { allowed: boolean; cacheable: boolean; path: string | null } {
   const upperMethod = method.toUpperCase();
   const path = normalizeStaffPath(rawTarget);
   if (!path) return { allowed: false, cacheable: false, path: null };
-  // Staff entry permits only GET and POST /api/auth/logout.
-  if (upperMethod !== "GET" && !(upperMethod === "POST" && path === "/api/auth/logout")) {
+  // Staff entry permits only GET and explicitly allowlisted POST routes.
+  if (upperMethod !== "GET" && !(upperMethod === "POST" && ALLOWED_STAFF_POST_PATHS.has(path))) {
     return { allowed: false, cacheable: false, path };
   }
   for (const route of exactRoutes) {

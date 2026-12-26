@@ -23,13 +23,17 @@ import {
   resetReloadableLazyScope,
 } from "./shell/reloadable-lazy";
 import {
+  defaultRouteForPages,
   getDefaultModuleView,
   isModuleKey,
+  isModuleViewAllowedForPages,
   navItems,
+  pageIdForModuleView,
   type ImportSourceKey,
   type ModuleKey,
   type ModuleViewKey,
 } from "./shell/navigation-catalog";
+import type { PageId } from "@/lib/auth/page-catalog";
 import {
   normalizeShellLocation,
   parseShellLocation,
@@ -196,7 +200,7 @@ const viewMap: Record<ModuleKey, (props: ShellViewProps) => React.ReactNode> = {
   dashboard: ({ range, customStartDate, customEndDate, currentUser, authReady, onNavigate }) => <DashboardView range={range} customStartDate={customStartDate} customEndDate={customEndDate} currentUser={currentUser} authReady={authReady} onNavigate={onNavigate} />,
   shop: ({ range, customStartDate, customEndDate, onNavigate, moduleView, onModuleViewChange, overview, onOverviewChange, onApplyPeriod, currentUser, periodKind, shopContext, onShopContextChange, onShopDrill, onShopReturn }) => <ShopView context={shopContext} onContextChange={onShopContextChange} onDrill={onShopDrill} onReturn={onShopReturn} periodKind={periodKind} overview={overview} onOverviewChange={onOverviewChange} onApplyPeriod={onApplyPeriod} currentUser={currentUser} range={range} customStartDate={customStartDate} customEndDate={customEndDate} onNavigate={onNavigate} moduleView={normalizeModuleView("shop", moduleView)} onModuleViewChange={(view) => onModuleViewChange(view)} />,
   market: ({ customStartDate, customEndDate, currentUser, moduleView, onModuleViewChange, onApplyPeriod }) => <MarketView customStartDate={customStartDate} customEndDate={customEndDate} currentUser={currentUser} moduleView={normalizeModuleView("market", moduleView)} onModuleViewChange={(view) => onModuleViewChange(view)} onApplyPeriod={onApplyPeriod} />,
-  customer_service: ({ customStartDate, customEndDate, currentUser, onNavigate, moduleView, onModuleViewChange }) => <><CustomerServiceTabs active={normalizeModuleView("customer_service", moduleView)} onChange={(next) => onModuleViewChange(next)} />{normalizeModuleView("customer_service", moduleView) === "manager" ? <CustomerServiceManagerView currentUser={currentUser} /> : <CustomerServiceView customStartDate={customStartDate} customEndDate={customEndDate} currentUser={currentUser} onNavigate={onNavigate} />}</>,
+  customer_service: ({ customStartDate, customEndDate, currentUser, onNavigate, moduleView, onModuleViewChange }) => <><CustomerServiceTabs active={normalizeModuleView("customer_service", moduleView)} onChange={(next) => onModuleViewChange(next)} allowedPages={currentUser?.pages} />{normalizeModuleView("customer_service", moduleView) === "manager" ? <CustomerServiceManagerView currentUser={currentUser} /> : <CustomerServiceView customStartDate={customStartDate} customEndDate={customEndDate} currentUser={currentUser} onNavigate={onNavigate} />}</>,
   sales: ({ range, customStartDate, customEndDate, currentUser, moduleView, onModuleViewChange, salesChannelIntent }) => <SalesView range={range} customStartDate={customStartDate} customEndDate={customEndDate} currentUser={currentUser} moduleView={normalizeModuleView("sales", moduleView)} onModuleViewChange={(view) => onModuleViewChange(view)} channelDimensionIntent={salesChannelIntent} />,
   inventory: ({ customStartDate, customEndDate, currentUser, moduleView, onModuleViewChange, onAskAi }) => <InventoryView customStartDate={customStartDate} customEndDate={customEndDate} currentUser={currentUser} moduleView={normalizeModuleView("inventory", moduleView)} onModuleViewChange={(view) => onModuleViewChange(view)} onAskAi={onAskAi} />,
   product: ({ range, customStartDate, customEndDate, moduleView, onModuleViewChange, currentUser, authReady }) => authReady ? <ProductView key={JSON.stringify(currentUser)} identity={currentUser} range={range} customStartDate={customStartDate} customEndDate={customEndDate} moduleView={normalizeModuleView("product", moduleView)} onModuleViewChange={(view) => onModuleViewChange(view)} /> : <ModuleLoadingState title="正在加载货品管理">正在确认登录身份与数据范围…</ModuleLoadingState>,
@@ -294,11 +298,46 @@ export default function Home() {
     }
   }, []);
 
+  const isStaffMode = Boolean(currentUser?.staffMode);
+  const parseMePayload = (payload: {
+    user?: CurrentUser;
+    displayName?: string;
+    jobLabel?: string;
+    scope?: { stores?: string[] } | null;
+    pages?: PageId[];
+    canViewCost?: boolean;
+  }): CurrentUser | null => {
+    if (payload.user) return payload.user;
+    if (Array.isArray(payload.pages) && payload.scope && Array.isArray(payload.scope.stores)) {
+      return {
+        email: `staff:${payload.displayName ?? ""}`,
+        displayName: payload.displayName ?? "",
+        role: "viewer",
+        roleLabel: payload.jobLabel || "员工",
+        scopeRestricted: true,
+        pages: payload.pages,
+        canViewCost: payload.canViewCost === true,
+        scopeStores: payload.scope.stores,
+        jobLabel: payload.jobLabel ?? "",
+        staffMode: true,
+      };
+    }
+    return null;
+  };
+
   useEffect(() => {
     const controller = new AbortController();
-    void requestJson<{ user?: CurrentUser }>("/api/auth/me", { signal: controller.signal })
+    void requestJson<{
+      user?: CurrentUser;
+      displayName?: string;
+      jobLabel?: string;
+      scope?: { stores?: string[] } | null;
+      pages?: PageId[];
+      canViewCost?: boolean;
+    }>("/api/auth/me", { signal: controller.signal })
       .then((payload) => {
-        if (payload.user) setCurrentUser(payload.user);
+        const parsed = parseMePayload(payload);
+        if (parsed) setCurrentUser(parsed);
       })
       .catch(() => undefined)
       .finally(() => {
@@ -307,14 +346,85 @@ export default function Home() {
     return () => controller.abort();
   }, []);
 
+  // Poll /api/auth/me every 60s in staff mode; revoke/disable forces immediate logout to /staff-login.
+  useEffect(() => {
+    if (!isStaffMode) return;
+    let cancelled = false;
+    const redirectToLogin = () => {
+      clearViewCache();
+      setCurrentUser(null);
+      window.location.replace("/staff-login");
+    };
+    const timer = window.setInterval(() => {
+      void fetch("/api/auth/me", { cache: "no-store" })
+        .then(async (resp) => {
+          if (cancelled) return;
+          if (resp.status === 401 || resp.status === 403) {
+            redirectToLogin();
+            return;
+          }
+          if (!resp.ok) return;
+          const payload = (await resp.json()) as Parameters<typeof parseMePayload>[0];
+          const parsed = parseMePayload(payload);
+          if (!parsed || !parsed.staffMode) {
+            redirectToLogin();
+            return;
+          }
+          setCurrentUser(parsed);
+        })
+        .catch(() => undefined);
+    }, 60_000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [isStaffMode]);
+
   useEffect(() => {
     if (!authReady) return;
     syncViewCachePrincipal(
       currentUser
-        ? JSON.stringify([currentUser.email, currentUser.role, currentUser.scopeRestricted, currentUser.displayName])
+        ? JSON.stringify([
+            currentUser.email,
+            currentUser.role,
+            currentUser.scopeRestricted,
+            currentUser.displayName,
+            currentUser.scopeStores ?? null,
+            currentUser.pages ?? null,
+            currentUser.canViewCost ?? null,
+          ])
         : "",
     );
   }, [authReady, currentUser]);
+
+  // Staff mode: when landing on "/" with no explicit module, open the first authorized page.
+  useEffect(() => {
+    if (!isStaffMode || !shellLocationReady) return;
+    const url = new URL(window.location.href);
+    const hasExplicitModule = url.searchParams.has("module");
+    if (!hasExplicitModule && currentUser?.pages?.length) {
+      const target = defaultRouteForPages(currentUser.pages);
+      if (target && (active !== target.module || activeModuleView !== target.view)) {
+        setActive(target.module);
+        setModuleViewSelection(target.module, target.view);
+        const nextUrl = serializeShellLocation({ module: target.module, view: target.view, period: shellPeriod }, window.location.href);
+        window.history.replaceState(window.history.state, "", nextUrl);
+      }
+    }
+  }, [active, activeModuleView, currentUser?.pages, isStaffMode, setModuleViewSelection, shellLocationReady, shellPeriod]);
+
+  // Best-effort page_view logging in staff mode (server dedupes 10 min; failures stay silent).
+  useEffect(() => {
+    if (!isStaffMode || !shellLocationReady || !currentUser?.pages?.length) return;
+    const pageId = pageIdForModuleView(active, activeModuleView);
+    if (!pageId || !currentUser.pages.includes(pageId)) return;
+    void fetch("/api/access-control/access-events", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ page: pageId }),
+      cache: "no-store",
+    }).catch(() => undefined);
+  }, [active, activeModuleView, currentUser?.pages, isStaffMode, shellLocationReady]);
 
   useEffect(() => {
     if (shellLocationReady) prepareNavigationModule(active);
@@ -380,6 +490,7 @@ export default function Home() {
   }, [applyLocationState, closeMobileMenu]);
 
   useEffect(() => {
+    if (isStaffMode) return;
     const handleShortcut = (event: KeyboardEvent) => {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
         event.preventDefault();
@@ -388,7 +499,7 @@ export default function Home() {
     };
     window.addEventListener("keydown", handleShortcut);
     return () => window.removeEventListener("keydown", handleShortcut);
-  }, []);
+  }, [isStaffMode]);
 
   const cancelGlobalSearchRequests = useCallback(() => {
     globalSearchGenerationRef.current += 1;
@@ -401,7 +512,7 @@ export default function Home() {
   }, []);
 
   useEffect(() => {
-    if (!searchOpen) return;
+    if (!searchOpen || isStaffMode) return;
     const query = globalSearchQuery.trim();
     if (Array.from(query).length < 2) return;
     const generation = globalSearchGenerationRef.current + 1;
@@ -439,7 +550,8 @@ export default function Home() {
     return () => { window.clearTimeout(timer); controller.abort(); };
   }, [globalSearchQuery, globalSearchEditVersion, searchOpen]);
 
-  const isAiChat = active === "ai" && activeModuleView === "assistant";
+  const isStaffRouteAllowed = !isStaffMode || isModuleViewAllowedForPages(active, activeModuleView, currentUser?.pages ?? []);
+  const isAiChat = !isStaffMode && active === "ai" && activeModuleView === "assistant";
   const current = isAiChat ? { label: "AI 对话", description: "小特对话工作台" } : navItems.find((item) => item.key === active) ?? navItems[0];
   const View = viewMap[active];
 
@@ -707,7 +819,7 @@ export default function Home() {
         onCloseMobile={closeMobileMenu}
         headerHidden={isAiChat}
         transitionPending={moduleTransitionPending}
-        sidebar={<SidebarNavigation active={active} activeView={activeModuleView} collapsed={collapsed} canManageAi={currentUser?.role === "admin" && !currentUser.scopeRestricted} hrefForModule={hrefForModule} onNavigate={handleSidebarNavigate} onPrepareModule={prepareNavigationModule} onToggleCollapsed={toggleCollapsed} />}
+        sidebar={<SidebarNavigation active={active} activeView={activeModuleView} collapsed={collapsed} canManageAi={currentUser?.role === "admin" && !currentUser.scopeRestricted} allowedPages={isStaffMode ? (currentUser?.pages ?? []) : undefined} staffMode={isStaffMode} hrefForModule={hrefForModule} onNavigate={handleSidebarNavigate} onPrepareModule={prepareNavigationModule} onToggleCollapsed={toggleCollapsed} />}
         header={<GlobalHeader
           title={current.label}
           description={`${current.description}${active !== "n8n_workflows" ? ` · ${globalPeriod.startDate} 至 ${globalPeriod.endDate}` : ""}`}
@@ -716,7 +828,7 @@ export default function Home() {
           mobileOpen={mobileMenu}
           onOpenMobile={() => setMobileMenu(true)}
           actions={<>
-            {active !== "ai" && <button type="button" className="secondary-button ai-context-button" onClick={askAiAboutCurrentPage} aria-label={`让 AI 分析当前${current.label}页面`}>问当前页面</button>}
+            {!isStaffMode && active !== "ai" && <button type="button" className="secondary-button ai-context-button" onClick={askAiAboutCurrentPage} aria-label={`让 AI 分析当前${current.label}页面`}>问当前页面</button>}
             {active !== "n8n_workflows" && active !== "ai" && <div title={`${globalPeriod.startDate} 至 ${globalPeriod.endDate}`} className={`date-selector ${range === "月度" || statPeriodPickerOpen ? "date-selector-expanded" : ""}`}>
               <span>统计周期</span>
               <SearchableSelect value={statPeriodPickerOpen ? "自定义" : range} onChange={(value) => selectRange(value as SalesRangeLabel)} ariaLabel="统计周期" searchPlaceholder="搜索统计周期" options={["今日", "昨天", "近7天", "近15天", "近30天", "本月", "月度", "去年同期", "自定义"].map((value) => ({ value, label: value }))} />
@@ -725,9 +837,16 @@ export default function Home() {
             </div>}
             <DisplaySettingsControl />
             <div className="shell-account">
-              <button ref={accountButtonRef} type="button" className="shell-account-avatar" popoverTarget="shell-account-actions" aria-label="打开账号操作" title="账号操作">章</button>
+              <button ref={accountButtonRef} type="button" className="shell-account-avatar" popoverTarget="shell-account-actions" aria-label="打开账号操作" title="账号操作">{isStaffMode ? (currentUser?.displayName?.slice(0, 1) || "员") : "章"}</button>
               <div id="shell-account-actions" className="shell-account-popover" popover="auto" role="group" aria-label="账号操作">
-                <button type="button" onClick={() => { if (currentUser) clearViewCache(); window.location.assign(currentUser ? "/signout-with-chatgpt?return_to=%2F" : "/signin-with-chatgpt?return_to=%2F"); }}>{currentUser ? "退出登录" : "管理员登录"}</button>
+                {isStaffMode ? (
+                  <button type="button" onClick={() => {
+                    clearViewCache();
+                    void fetch("/api/auth/logout", { method: "POST" }).finally(() => window.location.replace("/staff-login"));
+                  }}>退出登录</button>
+                ) : (
+                  <button type="button" onClick={() => { if (currentUser) clearViewCache(); window.location.assign(currentUser ? "/signout-with-chatgpt?return_to=%2F" : "/signin-with-chatgpt?return_to=%2F"); }}>{currentUser ? "退出登录" : "管理员登录"}</button>
+                )}
                 <span className="shell-account-version">系统版本 v{packageInfo.version}</span>
               </div>
             </div>
@@ -741,12 +860,33 @@ export default function Home() {
               onRetry={() => { resetReloadableLazyScope(active); }}
               onOpenDashboard={() => selectModule("dashboard")}
             >
-              {shellLocationReady ? <Suspense fallback={<ModuleLoadingState title={`正在加载${current.label}`}>正在按需载入当前业务工作区…</ModuleLoadingState>}>
-                <AiPageContextProvider module={active} view={activeModuleView} publish={publishAiDetails}><View range={range} onShopDrill={drillShop} onShopReturn={returnShop} shopContext={shopContext} onShopContextChange={changeShopContext} periodKind={range === "自定义" && customIntent ? customIntent : undefined} overview={overview} onOverviewChange={changeOverview} customStartDate={globalPeriod.startDate} customEndDate={globalPeriod.endDate} importSource={importSource ?? undefined} moduleView={activeModuleView} onNavigate={selectModule} salesChannelIntent={salesChannelIntent} importQueueIntent={importQueueIntent} onAskAi={askAiWithContext} aiContextPrompt={aiContextPrompt} aiPageContext={aiPageContext} onModuleViewChange={selectModuleView} onApplyPeriod={applyCustomPeriod} currentUser={currentUser} authReady={authReady} /></AiPageContextProvider>
-              </Suspense> : <ModuleLoadingState title="正在打开目标工作区">正在读取当前页面位置与统计周期…</ModuleLoadingState>}
+              {!shellLocationReady ? (
+                <ModuleLoadingState title="正在打开目标工作区">正在读取当前页面位置与统计周期…</ModuleLoadingState>
+              ) : isStaffMode && !isStaffRouteAllowed ? (
+                <section className="panel" role="alert" style={{ maxWidth: 480, margin: "72px auto", padding: 28, textAlign: "center" }}>
+                  <h2 style={{ margin: "0 0 8px", fontSize: 18 }}>没有权限</h2>
+                  <p style={{ margin: "0 0 18px", color: "var(--color-text-secondary)" }}>当前账号未获授权访问此页面，如需开通请联系管理员。</p>
+                  {currentUser?.pages?.length ? (
+                    <button
+                      type="button"
+                      className="primary-button"
+                      onClick={() => {
+                        const target = defaultRouteForPages(currentUser.pages!);
+                        if (target) selectModule(target.module, undefined, target.view);
+                      }}
+                    >
+                      返回已授权页面
+                    </button>
+                  ) : null}
+                </section>
+              ) : (
+                <Suspense fallback={<ModuleLoadingState title={`正在加载${current.label}`}>正在按需载入当前业务工作区…</ModuleLoadingState>}>
+                  <AiPageContextProvider module={active} view={activeModuleView} publish={publishAiDetails}><View range={range} onShopDrill={drillShop} onShopReturn={returnShop} shopContext={shopContext} onShopContextChange={changeShopContext} periodKind={range === "自定义" && customIntent ? customIntent : undefined} overview={overview} onOverviewChange={changeOverview} customStartDate={globalPeriod.startDate} customEndDate={globalPeriod.endDate} importSource={importSource ?? undefined} moduleView={activeModuleView} onNavigate={selectModule} salesChannelIntent={salesChannelIntent} importQueueIntent={importQueueIntent} onAskAi={askAiWithContext} aiContextPrompt={aiContextPrompt} aiPageContext={aiPageContext} onModuleViewChange={selectModuleView} onApplyPeriod={applyCustomPeriod} currentUser={currentUser} authReady={authReady} /></AiPageContextProvider>
+                </Suspense>
+              )}
             </ModuleErrorBoundary>
           </div>
-          {currentUser && shellLocationReady ? <AiWorkspaceHost
+          {!isStaffMode && currentUser && shellLocationReady ? <AiWorkspaceHost
             key={JSON.stringify([currentUser.email, currentUser.role, currentUser.scopeRestricted])}
             currentUser={currentUser} module={active} context={currentAiContext}
             handoffContext={aiHandoffContext}
@@ -793,7 +933,7 @@ export default function Home() {
 
       <TableColumnFilters />
 
-      {searchOpen && <GlobalSearchLoadBoundary resetKey={globalSearchLoadVersion} onRetry={retryGlobalSearchDialog} onClose={closeGlobalSearch} returnFocusRef={accountButtonRef}>
+      {!isStaffMode && searchOpen && <GlobalSearchLoadBoundary resetKey={globalSearchLoadVersion} onRetry={retryGlobalSearchDialog} onClose={closeGlobalSearch} returnFocusRef={accountButtonRef}>
         <Suspense fallback={<GlobalSearchLoadingDialog onClose={closeGlobalSearch} returnFocusRef={accountButtonRef} />}>
         <GlobalSearchDialogView
           open={searchOpen}

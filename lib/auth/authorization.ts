@@ -54,8 +54,14 @@ export type AppPrincipalRequirement = {
    * also limit what it reads to `resolvePrincipalStores(principal.scope.stores)`;
    * `scope.stores` itself still lists stores disabled since. Without it they get 403.
    */
-  storeScoped?: { page: PageId };
+  storeScoped?: { page: PageId | readonly PageId[] };
 };
+
+function hasGrantedStorePage(granted: readonly PageId[], required: PageId | readonly PageId[] | undefined): boolean {
+  if (!required) return false;
+  if (typeof required === "string") return granted.includes(required);
+  return required.some((page) => granted.includes(page));
+}
 
 export class AuthorizationError extends Error {
   readonly status: 401 | 403 | 503;
@@ -126,8 +132,7 @@ export async function requireAppPrincipal(
     if (!allowedRoles.includes("viewer")) {
       throw new AuthorizationError(403, "insufficient_role", "当前账号没有执行此操作的权限");
     }
-    const page = requirement.storeScoped?.page;
-    if (!page || !row.pages.includes(page)) {
+    if (!hasGrantedStorePage(row.pages, requirement.storeScoped?.page)) {
       throw new AuthorizationError(403, "access_denied", "当前账号只能访问已开放的本店页面");
     }
     const { resolvePrincipalStores, StoreScopeError } = await import("@/lib/auth/store-scope");
@@ -237,8 +242,7 @@ export async function requireAppPrincipal(
   };
   if (!row.scope?.stores) return principal;
 
-  const page = requirement.storeScoped?.page;
-  if (row.role !== "viewer" || !page || !row.pages.includes(page)) {
+  if (row.role !== "viewer" || !hasGrantedStorePage(row.pages, requirement.storeScoped?.page)) {
     throw new AuthorizationError(403, "access_denied", "当前账号只能访问已开放的本店页面");
   }
   // Loaded only for store accounts, so a registry problem cannot affect anyone else.
