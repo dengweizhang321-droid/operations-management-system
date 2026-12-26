@@ -1210,7 +1210,6 @@ class DailyGapArrivalDateTests(TestCase):
             source=source,
             dataset=dataset,
             platform="京东",
-            shop_name=self.SHOP,
             file_name=f"{key}.xlsx",
             file_size_bytes=1,
             file_hash=f"f-{key}",
@@ -1218,7 +1217,7 @@ class DailyGapArrivalDateTests(TestCase):
             content_hash=f"c-{key}",
             scope_key=f"s-{key}",
             status="completed",
-            **{"created_at": "2026-12-23T02:00:00Z", "completed_at": "2026-12-23T02:00:00Z", **fields},
+            **{"shop_name": self.SHOP, "created_at": "2026-12-23T02:00:00Z", "completed_at": "2026-12-23T02:00:00Z", **fields},
         )
         _bump_netshop_revision(f"arrival:{key}")
 
@@ -1248,6 +1247,33 @@ class DailyGapArrivalDateTests(TestCase):
             source_as_of=start.isoformat(),
             actor="t@example.test",
         )
+
+    def test_tmall_product_master_failure_is_missing_even_when_config_says_every_three_days(self):
+        shop = "天猫-志高拓丰专卖店"
+        stores = {"tmall-tuofeng": {"shopName": shop, "productMasterCadence": {"intervalDays": 3}}}
+
+        def check() -> tuple[bool, bool]:
+            return autoimport_daily_gap._check_source_batch_imported(
+                {"chain": "tmall_daily", "accountKey": "tmall-tuofeng"}, "product_master",
+                check_date=self.CHECK, data_day=self.DATA, jd_stores={}, tmall_stores=stores,
+                selfop_accounts={}, market_categories={},
+            )
+
+        self._netshop_batch("tm-y", "tmall_product_master", "product_master", snapshot_date="2026-12-22", shop_name=shop)
+        self.assertEqual(check(), (False, False))
+        self._netshop_batch("tm-t", "tmall_product_master", "product_master", snapshot_date="2026-12-23", shop_name=shop)
+        self.assertEqual(check(), (True, False))
+
+    def test_enterprise_sales_day_without_orders_follows_the_task_result(self):
+        def check(succeeded: bool) -> bool:
+            return autoimport_daily_gap._check_source_batch_imported(
+                {"chain": "jd_self_operated", "accountKey": "jd-self-operated-masitu"}, "enterprise_sales",
+                check_date=self.CHECK, data_day=self.DATA, jd_stores={}, tmall_stores={},
+                selfop_accounts={}, market_categories={}, task_succeeded=succeeded,
+            )[0]
+
+        self._netshop_batch("b2b", "jd_b2b", "b2b", date_min="2026-12-20", date_max="2026-12-20")
+        self.assertEqual((check(False), check(True)), (False, True))
 
     def test_jd_logistics_ranges_orm_and_http(self):
         # source: (yesterday's range, today's range); the end date is exclusive.

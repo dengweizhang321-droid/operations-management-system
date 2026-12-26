@@ -796,7 +796,8 @@ def _check_source_batch_imported(
 
             return task_succeeded or bool(_call_orm_or_http(_orm, _http)), False
         if source == "enterprise_sales":
-            return _netshop_batch_exists(
+            # A batch only spans its own rows' dates, so a day without any order leaves nothing covering it.
+            return task_succeeded or _netshop_batch_exists(
                 sources=["jd_b2b"],
                 datasets=["b2b"],
                 shop_candidates=[],
@@ -905,7 +906,7 @@ def _check_source_batch_imported(
                 stop_on_first=True,
             ))
 
-        # A day without conversations has no file; the task reports success only for a full window.
+        # A day without conversations has no file; the task reports success only when no day failed.
         return task_succeeded or bool(_call_orm_or_http(_orm, _http)), False
 
     elif chain == "jd_products":
@@ -998,54 +999,16 @@ def _check_source_batch_imported(
 
     elif chain == "tmall_daily":
         if source == "product_master":
-            store_cfg = tmall_stores.get(account_key) or {}
-            cadence = store_cfg.get("productMasterCadence") if isinstance(store_cfg.get("productMasterCadence"), dict) else {}
-            interval_days = int(cadence.get("intervalDays") or 1)
-
-            def _orm_tmall_pm() -> list[dict[str, Any]]:
-                return list(
-                    NetshopImportBatch.objects.filter(
-                        source="tmall_product_master",
-                        dataset="product_master",
-                        shop_name__in=shop_candidates,
-                        status="completed",
-                    )
-                    .order_by("-snapshot_date", "-completed_at")
-                    .values("snapshot_date", "completed_at", "created_at")[:20]
-                )
-
-            def _http_tmall_pm() -> list[dict[str, Any]]:
-                rows = _query_dataset_records_all(
-                    "netshop",
-                    "rows_netshop_import_batches",
-                    columns=["snapshot_date", "completed_at", "created_at"],
-                    filters=[
-                        {"field": "source", "op": "eq", "value": "tmall_product_master"},
-                        {"field": "dataset", "op": "eq", "value": "product_master"},
-                        {"field": "shop_name", "op": "in", "value": shop_candidates[:50]},
-                        {"field": "status", "op": "eq", "value": "completed"},
-                    ],
-                    max_pages=10,
-                )
-                rows.sort(
-                    key=lambda r: (str(r.get("snapshot_date") or ""), str(r.get("completed_at") or "")),
-                    reverse=True,
-                )
-                return rows[:20]
-
-            batches = _call_orm_or_http(_orm_tmall_pm, _http_tmall_pm)
-            for batch in batches:
-                snap_str = str(batch.get("snapshot_date") or "")[:10]
-                if snap_str == check_date_str:
-                    return True, False
-                if interval_days > 1 and snap_str:
-                    try:
-                        snap = date.fromisoformat(snap_str)
-                        if (check_date - snap).days < interval_days:
-                            return False, True
-                    except ValueError:
-                        pass
-            return False, False
+            # The intervalDays in tmall-store-accounts.json is not what runs (the daily policy fetches
+            # every store each day); a fetch that really is not due says so in the task's evidence.
+            return _netshop_batch_exists(
+                sources=["tmall_product_master"],
+                datasets=["product_master"],
+                shop_candidates=shop_candidates,
+                data_day=data_day,
+                check_date=check_date,
+                snapshot=True,
+            ), False
         tmall_map: dict[str, tuple[list[str], list[str]]] = {
             "product_daily": (["tmall_product_daily"], ["spu_daily"]),
             "promotion_daily": (["tmall_promotion"], ["promotion_daily"]),
@@ -1490,7 +1453,7 @@ def run_daily_gap_reconcile(
                 })
                 continue
 
-            if cfg_na or evidence_src == "not_applicable":
+            if cfg_na or evidence_src in {"not_applicable", "not_due"}:
                 not_applicable_items.append({
                     **part,
                     "ruleKey": rule_key,
