@@ -166,7 +166,7 @@ export const moduleSubNavCatalog: {
     { view: "subdivisions", label: "货品细分映射" },
     { view: "dingtalk", label: "钉钉机器人" },
     { view: "backups", label: "数据库备份" },
-    { view: "permissions", label: "权限管理" },
+    { view: "permissions", label: "权限设置" },
   ],
   ai: [
     { view: "agents", label: "项目与确认卡" },

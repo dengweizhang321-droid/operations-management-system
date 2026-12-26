@@ -74,7 +74,7 @@ const settingsTabLabels: Record<SettingsTab, string> = {
   warehouses: "仓库映射",
   subdivisions: "货品细分映射",
   dingtalk: "钉钉机器人",
-  permissions: "权限管理",
+  permissions: "权限设置",
   backups: "数据库备份",
 };
 
@@ -448,7 +448,7 @@ export default function SettingsView({
           {[
             ["parameters", "库存参数", "周转、库龄与补货规则", "库"],
             ["master", "主数据与映射", "TOP SKU、价格带、细分类目和 AI 工作流", "主"],
-            ["permissions", "权限管理", "仅管理员可保存设置", "权"],
+            ["permissions", "权限设置", "账号、店铺、页面和成本", "权"],
           ].map(([tab, label, note, icon]) => <button
             type="button"
             className={tab === "parameters" ? "active" : ""}
@@ -639,8 +639,8 @@ export default function SettingsView({
       aria-labelledby="settings-tab-permissions"
       tabIndex={0}
     >
-      <SectionHeader title="用户、角色与数据范围" note="Django/PostgreSQL 是用户权限与变更审计的唯一权威；AI 与后台任务在派发前重新校验当前权限。" />
-      <Suspense fallback={<LoadingState>正在加载权限管理</LoadingState>}>
+      <SectionHeader title="权限设置" note="谁能登录、能看哪家店、能打开哪些页面、能不能看成本，都在这里设。每次改动都会记入审计。" />
+      <Suspense fallback={<LoadingState>正在加载权限设置</LoadingState>}>
         <LazyAccessControlManagement canManage={currentUser?.role === "admin" && !currentUser.scopeRestricted} />
       </Suspense>
     </section>}
