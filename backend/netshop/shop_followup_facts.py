@@ -23,7 +23,7 @@ from django.http import HttpRequest, JsonResponse
 from django.views.decorators.http import require_GET
 
 from .errors import NetshopApiError
-from .jd_sku_erp_lookup import _latest_master_batches, _merchant_code
+from .jd_sku_erp_lookup import _latest_master_batches
 from .models import NetshopDataRevision, NetshopImportBatch, NetshopPromotionShopDaily, NetshopRow
 
 PLATFORM = "京东"
@@ -51,6 +51,19 @@ SERVICE_LINK = re.compile(
     r"|(?:邮费|运费|售后)(?:专用|专链|链接)"
     r"|偏远(?:地区)?(?:邮费|运费)"
     r"|^\s*(?:邮费|运费)\s*$")
+
+
+def _jd_merchant_code(raw_json: object) -> str | None:
+    """京东 POP 商品主数据导出的商家编码列是「商家SKU」，兼容「SKU商家编码」；「--」视为未填。"""
+    if not isinstance(raw_json, dict):
+        return None
+    for field in ("商家SKU", "SKU商家编码"):
+        value = raw_json.get(field)
+        if isinstance(value, (str, int, float)) and not isinstance(value, bool):
+            text = str(value).strip()
+            if text and text != "--":
+                return text
+    return None
 
 
 def _is_service(name: str) -> bool:
@@ -176,9 +189,8 @@ def _skus(shop_name: str, as_of: date) -> tuple[list[dict], list[str], str | Non
             last_import_batch_id__in=[batch.id for batch in batches],
         ).values_list("sku_id", "raw_json", "price_cents", "product_name").iterator(chunk_size=2000):
             status = raw_json.get("商品状态") if isinstance(raw_json, dict) else None
-            code = _merchant_code(raw_json)
-            # 商智用 “--” 表示未填。
-            master[sku_id] = (None if code == "--" else code, price, name,
+            code = _jd_merchant_code(raw_json)
+            master[sku_id] = (code, price, name,
                               status.strip() if isinstance(status, str) else "")
     skus = []
     for row in totals:
