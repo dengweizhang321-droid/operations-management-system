@@ -9,7 +9,8 @@ import { useCallback, useEffect, useMemo, useRef, useState, Suspense } from "rea
 import { fetchWithTransientRetry } from "@/lib/http/transient-retry";
 import { parseProductQueries, parseProductQueriesStrict } from "@/lib/sales/read-contract";
 import { validSalesSummary, type SalesSummaryProjection } from "@/lib/sales/summary-response";
-import type { ModuleViewKey } from "./shell/navigation-catalog";
+import type { PageId } from "@/lib/auth/page-catalog";
+import { getModuleSubNavItems, type ModuleViewKey } from "./shell/navigation-catalog";
 import type { FinanceAnalysisView as FinanceAnalysisComponent, FinanceTargetSettingsView as FinanceTargetComponent } from "./sales-finance-views";
 import { ProductSalesTrend, ShopSalesDistribution } from "./module-view-business-ui";
 import SalesDetailDrawer, { detailRowProps, SalesSparkline } from "./sales-detail-drawer";
@@ -32,14 +33,22 @@ const { Component: SalesCategoryView } = createReloadableLazy("sales", () => imp
 type SalesTab = ModuleViewKey<"sales">;
 type ChannelDimension = "shop" | "channel" | "platform";
 
-function SalesSubnav({ active, onChange }: { active: SalesTab; onChange: (tab: SalesTab) => void }) {
+function SalesSubnav({ active, onChange, allowedPages }: { active: SalesTab; onChange: (tab: SalesTab) => void; allowedPages?: readonly PageId[] }) {
+  const items = getModuleSubNavItems("sales", { allowedPages });
   return (
     <div className="subnav inventory-subnav sales-subnav" role="tablist" aria-label="销售分析子版块">
-      <button type="button" role="tab" aria-selected={active === "overview"} className={active === "overview" ? "active" : ""} onClick={() => onChange("overview")}>销售总览</button>
-      <button type="button" role="tab" aria-selected={active === "channel"} className={active === "channel" ? "active" : ""} onClick={() => onChange("channel")}>渠道分析</button>
-      <button type="button" role="tab" aria-selected={active === "category"} className={active === "category" ? "active" : ""} onClick={() => onChange("category")}>品类分析</button>
-      <button type="button" role="tab" aria-selected={active === "finance"} className={active === "finance" ? "active" : ""} onClick={() => onChange("finance")}>财报分析</button>
-      <button type="button" role="tab" aria-selected={active === "targets"} className={active === "targets" ? "active" : ""} onClick={() => onChange("targets")}>目标进度情况</button>
+      {items.map((item) => (
+        <button
+          type="button"
+          key={item.view}
+          role="tab"
+          aria-selected={active === item.view}
+          className={active === item.view ? "active" : ""}
+          onClick={() => onChange(item.view as SalesTab)}
+        >
+          {item.label}
+        </button>
+      ))}
     </div>
   );
 }
@@ -175,7 +184,7 @@ function ChannelAnalysisView({
           <div className="ar-panel-head">
             <div>
               <h3>{dimensionLabel}规模 × 大毛利率四象限</h3>
-              <p>横轴为销售净额、纵轴为大毛利率、气泡面积映射退货率；{dimension === "shop" ? "点击店铺气泡可直接下钻经营明细抽屉" : "虚线为当前周期综合大毛利率基准"}</p>
+              <p>横轴为销售净额、纵轴为大毛利率、气泡面积映射退货率；{dimension === "shop" ? "点击店铺气泡可直接下钻经营明细抽屉" : "虚线为当前周期综合大毛利率基准"}{rows.length > 14 ? `（仅展示净额前 14 个${dimensionLabel}，其余详见下方明细表）` : ""}</p>
             </div>
             <span className="ar-badge ar-badge-ok">基准毛利 {formatRate(current.grossMarginRate)}</span>
           </div>
@@ -461,7 +470,7 @@ export default function SalesView({ range, customStartDate, customEndDate, curre
     centerBadge: formatCurrencyFromCents(channel.netSalesCents),
     tooltip: `${channel.name || "未分类"}：${formatCurrencyFromCents(channel.netSalesCents)}（${formatRate(channel.shareRate)}）`,
   })), [channels]);
-  const salesSubnav = <SalesSubnav active={activeTab} onChange={changeSalesTab} />;
+  const salesSubnav = <SalesSubnav active={activeTab} onChange={changeSalesTab} allowedPages={currentUser?.pages} />;
   const sharedFilterBar = (capabilities?: { categories?: boolean; product?: boolean }, options: SalesSharedFilterOptions = salesFilterOptions) => <SalesFilterBar filters={filters} scopeKey={filterMetadataKey} key="sales-shared-filters" options={options} capabilities={capabilities} updating={usesSalesSummary && loading} scopeLabel={activeTab === "finance" ? "财报分析" : activeTab === "category" ? "品类分析" : activeTab === "channel" ? "渠道分析" : "销售总览"} onChange={updateFilters} />;
 
   if (activeTab === "category") return <>{salesSubnav}{sharedFilterBar()}<Suspense fallback={<section className="panel data-state" role="status">正在打开品类分析…</section>}><SalesCategoryView identity={currentUser} range={apiRange} key={JSON.stringify(currentUser)} startDate={customStartDate} endDate={customEndDate} filters={filters} onFiltersChange={updateFilters} onFilterOptionsChange={publishCategoryOptions} /></Suspense></>;

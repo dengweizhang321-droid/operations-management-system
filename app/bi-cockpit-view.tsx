@@ -15,11 +15,13 @@ import type { DetailTarget } from "@/lib/sales/detail-response";
 import { AnimatedBarTrendChart } from "./ui/charts/AnimatedBarTrendChart";
 import { SectionOutline, type SectionOutlineItem } from "./ui/section-outline";
 import { BiCockpitSkeleton, SectionFlowSkeleton } from "./ui/skeleton";
+import Dialog from "./ui/dialog";
 import { AnalyticsScopePopover, BulletGoalBar, CompositionStackBar } from "./ui/analytics/analytics-primitives";
 
 const count = (n: number | null | undefined) => n == null ? "—" : new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 0 }).format(n);
 const money = (n: number | null | undefined) => n == null ? "—" : new Intl.NumberFormat("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(n / 100);
 const compactMoney = (n: number | null | undefined) => n == null ? "—" : Math.abs(n) >= 1_000_000 ? `${new Intl.NumberFormat("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(n / 1_000_000)}万` : money(n);
+const moneyWithUnit = (n: number | null | undefined) => n == null ? "—" : Math.abs(n) >= 1_000_000 ? `${new Intl.NumberFormat("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(n / 1_000_000)}万元` : `${money(n)}元`;
 const rate = (n: number | null | undefined) => n == null ? "不可比" : `${n > 0 ? "+" : ""}${(n * 100).toFixed(1)}%`;
 const percent = (n: number | null | undefined) => n == null ? "—" : `${(n * 100).toFixed(1)}%`;
 
@@ -61,7 +63,7 @@ function Missing({ source, text }: { source?: BiSource; text?: string }) {
 }
 
 function Trend({ value }: { value: number | null }) {
-  return <span className={value === null ? styles.muted : value < 0 ? styles.down : styles.up}>{rate(value)}</span>;
+  return <span className={`${styles.trendVal} ${value === null ? styles.muted : value < 0 ? styles.down : styles.up}`}>{rate(value)}</span>;
 }
 
 function relative(a: BiMetric, b: BiMetric, key: "netSalesCents" | "grossProfitCents" | "averageOrderValueCents") {
@@ -76,7 +78,7 @@ function FlowValue({ metric, ratio = false }: { metric?: BiFlowMetric; ratio?: b
   return (
     <>
       {ratio ? percent(metric.value) : metric.unit === "CNY_CENT" ? compactMoney(metric.value) : metric.unit === "MULTIPLE" ? metric.value.toFixed(2) : count(metric.value)}
-      {metric.status === "partial" && <small title="仅显示已覆盖的记录，不能当完整经营总量"> 部分覆盖</small>}
+      {metric.status === "partial" && <small className={styles.flowPartialTag} title="仅显示已覆盖的记录，不能当完整经营总量"> 部分覆盖</small>}
     </>
   );
 }
@@ -88,6 +90,16 @@ function daysBetweenInclusive(startIso: string, endIso: string): number {
   return Math.round((e - s) / 86_400_000) + 1;
 }
 
+function calendarMonthEndIso(period: string): string | null {
+  const match = /^(\d{4})-(\d{2})$/.exec(period);
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  if (month < 1 || month > 12) return null;
+  const lastDay = new Date(Date.UTC(year, month, 0)).getUTCDate();
+  return `${match[1]}-${match[2]}-${String(lastDay).padStart(2, "0")}`;
+}
+
 function remainingDailyNeedHint(goal: BiCockpit["goals"]["periods"][number], asOfDate: string): string | null {
   if (goal.completion === null) return null;
   const diffPp = (goal.completion - goal.pace) * 100;
@@ -95,12 +107,15 @@ function remainingDailyNeedHint(goal: BiCockpit["goals"]["periods"][number], asO
     return `领先时间进度 +${diffPp.toFixed(1)} 个百分点`;
   }
   let extra = "";
-  if (goal.kind === "month" && goal.targetCents !== null && goal.actualCents !== null && goal.targetCents > goal.actualCents) {
-    const totalDays = daysBetweenInclusive(goal.startDate, goal.endDate);
-    const elapsedDays = daysBetweenInclusive(goal.startDate, asOfDate);
-    const remDays = Math.max(0, totalDays - elapsedDays);
-    if (remDays > 0) {
-      extra = ` · 剩余 ${remDays} 天日均需冲 ${compactMoney(Math.round((goal.targetCents - goal.actualCents) / remDays))} 元`;
+  if (goal.kind === "month" && goal.targetCents !== null && goal.actualCents !== null && goal.targetCents > goal.actualCents && asOfDate.startsWith(goal.period)) {
+    const monthEnd = calendarMonthEndIso(goal.period);
+    if (monthEnd) {
+      const totalDays = daysBetweenInclusive(goal.startDate, monthEnd);
+      const elapsedDays = daysBetweenInclusive(goal.startDate, asOfDate);
+      const remDays = Math.max(0, totalDays - elapsedDays);
+      if (remDays > 0) {
+        extra = ` · 剩余 ${remDays} 天日均需冲 ${moneyWithUnit(Math.round((goal.targetCents - goal.actualCents) / remDays))}`;
+      }
     }
   }
   return `滞后时间进度 ${Math.abs(diffPp).toFixed(1)} 个百分点${extra}`;
@@ -129,21 +144,21 @@ function buildBiShopScope(rawPlatform: string, rawShopPair: string): ShopDrillSc
 }
 
 const GD_RISK_FILTER_OPTIONS = [
-  ["all", "全部"],
-  ["no_stock", "断货"],
-  ["urgent", "紧急"],
-  ["warning", "预警"],
-  ["stale", "滞销"],
-  ["unknown", "待核对"],
+  ["all", "全部异常"],
+  ["no_stock", "无库存"],
+  ["urgent", "紧急补货"],
+  ["warning", "补货预警"],
+  ["unknown", "积压风险"],
+  ["stale", "低周转"],
 ] as const;
 
 function matchesGdFilter(riskLabel: string, filterKey: string): boolean {
   if (filterKey === "all") return true;
-  if (filterKey === "no_stock") return riskLabel.includes("断货") || riskLabel.includes("无库存");
+  if (filterKey === "no_stock") return riskLabel.includes("无库存") || riskLabel.includes("断货");
   if (filterKey === "urgent") return riskLabel.includes("紧急");
   if (filterKey === "warning") return riskLabel.includes("预警");
-  if (filterKey === "stale") return riskLabel.includes("滞销") || riskLabel.includes("积压") || riskLabel.includes("低周转");
-  if (filterKey === "unknown") return riskLabel.includes("待核对") || riskLabel.includes("未知");
+  if (filterKey === "unknown") return riskLabel.includes("积压");
+  if (filterKey === "stale") return riskLabel.includes("低周转") || riskLabel.includes("滞销");
   return true;
 }
 
@@ -396,17 +411,30 @@ export default function BiCockpitView({ range, customStartDate, customEndDate, c
         label: row.label,
         value: Math.max(0, row.knownStockValueCents ?? 0),
         shareRate: Math.max(0, row.knownStockValueCents ?? 0) / totalBucketValue,
-        displayValue: `${compactMoney(row.knownStockValueCents)} 元`,
+        displayValue: moneyWithUnit(row.knownStockValueCents),
         subText: `${row.positions}仓位`,
         color: BUCKET_COLORS[idx % BUCKET_COLORS.length],
       }))
     : [];
 
+  const gdAnomalyTotal = inventory
+    ? (inventory.guangdong.counts.no_stock ?? 0)
+      + (inventory.guangdong.counts.urgent ?? 0)
+      + (inventory.guangdong.counts.warning ?? 0)
+      + (inventory.guangdong.counts.unknown ?? 0)
+      + (inventory.guangdong.counts.stale ?? 0)
+    : 0;
   const visibleGdItems = inventory
     ? inventory.guangdong.items.filter((row) => matchesGdFilter(row.riskLabel, gdFilter))
     : [];
+  const activeGdFilterLabel = GD_RISK_FILTER_OPTIONS.find(([key]) => key === gdFilter)?.[1] ?? "全部异常";
+  const activeGdFilterTotal = inventory
+    ? (gdFilter === "all" ? gdAnomalyTotal : (inventory.guangdong.counts[gdFilter] ?? 0))
+    : 0;
 
-  const totalCatSales = Math.max(1, erp.categories.reduce((sum, row) => sum + Math.max(0, row.current.netSalesCents ?? 0), 0));
+  const totalCatSales = (current.netSalesCents !== null && current.netSalesCents > 0)
+    ? current.netSalesCents
+    : Math.max(1, erp.categories.reduce((sum, row) => sum + Math.max(0, row.current.netSalesCents ?? 0), 0));
 
   return (
     <div className={styles.root} aria-busy={loading}>
@@ -454,8 +482,8 @@ export default function BiCockpitView({ range, customStartDate, customEndDate, c
                 <BulletGoalBar
                   key={goal.kind}
                   label={goal.kind === "year" ? `${goal.period} 年目标` : `${goal.period} 月目标`}
-                  actualText={`${compactMoney(goal.actualCents)} 元`}
-                  targetText={`/ 目标 ${compactMoney(goal.targetCents)} 元`}
+                  actualText={moneyWithUnit(goal.actualCents)}
+                  targetText={goal.targetCents !== null ? `/ 目标 ${moneyWithUnit(goal.targetCents)}` : "/ 尚未配置目标"}
                   completion={goal.completion}
                   completionLabel={compLabel}
                   pace={goal.pace}
@@ -530,7 +558,7 @@ export default function BiCockpitView({ range, customStartDate, customEndDate, c
           actions={action("sales", "查看店铺经营", "channel", { salesChannelDimension: "shop" })}
         >
           <div className={styles.table}>
-            <table>
+            <table data-column-filter-scope={declines.length > 20 ? "none" : "full"}>
               <thead>
                 <tr><th>店铺</th><th>本期净销售</th><th>同比</th><th>级别</th></tr>
               </thead>
@@ -574,7 +602,7 @@ export default function BiCockpitView({ range, customStartDate, customEndDate, c
             <>
               <div className={styles.gdFilterBar} role="group" aria-label="广东仓异常状态筛选">
                 {GD_RISK_FILTER_OPTIONS.map(([key, label]) => {
-                  const cnt = key === "all" ? inventory.guangdong.total : (inventory.guangdong.counts[key] ?? 0);
+                  const cnt = key === "all" ? gdAnomalyTotal : (inventory.guangdong.counts[key] ?? 0);
                   return (
                     <button
                       key={key}
@@ -589,7 +617,7 @@ export default function BiCockpitView({ range, customStartDate, customEndDate, c
                 })}
               </div>
               <div className={styles.table}>
-                <table>
+                <table data-column-filter-scope={inventory.guangdong.truncated ? "none" : "full"}>
                   <thead>
                     <tr><th>货品</th><th>可用</th><th>覆盖/周期(天)</th><th>异常</th></tr>
                   </thead>
@@ -608,7 +636,7 @@ export default function BiCockpitView({ range, customStartDate, customEndDate, c
                         <td>{count(row.availableQuantity)}</td>
                         <td>{row.turnoverDays === null ? "—" : row.turnoverDays.toFixed(1)} / {count(row.leadDays)}</td>
                         <td>
-                          <span className={`ar-badge ${row.riskLabel.includes("断货") || row.riskLabel.includes("紧急") ? "ar-badge-danger" : row.riskLabel.includes("预警") ? "ar-badge-warn" : "ar-badge-purple"}`}>
+                          <span className={`ar-badge ${row.riskLabel.includes("无库存") || row.riskLabel.includes("断货") || row.riskLabel.includes("紧急") ? "ar-badge-danger" : row.riskLabel.includes("预警") ? "ar-badge-warn" : "ar-badge-purple"}`}>
                             {row.riskLabel}
                           </span>
                         </td>
@@ -617,9 +645,13 @@ export default function BiCockpitView({ range, customStartDate, customEndDate, c
                   </tbody>
                 </table>
               </div>
-              {inventory.guangdong.watchCount === 0 && <Missing text="尚未配置广东仓监控货品" />}
+              {inventory.guangdong.watchCount === 0 ? (
+                <Missing text="尚未配置广东仓监控货品" />
+              ) : visibleGdItems.length === 0 ? (
+                <Missing text={inventory.guangdong.truncated && activeGdFilterTotal > 0 ? `风险优先前 20 项中暂无「${activeGdFilterLabel}」（全库共 ${count(activeGdFilterTotal)} 项），请进入广东仓监控查看完整列表` : `当前暂无「${activeGdFilterLabel}」货品`} />
+              ) : null}
               <small className={styles.muted}>
-                监控 {inventory.guangdong.watchCount} 项 · 参数待核对 {inventory.guangdong.pendingCount} 项{inventory.guangdong.truncated ? "；显示风险优先 20 项" : ""}
+                异常 {count(gdAnomalyTotal)} 项 / 监控 {inventory.guangdong.watchCount} 项 · 参数待核对 {inventory.guangdong.pendingCount} 项{inventory.guangdong.truncated ? "；下表仅展示风险优先前 20 项" : ""}
               </small>
             </>
           )}
@@ -704,15 +736,18 @@ export default function BiCockpitView({ range, customStartDate, customEndDate, c
                 </thead>
                 <tbody>
                   {erp.categories.map((row) => {
-                    const sharePct = Math.max(0, Math.min(100, (Math.max(0, row.current.netSalesCents ?? 0) / totalCatSales) * 100));
+                    const netCents = row.current.netSalesCents;
+                    const isPositive = netCents !== null && netCents > 0;
+                    const rawSharePct = isPositive ? (netCents / totalCatSales) * 100 : null;
+                    const barPct = rawSharePct !== null ? Math.max(2, Math.min(100, rawSharePct)) : 0;
                     return (
                       <tr key={row.name} {...detailRowProps(() => setDetailTarget({ kind: "category", category: row.name }))}>
                         <td>
                           {row.name}
                           <span className="sales-detail-chevron" aria-hidden="true">›</span>
-                          <div className="ar-inline-bar"><i style={{ width: `${Math.max(2, sharePct).toFixed(0)}%` }} /></div>
+                          <div className="ar-inline-bar"><i style={{ width: `${barPct.toFixed(0)}%` }} /></div>
                         </td>
-                        <td>{compactMoney(row.current.netSalesCents)}<small>{sharePct.toFixed(1)}%</small></td>
+                        <td>{compactMoney(netCents)}<small>{rawSharePct === null ? "—" : `${rawSharePct.toFixed(1)}%`}</small></td>
                         <td><Trend value={row.mom} /></td>
                         <td><Trend value={row.yoy} /></td>
                         <td><SalesSparkline points={row.daily} label="本期最近 30 天净销售走势" /></td>
@@ -918,34 +953,32 @@ function ErpTargetEditor({ data, close, saved }: { data: BiCockpit; close: () =>
   }
 
   return (
-    <div className={styles.overlay}>
-      <section className={styles.editor} role="dialog" aria-modal="true" aria-labelledby="erp-target-title">
-        <h2 id="erp-target-title">设置ERP经营目标</h2>
-        <p>目标与ERP净销售口径一致；原财报目标另行保留。</p>
-        <label>
-          周期
-          <select value={kind} onChange={(event) => setKind(event.target.value as "year" | "month")} disabled={saving}>
-            <option value="month">{data.goals.periods.find((row) => row.kind === "month")!.period} 月目标</option>
-            <option value="year">{data.goals.periods.find((row) => row.kind === "year")!.period} 年目标</option>
-          </select>
-        </label>
-        <label>
-          项目 / 店铺
-          <select value={scope} onChange={(event) => setScope(event.target.value)} disabled={saving}>
-            <option value="">公司整体</option>
-            {data.erp.options.map((row) => <option key={`${row.platform}:${row.shop}`} value={JSON.stringify([row.platform, row.shop])}>{row.platform} · {row.shop}</option>)}
-          </select>
-        </label>
-        <label>
-          <span>ERP净销售目标（元）{parsedWan && <> · <b className="ar-wan-hint">= {parsedWan} 万元</b></>}</span>
-          <input value={amount} onChange={(event) => setAmount(event.target.value)} inputMode="decimal" disabled={saving} autoFocus />
-        </label>
-        {error && <p role="alert" className={styles.risk}>{error}</p>}
-        <footer>
-          <button onClick={close} disabled={saving}>取消</button>
-          <button onClick={() => void save()} disabled={saving}>{saving ? "保存中…" : existing ? "保存调整" : "创建目标"}</button>
-        </footer>
-      </section>
-    </div>
+    <Dialog open onClose={() => { if (!saving) close(); }} dialogId="bi-erp-target-dialog" ariaLabel="设置ERP经营目标" className={styles.editor}>
+      <h2 id="erp-target-title">设置ERP经营目标</h2>
+      <p>目标与ERP净销售口径一致；原财报目标另行保留。</p>
+      <label>
+        周期
+        <select value={kind} onChange={(event) => setKind(event.target.value as "year" | "month")} disabled={saving}>
+          <option value="month">{data.goals.periods.find((row) => row.kind === "month")!.period} 月目标</option>
+          <option value="year">{data.goals.periods.find((row) => row.kind === "year")!.period} 年目标</option>
+        </select>
+      </label>
+      <label>
+        项目 / 店铺
+        <select value={scope} onChange={(event) => setScope(event.target.value)} disabled={saving}>
+          <option value="">公司整体</option>
+          {data.erp.options.map((row) => <option key={`${row.platform}:${row.shop}`} value={JSON.stringify([row.platform, row.shop])}>{row.platform} · {row.shop}</option>)}
+        </select>
+      </label>
+      <label>
+        <span>ERP净销售目标（元）{parsedWan && <> · <b className="ar-wan-hint">= {parsedWan} 万元</b></>}</span>
+        <input value={amount} onChange={(event) => setAmount(event.target.value)} inputMode="decimal" disabled={saving} autoFocus />
+      </label>
+      {error && <p role="alert" className={styles.risk}>{error}</p>}
+      <footer>
+        <button type="button" onClick={close} disabled={saving}>取消</button>
+        <button type="button" onClick={() => void save()} disabled={saving}>{saving ? "保存中…" : existing ? "保存调整" : "创建目标"}</button>
+      </footer>
+    </Dialog>
   );
 }

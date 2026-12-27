@@ -12,7 +12,7 @@ import { HintBadge } from "./ui/hover-tip";
 import type { ReactNode } from "react";
 import SalesDetailDrawer, { detailRowProps } from "./sales-detail-drawer";
 import type { SalesSharedFilters, SalesSharedFilterOptions } from "./sales-filter-bar";
-import { AnalyticsSlideDrawer, CompositionStackBar, type CompositionSegment } from "./ui/analytics/analytics-primitives";
+import { AnalyticsSlideDrawer, CompositionStackBar, formatAxisMoneyCents, type CompositionSegment } from "./ui/analytics/analytics-primitives";
 import { buildSmoothAreaPath, buildSmoothPath, chartColorAt } from "./ui/charts/chart-utils";
 
 type CategoryMetric = {
@@ -312,6 +312,7 @@ function CategoryTrend({ data }: { data: CategoryAnalysisResponse }) {
   const y = (value: number) => padT + ((maximum - value) / span) * ph;
   const zeroY = y(0);
   const yTicks = [0, 0.33, 0.66, 1].map((t) => minimum + span * t);
+  const maxAbsY = Math.max(Math.abs(minimum), Math.abs(maximum));
 
   const seriesData = categories.map((category, categoryIndex) => {
     const map = new Map(data.trend.items.filter((item) => item.category === category).map((item) => [item.period, item.netSalesCents]));
@@ -319,12 +320,13 @@ function CategoryTrend({ data }: { data: CategoryAnalysisResponse }) {
     return { category, color: chartColors[categoryIndex % chartColors.length], pts };
   });
 
-  const activePeriod = hoveredIdx !== null ? periods[hoveredIdx] : null;
+  const safeHoveredIdx = hoveredIdx !== null && hoveredIdx < periods.length ? hoveredIdx : null;
+  const activePeriod = safeHoveredIdx !== null ? periods[safeHoveredIdx] : null;
   return <article className="ar-panel category-trend-panel">
     <div className="category-section-heading">
       <div>
         <h2>品类统计周期趋势</h2>
-        <p>按{data.trend.granularity === "day" ? "日" : data.trend.granularity === "week" ? "自然周" : "自然月"}汇总净销售额，悬停准星查看前 {data.trend.categoryLimit} 品类同步对比</p>
+        <p>按{data.trend.granularity === "day" ? "日" : data.trend.granularity === "week" ? "自然周" : "自然月"}汇总净销售额，展示前 {categories.length} 个品类，悬停准星同步对比</p>
       </div>
       <div className="category-trend-legend">{categories.map((category, index) => <span key={category}><i style={{ background: chartColors[index % chartColors.length] }} />{category}</span>)}</div>
     </div>
@@ -333,7 +335,7 @@ function CategoryTrend({ data }: { data: CategoryAnalysisResponse }) {
         {yTicks.map((yv, idx) => (
           <g key={`yt-${idx}`}>
             <line x1={padL} y1={y(yv)} x2={width - padR} y2={y(yv)} className="category-chart-axis" strokeDasharray="3 3" />
-            <text x={padL - 6} y={y(yv) + 3.5} textAnchor="end">{(yv / 1_000_000).toFixed(0)}万</text>
+            <text x={padL - 6} y={y(yv) + 3.5} textAnchor="end">{formatAxisMoneyCents(yv, maxAbsY)}</text>
           </g>
         ))}
         <line x1={padL} y1={zeroY} x2={width - padR} y2={zeroY} className="category-chart-axis" />
@@ -345,11 +347,11 @@ function CategoryTrend({ data }: { data: CategoryAnalysisResponse }) {
             ? <circle key={series.category} cx={series.pts[0].x} cy={series.pts[0].y} r="4" fill={series.color} />
             : <path key={series.category} d={buildSmoothPath(series.pts)} fill="none" stroke={series.color} strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" />
         ))}
-        {hoveredIdx !== null && (
+        {safeHoveredIdx !== null && (
           <>
-            <line x1={x(hoveredIdx)} y1={padT} x2={x(hoveredIdx)} y2={padT + ph} stroke="#396149" strokeDasharray="3 3" strokeWidth="1.2" />
+            <line x1={x(safeHoveredIdx)} y1={padT} x2={x(safeHoveredIdx)} y2={padT + ph} stroke="#396149" strokeDasharray="3 3" strokeWidth="1.2" />
             {seriesData.map((series) => {
-              const pt = series.pts[hoveredIdx];
+              const pt = series.pts[safeHoveredIdx];
               return pt ? <circle key={`dot-${series.category}`} cx={pt.x} cy={pt.y} r="4.2" fill={series.color} stroke="#fff" strokeWidth="1.6" /> : null;
             })}
           </>
@@ -365,13 +367,13 @@ function CategoryTrend({ data }: { data: CategoryAnalysisResponse }) {
           return showTick && <text key={period} x={x(index)} y={height - 8} textAnchor="middle">{period.slice(5)}</text>;
         })}
       </svg>
-      {activePeriod && hoveredIdx !== null && (
+      {activePeriod && safeHoveredIdx !== null && (
         <div className="ar-chart-tooltip" style={{ right: 12, top: 8 }}>
           <strong>{activePeriod}</strong>
           {seriesData.map((series) => (
             <div className="ar-chart-tooltip-row" key={series.category}>
               <span><i style={{ display: "inline-block", width: 7, height: 7, borderRadius: "50%", background: series.color, marginRight: 5 }} />{series.category}</span>
-              <b>{formatCurrency(series.pts[hoveredIdx]?.value ?? 0)}</b>
+              <b>{formatCurrency(series.pts[safeHoveredIdx]?.value ?? 0)}</b>
             </div>
           ))}
         </div>
@@ -411,7 +413,8 @@ function CategorySubdivisionTab({ identity, range, startDate, endDate, filters, 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [retryKey, setRetryKey] = useState(0);
-  const [drawerItem, setDrawerItem] = useState<{ title: string; subtitle: string; products: SubdivisionProduct[]; truncated: boolean } | null>(null);
+  const [drawerState, setDrawerState] = useState<{ scope: string; title: string; subtitle: string; products: SubdivisionProduct[]; truncated: boolean } | null>(null);
+  const drawerItem = drawerState?.scope === requestKey ? drawerState : null;
   const [editing, setEditing] = useState("");
   const [newLabel, setNewLabel] = useState("");
   const [saving, setSaving] = useState(false);
@@ -419,9 +422,8 @@ function CategorySubdivisionTab({ identity, range, startDate, endDate, filters, 
   const generationRef = useRef(0);
   const data = result?.key === requestKey ? result.payload : null;
   const shown = data ?? (error ? result?.payload ?? null : null);
-  // Only a known non-admin hides the edit entry; the server still answers 403 for everyone else.
   const role = identity && typeof identity === "object" && "role" in identity ? (identity as { role?: unknown }).role : undefined;
-  const canEdit = role === undefined || role === "admin";
+  const canEdit = role === "admin";
 
   useEffect(() => {
     const controller = new AbortController();
@@ -458,7 +460,8 @@ function CategorySubdivisionTab({ identity, range, startDate, endDate, filters, 
   const patchView = (patch: Partial<typeof view>) => setView({ ...view, page: 1, ...patch, scope: scopeKey });
   const openProductsDrawer = (item: SubdivisionMetric) => {
     setEditing("");
-    setDrawerItem({
+    setDrawerState({
+      scope: requestKey,
       title: `${majorCategory} · ${item.subdivision}`,
       subtitle: `净销售额 ${formatCurrency(item.netSalesCents)} · 净销量 ${formatCount(item.netQuantity)} · 共 ${formatCount(item.productCount)} 个货品`,
       products: item.products,
@@ -509,10 +512,10 @@ function CategorySubdivisionTab({ identity, range, startDate, endDate, filters, 
       {workspaceSwitch}
       <SearchableSelect ariaLabel="大类目" className="category-major-select" value={majorCategory}
         options={majorOptions.length > 0 ? majorOptions : [{ value: majorCategory, label: majorCategory }]}
-        onChange={(value) => { setDrawerItem(null); setEditing(""); patchView({ majorCategory: value }); }} />
+        onChange={(value) => { setDrawerState(null); setEditing(""); patchView({ majorCategory: value }); }} />
       {hasLevels && <div className="segmented category-subdivision-level" role="group" aria-label="细分层级">
         {([["parent", "按二级"], ["leaf", "按三级"]] as const).map(([key, label]) => <button type="button" key={key} className={level === key ? "active" : ""} aria-pressed={level === key}
-          onClick={() => { setDrawerItem(null); setEditing(""); patchView({ level: key }); }}>{label}</button>)}
+          onClick={() => { setDrawerState(null); setEditing(""); patchView({ level: key }); }}>{label}</button>)}
       </div>}
       <span className="ar-ctx-meta">{startDate} 至 {endDate}{alignedPeriodNote(data)} · 按货品细分映射归集，手动优先</span>
     </div>
@@ -533,7 +536,7 @@ function CategorySubdivisionTab({ identity, range, startDate, endDate, filters, 
   const subColSpan = subCostHidden ? 12 : 14;
   const productTable = (products: SubdivisionProduct[], truncated: boolean) => products.length === 0
     ? <p className="muted-text">当前周期没有货品明细。</p>
-    : <><table className="data-table"><thead><tr><th>规格代码</th><th>货品名称</th><th>吉客云分类</th><th>匹配方式</th><th>净销售额</th><th>净销量</th>{!subCostHidden && <th>毛利率</th>}</tr></thead><tbody>
+    : <><table className="data-table" data-column-filter-scope={truncated ? "none" : "full"}><thead><tr><th>规格代码</th><th>货品名称</th><th>吉客云分类</th><th>匹配方式</th><th>净销售额</th><th>净销量</th>{!subCostHidden && <th>毛利率</th>}</tr></thead><tbody>
       {products.map((product) => <tr key={`${product.productCode}|${product.productName}|${product.erpCategory}`}><td>{product.productCode || "—"}</td><td>{product.productName || "—"}</td><td>{product.erpCategory || "—"}</td><td>{matchedByLabel[product.matchedBy]}</td><td>{formatCurrency(product.netSalesCents)}</td><td>{formatCount(product.netQuantity)}</td>{!subCostHidden && <td className={(product.grossMarginRate ?? 0) < 0 ? "orange-text" : "green-text"}>{formatRate(product.grossMarginRate ?? 0)}</td>}</tr>)}
     </tbody></table>{truncated && <p className="muted-text">仅显示前 50 个货品。</p>}</>;
 
@@ -576,7 +579,8 @@ function CategorySubdivisionTab({ identity, range, startDate, endDate, filters, 
               <button
                 type="button"
                 className="category-detail-button"
-                onClick={() => setDrawerItem({
+                onClick={() => setDrawerState({
+                  scope: requestKey,
                   title: `${majorCategory} · 未归类货品`,
                   subtitle: `共 ${formatCount(coverage.unclassified.productCount)} 个未归类货品 · 净销售额 ${formatCurrency(unclassified.netSalesCents)}（未计入细分合计）`,
                   products: unclassified.products,
@@ -628,8 +632,8 @@ function CategorySubdivisionTab({ identity, range, startDate, endDate, filters, 
       open={Boolean(drawerItem)}
       title={drawerItem?.title ?? ""}
       subtitle={drawerItem?.subtitle}
-      onClose={() => setDrawerItem(null)}
-      footer={<span>按当前统计周期与筛选汇总 · 最多展示前 50 款货品，更多可在「系统设置 › 货品细分映射」查看</span>}
+      onClose={() => setDrawerState(null)}
+      footer={<span>按当前统计周期与筛选汇总 · 最多展示前 50 款货品{canEdit ? "，更多可在「系统设置 › 货品细分映射」查看" : ""}</span>}
     >
       {drawerItem && <div className="data-table-wrap">{productTable(drawerItem.products, drawerItem.truncated)}</div>}
     </AnalyticsSlideDrawer>
@@ -637,6 +641,7 @@ function CategorySubdivisionTab({ identity, range, startDate, endDate, filters, 
 }
 
 export default function SalesCategoryView({ identity, range, startDate, endDate, filters, onFiltersChange, onFilterOptionsChange }: { identity?: unknown; range?: string; startDate: string; endDate: string; filters: SalesSharedFilters; onFiltersChange: (filters: SalesSharedFilters) => void; onFilterOptionsChange?: (options: SalesSharedFilterOptions) => void }) {
+  const userCannotViewCost = Boolean(identity && typeof identity === "object" && "canViewCost" in identity && (identity as { canViewCost?: unknown }).canViewCost === false);
   const [urlState, setUrlState] = useState<CategoryUrlState>(readCategoryUrl);
   const [tab, setTab] = useState<CategoryTab>(readCategoryTab);
   const filterScopeKey = JSON.stringify([range, startDate, endDate, filters]);
@@ -644,9 +649,12 @@ export default function SalesCategoryView({ identity, range, startDate, endDate,
   const [popStateHref, setPopStateHref] = useState("");
   const isPopStateSync = Boolean(popStateHref) && typeof window !== "undefined" && popStateHref === window.location.href;
   const effectivePage = (pageScope === filterScopeKey || isPopStateSync) ? urlState.page : 1;
+  const sanitizedSortBy: CategorySortKey = userCannotViewCost && (urlState.sortBy === "grossMarginRate" || urlState.sortBy === "grossProfitCents")
+    ? "netSalesCents"
+    : urlState.sortBy;
   const effectiveUrlState = useMemo(
-    () => (effectivePage === urlState.page ? urlState : { ...urlState, page: effectivePage }),
-    [effectivePage, urlState],
+    () => (effectivePage === urlState.page && sanitizedSortBy === urlState.sortBy ? urlState : { ...urlState, page: effectivePage, sortBy: sanitizedSortBy }),
+    [effectivePage, sanitizedSortBy, urlState],
   );
   const [result, setResult] = useState<{ key: string; payload: CategoryAnalysisResponse } | null>(null);
   const optionsScopeKey = JSON.stringify([range, startDate, endDate, identity]);
@@ -658,6 +666,8 @@ export default function SalesCategoryView({ identity, range, startDate, endDate,
   const [retryKey, setRetryKey] = useState(0);
   const [detailCategory, setDetailCategory] = useState<string | null>(null);
   const requestGenerationRef = useRef(0);
+  const tabRef = useRef(tab);
+  useEffect(() => { tabRef.current = tab; }, [tab]);
 
   useAiPageDetails("sales", {
     // The days the page really shows, so an answer covers the same ones.
@@ -743,7 +753,15 @@ export default function SalesCategoryView({ identity, range, startDate, endDate,
         onFilterOptionsChange?.({ platforms: payload.filterOptions.platforms, shops: payload.filterOptions.outlets, categories: payload.filterOptions.categories });
       } catch (reason) {
         if (controller.signal.aborted || generation !== requestGenerationRef.current) return;
-        setError(reason instanceof Error ? reason.message : "暂时无法读取品类分析");
+        const msg = reason instanceof Error ? reason.message : "暂时无法读取品类分析";
+        if ((effectiveUrlState.sortBy === "grossMarginRate" || effectiveUrlState.sortBy === "grossProfitCents")
+          && (msg.includes("无权") || msg.includes("403") || msg.includes("成本") || msg.includes("毛利"))) {
+          const fallbackState = { ...effectiveUrlState, sortBy: "netSalesCents" as const, page: 1 };
+          writeCategoryUrl(fallbackState, tabRef.current, "replace");
+          setUrlState(fallbackState);
+          return;
+        }
+        setError(msg);
       } finally {
         window.clearTimeout(timeout);
         if (!controller.signal.aborted && generation === requestGenerationRef.current) setLoading(false);
@@ -796,6 +814,9 @@ export default function SalesCategoryView({ identity, range, startDate, endDate,
   const visibleColumns = costHidden
     ? sortableColumns.filter((column) => column.key !== "grossProfitCents" && column.key !== "grossMarginRate")
     : sortableColumns;
+  const extraTopItems = data.structure.items.slice(6);
+  const combinedOtherNetSalesCents = data.structure.otherNetSalesCents + extraTopItems.reduce((sum, item) => sum + item.netSalesCents, 0);
+  const combinedOtherShareRate = Math.max(0, data.structure.otherShareRate + extraTopItems.reduce((sum, item) => sum + item.shareRate, 0));
   const mixSegments: CompositionSegment[] = [
     ...data.structure.items.slice(0, 6).map((item, idx) => ({
       key: item.category,
@@ -806,12 +827,12 @@ export default function SalesCategoryView({ identity, range, startDate, endDate,
       subText: !costHidden ? `毛利 ${formatRate(item.grossMarginRate ?? 0)}` : undefined,
       color: chartColorAt(idx),
     })),
-    ...(data.structure.otherShareRate > 0 ? [{
+    ...(combinedOtherShareRate > 0 ? [{
       key: "__other_cat__",
-      label: "其他品类",
-      value: Math.max(0, data.structure.otherNetSalesCents),
-      shareRate: Math.max(0, data.structure.otherShareRate),
-      displayValue: `${formatCurrency(data.structure.otherNetSalesCents)}（${formatRate(data.structure.otherShareRate)}）`,
+      label: extraTopItems.length > 0 ? `其余品类（含第7起）` : "其他品类",
+      value: Math.max(0, combinedOtherNetSalesCents),
+      shareRate: combinedOtherShareRate,
+      displayValue: `${formatCurrency(combinedOtherNetSalesCents)}（${formatRate(combinedOtherShareRate)}）`,
       color: "#8aa394",
     }] : []),
   ];
@@ -831,7 +852,7 @@ export default function SalesCategoryView({ identity, range, startDate, endDate,
         <article className="ar-panel category-structure-panel">
           <div className="category-section-heading">
             <div>
-              <h2>品类结构与毛利排行</h2>
+              <h2>{costHidden ? "品类结构与销售排行" : "品类结构与毛利排行"}</h2>
               <p>合并占比与净额排行（合计贡献率 {formatRate(data.structure.contributionRateTotal)}），点击品类行可打开下钻抽屉</p>
             </div>
           </div>
@@ -840,7 +861,19 @@ export default function SalesCategoryView({ identity, range, startDate, endDate,
           </div>
           <div className="category-structure-list">
             {data.structure.items.map((item, index) => (
-              <div key={item.category} className="category-merged-row" onClick={() => setDetailCategory(item.category)}>
+              <div
+                key={item.category}
+                className="category-merged-row"
+                role="button"
+                tabIndex={0}
+                onClick={() => setDetailCategory(item.category)}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" || event.key === " ") {
+                    event.preventDefault();
+                    setDetailCategory(item.category);
+                  }
+                }}
+              >
                 <span className={`table-rank ${index < 3 ? `top-${index + 1}` : ""}`}>{item.rank}</span>
                 <div>
                   <strong>{item.category}</strong>

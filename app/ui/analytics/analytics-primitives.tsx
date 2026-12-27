@@ -1,7 +1,19 @@
 "use client";
 
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
+import Dialog from "../dialog";
 import "./analytics-redesign.css";
+
+export function formatAxisMoneyCents(cents: number, referenceMaxAbsCents?: number): string {
+  const ref = Math.max(Math.abs(cents), Math.abs(referenceMaxAbsCents ?? 0));
+  if (ref >= 10_000_000) {
+    return `${(cents / 1_000_000).toFixed(0)}万`;
+  }
+  if (ref >= 1_000_000) {
+    return `${(cents / 1_000_000).toFixed(1)}万`;
+  }
+  return `${Math.round(cents / 100)}元`;
+}
 
 export function BulletGoalBar({
   label,
@@ -59,7 +71,7 @@ export function BulletGoalBar({
         )}
         {pacePct !== null && (
           <div
-            className="ar-bullet-pace-pin"
+            className={`ar-bullet-pace-pin${pacePct > 80 ? " ar-bullet-pace-pin-right" : pacePct < 18 ? " ar-bullet-pace-pin-left" : ""}`}
             style={{ left: `${pacePct.toFixed(1)}%` }}
             data-pace={paceLabel ?? `时间 ${pacePct.toFixed(1)}%`}
             title={paceLabel ?? `时间进度 ${pacePct.toFixed(1)}%`}
@@ -68,7 +80,7 @@ export function BulletGoalBar({
       </div>
       <div className="ar-bullet-foot">
         {deficitHint ? (
-          <span className={hasDeficit ? "ar-pace-warn" : "ar-pace-ok"}>{deficitHint}</span>
+          <span className={hasDeficit || tone === "danger" ? "ar-pace-warn" : "ar-pace-ok"}>{deficitHint}</span>
         ) : (
           <span />
         )}
@@ -156,7 +168,6 @@ export function BcgQuadrantChart({
   items,
   yBenchmark,
   yBenchmarkLabel,
-  xAxisUnitLabel = "万元",
   ariaLabel = "渠道规模与大毛利率四象限图",
 }: {
   items: QuadrantDatum[];
@@ -165,13 +176,13 @@ export function BcgQuadrantChart({
   xAxisUnitLabel?: string;
   ariaLabel?: string;
 }) {
-  const [hovered, setHovered] = useState<QuadrantDatum | null>(null);
+  const [hoveredKey, setHoveredKey] = useState<string | null>(null);
   const width = 640;
-  const height = 264;
+  const height = 274;
   const padL = 50;
   const padR = 24;
   const padT = 22;
-  const padB = 34;
+  const padB = 38;
   const pw = width - padL - padR;
   const ph = height - padT - padB;
 
@@ -196,7 +207,7 @@ export function BcgQuadrantChart({
 
   const mapX = (val: number) => padL + (Math.max(0, val) / maxX) * pw;
   const mapY = (val: number) => padT + ((maxY - val) / ySpan) * ph;
-  const midX = Math.max(padL + 40, Math.min(padL + pw - 40, mapX(xBenchmark)));
+  const midX = Math.max(padL + 12, Math.min(padL + pw - 12, mapX(xBenchmark)));
   const midY = Math.max(padT + 26, Math.min(padT + ph - 26, mapY(yBenchmark)));
   const maxSize = Math.max(0.05, ...items.map((item) => Math.max(0, item.sizeValue)));
 
@@ -206,17 +217,27 @@ export function BcgQuadrantChart({
   const visibleItems = items.slice(0, 14).map((item, idx) => {
     const cx = Math.max(padL + 10, Math.min(padL + pw - 10, mapX(item.xValue)));
     const cy = Math.max(padT + 12, Math.min(padT + ph - 12, mapY(item.yValue)));
-    const r = 7 + Math.min(11, (Math.max(0, item.sizeValue) / maxSize) * 10);
+    // Area-proportional radius so bubble area maps faithfully to refund rate.
+    const r = 6.5 + Math.sqrt(Math.max(0, item.sizeValue) / maxSize) * 10.5;
     const color = item.status === "warn" ? "#c43a49" : item.status === "core" ? "#396149" : "#2d8a7e";
     const shortName = item.label.length > 8 ? `${item.label.slice(0, 7)}…` : item.label;
     return { item, idx, cx, cy, r, color, shortName };
   });
 
-  // Greedy 2D bounding-box label placement (above -> below -> right) to avoid overlapping left-cluster labels.
-  const placedBoxes: Array<{ x1: number; y1: number; x2: number; y2: number }> = [];
+  const hovered = hoveredKey ? (visibleItems.find((n) => n.item.key === hoveredKey)?.item ?? null) : null;
+
+  // Pre-seed all bubble circles + quadrant labels + benchmark label as obstacles so static labels have ZERO overlaps.
+  const placedBoxes: Array<{ x1: number; y1: number; x2: number; y2: number }> = [
+    ...visibleItems.map((n) => ({ x1: n.cx - n.r - 3, y1: n.cy - n.r - 3, x2: n.cx + n.r + 3, y2: n.cy + n.r + 3 })),
+    { x1: padL + pw - 135, y1: padT, x2: padL + pw, y2: padT + 20 },
+    { x1: padL + pw - 120, y1: padT + ph - 20, x2: padL + pw, y2: padT + ph },
+    { x1: padL, y1: padT, x2: padL + 84, y2: padT + 20 },
+    { x1: padL, y1: padT + ph - 20, x2: padL + 102, y2: padT + ph },
+    { x1: padL + pw - 105, y1: midY - 18, x2: padL + pw, y2: midY + 2 },
+  ];
   const labelPlacements = new Map<string, { x: number; y: number; anchor: "middle" | "start" }>();
   for (const node of visibleItems) {
-    const labelW = Math.min(96, Math.max(36, node.shortName.length * 10.5));
+    const labelW = Math.min(96, Math.max(40, node.shortName.length * 10.5));
     const labelH = 13;
     const candidates: Array<{ x: number; y: number; anchor: "middle" | "start"; x1: number; y1: number; x2: number; y2: number }> = [
       {
@@ -238,18 +259,18 @@ export function BcgQuadrantChart({
         y2: node.cy + node.r + 15,
       },
       {
-        x: node.cx + node.r + 5,
+        x: node.cx + node.r + 6,
         y: node.cy + 3.5,
         anchor: "start",
-        x1: node.cx + node.r + 4,
+        x1: node.cx + node.r + 5,
         y1: node.cy - 7,
-        x2: node.cx + node.r + 5 + labelW,
+        x2: node.cx + node.r + 6 + labelW,
         y2: node.cy + 6,
       },
     ];
     for (const c of candidates) {
-      if (c.y1 < padT + 14 || c.y2 > padT + ph - 14 || c.x2 > padL + pw - 2) continue;
-      const collides = placedBoxes.some((b) => !(c.x2 + 3 < b.x1 || c.x1 - 3 > b.x2 || c.y2 + 2 < b.y1 || c.y1 - 2 > b.y2));
+      if (c.y1 < padT + 4 || c.y2 > padT + ph - 4 || c.x2 > padL + pw - 2) continue;
+      const collides = placedBoxes.some((b) => !(c.x2 + 2 < b.x1 || c.x1 - 2 > b.x2 || c.y2 + 2 < b.y1 || c.y1 - 2 > b.y2));
       if (!collides) {
         placedBoxes.push({ x1: c.x1, y1: c.y1, x2: c.x2, y2: c.y2 });
         labelPlacements.set(node.item.key, { x: c.x, y: c.y, anchor: c.anchor });
@@ -259,7 +280,7 @@ export function BcgQuadrantChart({
   }
 
   return (
-    <div className="ar-chart-stage" onPointerLeave={() => setHovered(null)}>
+    <div className="ar-chart-stage" onPointerLeave={() => setHoveredKey(null)}>
       <svg className="ar-chart-svg" viewBox={`0 0 ${width} ${height}`} role="img" aria-label={ariaLabel}>
         <rect x={midX} y={padT} width={padL + pw - midX} height={midY - padT} fill="#eaf5ee" fillOpacity="0.65" />
         <rect x={midX} y={midY} width={padL + pw - midX} height={padT + ph - midY} fill="#fff4e6" fillOpacity="0.68" />
@@ -281,8 +302,11 @@ export function BcgQuadrantChart({
         <text x={padL + 8} y={padT + ph - 8} fill="#c43a49" fontSize="10.5">
           尾部低毛利关注区
         </text>
-        <text x={padL + 6} y={Math.max(padT + 26, midY - 5)} fill="#396149" fontSize="10" fontWeight="700">
+        <text x={padL + pw - 6} y={Math.max(padT + 26, midY - 5)} textAnchor="end" fill="#396149" stroke="#ffffff" strokeWidth="3" paintOrder="stroke" fontSize="10" fontWeight="700">
           {yBenchmarkLabel}
+        </text>
+        <text x={Math.min(padL + pw - 42, Math.max(padL + 42, midX))} y={padT - 6} textAnchor="middle" fill="#607569" fontSize="9.5">
+          中位数 {formatAxisMoneyCents(xBenchmark, maxX)}
         </text>
 
         {yTicks.map((yv, idx) => (
@@ -292,27 +316,38 @@ export function BcgQuadrantChart({
         ))}
         {xTicks.map((xv, idx) => (
           <text key={`x-${idx}`} x={mapX(xv)} y={height - 8} textAnchor="middle" fill="#6e7e74" fontSize="10">
-            {(xv / 1_000_000).toFixed(0)}
-            {xAxisUnitLabel}
+            {formatAxisMoneyCents(xv, maxX)}
           </text>
         ))}
 
         {[...visibleItems].sort((a, b) => b.r - a.r).map((node) => {
           const placed = labelPlacements.get(node.item.key);
-          const isHovered = hovered?.key === node.item.key;
+          const isHovered = hoveredKey === node.item.key;
           return (
             <g
               key={node.item.key}
               className="ar-chart-hit"
-              onPointerEnter={() => setHovered(node.item)}
+              tabIndex={0}
+              role={node.item.onClick ? "button" : undefined}
+              aria-label={`${node.item.label}：销售净额 ${node.item.xFormatted}，大毛利率 ${node.item.yFormatted}，退货率 ${node.item.sizeFormatted}`}
+              onPointerEnter={() => setHoveredKey(node.item.key)}
+              onFocus={() => setHoveredKey(node.item.key)}
+              onBlur={() => setHoveredKey((cur) => (cur === node.item.key ? null : cur))}
               onClick={node.item.onClick}
+              onKeyDown={(e) => {
+                if (node.item.onClick && (e.key === "Enter" || e.key === " ")) {
+                  e.preventDefault();
+                  node.item.onClick();
+                }
+              }}
             >
+              <title>{`${node.item.label} · 净销 ${node.item.xFormatted} · 毛利 ${node.item.yFormatted} · 退货 ${node.item.sizeFormatted}`}</title>
               <circle
                 cx={node.cx}
                 cy={node.cy}
                 r={isHovered ? node.r + 2 : node.r}
                 fill={node.color}
-                fillOpacity={hovered && !isHovered ? "0.45" : "0.8"}
+                fillOpacity={hoveredKey && !isHovered ? "0.45" : "0.8"}
                 stroke="#ffffff"
                 strokeWidth="1.8"
               />
@@ -391,13 +426,13 @@ export function ProportionalWaterfallChart({
   formatAmount: (cents: number) => string;
   ariaLabel?: string;
 }) {
-  const [hovered, setHovered] = useState<{ step: WaterfallStep; displayVal: number } | null>(null);
+  const [hoveredKey, setHoveredKey] = useState<string | null>(null);
   const width = 760;
-  const height = 228;
-  const padL = 52;
+  const height = 244;
+  const padL = 54;
   const padR = 16;
   const padT = 26;
-  const padB = 42;
+  const padB = 50;
   const pw = width - padL - padR;
   const ph = height - padT - padB;
 
@@ -413,12 +448,17 @@ export function ProportionalWaterfallChart({
     return acc;
   }, []);
 
-  const minV = Math.min(0, ...computed.flatMap((c) => [c.y0, c.y1]));
-  const maxV = Math.max(1, ...computed.flatMap((c) => [c.y0, c.y1])) * 1.14;
+  const rawMin = Math.min(0, ...computed.flatMap((c) => [c.y0, c.y1]));
+  const rawMax = Math.max(0, ...computed.flatMap((c) => [c.y0, c.y1]));
+  const minV = rawMin < 0 ? rawMin * 1.18 : 0;
+  const maxV = Math.max(1, rawMax) * 1.14;
+  const maxAbs = Math.max(Math.abs(minV), Math.abs(maxV));
   const span = Math.max(1, maxV - minV);
   const toY = (v: number) => padT + ((maxV - v) / span) * ph;
+  const zeroY = toY(0);
   const slot = pw / computed.length;
-  const bw = Math.min(58, slot * 0.6);
+  const bw = Math.min(54, slot * 0.58);
+  const hovered = hoveredKey ? (computed.find((c) => c.step.key === hoveredKey) ?? null) : null;
 
   const toneColor = (tone: WaterfallStep["tone"]) => {
     switch (tone) {
@@ -436,7 +476,7 @@ export function ProportionalWaterfallChart({
   };
 
   return (
-    <div className="ar-chart-stage" onPointerLeave={() => setHovered(null)}>
+    <div className="ar-chart-stage" onPointerLeave={() => setHoveredKey(null)}>
       <svg className="ar-chart-svg" viewBox={`0 0 ${width} ${height}`} role="img" aria-label={ariaLabel}>
         {[0, 1, 2, 3].map((idx) => {
           const val = maxV - (span * idx) / 3;
@@ -445,11 +485,13 @@ export function ProportionalWaterfallChart({
             <g key={idx}>
               <line x1={padL} y1={y} x2={width - padR} y2={y} stroke="#e4eae6" strokeDasharray="3 3" />
               <text x={padL - 6} y={y + 3.5} textAnchor="end" fill="#6e7e74" fontSize="10">
-                {(val / 1_000_000).toFixed(0)}万
+                {formatAxisMoneyCents(val, maxAbs)}
               </text>
             </g>
           );
         })}
+
+        {minV < 0 && <line x1={padL} y1={zeroY} x2={width - padR} y2={zeroY} stroke="#8aa394" strokeWidth="1.2" />}
 
         {computed.map((item, idx) => {
           const cx = padL + slot * idx + slot / 2;
@@ -460,22 +502,29 @@ export function ProportionalWaterfallChart({
           const prevRx = padL + slot * (idx - 1) + slot / 2 + bw / 2;
           const prevEndY = prev ? toY(prev.y1) : null;
           const fill = toneColor(item.step.tone);
-          const shortVal = `${item.step.kind === "delta" && item.displayVal > 0 ? "+" : ""}${(item.displayVal / 1_000_000).toFixed(1)}万`;
+          const formatted = formatAxisMoneyCents(item.displayVal, maxAbs);
+          const shortVal = `${item.step.kind === "delta" && item.displayVal > 0 ? "+" : ""}${formatted}`;
+          const placeBelow = item.step.kind !== "delta" && item.displayVal < 0;
+          const labelY = placeBelow ? Math.min(height - 34, botY + 12) : Math.max(13, topY - 5);
 
           return (
-            <g key={item.step.key} className="ar-chart-hit" onPointerEnter={() => setHovered({ step: item.step, displayVal: item.displayVal })}>
+            <g
+              key={item.step.key}
+              className="ar-chart-hit"
+              onPointerEnter={() => setHoveredKey(item.step.key)}
+            >
               {prevEndY !== null && (
                 <line x1={prevRx} y1={prevEndY} x2={cx - bw / 2} y2={prevEndY} stroke="#a6b9ad" strokeDasharray="2 2" />
               )}
               <rect x={cx - bw / 2} y={topY} width={bw} height={barH} rx="4" fill={fill} fillOpacity="0.9" />
-              <text x={cx} y={Math.max(13, topY - 5)} textAnchor="middle" fill="#1e2d24" fontSize="10.3" fontWeight="700">
+              <text x={cx} y={labelY} textAnchor="middle" fill="#1e2d24" fontSize="10" fontWeight="700">
                 {shortVal}
               </text>
-              <text x={cx} y={height - 20} textAnchor="middle" fill="#2a3b31" fontSize="10.5" fontWeight="600">
+              <text x={cx} y={height - 20} textAnchor="middle" fill="#2a3b31" fontSize="10.2" fontWeight="600">
                 {item.step.label}
               </text>
               {item.step.subLabel && (
-                <text x={cx} y={height - 7} textAnchor="middle" fill="#6e7e74" fontSize="9.6">
+                <text x={cx} y={height - 7} textAnchor="middle" fill="#6e7e74" fontSize="9.3">
                   {item.step.subLabel}
                 </text>
               )}
@@ -572,38 +621,27 @@ export function AnalyticsSlideDrawer({
   footer?: ReactNode;
   children: ReactNode;
 }) {
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") onClose();
-    };
-    document.addEventListener("keydown", onKeyDown);
-    return () => document.removeEventListener("keydown", onKeyDown);
-  }, [open, onClose]);
-
-  if (!open) return null;
+  const drawerId = useId();
   return (
-    <div
-      className="ar-drawer-backdrop"
-      role="presentation"
-      onClick={(event) => {
-        if (event.target === event.currentTarget) onClose();
-      }}
+    <Dialog
+      open={open}
+      onClose={onClose}
+      dialogId={drawerId}
+      ariaLabel={title}
+      className={`ar-drawer${narrow ? " ar-drawer-narrow" : ""}`}
     >
-      <aside className={`ar-drawer${narrow ? " ar-drawer-narrow" : ""}`} role="dialog" aria-modal="true" aria-label={title}>
-        <header className="ar-drawer-head">
-          <div>
-            <h3>{title}</h3>
-            {subtitle && <p>{subtitle}</p>}
-          </div>
-          <button type="button" className="ar-popover-close" aria-label="关闭抽屉" onClick={onClose}>
-            ×
-          </button>
-        </header>
-        <div className="ar-drawer-body">{children}</div>
-        {footer && <footer className="ar-drawer-foot">{footer}</footer>}
-      </aside>
-    </div>
+      <header className="ar-drawer-head">
+        <div>
+          <h3>{title}</h3>
+          {subtitle && <p>{subtitle}</p>}
+        </div>
+        <button type="button" className="ar-popover-close" aria-label="关闭抽屉" onClick={onClose}>
+          ×
+        </button>
+      </header>
+      <div className="ar-drawer-body">{children}</div>
+      {footer && <footer className="ar-drawer-foot">{footer}</footer>}
+    </Dialog>
   );
 }
 
@@ -611,19 +649,21 @@ export function MonthCoverageDots({
   year,
   availableMonths,
   missingMonths,
+  yearEnded = false,
 }: {
   year: string;
   availableMonths: string[];
   missingMonths: string[];
+  yearEnded?: boolean;
 }) {
   const availSet = new Set(availableMonths);
   const missSet = new Set(missingMonths);
   return (
-    <span className="ar-month-dots" aria-label={`${year}年财报月度覆盖`}>
+    <span className="ar-month-dots" aria-hidden="true">
       {Array.from({ length: 12 }, (_, i) => {
         const m = String(i + 1).padStart(2, "0");
         const key = `${year}-${m}`;
-        const status = availSet.has(key) ? "ok" : missSet.has(key) ? "miss" : "future";
+        const status = availSet.has(key) ? "ok" : missSet.has(key) || yearEnded ? "miss" : "future";
         const tip = status === "ok" ? `${i + 1}月财报已计入` : status === "miss" ? `${i + 1}月缺少财报` : `${i + 1}月尚未统计`;
         return (
           <i key={key} className={`ar-month-dot ar-month-dot-${status}`} title={tip}>

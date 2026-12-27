@@ -234,6 +234,16 @@
   white-space: nowrap;
 }
 
+.ar-bullet-pace-pin-right::after {
+  right: 0;
+  left: auto;
+}
+
+.ar-bullet-pace-pin-left::after {
+  left: 0;
+  right: auto;
+}
+
 .ar-bullet-foot {
   display: flex;
   flex-wrap: wrap;
@@ -487,7 +497,13 @@
   line-height: 1;
 }
 
-/* Right-hand Slide-Over Drawer */
+/* Right-hand Slide-Over Drawer (also supports native Dialog portal backdrop) */
+.modal-backdrop:has(> .ar-drawer) {
+  justify-content: flex-end;
+  align-items: stretch;
+  padding: 0;
+}
+
 .ar-drawer-backdrop {
   position: fixed;
   inset: 0;
@@ -566,15 +582,27 @@
 }
 
 .ar-month-dot {
-  width: 17px;
-  height: 17px;
-  border-radius: 4px;
+  width: 15px;
+  height: 15px;
+  border-radius: 3.5px;
   display: inline-grid;
   place-items: center;
-  font-size: 9.5px;
+  font-size: 9px;
   font-style: normal;
   font-weight: 700;
   font-variant-numeric: tabular-nums;
+}
+
+/* Prevent badge vertical wrapping & tighten annual progress table for 1440px zero-overflow */
+.finance-panel-heading .soft-tag {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.annual-target-progress-table th,
+.annual-target-progress-table td {
+  padding-left: 8px;
+  padding-right: 8px;
 }
 
 .ar-month-dot-ok {

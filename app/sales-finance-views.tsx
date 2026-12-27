@@ -5,7 +5,7 @@ import FinanceAnnualProgressView from "./finance-annual-progress-view";
 import { StableReadContent } from "./ui/stable-read-content";
 import { SearchableSelect } from "./ui/searchable-select";
 import { buildSmoothAreaPath, buildSmoothPath } from "./ui/charts/chart-utils";
-import { ProportionalWaterfallChart, type WaterfallStep } from "./ui/analytics/analytics-primitives";
+import { AnalyticsSlideDrawer, ProportionalWaterfallChart, type WaterfallStep } from "./ui/analytics/analytics-primitives";
 import { validFinanceAnalysis, validTargetList, validTargetOptions } from "@/lib/sales/view-response";
 import {
   decideFinanceDimensionReconciliation, financeAnalysisPayloadForRequest,
@@ -88,7 +88,7 @@ function FinanceTrendChart({ rows }: { rows: Array<{ month: string } & FinanceAc
       {salesPath && <path d={salesPath} pathLength={100} className="finance-line sales ui-chart-line-anim" />}
       {profitPath && <path d={profitPath} pathLength={100} className="finance-line profit ui-chart-line-anim" />}
       {salesPoints.map((point, index) => <g key={`sales-${rows[index].month}`}><circle cx={point.x} cy={point.y} r={hoveredIndex === index ? 6 : 4} className="finance-point sales ui-chart-point-anim" style={{ animationDelay: `${Math.min(340, index * 36)}ms` }}><title>{`${financeMonthLabel(rows[index].month)} 净销售额 ${formatCurrencyFromCents(point.value)}`}</title></circle><text x={point.x} y={Math.max(22, point.y - 11)} textAnchor="middle" className="finance-node-label sales">{formatFinanceWan(point.value)}</text></g>)}
-      {profitPoints.map((point, index) => <g key={`profit-${rows[index].month}`}><circle cx={point.x} cy={point.y} r={hoveredIndex === index ? 6 : 4} className="finance-point profit ui-chart-point-anim" style={{ animationDelay: `${120 + Math.min(340, index * 36)}ms` }}><title>{`${financeMonthLabel(rows[index].month)} 利润 ${formatCurrencyFromCents(point.value)}`}</title></circle><text x={point.x} y={Math.min(252, point.y + 18)} textAnchor="middle" className="finance-node-label profit">{formatFinanceWan(point.value)}</text></g>)}
+      {profitPoints.map((point, index) => <g key={`profit-${rows[index].month}`}><circle cx={point.x} cy={point.y} r={hoveredIndex === index ? 6 : 4} className="finance-point profit ui-chart-point-anim" style={{ animationDelay: `${120 + Math.min(340, index * 36)}ms` }}><title>{`${financeMonthLabel(rows[index].month)} 利润 ${formatCurrencyFromCents(point.value)}`}</title></circle><text x={point.x} y={Math.min(256, point.y + 21)} textAnchor="middle" className="finance-node-label profit">{formatFinanceWan(point.value)}</text></g>)}
       {rows.map((row, index) => {
         const x = salesPoints[index].x;
         return <g key={row.month}>
@@ -246,8 +246,9 @@ export function FinanceAnalysisView({
   const [selectedMonths, setSelectedMonths] = useState<string[] | null>(globalMonths);
   const [allowInitialMonthFallback, setAllowInitialMonthFallback] = useState(true);
   const [bridgeMode, setBridgeMode] = useState<"formula" | "waterfall">("formula");
-  const [expenseQuickFilter, setExpenseQuickFilter] = useState<"all" | "abnormal" | "selling" | "other">("all");
+  const [expenseQuickFilter, setExpenseQuickFilter] = useState<"all" | "abnormal" | "promotion" | "non_promotion">("all");
   const [flashedExpense, setFlashedExpense] = useState<string | null>(null);
+  const flashTimersRef = useRef<number[]>([]);
   const [expenseSearch, setExpenseSearch] = useState("");
   const [expenseSort, setExpenseSort] = useState<{ column: FinanceExpenseSortKey; direction: "asc" | "desc" }>({ column: "current", direction: "desc" });
   const [dataResult, setDataResult] = useState<{ requestSignature: string; payload: FinanceAnalysisResponse } | null>(null);
@@ -415,16 +416,27 @@ export function FinanceAnalysisView({
   const activeMonthSelection = allowInitialMonthFallback && data?.selection?.fallbackApplied
     ? data.selectedMonths ?? selectedMonths
     : selectedMonths;
+  const clearFlashTimers = useCallback(() => {
+    flashTimersRef.current.forEach((id) => window.clearTimeout(id));
+    flashTimersRef.current = [];
+  }, []);
+  useEffect(() => () => clearFlashTimers(), [clearFlashTimers]);
+  useEffect(() => {
+    clearFlashTimers();
+    setFlashedExpense(null);
+  }, [clearFlashTimers, requestSignature]);
+
   const normalizedExpenseSearch = expenseSearch.trim().toLocaleLowerCase("zh-CN");
   const allExpenses = data?.expenses ?? [];
   const abnormalExpenseCount = allExpenses.filter((item) => item.abnormal).length;
-  const sellingExpenseCount = allExpenses.filter((item) => item.name.startsWith("销售费用_")).length;
-  const otherExpenseCount = allExpenses.length - sellingExpenseCount;
+  const isPromotionExpense = (name: string) => name.startsWith("销售费用_推广费用_");
+  const promotionExpenseCount = allExpenses.filter((item) => isPromotionExpense(item.name)).length;
+  const nonPromotionExpenseCount = allExpenses.length - promotionExpenseCount;
   const maxExpenseFeeBps = Math.max(100, ...allExpenses.map((item) => Math.max(0, item.feeRateBps ?? 0)));
   const expenseRows = allExpenses.filter((item) => {
     if (expenseQuickFilter === "abnormal" && !item.abnormal) return false;
-    if (expenseQuickFilter === "selling" && !item.name.startsWith("销售费用_")) return false;
-    if (expenseQuickFilter === "other" && item.name.startsWith("销售费用_")) return false;
+    if (expenseQuickFilter === "promotion" && !isPromotionExpense(item.name)) return false;
+    if (expenseQuickFilter === "non_promotion" && isPromotionExpense(item.name)) return false;
     if (!normalizedExpenseSearch) return true;
     const displayName = item.name.replace(/^销售费用_/, "").replaceAll("_", " / ");
     return `${item.name} ${displayName}`.toLocaleLowerCase("zh-CN").includes(normalizedExpenseSearch);
@@ -441,37 +453,48 @@ export function FinanceAnalysisView({
     const result = Number(leftValue) - Number(rightValue);
     return expenseSort.direction === "asc" ? result : -result;
   });
-  const jumpToExpenseFilter = (filter: "all" | "abnormal" | "selling" | "other", targetName?: string) => {
+  const jumpToExpenseFilter = (filter: "all" | "abnormal" | "promotion" | "non_promotion", targetName?: string) => {
     setExpenseQuickFilter(filter);
+    clearFlashTimers();
     if (targetName) {
       setExpenseSearch("");
       setFlashedExpense(targetName);
-      window.setTimeout(() => {
+      const t1 = window.setTimeout(() => {
         document.getElementById(`fin-exp-${encodeURIComponent(targetName)}`)?.scrollIntoView({ behavior: "smooth", block: "center" });
       }, 60);
-      window.setTimeout(() => setFlashedExpense((cur) => cur === targetName ? null : cur), 2600);
+      const t2 = window.setTimeout(() => setFlashedExpense((cur) => cur === targetName ? null : cur), 2600);
+      flashTimersRef.current = [t1, t2];
     } else {
       document.getElementById("finance-expense-section")?.scrollIntoView({ behavior: "smooth", block: "start" });
     }
   };
-  const focusAnomalyInExpenses = (title: string, detail: string) => {
+  const matchAnomalyExpense = (title: string, detail: string) => {
     const combined = `${title} ${detail}`.toLocaleLowerCase("zh-CN");
-    const matched = allExpenses.find((exp) => {
-      const clean = exp.name.replace(/^销售费用_/, "").replaceAll("_", " ").toLocaleLowerCase("zh-CN");
-      return combined.includes(clean) || combined.includes(exp.name.toLocaleLowerCase("zh-CN"));
-    }) ?? allExpenses.find((exp) => exp.abnormal);
-    if (matched) jumpToExpenseFilter("all", matched.name);
-    else jumpToExpenseFilter("abnormal");
+    // Match longest normalized subject name first so multi-level Kingdee names (with `_`) match accurately.
+    const candidates = [...allExpenses].sort((a, b) => b.name.length - a.name.length);
+    return candidates.find((exp) => {
+      const rawLower = exp.name.toLocaleLowerCase("zh-CN");
+      const strippedUnderscore = exp.name.replace(/^销售费用_/, "").toLocaleLowerCase("zh-CN");
+      const strippedSlash = strippedUnderscore.replaceAll("_", " / ");
+      const strippedSpace = strippedUnderscore.replaceAll("_", " ");
+      return combined.includes(rawLower) || combined.includes(strippedUnderscore) || combined.includes(strippedSlash) || combined.includes(strippedSpace);
+    }) ?? null;
   };
   const bridgeScale = Math.max(1, current ? Math.abs(current.netSalesCents) : 1, current ? Math.abs(current.grossProfitCents) : 1);
   const bridgeBarPct = (cents: number) => `${Math.max(3, Math.min(100, Math.abs(cents) / bridgeScale * 100)).toFixed(1)}%`;
+  const bridgeGapBeforeGross = current ? current.grossProfitCents - (current.netSalesCents - current.netCostCents) : 0;
+  const bridgeGapBeforeSmall = current ? current.smallProfitCents - (current.grossProfitCents - current.sellingExpenseCents) : 0;
+  const bridgeGapBeforeProfit = current ? current.profitCents - (current.smallProfitCents - current.otherExpenseCents) : 0;
   const waterfallSteps: WaterfallStep[] = current ? [
     { key: "netSales", label: "净销售额", subLabel: "100.0%", valueCents: current.netSalesCents, kind: "total", tone: "brand" },
-    { key: "cogs", label: "商品成本", subLabel: current.netSalesCents ? `占 ${formatFinanceBps(Math.round((current.netSalesCents - current.grossProfitCents) / current.netSalesCents * 10_000))}` : undefined, valueCents: current.grossProfitCents - current.netSalesCents, kind: "delta", tone: "muted" },
+    { key: "cogs", label: "实际发货成本", subLabel: current.netSalesCents ? `占 ${formatFinanceBps(Math.round(current.netCostCents / current.netSalesCents * 10_000))}` : undefined, valueCents: -current.netCostCents, kind: "delta", tone: "muted" },
+    ...(Math.abs(bridgeGapBeforeGross) >= 100 ? [{ key: "otherIncome", label: "其他业务收支", subLabel: "大毛利调整", valueCents: bridgeGapBeforeGross, kind: "delta" as const, tone: bridgeGapBeforeGross >= 0 ? "teal" as const : "warn" as const }] : []),
     { key: "grossProfit", label: "大毛利", subLabel: `毛利率 ${formatFinanceBps(current.grossMarginBps)}`, valueCents: current.grossProfitCents, kind: "subtotal", tone: "teal" },
     { key: "selling", label: "销售费用", subLabel: current.netSalesCents ? `费率 ${formatFinanceBps(Math.round(current.sellingExpenseCents / current.netSalesCents * 10_000))}` : undefined, valueCents: -current.sellingExpenseCents, kind: "delta", tone: "warn" },
+    ...(Math.abs(bridgeGapBeforeSmall) >= 100 ? [{ key: "smallGap", label: "小毛利调整", subLabel: "口径差额", valueCents: bridgeGapBeforeSmall, kind: "delta" as const, tone: bridgeGapBeforeSmall >= 0 ? "teal" as const : "warn" as const }] : []),
     { key: "smallProfit", label: "小毛利", subLabel: `小毛利率 ${formatFinanceBps(current.smallMarginBps)}`, valueCents: current.smallProfitCents, kind: "subtotal", tone: "teal" },
     { key: "other", label: "其他费用", subLabel: "管理/财务/税费", valueCents: -current.otherExpenseCents, kind: "delta", tone: "danger" },
+    ...(Math.abs(bridgeGapBeforeProfit) >= 100 ? [{ key: "nonOperating", label: "营业外收支", subLabel: "利润前调整", valueCents: bridgeGapBeforeProfit, kind: "delta" as const, tone: bridgeGapBeforeProfit >= 0 ? "teal" as const : "danger" as const }] : []),
     { key: "profit", label: "利润", subLabel: `利润率 ${formatFinanceBps(current.profitMarginBps)}`, valueCents: current.profitCents, kind: "subtotal", tone: current.profitCents < 0 ? "danger" : "brand" },
   ] : [];
   const updateExpenseSort = (column: FinanceExpenseSortKey) => setExpenseSort((currentSort) => ({
@@ -523,14 +546,15 @@ export function FinanceAnalysisView({
       <div className="ar-panel-head">
         <div>
           <h3>利润结构桥（大毛利 → 小毛利 → 利润）</h3>
-          <p>{bridgeMode === "formula" ? "保留 5 步损益勾稽公式并内置等比比例条；点击销售费用/其他费用可直达下方金蝶科目明细" : "7 柱阶梯瀑布图直观还原从净销售额到最终利润的逐级扣减结构"}</p>
+          <p>{bridgeMode === "formula" ? "保留 5 步损益勾稽公式并内置等比比例条；点击销售费用可直达下方金蝶销售费用明细" : "损益阶梯瀑布图按财报实际发货成本、费用及收支调整项逐级还原最终利润"}</p>
         </div>
         <div className="ar-pills" role="group" aria-label="利润结构展示视图">
           <button type="button" className={bridgeMode === "formula" ? "active" : ""} aria-pressed={bridgeMode === "formula"} onClick={() => setBridgeMode("formula")}>5步公式桥</button>
-          <button type="button" className={bridgeMode === "waterfall" ? "active" : ""} aria-pressed={bridgeMode === "waterfall"} onClick={() => setBridgeMode("waterfall")}>7柱阶梯瀑布图</button>
+          <button type="button" className={bridgeMode === "waterfall" ? "active" : ""} aria-pressed={bridgeMode === "waterfall"} onClick={() => setBridgeMode("waterfall")}>损益阶梯瀑布图</button>
         </div>
       </div>
       {bridgeMode === "formula" ? (
+        <>
         <div className="ar-fin-bridge">
           <div className="ar-fin-bridge-step">
             <span>大毛利</span>
@@ -539,8 +563,8 @@ export function FinanceAnalysisView({
             <div className="ar-inline-bar" style={{ maxWidth: "100%" }}><i style={{ width: bridgeBarPct(current.grossProfitCents) }} /></div>
           </div>
           <i className="ar-fin-bridge-op">−</i>
-          <div className="ar-fin-bridge-step interactive" role="button" tabIndex={0} onClick={() => jumpToExpenseFilter("selling")} onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); jumpToExpenseFilter("selling"); } }}>
-            <span>销售费用（点此筛查）</span>
+          <div className="ar-fin-bridge-step interactive" role="button" tabIndex={0} onClick={() => jumpToExpenseFilter("all")} onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); jumpToExpenseFilter("all"); } }}>
+            <span>销售费用（点查金蝶明细）</span>
             <strong>{formatCurrencyFromCents(current.sellingExpenseCents)}</strong>
             <small>占净销售 {current.netSalesCents ? formatFinanceBps(Math.round(current.sellingExpenseCents / current.netSalesCents * 10_000)) : "—"}</small>
             <div className="ar-inline-bar" style={{ maxWidth: "100%" }}><i style={{ width: bridgeBarPct(current.sellingExpenseCents), background: "var(--color-warning)" }} /></div>
@@ -553,10 +577,10 @@ export function FinanceAnalysisView({
             <div className="ar-inline-bar" style={{ maxWidth: "100%" }}><i style={{ width: bridgeBarPct(current.smallProfitCents), background: "var(--chart-2)" }} /></div>
           </div>
           <i className="ar-fin-bridge-op">−</i>
-          <div className="ar-fin-bridge-step interactive" role="button" tabIndex={0} onClick={() => jumpToExpenseFilter("other")} onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); jumpToExpenseFilter("other"); } }}>
-            <span>其他费用（点此筛查）</span>
+          <div className="ar-fin-bridge-step">
+            <span>其他费用</span>
             <strong>{formatCurrencyFromCents(current.otherExpenseCents)}</strong>
-            <small>管理、财务及税费</small>
+            <small>管理、财务及税费（汇总口径）</small>
             <div className="ar-inline-bar" style={{ maxWidth: "100%" }}><i style={{ width: bridgeBarPct(current.otherExpenseCents), background: "var(--color-danger)" }} /></div>
           </div>
           <i className="ar-fin-bridge-op">=</i>
@@ -567,24 +591,41 @@ export function FinanceAnalysisView({
             <div className="ar-inline-bar" style={{ maxWidth: "100%" }}><i style={{ width: bridgeBarPct(current.profitCents), background: current.profitCents < 0 ? "var(--color-danger)" : "var(--color-success)" }} /></div>
           </div>
         </div>
+        {Math.abs(bridgeGapBeforeProfit) >= 100 && (
+          <p className="ar-ctx-meta" style={{ margin: "8px 0 0" }}>注：财报利润还包含营业外及其他收支调整 {formatCurrencyFromCents(bridgeGapBeforeProfit)}，切至「损益阶梯瀑布图」可查看完整勾稽。</p>
+        )}
+        </>
       ) : (
-        <ProportionalWaterfallChart steps={waterfallSteps} formatAmount={formatCurrencyFromCents} ariaLabel="损益7柱阶梯瀑布图" />
+        <ProportionalWaterfallChart steps={waterfallSteps} formatAmount={formatCurrencyFromCents} ariaLabel="损益阶梯瀑布图" />
       )}
     </section>
     <section className="finance-overview-grid">
       <article className="panel finance-trend-panel"><div className="finance-panel-heading"><div><span className="eyebrow">MONTHLY TREND</span><h2>销售与利润趋势</h2><p>每个节点直接展示净销售额与利润，数值单位为万元。</p></div><span className="soft-tag">{data.timeline.length} 个月</span></div><FinanceTrendChart rows={data.timeline} /><div className="ar-ytd-ribbon"><div><span>本年累计净销售</span><strong>{formatCurrencyFromCents(data.yearToDate.netSalesCents)}</strong></div><div><span>本年累计利润</span><strong>{formatCurrencyFromCents(data.yearToDate.profitCents)}</strong></div><div><span>累计小毛利率</span><strong>{formatFinanceBps(data.yearToDate.smallMarginBps)}</strong></div></div></article>
-      <article className="panel finance-anomaly-panel"><div className="finance-panel-heading"><div><span className="eyebrow">EXCEPTION WATCH</span><h2>{selectedPeriodName}异常雷达</h2><p>按利润、目标差距及费用环比阈值自动识别；点击可定位至下方金蝶科目。</p></div><span className="soft-tag">{data.anomalies.length} 项</span></div><div className="finance-anomaly-list">{data.anomalies.map((item, index) => <div className={`finance-anomaly ${item.level}`} key={`${item.title}-${index}`} role="button" tabIndex={0} style={{ cursor: "pointer" }} onClick={() => focusAnomalyInExpenses(item.title, item.detail)} onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); focusAnomalyInExpenses(item.title, item.detail); } }}><i>{item.level === "critical" ? "!" : item.level === "warning" ? "△" : "i"}</i><span><strong>{item.title}</strong><small>{item.detail}</small></span></div>)}</div></article>
+      <article className="panel finance-anomaly-panel"><div className="finance-panel-heading"><div><span className="eyebrow">EXCEPTION WATCH</span><h2>{selectedPeriodName}异常雷达</h2><p>按利润、目标差距及费用环比阈值自动识别；费用类异常点击可定位至下方金蝶科目。</p></div><span className="soft-tag">{data.anomalies.length} 项</span></div><div className="finance-anomaly-list">{data.anomalies.map((item, index) => {
+        const matchedExpense = matchAnomalyExpense(item.title, item.detail);
+        return matchedExpense ? (
+          <div className={`finance-anomaly ${item.level}`} key={`${item.title}-${index}`} role="button" tabIndex={0} style={{ cursor: "pointer" }} onClick={() => jumpToExpenseFilter("all", matchedExpense.name)} onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); jumpToExpenseFilter("all", matchedExpense.name); } }}>
+            <i>{item.level === "critical" ? "!" : item.level === "warning" ? "△" : "i"}</i>
+            <span><strong>{item.title}</strong><small>{item.detail} · 点击定位科目 ›</small></span>
+          </div>
+        ) : (
+          <div className={`finance-anomaly ${item.level}`} key={`${item.title}-${index}`}>
+            <i>{item.level === "critical" ? "!" : item.level === "warning" ? "△" : "i"}</i>
+            <span><strong>{item.title}</strong><small>{item.detail}</small></span>
+          </div>
+        );
+      })}</div></article>
     </section>
     </>}
     </StableReadContent>
     <section id="finance-expense-section" className="panel finance-expense-panel">
-      <div className="finance-panel-heading"><div><span className="eyebrow">DYNAMIC EXPENSES</span><h2>费用同环比与异常点</h2><p>字段直接来自金蝶科目名称；同名科目已合并，新增科目会自动出现。</p></div><span className="soft-tag">{expenseSearch.trim() || expenseQuickFilter !== "all" ? `显示 ${expenseRows.length} / ${allExpenses.length} 项` : `共 ${expenseRows.length} 项`}</span></div>
+      <div className="finance-panel-heading"><div><span className="eyebrow">DYNAMIC EXPENSES</span><h2>金蝶销售费用同环比与异常点</h2><p>字段直接来自金蝶销售费用科目；同名科目已合并，推广费用按「销售费用_推广费用_」与顶部 KPI 同口径。</p></div><span className="soft-tag">{expenseSearch.trim() || expenseQuickFilter !== "all" ? `显示 ${expenseRows.length} / ${allExpenses.length} 项` : `共 ${expenseRows.length} 项`}</span></div>
       <div className="finance-expense-filter-bar" aria-label="费用明细筛选">
         <div className="ar-pills" role="group" aria-label="费用快速筛选">
           <button type="button" className={expenseQuickFilter === "all" ? "active" : ""} aria-pressed={expenseQuickFilter === "all"} onClick={() => setExpenseQuickFilter("all")}>全部 ({allExpenses.length})</button>
           <button type="button" className={expenseQuickFilter === "abnormal" ? "active" : ""} aria-pressed={expenseQuickFilter === "abnormal"} onClick={() => setExpenseQuickFilter("abnormal")}>波动异常 ({abnormalExpenseCount})</button>
-          <button type="button" className={expenseQuickFilter === "selling" ? "active" : ""} aria-pressed={expenseQuickFilter === "selling"} onClick={() => setExpenseQuickFilter("selling")}>销售费用 ({sellingExpenseCount})</button>
-          <button type="button" className={expenseQuickFilter === "other" ? "active" : ""} aria-pressed={expenseQuickFilter === "other"} onClick={() => setExpenseQuickFilter("other")}>其他费用 ({otherExpenseCount})</button>
+          <button type="button" className={expenseQuickFilter === "promotion" ? "active" : ""} aria-pressed={expenseQuickFilter === "promotion"} onClick={() => setExpenseQuickFilter("promotion")}>推广费用 ({promotionExpenseCount})</button>
+          <button type="button" className={expenseQuickFilter === "non_promotion" ? "active" : ""} aria-pressed={expenseQuickFilter === "non_promotion"} onClick={() => setExpenseQuickFilter("non_promotion")}>非推广科目 ({nonPromotionExpenseCount})</button>
         </div>
         <FinanceMultiFilterSelect label="月份" allLabel="全部月份" options={monthOptions} selected={activeMonthSelection} onChange={selectMonthsStrictly} />
         <button type="button" className="finance-filter-reset" onClick={resetMonthsStrictly}>重置月份</button>
@@ -611,7 +652,7 @@ export function FinanceAnalysisView({
             <td className={item.momRate === null ? "muted-text" : item.momRate > 0 ? "orange-text" : "green-text"}>{item.momRate === null ? "—" : `${item.momRate >= 0 ? "+" : ""}${(item.momRate * 100).toFixed(1)}%`}</td>
             <td>{item.yearAgo === null ? "—" : formatCurrencyFromCents(item.yearAgo)}</td>
             <td><strong className="finance-fee-rate">{item.yearAgoFeeRateBps === null ? "—" : formatFinanceBps(item.yearAgoFeeRateBps)}</strong></td>
-            <td>{item.yoyRate === null ? "—" : `${item.yoyRate >= 0 ? "+" : ""}${(item.yoyRate * 100).toFixed(1)}%`}</td>
+            <td className={item.yoyRate === null ? "muted-text" : item.yoyRate > 0 ? "orange-text" : "green-text"}>{item.yoyRate === null ? "—" : `${item.yoyRate >= 0 ? "+" : ""}${(item.yoyRate * 100).toFixed(1)}%`}</td>
             <td><span className={`status ${item.abnormal ? "status-warning" : "status-success"}`}><Dot tone={item.abnormal ? "orange" : "green"} />{item.abnormal ? "波动异常" : "正常"}</span></td>
           </tr>)}</tbody>
         </table>
@@ -874,6 +915,10 @@ export function FinanceTargetSettingsView({ canManageTargets }: { canManageTarge
         return;
       }
       setMessage({ tone: "success", text: "目标已删除。" });
+      if (form.id === item.id) {
+        setForm({ ...emptyFinanceTargetForm(), periodKey: targetYear });
+        setEditorOpen(false);
+      }
       setAnnualRefresh((value) => value + 1);
       if (items.length === 1 && targetPage > 1) setTargetPage((value) => value - 1);
       else await loadTargets();
@@ -960,14 +1005,13 @@ export function FinanceTargetSettingsView({ canManageTargets }: { canManageTarge
     return `≈ ${(num / 10_000).toFixed(2)} 万元`;
   };
 
-  useEffect(() => {
-    if (!editorOpen) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setEditorOpen(false);
-    };
-    document.addEventListener("keydown", onKeyDown);
-    return () => document.removeEventListener("keydown", onKeyDown);
-  }, [editorOpen]);
+  const shopSelectOptions = useMemo(() => {
+    const base = options.shops.map((item) => ({ value: item.key, label: `${item.platform} · ${item.name}` }));
+    if (form.shopKey && form.platform && form.shopName && !base.some((opt) => opt.value === form.shopKey)) {
+      return [{ value: form.shopKey, label: `${form.platform} · ${form.shopName}` }, ...base];
+    }
+    return base;
+  }, [options.shops, form.shopKey, form.platform, form.shopName]);
 
   return <div className="finance-target-page">
     <section className="ar-ctx-bar" aria-label="年度目标进度控制条">
@@ -985,46 +1029,42 @@ export function FinanceTargetSettingsView({ canManageTargets }: { canManageTarge
       <div className="ar-ctx-right">
         <a className="secondary-button" href="/api/finance/targets/import" download>下载导入模板</a>
         <button type="button" className="secondary-button" disabled={saving || importing || deletingTargetId !== null} onClick={() => void exportAnnualTargets()}>{exporting ? "导出中…" : "导出年度目标"}</button>
-        {canManageTargets && <><input ref={annualTargetFileRef} className="file-input-hidden" type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" onChange={(event) => { const file = event.currentTarget.files?.[0]; event.currentTarget.value = ""; if (file) void importAnnualTargets(file); }} /><button type="button" className="secondary-button" disabled={importing || saving || deletingTargetId !== null} onClick={() => annualTargetFileRef.current?.click()}>{importing ? "导入中…" : "导入年度目标"}</button><button type="button" className="primary-button" disabled={saving || importing || deletingTargetId !== null} onClick={() => { setForm({ ...emptyFinanceTargetForm(), periodKey: targetYear }); setEditorOpen(true); }}>+ 新增目标</button></>}
+        {canManageTargets && <><input ref={annualTargetFileRef} className="file-input-hidden" type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" onChange={(event) => { const file = event.currentTarget.files?.[0]; event.currentTarget.value = ""; if (file) void importAnnualTargets(file); }} /><button type="button" className="secondary-button" disabled={importing || saving || deletingTargetId !== null} onClick={() => annualTargetFileRef.current?.click()}>{importing ? "导入中…" : "导入年度目标"}</button><button type="button" className="primary-button" disabled={saving || importing || deletingTargetId !== null} onClick={() => { setMessage(null); setForm({ ...emptyFinanceTargetForm(), periodKey: targetYear }); setEditorOpen(true); }}>+ 新增目标</button></>}
       </div>
     </section>
-    {message && <div className={`inline-feedback ${message.tone}`}><strong>{message.tone === "success" ? "操作成功" : "操作失败"}</strong><span>{message.text}</span></div>}
+    {message && !editorOpen && <div className={`inline-feedback ${message.tone}`}><strong>{message.tone === "success" ? "操作成功" : "操作失败"}</strong><span>{message.text}</span></div>}
     {!canManageTargets && <div className="inline-feedback warning" role="status"><strong>当前为只读模式</strong><span>仅管理员可新增、编辑或删除经营目标；你仍可查看全部目标并使用分页。</span></div>}
     {canManageTargets && optionsLoading && <div className="inline-feedback" role="status"><strong>管理选项加载中</strong><span>目标列表已独立读取；正在后台加载店铺和品类选项…</span></div>}
     {canManageTargets && optionsError && <div className="inline-feedback error" role="alert"><strong>管理选项加载失败</strong><span>{optionsError}</span><button type="button" className="row-action" onClick={() => void loadOptions()}>重试加载</button></div>}
     {options.pagination?.shops.truncated && <div className="inline-feedback warning" role="status"><strong>店铺选项已设上限</strong><span>当前展示 {options.pagination.shops.returned} / {options.pagination.shops.total} 个平台店铺，请先在财报数据中核对目标店铺或缩小历史数据范围。</span></div>}
-    <FinanceAnnualProgressView key={targetYear} year={targetYear} refreshKey={annualRefresh} canManageTargets={canManageTargets} busy={saving || importing || deletingTargetId !== null} onEdit={(row) => { if (saving || importing || deletingTargetId !== null) return; if (row.target) editTarget(row.target); else { setForm({ ...emptyFinanceTargetForm(), periodKey: targetYear, shopKey: row.key, platform: row.platform, shopName: row.shopName }); setEditorOpen(true); } }} onDelete={(row) => { if (!row.target) return; void removeTarget(row.target); }} />
-    {editorOpen && <div className="ar-drawer-backdrop" role="presentation" onClick={(event) => { if (event.target === event.currentTarget) setEditorOpen(false); }}>
-      <aside className="ar-drawer ar-drawer-narrow" role="dialog" aria-modal="true" aria-label={form.id ? "编辑经营目标" : "新增经营目标"}>
-        <header className="ar-drawer-head">
-          <div>
-            <h3>{form.id ? "编辑目标" : "新增目标"}</h3>
-            <p>金额输入单位为「元」，右侧自动换算为万元以防填错量级；保存后自动刷新进度表。</p>
-          </div>
-          <button type="button" className="ar-popover-close" aria-label="关闭目标编辑抽屉" onClick={() => setEditorOpen(false)}>×</button>
-        </header>
-        <div className="ar-drawer-body">
-          {canManageTargets ? <section className="panel finance-target-form-panel">
-            <div id="annual-target-editor" className="finance-panel-heading"><div><span className="eyebrow">{form.id ? "EDIT TARGET" : "NEW TARGET"}</span><h2>{form.id ? "编辑目标" : "新增目标"}</h2><p>金额单位为元；同年份、同平台、同店铺只设置一组全年目标。</p></div>{form.id && <button type="button" className="secondary-button" onClick={() => setForm({ ...emptyFinanceTargetForm(), periodKey: targetYear })}>重置为新增</button>}</div>
-            <div className="finance-target-form-grid" style={{ gridTemplateColumns: "1fr" }}>
-              <label><span>目标年份</span><input type="text" value={form.periodKey} readOnly /></label>
-              <label><span>平台 · 店铺</span><SearchableSelect value={form.shopKey} onChange={(value) => { const selected = options.shops.find((item) => item.key === value); patchForm({ shopKey: value, platform: selected?.platform ?? "", shopName: selected?.name ?? "" }); }} ariaLabel="经营目标平台与店铺" searchPlaceholder="搜索平台或店铺" options={options.shops.map((item) => ({ value: item.key, label: `${item.platform} · ${item.name}` }))} /></label>
-              <label><span>店长 / 负责人</span><input value={form.manager} onChange={(event) => patchForm({ manager: event.target.value })} placeholder="输入姓名" /></label>
-              <label><span>全年销售目标（元） {formatYuanToWanHint(form.salesTarget) && <b className="ar-wan-hint">{formatYuanToWanHint(form.salesTarget)}</b>}</span><input type="number" min="0" step="0.01" value={form.salesTarget} onChange={(event) => patchForm({ salesTarget: event.target.value })} /></label>
-              <label><span>全年利润目标（元） {formatYuanToWanHint(form.profitTarget) && <b className="ar-wan-hint">{formatYuanToWanHint(form.profitTarget)}</b>}</span><input type="number" min="0" step="0.01" value={form.profitTarget} onChange={(event) => patchForm({ profitTarget: event.target.value })} /></label>
-              <label><span>大毛利率目标（%）</span><input type="number" min="0" max="100" step="0.01" value={form.grossMargin} onChange={(event) => patchForm({ grossMargin: event.target.value })} /></label>
-              <label><span>推广费目标（%）</span><input type="number" min="0" max="100" step="0.01" value={form.promotionFeeRatio} onChange={(event) => patchForm({ promotionFeeRatio: event.target.value })} /></label>
-            </div>
-            <datalist id="finance-category-options">{options.categories.map((item) => <option key={item} value={item} />)}</datalist><datalist id="finance-project-options">{options.projects.map((item) => <option key={item} value={item} />)}</datalist>
-            <div className="finance-target-actions"><span>全年目标按整店统计，实际完成额自动读取财报</span><div style={{ display: "flex", gap: 8 }}><button type="button" className="secondary-button" onClick={() => setEditorOpen(false)}>取消</button><button type="button" className="primary-button" disabled={saving || importing || (form.periodType !== "project" && !form.shopKey)} onClick={() => void saveTarget()}>{saving ? "保存中…" : form.id ? "保存修改" : "保存目标"}</button></div></div>
-          </section> : null}
+    <FinanceAnnualProgressView key={targetYear} year={targetYear} refreshKey={annualRefresh} canManageTargets={canManageTargets} busy={saving || importing || deletingTargetId !== null} onEdit={(row) => { if (saving || importing || deletingTargetId !== null) return; setMessage(null); if (row.target) editTarget(row.target); else { setForm({ ...emptyFinanceTargetForm(), periodKey: targetYear, shopKey: row.key, platform: row.platform, shopName: row.shopName }); setEditorOpen(true); } }} onDelete={(row) => { if (!row.target) return; void removeTarget(row.target); }} />
+    <AnalyticsSlideDrawer
+      open={editorOpen}
+      narrow
+      title={form.id ? "编辑目标" : "新增目标"}
+      subtitle="金额输入单位为「元」，右侧自动换算为万元以防填错量级；保存后自动刷新进度表。"
+      onClose={() => { if (!saving) setEditorOpen(false); }}
+    >
+      {message && <div className={`inline-feedback ${message.tone}`} role={message.tone === "error" ? "alert" : "status"} style={{ marginBottom: 12 }}><strong>{message.tone === "success" ? "操作成功" : "保存失败"}</strong><span>{message.text}</span></div>}
+      {canManageTargets ? <section className="panel finance-target-form-panel">
+        <div id="annual-target-editor" className="finance-panel-heading"><div><span className="eyebrow">{form.id ? "EDIT TARGET" : "NEW TARGET"}</span><h2>{form.id ? "编辑目标" : "新增目标"}</h2><p>金额单位为元；同年份、同平台、同店铺只设置一组全年目标。</p></div>{form.id && <button type="button" className="secondary-button" onClick={() => { setMessage(null); setForm({ ...emptyFinanceTargetForm(), periodKey: targetYear }); }}>重置为新增</button>}</div>
+        <div className="finance-target-form-grid" style={{ gridTemplateColumns: "1fr" }}>
+          <label><span>目标年份</span><input type="text" value={form.periodKey} readOnly /></label>
+          <label><span>平台 · 店铺</span><SearchableSelect value={form.shopKey} onChange={(value) => { const selected = options.shops.find((item) => item.key === value); patchForm({ shopKey: value, platform: selected?.platform ?? form.platform, shopName: selected?.name ?? form.shopName }); }} ariaLabel="经营目标平台与店铺" searchPlaceholder="搜索平台或店铺" options={shopSelectOptions} /></label>
+          <label><span>店长 / 负责人</span><input value={form.manager} onChange={(event) => patchForm({ manager: event.target.value })} placeholder="输入姓名" /></label>
+          <label><span>全年销售目标（元） {formatYuanToWanHint(form.salesTarget) && <b className="ar-wan-hint">{formatYuanToWanHint(form.salesTarget)}</b>}</span><input type="number" min="0" step="0.01" value={form.salesTarget} onChange={(event) => patchForm({ salesTarget: event.target.value })} /></label>
+          <label><span>全年利润目标（元） {formatYuanToWanHint(form.profitTarget) && <b className="ar-wan-hint">{formatYuanToWanHint(form.profitTarget)}</b>}</span><input type="number" min="0" step="0.01" value={form.profitTarget} onChange={(event) => patchForm({ profitTarget: event.target.value })} /></label>
+          <label><span>大毛利率目标（%）</span><input type="number" min="0" max="100" step="0.01" value={form.grossMargin} onChange={(event) => patchForm({ grossMargin: event.target.value })} /></label>
+          <label><span>推广费目标（%）</span><input type="number" min="0" max="100" step="0.01" value={form.promotionFeeRatio} onChange={(event) => patchForm({ promotionFeeRatio: event.target.value })} /></label>
         </div>
-      </aside>
-    </div>}
+        <datalist id="finance-category-options">{options.categories.map((item) => <option key={item} value={item} />)}</datalist><datalist id="finance-project-options">{options.projects.map((item) => <option key={item} value={item} />)}</datalist>
+        <div className="finance-target-actions"><span>全年目标按整店统计，实际完成额自动读取财报</span><div style={{ display: "flex", gap: 8 }}><button type="button" className="secondary-button" disabled={saving} onClick={() => setEditorOpen(false)}>取消</button><button type="button" className="primary-button" disabled={saving || importing || (form.periodType !== "project" && !form.shopKey)} onClick={() => void saveTarget()}>{saving ? "保存中…" : form.id ? "保存修改" : "保存目标"}</button></div></div>
+      </section> : null}
+    </AnalyticsSlideDrawer>
     <details className="panel finance-target-list-panel data-refresh-region" aria-busy={loading}>
       <summary style={{ cursor: "pointer", fontWeight: 700, color: "var(--color-text-primary)", listStyle: "none", display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
         <span>展开已设置目标原始台账（本页 {targetPagination.returned} / 共 {targetPagination.total} 项）</span>
-        <span className="ar-ctx-meta">点击展开查看项目/月度/年度原始记录与分页</span>
+        <span className="ar-ctx-meta">点击展开查看本年度原始目标台账与分页</span>
       </summary>
       <div style={{ marginTop: 12 }}>
         {targetLoadError && <div className="inline-feedback error" role="alert">{targetLoadError}<button type="button" className="row-action" onClick={() => void loadTargets()}>重试目标列表</button></div>}
