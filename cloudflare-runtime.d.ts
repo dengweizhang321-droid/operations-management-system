@@ -77,6 +77,7 @@ declare module "cloudflare:workers" {
     AI_MODEL_ENDPOINT_ORIGIN_ALLOWLIST?: string;
     AI_ALLOW_LOCAL_MODEL_ENDPOINTS?: string;
     TERUISI_LOCAL_DIRECT_ACCESS?: string;
+    TERUISI_PROXY_HEADER_GUARD?: string;
     TERUISI_RUNTIME_ENV?: string;
     CUSTOMER_SERVICE_AUTO_ANALYSIS?: string;
     CUSTOMER_SERVICE_AUTO_ANALYSIS_OWNER?: string;
