@@ -20,6 +20,7 @@ import { CapabilityGap, ComparisonCell, MetricCard, MetricCell, PromotionSection
 import { readPromotion } from "./read";
 import { useNetshopIntegratedLayout } from "../shared/integrated-layout";
 import { IntegratedPromotionView } from "./IntegratedPromotionView";
+import WeeklyPromotionAdvice from "./WeeklyPromotionAdvice";
 import "./promotion.css";
 import "./integrated-promotion.css";
 
@@ -212,6 +213,8 @@ export default function PromotionInsightsView(props: NetshopColumnProps) {
       </PromotionSection>
   ) : null;
   const objectDetail = data && selectedObject && <ObjectDetail key={`${requestScope}:${selectedObject.rowKey}`} selected={selectedObject} data={data} query={encoded} onClose={() => setChosen(null)} onChoose={choose} onDrill={props.onDrill} onInvalidate={invalidate}/>;
+  // 两种版式都放在筛选栏下面；换账号时用 key 清掉已读结果。
+  const weeklyAdvice = <WeeklyPromotionAdvice key={authority} platform={platform} shopKeys={selectedShopKeys}/>;
   if (integrated) {
     return (
       <IntegratedPromotionView
@@ -224,6 +227,7 @@ export default function PromotionInsightsView(props: NetshopColumnProps) {
         data={data}
         readStateNotice={readStateNotice}
         productFocusBanner={productFocusBanner}
+        weeklyAdviceNode={weeklyAdvice}
         selectedObject={selectedObject}
         objectDetailNode={objectDetail}
         diagnosticNode={diagnosticPanel}
@@ -270,6 +274,7 @@ export default function PromotionInsightsView(props: NetshopColumnProps) {
     <nav className="promotion-chapters" aria-label="推广分析分区">{chapters.map(([key, label]) => <button type="button" key={key} onClick={() => scrollChapter(key)}>{label}</button>)}</nav>
     {scopeFilters}
     {productFocusBanner}
+    {weeklyAdvice}
     {readStateNotice}
     {!data && <div className="promotion-unread-sections">{chapters.map(([key, title]) => <PromotionSection key={key} id={`promotion-${key}`} title={title}><p className="promotion-caption">{read.status === "loading" && !isBlocked ? "正在读取当前范围的可信来源…" : "尚未取得本分区的可信结果；保留当前筛选，重新读取后查看。"}</p></PromotionSection>)}</div>}
     {data && s && <>

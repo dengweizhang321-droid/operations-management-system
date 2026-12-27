@@ -118,6 +118,7 @@ export function IntegratedPromotionView({
   data,
   readStateNotice,
   productFocusBanner,
+  weeklyAdviceNode,
   selectedObject,
   objectDetailNode,
   diagnosticNode,
@@ -140,6 +141,7 @@ export function IntegratedPromotionView({
   data: PromotionInsightsResponse | null;
   readStateNotice: ReactNode;
   productFocusBanner: ReactNode;
+  weeklyAdviceNode: ReactNode;
   selectedObject: ObjectSelection | null;
   objectDetailNode: ReactNode;
   diagnosticNode: ReactNode;
@@ -593,6 +595,7 @@ export function IntegratedPromotionView({
       </section>
 
       {productFocusBanner}
+      {weeklyAdviceNode}
       {readStateNotice}
 
       {data && s && (

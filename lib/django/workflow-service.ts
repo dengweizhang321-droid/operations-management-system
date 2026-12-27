@@ -31,6 +31,8 @@ export const WORKFLOW_OPERATION_RECORDS_PATH = "/api/workflow/operations-records
 export const WORKFLOW_ATTACHMENT_CLEANUP_PATH = "/api/workflow/attachment-cleanup";
 export const WORKFLOW_INVENTORY_WORK_ITEMS_PATH = "/api/workflow/inventory-work-items";
 export const WORKFLOW_SHOP_FOLLOWUP_PATH = "/api/workflow/shop-followup";
+export const WORKFLOW_JZT_ADVICE_PATH = "/api/workflow/jzt-advice";
+export const WORKFLOW_JZT_ADVICE_ACCESS_PATH = "/api/workflow/jzt-advice/access";
 
 const encoder = new TextEncoder();
 const DEFAULT_TIMEOUT_MS = 15_000;
@@ -70,6 +72,8 @@ export type DjangoWorkflowServiceOptions = {
   now?: () => number;
   requestId?: () => string;
   signal?: AbortSignal;
+  /** 个别要现算较久的读取放宽等待时间，仍受上限约束。 */
+  timeoutMs?: number;
 };
 export type WorkflowServiceRequest = {
   method: "GET" | "POST" | "PATCH" | "DELETE";
@@ -229,6 +233,7 @@ function validateRequest(input: WorkflowServiceRequest) {
   const automationRunModuleResults = AUTOMATION_RUN_MODULE_RESULTS_PATH_RE.test(input.path);
   const shopFollowup = input.path === WORKFLOW_SHOP_FOLLOWUP_PATH;
   const shopFollowupAction = SHOP_FOLLOWUP_ACTION_PATH_RE.test(input.path);
+  const jztAdvice = input.path === WORKFLOW_JZT_ADVICE_PATH || input.path === WORKFLOW_JZT_ADVICE_ACCESS_PATH;
   const autoimportWrite = input.path === WORKFLOW_AUTOIMPORT_CLAIM_PATH || input.path === WORKFLOW_AUTOIMPORT_HEARTBEAT_PATH
     || input.path === WORKFLOW_AUTOIMPORT_REPORT_PATH || input.path === WORKFLOW_AUTOIMPORT_REQUEUE_PATH
     || input.path === WORKFLOW_AUTOIMPORT_PAUSE_TRIAL_TODAY_PATH || input.path === WORKFLOW_AUTOIMPORT_RESUME_TRIAL_TODAY_PATH;
@@ -236,7 +241,7 @@ function validateRequest(input: WorkflowServiceRequest) {
     ? (input.method === "GET" && (collection || project || productLines || productLineImage || productLineLearning || weeklyFollowup || weeklyReportConfig
       || input.path === WORKFLOW_IMPORT_CHAIN_STATUS_PATH || input.path === WORKFLOW_IMPORT_CHAIN_SUCCESS_PATH || input.path === WORKFLOW_AUTOIMPORT_TRIAL_STATE_PATH
       || tasks || taskSubresource || taskAttachment || templates || records || record || recordActivity
-      || automationRuns || automationExceptions || automationRunAttempts || automationRunModuleResults || shopFollowup))
+      || automationRuns || automationExceptions || automationRunAttempts || automationRunModuleResults || shopFollowup || jztAdvice))
       || (input.method === "POST" && consumer)
     : (input.method === "GET" && (learningOperation || attachmentCleanup))
       || (input.method === "POST" && (collection || productLines || productLineLearning || tasks || taskWritableCollection
@@ -283,7 +288,7 @@ export async function requestDjangoWorkflowJson<T>(
         body: body.byteLength ? body.buffer.slice(body.byteOffset, body.byteOffset + body.byteLength) as ArrayBuffer : undefined,
         cache: "no-store",
       },
-      timeoutMs: config.timeoutMs,
+      timeoutMs: boundedInteger(options.timeoutMs, config.timeoutMs, MAX_TIMEOUT_MS),
       maxBytes: config.maxResponseBytes,
       fetcher: options.fetchImpl,
       signal: options.signal,

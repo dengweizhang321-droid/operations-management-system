@@ -13,7 +13,7 @@ from django.conf import settings
 from django.utils import timezone
 from sales.auth import Principal
 
-from . import action_drafts, chat, dingtalk, dingtalk_settings, models as m, reports, scheduled_page_capture, schedule_monitor, shop_followup, system_actions, transport
+from . import action_drafts, chat, dingtalk, dingtalk_settings, jzt_advice_push, models as m, reports, scheduled_page_capture, schedule_monitor, shop_followup, system_actions, transport
 from .configuration import resolve_model
 from .dingtalk_transport import DingTalkDeliveryError
 from .model_capabilities import options as generation_options
@@ -816,6 +816,7 @@ def _run_deterministic_schedule(row, run, principal, channel_guard, session=None
 
     if mode == "jzt_daily_patrol":
         res = system_actions.run_jzt_patrol({"asOf": local_date.isoformat()}, principal)
+        advice = jzt_advice_push.monday_section(principal, local_date)
         channel_guard()
         runs = res.get("runs") or []
         created_drafts = []
@@ -853,10 +854,11 @@ def _run_deterministic_schedule(row, run, principal, channel_guard, session=None
             "runCount": res.get("runCount", len(runs)),
             "createdDraftIds": [d["id"] for d in created_drafts],
         }
-        if not runs:
+        if not runs and not advice:
             return "schedule_no_alerts", facts, "", None, {}
-        lines = [f"【京准通每日巡检 · {res.get('patrolDate', local_date.isoformat())}】共巡检 {len(runs)} 店", *run_lines]
-        content = _compose_push(lines, created_drafts)
+        lines = [f"【京准通每日巡检 · {res.get('patrolDate', local_date.isoformat())}】共巡检 {len(runs)} 店", *run_lines] if runs else []
+        after = [("\n" + advice) if (lines or created_drafts) else advice] if advice else ()
+        content = _compose_push(lines, created_drafts, after=after)
         return None, facts, dingtalk.plain_reply(content, truncate=True), None, {}
 
     if mode == shop_followup.MODE:

@@ -103,6 +103,16 @@ def inventory(principal, deadline: float) -> dict:
     raise ValueError("读取过程中库存数据版本变化")
 
 
+def finance(query: dict, principal, deadline: float) -> dict:
+    """财报分析（和财报页同一个接口）。"""
+    return _signed_get("finance", "/api/finance/analysis", query, principal, deadline)
+
+
+def jzt_facts(shop_name: str, as_of: date, principal, deadline: float) -> dict:
+    return _signed_get("netshop", "/api/netshop/jzt-advice-facts",
+                       {"shopName": shop_name, "asOf": as_of.isoformat()}, principal, deadline)
+
+
 def competitors(as_of: date, principal, deadline: float) -> dict:
     """竞品对标组的周比较结果（和市场页“运行哨兵预览”同一个接口）。"""
     return _signed_get("market", "/api/market/benchmark-groups",
