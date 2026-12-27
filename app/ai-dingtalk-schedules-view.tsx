@@ -14,7 +14,8 @@ type DeterministicExecutionMode =
   | "jzt_daily_patrol"
   | "finance_drive_poll"
   | "netshop_weekly_report"
-  | "cs_weekly_insights";
+  | "cs_weekly_insights"
+  | "shop_followup";
 
 type ExecutionMode = "open_analysis" | "guangdong_monitor" | DeterministicExecutionMode;
 
@@ -95,6 +96,8 @@ type DeterministicPreset = {
   minute: number;
   timeHint: string;
   description: string;
+  /** 只出现在执行模式下拉里，不进顶部快捷按钮条。 */
+  hideQuickCreate?: boolean;
 };
 
 const DETERMINISTIC_PRESETS: readonly DeterministicPreset[] = [
@@ -126,16 +129,16 @@ const DETERMINISTIC_PRESETS: readonly DeterministicPreset[] = [
   },
   {
     mode: "market_benchmark_sentinel",
-    optionLabel: "竞品对标组异动哨兵（建议每日 10:55）",
-    badgeLabel: "10:55 竞品异动哨兵",
-    defaultName: "10:55 市场竞品对标组异动哨兵",
-    defaultPrompt: "扫描已启用的市场竞品对标组价格变动、排名跳变与新进榜单异动（无异动自动静默跳过，不打扰群聊）。",
-    cadence: "daily",
+    optionLabel: "竞品周报（建议每周一 10:55）",
+    badgeLabel: "周一 10:55 竞品周报",
+    defaultName: "周一 10:55 竞品周报",
+    defaultPrompt: "已启用的竞品对标组每周比上周：名次和估算销额的明显变化、新冒出来的对手（没有变化不发；榜单数据不够时发一条说明）。",
+    cadence: "weekly",
     day: 1,
     hour: 10,
     minute: 55,
-    timeHint: "建议每日 10:55（10:30 京东市场榜单导入完成后）",
-    description: "对比同口径榜单周期内对标组竞品价格与排名异动，0 异动时记为无预警跳过。",
+    timeHint: "建议每周一 10:55（10:30 京东市场榜单导入完成后）",
+    description: "最近 7 天和前 7 天比对标组的名次和估算销额，没有变化记为无预警跳过。榜单不带价格，价格不比。",
   },
   {
     mode: "daily_sales_report",
@@ -214,6 +217,20 @@ const DETERMINISTIC_PRESETS: readonly DeterministicPreset[] = [
     minute: 30,
     timeHint: "建议每周一 09:30",
     description: "自动剔除白名单/内部测试会话，输出上周慢响应会话剖析与未转化高频咨询问题周报。",
+  },
+  {
+    mode: "shop_followup",
+    optionLabel: "单店异常跟进（建议 13:00 和 18:00 各建一条）",
+    badgeLabel: "单店异常跟进",
+    hideQuickCreate: true,
+    defaultName: "13:00 单店异常跟进（切肉机店）",
+    defaultPrompt: "检查单店销售环比、同比下滑与广东仓缺货；数字与是否开问题由系统计算，AI 只把算好的事实概括成两三句话，AI 不可用时照常发固定模板。",
+    cadence: "daily",
+    day: 1,
+    hour: 13,
+    minute: 0,
+    timeHint: "建议每日 13:00；再建一条 18:00 的补查缺数",
+    description: "同一问题只开一条，每天复查，第 7 天提醒一次，恢复后结案。13:00 缺数只记录，再建一条 18:00 的任务（同一模式）补查并报缺数。没有要提醒的内容时不发消息、不调用 AI。请先发测试群聊。",
   },
 ] as const;
 
@@ -469,7 +486,7 @@ export default function AiDingTalkSchedulesView() {
     <div className="section-header"><div><h3>AI定时任务</h3><p>按上海时间发送确定性巡检/日报播报、只读 AI 分析、系统页面截图或已复核 Excel 报告。工作流巡检与播报任务固定由「志高助手」发送到已批准群（测试群聊）；创建任务不会立即发送。</p></div><div><button type="button" className="secondary-button" onClick={() => void load()} disabled={busy}>刷新状态</button><button type="button" className="secondary-button" onClick={() => { setDraft(empty()); setEditing(true); }} disabled={busy}>新增任务</button></div></div>
     <div className="ai-ding-preset-strip" aria-label="一键创建确定性自动化巡检与播报任务" style={{ display: "flex", flexWrap: "wrap", gap: "8px", alignItems: "center", marginBottom: "12px" }}>
       <small style={{ fontWeight: 600 }}>快捷新建标准巡检/日报：</small>
-      {DETERMINISTIC_PRESETS.map(preset => (
+      {DETERMINISTIC_PRESETS.filter(preset => !preset.hideQuickCreate).map(preset => (
         <button
           key={preset.mode}
           type="button"

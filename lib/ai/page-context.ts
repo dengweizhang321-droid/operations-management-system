@@ -3,7 +3,7 @@ export const AI_PAGE_CONTEXT_VERSION = 1 as const;
 export const AI_PAGE_CONTEXT_CATALOG = {
   n8n_workflows: {
     label: "自动化中心",
-    views: ["all", "tmall", "jd", "douyin", "pdd", "erp"],
+    views: ["all", "tmall", "jd", "douyin", "pdd", "erp", "issues"],
     suggestedTools: ["get_automation_run_status", "search_system_data"],
   },
   dashboard: {

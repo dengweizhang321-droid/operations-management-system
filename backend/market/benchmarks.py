@@ -1,18 +1,19 @@
-"""Market benchmark groups CRUD, embedded-thumbnail Excel export, and 10:50 anomaly sentinel."""
+"""Market benchmark groups CRUD, embedded-thumbnail Excel export, and the weekly competitor sentinel."""
 from __future__ import annotations
 
 import base64
 from collections.abc import Callable, Mapping, Sequence
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 import io
 import re
+from statistics import median
 from xml.sax.saxutils import escape as xml_escape
 from zoneinfo import ZoneInfo
 import zipfile
 
 from django.db import IntegrityError, transaction
-from django.db.models import F
+from django.db.models import Count, F, Max, Q
 from django.utils import timezone
 
 from .errors import MarketApiError
@@ -24,6 +25,7 @@ from .models import (
     MarketPriceSnapshot,
     MarketRankingEntry,
 )
+from .own_sales import owned_codes
 from .revisions import bump_revision, iso
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
@@ -31,8 +33,18 @@ VALID_DIMENSIONS = {"SKU", "SPU"}
 VALID_ROLES = {"own", "competitor"}
 MAX_GROUPS_LIST = 200
 MAX_MEMBERS_PER_GROUP = 50
-MAX_DARK_HORSE_PER_GROUP = 5
-MAX_DIGEST_CHARS = 3500
+# 周比较：本期是榜单最新一天往前 7 天，上期再往前 7 天；两期各有 5 天以上才判断。
+WINDOW_DAYS = 7
+MIN_BOARD_DAYS = 5
+MIN_MEMBER_DAYS = 5
+MAX_BOARD_LAG_DAYS = 2
+NEWCOMER_TOP, NEWCOMER_DAYS, PREVIOUS_TOP, MAX_NEWCOMERS = 20, 3, 50, 3
+CATEGORY_MOVED = "换了类目，没比"
+DEFAULT_RANK_THRESHOLD, DEFAULT_GMV_PCT = 20, Decimal("30.00")
+CANDIDATE_DAYS = 21
+MAX_CANDIDATES = 30
+MAX_CANDIDATE_SKUS = 50
+MAX_DIGEST_CHARS = 2800  # 钉钉超过 3000 字会截掉结尾。
 MAX_DIGEST_BYTES = 10 * 1024
 FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 _ILLEGAL_XML_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
@@ -155,18 +167,27 @@ def _latest_two_periods(
     return curr, prev
 
 
-def _effective_price_cents(entry: MarketRankingEntry, snapshot: MarketPriceSnapshot | None) -> int | None:
+# 定位价按下面的顺序取；来源要跟着数值走，没确认的 AI 识别价可能只是定金。
+PRICE_SOURCE_LABELS = {
+    "manual_confirmed": "人工确认", "unconfirmed": "未确认", "ai_suggestion": "AI 识别，未确认",
+    "source_table": "源表标价", "source_estimated": "源表估算价", "price_range": "价格区间中值", "missing": "",
+}
+
+
+def _effective_price(entry: MarketRankingEntry, snapshot: MarketPriceSnapshot | None) -> tuple[int | None, str]:
+    """``(定位价, 来源)``。"""
     if snapshot and snapshot.confirmed_market_price_cents is not None:
-        return int(snapshot.confirmed_market_price_cents)
+        source = "manual_confirmed" if snapshot.confirmation_status == "confirmed" else "unconfirmed"
+        return int(snapshot.confirmed_market_price_cents), source
     if snapshot and snapshot.ai_image_price_cents is not None:
-        return int(snapshot.ai_image_price_cents)
+        return int(snapshot.ai_image_price_cents), "ai_suggestion"
     if snapshot and snapshot.source_price_cents is not None:
-        return int(snapshot.source_price_cents)
+        return int(snapshot.source_price_cents), "source_table"
     if entry.price_cents is not None:
-        return int(entry.price_cents)
+        return int(entry.price_cents), "source_estimated" if entry.price_estimated else "source_table"
     if entry.price_low_cents is not None and entry.price_high_cents is not None:
-        return int((entry.price_low_cents + entry.price_high_cents) // 2)
-    return None
+        return int((entry.price_low_cents + entry.price_high_cents) // 2), "price_range"
+    return None, "missing"
 
 
 def _entry_map_for_period(
@@ -218,11 +239,12 @@ def _serialize_member_with_metrics(
     prev_entry: MarketRankingEntry | None,
     curr_snap: MarketPriceSnapshot | None,
     cache_by_url: Mapping[str, MarketImageCache],
+    days21: int = 0,
 ) -> dict[str, object]:
     rank_now = int(curr_entry.rank) if curr_entry and curr_entry.rank is not None else None
     rank_prev = int(prev_entry.rank) if prev_entry and prev_entry.rank is not None else None
     rank_change = (rank_prev - rank_now) if (rank_now is not None and rank_prev is not None) else None
-    market_price = _effective_price_cents(curr_entry, curr_snap) if curr_entry else None
+    market_price, price_source = _effective_price(curr_entry, curr_snap) if curr_entry else (None, "missing")
     image_url = curr_entry.image_url if curr_entry else ""
     cache = cache_by_url.get(image_url) if image_url else None
     return {
@@ -230,6 +252,7 @@ def _serialize_member_with_metrics(
         "skuCode": member.sku_code,
         "role": member.role,
         "note": member.note,
+        "days21": days21,
         "createdAt": iso(member.created_at),
         "productName": curr_entry.product_name if curr_entry else "",
         "brand": curr_entry.brand if curr_entry else "",
@@ -238,6 +261,8 @@ def _serialize_member_with_metrics(
         "rankChange": rank_change,
         "priceCents": curr_entry.price_cents if curr_entry else None,
         "marketPriceCents": market_price,
+        "marketPriceSource": price_source,
+        "marketPriceSourceLabel": PRICE_SOURCE_LABELS[price_source],
         "gmvCents": int(curr_entry.gmv_cents) if curr_entry else None,
         "previousGmvCents": int(prev_entry.gmv_cents) if prev_entry else None,
         "quantity": int(curr_entry.quantity) if curr_entry else None,
@@ -265,6 +290,7 @@ def _serialize_group(
     snap_map = _snapshot_map_for_period(group, curr_period, skus) if include_metrics else {}
     urls = {e.image_url for e in curr_map.values() if e.image_url}
     caches = MarketImageCache.objects.in_bulk(urls) if urls else {}
+    days21 = _board_days(group, skus, as_of_date) if include_metrics else {}
 
     serialized_members = [
         _serialize_member_with_metrics(
@@ -273,6 +299,7 @@ def _serialize_group(
             prev_map.get(m.sku_code),
             snap_map.get(m.sku_code),
             caches,
+            days21.get(m.sku_code, 0),
         )
         for m in members
     ]
@@ -347,9 +374,9 @@ def create_benchmark_group(payload: Mapping[str, object], actor_email: str, acto
         raise MarketApiError("榜单维度必须为 SKU 或 SPU")
     price_band_filter = _text(payload.get("priceBandFilter", "全部"), "价格带筛选", 120)
     sentinel_enabled = bool(payload.get("sentinelEnabled", True))
-    rank_drop_threshold = _pos_int(payload.get("rankDropThreshold"), "排名异动阈值", 10, minimum=1, maximum=200)
+    rank_drop_threshold = _pos_int(payload.get("rankDropThreshold"), "排名异动阈值", DEFAULT_RANK_THRESHOLD, minimum=1, maximum=200)
     price_pct = _decimal(payload.get("priceChangePctThreshold"), "价格异动百分比阈值", Decimal("10.00"), minimum=Decimal("0.01"), maximum=Decimal("500.00"))
-    gmv_pct = _decimal(payload.get("gmvChangePctThreshold"), "销额异动百分比阈值", Decimal("25.00"), minimum=Decimal("0.01"), maximum=Decimal("1000.00"))
+    gmv_pct = _decimal(payload.get("gmvChangePctThreshold"), "销额异动百分比阈值", DEFAULT_GMV_PCT, minimum=Decimal("0.01"), maximum=Decimal("1000.00"))
     members = _normalize_members(payload.get("members"))
 
     with transaction.atomic():
@@ -526,7 +553,7 @@ def _build_benchmark_xlsx_bytes(
     """Build benchmark comparison workbook with optional embedded PNG/JPEG thumbnails in col A (pure stdlib OOXML)."""
     headers = [
         "主图", "类型", "SKU编码", "商品名称", "品牌", "类目", "榜单范围", "维度",
-        "最新排名", "上期排名", "排名变化", "源表标价(元)", "主图定位价(元)",
+        "最新排名", "上期排名", "排名变化", "源表标价(元)", "主图定位价(元)", "定位价来源",
         "估算销售额(元)", "成交件数", "访客数", "转化率", "备注",
     ]
 
@@ -577,6 +604,7 @@ def _build_benchmark_xlsx_bytes(
             delta_str,
             price_yuan,
             mkt_price_yuan,
+            m.get("marketPriceSourceLabel") or "—",
             gmv_yuan,
             m.get("quantity") if m.get("quantity") is not None else "—",
             m.get("visitors") if m.get("visitors") is not None else "—",
@@ -719,61 +747,311 @@ def export_benchmark_group_xlsx(
     }
 
 
-def _fallback_render_digest(header: str, sections: Sequence[tuple[str, Sequence[tuple[str, Sequence[str]]]]]) -> str:
-    lines = [header]
-    for sec_title, groups in sections:
-        if sec_title:
-            lines.extend(["", sec_title])
-        for grp_title, items in groups:
-            item_list = list(items)
-            lines.extend(["", f"**{grp_title}**（{len(item_list)} 条）"])
-            for text in item_list[:20]:
-                candidate = "\n".join(lines + [text[:140]])
-                if len(candidate) > MAX_DIGEST_CHARS or len(candidate.encode("utf-8")) > MAX_DIGEST_BYTES:
-                    break
-                lines.append(text[:140])
-            if len(item_list) > 20:
-                lines.append(f"…另有 {len(item_list) - 20} 条")
-    out = "\n".join(lines)
-    while len(out) > MAX_DIGEST_CHARS or len(out.encode("utf-8")) > MAX_DIGEST_BYTES:
-        out = out[: max(0, len(out) - 50)].rstrip() + "…"
-    return out
+def _daily_board(category: str, scope: str, ranking_dimension: str, price_band_filter: str):
+    """只用单日榜。"""
+    qs = MarketRankingEntry.objects.filter(
+        category=category, scope=scope, ranking_dimension=ranking_dimension, period_start=F("period_end"))
+    return _price_band_queryset(qs, price_band_filter)
 
 
-def _format_anomaly_digest(as_of_date: str, anomalies: Sequence[Mapping[str, object]]) -> str:
-    if not anomalies:
-        return f"【市场对标哨兵 · {as_of_date}】今日全部对标组未触发价格/排名/销额/黑马异动。"
-    by_kind: dict[str, list[str]] = {
-        "price_change": [],
-        "rank_move": [],
-        "gmv_spike": [],
-        "dark_horse": [],
+def _group_board(group: MarketBenchmarkGroup):
+    return _daily_board(group.category, group.scope, group.ranking_dimension, group.price_band_filter)
+
+
+def _latest_day(board, up_to: str) -> date | None:
+    value = board.filter(period_end__lte=up_to).aggregate(latest=Max("period_end"))["latest"]
+    return date.fromisoformat(value) if value else None
+
+
+def _window(end: date, days: int) -> tuple[str, str]:
+    return (end - timedelta(days=days - 1)).isoformat(), end.isoformat()
+
+
+def _board_days(group: MarketBenchmarkGroup, skus: Sequence[str], as_of_date: str | None) -> dict[str, int]:
+    """成员在最近 21 天榜单里上榜的天数。"""
+    board = _group_board(group)
+    latest = _latest_day(board, as_of_date or "9999-12-31") if skus else None
+    if latest is None:
+        return {}
+    start, end = _window(latest, CANDIDATE_DAYS)
+    return dict(board.filter(period_end__gte=start, period_end__lte=end, sku_code__in=list(skus))
+                .values_list("sku_code").annotate(days=Count("period_end", distinct=True)))
+
+
+def _daily_rows(board, start: str, end: str, skus: Sequence[str] | None = None) -> dict[str, dict[str, dict]]:
+    """``{sku: {日期: 行}}``；同一天多行时和原来一样取名次最前的那行。"""
+    qs = board.filter(period_end__gte=start, period_end__lte=end)
+    if skus is not None:
+        qs = qs.filter(sku_code__in=list(skus))
+    result: dict[str, dict[str, dict]] = {}
+    for row in qs.order_by("rank", "id").values(
+            "sku_code", "period_end", "rank", "gmv_cents", "product_name", "brand").iterator(chunk_size=2000):
+        result.setdefault(row["sku_code"], {}).setdefault(row["period_end"], row)
+    return result
+
+
+def _median_rank(days: Mapping[str, dict]) -> float | None:
+    ranks = [row["rank"] for row in days.values() if row["rank"] is not None]
+    return float(median(ranks)) if ranks else None
+
+
+def _whole(value: float) -> int:
+    return int(value + 0.5)
+
+
+def _identity(days: Mapping[str, dict]) -> dict[str, str]:
+    row = days[max(days)] if days else {}
+    return {"name": row.get("product_name") or "", "brand": row.get("brand") or ""}
+
+
+def _month_day(value: str | date) -> str:
+    value = date.fromisoformat(value) if isinstance(value, str) else value
+    return f"{value.month} 月 {value.day} 日"
+
+
+def _period(start: str, end: str) -> str:
+    first, last = date.fromisoformat(start), date.fromisoformat(end)
+    tail = f"{last.day} 日" if first.month == last.month else _month_day(last)
+    return f"{_month_day(first)}–{tail}"
+
+
+def _listed_elsewhere(
+    group: MarketBenchmarkGroup, skus: Sequence[str], window: tuple[str, str],
+) -> dict[str, set[str]]:
+    """这段时间各商品在别的类目单日榜上的日期。"""
+    found: dict[str, set[str]] = {}
+    if skus:
+        for sku, day in MarketRankingEntry.objects.filter(
+            ranking_dimension=group.ranking_dimension, period_start=F("period_end"),
+            period_end__gte=window[0], period_end__lte=window[1], sku_code__in=list(skus),
+        ).exclude(category=group.category).values_list("sku_code", "period_end").distinct():
+            found.setdefault(sku, set()).add(day)
+    return found
+
+
+def _moved(
+    group: MarketBenchmarkGroup, skus: Sequence[str], gone: tuple[str, str], kept: tuple[str, str],
+    days_here: Mapping[str, Mapping],
+) -> set[str]:
+    """本类目榜上缺了 ``gone`` 这一期、那一期在别的类目的商品。
+
+    ``kept`` 期里同一天两个类目都在榜的，本来就同时挂两个类目，掉榜和新上榜照实写。
+    """
+    elsewhere = _listed_elsewhere(group, skus, gone)
+    both = _listed_elsewhere(group, list(elsewhere), kept)
+    return {sku for sku in elsewhere if not both.get(sku, set()) & set(days_here.get(sku, ()))}
+
+
+def _member_verdict(group, current: dict, previous: dict) -> tuple[str, dict, str]:
+    """(“up/down/dropped/entered/steady/skip”, 数字, 不能比的原因)。"""
+    now_days, before_days = len(current), len(previous)
+    if not now_days and before_days >= MIN_MEMBER_DAYS:
+        return "dropped", {"daysBefore": before_days, "daysNow": 0}, ""
+    if not before_days and now_days >= MIN_MEMBER_DAYS:
+        rank = _median_rank(current)
+        return "entered", {"daysBefore": 0, "daysNow": now_days,
+                           "rankNow": None if rank is None else _whole(rank)}, ""
+    if not now_days and not before_days:
+        return "skip", {}, "两期都没上榜"
+    if now_days < MIN_MEMBER_DAYS:
+        return "skip", {}, f"本期只上榜 {now_days} 天" if now_days else "本期没上榜"
+    if before_days < MIN_MEMBER_DAYS:
+        return "skip", {}, f"上期只上榜 {before_days} 天" if before_days else "上期没上榜"
+    rank_now, rank_before = _median_rank(current), _median_rank(previous)
+    if rank_now is None or rank_before is None:
+        return "skip", {}, "榜单没有名次"
+    gmv_before = sum(row["gmv_cents"] or 0 for row in previous.values()) / before_days
+    if gmv_before <= 0:
+        return "skip", {}, "上期没有销额估算"
+    gmv_now = sum(row["gmv_cents"] or 0 for row in current.values()) / now_days
+    pct = (gmv_now - gmv_before) / gmv_before * 100
+    better = rank_before - rank_now
+    numbers = {"daysBefore": before_days, "daysNow": now_days, "rankNow": _whole(rank_now),
+               "rankBefore": _whole(rank_before), "gmvChangePct": round(pct)}
+    # 名次和销额两个都够、方向一致才算。
+    threshold_rank, threshold_gmv = group.rank_drop_threshold, float(group.gmv_change_pct_threshold)
+    if better >= threshold_rank and pct >= threshold_gmv:
+        return "up", numbers, ""
+    if better <= -threshold_rank and pct <= -threshold_gmv:
+        return "down", numbers, ""
+    return "steady", numbers, ""
+
+
+def _compare_group(group: MarketBenchmarkGroup, today: date) -> dict[str, object]:
+    members = sorted(group.members.all(), key=lambda member: (0 if member.role == "own" else 1, member.id))
+    result: dict[str, object] = {
+        "groupId": group.id, "name": group.name, "category": group.category, "state": "insufficient", "note": "",
+        "ownSkus": [member.sku_code for member in members if member.role == "own"],
+        "memberCount": len(members), "comparable": 0, "notComparable": [], "changes": [], "newcomers": [],
+        "ownSteady": [], "categoryMoved": [], "current": None, "previous": None, "latestDate": None,
     }
-    kind_labels = {
-        "price_change": "价格异动",
-        "rank_move": "排名异动",
-        "gmv_spike": "销额异动",
-        "dark_horse": "新黑马入榜",
-    }
-    for a in anomalies:
-        kind = str(a["kind"])
-        by_kind.setdefault(kind, []).append(str(a["summary"]))
-    groups = [(kind_labels.get(k, k), items) for k, items in by_kind.items() if items]
-    header = f"【市场对标哨兵 · {as_of_date}】共检测 {len(anomalies)} 条异动"
-    sections = [("", groups)]
-    try:
-        from workflow.alert_digest import render_grouped_digest
+    board = _group_board(group)
+    latest = _latest_day(board, today.isoformat())
+    if latest is None:
+        return {**result, "note": f"类目“{group.category}”没有单日榜单"}
+    result["latestDate"] = latest.isoformat()
+    if (today - latest).days > MAX_BOARD_LAG_DAYS:
+        return {**result, "note": f"京东榜单只到 {_month_day(latest)}"}
+    current = _window(latest, WINDOW_DAYS)
+    previous = _window(latest - timedelta(days=WINDOW_DAYS), WINDOW_DAYS)
+    counts = [board.filter(period_end__gte=start, period_end__lte=end).values("period_end").distinct().count()
+              for start, end in (current, previous)]
+    for label, days in zip(("本期", "上期"), counts):
+        if days < MIN_BOARD_DAYS:
+            return {**result, "note": f"{label}只有 {days} 天榜单"}
+    result.update(state="done", current={"start": current[0], "end": current[1], "days": counts[0]},
+                  previous={"start": previous[0], "end": previous[1], "days": counts[1]})
 
-        return render_grouped_digest(
-            header,
-            sections,
-            per_group_limit=20,
-            max_chars=MAX_DIGEST_CHARS,
-            max_bytes=MAX_DIGEST_BYTES,
-            overflow_hint="…共 {omitted} 条已折叠，请在市场分析「竞品对比」查看完整明细。",
-        )
-    except ImportError:
-        return _fallback_render_digest(header, sections)
+    rows = _daily_rows(board, previous[0], current[1])
+    split = {sku: ({day: row for day, row in days.items() if day >= current[0]},
+                   {day: row for day, row in days.items() if day < current[0]}) for sku, days in rows.items()}
+    member_skus = {member.sku_code for member in members}
+    # 只有一期在本类目榜上的商品，才需要查缺的那一期是不是在别的类目。
+    absent_now = [sku for sku in member_skus if not split.get(sku, ({}, {}))[0]]
+    absent_before = [sku for sku in member_skus | set(split) if not split.get(sku, ({}, {}))[1]]
+    moved_out = _moved(group, absent_now, current, previous, {sku: days[1] for sku, days in split.items()})
+    moved_in = _moved(group, absent_before, previous, current, {sku: days[0] for sku, days in split.items()})
+    for member in members:
+        now, before = split.get(member.sku_code, ({}, {}))
+        kind, numbers, reason = _member_verdict(group, now, before)
+        identity = _identity(now or before)
+        if (kind == "dropped" and member.sku_code in moved_out) or (kind == "entered" and member.sku_code in moved_in):
+            kind, reason = "skip", CATEGORY_MOVED
+            result["categoryMoved"].append({"skuCode": member.sku_code, **identity})
+        if kind == "skip":
+            result["notComparable"].append({"skuCode": member.sku_code, "reason": reason})
+        elif kind == "steady":
+            if member.role == "own":
+                result["ownSteady"].append({"skuCode": member.sku_code, **identity})
+        else:
+            result["changes"].append(
+                {"kind": kind, "skuCode": member.sku_code, "role": member.role, **identity, **numbers})
+    result["comparable"] = len(members) - len(result["notComparable"])
+
+    newcomers = []
+    for sku, (now, before) in split.items():
+        if sku in member_skus or any(row["rank"] is not None and row["rank"] <= PREVIOUS_TOP for row in before.values()):
+            continue
+        top = [row["rank"] for row in now.values() if row["rank"] is not None and row["rank"] <= NEWCOMER_TOP]
+        if len(top) < NEWCOMER_DAYS:
+            continue
+        if sku in moved_in:
+            result["categoryMoved"].append({"skuCode": sku, **_identity(now)})
+        else:
+            newcomers.append({"skuCode": sku, "bestRank": min(top), "topDays": len(top), **_identity(now)})
+    newcomers.sort(key=lambda item: (item["bestRank"], -item["topDays"], item["skuCode"]))
+    result["newcomers"] = newcomers[:MAX_NEWCOMERS]
+    return result
+
+
+def _label(item: Mapping[str, object]) -> str:
+    name, brand = " ".join(str(item.get("name") or "").split()), str(item.get("brand") or "").strip()
+    if not name:
+        return str(item["skuCode"])
+    name = name if len(name) <= 18 else name[:18] + "…"
+    return f"{brand} {name}" if brand and brand not in name else name
+
+
+def _change_text(change: Mapping[str, object]) -> str:
+    if change["kind"] == "dropped":
+        return f"上期上榜 {change['daysBefore']} 天，本期没上榜"
+    if change["kind"] == "entered":
+        rank = "" if change.get("rankNow") is None else f"，名次约 {change['rankNow']}"
+        return f"本期上榜 {change['daysNow']} 天{rank}"
+    return f"名次 {change['rankBefore']}→{change['rankNow']}，销额约 {change['gmvChangePct']:+d}%"
+
+
+_HEADINGS = {"up": "变强", "down": "变弱", "entered": "新上榜", "dropped": "掉出榜单"}
+_METHOD_NOTE = "名次取 7 天的中间值，销额是京东榜单的估算值，不是真实成交。价格没比：榜单不带价格。"
+
+
+def _group_lines(group: Mapping[str, object], header_period: str, kept: set) -> list[str]:
+    if group["state"] != "done":
+        return [f"{group['name']}：这周没比，{group['note']}"]
+    current = group["current"]
+    lines = [f"{group['name']}（{group['memberCount']} 个商品，能比 {group['comparable']} 个）"]
+    if _period(current["start"], current["end"]) != header_period:
+        lines.append(f"数据是 {_period(current['start'], current['end'])}")
+    if current["days"] < WINDOW_DAYS:
+        lines.append(f"本期 {current['days']} 天有榜单")
+    changes = [(index, change) for index, change in enumerate(group["changes"]) if (group["groupId"], index) in kept]
+    for kind, heading in _HEADINGS.items():
+        block = [f"· {_label(c)}：{_change_text(c)}" for _i, c in changes if c["kind"] == kind and c["role"] != "own"]
+        lines += [heading, *block] if block else []
+    newcomers = [item for index, item in enumerate(group["newcomers"]) if (group["groupId"], f"new{index}") in kept]
+    if newcomers:
+        lines += ["新冒出来的", *[f"· {_label(n)}：最高第 {n['bestRank']} 名，进前 20 共 {n['topDays']} 天"
+                                 for n in newcomers]]
+    own = [f"· {_label(c)}：{_HEADINGS[c['kind']]}，{_change_text(c)}" for _i, c in changes if c["role"] == "own"]
+    own += [f"· {_label(item)}：没有明显变化" for item in group["ownSteady"]]
+    if own:
+        lines += ["我们自己", *own]
+    if not (group["changes"] or group["newcomers"] or group["ownSteady"] or group["categoryMoved"]):
+        lines.append("没有明显变化")
+    lines += [f"· {_label(item)}：{CATEGORY_MOVED}" for item in group["categoryMoved"]]
+    others = [item for item in group["notComparable"] if item["reason"] != CATEGORY_MOVED]
+    if others:
+        by_days = all("上榜" in item["reason"] for item in others)
+        lines.append(f"没比的 {len(others)} 个：{'上榜天数不够' if by_days else '上榜天数不够或缺名次、销额'}。")
+    return lines
+
+
+def _fits(lines: Sequence[str]) -> bool:
+    message = "\n".join(lines)
+    return len(message) <= MAX_DIGEST_CHARS and len(message.encode("utf-8")) <= MAX_DIGEST_BYTES
+
+
+def _capped(body: list[str], tail, hidden: int = 0) -> str:
+    """放不下就从末尾按行去掉；``tail(n)`` 是结尾，写明还有几条，结尾本身不丢。"""
+    body = list(body)
+    headings = {*_HEADINGS.values(), "新冒出来的", "我们自己", ""}
+    cut = False
+    while body and not _fits(body + tail(hidden)):
+        line = body.pop()
+        hidden += line.startswith("· ") or "这周没比" in line
+        cut = True
+    while cut and body and (body[-1] in headings or (
+            len(body) > 1 and body[-2] == "" and "这周没比" not in body[-1])):  # 只剩标题的组。
+        body.pop()
+    return "\n".join(body + tail(hidden))
+
+
+def _format_weekly_digest(groups: Sequence[Mapping[str, object]]) -> str:
+    if not groups:
+        return "还没有开启哨兵的对标组。"
+    done = [group for group in groups if group["state"] == "done"]
+    if not done:
+        notes = list(dict.fromkeys(group["note"] for group in groups))
+        retry = "榜单补齐后可在“市场分析 → 竞品对比”点“运行哨兵预览”查看。"
+        if len(notes) == 1:
+            return f"【竞品周报】这周没比：{notes[0]}。{retry}"
+        return _capped(["【竞品周报】这周没比：", *[f"· {group['name']}：{group['note']}" for group in groups]],
+                       lambda hidden: ([f"还有 {hidden} 条，看市场分析页。"] if hidden else []) + [retry])
+    # (改动幅度, 顺序键)：放不下时先去掉幅度小的。掉榜、新上榜和黑马没有百分比，按 100 算。
+    entries = []
+    for group in done:
+        entries += [(abs(c.get("gmvChangePct", 100)), (group["groupId"], i)) for i, c in enumerate(group["changes"])]
+        entries += [(100, (group["groupId"], f"new{i}")) for i in range(len(group["newcomers"]))]
+    if not entries and len(done) == len(groups) and not any(group["categoryMoved"] for group in done):
+        return "这周没有明显变化。"
+    latest = max(done, key=lambda group: group["current"]["end"])["current"]
+    header_period = _period(latest["start"], latest["end"])
+    kept = {key for _size, key in entries}
+    droppable = [key for _size, key in sorted(entries, key=lambda item: item[0])]
+
+    def body() -> list[str]:
+        lines = [f"【竞品周报】{header_period}，和前 7 天比"]
+        for group in groups:
+            lines += ["", *_group_lines(group, header_period, kept)]
+        return lines
+
+    def tail(hidden: int) -> list[str]:
+        return ((["", f"还有 {hidden} 条，看市场分析页。"] if hidden else [])
+                + (["", _METHOD_NOTE] if entries else []))
+
+    while droppable and not _fits(body() + tail(len(entries) - len(kept))):
+        kept.discard(droppable.pop(0))
+    return _capped(body(), tail, len(entries) - len(kept))
 
 
 def run_benchmark_anomaly_sentinel(
@@ -781,144 +1059,82 @@ def run_benchmark_anomaly_sentinel(
     as_of_date: str | None = None,
     group_ids: Sequence[int] | None = None,
 ) -> dict[str, object]:
-    """10:50 benchmark anomaly sentinel entrypoint (callable by M9 dingtalk_schedules.py)."""
+    """开着哨兵的对标组按周比较。只读、不存历史，同一天跑几次结果一样。"""
     clean_as_of = _validate_optional_as_of_date(as_of_date)
-    today_sh = clean_as_of or timezone.now().astimezone(SHANGHAI).date().isoformat()
+    today = date.fromisoformat(clean_as_of) if clean_as_of else timezone.now().astimezone(SHANGHAI).date()
     qs = MarketBenchmarkGroup.objects.prefetch_related("members").filter(sentinel_enabled=True).order_by("id")
     if group_ids is not None:
         qs = qs.filter(id__in=list(group_ids))
-    groups = list(qs[:MAX_GROUPS_LIST])
-
-    anomalies: list[dict[str, object]] = []
-    for group in groups:
-        curr_period, prev_period = _latest_two_periods(group, as_of_date=clean_as_of)
-        if curr_period is None or prev_period is None:
-            continue
-        members = list(group.members.all())
-        member_skus = [m.sku_code for m in members]
-        member_set = set(member_skus)
-
-        curr_entries = _entry_map_for_period(group, curr_period)
-        prev_entries = _entry_map_for_period(group, prev_period)
-        curr_snaps = _snapshot_map_for_period(group, curr_period, member_skus)
-        prev_snaps = _snapshot_map_for_period(group, prev_period, member_skus)
-
-        price_thresh = float(group.price_change_pct_threshold)
-        gmv_thresh = float(group.gmv_change_pct_threshold)
-        rank_thresh = int(group.rank_drop_threshold)
-
-        for member in members:
-            sku = member.sku_code
-            curr = curr_entries.get(sku)
-            prev = prev_entries.get(sku)
-            if curr is None or prev is None:
-                continue
-            role_tag = "自有" if member.role == "own" else "竞品"
-            title = (curr.product_name or sku)[:36]
-
-            # 1) Price change detection: within the same calendar month, compare
-            # daily source entry prices directly (MarketPriceSnapshot is monthly).
-            # Across different months, prefer confirmed/effective MarketPriceSnapshot.
-            same_month = curr_period[1][:7] == prev_period[1][:7]
-            if same_month and curr.price_cents is not None and prev.price_cents is not None:
-                p_now = int(curr.price_cents)
-                p_prev = int(prev.price_cents)
-            else:
-                p_now = _effective_price_cents(curr, curr_snaps.get(sku))
-                p_prev = _effective_price_cents(prev, prev_snaps.get(sku))
-            if p_now is not None and p_prev is not None and p_prev > 0:
-                pct = ((p_now - p_prev) / p_prev) * 100.0
-                if abs(pct) >= price_thresh:
-                    anomalies.append({
-                        "groupId": group.id,
-                        "groupName": group.name,
-                        "category": group.category,
-                        "skuCode": sku,
-                        "role": member.role,
-                        "kind": "price_change",
-                        "period": curr_period[1],
-                        "previousValue": p_prev,
-                        "currentValue": p_now,
-                        "changePct": round(pct, 2),
-                        "summary": f"[{group.name}·{role_tag}] {sku}({title}) 价格 {p_prev/100:.0f}→{p_now/100:.0f}元 ({pct:+.1f}%)",
-                    })
-
-            # 2) Rank jump/drop >= rank_drop_threshold
-            if curr.rank is not None and prev.rank is not None:
-                delta = int(prev.rank) - int(curr.rank)
-                if abs(delta) >= rank_thresh:
-                    direction = f"上升{delta}" if delta > 0 else f"下降{abs(delta)}"
-                    anomalies.append({
-                        "groupId": group.id,
-                        "groupName": group.name,
-                        "category": group.category,
-                        "skuCode": sku,
-                        "role": member.role,
-                        "kind": "rank_move",
-                        "period": curr_period[1],
-                        "previousValue": int(prev.rank),
-                        "currentValue": int(curr.rank),
-                        "delta": delta,
-                        "summary": f"[{group.name}·{role_tag}] {sku}({title}) 排名 #{prev.rank}→#{curr.rank} ({direction})",
-                    })
-
-            # 3) GMV spike / drop >= gmv_change_pct_threshold
-            if prev.gmv_cents > 0:
-                gmv_pct = ((curr.gmv_cents - prev.gmv_cents) / prev.gmv_cents) * 100.0
-                if abs(gmv_pct) >= gmv_thresh:
-                    anomalies.append({
-                        "groupId": group.id,
-                        "groupName": group.name,
-                        "category": group.category,
-                        "skuCode": sku,
-                        "role": member.role,
-                        "kind": "gmv_spike",
-                        "period": curr_period[1],
-                        "previousValue": int(prev.gmv_cents),
-                        "currentValue": int(curr.gmv_cents),
-                        "changePct": round(gmv_pct, 2),
-                        "summary": f"[{group.name}·{role_tag}] {sku}({title}) 销额 {prev.gmv_cents/100:.0f}→{curr.gmv_cents/100:.0f}元 ({gmv_pct:+.1f}%)",
-                    })
-
-        # 4) New dark-horse entrants in same category/scope not in previous Top 50
-        prev_top50 = {
-            s for s, e in prev_entries.items() if e.rank is not None and int(e.rank) <= 50
-        }
-        dark_horses = [
-            e
-            for s, e in curr_entries.items()
-            if s not in member_set
-            and e.rank is not None
-            and int(e.rank) <= 20
-            and s not in prev_top50
-        ]
-        dark_horses.sort(key=lambda e: (int(e.rank or 9999), -int(e.gmv_cents)))
-        for dh in dark_horses[:MAX_DARK_HORSE_PER_GROUP]:
-            dh_title = (dh.product_name or dh.sku_code)[:36]
-            anomalies.append({
-                "groupId": group.id,
-                "groupName": group.name,
-                "category": group.category,
-                "skuCode": dh.sku_code,
-                "role": "dark_horse",
-                "kind": "dark_horse",
-                "period": curr_period[1],
-                "previousValue": None,
-                "currentValue": int(dh.rank or 0),
-                "summary": f"[{group.name}·黑马] {dh.sku_code}({dh_title}) 新晋 Top#{dh.rank} 销额 {dh.gmv_cents/100:.0f}元",
-            })
-
-    digest = _format_anomaly_digest(today_sh, anomalies)
+    groups = [_compare_group(group, today) for group in qs[:MAX_GROUPS_LIST]]
+    done = [group for group in groups if group["state"] == "done"]
+    newest = max(done, key=lambda group: group["current"]["end"], default=None)
+    digest = _format_weekly_digest(groups)
+    paused = MarketBenchmarkMember.objects.filter(group__sentinel_enabled=False, role="own")
+    if group_ids is not None:
+        paused = paused.filter(group_id__in=list(group_ids))
     return {
+        "pausedOwnSkus": sorted(set(paused.values_list("sku_code", flat=True))),
         "status": "ok",
-        "asOfDate": today_sh,
+        "asOfDate": today.isoformat(),
+        "dataDate": max((group["latestDate"] for group in groups if group["latestDate"]), default=None),
+        "current": newest["current"] if newest else None,
+        "previous": newest["previous"] if newest else None,
         "groupsScanned": len(groups),
-        "anomalyCount": len(anomalies),
-        "anomalies": anomalies,
+        "insufficientCount": len(groups) - len(done),
+        "anomalyCount": sum(len(group["changes"]) + len(group["newcomers"]) for group in done),
+        "groups": groups,
         "digest": digest,
         "digestChars": len(digest),
         "digestBytes": len(digest.encode("utf-8")),
     }
+
+
+def list_benchmark_candidates(
+    *,
+    category: str,
+    scope: str = "pop",
+    ranking_dimension: str = "SKU",
+    skus: Sequence[str] | None = None,
+) -> dict[str, object]:
+    """常上榜的商品（不带 ``skus``），或指定商品各上榜几天（没上过榜的记 0）。"""
+    cat = _text(category, "类目", 200)
+    scp = _text(scope or "pop", "榜单范围", 100)
+    dim = _text(ranking_dimension or "SKU", "榜单维度", 8).upper()
+    if dim not in VALID_DIMENSIONS:
+        raise MarketApiError("榜单维度必须为 SKU 或 SPU")
+    wanted = None
+    if skus is not None:
+        wanted = list(dict.fromkeys(_text(sku, "SKU 编码", 128) for sku in skus))
+        if len(wanted) > MAX_CANDIDATE_SKUS:
+            raise MarketApiError(f"一次最多查 {MAX_CANDIDATE_SKUS} 个 SKU")
+    board = _daily_board(cat, scp, dim, "全部")
+    latest = _latest_day(board, "9999-12-31")
+    result: dict[str, object] = {"categoryFound": latest is not None,
+                                 "latestDate": latest.isoformat() if latest else None, "items": []}
+    days: dict[str, dict[str, dict]] = {}
+    codes = wanted or []
+    week_start = ""
+    if latest is not None:
+        start, end = _window(latest, CANDIDATE_DAYS)
+        week_start = _window(latest, WINDOW_DAYS)[0]
+        if wanted is None:
+            codes = list(board.filter(period_end__gte=start, period_end__lte=end).values("sku_code").annotate(
+                days21=Count("period_end", distinct=True),
+                days7=Count("period_end", distinct=True, filter=Q(period_end__gte=week_start)),
+            ).order_by("-days21", "-days7", "sku_code").values_list("sku_code", flat=True)[:MAX_CANDIDATES])
+        days = _daily_rows(board, start, end, codes) if codes else {}
+    owned = owned_codes(set(codes) if dim == "SKU" else set(), set(codes) if dim == "SPU" else set())
+    items = []
+    for code in codes:
+        rows = days.get(code, {})
+        week = {day: row for day, row in rows.items() if day >= week_start}
+        rank = _median_rank(week or rows)
+        items.append({"skuCode": code, **_identity(rows), "days21": len(rows), "days7": len(week),
+                      "medianRank": None if rank is None else _whole(rank), "isOwnBrand": code in owned})
+    if wanted is None:
+        items.sort(key=lambda item: (-item["days21"], -item["days7"], item["medianRank"] or 10**9, item["skuCode"]))
+    result["items"] = items
+    return result
 
 
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")

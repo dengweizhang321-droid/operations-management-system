@@ -9,7 +9,7 @@ MODULES = {
     "inventory", "product", "workflow", "import", "settings", "ai",
 }
 VIEWS = {
-    "n8n_workflows": {"all", "tmall", "jd", "douyin", "pdd", "erp", "jackyun", "tmall_warehouse", "jd_market", "jd_promotion", "jd_promotion_cut_meat", "jd_logistics", "jd_customer_service"},
+    "n8n_workflows": {"all", "tmall", "jd", "douyin", "pdd", "erp", "issues", "jackyun", "tmall_warehouse", "jd_market", "jd_promotion", "jd_promotion_cut_meat", "jd_logistics", "jd_customer_service"},
     "dashboard": {"overview"}, "shop": {"analysis", "outlets", "platforms", "products", "promotion"},
     "market": {"ranking", "overview", "compare", "settings"}, "customer_service": {"conversations", "manager"},
     "sales": {"overview", "channel", "category", "finance", "targets"},
