@@ -30,17 +30,30 @@ def _config():
 
 def _targets(config, principal):
     current_principal(principal, write=True)
-    bindings = [item for item in config["bindings"] if item["ownerEmail"] == principal.email.lower()
-        and item["role"] == principal.role and canonical(item["scope"]) == canonical(principal.scope)]
-    if len(bindings) != 1:
-        raise AiError("当前账号没有唯一的企业机器人身份绑定", "report_sender_unbound", 403)
-    binding = bindings[0]
-    bound = dingtalk.principal_for(config, binding["senderId"])
+    if dingtalk.use_account_directory(config):
+        from access_control.models import LoginIdentity
+        rows = list(LoginIdentity.objects.select_related("user").filter(
+            provider="dingtalk", corp_id=config["corpId"],
+            user_id=principal.email.lower(), status="active", bot_enabled=True,
+        ))
+        if len(rows) != 1:
+            raise AiError("当前账号没有唯一的企业机器人身份绑定", "report_sender_unbound", 403)
+        sender_id = rows[0].staff_id
+        binding = {"senderId": sender_id, "ownerEmail": principal.email.lower(),
+                   "role": principal.role, "scope": principal.scope}
+    else:
+        bindings = [item for item in config["bindings"] if item["ownerEmail"] == principal.email.lower()
+            and item["role"] == principal.role and canonical(item["scope"]) == canonical(principal.scope)]
+        if len(bindings) != 1:
+            raise AiError("当前账号没有唯一的企业机器人身份绑定", "report_sender_unbound", 403)
+        binding = bindings[0]
+        sender_id = binding["senderId"]
+    bound = dingtalk.principal_for(config, sender_id)
     if (bound.email, bound.role, canonical(bound.scope)) != (principal.email.lower(), principal.role, canonical(principal.scope)):
         raise AiError("企业机器人绑定身份已变化", "access_denied", 403)
-    result = [{"recipientId": "pi-recipient-" + digest([config["corpId"], config["robotCode"], "direct", binding["senderId"]])[:48],
+    result = [{"recipientId": "pi-recipient-" + digest([config["corpId"], config["robotCode"], "direct", sender_id])[:48],
         "recipientType": "direct", "recipientName": principal.display_name or principal.email,
-        "robotName": config["robotName"], "policyVersion": config["policyVersion"], "target": binding["senderId"]}]
+        "robotName": config["robotName"], "policyVersion": config["policyVersion"], "target": sender_id}]
     for group in config["groups"]:
         result.append({"recipientId": "pi-recipient-" + digest([config["corpId"], config["robotCode"], "group", group["id"]])[:48],
             "recipientType": "group", "recipientName": group["name"], "robotName": config["robotName"],

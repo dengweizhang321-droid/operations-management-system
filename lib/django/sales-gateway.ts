@@ -211,6 +211,7 @@ export type SalesGatewaySignatureInput = {
   bodySha256?: string;
   timestamp: number;
   requestId: string;
+  keyName?: "staff";
 };
 
 function serviceUnavailable(): PublicApiError {
@@ -435,6 +436,7 @@ function hex(bytes: ArrayBuffer): string {
 }
 
 function canonicalPrincipal(principal: AppPrincipal): string {
+  const stores = principal.scope?.stores;
   return JSON.stringify({
     email: principal.email,
     displayName: principal.displayName,
@@ -445,7 +447,10 @@ function canonicalPrincipal(principal: AppPrincipal): string {
           warehouses: principal.scope.warehouses,
           channels: principal.scope.channels,
           platforms: principal.scope.platforms,
+          ...(stores ? { stores } : {}),
         },
+    // Dropping these would turn a store account into one with no grants downstream.
+    ...(stores ? { pages: principal.pages ?? [], canViewCost: principal.canViewCost === true } : {}),
   });
 }
 
@@ -587,7 +592,7 @@ export async function createAccessControlGatewayAuthHeaders(
     "raw", encoder.encode(input.secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"],
   );
   const signature = hex(await crypto.subtle.sign("HMAC", key, encoder.encode(canonical)));
-  return new Headers({
+  const headers = new Headers({
     accept: "application/json",
     "x-teruisi-content-sha256": bodySha256,
     "x-teruisi-principal": principal,
@@ -595,6 +600,8 @@ export async function createAccessControlGatewayAuthHeaders(
     "x-teruisi-signature": `v1=${signature}`,
     "x-teruisi-timestamp": String(input.timestamp),
   });
+  if (input.keyName === "staff") headers.set("x-teruisi-key", "staff");
+  return headers;
 }
 
 /** Netshop has isolated reader/writer processes but shares the exact signed

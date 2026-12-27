@@ -41,6 +41,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import mac_verify_stack as stack_script  # noqa: E402
 import stack_layout  # noqa: E402
+import staff_entry_control  # noqa: E402
 from stack_process import (FrontendWorker, django_owned, acquire_lock, is_port_listening, wait_until,  # noqa: E402
                            confirmed_listeners, held_ports, port_released)
 
@@ -646,6 +647,9 @@ def do_publish(pull: bool, scheduled: bool, force: bool, include_dirty: bool) ->
                     log_line(f"警告：manage.py sync_local_skills 未完全成功（{sync_msg}）")
 
             ai_runtime_degraded = "AI runtime: unavailable" in status_res.stdout
+            staff_ok, staff_detail = staff_entry_control.update_after_publish(LAYOUT, outer_head)
+            if staff_detail != "disabled" and not staff_ok:
+                log_line(f"警告：员工入口更新未成功（{staff_detail}），保留上一版本；主系统发布仍成功。")
             out_receipt = {
                 "status": "deployed_and_ready",
                 "commit": outer_head,
@@ -658,6 +662,7 @@ def do_publish(pull: bool, scheduled: bool, force: bool, include_dirty: bool) ->
                 "restartSkipped": restart_skipped,
                 **({"aiRuntimeStatus": "unavailable"} if ai_runtime_degraded else {}),
                 **({"skillSyncWarning": skill_sync_warning} if skill_sync_warning else {}),
+                **({"staffEntryStatus": "ok" if staff_ok else staff_detail} if staff_detail != "disabled" else {}),
             }
             receipt_tmp = PUBLISHED_RECEIPT.with_name(f".publish-{token}.tmp")
             receipt_tmp.write_text(json.dumps(out_receipt, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

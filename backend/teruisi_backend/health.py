@@ -68,6 +68,21 @@ REQUIRED_ACCESS_CONTROL_COLUMNS = {
         "before_digest", "after_digest", "reason", "occurred_at",
     },
     "access_control_data_revisions": {"domain", "revision", "source_digest"},
+    "access_control_staff_profiles": {
+        "user_id", "job_label", "pages", "can_view_cost", "updated_at", "updated_by",
+    },
+    "access_control_login_identities": {
+        "user_id", "provider", "corp_id", "staff_id", "union_id", "bot_enabled", "status", "updated_at", "updated_by",
+    },
+    "access_control_login_states": {
+        "state_hash", "nonce_hash", "source_ip", "created_at", "expires_at", "used_at",
+    },
+    "access_control_sessions": {
+        "token_hash", "user_id", "user_version", "created_at", "expires_at", "revoked_at", "revoke_reason", "ip", "user_agent",
+    },
+    "access_control_access_events": {
+        "id", "user_email", "display_name_snapshot", "staff_id", "event_type", "reason", "page", "store_keys", "ip", "occurred_at",
+    },
 }
 REQUIRED_ACCESS_CONTROL_WRITER_COLUMNS = {
     **REQUIRED_ACCESS_CONTROL_COLUMNS,
@@ -106,8 +121,16 @@ ACCESS_CONTROL_WRITER_TABLE_PRIVILEGES = {
     "access_control_data_revisions": ("SELECT", "UPDATE"),
     "access_control_write_authority": ("SELECT",),
     "access_control_write_request_receipts": ("SELECT", "INSERT", "UPDATE"),
+    "access_control_staff_profiles": ("SELECT", "INSERT", "UPDATE"),
+    "access_control_login_identities": ("SELECT", "INSERT", "UPDATE", "DELETE"),
+    "access_control_login_states": ("SELECT", "INSERT", "UPDATE"),
+    "access_control_sessions": ("SELECT", "INSERT", "UPDATE"),
+    "access_control_access_events": ("SELECT", "INSERT", "UPDATE", "DELETE"),
 }
-ACCESS_CONTROL_WRITER_AUTO_ID_TABLES = ("access_control_permission_audits",)
+ACCESS_CONTROL_WRITER_AUTO_ID_TABLES = (
+    ("access_control_permission_audits", "sequence"),
+    ("access_control_access_events", "id"),
+)
 
 REQUIRED_SALES_OPTIONS_COLUMNS = {
     "sales_analysis_options": {"id", "platform", "shop", "channel", "first_date", "last_date", "row_count", "entry_json", "entry_digest"},
@@ -2999,10 +3022,10 @@ def _validate_access_control_writer_permissions(cursor) -> None:
     if cursor.fetchone()[0] != "off":
         raise ReadinessError("access_control_writer_database_read_only")
     _validate_access_control_table_permissions(cursor, ACCESS_CONTROL_WRITER_TABLE_PRIVILEGES)
-    for table in ACCESS_CONTROL_WRITER_AUTO_ID_TABLES:
+    for table, column in ACCESS_CONTROL_WRITER_AUTO_ID_TABLES:
         cursor.execute(
-            "SELECT pg_get_serial_sequence(%s,'sequence')",
-            [table],
+            "SELECT pg_get_serial_sequence(%s,%s)",
+            [table, column],
         )
         sequence_name = cursor.fetchone()[0]
         if not sequence_name:

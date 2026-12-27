@@ -352,6 +352,9 @@ def product_catalog(
     batches_all = _latest_batches(["jd_product_master", "tmall_product_master"])
     visible = [item for item in batches_all if not platforms or item.platform in platforms]
     outlet_keys = {(item["platform"], item["shopName"]) for item in outlets}
+    if principal.store_keys:
+        # Store-bound accounts must never see sibling shop names in the `shops` catalog list.
+        visible = [item for item in visible if (item.platform, item.shop_name) in outlet_keys]
     selected = [
         item
         for item in visible
@@ -468,12 +471,16 @@ def product_catalog(
             )
         item_dict, sales_code = _catalog_item(row, asset, include_source_snapshots=filter_binding is not None)
         if shop_goods_index is not None:
+            from .shop_goods_mapping import mapping_visibility_for_principal
+            _hide_cost, _hide_inventory = mapping_visibility_for_principal(principal)
             resolved_mapping = shop_goods_index.resolve(
                 platform=row.platform,
                 shop_name=row.shop_name,
                 sku_id=row.sku_id,
                 spu_id=row.spu_id,
                 merchant_code=sales_code or str(item_dict.get("productCode") or ""),
+                hide_cost=_hide_cost,
+                hide_inventory=_hide_inventory,
             )
             item_dict["erpMapping"] = resolved_mapping
             if resolved_mapping["status"] == "verified" and resolved_mapping["erpProductCode"]:
@@ -484,7 +491,12 @@ def product_catalog(
         for item in selected
         if item.platform == "京东"
     ]
-    allowed_channels = principal.scope["channels"] if principal.scope is not None else None
+    if principal.store_keys:
+        from .insights_common import authorized_stores
+        stores = authorized_stores(principal) or []
+        allowed_channels = [store.sales_channel for store in stores]
+    else:
+        allowed_channels = principal.scope["channels"] if principal.scope is not None else None
     metrics, sales_data, metrics_revision = sales_product_metrics(
         principal,
         identities=[
@@ -507,10 +519,16 @@ def product_catalog(
             code="service_unavailable",
             status=503,
         )
+    hide_cost = not bool(getattr(principal, "can_view_cost", True)) or bool(sales_data.get("costHidden"))
     items: list[dict[str, object]] = []
     for item, sales_code in internal_items:
         if item["platform"] == "京东":
             item.update(metrics.get((str(item["platform"]), str(item["shopName"]), sales_code), _empty_sales()))
+        if hide_cost:
+            item["costPriceCents"] = None
+            item["grossMarginRate"] = None
+            if isinstance(item.get("erpMapping"), dict) and "costPriceCents" in item["erpMapping"]:
+                item["erpMapping"] = {**item["erpMapping"], "costPriceCents": None}
         items.append(item)
     closing_freshness, closing_sales_revision = read_sales_consumer(
         principal, {"operation": "freshness"}
@@ -531,6 +549,7 @@ def product_catalog(
             "returned": len(items),
             "truncated": offset + len(items) < total,
         },
+        **({"costHidden": True} if hide_cost else {}),
     }
     if filter_binding is not None:
         erp_supported = filter_capabilities["fields"].get("erp_mapping_lookup") is True
@@ -785,11 +804,15 @@ def product_performance(
                 raise NetshopApiError("配对维度不一致")
             exact |= Q(platform=platform, shop_name=name, **{identity_field: product})
         rows = rows.filter(exact)
-    scope_revisions = list(
-        NetshopProductDailyScopeRevision.objects.filter(
-            platform__in=platforms or ["京东", "天猫"]
-        ).values_list("platform", "shop_name", "data_version")
+    scope_rev_qs = NetshopProductDailyScopeRevision.objects.filter(
+        platform__in=platforms or ["京东", "天猫"]
     )
+    if outlets:
+        outlet_rev_q = Q()
+        for outlet in outlets:
+            outlet_rev_q |= Q(platform=outlet["platform"], shop_name=outlet["shopName"])
+        scope_rev_qs = scope_rev_qs.filter(outlet_rev_q)
+    scope_revisions = list(scope_rev_qs.values_list("platform", "shop_name", "data_version"))
     snapshot = _canonical_token(
         {
             "version": 2,
@@ -1196,6 +1219,7 @@ def promotion_overview(
     outlets: Sequence[Mapping[str, str]],
     requested_period: Mapping[str, object],
     expected_snapshot_token: str | None = None,
+    restrict_filter_options: bool = False,
 ) -> dict[str, object]:
     shops, products, snapshot = _promotion_scope(
         platforms=platforms,
@@ -1285,6 +1309,8 @@ def promotion_overview(
     impressions = _zero(aggregate["impressions"])
     clicks = _zero(aggregate["clicks"])
     option_rows = NetshopPromotionShopDaily.objects.exclude(source_batch_id__startswith="excl-batch:").filter(platform__in=platforms)
+    if restrict_filter_options and outlets:
+        option_rows = _apply_platform_outlets(option_rows, platforms, outlets)
     option_values = list(
         option_rows.values("platform", "shop_name")
         .distinct()
@@ -1479,6 +1505,7 @@ def promotion_performance(
     platforms: Sequence[str],
     outlets: Sequence[Mapping[str, str]],
     requested_period: Mapping[str, object],
+    restrict_filter_options: bool = False,
 ) -> dict[str, object]:
     items = promotion_items(
         query=query,
@@ -1493,6 +1520,7 @@ def promotion_performance(
         outlets=outlets,
         requested_period=requested_period,
         expected_snapshot_token=str(items["snapshotToken"]),
+        restrict_filter_options=restrict_filter_options,
     )
     return {
         key: value

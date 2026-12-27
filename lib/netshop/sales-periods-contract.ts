@@ -11,6 +11,7 @@ export const salesPeriodMetricMetadata = {
   reportedGrossProfit: { basis: "persisted_gross_profit_may_be_write_chain_recomputed", originalFieldPresence: "unknown", historicalCostVerification: "unknown", historicalMappingVerification: "unknown", verification: "unverified_source", primaryMetricUse: "unavailable_or_partial" },
 } as const;
 export const salesPeriodMetrics = ["netSalesCents", "positiveSalesCents", "refundCents", "costCents", "grossProfitCents", "reportedGrossProfitCents", "feeCents", "netQuantity", "positiveQuantity", "returnQuantity", "netSalesExcludingAccessoriesCents"] as const;
+export const salesPeriodCostMetrics = ["costCents", "grossProfitCents", "reportedGrossProfitCents"] as const;
 export type SalesPeriodMetric = typeof salesPeriodMetrics[number];
 export type RawSalesIdentity = { platform: string; rawShopName: string; rawChannel: string };
 export type SalesWindowRequest = { startDate: string; endExclusive: string };
@@ -43,12 +44,13 @@ export type SalesPeriodsResponse = {
   metricSemantics: Record<string, string>; metricMetadata: typeof salesPeriodMetricMetadata;
   series?: SalesPeriodSeries;
   platformSeries?:SalesPlatformSeries;
+  costHidden?: true;
 };
 export const salesPeriodSeriesBasis = { date:"imported_business_date",bucket:"clipped_calendar_day_week_monday_sunday_month",orders:"distinct_ERP_order_no_within_exact_raw_identity_and_bucket",category:"native_resolved_category_cohort",completeness:"unknown" } as const;
 export const salesSeriesWindowColumns=["startDate","endDate","endExclusive","days"] as const;
 export const salesSeriesPointColumns=["window","values","rowCount","trustedOrderCount","missingOrderNoRows","netAmountPerOrderValue","observedDateCount","observedDateRanges"] as const;
 export type SalesPeriodSeriesPoint=[[string,string,string,number],Array<number|null>,number,number|null,number|null,number|null,number,Array<[string,string]>];
-export type SalesPeriodSeries = {schemaVersion:"netshop-sales-period-series-v1";projection:"native-period-tuples-v1";windowColumns:typeof salesSeriesWindowColumns;metricColumns:typeof salesPeriodMetrics;pointColumns:typeof salesSeriesPointColumns;scopeKey:string;intent:SalesPeriodSeriesIntent;periods:{current:SalesPeriodWindow;baseline:SalesPeriodWindow};basis:typeof salesPeriodSeriesBasis;metricMetadata:typeof salesPeriodMetricMetadata;sourceRevisions:SalesPeriodsResponse["sourceRevisions"];items:Array<{identity:RawSalesIdentity;identityKey:string;current:SalesPeriodSeriesPoint[];baseline:SalesPeriodSeriesPoint[]}>};
+export type SalesPeriodSeries = {schemaVersion:"netshop-sales-period-series-v1";projection:"native-period-tuples-v1";windowColumns:typeof salesSeriesWindowColumns;metricColumns:typeof salesPeriodMetrics;pointColumns:typeof salesSeriesPointColumns;scopeKey:string;intent:SalesPeriodSeriesIntent;periods:{current:SalesPeriodWindow;baseline:SalesPeriodWindow};basis:typeof salesPeriodSeriesBasis;metricMetadata:typeof salesPeriodMetricMetadata;sourceRevisions:SalesPeriodsResponse["sourceRevisions"];items:Array<{identity:RawSalesIdentity;identityKey:string;current:SalesPeriodSeriesPoint[];baseline:SalesPeriodSeriesPoint[]}>;costHidden?:true};
 export const salesPlatformSeriesBasis={...salesPeriodSeriesBasis,grouping:"exact_source_platform",membership:"complete_authorized_parent_raw_union"} as const;
 export type SalesPlatformSeries=Omit<SalesPeriodSeries,"schemaVersion"|"intent"|"basis"|"items">&{schemaVersion:"netshop-sales-platform-series-v1";intent:SalesPlatformSeriesIntent;basis:typeof salesPlatformSeriesBasis;items:Array<{platform:"京东"|"天猫";identityKey:string;rawMembers:RawSalesIdentity[];rawCandidateCount:number;availability:{status:"available"|"unavailable";reasonCode:"no_records"|null};current:SalesPeriodSeriesPoint[];baseline:SalesPeriodSeriesPoint[]}>};
 
@@ -104,12 +106,17 @@ export function validateSalesPeriodsRequest(value: unknown, internal = false) {
   if(Object.hasOwn(r,"expiresAtEpochMs")&&!number(r.expiresAtEpochMs))fail("内部UTC期限无效");
   return { operation: SALES_PERIODS_OPERATION, current:window(r.current),baseline:window(r.baseline),rawOutlets:identities.sort(compareIdentity),categories:(categories as string[]).slice().sort(byteCompare),q:q.trim(),page:Number(page),pageSize:Number(pageSize),expectedRevision:r.expectedRevision??null,snapshotToken:r.snapshotToken??null,...(seriesIntent?{seriesIntent}:{}),...(platformSeriesIntent?{platformSeriesIntent}:{}) };
 }
-function period(value: unknown, w: SalesPeriodWindow): SalesObservedPeriod {
+function period(value: unknown, w: SalesPeriodWindow, costHidden = false): SalesObservedPeriod {
   const r=record(value);keys(r,["values","rowCount","rowPresence","orders","observations"]);if(!number(r.rowCount)||r.rowPresence!==(Number(r.rowCount)>0))fail("销售有行状态不一致");
-  const values=record(r.values);keys(values,[...salesPeriodMetrics]);for(const v of Object.values(values))if(r.rowPresence?!number(v,-Number.MAX_SAFE_INTEGER):v!==null)fail("销售无记录不能补零或返回非法整数");
+  const values=record(r.values);keys(values,[...salesPeriodMetrics]);
+  for(const [k,v] of Object.entries(values)){
+    if(costHidden&&(salesPeriodCostMetrics as readonly string[]).includes(k)){
+      if(v!==null)fail("隐藏成本响应不得返回非空成本或毛利字段");
+    }else if(r.rowPresence?!number(v,-Number.MAX_SAFE_INTEGER):v!==null)fail("销售无记录不能补零或返回非法整数");
+  }
   if(r.rowPresence){
     for(const name of ["positiveSalesCents","refundCents","positiveQuantity","returnQuantity"] as const)if(!number(values[name]))fail("销售正向与退货绝对值不能为负");
-    if(values.netSalesCents!==Number(values.positiveSalesCents)-Number(values.refundCents)||values.netQuantity!==Number(values.positiveQuantity)-Number(values.returnQuantity)||values.grossProfitCents!==Number(values.netSalesCents)-Number(values.costCents))fail("销售签名净额、原数量或净额减成本口径不一致");
+    if(values.netSalesCents!==Number(values.positiveSalesCents)-Number(values.refundCents)||values.netQuantity!==Number(values.positiveQuantity)-Number(values.returnQuantity)||(!costHidden&&values.grossProfitCents!==Number(values.netSalesCents)-Number(values.costCents)))fail("销售签名净额、原数量或净额减成本口径不一致");
   }
   const o=record(r.orders);keys(o,["basis","trustedOrderCount","missingOrderNoRows","netAmountPerOrder"]);if(!enumValue(o.basis,["ERP_order_no_only_within_exact_raw_source_identity"]))fail("订单分母不能回退来源行键");
   if(r.rowPresence){if(!number(o.trustedOrderCount)||!number(o.missingOrderNoRows,0,r.rowCount)||o.trustedOrderCount>r.rowCount-o.missingOrderNoRows||(o.trustedOrderCount===0)!==(o.missingOrderNoRows===r.rowCount))fail("可信订单计数无效");}else if(o.trustedOrderCount!==null||o.missingOrderNoRows!==null)fail("无记录订单不能当零");
@@ -134,16 +141,17 @@ export function salesPeriodBuckets(w:SalesPeriodWindow,grain:SalesPeriodSeriesIn
   }
   return buckets;
 }
-export function restoreSalesPeriodSeriesPoint(value:unknown):{window:SalesPeriodWindow;facts:SalesObservedPeriod}{
+export function restoreSalesPeriodSeriesPoint(value:unknown,costHidden=false):{window:SalesPeriodWindow;facts:SalesObservedPeriod}{
   if(!Array.isArray(value)||value.length!==salesSeriesPointColumns.length||!Array.isArray(value[0])||value[0].length!==salesSeriesWindowColumns.length||!Array.isArray(value[1])||value[1].length!==salesPeriodMetrics.length||!number(value[2])||!Array.isArray(value[7])||value[7].some(row=>!Array.isArray(row)||row.length!==2))fail("原生元组窗口/值/计数/观察列长度或类型无效");
   const w=window(Object.fromEntries(salesSeriesWindowColumns.map((key,index)=>[key,value[0][index]])),true);
   const values=Object.fromEntries(salesPeriodMetrics.map((key,index)=>[key,value[1][index]]));
   const count=value[2],trusted=value[3],missing=value[4],reason=count===0?"no_records":missing?"missing_order_no":trusted===0?"zero_denominator":null;
   const facts={values,rowCount:count,rowPresence:count>0,orders:{basis:"ERP_order_no_only_within_exact_raw_source_identity",trustedOrderCount:trusted,missingOrderNoRows:missing,netAmountPerOrder:{unit:"CNY_CENT_PER_ORDER",value:value[5],numerator:values.netSalesCents,denominator:trusted,status:reason?"unavailable":"available",reasonCode:reason}},observations:{basis:"imported_business_date_records",requestedDays:w.days,observedDateCount:value[6],observedDateRanges:value[7].map(row=>({startDate:row[0],endDate:row[1]})),completeness:"unknown",absenceMeaning:"无记录日期不能判为店日缺源、真实零或完整结算"}};
-  return {window:w,facts:period(facts,w)};
+  return {window:w,facts:period(facts,w,costHidden)};
 }
-function series(value:unknown,expected:SalesPeriodSeriesIntent,parent:Record<string,unknown>,windows:{current:SalesPeriodWindow;baseline:SalesPeriodWindow}){
-  const s=record(value);keys(s,["schemaVersion","projection","windowColumns","metricColumns","pointColumns","scopeKey","intent","periods","basis","metricMetadata","sourceRevisions","items"]);
+function series(value:unknown,expected:SalesPeriodSeriesIntent,parent:Record<string,unknown>,windows:{current:SalesPeriodWindow;baseline:SalesPeriodWindow},costHidden=false){
+  const s=record(value);keys(s,["schemaVersion","projection","windowColumns","metricColumns","pointColumns","scopeKey","intent","periods","basis","metricMetadata","sourceRevisions","items",...(costHidden?["costHidden"]:[])]);
+  if(costHidden&&s.costHidden!==true)fail("隐藏成本序列缺少costHidden标记");
   if(!enumValue(s.schemaVersion,["netshop-sales-period-series-v1"])||!enumValue(s.projection,["native-period-tuples-v1"])||JSON.stringify(s.windowColumns)!==JSON.stringify(salesSeriesWindowColumns)||JSON.stringify(s.metricColumns)!==JSON.stringify(salesPeriodMetrics)||JSON.stringify(s.pointColumns)!==JSON.stringify(salesSeriesPointColumns)||s.scopeKey!==parent.scopeKey)fail("原生序列版本、列顺序或父范围错位");
   const intent=record(s.intent);keys(intent,["grain","rawOutlets"]);
   if(!enumValue(intent.grain,[expected.grain])||!Array.isArray(intent.rawOutlets)||JSON.stringify(intent.rawOutlets.map(row=>identity(row,true)))!==JSON.stringify(expected.rawOutlets))fail("图形精确身份或粒度不属于请求");
@@ -156,11 +164,12 @@ function series(value:unknown,expected:SalesPeriodSeriesIntent,parent:Record<str
   for(const [index,item] of s.items.entries()){
     const row=record(item);keys(row,["identity","identityKey","current","baseline"]);const id=identity(row.identity,true);
     if(identityKey(id)!==identityKey(expected.rawOutlets[index])||row.identityKey!==identityKey(id))fail("序列身份、规范key或排列越界");
-    for(const kind of ["current","baseline"] as const){const points=row[kind],expectedBuckets=salesPeriodBuckets(windows[kind],expected.grain);if(!Array.isArray(points)||points.length!==expectedBuckets.length)fail("序列须覆盖原期完整自然桶，缺桶不得截断");for(const [i,value]of points.entries()){const decoded=restoreSalesPeriodSeriesPoint(value);if(JSON.stringify(decoded.window)!==JSON.stringify(expectedBuckets[i]))fail("序列桶须按原窗口剪首尾自然周/月");}}
+    for(const kind of ["current","baseline"] as const){const points=row[kind],expectedBuckets=salesPeriodBuckets(windows[kind],expected.grain);if(!Array.isArray(points)||points.length!==expectedBuckets.length)fail("序列须覆盖原期完整自然桶，缺桶不得截断");for(const [i,value]of points.entries()){const decoded=restoreSalesPeriodSeriesPoint(value,costHidden);if(JSON.stringify(decoded.window)!==JSON.stringify(expectedBuckets[i]))fail("序列桶须按原窗口剪首尾自然周/月");}}
   }
 }
-function platformSeries(value:unknown,intent:SalesPlatformSeriesIntent,parent:Record<string,unknown>,spec:ReturnType<typeof validateSalesPeriodsRequest>){
-  const dto=record(value);keys(dto,["schemaVersion","projection","windowColumns","metricColumns","pointColumns","scopeKey","intent","periods","basis","metricMetadata","sourceRevisions","items"]);
+function platformSeries(value:unknown,intent:SalesPlatformSeriesIntent,parent:Record<string,unknown>,spec:ReturnType<typeof validateSalesPeriodsRequest>,costHidden=false){
+  const dto=record(value);keys(dto,["schemaVersion","projection","windowColumns","metricColumns","pointColumns","scopeKey","intent","periods","basis","metricMetadata","sourceRevisions","items",...(costHidden?["costHidden"]:[])]);
+  if(costHidden&&dto.costHidden!==true)fail("隐藏成本平台序列缺少costHidden标记");
   if(!enumValue(dto.schemaVersion,["netshop-sales-platform-series-v1"])||!enumValue(dto.projection,["native-period-tuples-v1"])||JSON.stringify(dto.windowColumns)!==JSON.stringify(salesSeriesWindowColumns)||JSON.stringify(dto.metricColumns)!==JSON.stringify(salesPeriodMetrics)||JSON.stringify(dto.pointColumns)!==JSON.stringify(salesSeriesPointColumns)||dto.scopeKey!==parent.scopeKey)fail("平台序列协议、列顺序或父范围无效");
   const actualIntent=record(dto.intent);keys(actualIntent,["grain","platformNames"]);if(!enumValue(actualIntent.grain,[intent.grain])||JSON.stringify(actualIntent.platformNames)!==JSON.stringify(intent.platformNames))fail("平台序列意图不属于请求");
   const periods=record(dto.periods);keys(periods,["current","baseline"]);for(const kind of ["current","baseline"] as const)if(JSON.stringify(window(periods[kind],true))!==JSON.stringify(spec[kind]))fail("平台序列独立期间错位");
@@ -176,7 +185,7 @@ function platformSeries(value:unknown,intent:SalesPlatformSeriesIntent,parent:Re
     for(const value of row.rawMembers){const id=identity(value),key=identityKey(id);if(id.platform!==name||previous&&compareIdentity(previous,id)>=0||members.has(key)||spec.rawOutlets.length&&!spec.rawOutlets.some(r=>identityKey(r)===key))fail("平台RAW成员重复、乱序、跨平台或越出父范围");members.add(key);previous=id;}
     const state=record(row.availability);keys(state,["status","reasonCode"]);const present=row.rawCandidateCount>0;if(!enumValue(state.status,[present?"available":"unavailable"])||state.reasonCode!==(present?null:"no_records"))fail("授权空平台不可伪造真实零");
     let records=0;
-    for(const kind of ["current","baseline"] as const){const points=row[kind],expected=salesPeriodBuckets(spec[kind],intent.grain);if(!Array.isArray(points)||points.length!==expected.length)fail("平台序列须包含完整自然桶");for(const [i,point]of points.entries()){const p=restoreSalesPeriodSeriesPoint(point);if(JSON.stringify(p.window)!==JSON.stringify(expected[i]))fail("平台日期桶越界或本基期混用");records+=p.facts.rowCount;}}
+    for(const kind of ["current","baseline"] as const){const points=row[kind],expected=salesPeriodBuckets(spec[kind],intent.grain);if(!Array.isArray(points)||points.length!==expected.length)fail("平台序列须包含完整自然桶");for(const [i,point]of points.entries()){const p=restoreSalesPeriodSeriesPoint(point,costHidden);if(JSON.stringify(p.window)!==JSON.stringify(expected[i]))fail("平台日期桶越界或本基期混用");records+=p.facts.rowCount;}}
     if(present!==(records>0))fail("平台成员状态与两期记录不一致");
   }
   if(members.size>Number(count))fail("平台RAW集合超过父候选范围");
@@ -187,7 +196,9 @@ function platformSeries(value:unknown,intent:SalesPlatformSeriesIntent,parent:Re
 export function decodeSalesPeriodsForRequest(value: unknown, request: SalesPeriodsRequest | SalesPeriodsRpcRequest, revision: string | null): SalesPeriodsResponse {
   if(utf8(JSON.stringify(value)).length>2*1024*1024)fail("完整销售响应超过2MiB");
   const spec=validateSalesPeriodsRequest(request,Object.hasOwn(request,"expiresAtEpochMs")),r=record(value);
-  keys(r,["schemaVersion","operation","scopeKey","snapshotToken","requestedScope","scopeMode","periods","periodTotals","items","candidatePagination","latestRelevantBatch","sourceRevisions","metricSemantics","metricMetadata",...(spec.seriesIntent?["series"]:[]),...(spec.platformSeriesIntent?["platformSeries"]:[])]);
+  if(Object.hasOwn(r,"costHidden")&&r.costHidden!==true)fail("销售costHidden标记非法");
+  const costHidden=r.costHidden===true;
+  keys(r,["schemaVersion","operation","scopeKey","snapshotToken","requestedScope","scopeMode","periods","periodTotals","items","candidatePagination","latestRelevantBatch","sourceRevisions","metricSemantics","metricMetadata",...(spec.seriesIntent?["series"]:[]),...(spec.platformSeriesIntent?["platformSeries"]:[]),...(costHidden?["costHidden"]:[])]);
   if(!enumValue(r.schemaVersion,[SALES_PERIODS_SCHEMA])||!enumValue(r.operation,[SALES_PERIODS_OPERATION])||!token(r.scopeKey)||!token(r.snapshotToken)||!isSalesRevisionPair(revision)||spec.expectedRevision&&spec.expectedRevision!==revision||spec.snapshotToken&&spec.snapshotToken!==r.snapshotToken)fail("销售协议、拥有方版本或范围token错位");
   const expectedScope={current:spec.current,baseline:spec.baseline,rawOutlets:spec.rawOutlets,categories:spec.categories};
   const scope=record(r.requestedScope);keys(scope,["current","baseline","rawOutlets","categories",...(spec.seriesIntent?["seriesIntent"]:[]),...(spec.platformSeriesIntent?["platformSeriesIntent"]:[])]);
@@ -198,16 +209,16 @@ export function decodeSalesPeriodsForRequest(value: unknown, request: SalesPerio
   if(JSON.stringify(window(scope.current,true))!==JSON.stringify(expectedScope.current)||JSON.stringify(window(scope.baseline,true))!==JSON.stringify(expectedScope.baseline)||JSON.stringify(normalizedOutlets)!==JSON.stringify(expectedScope.rawOutlets)||JSON.stringify(scope.categories)!==JSON.stringify(expectedScope.categories))fail("销售响应属于其他窗口或原始身份范围");
   if(!enumValue(r.scopeMode,["restricted","unrestricted"]))fail("销售授权模式无效");
   const windows=record(r.periods),totals=record(r.periodTotals);keys(windows,["current","baseline"]);keys(totals,["current","baseline"]);
-  for(const kind of ["current","baseline"] as const){const actual=window(windows[kind],true);if(JSON.stringify(actual)!==JSON.stringify(spec[kind]))fail("用户独立窗口被调整");period(totals[kind],actual);}
+  for(const kind of ["current","baseline"] as const){const actual=window(windows[kind],true);if(JSON.stringify(actual)!==JSON.stringify(spec[kind]))fail("用户独立窗口被调整");period(totals[kind],actual,costHidden);}
   const p=record(r.candidatePagination);keys(p,["collection","candidateCount","filteredCount","q","page","pageSize","returned","hasMore","truncated"]);
   if(!enumValue(p.collection,["authorized_two_period_union_before_search_pagination"])||!number(p.page,1,10000)||!number(p.pageSize,1,100)||p.page!==spec.page||p.pageSize!==spec.pageSize||p.q!==spec.q||!number(p.candidateCount)||!number(p.filteredCount,0,Number(p.candidateCount))||!number(p.returned,0,spec.pageSize)||p.truncated!==false||p.returned!==Math.min(spec.pageSize,Math.max(0,Number(p.filteredCount)-(spec.page-1)*spec.pageSize))||p.hasMore!==(spec.page*spec.pageSize<Number(p.filteredCount))||!Array.isArray(r.items)||r.items.length!==p.returned)fail("两期完整候选分页不一致");
-  let last:RawSalesIdentity|null=null;for(const item of r.items){const x=record(item);keys(x,["identity","identityKey","current","baseline"]);const id=identity(x.identity);if(x.identityKey!==identityKey(id)||last&&compareIdentity(last,id)>=0||spec.rawOutlets.length&&!spec.rawOutlets.some(selected=>identityKey(selected)===identityKey(id)))fail("候选原始身份重复、越界或非有序");last=id;period(x.current,spec.current);period(x.baseline,spec.baseline);if(record(x.current).rowCount===0&&record(x.baseline).rowCount===0)fail("候选必须来自两期完整union");}
+  let last:RawSalesIdentity|null=null;for(const item of r.items){const x=record(item);keys(x,["identity","identityKey","current","baseline"]);const id=identity(x.identity);if(x.identityKey!==identityKey(id)||last&&compareIdentity(last,id)>=0||spec.rawOutlets.length&&!spec.rawOutlets.some(selected=>identityKey(selected)===identityKey(id)))fail("候选原始身份重复、越界或非有序");last=id;period(x.current,spec.current,costHidden);period(x.baseline,spec.baseline,costHidden);if(record(x.current).rowCount===0&&record(x.baseline).rowCount===0)fail("候选必须来自两期完整union");}
   if(!Array.isArray(r.sourceRevisions)||r.sourceRevisions.length!==1)fail("销售参与向量必须完整且独占所属kind");const source=record(r.sourceRevisions[0]);keys(source,["domain","kind","scopeKey","revision"]);if(!enumValue(source.domain,["sales"])||!enumValue(source.kind,["sales_erp_revision_pair"])||source.scopeKey!==r.scopeKey||source.revision!==revision)fail("销售pair不能混为其他域digest版本");
   if(r.latestRelevantBatch!==null){const b=record(r.latestRelevantBatch);keys(b,["id","source","completedAt","rowCount"]);if(!text(b.id,200)||!text(b.source,200)||b.completedAt!==null&&!text(b.completedAt,100)||!number(b.rowCount))fail("相关导入批次无效");}
   const definitions=record(r.metricSemantics);if(["date","netSalesCents","costCents","grossProfitCents","reportedGrossProfitCents","quantity","orders","category"].some(key=>!text(definitions[key],2000))||Object.values(definitions).some(value=>!text(value,2000)))fail("ERP来源口径未完整声明");
   const metadata=record(r.metricMetadata);keys(metadata,Object.keys(salesPeriodMetricMetadata));
   for(const name of Object.keys(salesPeriodMetricMetadata) as Array<keyof typeof salesPeriodMetricMetadata>){const expected=salesPeriodMetricMetadata[name],actual=record(metadata[name]);keys(actual,Object.keys(expected));for(const [field,meaning] of Object.entries(expected))if(!enumValue(actual[field],[meaning]))fail("原生单位或成本证据不能伪装为已验证");}
-  if(spec.seriesIntent)series(r.series,spec.seriesIntent,r,{current:spec.current,baseline:spec.baseline});
-  if(spec.platformSeriesIntent)platformSeries(r.platformSeries,spec.platformSeriesIntent,r,spec);
+  if(spec.seriesIntent)series(r.series,spec.seriesIntent,r,{current:spec.current,baseline:spec.baseline},costHidden);
+  if(spec.platformSeriesIntent)platformSeries(r.platformSeries,spec.platformSeriesIntent,r,spec,costHidden);
   return r as SalesPeriodsResponse;
 }

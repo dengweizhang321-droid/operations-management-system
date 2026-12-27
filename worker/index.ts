@@ -11,6 +11,14 @@ import { evaluateSameOriginWriteGate } from "./same-origin-write-gate";
 import { evaluateProxyHeaderGuard } from "./proxy-header-guard";
 import { bootWarmupSkipFor, isBootWarmupRequest, type BootWarmupSkip } from "./boot-warmup";
 import { warmHomeCaches } from "./home-cache-warmup";
+import {
+  applyStaffSecurityHeaders,
+  getStaffPublicOrigin,
+  isStaffEntryMisconfigured,
+  isStaffEntryMode,
+  matchStaffRoute,
+  verifyStaffGateHeader,
+} from "../lib/auth/staff-entry";
 
 interface Env {
   ASSETS: Fetcher;
@@ -19,6 +27,10 @@ interface Env {
   TERUISI_LOCAL_DIRECT_ACCESS?: string;
   TERUISI_PROXY_HEADER_GUARD?: string;
   TERUISI_RUNTIME_ENV?: string;
+  TERUISI_ENTRY_MODE?: string;
+  TERUISI_STAFF_GATE_SECRET?: string;
+  TERUISI_STAFF_PUBLIC_ORIGIN?: string;
+  VITE_TERUISI_LOCAL_BUILD?: string;
   IMAGES: {
     info(stream: ReadableStream): Promise<{ width?: number; height?: number }>;
     input(stream: ReadableStream): {
@@ -143,6 +155,10 @@ function allowsLocalHealthRequest(request: Request, env: Env) {
 
 const worker = {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    if (isStaffEntryMode(env)) {
+      return handleStaffEntryRequest(request, env, ctx);
+    }
+
     const url = new URL(request.url);
 
     // Local anonymous admin is useful for the controlled desktop launcher, but
@@ -216,9 +232,53 @@ const worker = {
     return enforceDynamicCachePolicy(request, response);
   },
   async scheduled(_controller: ScheduledController, env: Env, _ctx: ExecutionContext) {
+    if (isStaffEntryMode(env)) return;
     void _ctx;
     await runScheduledMarketMaintenance({ marketImageBucket: env.SALES_IMPORT_FILES });
   },
 };
 
 export default worker;
+
+async function handleStaffEntryRequest(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+  const viteLocalBuild = (
+    import.meta as ImportMeta & { readonly env?: { readonly VITE_TERUISI_LOCAL_BUILD?: string } }
+  ).env?.VITE_TERUISI_LOCAL_BUILD?.trim().toLowerCase() === "true";
+  if (isStaffEntryMisconfigured(env, viteLocalBuild)) {
+    return Response.json(
+      { error: "员工入口配置不安全，已暂停服务", code: "service_unavailable" },
+      { status: 503, headers: { "cache-control": "no-store" } },
+    );
+  }
+  if (!verifyStaffGateHeader(request, env)) {
+    return Response.json(
+      { error: "请通过员工入口网关访问", code: "access_denied" },
+      { status: 403, headers: { "cache-control": "no-store" } },
+    );
+  }
+  const parsed = new URL(request.url);
+  const rawTarget = `${parsed.pathname}${parsed.search}`;
+  const match = matchStaffRoute(request.method, rawTarget);
+  if (!match.allowed) {
+    return new Response(null, { status: 404, headers: { "cache-control": "no-store" } });
+  }
+  if (request.method.toUpperCase() === "POST") {
+    const publicOrigin = getStaffPublicOrigin(env);
+    if (!publicOrigin) {
+      return Response.json(
+        { error: "员工入口公开地址未配置", code: "service_unavailable" },
+        { status: 503, headers: { "cache-control": "no-store" } },
+      );
+    }
+    const crossSite = evaluateSameOriginWriteGate(request, { expectedOrigin: publicOrigin, allowExempt: false });
+    if (crossSite) return crossSite;
+  }
+  const response = await handler.fetch(request, env, ctx);
+  const headers = new Headers(response.headers);
+  applyStaffSecurityHeaders(headers, match.cacheable);
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}

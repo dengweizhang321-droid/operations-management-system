@@ -10,6 +10,13 @@ import {
   decideLocalDirectAccess,
   isLoopbackRequestHost,
 } from "@/lib/auth/local-direct-access";
+import { isPageId, type PageId } from "@/lib/auth/page-catalog";
+import {
+  STAFF_SESSION_COOKIE_NAME,
+  isStaffEntryMisconfigured,
+  isStaffEntryMode,
+  readCookieValue,
+} from "@/lib/auth/staff-entry";
 
 export const BOOTSTRAP_ADMIN_EMAIL = "dengweizhang321@gmail.com";
 
@@ -27,6 +34,8 @@ export type AppDataScope = {
   warehouses: string[];
   channels: string[];
   platforms: string[];
+  /** Present only on store-bound accounts, whose three other lists are empty. */
+  stores?: string[];
 } | null;
 
 export type AppPrincipal = {
@@ -34,7 +43,25 @@ export type AppPrincipal = {
   displayName: string;
   role: AppRole;
   scope: AppDataScope;
+  /** Set only on store-bound accounts; every other account is not limited by them. */
+  pages?: PageId[];
+  canViewCost?: boolean;
 };
+
+export type AppPrincipalRequirement = {
+  /**
+   * How a route opens itself to store-bound accounts. A route that sets it must
+   * also limit what it reads to `resolvePrincipalStores(principal.scope.stores)`;
+   * `scope.stores` itself still lists stores disabled since. Without it they get 403.
+   */
+  storeScoped?: { page: PageId | readonly PageId[] };
+};
+
+function hasGrantedStorePage(granted: readonly PageId[], required: PageId | readonly PageId[] | undefined): boolean {
+  if (!required) return false;
+  if (typeof required === "string") return granted.includes(required);
+  return required.some((page) => granted.includes(page));
+}
 
 export class AuthorizationError extends Error {
   readonly status: 401 | 403 | 503;
@@ -54,6 +81,7 @@ export class AuthorizationError extends Error {
 
 export async function requireAppPrincipal(
   allowedRoles: readonly AppRole[] = appRoles,
+  requirement: AppPrincipalRequirement = {},
 ): Promise<AppPrincipal> {
   const viteEnvironment = (
     import.meta as ImportMeta & {
@@ -64,6 +92,66 @@ export async function requireAppPrincipal(
       };
     }
   ).env;
+  const viteLocalBuild =
+    viteEnvironment?.VITE_TERUISI_LOCAL_BUILD?.trim().toLowerCase() === "true"
+    || (typeof env.VITE_TERUISI_LOCAL_BUILD === "string"
+      && env.VITE_TERUISI_LOCAL_BUILD.trim().toLowerCase() === "true");
+
+  // Staff entry: strictly session-cookie only; local direct access and oai-* headers are unreachable.
+  if (isStaffEntryMode(env)) {
+    if (isStaffEntryMisconfigured(env, viteLocalBuild)) {
+      throw new AuthorizationError(503, "service_unavailable", "员工入口配置不安全，已暂停服务");
+    }
+    const requestHeaders = await headers();
+    const sessionToken = readCookieValue(requestHeaders.get("cookie"), STAFF_SESSION_COOKIE_NAME);
+    if (!sessionToken) {
+      throw new AuthorizationError(401, "authentication_required", "请先使用钉钉扫码登录");
+    }
+    let row: ResolvedUser;
+    try {
+      const result = await createDjangoAccessControlService().request<{ user?: unknown }>(
+        { email: "staff-session@teruisi.internal", displayName: "Staff Session", role: "viewer", scope: null },
+        {
+          method: "POST",
+          path: "/api/access-control/session/resolve",
+          service: "reader",
+          payload: { token: sessionToken },
+          staffAuth: true,
+        },
+      );
+      row = parseResolvedStaffUser(result.data.user);
+    } catch (error) {
+      if (error instanceof AccessControlServiceError && (error.status === 401 || error.status === 403)) {
+        throw new AuthorizationError(401, "authentication_required", "登录已失效，请重新扫码登录");
+      }
+      throw new AuthorizationError(503, "service_unavailable", "登录验证服务暂时不可用，请稍后重试");
+    }
+    if (row.role !== "viewer" || !row.scope?.stores?.length) {
+      throw new AuthorizationError(403, "access_denied", "员工入口仅支持已分配店铺的只读账号");
+    }
+    if (!allowedRoles.includes("viewer")) {
+      throw new AuthorizationError(403, "insufficient_role", "当前账号没有执行此操作的权限");
+    }
+    if (!hasGrantedStorePage(row.pages, requirement.storeScoped?.page)) {
+      throw new AuthorizationError(403, "access_denied", "当前账号只能访问已开放的本店页面");
+    }
+    const { resolvePrincipalStores, StoreScopeError } = await import("@/lib/auth/store-scope");
+    try {
+      resolvePrincipalStores(row.scope.stores);
+    } catch (error) {
+      if (error instanceof StoreScopeError) throw new AuthorizationError(403, "access_denied", error.message);
+      throw new AuthorizationError(503, "service_unavailable", "店铺名单暂时不可用，请稍后重试");
+    }
+    return {
+      email: row.email,
+      displayName: row.displayName,
+      role: "viewer",
+      scope: row.scope,
+      pages: row.pages,
+      canViewCost: row.canViewCost,
+    };
+  }
+
   const localAccess = decideLocalDirectAccess(allowedRoles, {
     enabled:
       typeof env.TERUISI_LOCAL_DIRECT_ACCESS === "string"
@@ -76,11 +164,7 @@ export async function requireAppPrincipal(
     viteDevelopment: viteEnvironment?.DEV === true,
     viteProduction: viteEnvironment?.PROD === true,
     nodeEnvironment: process.env.NODE_ENV,
-    localBuild:
-      viteEnvironment?.VITE_TERUISI_LOCAL_BUILD?.trim().toLowerCase() ===
-        "true" ||
-      (typeof env.VITE_TERUISI_LOCAL_BUILD === "string" &&
-        env.VITE_TERUISI_LOCAL_BUILD.trim().toLowerCase() === "true"),
+    localBuild: viteLocalBuild,
   });
 
   if (localAccess === "allowed") {
@@ -119,7 +203,7 @@ export async function requireAppPrincipal(
     role: "viewer",
     scope: null,
   };
-  let row: { email: string; displayName: string; role: string; status: string; scope: AppDataScope };
+  let row: ResolvedUser;
   try {
     const result = await createDjangoAccessControlService().request<{ user?: unknown }>(
       edgeIdentity,
@@ -150,12 +234,26 @@ export async function requireAppPrincipal(
     );
   }
 
-  return {
+  const principal: AppPrincipal = {
     email: row.email,
     displayName: row.displayName,
     role: row.role,
     scope: row.scope,
   };
+  if (!row.scope?.stores) return principal;
+
+  if (row.role !== "viewer" || !hasGrantedStorePage(row.pages, requirement.storeScoped?.page)) {
+    throw new AuthorizationError(403, "access_denied", "当前账号只能访问已开放的本店页面");
+  }
+  // Loaded only for store accounts, so a registry problem cannot affect anyone else.
+  const { resolvePrincipalStores, StoreScopeError } = await import("@/lib/auth/store-scope");
+  try {
+    resolvePrincipalStores(row.scope.stores);
+  } catch (error) {
+    if (error instanceof StoreScopeError) throw new AuthorizationError(403, "access_denied", error.message);
+    throw new AuthorizationError(503, "service_unavailable", "店铺名单暂时不可用，请稍后重试");
+  }
+  return { ...principal, pages: row.pages, canViewCost: row.canViewCost };
 }
 
 /**
@@ -187,10 +285,28 @@ function isAppRole(value: string): value is AppRole {
   return appRoles.includes(value as AppRole);
 }
 
-function parseResolvedUser(
-  value: unknown,
-  expectedEmail: string,
-): { email: string; displayName: string; role: string; status: string; scope: AppDataScope } {
+type ResolvedUser = {
+  email: string;
+  displayName: string;
+  role: string;
+  status: string;
+  scope: AppDataScope;
+  pages: PageId[];
+  canViewCost: boolean;
+};
+
+function parseResolvedStaffUser(value: unknown): ResolvedUser {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error("invalid access-control staff session response");
+  }
+  const row = value as Record<string, unknown>;
+  if (typeof row.email !== "string" || !row.email.trim()) {
+    throw new Error("invalid access-control staff session response");
+  }
+  return parseResolvedUser(value, row.email.trim().toLowerCase());
+}
+
+function parseResolvedUser(value: unknown, expectedEmail: string): ResolvedUser {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     throw new Error("invalid access-control principal response");
   }
@@ -205,6 +321,9 @@ function parseResolvedUser(
     role: row.role,
     status: row.status,
     scope: parseScope(row.scope),
+    // Missing grants mean none.
+    pages: Array.isArray(row.pages) ? row.pages.filter(isPageId) : [],
+    canViewCost: row.canViewCost === true,
   };
 }
 
@@ -214,15 +333,22 @@ function parseScope(value: unknown): AppDataScope {
     throw new Error("invalid access-control scope response");
   }
   const record = value as Record<string, unknown>;
-  if (Object.keys(record).length !== 3
+  const storeBound = "stores" in record;
+  if (Object.keys(record).length !== (storeBound ? 4 : 3)
     || !("warehouses" in record) || !("channels" in record) || !("platforms" in record)) {
     throw new Error("invalid access-control scope response");
   }
-  return {
+  const dimensions = {
     warehouses: strictStringArray(record.warehouses),
     channels: strictStringArray(record.channels),
     platforms: strictStringArray(record.platforms),
   };
+  if (!storeBound) return dimensions;
+  const stores = strictStringArray(record.stores);
+  if (stores.length === 0 || Object.values(dimensions).some((items) => items.length > 0)) {
+    throw new Error("invalid access-control scope response");
+  }
+  return { ...dimensions, stores };
 }
 
 function strictStringArray(value: unknown): string[] {

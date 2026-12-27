@@ -1,5 +1,5 @@
 import { authorizationErrorResponse, requireAppPrincipal } from "@/lib/auth/authorization";
-import { netshopOutletsForPrincipal, netshopPlatformsForPrincipal } from "@/lib/netshop/access";
+import { applyNetshopStoreQueryParams, netshopOutletsForPrincipal, netshopPlatformsForPrincipal } from "@/lib/netshop/access";
 import {
   createDjangoNetshopService,
   NETSHOP_PROMOTION_OVERVIEW_PATH,
@@ -13,8 +13,8 @@ import {
 
 export async function GET(request: Request) {
   try {
-    const principal = await requireAppPrincipal();
-    const params = new URL(request.url).searchParams;
+    const principal = await requireAppPrincipal(undefined, { storeScoped: { page: "promotion" } });
+    const params = applyNetshopStoreQueryParams(principal, new URL(request.url).searchParams);
     const period = resolveNetshopQueryPeriod(params.get("startDate"), params.get("endDate"));
     if (!period) throw new NetshopQueryError("invalid_date_range", "推广概览必须显式提供 startDate 和 endDate");
     if (params.has("shop")) {

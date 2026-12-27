@@ -1,5 +1,5 @@
 import { authorizationErrorResponse, requireAppPrincipal } from "@/lib/auth/authorization";
-import { netshopOutletsForPrincipal, netshopPlatformsForPrincipal } from "@/lib/netshop/access";
+import { applyNetshopStoreQueryParams, netshopOutletsForPrincipal, netshopPlatformsForPrincipal } from "@/lib/netshop/access";
 import {
   createDjangoNetshopService,
   NETSHOP_PROMOTION_ITEMS_PATH,
@@ -16,8 +16,8 @@ import {
 
 export async function GET(request: Request) {
   try {
-    const principal = await requireAppPrincipal();
-    const params = new URL(request.url).searchParams;
+    const principal = await requireAppPrincipal(undefined, { storeScoped: { page: "promotion" } });
+    const params = applyNetshopStoreQueryParams(principal, new URL(request.url).searchParams);
     readNetshopQueryInteger(params.get("page"), "page", 1, 1, NETSHOP_QUERY_MAX_PAGE);
     readNetshopQueryInteger(params.get("pageSize"), "pageSize", 20, 1, NETSHOP_PROMOTION_QUERY_MAX_PAGE_SIZE);
     const period = resolveNetshopQueryPeriod(params.get("startDate"), params.get("endDate"));

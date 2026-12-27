@@ -115,7 +115,7 @@ export default function SalesDetailDrawer({ target, query, identity, onClose }: 
           {kpi("净销售额", money(detail.current.netSalesCents), `上期 ${money(detail.previous.netSalesCents)}`, detail.mom)}
           {kpi("同比", rate(detail.yoy), `去年同期 ${money(detail.yearAgo.netSalesCents)}`)}
           {shop ? <>
-            {kpi("大毛利率", share(detail.current.grossMarginRate), `上期 ${share(detail.previous.grossMarginRate)}`)}
+            {!value?.costHidden && kpi("大毛利率", share(detail.current.grossMarginRate), `上期 ${share(detail.previous.grossMarginRate)}`)}
             {kpi("订单数", detail.current.orderCount.toLocaleString("zh-CN"), `客单价 ${money(detail.current.averageOrderValueCents)}`)}
           </> : <>
             {kpi("平台", `${category?.totals.platformCount ?? 0} 个`, "有销售的平台")}
@@ -129,9 +129,9 @@ export default function SalesDetailDrawer({ target, query, identity, onClose }: 
             <tbody>{shop.categories.map(row => <tr key={row.category}><td>{row.category}</td><td className="num">{money(row.netSalesCents)}</td><td className="num">{share(row.shareRate)}</td><td className={`num ${tone(row.mom)}`}>{rate(row.mom)}</td><td className={`num ${tone(row.yoy)}`}>{rate(row.yoy)}</td></tr>)}</tbody></table></div>
           {!shop.categories.length && <p>当前范围没有类目记录。</p>}</section>}
         {category && <section><h3>平台店铺分布 · 同一时间窗 · 按净销售额</h3>{category.platforms.map(platform => <section className="sales-detail-platform" key={platform.platform}>
-          <div className="sales-detail-platform-heading"><strong>{platform.platform} · {platform.shopCount} 个店铺</strong><span>{money(platform.netSalesCents)} 元 · 贡献 {share(platform.shareRate)} · 大毛利率 {share(platform.grossMarginRate)}</span></div>
-          <div className="data-table-wrap"><table className="data-table" data-column-filter-scope={category.pagination.truncated ? "none" : "full"}><thead><tr><th>店铺</th><th className="num">净销售额</th><th className="num">贡献率</th><th className="num">净销量</th><th className="num">退款金额</th><th className="num">退货率</th><th className="num">毛利额</th><th className="num">毛利率</th><th>走势</th></tr></thead>
-            <tbody>{platform.shops.map(row => <tr key={row.shop}><td>{row.shop}</td><td className="num">{money(row.netSalesCents)}</td><td className="num">{share(row.shareRate)}</td><td className="num">{row.netQuantity.toLocaleString("zh-CN")}</td><td className="num">{money(row.refundAmountCents)}</td><td className="num">{share(row.refundRate)}</td><td className="num">{money(row.grossProfitCents)}</td><td className="num">{share(row.grossMarginRate)}</td><td><SalesSparkline points={row.daily} /></td></tr>)}</tbody></table></div>
+          <div className="sales-detail-platform-heading"><strong>{platform.platform} · {platform.shopCount} 个店铺</strong><span>{money(platform.netSalesCents)} 元 · 贡献 {share(platform.shareRate)}{!category.costHidden ? ` · 大毛利率 ${share(platform.grossMarginRate)}` : ""}</span></div>
+          <div className="data-table-wrap"><table className="data-table" data-column-filter-scope={category.pagination.truncated ? "none" : "full"}><thead><tr><th>店铺</th><th className="num">净销售额</th><th className="num">贡献率</th><th className="num">净销量</th><th className="num">退款金额</th><th className="num">退货率</th>{!category.costHidden && <><th className="num">毛利额</th><th className="num">毛利率</th></>}<th>走势</th></tr></thead>
+            <tbody>{platform.shops.map(row => <tr key={row.shop}><td>{row.shop}</td><td className="num">{money(row.netSalesCents)}</td><td className="num">{share(row.shareRate)}</td><td className="num">{row.netQuantity.toLocaleString("zh-CN")}</td><td className="num">{money(row.refundAmountCents)}</td><td className="num">{share(row.refundRate)}</td>{!category.costHidden && <><td className="num">{money(row.grossProfitCents ?? 0)}</td><td className="num">{share(row.grossMarginRate)}</td></>}<td><SalesSparkline points={row.daily} /></td></tr>)}</tbody></table></div>
         </section>)}{!category.platforms.length && <p>当前范围没有平台或店铺记录。</p>}</section>}
       </>}
     </div>

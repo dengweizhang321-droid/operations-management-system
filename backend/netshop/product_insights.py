@@ -1152,9 +1152,10 @@ def _read_product_insights(principal, spec, deadline):
     baseline_errors.update(struct_errors)
     quality = wave2["quality"]
     _page_images(items + growth_items + efficiency["watchlist"], context, deadline, image_uncertain=quality["counts"]["missingImage"]["reasonCode"] == "unverified_source")
-    from .shop_goods_mapping import load_shop_goods_index
+    from .shop_goods_mapping import load_shop_goods_index, mapping_visibility_for_principal
     _erp_index = load_shop_goods_index()
     if _erp_index is not None:
+        _hide_cost, _hide_inventory = mapping_visibility_for_principal(principal)
         for _row_item in items + growth_items + efficiency["watchlist"]:
             _ident = _row_item["identity"]
             _row_item["erpMapping"] = _erp_index.resolve(
@@ -1162,6 +1163,8 @@ def _read_product_insights(principal, spec, deadline):
                 shop_name=_ident["shopName"],
                 sku_id=_ident["id"] if _ident["dimension"] == "sku" else "",
                 spu_id=_ident["id"] if _ident["dimension"] == "spu" else "",
+                hide_cost=_hide_cost,
+                hide_inventory=_hide_inventory,
             )
     # Optional sections may perform more exact baseline reads. Clear all
     # comparisons for a failed baseline, not only the later watchlist rows.

@@ -146,6 +146,7 @@ READ_TABLES = {
     "ai_write_authority",
     "ai_migration_runs",
     "access_control_users",
+    "access_control_login_identities",
 }
 # The AI reader's model transport view and the system dataset need only these
 # non-secret columns.  Provider credentials remain on the writer-only runtime
@@ -244,6 +245,7 @@ WRITER_PRIVILEGES["ai_business_v4_runs"] = ("SELECT", "INSERT", "UPDATE")
 WRITER_PRIVILEGES["ai_business_v4_sources"] = ("SELECT", "INSERT", "UPDATE")
 WRITER_PRIVILEGES["ai_business_v4_seals"] = ("SELECT",)
 WRITER_PRIVILEGES["access_control_users"] = ("SELECT",)
+WRITER_PRIVILEGES["access_control_login_identities"] = ("SELECT",)
 # 0041's SQL-owned rows remain in MODELS for schema inventory, but are absent
 # from READ_TABLES and WRITER_PRIVILEGES. ProvisionRoles must never grant direct
 # reader/writer access to nonce hashes or one-time claim state.

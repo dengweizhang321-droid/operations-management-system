@@ -106,15 +106,18 @@ function logRejectedCrossSiteWrite(request: Request, pathname: string): void {
  * or buffers the request body, so multipart file uploads (Excel imports,
  * etc.) are unaffected.
  */
-export function evaluateSameOriginWriteGate(request: Request): Response | null {
+export function evaluateSameOriginWriteGate(
+  request: Request,
+  options: { expectedOrigin?: string; allowExempt?: boolean } = {},
+): Response | null {
   const method = request.method.toUpperCase();
   if (!WRITE_METHODS.has(method)) return null;
 
   const pathname = new URL(request.url).pathname;
   if (pathname !== "/api" && !pathname.startsWith("/api/")) return null;
-  if (isExemptPath(pathname)) return null;
+  if (options.allowExempt !== false && isExemptPath(pathname)) return null;
 
-  if (isSameOriginWriteRequest(request)) return null;
+  if (isSameOriginWriteRequest(request, { expectedOrigin: options.expectedOrigin })) return null;
 
   logRejectedCrossSiteWrite(request, pathname);
   return Response.json(

@@ -1,3 +1,5 @@
+import type { PageId } from "@/lib/auth/page-catalog";
+
 export const moduleKeys = [
   "n8n_workflows",
   "dashboard",
@@ -168,7 +170,7 @@ export const moduleSubNavCatalog: {
     { view: "subdivisions", label: "货品细分映射" },
     { view: "dingtalk", label: "钉钉机器人" },
     { view: "backups", label: "数据库备份" },
-    { view: "permissions", label: "权限管理" },
+    { view: "permissions", label: "权限设置" },
   ],
   ai: [
     { view: "agents", label: "项目与确认卡" },
@@ -182,13 +184,63 @@ export const moduleSubNavCatalog: {
   ],
 };
 
+export const STORE_PAGE_ROUTES: Readonly<Record<PageId, { module: ModuleKey; view: ModuleViewKey }>> = {
+  "store-panorama": { module: "shop", view: "analysis" },
+  "cs-manager": { module: "customer_service", view: "manager" },
+  "product-performance": { module: "shop", view: "products" },
+  "promotion": { module: "shop", view: "promotion" },
+  "sales-category": { module: "sales", view: "category" },
+};
+
+export function pageIdForModuleView(moduleKey: ModuleKey, view: ModuleViewKey): PageId | null {
+  for (const [pageId, route] of Object.entries(STORE_PAGE_ROUTES) as Array<[PageId, { module: ModuleKey; view: ModuleViewKey }]>) {
+    if (route.module === moduleKey && route.view === view) return pageId;
+  }
+  return null;
+}
+
+export function isModuleViewAllowedForPages(
+  moduleKey: ModuleKey,
+  view: ModuleViewKey,
+  allowedPages: readonly PageId[] | undefined,
+): boolean {
+  if (allowedPages === undefined) return true;
+  const pageId = pageIdForModuleView(moduleKey, view);
+  return pageId !== null && allowedPages.includes(pageId);
+}
+
+export function defaultRouteForPages(allowedPages: readonly PageId[]): { module: ModuleKey; view: ModuleViewKey } | null {
+  for (const pageId of allowedPages) {
+    const route = STORE_PAGE_ROUTES[pageId];
+    if (route) return route;
+  }
+  return null;
+}
+
+export function filterNavGroupsForPages(allowedPages: readonly PageId[] | undefined): readonly NavGroup[] {
+  if (allowedPages === undefined) return navGroups;
+  return navGroups
+    .map((group) => ({
+      label: group.label,
+      keys: group.keys.filter((moduleKey) =>
+        getModuleSubNavItems(moduleKey, { canManageAi: false, allowedPages }).length > 0,
+      ),
+    }))
+    .filter((group) => group.keys.length > 0);
+}
+
 export function getModuleSubNavItems(
   moduleKey: ModuleKey,
-  options?: { canManageAi?: boolean },
+  options?: { canManageAi?: boolean; allowedPages?: readonly PageId[] },
 ): readonly ModuleSubNavItem[] {
-  const items = moduleSubNavCatalog[moduleKey] as readonly ModuleSubNavItem[];
-  if (options?.canManageAi !== false) return items;
-  return items.filter((item) => !item.requiresAiAdmin);
+  let items = moduleSubNavCatalog[moduleKey] as readonly ModuleSubNavItem[];
+  if (options?.canManageAi === false) {
+    items = items.filter((item) => !item.requiresAiAdmin);
+  }
+  if (options?.allowedPages !== undefined) {
+    items = items.filter((item) => isModuleViewAllowedForPages(moduleKey, item.view, options.allowedPages));
+  }
+  return items;
 }
 
 export const navGroups = [

@@ -66,8 +66,21 @@ class Command(BaseCommand):
                 token = platform.access_token(config)
                 for group in config["groups"]:
                     platform.verify_group(config, group, token)
-                for binding in config["bindings"]:
-                    service.principal_for({**config, "enabled": True}, binding["senderId"])
+                sender_ids = (
+                    list(
+                        __import__("access_control.models", fromlist=["LoginIdentity"]).LoginIdentity.objects
+                        .filter(provider="dingtalk", corp_id=config["corpId"], bot_enabled=True)
+                        .values_list("staff_id", flat=True)
+                    )
+                    if service.use_account_directory(config)
+                    else [binding["senderId"] for binding in config["bindings"]]
+                )
+                for sender_id in sender_ids:
+                    try:
+                        service.principal_for({**config, "enabled": True}, sender_id)
+                    except AiError as error:
+                        # One disabled or demoted person must not block startup or check for everyone else.
+                        self.ingress_event("binding_skipped", reason=error.code if error.code in {"access_denied", "dingtalk_sender_unbound"} else "policy_error", suffix=sender_id[-4:])
                 self.stdout.write('{"status":"verified","connected":false,"sent":0}')
                 return
             if not base["enabled"] or connection.vendor != "postgresql":
@@ -94,8 +107,20 @@ class Command(BaseCommand):
                         time.sleep(min(300, 2 ** min(failures, 8)))
                 dingtalk_settings.initialize(base)
                 config = reader()
-                for binding in config["bindings"]:
-                    service.principal_for({**config, "enabled": True}, binding["senderId"])
+                sender_ids = (
+                    list(
+                        __import__("access_control.models", fromlist=["LoginIdentity"]).LoginIdentity.objects
+                        .filter(provider="dingtalk", corp_id=config["corpId"], bot_enabled=True)
+                        .values_list("staff_id", flat=True)
+                    )
+                    if service.use_account_directory(config)
+                    else [binding["senderId"] for binding in config["bindings"]]
+                )
+                for sender_id in sender_ids:
+                    try:
+                        service.principal_for({**config, "enabled": True}, sender_id)
+                    except AiError as error:
+                        self.ingress_event("binding_skipped", reason=error.code if error.code in {"access_denied", "dingtalk_sender_unbound"} else "policy_error", suffix=sender_id[-4:])
                 service.recover_interrupted()
                 self.stdout.write('{"status":"starting","replyMode":"source","queryScope":"authorized_system_modules"}')
                 asyncio.run(self.run_stream(reader))

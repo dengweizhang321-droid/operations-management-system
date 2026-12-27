@@ -110,7 +110,11 @@ export default function CustomerServiceManagerView({ currentUser }: Props) {
   return <section className="customer-service-page cs-manager" aria-busy={loading}>
     <div className="customer-service-heading"><div><span className="eyebrow">客服分析 / 客服管家</span><h2>客服接待与转化绩效</h2><p>京东店铺后台客服管家数据（接待绩效、促成订单、推荐订单），随每日商品任务采集；顾客账号不入库、不展示。</p></div></div>
     <section className="panel cs-manager-filters" aria-label="客服管家筛选">
-      <label><span>店铺</span><SearchableSelect ariaLabel="客服管家店铺" value={shop} options={[{ value: "", label: "全部京东店" }, ...(data?.stores ?? []).map(name => ({ value: name, label: name }))]} onChange={value => { setShop(value); setOrderPage(1); }} /></label>
+      <label><span>店铺</span>{currentUser?.scopeStores?.length === 1 && (data?.stores?.length ?? 0) <= 1 ? (
+        <span className="cs-manager-single-store" aria-label="客服管家店铺">{data?.stores?.[0] ?? "本店"}</span>
+      ) : (
+        <SearchableSelect ariaLabel="客服管家店铺" value={shop} options={currentUser?.staffMode ? (data?.stores ?? []).map(name => ({ value: name, label: name })) : [{ value: "", label: "全部京东店" }, ...(data?.stores ?? []).map(name => ({ value: name, label: name }))]} onChange={value => { setShop(value); setOrderPage(1); }} />
+      )}</label>
       <label><span>开始日期</span><input type="date" value={startDate} max={endDate} onChange={event => { setStartDate(event.target.value); setOrderPage(1); }} /></label>
       <label><span>结束日期</span><input type="date" value={endDate} min={startDate} max={addIsoDays(shanghaiIsoToday(), -1)} onChange={event => { setEndDate(event.target.value); setOrderPage(1); }} /></label>
       <button type="button" className="secondary-button" disabled={loading} onClick={refresh}>刷新</button>

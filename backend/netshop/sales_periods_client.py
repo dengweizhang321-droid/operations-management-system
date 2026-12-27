@@ -9,7 +9,7 @@ import json
 import math
 import time
 
-from sales.netshop_periods import OPERATION, SCHEMA, MAX_BYTES, PAIR_RE, DATE_RE, MAX_SAFE, METRICS, METRIC_METADATA, NetshopPeriodsError, validate_netshop_periods
+from sales.netshop_periods import OPERATION, SCHEMA, MAX_BYTES, PAIR_RE, DATE_RE, MAX_SAFE, METRICS, COST_METRICS, METRIC_METADATA, NetshopPeriodsError, validate_netshop_periods
 from .errors import NetshopApiError
 from .sales_client import read_sales_consumer
 
@@ -67,15 +67,24 @@ def _window(value, expected):
         _invalid("跨域销售响应窗口不属于用户独立真实窗口")
 
 
-def _period(value, window):
+def _period(value, window, *, cost_hidden=False):
     row = _object(value, ("values", "rowCount", "rowPresence", "orders", "observations"))
     count, presence = row["rowCount"], row["rowPresence"]
     if not _integer(count) or type(presence) is not bool or presence != (count > 0):
         _invalid("跨域销售有行状态非法")
     values = _object(row["values"], METRICS)
-    if any(not _integer(v, -MAX_SAFE) if presence else v is not None for v in values.values()):
-        _invalid("跨域销售金额/原生数量不能缺失、分数或伪零")
-    if presence and (any(not _integer(values[key]) for key in ("positiveSalesCents", "refundCents", "positiveQuantity", "returnQuantity")) or values["netSalesCents"] != values["positiveSalesCents"]-values["refundCents"] or values["netQuantity"] != values["positiveQuantity"]-values["returnQuantity"] or values["grossProfitCents"] != values["netSalesCents"]-values["costCents"]):
+    for key, v in values.items():
+        if cost_hidden and key in COST_METRICS:
+            if v is not None:
+                _invalid("隐藏成本响应不得返回非空成本或毛利字段")
+        elif not _integer(v, -MAX_SAFE) if presence else v is not None:
+            _invalid("跨域销售金额/原生数量不能缺失、分数或伪零")
+    if presence and (
+        any(not _integer(values[key]) for key in ("positiveSalesCents", "refundCents", "positiveQuantity", "returnQuantity"))
+        or values["netSalesCents"] != values["positiveSalesCents"] - values["refundCents"]
+        or values["netQuantity"] != values["positiveQuantity"] - values["returnQuantity"]
+        or (not cost_hidden and values["grossProfitCents"] != values["netSalesCents"] - values["costCents"])
+    ):
         _invalid("跨域销售原始签名数量、净额或净额减成本口径非法")
     orders = _object(row["orders"], ("basis", "trustedOrderCount", "missingOrderNoRows", "netAmountPerOrder"))
     if not _enum(orders["basis"], ("ERP_order_no_only_within_exact_raw_source_identity",)):
@@ -123,7 +132,10 @@ def _decode_response(data, revision, spec):
         _invalid("跨域销售响应头不是所属整数pair")
     intent = {"grain":spec["seriesGrain"],"rawOutlets":spec["seriesOutlets"]} if "seriesOutlets" in spec else None
     platform_intent={"grain":spec["seriesGrain"],"platformNames":spec["seriesPlatforms"]} if "seriesPlatforms" in spec else None
-    data = _object(data, ("schemaVersion", "operation", "scopeKey", "snapshotToken", "requestedScope", "scopeMode", "periods", "periodTotals", "items", "candidatePagination", "latestRelevantBatch", "sourceRevisions", "metricSemantics", "metricMetadata",*(("series",) if intent else ()),*(("platformSeries",) if platform_intent else ())))
+    cost_hidden = type(data) is dict and data.get("costHidden") is True
+    if type(data) is dict and "costHidden" in data and data["costHidden"] is not True:
+        _invalid("跨域销售costHidden字段非法")
+    data = _object(data, ("schemaVersion", "operation", "scopeKey", "snapshotToken", "requestedScope", "scopeMode", "periods", "periodTotals", "items", "candidatePagination", "latestRelevantBatch", "sourceRevisions", "metricSemantics", "metricMetadata",*(("series",) if intent else ()),*(("platformSeries",) if platform_intent else ()),*(("costHidden",) if cost_hidden else ())))
     if not _enum(data["schemaVersion"], (SCHEMA,)) or not _enum(data["operation"], (OPERATION,)) or not _token(data["scopeKey"]) or not _token(data["snapshotToken"]) or not _enum(data["scopeMode"], ("restricted", "unrestricted")):
         _invalid("跨域销售协议、token或授权模式无效")
     scope = _object(data["requestedScope"], ("current", "baseline", "rawOutlets", "categories",*(("seriesIntent",) if intent else ()),*(("platformSeriesIntent",) if platform_intent else ())))
@@ -134,7 +146,7 @@ def _decode_response(data, revision, spec):
         _invalid("跨域销售响应范围不属于原始身份/来源标签请求")
     periods = _object(data["periods"], ("current", "baseline"))
     totals = _object(data["periodTotals"], ("current", "baseline"))
-    for kind in ("current", "baseline"): _window(periods[kind], spec[kind]); _period(totals[kind], spec[kind])
+    for kind in ("current", "baseline"): _window(periods[kind], spec[kind]); _period(totals[kind], spec[kind], cost_hidden=cost_hidden)
     page = _object(data["candidatePagination"], ("collection", "candidateCount", "filteredCount", "q", "page", "pageSize", "returned", "hasMore", "truncated"))
     if not _enum(page["collection"], ("authorized_two_period_union_before_search_pagination",)) or not _integer(page["page"], 1, 10000) or not _integer(page["pageSize"], 1, 100) or page["page"] != spec["page"] or page["pageSize"] != spec["pageSize"] or not _text(page["q"], 120, True) or page["q"] != spec["q"] or not _integer(page["candidateCount"]) or not _integer(page["filteredCount"], 0, page["candidateCount"]) or not _integer(page["returned"], 0, spec["pageSize"]) or page["returned"] != min(spec["pageSize"], max(0, page["filteredCount"]-(spec["page"]-1)*spec["pageSize"])) or type(page["hasMore"]) is not bool or page["hasMore"] != (spec["page"]*spec["pageSize"] < page["filteredCount"]) or page["truncated"] is not False or type(data["items"]) is not list or len(data["items"]) != page["returned"]:
         _invalid("跨域销售完整候选分页不一致")
@@ -147,7 +159,7 @@ def _decode_response(data, revision, spec):
         if type(item["identityKey"]) is not str or item["identityKey"] != expected_key or previous is not None and order <= previous or selected and _identity_tuple(identity) not in selected:
             _invalid("跨域销售候选RAW身份/key重复、乱序或越出显式范围")
         previous = order
-        for kind in ("current", "baseline"): _period(item[kind], spec[kind])
+        for kind in ("current", "baseline"): _period(item[kind], spec[kind], cost_hidden=cost_hidden)
         if item["current"]["rowCount"] == 0 and item["baseline"]["rowCount"] == 0:
             _invalid("跨域销售候选必须实际来自两期完整union")
     vectors = data["sourceRevisions"]
@@ -168,14 +180,15 @@ def _decode_response(data, revision, spec):
     for name, expected in METRIC_METADATA.items():
         actual = _object(metadata[name], expected)
         if any(not _enum(actual[key], (value,)) for key, value in expected.items()): _invalid("跨域销售成本证据或原生单位不得冒充已验证")
-    if intent: _decode_series(data["series"], intent, data, spec)
-    if platform_intent:_decode_platform_series(data["platformSeries"],platform_intent,data,spec)
+    if intent: _decode_series(data["series"], intent, data, spec, cost_hidden=cost_hidden)
+    if platform_intent:_decode_platform_series(data["platformSeries"],platform_intent,data,spec,cost_hidden=cost_hidden)
 
 
-def _decode_platform_series(value,intent,parent,spec):
+def _decode_platform_series(value,intent,parent,spec,*,cost_hidden=False):
     from sales.netshop_platform_series import PLATFORM_SERIES_SCHEMA,PLATFORM_BASIS
     from sales.netshop_period_series import SERIES_PROJECTION,WINDOW_COLUMNS,POINT_COLUMNS,period_buckets,restore_period_point
-    dto=_object(value,("schemaVersion","projection","windowColumns","metricColumns","pointColumns","scopeKey","intent","periods","basis","metricMetadata","sourceRevisions","items"))
+    dto=_object(value,("schemaVersion","projection","windowColumns","metricColumns","pointColumns","scopeKey","intent","periods","basis","metricMetadata","sourceRevisions","items",*(("costHidden",) if cost_hidden else ())))
+    if cost_hidden and dto.get("costHidden") is not True:_invalid("隐藏成本平台序列缺少costHidden标记")
     if not _enum(dto["schemaVersion"],(PLATFORM_SERIES_SCHEMA,)) or not _enum(dto["projection"],(SERIES_PROJECTION,)) or dto["windowColumns"]!=WINDOW_COLUMNS or dto["metricColumns"]!=list(METRICS) or dto["pointColumns"]!=POINT_COLUMNS or dto["scopeKey"]!=parent["scopeKey"] or type(dto["scopeKey"])is not str or dto["intent"]!=intent:_invalid("平台序列版本、列规范或父范围/意图错位")
     _object(dto["intent"],("grain","platformNames"));_object(dto["periods"],("current","baseline"))
     for kind in ("current","baseline"):_window(dto["periods"][kind],spec[kind])
@@ -200,7 +213,7 @@ def _decode_platform_series(value,intent,parent,spec):
             for point,window in zip(points,expected):
                 try:decoded=restore_period_point(point)
                 except (TypeError,ValueError):_invalid("平台序列元组列或类型非法")
-                _window(decoded["window"],window);_period(decoded["facts"],window);total_rows+=decoded["facts"]["rowCount"]
+                _window(decoded["window"],window);_period(decoded["facts"],window,cost_hidden=cost_hidden);total_rows+=decoded["facts"]["rowCount"]
         if present!=(total_rows>0):_invalid("平台成员状态和两期桶记录不一致")
     if len(all_members)>parent["candidatePagination"]["candidateCount"]:_invalid("平台RAW完整集合超出父候选数量")
     covers_explicit_scope=bool(spec["rawOutlets"]) and all(row["platform"] in intent["platformNames"] for row in spec["rawOutlets"])
@@ -209,9 +222,10 @@ def _decode_platform_series(value,intent,parent,spec):
         if item["identity"]["platform"] in intent["platformNames"] and _identity_tuple(item["identity"])not in all_members:_invalid("平台遗漏父候选的精确RAW成员")
 
 
-def _decode_series(value, intent, parent, spec):
+def _decode_series(value, intent, parent, spec, *, cost_hidden=False):
     from sales.netshop_period_series import SERIES_SCHEMA, SERIES_PROJECTION, WINDOW_COLUMNS, POINT_COLUMNS, SERIES_BASIS, period_buckets, restore_period_point
-    series=_object(value,("schemaVersion","projection","windowColumns","metricColumns","pointColumns","scopeKey","intent","periods","basis","metricMetadata","sourceRevisions","items"))
+    series=_object(value,("schemaVersion","projection","windowColumns","metricColumns","pointColumns","scopeKey","intent","periods","basis","metricMetadata","sourceRevisions","items",*(("costHidden",) if cost_hidden else ())))
+    if cost_hidden and series.get("costHidden") is not True:_invalid("隐藏成本序列缺少costHidden标记")
     if not _enum(series["schemaVersion"],(SERIES_SCHEMA,)) or not _enum(series["projection"],(SERIES_PROJECTION,)) or series["windowColumns"]!=WINDOW_COLUMNS or series["metricColumns"]!=list(METRICS) or series["pointColumns"]!=POINT_COLUMNS or series["scopeKey"]!=parent["scopeKey"] or type(series["scopeKey"])is not str or series["intent"]!=intent:
         _invalid("序列版本、父范围或图形意图错位")
     _object(series["intent"],("grain","rawOutlets"))
@@ -230,7 +244,7 @@ def _decode_series(value, intent, parent, spec):
             for point,window in zip(points,expected):
                 try:decoded=restore_period_point(point)
                 except (TypeError,ValueError):_invalid("序列元组列或类型非法")
-                _window(decoded["window"],window);_period(decoded["facts"],window)
+                _window(decoded["window"],window);_period(decoded["facts"],window,cost_hidden=cost_hidden)
 
 
 def read_sales_periods(principal, request, *, deadline=None, reader=None):

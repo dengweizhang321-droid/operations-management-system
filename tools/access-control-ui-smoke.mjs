@@ -23,13 +23,14 @@ try {
   });
   await page.goto("http://127.0.0.1:3000/?module=settings&view=permissions", { waitUntil: "domcontentloaded", timeout: 60_000 });
   await page.getByRole("heading", { name: "系统用户", exact: true }).waitFor({ timeout: 45_000 });
-  await page.getByRole("heading", { name: "权限审计", exact: true }).waitFor();
   assert.equal(await page.locator(".access-control-summary article").count(), 4);
   assert.equal(await page.locator(".access-control-user-list button").count(), 1);
   await page.locator(".access-control-user-list button").first().click();
-  await page.getByRole("heading", { name: "编辑用户权限", exact: true }).waitFor();
+  await page.getByRole("heading", { name: /^编辑用户权限：/ }).waitFor();
   await page.getByRole("button", { name: "新增用户", exact: true }).click();
   await page.getByRole("heading", { name: "新增系统用户", exact: true }).waitFor();
+  await page.getByRole("tab", { name: "权限审计", exact: true }).click();
+  await page.getByRole("heading", { name: "权限审计", exact: true }).waitFor();
   // No submit: the formal production account and audit revision remain unchanged.
   assert.deepEqual(errors, []);
   for (const path of ["/api/access-control/users", "/api/access-control/roles", "/api/access-control/audits"]) assert.equal(responses.get(path), 200, path);

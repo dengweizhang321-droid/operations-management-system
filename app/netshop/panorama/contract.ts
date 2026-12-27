@@ -73,6 +73,7 @@ export type PanoramaSalesData = {
   daily: Array<{ date: string; metrics: PanoramaSalesMetrics }>;
   items: Array<{ id: string; title: string; category: string | null; metrics: PanoramaSalesMetrics }>;
   pagination: InsightPagination; limitations: string[];
+  costHidden?: true;
 };
 export type PanoramaFinanceData = {
   schemaVersion: "netshop-panorama-finance-v2"; scope: PanoramaScope; sourceRevisions: SourceRevision[];
@@ -85,6 +86,7 @@ export type PanoramaWorkflowData = {
   schemaVersion: "netshop-panorama-workflow-v1"; scope: PanoramaScope; sourceRevisions: SourceRevision[];
   items: Array<{ id: string; occurredAt: string; title: string; status: string; eventType: string }>;
   pagination: InsightPagination; limitations: string[];
+  costHidden?: true;
 };
 export type PanoramaTradeOverview = {
   coveredDays: number;
@@ -173,6 +175,7 @@ export type StorePanoramaResponse = {
   sections: Record<PanoramaSectionKey, PanoramaSection>;
   limitations: string[];
   shopInsights?: PanoramaShopInsights;
+  costHidden?: true;
 };
 export class PanoramaResponseError extends Error {
   constructor(readonly status: 401 | 403 | 409, readonly code: string, message: string) { super(message); }
@@ -336,6 +339,8 @@ function decodeSales(value: unknown, context: InsightsContext, joined: Map<strin
     for (const key of ["unit", "status", "reasonCode", "value", "numerator", "denominator"] as const) if (metrics.orderAverageValue[key] !== mean[key]) return reject("ERP订单组原生均值与拥有方输入不一致");
     for (const key of ["cost", "orderMargin", "largeMargin", "largeMarginRate"] as const) if (metrics[key].status !== "unavailable" || metrics[key].value !== null || metrics[key].reasonCode !== (owned.rowPresence ? "unverified_source" : "no_records")) return reject("未知原始成本或毛利不能变成已验证主指标");
   }
+  if (Object.hasOwn(data, "costHidden") && data.costHidden !== true) return reject("ERP成本隐藏标记无效");
+  if (decodedOwners.previous?.costHidden === true && data.costHidden !== true) return reject("ERP成本已隐藏时须保留costHidden标记");
   for (const key of salesMetricKeys) { const pair = record(pairs[key]); const method = key === "largeMarginRate" ? "percentage_points" : "relative_change"; for (const kind of ["previous", "yearAgo"] as const) { const c = comparison(pair[kind]); if (c.method !== method || c.status !== "unavailable") return reject("ERP记录覆盖未知，不可声明完整基期比较"); } }
   if (!Array.isArray(data.daily) || data.daily.length !== 0 || !Array.isArray(data.items) || data.items.length !== 0) return reject("ERP原始来源候选不能冒充商品贡献或逐日事实");
   const dates = new Set<string>(), ids = new Set<string>();
@@ -414,7 +419,7 @@ function capabilityHasSource(section: PanoramaSectionKey, id: string, sources: S
   if (id === "visitor_value") return available(p?.efficiency.visitorValue);
   if (id === "platform_trend" || id === "traffic_trend") return !!series && series.series.current.some(point => available(restoreProductScopeSeriesMetric(series, point, id === "platform_trend" ? "payment" : "visitors")));
   if (id === "platform_day_detail") return !!series && series.series.current.some(point => productSeriesColumns.some(column => ["available", "partial"].includes(restoreProductScopeSeriesMetric(series, point, column).status)));
-  if (id === "erp_trend" || id === "erp_detail") return !!sales && [sales.owning.previous, sales.owning.yearAgo].some(owner => owner?.series?.items.some(item => item.current.some(point => restoreSalesPeriodSeriesPoint(point).facts.rowPresence)));
+  if (id === "erp_trend" || id === "erp_detail") return !!sales && [sales.owning.previous, sales.owning.yearAgo].some(owner => owner?.series?.items.some(item => item.current.some(point => restoreSalesPeriodSeriesPoint(point, owner.costHidden === true || owner.series?.costHidden === true).facts.rowPresence)));
   if (id === "product_changes" || id === "growth_decline") return p?.growth.state === "ready" && available(p.comparisons.payment.previous);
   if (id === "traded_products") return available(p?.counts.tradedProducts);
   if (id === "category_contribution") return available(p?.structure.denominator);
@@ -659,6 +664,7 @@ export function decodeStorePanorama(value: unknown, params: URLSearchParams, rev
   }
   if (joined.size !== involved.size) return reject("全景向量包含未参与读取的来源");
   const sections = decodeSections(input.sections, sources); strings(input.limitations);
+  if (Object.hasOwn(input, "costHidden") && input.costHidden !== true) return reject("全景成本隐藏标记无效");
   const shopInsights = input.shopInsights !== undefined ? decodeShopInsights(input.shopInsights) : undefined;
   return { ...input, context, sources, sections, ...(shopInsights ? { shopInsights } : {}) } as StorePanoramaResponse;
 }

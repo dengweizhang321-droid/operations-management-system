@@ -29,6 +29,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import stack_layout  # noqa: E402
+import staff_entry_control  # noqa: E402
 
 os.umask(0o077)
 
@@ -291,11 +292,25 @@ def ensure_ai_runtime(previous_ok: bool | None) -> bool:
         return False
 
 
+def ensure_staff_entry(previous_ok: bool | None) -> bool:
+    """Optional staff entry & gateway check. Failure never disrupts the main stack."""
+    try:
+        ok, detail = staff_entry_control.ensure_running(LAYOUT)
+        if detail != "disabled" and ok != previous_ok:
+            log_event("staff_entry_ready" if ok else "staff_entry_not_ready", detail=detail)
+        return ok
+    except Exception as exc:
+        if previous_ok is not False:
+            log_event("staff_entry_check_failed", error=type(exc).__name__)
+        return False
+
+
 def main() -> None:
     LAYOUT.require_running_copy()
     log_event("supervisor_started", pid=os.getpid(), appRoot=str(REPO))
     last_ai_check_at = 0.0
     ai_ok: bool | None = None
+    staff_ok: bool | None = None
     trigger_runner = ScheduledTriggerRunner()
     last_weekly_check_at = 0.0
 
@@ -320,6 +335,7 @@ def main() -> None:
                 if now - last_ai_check_at >= AI_ENSURE_INTERVAL_SECONDS:
                     last_ai_check_at = now
                     ai_ok = ensure_ai_runtime(ai_ok)
+                    staff_ok = ensure_staff_entry(staff_ok)
         except KeyboardInterrupt:
             log_event("supervisor_stopped", reason="KeyboardInterrupt")
             return

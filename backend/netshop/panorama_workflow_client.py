@@ -23,6 +23,8 @@ import urllib.request
 import uuid
 from zoneinfo import ZoneInfo
 
+from sales.auth import principal_claims
+
 from .errors import NetshopApiError
 from .bounded_consumer_http import open_bounded_consumer_request
 from .insights_common import actor_fence
@@ -126,7 +128,7 @@ def _config():
 
 def _signed_request(principal, base, secret, parameters):
     query = urllib.parse.urlencode(parameters)
-    envelope = base64.urlsafe_b64encode(json.dumps({"email": principal.email, "displayName": principal.display_name, "role": principal.role, "scope": principal.scope},
+    envelope = base64.urlsafe_b64encode(json.dumps(principal_claims(principal),
                                                   ensure_ascii=False, separators=(",", ":")).encode("utf-8")).rstrip(b"=").decode("ascii")
     timestamp, request_id = str(int(time.time())), str(uuid.uuid4())
     digest = hashlib.sha256(b"").hexdigest()
@@ -243,7 +245,12 @@ def _project(payload, principal, scope, parameters, revision, scope_key):
         occurred = _utc(row.get("occurredAt"))
         if identity in identities or not start <= occurred < end:
             raise _unavailable()
-        if principal.scope is not None and row.get("platform") not in principal.scope["platforms"] and row.get("channel") not in principal.scope["channels"]:
+        if principal.store_keys:
+            from .insights_common import authorized_shop_keys
+            allowed_pairs = authorized_shop_keys(principal) or set()
+            if (row.get("platform"), row.get("shopName")) not in allowed_pairs:
+                raise NetshopApiError("经营事件来源返回越权记录", code="access_denied", status=403)
+        elif principal.scope is not None and row.get("platform") not in principal.scope["platforms"] and row.get("channel") not in principal.scope["channels"]:
             raise NetshopApiError("经营事件来源返回越权记录", code="access_denied", status=403)
         identities.add(identity)
         items.append({"id": identity, "occurredAt": _iso(occurred), "title": _text(row.get("title"), 200),

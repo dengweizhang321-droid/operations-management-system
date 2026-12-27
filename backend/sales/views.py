@@ -16,6 +16,7 @@ from django.views.decorators.http import require_GET, require_POST
 
 from .auth import PrincipalEnvelopeError, verify_principal
 from .category import get_category_analysis, get_category_detail
+from .cost_visibility import apply_cost_visibility, assert_cost_sort_allowed
 from .detail import drilldown
 from .consumers import execute_consumer_query, parse_consumer_body
 from . import subdivisions
@@ -66,8 +67,11 @@ def _cache_identity(request: HttpRequest, principal) -> str:
         {
             "path": request.path,
             "query": request.META.get("QUERY_STRING", ""),
+            "email": principal.email.lower() if getattr(principal, "store_keys", ()) else "",
             "role": principal.role,
             "scope": principal.scope,
+            "canViewCost": bool(getattr(principal, "can_view_cost", True)),
+            "pages": list(getattr(principal, "pages", ())),
             "context": context_identity(principal),
             "businessDay": _today(),
         },
@@ -167,22 +171,73 @@ def _handle(view: Callable[[HttpRequest], JsonResponse], request: HttpRequest) -
         return _json({"error": "读取销售分析失败。", "code": "internal_error"}, 500)
 
 
-def _principal(request: HttpRequest):
-    principal = verify_principal(request)
+def _principal(request: HttpRequest, *, store_page: str | None = None):
+    principal = verify_principal(request, store_page=store_page)
     if principal.role not in {"viewer", "analyst", "operator", "admin"}:
         raise PrincipalEnvelopeError("当前角色无权访问", status=403, code="insufficient_role")
     return principal
 
 
+def _assert_sales_store_filters(principal, request: HttpRequest, params: dict[str, object]) -> None:
+    if not principal.store_keys:
+        return
+    from access_control.store_scope import StoreScopeError, resolve_principal_stores
+    try:
+        stores = resolve_principal_stores(principal.store_keys)
+    except StoreScopeError as error:
+        raise SalesAccessError(str(error)) from error
+    allowed_platforms = {s.platform for s in stores}
+    allowed_channels = {s.sales_channel for s in stores}
+    allowed_shops = (
+        {(s.platform, s.sales_channel) for s in stores}
+        | {(s.platform, s.netshop_shop_name) for s in stores}
+        | {(s.platform, s.sales_shop_name) for s in stores if s.sales_shop_name}
+    )
+    # Reject raw whitespace/case/foreign variants before splitting/trimming.
+    for raw_key in ("channel", "channels"):
+        for raw in request.GET.getlist(raw_key):
+            if raw not in allowed_channels:
+                raise SalesAccessError("请求包含当前账号无权读取的渠道")
+    for raw_key in ("platform", "platforms"):
+        for raw in request.GET.getlist(raw_key):
+            if raw not in allowed_platforms:
+                raise SalesAccessError("请求包含当前账号无权读取的平台")
+    for raw_key in ("outlet", "outlets"):
+        for raw in request.GET.getlist(raw_key):
+            if raw.count("\x1f") != 1:
+                raise SalesAccessError("请求包含无效或无权读取的店铺")
+            plat, shop = raw.split("\x1f", 1)
+            if (plat, shop) not in allowed_shops:
+                raise SalesAccessError("请求包含当前账号无权读取的店铺")
+    if any(ch not in allowed_channels for ch in params.get("channels", [])):
+        raise SalesAccessError("请求包含当前账号无权读取的渠道")
+    if any(p not in allowed_platforms for p in params.get("platforms", [])):
+        raise SalesAccessError("请求包含当前账号无权读取的平台")
+    if any((o["platform"], o["shop"]) not in allowed_shops for o in params.get("outlets", [])):
+        raise SalesAccessError("请求包含当前账号无权读取的店铺")
+
+
 @require_POST
 def consumer_query(request: HttpRequest) -> JsonResponse:
     def execute(inner: HttpRequest) -> JsonResponse:
-        principal = _principal(inner)
+        # Check operation before parsing full body so invalid/empty bodies still fail closed with 403.
+        op_peek: str | None = None
+        try:
+            raw_obj = json.loads(inner.body.decode("utf-8")) if inner.body else None
+            if isinstance(raw_obj, dict) and isinstance(raw_obj.get("operation"), str):
+                op_peek = raw_obj["operation"]
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            op_peek = None
+        if op_peek in {"freshness", "netshop_product_metrics", "netshop_periods_v1"}:
+            principal = _principal(inner, store_page=("product-performance", "store-panorama"))
+        else:
+            principal = _principal(inner)
         consumer_request = parse_consumer_body(inner)
-        if consumer_request["operation"] == "netshop_periods_v1":
+        op = consumer_request["operation"]
+        if op == "netshop_periods_v1":
             # A cache hit must never skip this operation's live actor fence.
             payload = execute_consumer_query(principal, consumer_request)
-            return _json({"operation": consumer_request["operation"], "data": payload},
+            return _json({"operation": op, "data": payload},
                          revision=payload["sourceRevisions"][0]["revision"],
                          extra_headers={"X-Sales-Overview-Cache": "bypass_owned_periods_v1"})
         body_identity = hashlib.sha256(inner.body).hexdigest()
@@ -191,7 +246,7 @@ def consumer_query(request: HttpRequest) -> JsonResponse:
             lambda: f"{_cache_identity(inner, principal)}:{body_identity}",
         )
         return _json(
-            {"operation": consumer_request["operation"], "data": payload},
+            {"operation": op, "data": payload},
             revision=stable_revision,
             extra_headers={"X-Sales-Overview-Cache": cache_status},
         )
@@ -245,7 +300,7 @@ def summary(request: HttpRequest) -> JsonResponse:
 
 
 def _category_common(request: HttpRequest) -> tuple[object, dict[str, object]]:
-    principal = _principal(request)
+    principal = _principal(request, store_page="sales-category")
     start_date = _first(request.GET, "startDate", "") or ""
     end_date = _first(request.GET, "endDate", "") or ""
     product_queries = parse_product_queries([*request.GET.getlist("productQuery"), *request.GET.getlist("productQueries")])
@@ -259,6 +314,7 @@ def _category_common(request: HttpRequest) -> tuple[object, dict[str, object]]:
         "productQueries": product_queries,
         "productCodes": [],
     }
+    _assert_sales_store_filters(principal, request, params)
     return principal, params
 
 
@@ -271,6 +327,7 @@ def category_analysis(request: HttpRequest) -> JsonResponse:
         direction = _first(inner.GET, "direction", "desc") or "desc"
         if direction not in {"asc", "desc"}:
             raise SalesRequestError("direction 必须是 asc 或 desc")
+        assert_cost_sort_allowed(sort_by, principal)
         params.update(
             {
                 "level": _bounded_integer(_first(inner.GET, "level"), 1, "level", 3),
@@ -329,11 +386,21 @@ def shop_detail(request: HttpRequest) -> JsonResponse:
             if not value or len(value) > 200 or "\x1f" in value:
                 raise SalesRequestError(f"{field} 不能为空且不能超过 200 字")
             params[field] = value
-        payload, revision, _ = _consistent_read(lambda: {
+        if principal.store_keys:
+            from access_control.store_scope import resolve_principal_stores
+            stores = resolve_principal_stores(principal.store_keys)
+            allowed_targets = (
+                {(s.platform, s.sales_channel) for s in stores}
+                | {(s.platform, s.netshop_shop_name) for s in stores}
+                | {(s.platform, s.sales_shop_name) for s in stores if s.sales_shop_name}
+            )
+            if (params["targetPlatform"], params["targetShop"]) not in allowed_targets:
+                raise SalesAccessError("请求包含当前账号无权读取的店铺")
+        payload, revision, _ = _consistent_read(lambda: apply_cost_visibility({
             "range": {"startDate": params["startDate"], "endDate": params["endDate"], "timezone": "Asia/Shanghai"},
             "platform": params["targetPlatform"], "shop": params["targetShop"],
             **drilldown({**params, "productCodes": resolve_product_codes(params["productQueries"], principal)}, principal),
-        }, lambda: _cache_identity(inner, principal))
+        }, principal), lambda: _cache_identity(inner, principal))
         return _json(payload, revision=revision)
     return _handle(execute, request)
 
@@ -359,6 +426,7 @@ def category_subdivisions(request: HttpRequest) -> JsonResponse:
         )
         if len(params["majorCategory"]) > 40:
             raise SalesRequestError("majorCategory 不能超过 40 字")
+        assert_cost_sort_allowed(params["sortBy"], principal)
         payload, stable_revision, _cache_status = _consistent_read(lambda: get_subdivision_analysis(
             {**params, "productCodes": resolve_product_codes(params["productQueries"], principal)}, principal
         ), lambda: _subdivision_cache_identity(inner, principal))

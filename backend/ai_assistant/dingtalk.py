@@ -84,11 +84,13 @@ def load_config(path):
 
 def validate_config(config):
     required = {"version", "enabled", "profile", "corpId", "unifiedAppId", "robotCode", "robotName", "groups", "bindings"}
-    fields(config, required | {"policyVersion", "allowAllColleagues"}, required)
+    fields(config, required | {"policyVersion", "allowAllColleagues", "identitySource"}, required)
     if type(config["version"]) is not int or config["version"] not in (1, 2) or type(config["enabled"]) is not bool or config["robotName"] != "志高助手":
         raise AiError("钉钉问数配置版本或机器人名称无效")
     if "allowAllColleagues" in config and type(config["allowAllColleagues"]) is not bool:
         raise AiError("全员同事问答开关无效")
+    if "identitySource" in config and config["identitySource"] not in ("config", "access_control"):
+        raise AiError("钉钉授权来源配置无效")
     if config["version"] == 2 and (type(config.get("policyVersion")) is not int or config["policyVersion"] < 1):
         raise AiError("AI 群配置版本无效")
     for key in ("profile", "corpId", "unifiedAppId", "robotCode"):
@@ -106,8 +108,12 @@ def validate_config(config):
             raise AiError("群 ID 不能重复")
         group_ids.add(group["id"])
     bindings = config["bindings"]
-    if not isinstance(bindings, list) or not 1 <= len(bindings) <= 30:
-        raise AiError("请配置 1–30 个钉钉账号绑定")
+    if not isinstance(bindings, list) or not 0 <= len(bindings) <= 30:
+        raise AiError("请配置 0–30 个钉钉账号绑定")
+    if not bindings and config.get("identitySource") != "access_control":
+        import os
+        if os.getenv("TERUISI_DINGTALK_IDENTITY_SOURCE", "").strip() != "access_control":
+            raise AiError("请配置 1–30 个钉钉账号绑定")
     senders = set()
     for item in bindings:
         fields(item, {"senderId", "ownerEmail", "role", "scope"}, {"senderId", "ownerEmail", "role", "scope"})
@@ -121,22 +127,68 @@ def validate_config(config):
     return config
 
 
+def use_account_directory(config) -> bool:
+    import os
+    return (
+        config.get("identitySource") == "access_control"
+        or os.getenv("TERUISI_DINGTALK_IDENTITY_SOURCE", "").strip() == "access_control"
+    )
+
+
+def lookup_bot_principal_from_accounts(corp_id: str, sender: str):
+    """Always query access_control_login_identities fresh (no cache, no config fallback)."""
+    from access_control.models import LoginIdentity
+
+    row = (
+        LoginIdentity.objects.select_related("user")
+        .filter(provider="dingtalk", corp_id=corp_id, staff_id=sender)
+        .first()
+    )
+    if row is None:
+        return None
+    user = row.user
+    if row.status != "active" or user.status != "active":
+        # Disabled accounts MUST be denied outright, never treated as unbound colleagues.
+        raise AiError("账号已停用", "access_denied", 403)
+    if not row.bot_enabled:
+        # Active user with bot_enabled=False behaves like an unbound colleague.
+        return None
+    if user.role_id not in {"analyst", "operator", "admin"}:
+        raise AiError("当前角色无权使用钉钉机器人", "access_denied", 403)
+    if isinstance(user.scope, dict) and "stores" in user.scope:
+        raise AiError("店铺账号无权使用钉钉机器人", "access_denied", 403)
+    if not valid_scope(user.scope):
+        raise AiError("账号数据范围不支持钉钉机器人", "access_denied", 403)
+    return Principal(user.email, user.display_name, user.role_id, user.scope)
+
+
+def _colleague_principal_for(sender: str):
+    safe_sender = re.sub(r"[^a-z0-9._-]", "_", sender.lower())[:64] or "user"
+    colleague = Principal(
+        f"colleague-{safe_sender}@dingtalk.local",
+        f"钉钉同事({sender[-4:]})",
+        "viewer",
+        dict(EMPTY_BUSINESS_SCOPE),
+    )
+    return current_principal(colleague, write=True, background=True)
+
+
 def principal_for(config, sender):
     if not config["enabled"]:
         raise AiError("钉钉问数未启用", "access_denied", 403)
+    if use_account_directory(config):
+        principal = lookup_bot_principal_from_accounts(config["corpId"], sender)
+        if principal is not None:
+            return current_principal(principal, write=True, background=True)
+        if config.get("allowAllColleagues") is True:
+            return _colleague_principal_for(sender)
+        raise AiError("钉钉用户尚未绑定", "dingtalk_sender_unbound", 403)
     binding = next((b for b in config["bindings"] if b["senderId"] == sender), None)
     if binding:
         principal = Principal(binding["ownerEmail"], binding["ownerEmail"], binding["role"], binding["scope"])
         return current_principal(principal, write=True, background=True)
     if config.get("allowAllColleagues") is True:
-        safe_sender = re.sub(r"[^a-z0-9._-]", "_", sender.lower())[:64] or "user"
-        colleague = Principal(
-            f"colleague-{safe_sender}@dingtalk.local",
-            f"钉钉同事({sender[-4:]})",
-            "viewer",
-            dict(EMPTY_BUSINESS_SCOPE),
-        )
-        return current_principal(colleague, write=True, background=True)
+        return _colleague_principal_for(sender)
     raise AiError("钉钉用户尚未绑定", "dingtalk_sender_unbound", 403)
 
 

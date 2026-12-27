@@ -18,14 +18,14 @@ type CategoryMetric = {
   grossSalesCents: number;
   refundAmountCents: number;
   netSalesCents: number;
-  costAmountCents: number;
+  costAmountCents: number | null;
   shareRate: number;
   positiveQuantity: number;
   returnQuantity: number;
   netQuantity: number;
   refundRate: number;
-  grossProfitCents: number;
-  grossMarginRate: number;
+  grossProfitCents: number | null;
+  grossMarginRate: number | null;
   productCount: number;
   lineCount: number;
   currentWeekNetSalesCents: number;
@@ -49,6 +49,7 @@ type EffectivePeriod = {
 };
 
 type CategoryAnalysisResponse = EffectivePeriod & {
+  costHidden?: boolean;
   range: { startDate: string; endDate: string; endExclusive: string; timezone: string };
   comparisonPeriods: {
     weekOverWeek: {
@@ -68,7 +69,7 @@ type CategoryAnalysisResponse = EffectivePeriod & {
   summary: {
     grossSalesCents: number; refundAmountCents: number; netSalesCents: number;
     positiveQuantity: number; returnQuantity: number; netQuantity: number;
-    costAmountCents: number; grossProfitCents: number; grossMarginRate: number; productCount: number;
+    costAmountCents: number | null; grossProfitCents: number | null; grossMarginRate: number | null; productCount: number;
     lineCount: number; categoryCount: number;
   };
   uncategorized: { category: string; productCount: number; netSalesCents: number; shareRate: number; visible: boolean };
@@ -79,7 +80,7 @@ type CategoryAnalysisResponse = EffectivePeriod & {
     categoryLimit: number;
     returned: number;
     truncated: boolean;
-    items: Array<{ period: string; category: string; netSalesCents: number; grossProfitCents: number; positiveQuantity: number; returnQuantity: number; refundAmountCents: number }>;
+    items: Array<{ period: string; category: string; netSalesCents: number; grossProfitCents: number | null; positiveQuantity: number; returnQuantity: number; refundAmountCents: number }>;
   };
   details: {
     items: CategoryDetailMetric[];
@@ -105,7 +106,7 @@ type SubdivisionProduct = {
   matchedBy: "manual" | "code" | "name_to_code" | "sales_name_to_code" | "name" | "none";
   netSalesCents: number;
   netQuantity: number;
-  grossMarginRate: number;
+  grossMarginRate: number | null;
 };
 
 type SubdivisionMetric = CategoryDetailMetric & {
@@ -117,6 +118,7 @@ type SubdivisionMetric = CategoryDetailMetric & {
 };
 
 type CategorySubdivisionsResponse = EffectivePeriod & {
+  costHidden?: boolean;
   range: { startDate: string; endDate: string; endExclusive: string; timezone: string };
   comparisonPeriods: CategoryAnalysisResponse["comparisonPeriods"];
   dataCutoffDate: string | null;
@@ -135,7 +137,7 @@ type CategorySubdivisionsResponse = EffectivePeriod & {
   summary: {
     grossSalesCents: number; refundAmountCents: number; netSalesCents: number;
     positiveQuantity: number; returnQuantity: number; netQuantity: number;
-    costAmountCents: number; grossProfitCents: number; grossMarginRate: number; productCount: number;
+    costAmountCents: number | null; grossProfitCents: number | null; grossMarginRate: number | null; productCount: number;
     lineCount: number; subdivisionCount: number;
     shareRate: number | null; yearOverYearRate: number | null; weekOverWeekRate: number | null;
     yearAgoNetSalesCents: number; currentWeekNetSalesCents: number; previousWeekNetSalesCents: number;
@@ -458,15 +460,20 @@ function CategorySubdivisionTab({ identity, range, startDate, endDate, filters, 
     {(loading || error) && <div className={`category-filter-note ${error ? "error" : ""}`} role={error ? "alert" : "status"}>{error ? `${error}${shown ? "；当前仍显示上一次成功结果。" : ""}` : "正在读取当前范围，数据通过校验后显示。"}</div>}
   </section>;
 
+  const subCostHidden = Boolean(shown?.costHidden);
+  const visibleSubColumns = subCostHidden
+    ? sortableColumns.filter((column) => column.key !== "grossProfitCents" && column.key !== "grossMarginRate")
+    : sortableColumns;
+  const subColSpan = subCostHidden ? 12 : 14;
   const productTable = (products: SubdivisionProduct[], truncated: boolean) => products.length === 0
     ? <p className="muted-text">当前周期没有货品明细。</p>
-    : <><table className="data-table"><thead><tr><th>规格代码</th><th>货品名称</th><th>吉客云分类</th><th>匹配方式</th><th>净销售额</th><th>净销量</th><th>毛利率</th></tr></thead><tbody>
-      {products.map((product) => <tr key={`${product.productCode}|${product.productName}|${product.erpCategory}`}><td>{product.productCode || "—"}</td><td>{product.productName || "—"}</td><td>{product.erpCategory || "—"}</td><td>{matchedByLabel[product.matchedBy]}</td><td>{formatCurrency(product.netSalesCents)}</td><td>{formatCount(product.netQuantity)}</td><td className={product.grossMarginRate < 0 ? "orange-text" : "green-text"}>{formatRate(product.grossMarginRate)}</td></tr>)}
+    : <><table className="data-table"><thead><tr><th>规格代码</th><th>货品名称</th><th>吉客云分类</th><th>匹配方式</th><th>净销售额</th><th>净销量</th>{!subCostHidden && <th>毛利率</th>}</tr></thead><tbody>
+      {products.map((product) => <tr key={`${product.productCode}|${product.productName}|${product.erpCategory}`}><td>{product.productCode || "—"}</td><td>{product.productName || "—"}</td><td>{product.erpCategory || "—"}</td><td>{matchedByLabel[product.matchedBy]}</td><td>{formatCurrency(product.netSalesCents)}</td><td>{formatCount(product.netQuantity)}</td>{!subCostHidden && <td className={(product.grossMarginRate ?? 0) < 0 ? "orange-text" : "green-text"}>{formatRate(product.grossMarginRate ?? 0)}</td>}</tr>)}
     </tbody></table>{truncated && <p className="muted-text">仅显示前 50 个货品。</p>}</>;
 
   const body = !shown
     ? <section className="panel data-state sales-data-state" role={error ? "alert" : "status"}>
-      <strong>{error ? "品类细分加载失败" : "正在汇总品类细分数据"}</strong><p>{error || "正在按货品细分映射汇总销售、退款和毛利…"}</p>
+      <strong>{error ? "品类细分加载失败" : "正在汇总品类细分数据"}</strong><p>{error || "正在按货品细分映射汇总销售和退款…"}</p>
       {error && <button className="secondary-button" onClick={() => setRetryKey((value) => value + 1)}>重新加载</button>}
     </section>
     : (() => {
@@ -479,7 +486,7 @@ function CategorySubdivisionTab({ identity, range, startDate, endDate, filters, 
         <section className="category-kpi-grid">
           <article><span>细分净销售额</span><strong>{formatCurrency(summary.netSalesCents)}</strong><small>共 {formatCount(summary.subdivisionCount)} 个细分，退款以负值参与</small></article>
           <article><span>净销量</span><strong>{formatCount(summary.netQuantity)}</strong><small>退货 {formatCount(summary.returnQuantity)} 件 · 退款 {formatCurrency(summary.refundAmountCents)}</small></article>
-          <article><span>毛利额</span><strong>{formatCurrency(summary.grossProfitCents)}</strong><small>毛利率 {formatRate(summary.grossMarginRate)}</small></article>
+          {!subCostHidden && <article><span>毛利额</span><strong>{formatCurrency(summary.grossProfitCents ?? 0)}</strong><small>毛利率 {formatRate(summary.grossMarginRate ?? 0)}</small></article>}
           <article><span>已归类货品</span><strong>{formatCount(mappedProducts)}</strong><small>手动 {formatCount(coverage.manual.productCount)} / 规格代码 {formatCount(coverage.code.productCount)} / 名称转代码 {formatCount(coverage.name_to_code.productCount + coverage.sales_name_to_code.productCount)} / 名称兜底 {formatCount(coverage.name.productCount)}</small></article>
           <article className={unclassified.visible ? "warning" : ""}><span>未归类货品</span><strong>{formatCount(coverage.unclassified.productCount)}</strong><small>{formatCurrency(unclassified.netSalesCents)} · 相当于已归类净额的 {formatRate(unclassified.shareRate)}</small></article>
         </section>
@@ -492,14 +499,14 @@ function CategorySubdivisionTab({ identity, range, startDate, endDate, filters, 
 
         {shown.details.pagination.total === 0 ? <section className="panel data-state" role="status"><span className="state-symbol">∅</span><strong>该大类目下还没有细分</strong><p>可在 系统设置 › 货品细分映射 查看映射；系统不会用模拟数据填充空结果。</p></section> : <section className="panel table-panel category-detail-panel">
           <div className="table-toolbar"><div className="title-with-hint"><h2>品类细分明细</h2><HintBadge content="贡献率以已归类细分合计为分母，未归类不计入；同比为去年同期净销售额变化；环比上周按截止日近 7 天对比此前 7 天；退货率按退款金额 ÷ 正向销售额计算。点击表头可在降序、升序间切换。" label="品类细分明细说明" /></div><span className="soft-tag">显示 {formatCount(shown.details.pagination.returned)} / {formatCount(shown.details.pagination.total)}{shown.details.pagination.truncated ? " · 后续页未加载" : ""}</span></div>
-          <div className="data-table-wrap"><table className="data-table category-detail-table"><thead><tr><th>排名</th>{sortHeader("subdivision", levelName)}{sortableColumns.map((column) => sortHeader(column.key, column.label))}<th>细分趋势</th>{sortHeader("productCount", "货品数")}<th>操作</th></tr></thead><tbody>
+          <div className="data-table-wrap"><table className="data-table category-detail-table"><thead><tr><th>排名</th>{sortHeader("subdivision", levelName)}{visibleSubColumns.map((column) => sortHeader(column.key, column.label))}<th>细分趋势</th>{sortHeader("productCount", "货品数")}<th>操作</th></tr></thead><tbody>
             {shown.details.items.map((item, index) => {
               const open = expanded.includes(item.subdivision);
               const editingRow = editing === item.subdivision;
               return <Fragment key={item.subdivision}>
-                <tr><td>{(shown.details.pagination.page - 1) * shown.details.pagination.pageSize + index + 1}</td><td><strong>{item.subdivision}</strong>{hasLevels && shownLevel === "leaf" && item.parent && item.parent !== item.subdivision && <small className="cell-note">二级：{item.parent}</small>}</td><td><strong>{formatCurrency(item.netSalesCents)}</strong></td><td>{formatRate(item.shareRate)}</td><td>{formatCount(item.netQuantity)}</td><td>{formatRate(item.refundRate)}</td><td>{formatCurrency(item.refundAmountCents)}</td><td>{formatCurrency(item.grossProfitCents)}</td><td className={item.grossMarginRate < 0 ? "orange-text" : "green-text"}>{formatRate(item.grossMarginRate)}</td><td className={comparisonTone(item.yearOverYearRate)} title={`去年同期 ${formatCurrency(item.yearAgoNetSalesCents)}`}>{formatComparison(item.yearOverYearRate)}</td><td className={comparisonTone(item.weekOverWeekRate)} title={`近7天 ${formatCurrency(item.currentWeekNetSalesCents)}；此前7天 ${formatCurrency(item.previousWeekNetSalesCents)}`}>{formatComparison(item.weekOverWeekRate)}</td><td><CategoryDetailTrend item={item} /></td><td>{formatCount(item.productCount)}</td><td><div className="category-subdivision-actions"><button type="button" className="category-detail-button" aria-expanded={open} onClick={() => toggleExpanded(item.subdivision)}>{open ? "收起货品" : "查看货品"}</button>{canEditLabels && <button type="button" className="category-detail-button" aria-expanded={editingRow} onClick={() => toggleEditing(item.subdivision)}>{editingRow ? "收起编辑" : "编辑"}</button>}</div></td></tr>
-                {open && !editingRow && <tr className="category-subdivision-products"><td colSpan={14}>{productTable(item.products, item.productsTruncated)}</td></tr>}
-                {editingRow && <tr className="category-subdivision-products category-subdivision-edit"><td colSpan={14}>
+                <tr><td>{(shown.details.pagination.page - 1) * shown.details.pagination.pageSize + index + 1}</td><td><strong>{item.subdivision}</strong>{hasLevels && shownLevel === "leaf" && item.parent && item.parent !== item.subdivision && <small className="cell-note">二级：{item.parent}</small>}</td><td><strong>{formatCurrency(item.netSalesCents)}</strong></td><td>{formatRate(item.shareRate)}</td><td>{formatCount(item.netQuantity)}</td><td>{formatRate(item.refundRate)}</td><td>{formatCurrency(item.refundAmountCents)}</td>{!subCostHidden && <><td>{formatCurrency(item.grossProfitCents ?? 0)}</td><td className={(item.grossMarginRate ?? 0) < 0 ? "orange-text" : "green-text"}>{formatRate(item.grossMarginRate ?? 0)}</td></>}<td className={comparisonTone(item.yearOverYearRate)} title={`去年同期 ${formatCurrency(item.yearAgoNetSalesCents)}`}>{formatComparison(item.yearOverYearRate)}</td><td className={comparisonTone(item.weekOverWeekRate)} title={`近7天 ${formatCurrency(item.currentWeekNetSalesCents)}；此前7天 ${formatCurrency(item.previousWeekNetSalesCents)}`}>{formatComparison(item.weekOverWeekRate)}</td><td><CategoryDetailTrend item={item} /></td><td>{formatCount(item.productCount)}</td><td><div className="category-subdivision-actions"><button type="button" className="category-detail-button" aria-expanded={open} onClick={() => toggleExpanded(item.subdivision)}>{open ? "收起货品" : "查看货品"}</button>{canEditLabels && <button type="button" className="category-detail-button" aria-expanded={editingRow} onClick={() => toggleEditing(item.subdivision)}>{editingRow ? "收起编辑" : "编辑"}</button>}</div></td></tr>
+                {open && !editingRow && <tr className="category-subdivision-products"><td colSpan={subColSpan}>{productTable(item.products, item.productsTruncated)}</td></tr>}
+                {editingRow && <tr className="category-subdivision-products category-subdivision-edit"><td colSpan={subColSpan}>
                   <p>细分：<strong>{item.subdivision}</strong>（{item.labelSource === "custom" ? "自定义" : "静态"}）</p>
                   <div className="category-subdivision-edit-row">
                     <button type="button" className="secondary-button" disabled={saving} onClick={() => deleteLabel(item)}>删除该细分</button>
@@ -511,7 +518,7 @@ function CategorySubdivisionTab({ identity, range, startDate, endDate, filters, 
               </Fragment>;
             })}
           </tbody>
-          <tfoot><tr className="category-subdivision-total"><td>合计</td><td>共 {formatCount(summary.subdivisionCount)} 个细分</td><td><strong>{formatCurrency(summary.netSalesCents)}</strong></td><td>{summary.shareRate === null ? "—" : formatRate(summary.shareRate)}</td><td>{formatCount(summary.netQuantity)}</td><td>{formatRate(summary.grossSalesCents === 0 ? 0 : summary.refundAmountCents / summary.grossSalesCents)}</td><td>{formatCurrency(summary.refundAmountCents)}</td><td>{formatCurrency(summary.grossProfitCents)}</td><td className={summary.grossMarginRate < 0 ? "orange-text" : "green-text"}>{formatRate(summary.grossMarginRate)}</td><td className={comparisonTone(summary.yearOverYearRate)} title={`去年同期 ${formatCurrency(summary.yearAgoNetSalesCents)}`}>{formatComparison(summary.yearOverYearRate)}</td><td className={comparisonTone(summary.weekOverWeekRate)} title={`近7天 ${formatCurrency(summary.currentWeekNetSalesCents)}；此前7天 ${formatCurrency(summary.previousWeekNetSalesCents)}`}>{formatComparison(summary.weekOverWeekRate)}</td><td></td><td>{formatCount(summary.productCount)}</td><td></td></tr></tfoot></table></div>
+          <tfoot><tr className="category-subdivision-total"><td>合计</td><td>共 {formatCount(summary.subdivisionCount)} 个细分</td><td><strong>{formatCurrency(summary.netSalesCents)}</strong></td><td>{summary.shareRate === null ? "—" : formatRate(summary.shareRate)}</td><td>{formatCount(summary.netQuantity)}</td><td>{formatRate(summary.grossSalesCents === 0 ? 0 : summary.refundAmountCents / summary.grossSalesCents)}</td><td>{formatCurrency(summary.refundAmountCents)}</td>{!subCostHidden && <><td>{formatCurrency(summary.grossProfitCents ?? 0)}</td><td className={(summary.grossMarginRate ?? 0) < 0 ? "orange-text" : "green-text"}>{formatRate(summary.grossMarginRate ?? 0)}</td></>}<td className={comparisonTone(summary.yearOverYearRate)} title={`去年同期 ${formatCurrency(summary.yearAgoNetSalesCents)}`}>{formatComparison(summary.yearOverYearRate)}</td><td className={comparisonTone(summary.weekOverWeekRate)} title={`近7天 ${formatCurrency(summary.currentWeekNetSalesCents)}；此前7天 ${formatCurrency(summary.previousWeekNetSalesCents)}`}>{formatComparison(summary.weekOverWeekRate)}</td><td></td><td>{formatCount(summary.productCount)}</td><td></td></tr></tfoot></table></div>
           <footer className="category-pagination"><span>第 {shown.details.pagination.page} 页 · 每页 {shown.details.pagination.pageSize} 条 · 合计为全部细分，不是当前页</span><div><button type="button" disabled={page <= 1 || loading} onClick={() => patchView({ page: Math.max(1, page - 1) })}>上一页</button><button type="button" disabled={!shown.details.pagination.truncated || loading} onClick={() => patchView({ page: page + 1 })}>下一页</button></div></footer>
         </section>}
 
@@ -683,13 +690,17 @@ export default function SalesCategoryView({ identity, range, startDate, endDate,
     {error && <button className="secondary-button" onClick={() => setRetryKey((value) => value + 1)}>重新加载</button>}
   </section>);
   const summary = data.summary;
+  const costHidden = Boolean(data.costHidden);
+  const visibleColumns = costHidden
+    ? sortableColumns.filter((column) => column.key !== "grossProfitCents" && column.key !== "grossMarginRate")
+    : sortableColumns;
   const maxRankingSales = Math.max(1, ...data.ranking.map((item) => Math.max(0, item.netSalesCents)));
   return withContent(<>
     <section className="category-kpi-grid">
       <article><span>品类净销售额</span><strong>{formatCurrency(summary.netSalesCents)}</strong><small>销售额扣除退款，退款以负值参与</small></article>
       <article><span>正向销量</span><strong>{formatCount(summary.positiveQuantity)}</strong><small>仅数量大于 0 的销售行</small></article>
       <article><span>退货量 / 退款</span><strong>{formatCount(summary.returnQuantity)} <em>件</em></strong><small>{formatCurrency(summary.refundAmountCents)}</small></article>
-      <article><span>品类毛利额</span><strong>{formatCurrency(summary.grossProfitCents)}</strong><small>毛利率 {formatRate(summary.grossMarginRate)}</small></article>
+      {!costHidden && <article><span>品类毛利额</span><strong>{formatCurrency(summary.grossProfitCents ?? 0)}</strong><small>毛利率 {formatRate(summary.grossMarginRate ?? 0)}</small></article>}
       <article className={data.uncategorized.visible ? "warning" : ""}><span>未分类商品</span><strong>{formatCount(data.uncategorized.productCount)}</strong><small>{formatCurrency(data.uncategorized.netSalesCents)} · 占 {formatRate(data.uncategorized.shareRate)}</small></article>
     </section>
 
@@ -698,12 +709,12 @@ export default function SalesCategoryView({ identity, range, startDate, endDate,
     {summary.categoryCount === 0 ? <section className="panel data-state" role="status"><span className="state-symbol">∅</span><strong>当前筛选没有品类销售数据</strong><p>可清空筛选或切换顶部统计周期；系统不会用模拟数据填充空结果。</p></section> : <>
       <section className="category-main-grid">
         <article className="panel category-structure-panel"><div className="category-section-heading"><div><span className="eyebrow">SALES MIX</span><h2>品类结构占比</h2><p>贡献率由服务端按完整筛选范围计算，合计 {formatRate(data.structure.contributionRateTotal)}。</p></div></div><div className="category-structure-list">{data.structure.items.map((item, index) => <div key={item.category}><span className={`table-rank ${index < 3 ? `top-${index + 1}` : ""}`}>{item.rank}</span><div><strong>{item.category}</strong><small>{formatCurrency(item.netSalesCents)} · {formatRate(item.shareRate)}</small><i><b style={{ width: `${Math.max(0, Math.min(100, item.shareRate * 100))}%` }} /></i></div></div>)}{data.structure.otherNetSalesCents !== 0 && <div><span className="table-rank">+</span><div><strong>其他品类</strong><small>{formatCurrency(data.structure.otherNetSalesCents)} · {formatRate(data.structure.otherShareRate)}</small><i><b style={{ width: `${Math.max(0, Math.min(100, data.structure.otherShareRate * 100))}%` }} /></i></div></div>}</div></article>
-        <article className="panel category-ranking-panel"><div className="category-section-heading"><div><span className="eyebrow">CATEGORY RANKING</span><h2>品类销售排名</h2><p>按净销售额排序，退款负值已计入。</p></div></div><div className="category-ranking-list">{data.ranking.slice(0, 8).map((item) => <div key={item.category}><span>{item.rank}</span><div><strong>{item.category}</strong><i><b style={{ width: `${Math.max(2, Math.max(0, item.netSalesCents) / maxRankingSales * 100)}%` }} /></i></div><div><strong>{formatCurrency(item.netSalesCents)}</strong><small>毛利率 {formatRate(item.grossMarginRate)}</small></div></div>)}</div></article>
+        <article className="panel category-ranking-panel"><div className="category-section-heading"><div><span className="eyebrow">CATEGORY RANKING</span><h2>品类销售排名</h2><p>按净销售额排序，退款负值已计入。</p></div></div><div className="category-ranking-list">{data.ranking.slice(0, 8).map((item) => <div key={item.category}><span>{item.rank}</span><div><strong>{item.category}</strong><i><b style={{ width: `${Math.max(2, Math.max(0, item.netSalesCents) / maxRankingSales * 100)}%` }} /></i></div><div><strong>{formatCurrency(item.netSalesCents)}</strong>{!costHidden && <small>毛利率 {formatRate(item.grossMarginRate ?? 0)}</small>}</div></div>)}</div></article>
       </section>
       <CategoryTrend data={data} />
       <section className="panel table-panel category-detail-panel">
         <div className="table-toolbar"><div className="title-with-hint"><h2>品类经营明细</h2><HintBadge content="同比为去年同期净销售额变化；环比上周按截止日近 7 天对比此前 7 天；退货率按退款金额 ÷ 正向销售额计算。" label="品类经营明细说明" /></div><span className="soft-tag">显示 {formatCount(data.details.pagination.returned)} / {formatCount(data.details.pagination.total)}{data.details.pagination.truncated ? " · 后续页未加载" : ""}</span></div>
-        <div className="data-table-wrap"><table className="data-table category-detail-table"><thead><tr><th>排名</th><th>品类</th>{sortableColumns.map((column) => <th key={column.key}><button type="button" onClick={() => updateUrlState({ sortBy: column.key, direction: urlState.sortBy === column.key && urlState.direction === "desc" ? "asc" : "desc" })}>{column.label}{urlState.sortBy === column.key ? (urlState.direction === "desc" ? " ↓" : " ↑") : ""}</button></th>)}<th>品类趋势</th><th>详情</th></tr></thead><tbody>{data.details.items.map((item, index) => <tr key={item.category} {...detailRowProps(() => setDetailCategory(item.category))}><td>{(data.details.pagination.page - 1) * data.details.pagination.pageSize + index + 1}</td><td><strong>{item.category}</strong><span className="sales-detail-chevron" aria-hidden="true">›</span>{item.category === "未分类" && <small className="category-unclassified-tag">需补充映射</small>}</td><td><strong>{formatCurrency(item.netSalesCents)}</strong></td><td>{formatRate(item.shareRate)}</td><td>{formatCount(item.netQuantity)}</td><td>{formatRate(item.refundRate)}</td><td>{formatCurrency(item.refundAmountCents)}</td><td>{formatCurrency(item.grossProfitCents)}</td><td className={item.grossMarginRate < 0 ? "orange-text" : "green-text"}>{formatRate(item.grossMarginRate)}</td><td className={comparisonTone(item.yearOverYearRate)} title={`去年同期 ${formatCurrency(item.yearAgoNetSalesCents)}`}>{formatComparison(item.yearOverYearRate)}</td><td className={comparisonTone(item.weekOverWeekRate)} title={`近7天 ${formatCurrency(item.currentWeekNetSalesCents)}；此前7天 ${formatCurrency(item.previousWeekNetSalesCents)}`}>{formatComparison(item.weekOverWeekRate)}</td><td><CategoryDetailTrend item={item} /></td><td><button type="button" className="category-detail-button" onClick={(event) => { event.stopPropagation(); setDetailCategory(item.category); }}>查看详情</button></td></tr>)}</tbody></table></div>
+        <div className="data-table-wrap"><table className="data-table category-detail-table"><thead><tr><th>排名</th><th>品类</th>{visibleColumns.map((column) => <th key={column.key}><button type="button" onClick={() => updateUrlState({ sortBy: column.key, direction: urlState.sortBy === column.key && urlState.direction === "desc" ? "asc" : "desc" })}>{column.label}{urlState.sortBy === column.key ? (urlState.direction === "desc" ? " ↓" : " ↑") : ""}</button></th>)}<th>品类趋势</th><th>详情</th></tr></thead><tbody>{data.details.items.map((item, index) => <tr key={item.category} {...detailRowProps(() => setDetailCategory(item.category))}><td>{(data.details.pagination.page - 1) * data.details.pagination.pageSize + index + 1}</td><td><strong>{item.category}</strong><span className="sales-detail-chevron" aria-hidden="true">›</span>{item.category === "未分类" && <small className="category-unclassified-tag">需补充映射</small>}</td><td><strong>{formatCurrency(item.netSalesCents)}</strong></td><td>{formatRate(item.shareRate)}</td><td>{formatCount(item.netQuantity)}</td><td>{formatRate(item.refundRate)}</td><td>{formatCurrency(item.refundAmountCents)}</td>{!costHidden && <><td>{formatCurrency(item.grossProfitCents ?? 0)}</td><td className={(item.grossMarginRate ?? 0) < 0 ? "orange-text" : "green-text"}>{formatRate(item.grossMarginRate ?? 0)}</td></>}<td className={comparisonTone(item.yearOverYearRate)} title={`去年同期 ${formatCurrency(item.yearAgoNetSalesCents)}`}>{formatComparison(item.yearOverYearRate)}</td><td className={comparisonTone(item.weekOverWeekRate)} title={`近7天 ${formatCurrency(item.currentWeekNetSalesCents)}；此前7天 ${formatCurrency(item.previousWeekNetSalesCents)}`}>{formatComparison(item.weekOverWeekRate)}</td><td><CategoryDetailTrend item={item} /></td><td><button type="button" className="category-detail-button" onClick={(event) => { event.stopPropagation(); setDetailCategory(item.category); }}>查看详情</button></td></tr>)}</tbody></table></div>
         <footer className="category-pagination"><span>第 {data.details.pagination.page} 页 · 每页 {data.details.pagination.pageSize} 条</span><div><button type="button" disabled={effectiveUrlState.page <= 1 || loading} onClick={() => updateUrlState({ page: Math.max(1, effectiveUrlState.page - 1) })}>上一页</button><button type="button" disabled={!data.details.pagination.truncated || loading} onClick={() => updateUrlState({ page: effectiveUrlState.page + 1 })}>下一页</button></div></footer>
       </section>
     </>}

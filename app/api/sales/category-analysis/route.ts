@@ -26,7 +26,7 @@ function selections(params: URLSearchParams, ...keys: string[]) {
 
 export async function GET(request: Request) {
   try {
-    const principal = await requireAppPrincipal(["viewer", "analyst", "operator", "admin"]);
+    const principal = await requireAppPrincipal(["viewer", "analyst", "operator", "admin"], { storeScoped: { page: "sales-category" } });
     const params = new URL(request.url).searchParams;
     const startDate = params.get("startDate") ?? "";
     const endDate = params.get("endDate") ?? "";
@@ -38,6 +38,16 @@ export async function GET(request: Request) {
       throw new SalesReadRequestError(`granularity 必须是 ${salesCategoryGranularities.join(", ")} 之一`);
     }
     const sortBy = params.get("sortBy") ?? "netSalesCents";
+    const normalizedSort = sortBy.trim().replace(/^[+-]+/, "").trim();
+    if (
+      principal.canViewCost === false
+      && /(?:cost|profit|margin|break_?even|supplier|purchase|settlement|inventory_?value)/i.test(normalizedSort)
+    ) {
+      return Response.json(
+        { error: "当前账号无权按成本或毛利排序", code: "access_denied" },
+        { status: 403, headers: { "cache-control": "no-store" } },
+      );
+    }
     if (!salesCategorySortKeys.includes(sortBy as SalesCategorySortKey)) {
       throw new SalesReadRequestError(`sortBy 必须是 ${salesCategorySortKeys.join(", ")} 之一`);
     }

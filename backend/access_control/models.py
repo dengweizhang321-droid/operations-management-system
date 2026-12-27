@@ -43,6 +43,100 @@ class AppUser(models.Model):
         ]
 
 
+class StaffProfile(models.Model):
+    """Page and cost grants of a store-bound account; ignored for every other account."""
+
+    user = models.OneToOneField(
+        AppUser, primary_key=True, on_delete=models.CASCADE, related_name="staff_profile",
+    )
+    job_label = models.CharField(max_length=20, blank=True, default="")
+    pages = models.JSONField(default=list)
+    can_view_cost = models.BooleanField(default=False)
+    updated_at = models.DateTimeField()
+    updated_by = models.CharField(max_length=320)
+
+    class Meta:
+        db_table = "access_control_staff_profiles"
+
+
+class LoginIdentity(models.Model):
+    """Unified DingTalk identity shared by staff login and DingTalk bot authorization."""
+
+    user = models.OneToOneField(
+        AppUser, primary_key=True, on_delete=models.CASCADE, related_name="login_identity",
+    )
+    provider = models.CharField(max_length=24, default="dingtalk")
+    corp_id = models.CharField(max_length=128)
+    staff_id = models.CharField(max_length=128)
+    union_id = models.CharField(max_length=128, null=True, blank=True, default=None)
+    bot_enabled = models.BooleanField(default=False)
+    status = models.CharField(max_length=16, default="active")
+    updated_at = models.DateTimeField()
+    updated_by = models.CharField(max_length=320)
+
+    class Meta:
+        db_table = "access_control_login_identities"
+        constraints = [
+            models.UniqueConstraint(fields=["corp_id", "staff_id"], name="access_login_corp_staff_uniq"),
+            models.UniqueConstraint(fields=["corp_id", "union_id"], name="access_login_corp_union_uniq"),
+        ]
+
+
+class LoginState(models.Model):
+    """Short-lived OAuth state/nonce hashes; never stores raw state, nonce, or auth code."""
+
+    state_hash = models.CharField(primary_key=True, max_length=64)
+    nonce_hash = models.CharField(max_length=64)
+    source_ip = models.CharField(max_length=64, blank=True, default="")
+    created_at = models.DateTimeField()
+    expires_at = models.DateTimeField()
+    used_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        db_table = "access_control_login_states"
+
+
+class StaffSession(models.Model):
+    """12-hour non-sliding staff session; stores only SHA-256 of the session token."""
+
+    token_hash = models.CharField(primary_key=True, max_length=64)
+    user = models.ForeignKey(AppUser, on_delete=models.CASCADE, related_name="staff_sessions")
+    user_version = models.PositiveBigIntegerField()
+    created_at = models.DateTimeField()
+    expires_at = models.DateTimeField()
+    revoked_at = models.DateTimeField(null=True, blank=True)
+    revoke_reason = models.CharField(max_length=64, blank=True, default="")
+    ip = models.CharField(max_length=64, blank=True, default="")
+    user_agent = models.CharField(max_length=300, blank=True, default="")
+
+    class Meta:
+        db_table = "access_control_sessions"
+        indexes = [
+            models.Index(fields=["user", "revoked_at"], name="access_sess_user_revoked_idx"),
+        ]
+
+
+class AccessEvent(models.Model):
+    """Staff login/logout/denial/page-view log (180-day retention, no query contents)."""
+
+    id = models.BigAutoField(primary_key=True)
+    user_email = models.CharField(max_length=320, blank=True, default="", db_index=True)
+    display_name_snapshot = models.CharField(max_length=200, blank=True, default="")
+    staff_id = models.CharField(max_length=128, blank=True, default="")
+    event_type = models.CharField(max_length=32, db_index=True)
+    reason = models.CharField(max_length=120, blank=True, default="")
+    page = models.CharField(max_length=64, blank=True, default="")
+    store_keys = models.JSONField(default=list)
+    ip = models.CharField(max_length=64, blank=True, default="")
+    occurred_at = models.DateTimeField(db_index=True)
+
+    class Meta:
+        db_table = "access_control_access_events"
+        indexes = [
+            models.Index(fields=["user_email", "occurred_at"], name="access_evt_email_time_idx"),
+        ]
+
+
 class PermissionAuditEvent(models.Model):
     sequence = models.BigAutoField(primary_key=True)
     event_id = models.UUIDField(default=uuid.uuid4, unique=True, editable=False)

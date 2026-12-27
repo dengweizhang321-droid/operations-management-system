@@ -46,7 +46,8 @@ export const panoramaErpSeriesLabels: Record<PanoramaErpSeriesChoice, string> = 
 };
 export function panoramaErpSeriesRows(owner: SalesPeriodsResponse, identityKey: string, period: "current" | "baseline") {
   const item = owner.series?.items.find(value => value.identityKey === identityKey);
-  return item ? item[period].map(point => restoreSalesPeriodSeriesPoint(point)) : null;
+  const hideCost = owner.costHidden === true || owner.series?.costHidden === true;
+  return item ? item[period].map(point => restoreSalesPeriodSeriesPoint(point, hideCost)) : null;
 }
 export function panoramaErpPlotValue(row: ReturnType<typeof restoreSalesPeriodSeriesPoint>, choice: PanoramaErpSeriesChoice): number | null {
   if (!row.facts.rowPresence) return null;

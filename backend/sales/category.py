@@ -9,6 +9,7 @@ from django.db.models.functions import Coalesce, TruncMonth, TruncWeek
 
 from .auth import Principal
 from .calculation_cache import reuse
+from .cost_visibility import apply_cost_visibility, assert_cost_sort_allowed
 from .query import (
     SalesRequestError,
     ISO_DATE_RE,
@@ -277,6 +278,7 @@ def get_category_analysis(params: dict[str, Any], principal: Principal) -> dict[
         raise SalesRequestError("granularity 必须是 day, week, month 之一")
     if params["sortBy"] not in SORT_KEYS:
         raise SalesRequestError("sortBy 无效")
+    assert_cost_sort_allowed(params["sortBy"], principal)
     requested_range = _range_payload(params)
     params, adjusted = _align_params(params, principal)
     comparisons = _comparison_periods(params["startDate"], params["endDate"])
@@ -326,7 +328,7 @@ def get_category_analysis(params: dict[str, Any], principal: Principal) -> dict[
     if principal.scope is not None:
         scope_payload = {"mode": scope_mode, **principal.scope}
     ranked_net = sum(int(item["netSalesCents"]) for item in ranking)
-    return {
+    return apply_cost_visibility({
         "range": requested_range,
         "effectiveRange": _range_payload(params),
         "periodAdjustedToDataCutoff": adjusted,
@@ -371,7 +373,7 @@ def get_category_analysis(params: dict[str, Any], principal: Principal) -> dict[
         "filterOptions": reuse("category-options", {key: value for key, value in scope.items()
             if key not in {"categories", "channels", "platforms", "outlets"}}, principal,
             lambda: _filter_options(params, principal)),
-    }
+    }, principal)
 
 
 def get_category_detail(params: dict[str, Any], principal: Principal) -> dict[str, Any]:
@@ -427,7 +429,7 @@ def get_category_detail(params: dict[str, Any], principal: Principal) -> dict[st
     for platform in platforms:
         for shop in platform["shops"]:
             shop["daily"] = trends.get((platform["platform"], shop["shop"]))
-    return {
+    return apply_cost_visibility({
         "range": {"startDate": params["startDate"], "endDate": params["endDate"], "endExclusive": add_days(params["endDate"], 1), "timezone": "Asia/Shanghai"},
         "category": category,
         "totals": {"netSalesCents": total_net, "platformCount": len(platforms), "shopCount": len(rows)},
@@ -435,5 +437,5 @@ def get_category_detail(params: dict[str, Any], principal: Principal) -> dict[st
         "pagination": {"total": total_count, "returned": len(rows), "truncated": len(rows) < total_count, "limit": 500},
         "detail": drilldown(params, principal, category=category),
         "shopTrendMeta": {**trend_meta, "total": total_count, "truncated": total_count > trend_meta["returned"]},
-    }
+    }, principal)
 

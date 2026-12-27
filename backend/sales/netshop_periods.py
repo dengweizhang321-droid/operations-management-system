@@ -29,6 +29,7 @@ MAX_SAFE = 9_007_199_254_740_991
 IDENTITY_FIELDS = ("platform", "rawShopName", "rawChannel")
 RAW_FIELDS = ("platform", "shop_name", "channel")
 METRICS = tuple(expressions())
+COST_METRICS = ("costCents", "grossProfitCents", "reportedGrossProfitCents")
 PAIR_RE = re.compile(r"^(0|[1-9]\d*):(0|[1-9]\d*)$")
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 METRIC_METADATA = {
@@ -266,6 +267,28 @@ def _period(row, dates_seen, window):
                              "absenceMeaning": "无记录日期不能判为店日缺源、真实零或完整结算"}}
 
 
+def _redact_period_cost(period: dict[str, object]) -> dict[str, object]:
+    values = period.get("values")
+    if isinstance(values, dict):
+        for key in COST_METRICS:
+            if key in values:
+                values[key] = None
+    return period
+
+
+def _redact_series_cost(series: dict[str, object]) -> dict[str, object]:
+    cost_indices = [idx for idx, key in enumerate(METRICS) if key in COST_METRICS]
+    for item in series.get("items", []):
+        for kind in ("current", "baseline"):
+            for point in item.get(kind, []):
+                if isinstance(point, list) and len(point) > 1 and isinstance(point[1], list):
+                    for idx in cost_indices:
+                        if idx < len(point[1]):
+                            point[1][idx] = None
+    series["costHidden"] = True
+    return series
+
+
 def read_netshop_periods(principal: Principal, request, *, deadline=None):
     started = time.monotonic()
     if deadline is not None and (type(deadline) not in {int, float} or not math.isfinite(deadline)):
@@ -298,7 +321,11 @@ def read_netshop_periods(principal: Principal, request, *, deadline=None):
         scope = {key: spec[key] for key in ("current", "baseline", "rawOutlets", "categories")}
         if "seriesIntent" in spec: scope["seriesIntent"] = spec["seriesIntent"]
         if "platformSeriesIntent" in spec: scope["platformSeriesIntent"] = spec["platformSeriesIntent"]
-        scope_key = _digest({"schema": SCHEMA, "scope": scope, "actor": actor})
+        hide_cost = not bool(getattr(principal, "can_view_cost", True))
+        scope_key_payload = {"schema": SCHEMA, "scope": scope, "actor": actor}
+        if hide_cost:
+            scope_key_payload["costHidden"] = True
+        scope_key = _digest(scope_key_payload)
         token = _digest({"schema": SCHEMA, "scopeKey": scope_key, "revision": before})
         if spec["snapshotToken"] is not None and spec["snapshotToken"] != token:
             raise NetshopPeriodsError("销售两期范围或授权版本已变化", code="sales_periods_revision_changed", status=409)
@@ -374,6 +401,17 @@ def read_netshop_periods(principal: Principal, request, *, deadline=None):
         if "platformSeriesIntent" in spec:
             from .netshop_platform_series import read_platform_series
             result["platformSeries"]=read_platform_series(base,principal,spec,scope_key,before,deadline=deadline)
+        if hide_cost:
+            for kind in ("current", "baseline"):
+                _redact_period_cost(result["periodTotals"][kind])
+            for item in result["items"]:
+                for kind in ("current", "baseline"):
+                    _redact_period_cost(item[kind])
+            if "series" in result:
+                _redact_series_cost(result["series"])
+            if "platformSeries" in result:
+                _redact_series_cost(result["platformSeries"])
+            result["costHidden"] = True
         raw = _canonical(result).encode()
         if len(raw) > MAX_BYTES:
             raise NetshopPeriodsError("销售两期完整响应超过2MiB，请缩小范围或分页", code="response_too_large", status=413)

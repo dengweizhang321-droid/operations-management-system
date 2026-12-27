@@ -20,6 +20,7 @@ from django.db.models import Case, Q, Value, When
 from . import subdivision_combos, subdivisions
 from .auth import Principal
 from .calculation_cache import reuse
+from .cost_visibility import apply_cost_visibility, assert_cost_sort_allowed
 from .category import (
     DETAIL_TREND_PERIOD_LIMIT,
     _align_params,
@@ -354,6 +355,7 @@ def get_subdivision_analysis(params: dict[str, Any], principal: Principal) -> di
     _validate_range(params["startDate"], params["endDate"])
     if params["sortBy"] not in SORT_KEYS:
         raise SalesRequestError("sortBy 无效")
+    assert_cost_sort_allowed(params["sortBy"], principal)
     mapping = subdivisions.load_effective(principal)
     major = (params.get("majorCategory") or "").strip() or mapping.major_categories()[0]
     if major not in mapping.major_categories():
@@ -410,7 +412,7 @@ def get_subdivision_analysis(params: dict[str, Any], principal: Principal) -> di
         "subdivision": unclassified_label,
     }
     data_cutoff = max((str(row.get("latest_business_date") or "") for row in computed["rows"]), default="") or None
-    return {
+    return apply_cost_visibility({
         "range": requested_range,
         "effectiveRange": _range_payload(params),
         "periodAdjustedToDataCutoff": adjusted,
@@ -431,4 +433,4 @@ def get_subdivision_analysis(params: dict[str, Any], principal: Principal) -> di
             "sort": {"by": params["sortBy"], "direction": params["direction"]},
             "trend": {"granularity": "day", "periodLimit": DETAIL_TREND_PERIOD_LIMIT},
         },
-    }
+    }, principal)

@@ -14,7 +14,7 @@ import urllib.request
 import uuid
 from collections.abc import Sequence
 
-from sales.auth import Principal
+from sales.auth import Principal, principal_claims
 
 from .errors import NetshopApiError
 
@@ -80,12 +80,7 @@ def _base_url() -> str:
 
 def _principal_envelope(principal: Principal) -> str:
     raw = json.dumps(
-        {
-            "email": principal.email,
-            "displayName": principal.display_name,
-            "role": principal.role,
-            "scope": principal.scope,
-        },
+        principal_claims(principal),
         ensure_ascii=False,
         separators=(",", ":"),
     ).encode("utf-8")
@@ -259,34 +254,37 @@ def sales_product_metrics(
     rows = data.get("rows")
     if not isinstance(rows, list) or not isinstance(data.get("platform"), str):
         raise _unavailable()
+    cost_hidden = bool(data.get("costHidden")) or not bool(getattr(principal, "can_view_cost", True))
     mapped: dict[tuple[str, str, str], dict[str, object]] = {}
     for row in rows:
         if not isinstance(row, dict):
             raise _unavailable()
         try:
             key = (str(row["platform"]), str(row["shopName"]), str(row["salesProductCode"]))
-            values = {
-                name: int(row[name])
-                for name in (
-                    "grossSalesCents",
-                    "refundAmountCents",
-                    "netSalesCents",
-                    "grossProfitCents",
-                    "absoluteQuantity",
-                    "absoluteCostCents",
-                )
-            }
+            values: dict[str, int | None] = {}
+            for name in ("grossSalesCents", "refundAmountCents", "netSalesCents", "absoluteQuantity"):
+                values[name] = int(row[name])
+            for name in ("grossProfitCents", "absoluteCostCents"):
+                raw_val = row.get(name)
+                if cost_hidden:
+                    values[name] = None
+                else:
+                    values[name] = int(raw_val)
         except (KeyError, TypeError, ValueError) as error:
             raise _unavailable() from error
-        if key in mapped or any(abs(value) > 9_007_199_254_740_991 for value in values.values()):
+        if key in mapped or any(value is not None and abs(value) > 9_007_199_254_740_991 for value in values.values()):
             raise _unavailable()
-        quantity = values["absoluteQuantity"]
-        net = values["netSalesCents"]
+        quantity = int(values["absoluteQuantity"] or 0)
+        net = int(values["netSalesCents"] or 0)
+        gross_sales = int(values["grossSalesCents"] or 0)
+        refund_amount = int(values["refundAmountCents"] or 0)
+        abs_cost = values["absoluteCostCents"]
+        gross_profit = values["grossProfitCents"]
         mapped[key] = {
-            "costPriceCents": values["absoluteCostCents"] / quantity if quantity > 0 else None,
+            "costPriceCents": None if (cost_hidden or abs_cost is None or quantity <= 0) else abs_cost / quantity,
             "netSalesCents": net,
-            "grossMarginRate": values["grossProfitCents"] / net if net != 0 else None,
-            "refundRate": values["refundAmountCents"] / values["grossSalesCents"] if values["grossSalesCents"] > 0 else None,
+            "grossMarginRate": None if (cost_hidden or gross_profit is None or net == 0) else gross_profit / net,
+            "refundRate": refund_amount / gross_sales if gross_sales > 0 else None,
             "salesMatched": True,
         }
     return mapped, data, revision

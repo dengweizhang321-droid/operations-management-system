@@ -712,6 +712,7 @@ export type JdSkuCatalogItem = {
 
 export type JdSkuCatalogResponse = {
   snapshotToken: string;
+  costHidden?: boolean;
   batch: Pick<NetshopImportHistoryItem, "fileName" | "snapshotDate" | "rowCount" | "completedAt"> | null;
   summary: { totalSkus: number; onSaleSkus: number; totalInventory: number; availableInventory: number };
   shops: Array<{ shopName: string; platform: string; snapshotDate: string | null; completedAt: string | null }>;
@@ -722,6 +723,7 @@ export type JdSkuCatalogResponse = {
 
 export type JdSkuCatalogPageResponse = {
   snapshotToken: string;
+  costHidden?: boolean;
   items: JdSkuCatalogItem[];
   pagination: JdSkuCatalogResponse["pagination"];
 };

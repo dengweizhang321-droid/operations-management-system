@@ -17,6 +17,22 @@ SOURCE = "jackyun_shop_goods"
 DATASET = "shop_goods_mapping"
 
 
+def mapping_visibility_for_principal(principal: object | None) -> tuple[bool, bool]:
+    """Return ``(hide_cost, hide_inventory)`` for ERP shop-goods mapping rows.
+
+    - Cost price is hidden whenever ``principal.can_view_cost`` is false.
+    - Shared company-wide ERP ``availableInventory`` is hidden for all store-bound accounts.
+    """
+    if principal is None:
+        return False, False
+    hide_cost = not bool(getattr(principal, "can_view_cost", True))
+    scope = getattr(principal, "scope", None)
+    hide_inventory = bool(getattr(principal, "store_keys", ())) or (
+        isinstance(scope, dict) and bool(scope.get("stores"))
+    )
+    return hide_cost, hide_inventory
+
+
 def _normalize_platform(raw_platform: str) -> str:
     text = (raw_platform or "").strip()
     if "京东" in text or text.upper() == "JD":
@@ -116,6 +132,8 @@ class ShopGoodsIndex:
         sku_id: str = "",
         spu_id: str = "",
         merchant_code: str = "",
+        hide_cost: bool = False,
+        hide_inventory: bool = False,
     ) -> dict[str, object]:
         norm_plat = _normalize_platform(platform)
         norm_shop = _normalize_shop(shop_name)
@@ -145,8 +163,8 @@ class ShopGoodsIndex:
                     "erpProductCode": hit.erp_product_code,
                     "erpProductName": hit.erp_product_name or None,
                     "erpSpecName": hit.erp_spec_name or None,
-                    "costPriceCents": hit.cost_price_cents,
-                    "availableInventory": hit.available_inventory,
+                    "costPriceCents": None if hide_cost else hit.cost_price_cents,
+                    "availableInventory": None if hide_inventory else hit.available_inventory,
                     "snapshotDate": hit.snapshot_date or None,
                     "batchId": hit.batch_id,
                     "method": SOURCE,

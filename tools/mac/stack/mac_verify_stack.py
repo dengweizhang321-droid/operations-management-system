@@ -26,6 +26,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import listen_audit  # noqa: E402
 import stack_layout  # noqa: E402
+import staff_entry_control  # noqa: E402
 from stack_process import (FrontendWorker, command_line, confirmed_listeners, django_owned,  # noqa: E402
                            is_port_listening, port_released, verified_django)
 
@@ -385,6 +386,45 @@ def run_manage(args: list[str], service: str = "") -> int:
     return subprocess.run([str(VENV_PYTHON), "-B", "manage.py", *args], cwd=str(BACKEND), env=env).returncode
 
 
+def _load_private_env_file(path: Path, allowed_keys: tuple[str, ...]) -> dict[str, str]:
+    """Read allowlisted keys from a non-symlink 0600 env file; silent no-op if absent."""
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return {}
+    except OSError:
+        return {}
+    if path.is_symlink() or not path.is_file() or (info.st_mode & 0o077) != 0:
+        return {}
+    result: dict[str, str] = {}
+    for raw in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        if key not in allowed_keys:
+            continue
+        val = val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+            val = val[1:-1]
+        if val:
+            result[key] = val
+    return result
+
+
+STAFF_SECRET_ROLES = frozenset({
+    "access_control_reader", "access_control_writer",
+    "netshop_reader", "sales_reader", "customer_service_reader",
+})
+STAFF_LOGIN_ENV_KEYS = (
+    "TERUISI_DINGTALK_LOGIN_CORP_ID",
+    "TERUISI_DINGTALK_LOGIN_APP_KEY",
+    "TERUISI_DINGTALK_LOGIN_APP_SECRET",
+    "TERUISI_DINGTALK_LOGIN_REDIRECT_URI",
+)
+
+
 def build_service_env(service: tuple, ctx: dict, application_name: str | None = None) -> dict[str, str]:
     """Exact environment of one Django service (also used for the Pi worker and manage.py)."""
     name, port, db_role, process_role, read_only, expected_field, auth_prefix = service
@@ -449,6 +489,16 @@ def build_service_env(service: tuple, ctx: dict, application_name: str | None = 
         env["TERUISI_MAC_SUPPORT_DIR"] = str(LAYOUT.support_dir)
         if os.getenv(stack_layout.CONFIG_ENV):
             env[stack_layout.CONFIG_ENV] = os.environ[stack_layout.CONFIG_ENV]
+    if process_role in STAFF_SECRET_ROLES:
+        staff_entry_vars = _load_private_env_file(
+            RUNTIME_DIR / "config/staff-entry.env", ("TERUISI_DJANGO_STAFF_SECRET",),
+        )
+        staff_secret = staff_entry_vars.get("TERUISI_DJANGO_STAFF_SECRET") or (ctx.get("dev_vars") or {}).get("TERUISI_DJANGO_STAFF_SECRET", "")
+        if staff_secret:
+            env["TERUISI_DJANGO_STAFF_SECRET"] = staff_secret
+    if process_role == "access_control_writer":
+        login_vars = _load_private_env_file(RUNTIME_DIR / "config/staff-login.env", STAFF_LOGIN_ENV_KEYS)
+        env.update(login_vars)
     dws_bridge_secret = ctx.get("dws_bridge_secret", "")
     dev_vars = ctx.get("dev_vars") or {}
     if process_role == "inventory_reader":
@@ -1026,6 +1076,10 @@ def status_stack() -> None:
             print(line)
     except Exception as exc:
         print(f"Listen audit: unavailable ({type(exc).__name__})")
+    try:
+        print(staff_entry_control.status_summary(LAYOUT))
+    except Exception as exc:
+        print(f"Staff entry: error ({type(exc).__name__})")
 
 
 def stop_ai_worker_only() -> None:
@@ -1061,7 +1115,7 @@ def restart_dws_bridge_only() -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=("start", "stop", "status", "ai-ensure", "ai-stop-worker", "dws-restart", "manage"))
+    parser.add_argument("action", choices=("start", "stop", "status", "ai-ensure", "ai-stop-worker", "dws-restart", "staff-ensure", "staff-stop", "staff-status", "manage"))
     parser.add_argument("--with-postgres", action="store_true")
     parser.add_argument("--service", default="", help="manage 时用哪个服务的数据库账号")
     args, extra = parser.parse_known_args()
@@ -1077,6 +1131,16 @@ def main() -> None:
         return
     if args.action == "dws-restart":
         restart_dws_bridge_only()
+        return
+    if args.action == "staff-ensure":
+        ok, msg = staff_entry_control.ensure_running(LAYOUT)
+        print(json.dumps({"ok": ok, "detail": msg}, ensure_ascii=False))
+        return
+    if args.action == "staff-stop":
+        print(json.dumps({"ok": True, **staff_entry_control.stop(LAYOUT)}, ensure_ascii=False))
+        return
+    if args.action == "staff-status":
+        print(staff_entry_control.status_summary(LAYOUT))
         return
     if args.action == "start":
         start_stack()

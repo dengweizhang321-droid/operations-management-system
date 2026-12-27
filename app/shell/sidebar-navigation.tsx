@@ -10,10 +10,11 @@ import {
   type MouseEvent,
 } from "react";
 
+import type { PageId } from "@/lib/auth/page-catalog";
 import {
+  filterNavGroupsForPages,
   getModuleEntryView,
   getModuleSubNavItems,
-  navGroups,
   navItems,
   type ModuleKey,
   type ModuleViewKey,
@@ -26,6 +27,8 @@ export type SidebarNavigationProps = {
   activeView?: ModuleViewKey;
   collapsed: boolean;
   canManageAi?: boolean;
+  allowedPages?: readonly PageId[];
+  staffMode?: boolean;
   hrefForModule: (moduleKey: ModuleKey, view?: ModuleViewKey) => string;
   onNavigate: (event: MouseEvent<HTMLAnchorElement>, moduleKey: ModuleKey, view?: ModuleViewKey) => void;
   onToggleCollapsed: () => void;
@@ -41,6 +44,8 @@ export default function SidebarNavigation({
   activeView = "assistant",
   collapsed,
   canManageAi = false,
+  allowedPages,
+  staffMode = false,
   hrefForModule,
   onNavigate,
   onToggleCollapsed,
@@ -75,7 +80,7 @@ export default function SidebarNavigation({
       if (current && keys.includes(current)) return current;
       const activeInGroup = keys.find(
         (key) => key === active && (key !== "ai" || activeView !== "assistant")
-          && getModuleSubNavItems(key, { canManageAi }).length > 0,
+          && getModuleSubNavItems(key, { canManageAi, allowedPages }).length > 0,
       );
       return activeInGroup ?? null;
     });
@@ -153,13 +158,21 @@ export default function SidebarNavigation({
     }
   };
 
+  const visibleNavGroups = filterNavGroupsForPages(allowedPages);
+  const entryViewForModule = (moduleKey: ModuleKey): ModuleViewKey | undefined => {
+    if (allowedPages !== undefined) {
+      return getModuleSubNavItems(moduleKey, { canManageAi, allowedPages })[0]?.view;
+    }
+    return getModuleEntryView(moduleKey);
+  };
+
   const aiChatSelected = active === "ai" && activeView === "assistant";
 
   return (
     <nav ref={navRef} className="main-nav sidebar-navigation" aria-label="主导航">
       <div ref={scrollRef} className="sidebar-navigation-scroll" onScroll={() => setTooltip(null)}>
         <ul className="sidebar-navigation-groups">
-          <li className="nav-standalone-ai">
+          {!staffMode && allowedPages === undefined && <li className="nav-standalone-ai">
             <a
               href={hrefForModule("ai", "assistant")}
               className={`sidebar-navigation-link nav-ai-direct${aiChatSelected ? " active" : ""}`}
@@ -176,9 +189,9 @@ export default function SidebarNavigation({
               <span className="nav-icon" aria-hidden="true"><ShellModuleIcon moduleKey="ai" /></span>
               <span className="nav-copy"><b>AI 对话</b><small>小特对话工作台</small></span>
             </a>
-          </li>
+          </li>}
 
-          {navGroups.map((group, groupIndex) => {
+          {visibleNavGroups.map((group, groupIndex) => {
             const groupLabelId = `sidebar-navigation-group-${groupIndex}`;
             const activeItemInGroup = group.keys
               .map((key) => navItemsByKey.get(key))
@@ -192,7 +205,7 @@ export default function SidebarNavigation({
               : null;
             const flyoutItem = activeFlyoutKey ? navItemsByKey.get(activeFlyoutKey) ?? null : null;
             const flyoutSubItems = activeFlyoutKey
-              ? getModuleSubNavItems(activeFlyoutKey, { canManageAi })
+              ? getModuleSubNavItems(activeFlyoutKey, { canManageAi, allowedPages })
               : [];
 
             return (
@@ -242,7 +255,7 @@ export default function SidebarNavigation({
                       if (!item) return null;
                       const tooltipId = `sidebar-navigation-tooltip-${moduleKey}`;
                       const selected = active === moduleKey && (moduleKey !== "ai" || activeView !== "assistant");
-                      const subItems = getModuleSubNavItems(moduleKey, { canManageAi });
+                      const subItems = getModuleSubNavItems(moduleKey, { canManageAi, allowedPages });
                       const hasSubItems = subItems.length > 0;
                       const isFlyoutTarget = activeFlyoutKey === moduleKey && hasSubItems;
                       const tooltipVisible = collapsed && tooltip?.id === tooltipId;
@@ -250,7 +263,7 @@ export default function SidebarNavigation({
                       return (
                         <li key={moduleKey}>
                           <a
-                            href={hrefForModule(moduleKey, getModuleEntryView(moduleKey))}
+                            href={hrefForModule(moduleKey, entryViewForModule(moduleKey))}
                             className={`sidebar-navigation-link${selected ? " active" : ""}${isFlyoutTarget ? " is-previewing" : ""}`}
                             aria-current={selected ? "page" : undefined}
                             aria-label={collapsed ? item.label : undefined}
@@ -260,7 +273,7 @@ export default function SidebarNavigation({
                             onClick={(event) => {
                               closeMenusImmediately();
                               onPrepareModule?.(moduleKey);
-                              onNavigate(event, moduleKey, getModuleEntryView(moduleKey));
+                              onNavigate(event, moduleKey, entryViewForModule(moduleKey));
                             }}
                             onMouseEnter={(event) => {
                               clearCloseTimer();

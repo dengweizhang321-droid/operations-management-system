@@ -218,10 +218,100 @@ def consistent_sources(read_versions, loader, attempts=2):
     raise NetshopApiError("参与来源版本持续变化，请重读", code="insights_revision_changed", status=409)
 
 
+def authorized_stores(principal):
+    """Return enabled Store objects for store-bound accounts, or None otherwise."""
+    if not principal.store_keys:
+        return None
+    from access_control.store_scope import StoreScopeError, resolve_principal_stores
+    try:
+        return resolve_principal_stores(principal.store_keys)
+    except StoreScopeError as error:
+        raise NetshopApiError(str(error), code="access_denied", status=403) from error
+
+
+def authorized_shop_keys(principal):
+    stores = authorized_stores(principal)
+    if stores is None:
+        return None
+    return {(store.platform, store.netshop_shop_name) for store in stores}
+
+
+def enforce_raw_outlet_params(principal, raw_values):
+    """Reject whitespace, case, 'all', or foreign-store variants before parsing strips them."""
+    allowed = authorized_shop_keys(principal)
+    if allowed is None:
+        return
+    for raw in raw_values:
+        if raw.count("\x1f") != 1:
+            raise NetshopApiError("请求包含无效或无权读取的店铺", code="access_denied", status=403)
+        platform, shop_name = raw.split("\x1f", 1)
+        if (platform, shop_name) not in allowed:
+            raise NetshopApiError("请求包含当前账号无权读取的店铺", code="access_denied", status=403)
+
+
+def bind_store_querydict(principal, params):
+    """For store-bound accounts, reject foreign/variant platform/outlet and fill omitted ones."""
+    stores = authorized_stores(principal)
+    if stores is None:
+        return params
+    allowed_platforms = sorted({store.platform for store in stores})
+    allowed_pairs = {(store.platform, store.netshop_shop_name) for store in stores}
+    req_platforms = params.getlist("platform")
+    if any(p not in allowed_platforms for p in req_platforms):
+        raise NetshopApiError("请求包含当前账号无权读取的网店平台", code="access_denied", status=403)
+    enforce_raw_outlet_params(principal, params.getlist("outlet"))
+    effective_platforms = list(dict.fromkeys(req_platforms)) if req_platforms else allowed_platforms
+    effective_outlets = params.getlist("outlet")
+    if not effective_outlets:
+        effective_outlets = sorted(
+            f"{p}\x1f{s}" for p, s in allowed_pairs if p in effective_platforms
+        )
+    if not effective_outlets:
+        raise NetshopApiError("当前账号没有可读取的网店店铺范围", code="access_denied", status=403)
+    bound = params.copy()
+    if not req_platforms:
+        bound.setlist("platform", effective_platforms)
+    if not params.getlist("outlet"):
+        bound.setlist("outlet", effective_outlets)
+    return bound
+
+
+def enforce_netshop_store_scope(principal, platforms, outlets):
+    """Independently enforce store-bound scope on Django; auto-fill omitted outlets."""
+    stores = authorized_stores(principal)
+    if stores is None:
+        return list(platforms), list(outlets)
+    allowed_platforms = {store.platform for store in stores}
+    allowed_pairs = {(store.platform, store.netshop_shop_name) for store in stores}
+    if any(p not in allowed_platforms for p in platforms):
+        raise NetshopApiError("共享平台超出权限", code="access_denied", status=403)
+    effective_platforms = list(platforms) if platforms else sorted(allowed_platforms)
+    if outlets:
+        if any((o["platform"], o["shopName"]) not in allowed_pairs for o in outlets):
+            raise NetshopApiError("请求包含当前账号无权读取的店铺", code="access_denied", status=403)
+        return effective_platforms, list(outlets)
+    filled = [
+        {"platform": store.platform, "shopName": store.netshop_shop_name}
+        for store in stores
+        if store.platform in effective_platforms
+    ]
+    if not filled:
+        raise NetshopApiError("当前账号没有可读取的网店店铺范围", code="access_denied", status=403)
+    return effective_platforms, sorted(filled, key=lambda o: (o["platform"], o["shopName"]))
+
+
 def require_supported_scope(principal):
-    # Current signed scope is warehouses/channels/platforms. Netshop daily
-    # facts have no validated ERP-channel/warehouse attribution; fail closed.
-    if principal.scope is not None and (set(principal.scope) != {"platforms", "channels", "warehouses"} or principal.scope.get("channels") or principal.scope.get("warehouses")):
+    # Current signed scope is warehouses/channels/platforms (optionally + stores).
+    # Netshop daily facts have no validated ERP-channel/warehouse attribution; fail closed.
+    if principal.scope is None:
+        return
+    keys = set(principal.scope)
+    if keys == {"platforms", "channels", "warehouses", "stores"}:
+        if principal.scope.get("channels") or principal.scope.get("warehouses") or principal.scope.get("platforms") or not principal.scope.get("stores"):
+            raise NetshopApiError("共享网店读取店铺范围格式无效", code="access_denied", status=403)
+        authorized_stores(principal)
+        return
+    if keys != {"platforms", "channels", "warehouses"} or principal.scope.get("channels") or principal.scope.get("warehouses"):
         raise NetshopApiError("共享网店读取尚不支持渠道或仓库限制范围", code="access_denied", status=403)
 
 
@@ -243,7 +333,11 @@ def actor_fence(principal):
     actor = AppUser.objects.filter(email=principal.email.lower()).values("email", "role", "status", "scope", "version").first()
     if not actor or actor["status"] != "active" or actor["role"] != principal.role or actor["scope"] != principal.scope:
         raise NetshopApiError("当前账号或数据权限已变化", code="access_denied", status=403)
-    return {**actor, "kind": "persisted_user"}
+    scope_val = actor["scope"]
+    if isinstance(scope_val, dict):
+        keys = ("channels", "platforms", "stores", "warehouses") if "stores" in scope_val else ("channels", "platforms", "warehouses")
+        scope_val = {k: scope_val.get(k, []) for k in keys if k in scope_val}
+    return {**actor, "scope": scope_val, "kind": "persisted_user"}
 
 
 def context_versions(platform, names, revision):
@@ -308,7 +402,11 @@ def _read_context(principal, spec, *, deadline):
     actor = actor_fence(principal)
     if time.monotonic() > deadline: raise NetshopApiError("共享来源读取超出预算", code="source_not_ready", status=503)
     require_supported_scope(principal)
-    if principal.scope is not None and (not principal.scope["platforms"] or set(spec["platforms"])-set(principal.scope["platforms"])):
+    stores = authorized_stores(principal)
+    if stores is not None:
+        eff_platforms, eff_outlets = enforce_netshop_store_scope(principal, spec["platforms"], spec["outlets"])
+        spec = {**spec, "platforms": eff_platforms, "outlets": eff_outlets}
+    elif principal.scope is not None and (not principal.scope["platforms"] or set(spec["platforms"])-set(principal.scope["platforms"])):
         raise NetshopApiError("共享平台超出权限", code="access_denied", status=403)
     def load(before):
         _context_budget(deadline)
