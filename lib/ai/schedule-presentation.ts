@@ -27,6 +27,7 @@ const errors: Record<string, string> = {
   schedule_analysis_reference_invalid: "AI解读引用的商品或证据不符，未发送。",
   schedule_format_unsupported: "当前投递方式不支持任务要求的格式，未擅自替换或发送。",
   schedule_no_alerts: "无符合条件的预警，无需分析或发送。",
+  schedule_late_unavailable: "晚到计划没读到，发出的消息里已写明，请到备货计划页查看。",
   scheduled_analysis_incomplete: "模型未生成完整解读，未发送。",
   schedule_content_too_large: "监控内容超过渠道容量，未截断发送。",
   dingtalk_sender_unbound: "任务的执行 staffId 不在钉钉 AI 配置的账号绑定里，本次未发送。请在钉钉 AI 设置中为该 staffId 补一条绑定，或把任务改到已绑定的执行账号。",

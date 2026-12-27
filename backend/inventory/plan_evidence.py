@@ -104,12 +104,46 @@ def _cycle(
     return None, "", None
 
 
+def _cycle_rows(plans: list[ReplenishmentPlanItem]) -> tuple[dict, dict]:
+    """这些计划用得上的型号设置和供应商周期。"""
+    products = {
+        item.product_code: item for item in
+        GuangdongMonitorItem.objects.filter(product_code__in={plan.product_code for plan in plans})
+    }
+    suppliers = {
+        item.supplier: item for item in
+        GuangdongSupplierCycle.objects.filter(supplier__in={plan.supplier.strip() for plan in plans})
+    }
+    return products, suppliers
+
+
+def fill_expected_arrival(plan: ReplenishmentPlanItem) -> str:
+    """计划刚变成已确认、还没填预计到货日时，按下单日 + 生产周期填上。
+
+    只改传进来的对象，由调用方保存。返回写进留痕的说明；已经填过、没有下单日或没有周期时不填，返回空。
+    型号设置是广东仓监控的设置，只给广东仓的计划用；别的仓只看供应商周期。
+    """
+    if plan.expected_arrival_date or not plan.order_date:
+        return ""
+    from .arrivals import is_tracked
+
+    products, suppliers = _cycle_rows([plan])
+    lead_days, lead_source, _set_at = _cycle(
+        plan, products if is_tracked(plan.warehouse) else {}, suppliers, ({}, {}))
+    if not lead_days:
+        return ""
+    plan.expected_arrival_date = plan.order_date + timedelta(days=lead_days)
+    return f"自动填：按{'型号' if lead_source == 'product' else '供应商'}周期 {lead_days} 天"
+
+
 def build_baseline(
     plan: ReplenishmentPlanItem, products: dict, suppliers: dict, set_times: tuple[dict, dict],
+    computed: bool = False,
 ) -> PlanArrivalBaseline:
     lead_days, lead_source, lead_set_at = _cycle(plan, products, suppliers, set_times)
     if plan.expected_arrival_date:
-        due, due_source = plan.expected_arrival_date, "plan"
+        # 按周期自动填上的日期不能说成是人填的，页面照“按周期推算”显示。
+        due, due_source = plan.expected_arrival_date, "cycle" if computed else "plan"
     elif plan.order_date and lead_days:
         due, due_source = plan.order_date + timedelta(days=lead_days), "cycle"
     else:
@@ -129,21 +163,19 @@ def baselines(plan_ids: list[str]) -> dict[str, PlanArrivalBaseline]:
     return {item.plan_id: item for item in PlanArrivalBaseline.objects.filter(plan_id__in=plan_ids)}
 
 
-def ensure_baseline(plans: list[ReplenishmentPlanItem]) -> dict[str, PlanArrivalBaseline]:
-    """没有记录的补一条，已有的不动，之后改周期也不会变。计划本身不改任何字段。"""
+def ensure_baseline(
+    plans: list[ReplenishmentPlanItem], computed: bool = False,
+) -> dict[str, PlanArrivalBaseline]:
+    """没有记录的补一条，已有的不动，之后改周期也不会变。计划本身不改任何字段。
+
+    computed 表示这些计划上的预计到货日是刚按周期自动填的。
+    """
     result = baselines([plan.id for plan in plans])
     missing = [plan for plan in plans if plan.id not in result]
     if missing:
-        products = {
-            item.product_code: item for item in
-            GuangdongMonitorItem.objects.filter(product_code__in={plan.product_code for plan in missing})
-        }
-        suppliers = {
-            item.supplier: item for item in
-            GuangdongSupplierCycle.objects.filter(supplier__in={plan.supplier.strip() for plan in missing})
-        }
+        products, suppliers = _cycle_rows(missing)
         set_times = _cycle_set_times(products, suppliers)
-        created = [build_baseline(plan, products, suppliers, set_times) for plan in missing]
+        created = [build_baseline(plan, products, suppliers, set_times, computed) for plan in missing]
         PlanArrivalBaseline.objects.bulk_create(created, ignore_conflicts=True)
         result.update(baselines([plan.id for plan in missing]))
     return result

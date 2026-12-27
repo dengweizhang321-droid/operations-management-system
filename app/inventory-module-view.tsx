@@ -64,6 +64,7 @@ import {
   type InventoryAgeStatus,
   type ReplenishmentPlanItem,
   type InventoryOverviewResponse,
+  type UnseenArrivalNotice,
   type InventoryAgeAnalysisResponse,
   type InventoryAgeItem,
   type InventoryInboundMonitorResponse,
@@ -129,6 +130,7 @@ type ReplenishmentPlanDraft = {
   currentStockQuantity: number;
   sales30dQuantity: number | null;
   suggestedQuantity: number | null;
+  unseenArrival?: UnseenArrivalNotice | null;
   plannedQuantity: number;
   expectedConsumptionDays: number | null;
   buyer: string;
@@ -375,6 +377,7 @@ function planDraftFromCandidate(candidate: {
     currentStockQuantity: option?.availableQuantity ?? 0,
     sales30dQuantity: sales,
     suggestedQuantity: option?.suggestedQuantity ?? null,
+    unseenArrival: option?.unseenArrival ?? null,
     plannedQuantity: Math.max(0, option?.suggestedQuantity ?? 0),
     expectedConsumptionDays: consumptionDays,
     buyer: names?.buyer ?? "",
@@ -515,7 +518,7 @@ function InventoryThirtyDayTable({
       <td>{formatCount(metric.virtual.inventoryQuantity)}</td><td>{quantity(metric.virtual.salesQuantity)}</td>
       <td>{formatCount(metric.exception.inventoryQuantity)}</td><td>{quantity(metric.exception.salesQuantity)}</td>
       <td>{formatCount(metric.selfOperated.inventoryQuantity)}</td><td>{quantity(metric.selfOperated.salesQuantity)}</td><td>{warehouseTurnoverLabel(metric.selfOperated)}</td><td>{formatCount(metric.selfOperated.inTransitQuantity)}</td>
-      <td><strong>{formatCount(gap.totalInventoryQuantity)}</strong></td><td>{formatCurrencyFromCents(gap.totalStockValueCents)}</td><td>{formatCount(gap.totalInTransitQuantity)}</td><td>{quantity(gap.totalSalesQuantity)}</td><td>{warehouseTurnoverLabel({ inventoryQuantity: gap.totalInventoryQuantity, salesQuantity: gap.totalSalesQuantity, turnoverDays: gap.totalTurnoverDays })}</td><td className={(gap.suggestedQuantity ?? 0) > 0 ? "orange-text" : ""}><strong>{quantity(gap.suggestedQuantity)}</strong>{(gap.manualReviewCount ?? 0) > 0 && <small className="cell-note" title="有货天数和销量太少，系统不给补货数量">{gap.manualReviewCount} 个仓需人工判断</small>}</td><td><span className={`status status-${alert.tone}`} title={`${gap.alertReason}；${gap.unmatchedWarehouseCount} 个仓库未匹配销量`}><Dot tone={alert.tone === "danger" ? "red" : alert.tone === "warning" ? "orange" : alert.tone === "success" ? "green" : alert.tone} />{gap.alertLabel}</span></td><td>{canManageInventory ? <button type="button" className="row-action primary-row-action" disabled={gap.warehouseOptions.every((option) => option.inDraftPlan) || planActionId === gap.key} onClick={() => onCreatePlan(gap.productCode)}>{gap.warehouseOptions.every((option) => option.inDraftPlan) ? "已在草稿" : "创建备货计划"}</button> : <span className="soft-text">只读</span>}</td>
+      <td><strong>{formatCount(gap.totalInventoryQuantity)}</strong></td><td>{formatCurrencyFromCents(gap.totalStockValueCents)}</td><td>{formatCount(gap.totalInTransitQuantity)}</td><td>{quantity(gap.totalSalesQuantity)}</td><td>{warehouseTurnoverLabel({ inventoryQuantity: gap.totalInventoryQuantity, salesQuantity: gap.totalSalesQuantity, turnoverDays: gap.totalTurnoverDays })}</td><td className={(gap.suggestedQuantity ?? 0) > 0 ? "orange-text" : ""} title={(gap.suggestedQuantity ?? 0) > 0 && gap.unseenArrival ? gap.unseenArrival.fullNote : undefined}><strong>{quantity(gap.suggestedQuantity)}</strong>{(gap.suggestedQuantity ?? 0) > 0 && gap.unseenArrival && <small className="cell-note stock-wait">{gap.unseenArrival.shortNote}</small>}{(gap.manualReviewCount ?? 0) > 0 && <small className="cell-note" title="有货天数和销量太少，系统不给补货数量">{gap.manualReviewCount} 个仓需人工判断</small>}</td><td><span className={`status status-${alert.tone}`} title={`${gap.alertReason}；${gap.unmatchedWarehouseCount} 个仓库未匹配销量`}><Dot tone={alert.tone === "danger" ? "red" : alert.tone === "warning" ? "orange" : alert.tone === "success" ? "green" : alert.tone} />{gap.alertLabel}</span></td><td>{canManageInventory ? <button type="button" className="row-action primary-row-action" disabled={gap.warehouseOptions.every((option) => option.inDraftPlan) || planActionId === gap.key} onClick={() => onCreatePlan(gap.productCode)}>{gap.warehouseOptions.every((option) => option.inDraftPlan) ? "已在草稿" : "创建备货计划"}</button> : <span className="soft-text">只读</span>}</td>
     </tr>;
   })}{samples.length === 0 && <tr><td colSpan={44}><div className="table-state">当前筛选范围没有近30天销量或库存记录。</div></td></tr>}</tbody></table></div>;
 }
@@ -1159,6 +1162,7 @@ export default function InventoryView({ customStartDate, customEndDate, currentU
         coverageDays: item.coverageDays,
         suggestedQuantity: item.suggestedQuantity,
         inDraftPlan: item.inDraftPlan,
+        unseenArrival: item.unseenArrival ?? null,
       };
       if (current) {
         if (!current.warehouseOptions.some((candidate) => candidate.key === item.key)) current.warehouseOptions.push(option);
@@ -1981,7 +1985,7 @@ export default function InventoryView({ customStartDate, customEndDate, currentU
               const expectedConsumptionDays = current.sales30dQuantity !== null && current.sales30dQuantity > 0
                 ? Math.min(3650, Math.round((Math.max(0, option.availableQuantity) / (current.sales30dQuantity / 30)) * 10) / 10)
                 : null;
-              return { ...current, warehouse: option.warehouse, key: option.key, currentStockQuantity: option.availableQuantity, suggestedQuantity: option.suggestedQuantity, plannedQuantity: Math.max(0, option.suggestedQuantity ?? 0), expectedConsumptionDays };
+              return { ...current, warehouse: option.warehouse, key: option.key, currentStockQuantity: option.availableQuantity, suggestedQuantity: option.suggestedQuantity, unseenArrival: option.unseenArrival ?? null, plannedQuantity: Math.max(0, option.suggestedQuantity ?? 0), expectedConsumptionDays };
             })}><option value="" disabled>选择库房</option>{planDraft.warehouseOptions.map((option) => <option key={option.key} value={option.warehouse}>{option.warehouse}{option.inDraftPlan ? "（已有草稿）" : ""}</option>)}</select></label>
             <label><span>现有库存</span><input readOnly value={formatCount(planDraft.currentStockQuantity)} /></label>
             <label><span>近30天总销量</span><input readOnly value={planDraft.sales30dQuantity === null ? "—" : formatCount(planDraft.sales30dQuantity)} /></label>
@@ -1996,7 +2000,7 @@ export default function InventoryView({ customStartDate, customEndDate, currentU
             <label><span>是否验货</span><select value={planDraft.requiresInspection ? "yes" : "no"} onChange={(event) => setPlanDraft((current) => current ? { ...current, requiresInspection: event.target.value === "yes" } : current)}><option value="no">否</option><option value="yes">是</option></select></label>
             <label className="inventory-work-item-notes"><span>备注</span><textarea rows={3} maxLength={1000} value={planDraft.notes} onChange={(event) => setPlanDraft((current) => current ? { ...current, notes: event.target.value } : current)} /></label>
           </div>
-          <footer><span>{planDraft.suggestedQuantity === null || planDraft.suggestedQuantity <= 0 ? "当前无精确系统建议，可填写人工备货量并保留审计。" : `系统建议 ${formatCount(planDraft.suggestedQuantity)} 件；可按实际采购情况调整。`}</span><div><button type="button" className="secondary-button" disabled={planSaving} onClick={() => setPlanDraft(null)}>取消</button><button type="submit" className="primary-button" disabled={planSaving || !planDraft.key || planDraft.plannedQuantity < 1}>{planSaving ? (planDraft.status === "confirmed" ? "正在确认并提交…" : "正在保存…") : (planDraft.status === "confirmed" ? "确认并提交钉钉" : "保存草稿")}</button></div></footer>
+          <footer><span>{planDraft.suggestedQuantity === null || planDraft.suggestedQuantity <= 0 ? "当前无精确系统建议，可填写人工备货量并保留审计。" : <>系统建议 {formatCount(planDraft.suggestedQuantity)} 件；可按实际采购情况调整。{planDraft.unseenArrival && <span className="stock-wait" style={{ marginTop: "4px" }}>{planDraft.unseenArrival.fullNote}</span>}</>}</span><div><button type="button" className="secondary-button" disabled={planSaving} onClick={() => setPlanDraft(null)}>取消</button><button type="submit" className="primary-button" disabled={planSaving || !planDraft.key || planDraft.plannedQuantity < 1}>{planSaving ? (planDraft.status === "confirmed" ? "正在确认并提交…" : "正在保存…") : (planDraft.status === "confirmed" ? "确认并提交钉钉" : "保存草稿")}</button></div></footer>
         </form>
       </div>;
 
@@ -2148,7 +2152,7 @@ export default function InventoryView({ customStartDate, customEndDate, currentU
           <article className="panel replenishment-opportunity-panel">
             <SectionHeader title="优先补货建议" note="已扣减库存、报表在途和备货计划" />
             <div className="replenishment-opportunity-list">
-              {recommendations.slice(0, 5).map((item, index) => <div key={item.key}><span className={`opportunity-rank ${index < 3 ? `top-${index + 1}` : ""}`}>{index + 1}</span><div><strong title={item.productName}>{item.productName}</strong><small>{item.warehouse} · 可售 {item.coverageDays?.toFixed(1) ?? "—"} 天</small></div><em>+{formatCount(item.suggestedQuantity ?? 0)}</em></div>)}
+              {recommendations.slice(0, 5).map((item, index) => <div key={item.key}><span className={`opportunity-rank ${index < 3 ? `top-${index + 1}` : ""}`}>{index + 1}</span><div><strong title={item.productName}>{item.productName}</strong><small>{item.warehouse} · 可售 {item.coverageDays?.toFixed(1) ?? "—"} 天</small>{(item.suggestedQuantity ?? 0) > 0 && item.unseenArrival && <small className="stock-wait">{item.unseenArrival.fullNote}</small>}</div><em>+{formatCount(item.suggestedQuantity ?? 0)}</em></div>)}
               {recommendations.length === 0 && <div className="inventory-mini-empty">{!overview.controls.autoReplenishmentEnabled ? "系统设置已关闭自动补货建议" : overview.quality.recommendationsSuppressed ? "先修复数据质量或仓库映射，再生成补货建议" : "当前没有需要补货的货品"}</div>}
             </div>
             {(overview.manualReview?.total ?? 0) > 0 && <details className="replenishment-manual-review">
@@ -2168,7 +2172,7 @@ export default function InventoryView({ customStartDate, customEndDate, currentU
       </> : activeTab === "plan" && overview ? <>
         <section hidden={!summaryReady} style={summaryReady ? undefined : { display: "none" }} className="inventory-kpi-grid inventory-plan-kpis data-refresh-region" aria-busy={loading}>
           <InventoryKpiCard selected={filters.planStatus === "draft"} onClick={() => updateFilters({ ...filters, planStatus: toggleSingleFilter(filters.planStatus, "draft", "") })} label="待确认草稿" value={`${formatCount(overview.planSummary.draftCount)} 项`} note="确认后进入执行队列" tone="orange" icon="草" />
-          <InventoryKpiCard selected={filters.planStatus === "confirmed"} onClick={() => updateFilters({ ...filters, planStatus: toggleSingleFilter(filters.planStatus, "confirmed", "") })} label="已确认计划" value={`${formatCount(overview.planSummary.confirmedCount)} 项`} note="已计入在途库存" tone="blue" icon="确" />
+          <InventoryKpiCard selected={filters.planStatus === "confirmed"} onClick={() => updateFilters({ ...filters, planStatus: toggleSingleFilter(filters.planStatus, "confirmed", "") })} label="已确认计划" value={`${formatCount(overview.planSummary.confirmedCount)} 项`} note="超期未到的不算在途" tone="blue" icon="确" />
           <InventoryKpiCard label="计划待回写量" value={`${formatCount(overview.planSummary.activeQuantity)} 件`} note="含完成后等待库存快照回写的数量" tone="purple" icon="途" />
           <InventoryKpiCard selected={filters.planStatus === "completed"} onClick={() => updateFilters({ ...filters, planStatus: toggleSingleFilter(filters.planStatus, "completed", "") })} label="已完成计划" value={`${formatCount(overview.planSummary.completedCount)} 项`} note="保留历史执行记录" tone="green" icon="完" />
         </section>

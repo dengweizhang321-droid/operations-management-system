@@ -63,12 +63,14 @@ def prepare(arguments, principal):
     values["plannedQuantity"] = quantity
     if prior and not notes_supplied:
         values["notes"] = prior["notes"]
+    unseen = item.get("unseenArrival")
     preview = {"objectType": "replenishment_draft", "status": "draft", "editable": True,
         "parameters": values, "source": result["sync"], "inventoryRevision": before,
         "productName": item["productName"], "availableQuantity": item["availableQuantity"],
         "sourceInTransitQuantity": item["sourceInTransitQuantity"], "plannedInTransitQuantity": item["plannedInTransitQuantity"],
         "sales30d": item["sales30d"], "productSales30d": item["productSales30d"], "suggestedQuantity": suggested,
         "coverageDays": item["coverageDays"], "reason": item["reason"], "existingDraft": prior,
+        **({"unseenArrivalNote": unseen["fullNote"]} if unseen else {}),
         "salesPolicy": "latest_sales_cutoff_previous_30_calendar_days_positive_quantity"}
     # Exact formal inputs and existing editable object are frozen; no free-form
     # calculation or source values are accepted from the model.

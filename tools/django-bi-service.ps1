@@ -118,6 +118,8 @@ tables = (
     "inventory_import_batches", "inventory_stock_lines", "inventory_age_lines", "inventory_data_revisions",
     "replenishment_plan_items", "inventory_operating_settings",
     "inventory_guangdong_monitor_items", "inventory_guangdong_supplier_cycles",
+    "inventory_arrival_states", "inventory_arrival_segments", "replenishment_plan_arrival_allocations",
+    "replenishment_plan_arrival_overrides", "replenishment_plan_baselines",
 )
 connection = psycopg.connect(os.environ["TERUISI_PROVISION_DATABASE_URL"])
 connection.autocommit = True

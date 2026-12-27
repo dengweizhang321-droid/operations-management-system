@@ -2,6 +2,7 @@
 
 import { type FormEvent, useCallback, useEffect, useRef, useState } from "react";
 
+import DOUBT_NOTE_TEXT from "@/config/arrival-doubt-notes.json";
 import { ApiError } from "@/lib/http/api-error";
 import { requestJson } from "@/lib/http/api-client";
 import type {
@@ -36,12 +37,8 @@ const fieldLabel: Record<string, string> = {
   suggestedQuantity: "建议数量", coverageDaysTenths: "预计消耗周期(0.1天)", reason: "备货原因", notes: "备注",
 };
 
-const DOUBT_NOTE: Record<PlanArrivalDoubt, string> = {
-  waiting: "推算，可能属于另一条计划",
-  rebound: "推算，可能是盘点或归还",
-  uncounted: "推算，可能属于已完成的那条",
-  crosses: "推算，分不清是哪天到的",
-};
+// 和钉钉晚到消息用同一份说法。
+const DOUBT_NOTE: Record<PlanArrivalDoubt, string> = DOUBT_NOTE_TEXT;
 
 const monthDay = (value: string | null | undefined) => (value ? value.slice(5, 10) : "");
 const dayBefore = (value: string) => new Date(Date.parse(`${value}T00:00:00Z`) - 86_400_000).toISOString().slice(0, 10);
@@ -228,7 +225,7 @@ function cellOf(plan: ReplenishmentPlanItem, arrival: PlanArrival): { main: stri
     if (outdated) notes.push({ text: "结束时数未更新" });
     if (arrival.cancelledQuantity > 0) notes.push({ text: `完成时 ${arrival.cancelledQuantity} 件没到` });
     else if (arrival.receivedQuantity >= arrival.plannedQuantity) notes.push({ text: "已到齐" });
-  } else if (arrival.progress === "overdue") notes.push({ text: "超期未到", tone: "overdue" });
+  } else if (arrival.progress === "overdue") notes.push({ text: "超期未到，不再算在途", tone: "overdue" });
   else if (arrival.progress === "late" && arrival.lateDays) notes.push({ text: `晚 ${arrival.lateDays} 天`, tone: "late" });
   else if (arrival.progress === "arrived") notes.push({ text: "已到齐" });
   const lagging = plan.status === "confirmed" && arrival.calcStatus === "lagging";
@@ -402,6 +399,15 @@ function checkText(segment: PlanArrivalSegment): string {
     : `期初 ${start} + 到货 ${arrived} − 发货 ${shipped} = 期末 ${end}`;
 }
 
+function basisText(segment: PlanArrivalSegment, arrival: PlanArrival): string {
+  if (!segment.basis) return "—";
+  if (segment.basis === "manual_offset") {
+    const through = arrival.override?.throughDate;
+    return through ? `抵 ${monthDay(through)} 填的数` : "抵填的数";
+  }
+  return basisLabel[segment.basis] ?? segment.basis;
+}
+
 /** 默认只列认到货的、库存减少对不上的和在等销售数据的；其余收成一行。 */
 const worthShowing = (segment: PlanArrivalSegment) =>
   segment.status === "waiting_sales" || segment.receivedQuantity > 0 || segment.rawQuantity < 0;
@@ -437,7 +443,7 @@ function Segments({ plan, detail }: { plan: ReplenishmentPlanItem; detail: PlanA
           <td>{segment.planQuantity}</td>
           <td>{segment.others.map(other => `${monthDay(other.orderDate)} 下单 ${other.quantity} 件`).join("、") || "—"}</td>
           <td>{segment.unallocatedQuantity}</td>
-          <td>{segment.basis ? basisLabel[segment.basis] ?? segment.basis : "—"}</td>
+          <td>{basisText(segment, arrival)}</td>
         </tr>;
         return open ? [row, <tr key={`${key}-check`} className="arrival-check"><td colSpan={6}>{checkText(segment)}</td></tr>] : [row];
       })}
@@ -452,6 +458,25 @@ function Segments({ plan, detail }: { plan: ReplenishmentPlanItem; detail: PlanA
   </>;
 }
 
+export function resolveArrivalEditDate(params: {
+  orderDate: string;
+  coveredThrough: string | null;
+  lastManualThrough: string | null;
+  receivedQuantity: number | null;
+  quantityInput: string;
+  typed: boolean;
+  picked: string | null;
+}): { through: string; needsDate: boolean; missingReason: "raised" | "no_default" | null } {
+  const { orderDate, coveredThrough, lastManualThrough, receivedQuantity, quantityInput, typed, picked } = params;
+  const covered = [coveredThrough, lastManualThrough].filter(Boolean).sort().pop() ?? null;
+  const defaultDate = covered && covered >= orderDate ? covered : "";
+  const parsed = Number(quantityInput);
+  const raised = picked === null && typed && quantityInput.trim() !== "" && Number.isFinite(parsed) && parsed > (receivedQuantity ?? 0);
+  if (picked !== null) return { through: picked, needsDate: false, missingReason: null };
+  if (raised) return { through: "", needsDate: true, missingReason: "raised" };
+  return { through: defaultDate, needsDate: !defaultDate, missingReason: defaultDate ? null : "no_default" };
+}
+
 function EditForm({ plan, arrival, onSaved }: {
   plan: ReplenishmentPlanItem;
   arrival: PlanArrival;
@@ -460,13 +485,18 @@ function EditForm({ plan, arrival, onSaved }: {
   const [quantity, setQuantity] = useState(arrival.receivedQuantity === null ? "" : String(arrival.receivedQuantity));
   const [typed, setTyped] = useState(false);
   const [picked, setPicked] = useState<string | null>(null);
-  // 默认到系统算到的那天：填今天的话，当天下午到的货会被当成已经算进这个数里。
-  // 但填的数比系统认到的大，多出来的多半是刚到的，按昨天记第二天会再加一次，所以换成今天。
-  // 上次人工填的日期更晚时接着用它：改个数，日期不能悄悄往前挪。
+  // T6：不比系统认到的多时，默认系统算到的那天（上次人工日期更晚时用上次的）。
+  // 填的数更多且没自己选过日期时，清空必须自己选；已经选过的，再改件数不动日期，保存后才清掉。
   const last = arrival.override?.kind === "set" ? arrival.override.throughDate : null;
-  const covered = [arrival.coveredThrough, last].filter(Boolean).sort().pop();
-  const raised = picked === null && typed && Number(quantity) > (arrival.receivedQuantity ?? 0);
-  const through = picked ?? (!raised && covered && covered >= orderDayOf(plan) ? covered : shanghaiIsoToday());
+  const { through, needsDate, missingReason } = resolveArrivalEditDate({
+    orderDate: orderDayOf(plan),
+    coveredThrough: arrival.coveredThrough,
+    lastManualThrough: last,
+    receivedQuantity: arrival.receivedQuantity,
+    quantityInput: quantity,
+    typed,
+    picked,
+  });
   const [reason, setReason] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -483,6 +513,7 @@ function EditForm({ plan, arrival, onSaved }: {
       });
       setReason("");
       setTyped(false);
+      setPicked(null);
       setQuantity(result.item.receivedQuantity === null ? "" : String(result.item.receivedQuantity));
       setSaved(result.recalculated ? done : `${done}。数字待更新`);
       onSaved();
@@ -511,7 +542,7 @@ function EditForm({ plan, arrival, onSaved }: {
     <h3>改到货数</h3>
     <form className="arrival-edit" noValidate onSubmit={submit}>
       <label>已到（件）<input type="number" min={0} max={plan.plannedQuantity} step={1} value={quantity} disabled={busy} onChange={event => { setQuantity(event.target.value); setTyped(true); }} /></label>
-      <label>算到哪天<input type="date" min={orderDayOf(plan)} max={shanghaiIsoToday()} value={through} disabled={busy} onChange={event => setPicked(event.target.value)} /></label>
+      <label>算到哪天<input type="date" className={needsDate ? "arrival-date-required" : undefined} min={orderDayOf(plan)} max={shanghaiIsoToday()} value={through} disabled={busy} onChange={event => setPicked(event.target.value || null)} /></label>
       <label className="reason">原因（必填）<input maxLength={200} value={reason} disabled={busy} onChange={event => setReason(event.target.value)} /></label>
       <button type="submit" className="primary-button" disabled={busy}>{busy ? "保存中…" : "保存"}</button>
       {arrival.override && <button type="button" className="secondary-button" disabled={busy} onClick={() => {
@@ -519,10 +550,13 @@ function EditForm({ plan, arrival, onSaved }: {
         void send({ action: "clear_override" }, "已恢复自动计算");
       }}>恢复自动计算</button>}
     </form>
-    {raised && <p className="arrival-muted" role="status">按今天算：今天到的货已经算在这个数里{arrival.override?.kind === "set" ? "。如果是刚才填错了，先点“恢复自动”再重填。" : ""}</p>}
+    <p className="arrival-muted">今天到的选今天，以前到的选到货那天；分几次到的，选最后一次。</p>
+    {missingReason === "raised" && <p className="arrival-muted" role="status">填的数比系统认到的多，请选这批货是哪天到的。{last ? `如果是刚才填错了，选原来那天（${monthDay(last)}）。` : ""}</p>}
+    {missingReason === "no_default" && <p className="arrival-muted" role="status">请选这批货的到货日期。</p>}
     <p className="arrival-error" role="alert">{error}</p>
     <p className="arrival-muted" role="status">{saved}</p>
     {arrival.unbackedQuantity > 0 && <p className="arrival-muted">比库存里认到的多 {arrival.unbackedQuantity} 件，已按你填的记。</p>}
+    <p className="arrival-muted">货到了不用急着填，仓库入库后系统会自己记。系统记错了，或当天就要点完成，才需要填。</p>
     <p className="arrival-muted">原来的数会留在记录里。保存后系统不会改掉你填的数；这天之后再到的货，系统继续往上加。</p>
     <p className="arrival-muted">完成或取消时，已认到的货仍算这条的。认错了、想还给别的计划，要先在这里改到货数，再取消。</p>
   </section>;

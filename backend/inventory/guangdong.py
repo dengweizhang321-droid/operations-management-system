@@ -593,11 +593,45 @@ def risk_fields(*, available, sales30, lead, buffer, snapshot):
     return {"risk": risk, "riskLabel": RISK_LABELS[risk], "riskReasons": reasons, "turnoverDays": turnover, "latestOrderDate": order_date}
 
 
+def apply_unseen_arrival_followup(item, unseen, *, available, sales30, snapshot, stale, has_override):
+    """T7：填了到货但库存还没对上的货品，加回 N 后用同一套风险规则重算。
+    原来标“跟进”或人工设过风险的不改；加上还是缺的照常报缺货并带提醒。
+    """
+    if not unseen:
+        return False
+    item["unseenArrivalQuantity"] = unseen["quantity"]
+    item["unseenArrivalStatus"] = unseen["status"]
+    item["unseenArrivalShortNote"] = unseen["shortNote"]
+    item["unseenArrivalFullNote"] = unseen["fullNote"]
+    item["unseenArrivalPlainNote"] = unseen["plainNote"]
+    item["unseenArrivalGroupNote"] = unseen["groupNote"]
+    if has_override or item.get("riskSource") == "备货跟进" or item.get("risk") not in SHORTAGE_RISKS:
+        return False
+    adjusted = (available + unseen["quantity"]) if available is not None else None
+    rechecked = risk_fields(
+        available=adjusted, sales30=sales30, lead=item["leadDays"], buffer=item["bufferDays"], snapshot=snapshot,
+    )
+    new_risk = rechecked["risk"]
+    if stale and new_risk == "healthy":
+        new_risk = "unknown"
+    if new_risk in SHORTAGE_RISKS:
+        return False
+    item.update(
+        risk="healthy", riskLabel=RISK_LABELS["healthy"], riskSource="备货跟进",
+        riskReasons=["已填到货、库存可能还没加上；等待广东仓实物库存增加后重新检测"],
+    )
+    return True
+
+
 def _uncached_project_items(principal, watched):
     codes = [row.product_code for row in watched]
     latest, stock = _stock(codes)
     age_latest, ages = _ages(codes)
     plans = _latest_plans(codes)
+    from .plan_supply import released_follow_ids, unseen_arrivals  # plan_supply 依赖的到货核销又依赖本模块
+
+    released = released_follow_ids(list(plans.values()))
+    unseen_by_code = unseen_arrivals(codes, include_today=True, latest_stock_batch=latest)
     identities = _identity(codes, stock)
     sales = {"rows": [], "asOfDate": None, "dataStartDate": None, "truncated": False}
     if codes:
@@ -702,11 +736,24 @@ def _uncached_project_items(principal, watched):
                 riskLabel=RISK_LABELS[watched_row.risk_override],
                 riskReasons=[f"人工设置：{watched_row.risk_reason_override}", f"系统原判：{item['autoRiskLabel']}（{auto_reason}）"],
             )
-        if waiting_for_stock(plan):
+        # 超期未到、货已认到齐、已经点了完成的计划不再算“跟进”，按库存判断。
+        item["replenishmentReleased"] = bool(plan and plan.id in released)
+        if waiting_for_stock(plan) and not item["replenishmentReleased"]:
             item.update(
                 risk="healthy", riskLabel=RISK_LABELS["healthy"], riskSource="备货跟进",
                 riskReasons=["已增加备货数量，已关注并下单备货；等待广东仓实物库存首次增加后重新检测库存健康状态"],
             )
+        t7_followup = apply_unseen_arrival_followup(
+            item,
+            unseen_by_code.get(code),
+            available=available,
+            sales30=s30,
+            snapshot=latest.snapshot_date if latest else None,
+            stale=stale,
+            has_override=bool(watched_row.risk_override),
+        )
+        if t7_followup:
+            item["replenishmentReleased"] = False
         item["riskReason"] = "；".join(item["riskReasons"])
         items.append(item)
     return items, latest, age_latest, sales, stale
@@ -740,7 +787,7 @@ def overview_risks(principal, codes):
 def _is_item_replenished(row):
     if row.get("riskSource") == "备货跟进":
         return True
-    if row.get("riskSource") == "型号设置":
+    if row.get("riskSource") == "型号设置" or row.get("replenishmentReleased"):
         return False
     plan_status = row.get("replenishmentPlanStatus")
     remaining = row.get("replenishmentRemainingQuantity")
@@ -850,7 +897,7 @@ def monitor(principal, options, *, export=False):
         "库龄只取最新吉客云库龄表格中仓名精确为广东仓的记录。",
         "备货数量与最新下单日期取备货计划中同货品、同广东仓的最新非取消计划。",
         "下单剩余库存=备货数量−下单日期之后广东仓实物库存逐日正向增量之和；下降不抵扣，结果可为负。下单当日为基线，缺失每日快照时待核算；快照增量不等于入库流水。",
-        "新增或增加正数备货量后按健康跟进，广东仓实物库存首次增加后恢复风险检测；库存下降不会重新开启旧备货周期。",
+        "新增或增加正数备货量后按健康跟进，广东仓实物库存首次增加后恢复风险检测；库存下降不会重新开启旧备货周期。备货计划点了完成、超期未到或货已认到齐后不再按跟进处理。",
         "金额单位为人民币分，仅汇总已覆盖固定成本。",
         "健康分布按搜索、品牌、品类及供应商范围统计，风险点击筛选明细。",
         "天猫仓（映射分类菜鸟仓）与京东仓总库存取最新吉客云库存快照中按仓库映射归类的全部仓库可用库存合计（不含刷刷仓）；7/15/30日销量为吉客云销售明细同类仓库正向出库合计，仅展示、不参与广东仓风险判定。",

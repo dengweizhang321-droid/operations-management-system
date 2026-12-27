@@ -699,7 +699,7 @@ class SummaryAndDispatchConfirmTests(TestCase):
         later = self._summary(self.today, [self._dispatch_row(10)])
         self.assertEqual(later["totals"]["totalPlannedQuantity"], first["totals"]["totalPlannedQuantity"])
         self.assertEqual(later["totals"]["overduePlanCount"], 1)
-        self.assertIn("超过 30 天", later["summaryText"])
+        self.assertIn("计划超期未到（共 ", later["summaryText"])
         ReplenishmentPlanItem.objects.filter(product_code="P-REPEAT").update(
             expected_arrival_date=self.today + timedelta(days=5)
         )

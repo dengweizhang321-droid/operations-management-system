@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import date, timedelta
+from datetime import date
 import hashlib
 import json
 from pathlib import Path
@@ -29,7 +29,7 @@ from .models import (
     InventoryStockLine,
     ReplenishmentPlanItem,
 )
-from .plan_evidence import changes, ensure_baseline, field_values, record_event
+from .plan_evidence import changes, ensure_baseline, field_values, fill_expected_arrival, record_event
 from .revisions import bump_revision, revision_value
 from .replenishment_health import lock_stock_scope, start_cycle
 from .tmall_warehouse_models import TmallWarehouseBatch
@@ -294,6 +294,7 @@ def _upsert_plan_locked(data: dict[str, object], actor_email: str) -> Replenishm
     }
     from .arrivals import is_tracked
 
+    auto_filled = ""
     try:
         plan = (
             ReplenishmentPlanItem.objects.select_for_update().filter(**lookup).first()
@@ -309,8 +310,12 @@ def _upsert_plan_locked(data: dict[str, object], actor_email: str) -> Replenishm
             start_cycle(plan)
             plan.save(update_fields=["guangdong_health"])
             plan.refresh_from_db()
+            auto_filled = fill_expected_arrival(plan) if plan.status == "confirmed" else ""
+            if auto_filled:
+                plan.save(update_fields=["expected_arrival_date"])
             record_event(
-                plan.id, "created", actor_email, to_status=plan.status, planned_after=plan.planned_quantity)
+                plan.id, "created", actor_email, to_status=plan.status, planned_after=plan.planned_quantity,
+                reason=auto_filled)
         else:
             previous_quantity = plan.planned_quantity
             before = field_values(plan)
@@ -327,7 +332,7 @@ def _upsert_plan_locked(data: dict[str, object], actor_email: str) -> Replenishm
                     plan.id, "edited", actor_email, from_status=plan.status, to_status=plan.status,
                     planned_before=previous_quantity, planned_after=plan.planned_quantity, detail=changed)
         if plan.status == "confirmed" and is_tracked(plan.warehouse):
-            ensure_baseline([plan])
+            ensure_baseline([plan], computed=bool(auto_filled))
         return plan
     except IntegrityError as error:
         raise InventoryApiError("备货草稿已被其他请求更新", code="conflict", status=409) from error
@@ -417,6 +422,8 @@ def update_plan(
             days = fields["expectedConsumptionDays"]
             plan.coverage_days_tenths = round(float(days) * 10) if days is not None else None
         start_cycle(plan, previous_quantity)
+        auto_filled = (
+            fill_expected_arrival(plan) if status == "confirmed" and previous_status != "confirmed" else "")
         plan.save()
         bump_revision({"kind": "replenishment_update", "planId": plan.id, "status": status})
         changed = changes(before, field_values(plan))
@@ -424,10 +431,10 @@ def update_plan(
             record_event(
                 plan.id, "edited" if status == previous_status else status, actor_email,
                 from_status=previous_status, to_status=status, planned_before=previous_quantity,
-                planned_after=plan.planned_quantity, received_quantity=received,
+                planned_after=plan.planned_quantity, received_quantity=received, reason=auto_filled,
                 detail={**changed, "arrivalOutdated": True} if outdated else changed)
         if status == "confirmed" and previous_status != "confirmed" and is_tracked(plan.warehouse):
-            ensure_baseline([plan])
+            ensure_baseline([plan], computed=bool(auto_filled))
         return plan
 
 
@@ -539,33 +546,14 @@ def _canonical_digest(payload: object) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
-OPEN_PLAN_WINDOW_DAYS = selfop_restock_gates.DEFAULT_REPLENISHMENT_CYCLE_DAYS
-
-
 def confirmed_plan_quantities(
     product_codes: list[str],
     as_of: date,
 ) -> tuple[dict[tuple[str, str], int], dict[tuple[str, str], int]]:
-    """Split confirmed plans into (still arriving, overdue) quantities by (warehouse, product).
+    """已确认计划按 (仓, 货号) 分成仍算在途和超期未到两份；口径只在 plan_supply 里。"""
+    from .plan_supply import plan_supply  # plan_supply 依赖的到货核销又依赖本模块
 
-    Nothing marks a plan as arrived automatically, so a plan only counts as supply until the later
-    of its expected arrival date and 30 days after ordering. After that it is reported as overdue
-    instead of suppressing replenishment forever.
-    """
-    open_quantities: dict[tuple[str, str], int] = {}
-    overdue_quantities: dict[tuple[str, str], int] = {}
-    codes = sorted({code for code in product_codes if code})
-    for plan in ReplenishmentPlanItem.objects.filter(status="confirmed", product_code__in=codes).only(
-        "warehouse", "product_code", "planned_quantity", "order_date", "expected_arrival_date", "created_at",
-    ):
-        ordered = plan.order_date or plan.created_at.astimezone(SHANGHAI_TZ).date()
-        window_end = ordered + timedelta(days=OPEN_PLAN_WINDOW_DAYS)
-        if plan.expected_arrival_date is not None:
-            window_end = max(window_end, plan.expected_arrival_date)
-        target = open_quantities if as_of <= window_end else overdue_quantities
-        key = (plan.warehouse, plan.product_code)
-        target[key] = target.get(key, 0) + int(plan.planned_quantity)
-    return open_quantities, overdue_quantities
+    return plan_supply(product_codes, as_of)
 
 
 def _dispatch_block_reasons(item: dict[str, object]) -> list[str]:
@@ -818,8 +806,7 @@ def build_0915_replenishment_summary(
         )
     if overdue_plan_products:
         summary_lines.append(
-            f"另有 {len(overdue_plan_products)} 个货品的已确认计划超过 {OPEN_PLAN_WINDOW_DAYS} 天仍未标记完成"
-            f"（共 {overdue_plan_qty} 件），本次没有扣减，确认前请核对是否已到货。"
+            f"另有 {len(overdue_plan_products)} 个货品的计划超期未到（共 {overdue_plan_qty} 件），没有扣减。"
         )
     if unmapped_or_missing_buyer:
         summary_lines.append(
@@ -1115,14 +1102,17 @@ def commit_confirmed_dispatch_plans(
                     previous_qty = plan.planned_quantity
                     plan.status = "confirmed"
                     start_cycle(plan, previous_qty)
+                    auto_filled = fill_expected_arrival(plan)
                     plan.save()
                     record_event(
                         plan.id, "confirmed", actor_email, from_status="draft", to_status="confirmed",
-                        planned_before=previous_qty, planned_after=plan.planned_quantity)
+                        planned_before=previous_qty, planned_after=plan.planned_quantity, reason=auto_filled,
+                        detail={"expectedArrivalDate": [None, plan.expected_arrival_date.isoformat()]}
+                        if auto_filled else {})
                     from .arrivals import is_tracked
 
                     if is_tracked(plan.warehouse):
-                        ensure_baseline([plan])
+                        ensure_baseline([plan], computed=bool(auto_filled))
                 committed_plans.append(plan)
 
         if validated_items:

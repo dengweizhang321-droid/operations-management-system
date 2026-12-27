@@ -61,7 +61,7 @@
 | 分支 | 迁移 | 依赖 |
 | --- | --- | --- |
 | 本分支 | `inventory/0025_replenishment_submissions` | `0024_plan_evidence` |
-| `codex/lean-step2c-restock-supply` | `inventory/0025_bi_reader_arrival_read` | `0024_plan_evidence` |
+| `codex/lean-step2c-restock-supply` | `inventory/0026_bi_reader_arrival_read`（合并批 2 时已自原 `0025` 顺延） | `0025_replenishment_submissions` |
 
 两个文件同时进 `main`，Django 会因为有两个末端迁移而拒绝执行。本分支暂时保留 0025（可能比另一条先上线）。后上线的那一批要改成 0026，并把依赖改到先上线的那个 0025 上，改完重新演练一次迁移和回退。
 

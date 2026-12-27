@@ -84,7 +84,7 @@ export type PlanArrivalSegment = {
   rawQuantity: number;
   receivedQuantity: number;
   planQuantity: number;
-  basis: "only" | "matched" | "order" | "overdue" | "manual" | null;
+  basis: "only" | "matched" | "order" | "overdue" | "manual" | "manual_offset" | null;
   uncertain: boolean;
   doubts: PlanArrivalDoubt[];
   others: Array<{ planId: string; orderDate: string | null; quantity: number; maybe: boolean }>;

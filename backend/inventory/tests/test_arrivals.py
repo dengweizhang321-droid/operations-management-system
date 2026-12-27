@@ -280,7 +280,12 @@ class ArrivalFlowTests(TestCase):
         stored = self.rows()
         self.assertEqual(arrivals.recalculate(OPERATOR)["changed"], 0)
         self.assertEqual(self.rows(), stored)
-        self.assertEqual((revision_value(), ReplenishmentPlanItem.objects.values().get(id="A")), before)
+        # 到货数变了要升库存版本（总览按它缓存），计划本身不动；没变化时版本也不升。
+        self.assertNotEqual(revision_value(), before[0])
+        self.assertEqual(ReplenishmentPlanItem.objects.values().get(id="A"), before[1])
+        unchanged = revision_value()
+        arrivals.recalculate(OPERATOR)
+        self.assertEqual(revision_value(), unchanged)
         # 当天发走的 2 件要加回来（5 − 4 + 2 = 3）；别的仓的发货不算。
         self.ship(-9, 2)
         self.ship(-9, 50, warehouse="义乌仓")
@@ -332,9 +337,9 @@ class ArrivalFlowTests(TestCase):
         self.assertEqual((self.figures("a"), self.figures("c")), before)
 
     def test_completing_or_cancelling_leaves_other_plans_unchanged(self):
-        # 两种情况：人工数里有库存没认到的部分；人工数比认到的少。之后都又到了货。
+        # 两种情况：人工数里有库存没认到的部分（14.3：T+3 内先抵人工数，不加两遍）；人工数比认到的少。之后都又到了货。
         for first, manual, later, before in (
-            (4, 7, (2, 3), [(10, 0), (2, 8)]),
+            (4, 7, (2, 3), [(9, 1), (0, 10)]),
             (6, 4, (3,), [(7, 3), (2, 8)]),
         ):
             for status in ("completed", "cancelled"):
@@ -358,11 +363,14 @@ class ArrivalFlowTests(TestCase):
                     record = PlanArrivalOverride.objects.get(plan_id="p", active=True)
                     self.assertEqual((record.next_status, record.received_quantity, record.manual_quantity,
                                       record.through_date), (status, before[0][0], manual, self.at(offset - 1)))
-                    self.assertEqual(record.recognized_quantity, min(first, manual) + before[0][0] - manual)
+                    # 14.3：填 7、先到 4、T+3 内又到 2 和 3，全部抵上库存认到数（共 9）。
+                    expected_recognized = 9 if manual > first else min(first, manual) + before[0][0] - manual
+                    self.assertEqual(record.recognized_quantity, expected_recognized)
                     # 之后到的货只给还开着的计划。
                     self.publish(offset + 1, total + 4)
                     arrivals.recalculate(OPERATOR)
-                    self.assertEqual(self.figures("q"), (6, 4))
+                    # 14.3：填 7、先到 4、T+3 内又到 2 和 3，全部抵上库存认到数（共 9），q 不被多算。
+                    self.assertEqual(self.figures("q"), (4, 6) if manual > first else (6, 4))
                     if status == "completed":
                         self.assertEqual(self.figures("p"), (before[0][0], 0))
                     transaction.set_rollback(True)
@@ -391,13 +399,14 @@ class ArrivalFlowTests(TestCase):
             arrivals.set_received(OPERATOR, "A", 5, self.at(-10), "旧数", 4)
         self.publish(-8, 9)
         arrivals.recalculate(OPERATOR)
-        self.assertEqual(self.figures("A"), (10, 0))
+        # 14.3：T+3 内新认到的 5 件先抵人工多填的 2 件，剩余 3 件算新到，共 9 件（不再双计成 10）。
+        self.assertEqual(self.figures("A"), (9, 1))
         self.assertEqual(self.item("A")["source"], "mixed")
-        cleared = arrivals.clear_override(OPERATOR, "A", "录错了", 10)["item"]
+        cleared = arrivals.clear_override(OPERATOR, "A", "录错了", 9)["item"]
         self.assertEqual((cleared["receivedQuantity"], cleared["override"]), (9, None))
         timeline = arrivals.detail("A")["timeline"]
         self.assertEqual([(row["action"], row["receivedBefore"], row["actor"]) for row in timeline],
-                         [("received_cleared", 10, "op@example.invalid"),
+                         [("received_cleared", 9, "op@example.invalid"),
                           ("received_set", 4, "op@example.invalid")])
 
     def sales_down(self):

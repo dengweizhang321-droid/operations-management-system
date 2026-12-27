@@ -53,7 +53,7 @@ def projection(principal):
         "guangdong": {"snapshotDate": gd_latest.snapshot_date.isoformat() if gd_latest else None, "watchCount": len(watched),
             "counts": gd_counts, "pendingCount": pending, "returned": min(20, len(gd_abnormal)), "total": len(gd_all), "anomalyCount": len(gd_abnormal),
             "truncated": len(gd_abnormal) > 20,
-            "items": [{key: row.get(key) for key in ("productCode", "productName", "availableQuantity", "turnoverDays", "leadDays", "bufferDays", "risk", "riskLabel", "riskReasons")} for row in gd_abnormal[:20]]},
+            "items": [{key: row.get(key) for key in ("productCode", "productName", "availableQuantity", "turnoverDays", "leadDays", "bufferDays", "risk", "riskLabel", "riskReasons", "unseenArrivalPlainNote")} for row in gd_abnormal[:20]]},
         "limitations": ["公司库存采用最新快照及原30日正向出库窗口，不按店铺或销售选期分摊", "所有货值占比以已覆盖成本货值为基数，缺成本及缺销量分别披露", "覆盖天数不当财务周转率；广东仓风险复用生产周期、安全天数和原人工设置"]}
 
 

@@ -1038,7 +1038,7 @@ def step(config_reader, sender, media_sender=None, *, min_dispatch_interval_seco
                     run.model_snapshot_json = canonical(snapshot)
                     run.save(update_fields=["model_snapshot_json"])
                 channel_guard()
-                analysis_args = {}
+                analysis_args, late_only = {}, ""
                 if row.execution_mode == "guangdong_monitor":
                     active_phase = "data"
                     stage(run, "data", "running")
@@ -1049,7 +1049,25 @@ def step(config_reader, sender, media_sender=None, *, min_dispatch_interval_seco
                         run.facts_json = canonical(facts)
                         run.save(update_fields=["facts_json"])
                     stage(run, "data", "succeeded")
+                    # 晚到提醒由程序拼，不进事实包和提示词。
+                    channel_guard()
+                    late = schedule_monitor.collect_late(principal, business_date)
+                    if late is None:
+                        stage(run, "data", "succeeded", "schedule_late_unavailable")
                     if not schedule_monitor.alerts(facts):
+                        has_unseen = bool(schedule_monitor.unseen_arrivals(facts))
+                        if has_unseen:
+                            late_part = (
+                                schedule_monitor.LATE_READ_FAILED if late is None
+                                else schedule_monitor.render_late(late, schedule_monitor.MAX_CONTENT_LENGTH // 2)
+                            )
+                            unseen_limit = schedule_monitor.MAX_CONTENT_LENGTH - (len(late_part) + 1 if late_part else 0)
+                            unseen_part = schedule_monitor.render_unseen(facts, unseen_limit, has_alerts=False)
+                            late_only = "\n".join(part for part in (unseen_part, late_part) if part)
+                        else:
+                            late_only = (schedule_monitor.NO_ALERTS_LATE_UNREAD if late is None
+                                         else schedule_monitor.render_late(late, schedule_monitor.MAX_CONTENT_LENGTH))
+                    if not schedule_monitor.alerts(facts) and not late_only:
                         # Existing terminal denied state represents this explicit
                         # no-op; never claim a message was sent or call the model.
                         channel_guard()
@@ -1068,32 +1086,38 @@ def step(config_reader, sender, media_sender=None, *, min_dispatch_interval_seco
                     analysis_args["scheduled_analysis"] = {"facts": facts, "systemPrompt": schedule_monitor.SYSTEM_PROMPT}
                 else:
                     stage(run, "data", "not_required", "data_within_open_analysis")
-                active_phase = "analysis"
-                stage(run, "analysis", "running")
-                with transport.request_budget(ANALYSIS_LIMIT_SECONDS):
-                    answer = chat.answer({"clientRequestId": "ding-scheduled-" + run.id, "message": row.prompt,
-                        "modelId": bound_model.id,
-                        "conversationId": session.conversation_id, "workspaceModule": "ai", "title": "志高助手 · 定时任务"},
-                        principal, run.id, dingtalk_session=session, channel_guard=channel_guard, channel_time=run.scheduled_at,
-                        scheduled_thinking_level=row.thinking_level, is_scheduled=True, **analysis_args)
-                if row.thinking_level:
-                    # Record requested + effective alongside the existing model
-                    # config fingerprint; channel_guard keeps comparing against
-                    # the in-memory snapshot captured before this call, so this
-                    # update cannot affect that fencing.
-                    with mutation(principal):
-                        run.refresh_from_db(fields=["model_snapshot_json"])
-                        run.model_snapshot_json = canonical({**json.loads(run.model_snapshot_json),
-                            "requestedThinkingLevel": row.thinking_level,
-                            "effectiveThinkingLevel": (answer.get("scheduledThinkingLevel") or {}).get("effective")})
-                        run.save(update_fields=["model_snapshot_json"])
-                if facts:
-                    content = dingtalk.plain_reply(schedule_monitor.render(facts, answer["reply"]), truncate=False)
-                    _withhold_run_codes(principal, session, run, answer.get("draftIds"))
+                if late_only:
+                    # 没有库存预警，只发晚到那一段（或“没读到”）：不调用模型。
+                    stage(run, "analysis", "not_required")
+                    content = late_only
                 else:
-                    content = dingtalk.plain_reply(_with_answer_drafts(answer["reply"], answer, principal))
-                    _withhold_run_codes(principal, session, run, answer.get("draftIds"), content)
-                stage(run, "analysis", "succeeded")
+                    active_phase = "analysis"
+                    stage(run, "analysis", "running")
+                    with transport.request_budget(ANALYSIS_LIMIT_SECONDS):
+                        answer = chat.answer({"clientRequestId": "ding-scheduled-" + run.id, "message": row.prompt,
+                            "modelId": bound_model.id,
+                            "conversationId": session.conversation_id, "workspaceModule": "ai", "title": "志高助手 · 定时任务"},
+                            principal, run.id, dingtalk_session=session, channel_guard=channel_guard, channel_time=run.scheduled_at,
+                            scheduled_thinking_level=row.thinking_level, is_scheduled=True, **analysis_args)
+                    if row.thinking_level:
+                        # Record requested + effective alongside the existing model
+                        # config fingerprint; channel_guard keeps comparing against
+                        # the in-memory snapshot captured before this call, so this
+                        # update cannot affect that fencing.
+                        with mutation(principal):
+                            run.refresh_from_db(fields=["model_snapshot_json"])
+                            run.model_snapshot_json = canonical({**json.loads(run.model_snapshot_json),
+                                "requestedThinkingLevel": row.thinking_level,
+                                "effectiveThinkingLevel": (answer.get("scheduledThinkingLevel") or {}).get("effective")})
+                            run.save(update_fields=["model_snapshot_json"])
+                    if facts:
+                        content = dingtalk.plain_reply(schedule_monitor.render(facts, answer["reply"], schedule_monitor.late_room(late)), truncate=False)
+                        content = schedule_monitor.with_extras(content, facts, late)
+                        _withhold_run_codes(principal, session, run, answer.get("draftIds"))
+                    else:
+                        content = dingtalk.plain_reply(_with_answer_drafts(answer["reply"], answer, principal))
+                        _withhold_run_codes(principal, session, run, answer.get("draftIds"), content)
+                    stage(run, "analysis", "succeeded")
                 attachment = None
         elif row.content_type == "screenshot":
             active_phase = "data"

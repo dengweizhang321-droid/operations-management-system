@@ -1,7 +1,7 @@
 """到货核销：取数、重算、改数、读取，以及点“完成”时记到货数。计算规则在 arrival_rules。
 
 加锁：重算只锁自己的“货品计算状态”行；点“完成”按 快照范围 → 计划行 → 人工记录 → 版本行。
-重算不调用 bump_revision，也不改备货计划的任何字段。
+到货数会影响在途扣减：结果有变化时在事务最后升库存版本，没变化不升。备货计划的任何字段都不改。
 """
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from datetime import date, datetime, timedelta
 import hashlib
 import json
 import logging
+from pathlib import Path
 
 from django.db import transaction
 from django.db.models import Count, Max, Min, Q
@@ -35,6 +36,7 @@ from .models import (
     ReplenishmentPlanItem,
 )
 from .query import _sales_revision, _warehouse_key
+from .revisions import bump_revision
 from .replenishment_health import lock_stock_scope
 from .write_requests import lock_active_authority
 
@@ -42,12 +44,16 @@ from .write_requests import lock_active_authority
 logger = logging.getLogger(__name__)
 
 WAREHOUSE = "广东仓"
-RULE_VERSION = "v1"
+RULE_VERSION = "v2"
 DEFAULT_LIMIT = 20
 MAX_LIMIT = 25
 SALES_SPAN_DAYS = 366
 LAG_DAYS = 2  # 库存算到的那天落后今天超过这么多天，单独说明
 TRACKED_STATUSES = ("confirmed", "completed")
+# 晚到第几天提一次；最后一次之后只计入总数。
+LATE_REMINDER_DAYS = (1, 3, 7, 14, 21, 28)
+LATE_LAST_DAY = 31
+LATE_ITEM_LIMIT = 50
 
 SALES_UNAVAILABLE = "销售数据暂时读不到，请稍后重算"
 IMPORT_RUNNING = "库存正在导入，请稍后重算"
@@ -67,9 +73,10 @@ def plan_queryset(*statuses: str):
 
 
 def participant_queryset():
-    """参与分摊的计划：已确认、已完成，以及取消时已经算过到货的。"""
+    """参与分摊的计划：已确认、已完成，以及取消时算过到货或填过人工到货数的。"""
     counted = PlanArrivalOverride.objects.filter(
-        active=True, kind="close", next_status="cancelled", through_date__isnull=False
+        Q(through_date__isnull=False) | Q(manual_through_date__isnull=False),
+        active=True, kind="close", next_status="cancelled",
     ).values("plan_id")
     return plan_queryset(*TRACKED_STATUSES, "cancelled").filter(~Q(status="cancelled") | Q(id__in=counted))
 
@@ -130,8 +137,8 @@ def _rule_plan(
         closed_recognized = int(override.recognized_quantity or 0)
         if override.manual_quantity is not None:
             manual = rules.Override("set", int(override.manual_quantity), override.manual_through_date)
-    if plan.status == "completed" and closed_through is None:
-        # 完成时间没有单独记，用最后修改时间当上限。
+    if plan.status == "completed" and closed_through is None and manual is None:
+        # 完成时间没有单独记，用最后修改时间当上限；有人工到货数的会按 T+3 等待期吸收，不标 uncounted。
         uncounted_until = plan.updated_at.astimezone(rules.SHANGHAI).date()
     return rules.Plan(
         plan.id, plan.status, effective_order_date(plan), plan.created_at,
@@ -278,8 +285,16 @@ def _load_context(principal: Principal, codes: list[str], extra_dates: tuple[dat
 def _range_start(
     plans: list[rules.Plan], usable: list[rules.Usable], anchor_dates: tuple[date, ...]
 ) -> date | None:
-    """从已确认计划最早的起点开始；已结束计划算过的段落在范围内时，把范围提前到它的起点。"""
-    dates = [plan.order_date for plan in plans if plan.status == "confirmed"] + list(anchor_dates)
+    """从已确认计划最早的起点开始；已结束计划算过的段落在范围内时，把范围提前到它的起点。
+    只剩已完成/已取消计划、且填过到货数还在 7 天提醒期内的货品也要继续算，才能看到晚入库的货。
+    """
+    anchor = usable[-1].day if usable else None
+    recent_closed = [
+        plan.order_date for plan in plans
+        if plan.status != "confirmed" and plan.override is not None and plan.override.through_date is not None
+        and (anchor is None or plan.override.through_date + timedelta(days=rules.UNSEEN_REMINDER_DAYS) >= anchor)
+    ]
+    dates = [plan.order_date for plan in plans if plan.status == "confirmed"] + recent_closed + list(anchor_dates)
     starts = [start for start in (rules.plan_start(usable, day) for day in dates) if start]
     if not starts:
         return None
@@ -419,6 +434,7 @@ def _recalculate_product(context: Context, code: str, anchor_dates: tuple[date, 
             defaults={"status": "no_baseline", "rule_version": "", "plans_digest": ""},
         )
         state = InventoryArrivalState.objects.select_for_update().get(warehouse=WAREHOUSE, product_code=code)
+        previous_status, previous_overrides = state.status, list(state.override_ids)
         # 拿到状态行的锁之后再读计划、人工记录和库存。
         plans = list(participant_queryset().filter(product_code=code))
         overrides = active_overrides([plan.id for plan in plans])
@@ -481,12 +497,22 @@ def _recalculate_product(context: Context, code: str, anchor_dates: tuple[date, 
         state.error_code = ""
         state.computed_at = now
         state.save()
+        # 从算失败恢复、人工记录刚算进去时，分摊行没变，页面和总览读到的数也会变。
+        if changed or previous_status == "failed" or previous_overrides != state.override_ids:
+            _bump(code)
         return changed
+
+
+def _bump(code: str) -> None:
+    """总览按库存版本缓存。放在事务最后：所有写库存的地方都是最后才锁版本行。"""
+    bump_revision({"kind": "arrival_figures", "productCode": code})
 
 
 def _mark_failed(code: str, error_code: str) -> None:
     with transaction.atomic():
         lock_active_authority()
+        was_failed = InventoryArrivalState.objects.select_for_update().filter(
+            warehouse=WAREHOUSE, product_code=code, status="failed").exists()
         InventoryArrivalState.objects.update_or_create(
             warehouse=WAREHOUSE, product_code=code,
             defaults={
@@ -497,10 +523,30 @@ def _mark_failed(code: str, error_code: str) -> None:
                 "rule_version": RULE_VERSION, "plans_digest": "",
             },
         )
+        if not was_failed:
+            _bump(code)
+
+
+def _recent_closed_manual_codes() -> set[str]:
+    """只剩已完成/已取消计划、但人工到货日后 7 天内的货品，继续重算以发现晚入库的货。"""
+    from .plan_supply import stock_day
+
+    today = shanghai_today()
+    latest = stock_day()
+    anchor = min(today, latest) if latest is not None else today
+    cutoff = anchor - timedelta(days=rules.UNSEEN_REMINDER_DAYS)
+    ids = PlanArrivalOverride.objects.filter(
+        active=True, kind="close", manual_quantity__isnull=False, manual_through_date__gte=cutoff,
+    ).values("plan_id")
+    return set(
+        participant_queryset().filter(id__in=ids).exclude(status="confirmed").values_list("product_code", flat=True)
+    )
 
 
 def target_codes() -> list[str]:
-    return sorted(set(plan_queryset("confirmed").values_list("product_code", flat=True)))
+    codes = set(plan_queryset("confirmed").values_list("product_code", flat=True))
+    codes.update(_recent_closed_manual_codes())
+    return sorted(codes)
 
 
 def _needs_calculation(codes: list[str]) -> list[str]:
@@ -606,12 +652,20 @@ def _override_payload(item: PlanArrivalOverride) -> dict[str, object]:
 
 
 DOUBT_ORDER = ("waiting", "rebound", "uncounted", "crosses")
+# 推算原因的说法，页面和钉钉晚到消息共用这一份。
+DOUBT_NOTES = json.loads(
+    (Path(__file__).resolve().parents[2] / "config" / "arrival-doubt-notes.json").read_text(encoding="utf-8"))
 
 
 def _doubts(rows: list[PlanArrivalAllocation]) -> list[str]:
     """这些分摊为什么是推算，按页面要先说的顺序。"""
     found = {name for row in rows for name in row.doubts.split(",")}
     return [name for name in DOUBT_ORDER if name in found]
+
+
+def _with_maybe(doubts: list[str], maybe: int) -> list[str]:
+    """可能还有货算给了别人时补上这一条原因。排第一的就是列表和消息里写的那个。"""
+    return ["waiting", *doubts] if maybe > 0 and "waiting" not in doubts else doubts
 
 
 def describe(plans: list[ReplenishmentPlanItem]) -> dict[str, dict[str, object]]:
@@ -868,8 +922,7 @@ def present(plans: list[ReplenishmentPlanItem]) -> dict[str, dict[str, object]]:
         due = baseline.due_date if baseline else None
         grace = baseline.grace_until if baseline else None
         progress, late_days = _progress(value, due, grace) if plan.status != "cancelled" else (None, None)
-        if maybe.get(plan.id, 0) > 0 and "waiting" not in value["doubts"]:
-            value["doubts"] = ["waiting", *value["doubts"]]
+        value["doubts"] = _with_maybe(value["doubts"], maybe.get(plan.id, 0))
         value.update({
             "uncertain": bool(value["doubts"]),
             "maybeMoreQuantity": maybe.get(plan.id, 0),
@@ -960,7 +1013,7 @@ def summary() -> dict[str, object]:
     done = states.exclude(status="failed").filter(rule_version=RULE_VERSION)
     covered = done.aggregate(covered=Min("covered_through"), sales=Min("sales_as_of"))
     ordered: dict[str, date] = {}
-    for plan in plan_queryset("confirmed").only("product_code", "order_date", "created_at"):
+    for plan in participant_queryset().filter(product_code__in=codes).only("product_code", "order_date", "created_at"):
         day = effective_order_date(plan)
         ordered[plan.product_code] = min(day, ordered.get(plan.product_code, day))
     today, source = shanghai_today(), _current_source()
@@ -972,9 +1025,63 @@ def summary() -> dict[str, object]:
         "failedProducts": sorted(states.filter(status="failed").values_list("product_code", flat=True)),
         "coveredThrough": _iso(covered["covered"]),
         "salesAsOf": _iso(covered["sales"]),
-        "laggingCount": sum((today - (through or ordered[code])).days > LAG_DAYS for code, through, _ in rows),
+        "laggingCount": sum(
+            (today - base).days > LAG_DAYS
+            for code, through, _ in rows
+            if (base := through or ordered.get(code)) is not None
+        ),
         "outdatedCount": sum(token != source for _code, _through, token in rows),
     }
+
+
+def late(day: date) -> dict[str, object]:
+    """过了计划上填的预计到货日还没到齐的广东仓计划。
+
+    total 是全部条数，items 只给 day 这天该提的，晚得久的在前。数还没算到预计到货日的不算晚到。
+    同货品有计划变动、还没重算时（stale），上次核算包含、库存数据没落后的照样提。
+    """
+    plans = list(plan_queryset("confirmed").filter(expected_arrival_date__lt=day))
+    values = describe(plans)
+    states = {
+        item.product_code: item for item in InventoryArrivalState.objects.filter(
+            warehouse=WAREHOUSE, product_code__in={plan.product_code for plan in plans})
+    }
+    today = shanghai_today()
+    waiting = []
+    for plan in plans:
+        value = values[plan.id]
+        known = _known_through(value)
+        state = states.get(plan.product_code)
+        counted = value["calcStatus"] in {"ok", "waiting_sales"} or (
+            value["calcStatus"] == "stale" and state is not None and plan.id in state.plan_ids
+            and state.covered_through is not None and (today - state.covered_through).days <= LAG_DAYS)
+        if (counted and value["outstandingQuantity"]
+                and known and known >= plan.expected_arrival_date):
+            waiting.append(plan)
+    maybe = _maybe_more(plans, values)
+    due = []
+    for plan in waiting:
+        days = (day - plan.expected_arrival_date).days
+        if days in LATE_REMINDER_DAYS or days == LATE_LAST_DAY:
+            value = values[plan.id]
+            doubts = _with_maybe(value["doubts"], maybe.get(plan.id, 0))
+            due.append({
+                "planId": plan.id,
+                "productCode": plan.product_code,
+                "productName": plan.product_name,
+                "plannedQuantity": value["plannedQuantity"],
+                "receivedQuantity": value["receivedQuantity"],
+                "outstandingQuantity": value["outstandingQuantity"],
+                "expectedArrivalDate": plan.expected_arrival_date.isoformat(),
+                "daysLate": days,
+                "lastReminder": days == LATE_LAST_DAY,
+                "buyer": plan.buyer.strip(),
+                "uncertain": bool(doubts),
+                "doubtNote": DOUBT_NOTES[doubts[0]] if doubts else "",
+                "coveredThrough": _known_through(value).isoformat(),
+            })
+    due.sort(key=lambda item: (-item["daysLate"], item["productCode"], item["planId"]))
+    return {"date": day.isoformat(), "total": len(waiting), "dueCount": len(due), "items": due[:LATE_ITEM_LIMIT]}
 
 
 # ───── 改到货数、点“完成”时记数 ─────
@@ -1093,6 +1200,7 @@ def set_received(
         )
         if ledger is not None:
             _count_override(plan)
+        _bump(plan.product_code)
     return _action_result(principal, plan)
 
 
@@ -1111,6 +1219,7 @@ def clear_override(principal: Principal, plan_id: str, reason: str, expected: in
             plan, kind="clear", active=False, previous_received=current, next_status=plan.status,
             reason=reason, actor=principal.email, ledger=ledger,
         )
+        _bump(plan.product_code)
     return _action_result(principal, plan)
 
 

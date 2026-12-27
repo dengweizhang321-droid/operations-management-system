@@ -192,6 +192,18 @@ export type ProductSummaryPageResponse = {
 export type InventoryHealthStatus = "no_stock" | "urgent" | "warning" | "stale" | "slow" | "healthy";
 export type InventoryAgeStatus = "healthy" | "aged" | "slow" | "stagnant" | "no_stock";
 
+export type UnseenArrivalNotice = {
+  quantity: number;
+  manualQuantity: number;
+  partial: boolean;
+  status: "waiting" | "overdue";
+  dates: string[];
+  shortNote: string;
+  fullNote: string;
+  plainNote: string;
+  groupNote: string;
+};
+
 export type InventoryOverviewItem = {
   key: string;
   productCode: string;
@@ -223,6 +235,7 @@ export type InventoryOverviewItem = {
   suggestedQuantity: number | null;
   suggestionHold?: "manual_stop" | "manual_review" | null;
   suggestionNote?: string | null;
+  unseenArrival?: UnseenArrivalNotice | null;
   status: InventoryHealthStatus;
   statusLabel: string;
   reason: string;
@@ -365,6 +378,7 @@ export type InventoryOverviewResponse = {
         coverageDays: number | null;
         suggestedQuantity: number | null;
         inDraftPlan: boolean;
+        unseenArrival?: UnseenArrivalNotice | null;
       }>;
       totalInventoryQuantity: number;
       totalStockValueCents: number;
@@ -373,6 +387,7 @@ export type InventoryOverviewResponse = {
       totalTurnoverDays: number | null;
       suggestedQuantity: number | null;
       manualReviewCount?: number;
+      unseenArrival?: UnseenArrivalNotice | null;
       alertStatus: InventoryHealthStatus;
       alertLabel: string;
       alertReason: string;

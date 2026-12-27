@@ -113,6 +113,7 @@ test("guangdong monitor page tool accepts followup risk and bounds item text len
         replenishmentRemainingReason: "备".repeat(300),
         statusTagCode: "followup",
         replenished: true,
+        replenishmentReleased: false,
       })),
     }, { headers: { "x-inventory-data-revision": "1:abcdef123456" } });
   });
@@ -122,6 +123,8 @@ test("guangdong monitor page tool accepts followup risk and bounds item text len
   assert.equal(String(result.items[0].riskReason).length, 120);
   assert.equal(String(result.items[0].riskReasonOverride).length, 120);
   assert.equal(String(result.items[0].replenishmentRemainingReason).length, 120);
+  // 9 点消息靠它判断放出“跟进”的货品，不能在这里被裁掉。
+  assert.equal(result.items[0].replenishmentReleased, false);
   assert.ok(JSON.stringify(result).length < 40_000);
 });
 

@@ -287,6 +287,17 @@ def _only_lead_time_missing(guangdong: dict[str, object]) -> bool:
     )
 
 
+def _with_supply_note(reason: str, rows: list[dict[str, object]]) -> str:
+    """预警说明后面补上在途扣减的两种情况。"""
+    notes = [reason]
+    overdue = sum(int(row.get("overduePlanQuantity") or 0) for row in rows)
+    if overdue:
+        notes.append(f"另有 {overdue} 件超期未到，不再算在途")
+    if any(row.get("plannedEstimated") for row in rows):
+        notes.append("在途按库存推算")
+    return "；".join(notes)
+
+
 def _suggestion_hold(
     suggested: int | None,
     sales_30d: int | None,
@@ -556,15 +567,33 @@ def _uncached_overview_items(principal: Principal, options: dict[str, object]) -
         for row in ErpProductMaster.objects.filter(product_code__in=product_codes)
     }
     from .guangdong import overview_risks
-    guangdong = overview_risks(principal, sorted({row.product_code for row in stock_rows if row.warehouse == "广东仓"}))
-    plans = defaultdict(lambda: {"quantity": 0, "draft": False})
+    from .plan_supply import closed_supply, confirmed_supply, unseen_arrivals
+    gd_codes = sorted({row.product_code for row in stock_rows if row.warehouse == "广东仓"})
+    guangdong = overview_risks(principal, gd_codes)
+    unseen_by_code = unseen_arrivals(gd_codes, include_today=False, latest_stock_batch=latest)
+    # 草稿和本批次刚完成的按订货数扣；已确认的只扣还算在途的部分。
+    plans = defaultdict(lambda: {"quantity": 0, "draft": False, "overdue": 0, "estimated": False})
+    confirmed_plans, counted = [], set()
     for plan in ReplenishmentPlanItem.objects.filter(
         Q(status__in=["draft", "confirmed"])
         | Q(status="completed", source_batch_id=latest.id)
     ):
+        if plan.status == "confirmed":
+            confirmed_plans.append(plan)
+            continue
+        counted.add(plan.id)
         key = (plan.product_code, plan.warehouse)
         plans[key]["quantity"] += int(plan.planned_quantity)
         plans[key]["draft"] = plans[key]["draft"] or plan.status == "draft"
+    for part in confirmed_supply(confirmed_plans, timezone.localdate()):
+        entry = plans[(part.product_code, part.warehouse)]
+        entry["quantity"] += part.deducted
+        entry["overdue"] += part.overdue
+        entry["estimated"] = entry["estimated"] or bool(part.deducted and part.estimated)
+    # 结束前刚填、库存里还没有的到货；本批次已完成的上面已按订货数扣过。
+    for part in closed_supply():
+        if part.plan_id not in counted:
+            plans[(part.product_code, part.warehouse)]["quantity"] += part.deducted
     items: list[dict[str, object]] = []
     for row in stock_rows:
         if row.warehouse.strip() == "刷刷仓":
@@ -643,6 +672,11 @@ def _uncached_overview_items(principal: Principal, options: dict[str, object]) -
         if hold:
             suggested = None
             reason = f"{reason}；{hold_note}"
+        unseen = (
+            unseen_by_code.get(row.product_code)
+            if row.warehouse == "广东仓" and suggested is not None and suggested > 0
+            else None
+        )
         master = erp.get(row.product_code)
         supplier = row.supplier.strip() or (master.supplier.strip() if master and master.supplier.strip() else "未映射供应商")
         supplier_source = "jikexyun_inventory" if row.supplier.strip() else "erp_fallback" if master and master.supplier.strip() else "missing"
@@ -673,6 +707,8 @@ def _uncached_overview_items(principal: Principal, options: dict[str, object]) -
                 "lockedQuantity": int(row.locked_quantity),
                 "sourceInTransitQuantity": int(row.in_transit_quantity),
                 "plannedInTransitQuantity": int(plan["quantity"]),
+                "overduePlanQuantity": int(plan["overdue"]),
+                "plannedEstimated": bool(plan["estimated"]),
                 "totalInTransitQuantity": int(row.in_transit_quantity) + int(plan["quantity"]),
                 "unitCostCents": unit_cost,
                 "inventoryAgeDays": row.inventory_age_days,
@@ -690,6 +726,7 @@ def _uncached_overview_items(principal: Principal, options: dict[str, object]) -
                 "suggestedQuantity": suggested,
                 "suggestionHold": hold,
                 "suggestionNote": hold_note,
+                "unseenArrival": unseen,
                 "status": status,
                 "statusLabel": label,
                 "reason": reason,
@@ -858,7 +895,16 @@ def _mapping_samples(
             else None
         )
         suggested_values = [int(item["suggestedQuantity"]) for item in included if item["suggestedQuantity"] is not None]
+        suggested_total = None if suppressed or not suggested_values else sum(suggested_values)
+        unseen_sample = (
+            next((item["unseenArrival"] for item in included if item.get("unseenArrival")), None)
+            if suggested_total is not None and suggested_total > 0
+            else None
+        )
         alert_item = min(included or ordered, key=lambda item: HEALTH_STATUSES.index(str(item["status"])))
+        alert_reason = _with_supply_note(str(alert_item["reason"]), included or ordered)
+        if unseen_sample:
+            alert_reason = f"{alert_reason}；{unseen_sample['fullNote']}"
         samples.append(
             {
                 "key": product_code,
@@ -877,6 +923,7 @@ def _mapping_samples(
                         "coverageDays": item["coverageDays"],
                         "suggestedQuantity": item["suggestedQuantity"],
                         "inDraftPlan": item["inDraftPlan"],
+                        **({"unseenArrival": item["unseenArrival"]} if not suppressed and item.get("unseenArrival") else {}),
                     }
                     for item in included
                 ],
@@ -885,11 +932,12 @@ def _mapping_samples(
                 "totalInTransitQuantity": total_in_transit,
                 "totalSalesQuantity": product_sales,
                 "totalTurnoverDays": total_turnover,
-                "suggestedQuantity": None if suppressed or not suggested_values else sum(suggested_values),
+                "suggestedQuantity": suggested_total,
                 "manualReviewCount": 0 if suppressed else sum(item.get("suggestionHold") == "manual_review" for item in included),
+                **({"unseenArrival": unseen_sample} if unseen_sample else {}),
                 "alertStatus": alert_item["status"],
                 "alertLabel": alert_item["statusLabel"],
-                "alertReason": alert_item["reason"],
+                "alertReason": alert_reason,
                 "unmatchedWarehouseCount": sum(item["sales30d"] is None for item in ordered),
             }
         )
@@ -934,10 +982,12 @@ def inventory_overview(principal: Principal, options: dict[str, object]) -> dict
             if blocking == {"AUTO_REPLENISHMENT_DISABLED"}
             else "库存数据质量门禁未通过，已暂停输出精确补货量；请先修复仓库/货品映射或数据单位"
         )
-        for item in filtered:
-            if item["suggestedQuantity"] is not None:
-                item["suggestedQuantity"] = None
-                item["reason"] = suppressed_reason
+        filtered = [
+            {**item, "suggestedQuantity": None, "reason": suppressed_reason, "unseenArrival": None}
+            if item["suggestedQuantity"] is not None
+            else {**item, "unseenArrival": None}
+            for item in filtered
+        ]
     recommendations = [] if suppressed else sorted(
         [dict(item) for item in filtered if int(item["suggestedQuantity"] or 0) > 0],
         key=lambda item: (-int(item["suggestedQuantity"] or 0), str(item["productCode"]), str(item["warehouse"])),
