@@ -41,8 +41,8 @@ function FinanceTrendChart({ rows }: { rows: Array<{ month: string } & FinanceAc
   const [hoveredIndex, setHoveredIndex] = useState<number | null>(null);
   const uid = useId().replace(/[^a-zA-Z0-9_-]/g, "");
   const width = Math.max(760, rows.length * 92);
-  const height = 276;
-  const plot = { left: 42, right: width - 24, top: 38, bottom: 220 };
+  const height = 296;
+  const plot = { left: 42, right: width - 24, top: 48, bottom: 232 };
   const valuesFor = (key: "netSalesCents" | "profitCents") => rows.map((row) => row[key]);
   const coordinateSeries = (key: "netSalesCents" | "profitCents") => {
     const values = valuesFor(key);
@@ -87,12 +87,12 @@ function FinanceTrendChart({ rows }: { rows: Array<{ month: string } & FinanceAc
       {profitArea && <path d={profitArea} fill={`url(#fin-profit-${uid})`} className="ui-chart-area-anim" />}
       {salesPath && <path d={salesPath} pathLength={100} className="finance-line sales ui-chart-line-anim" />}
       {profitPath && <path d={profitPath} pathLength={100} className="finance-line profit ui-chart-line-anim" />}
-      {salesPoints.map((point, index) => <g key={`sales-${rows[index].month}`}><circle cx={point.x} cy={point.y} r={hoveredIndex === index ? 6 : 4} className="finance-point sales ui-chart-point-anim" style={{ animationDelay: `${Math.min(340, index * 36)}ms` }}><title>{`${financeMonthLabel(rows[index].month)} 净销售额 ${formatCurrencyFromCents(point.value)}`}</title></circle><text x={point.x} y={Math.max(16, point.y - 10)} textAnchor="middle" className="finance-node-label sales">{formatFinanceWan(point.value)}</text></g>)}
-      {profitPoints.map((point, index) => <g key={`profit-${rows[index].month}`}><circle cx={point.x} cy={point.y} r={hoveredIndex === index ? 6 : 4} className="finance-point profit ui-chart-point-anim" style={{ animationDelay: `${120 + Math.min(340, index * 36)}ms` }}><title>{`${financeMonthLabel(rows[index].month)} 利润 ${formatCurrencyFromCents(point.value)}`}</title></circle><text x={point.x} y={Math.min(238, point.y + 18)} textAnchor="middle" className="finance-node-label profit">{formatFinanceWan(point.value)}</text></g>)}
+      {salesPoints.map((point, index) => <g key={`sales-${rows[index].month}`}><circle cx={point.x} cy={point.y} r={hoveredIndex === index ? 6 : 4} className="finance-point sales ui-chart-point-anim" style={{ animationDelay: `${Math.min(340, index * 36)}ms` }}><title>{`${financeMonthLabel(rows[index].month)} 净销售额 ${formatCurrencyFromCents(point.value)}`}</title></circle><text x={point.x} y={Math.max(22, point.y - 11)} textAnchor="middle" className="finance-node-label sales">{formatFinanceWan(point.value)}</text></g>)}
+      {profitPoints.map((point, index) => <g key={`profit-${rows[index].month}`}><circle cx={point.x} cy={point.y} r={hoveredIndex === index ? 6 : 4} className="finance-point profit ui-chart-point-anim" style={{ animationDelay: `${120 + Math.min(340, index * 36)}ms` }}><title>{`${financeMonthLabel(rows[index].month)} 利润 ${formatCurrencyFromCents(point.value)}`}</title></circle><text x={point.x} y={Math.min(252, point.y + 18)} textAnchor="middle" className="finance-node-label profit">{formatFinanceWan(point.value)}</text></g>)}
       {rows.map((row, index) => {
         const x = salesPoints[index].x;
         return <g key={row.month}>
-          <text x={x} y="262" textAnchor="middle" className="finance-axis-label">{row.month.slice(2)}</text>
+          <text x={x} y="278" textAnchor="middle" className="finance-axis-label">{row.month.slice(2)}</text>
           <rect className="ui-chart-hit" x={Math.max(plot.left - 16, x - slotW / 2)} y={plot.top - 10} width={Math.max(24, slotW)} height={plot.bottom - plot.top + 36} onPointerEnter={() => setHoveredIndex(index)} />
         </g>;
       })}

@@ -103,7 +103,7 @@
 
 .tier2 {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
   gap: 14px;
   align-items: stretch;
 }
@@ -210,7 +210,7 @@
 
 .metrics {
   display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(128px, 1fr));
   gap: 10px;
   margin-bottom: 10px;
 }
@@ -235,7 +235,7 @@
 .stockStats strong,
 .flowStats strong {
   display: block;
-  font-size: 19px;
+  font-size: clamp(16px, 1.45vw, 19px);
   font-weight: 700;
   margin: 4px 0 3px;
   letter-spacing: -0.02em;
@@ -246,9 +246,8 @@
 .metrics small {
   display: block;
   font-size: 11px;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  line-height: 1.35;
+  white-space: normal;
 }
 
 .up {
@@ -386,6 +385,12 @@
 .table th:first-child,
 .table td:first-child {
   text-align: left;
+}
+
+.tier2 .table td:first-child {
+  white-space: normal;
+  word-break: break-word;
+  min-width: 96px;
 }
 
 .table td small {

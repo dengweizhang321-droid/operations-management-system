@@ -113,7 +113,7 @@ export function CompositionStackBar({
               style={{ width: `${pct.toFixed(2)}%`, background: seg.color }}
               title={`${seg.label}：${seg.displayValue}（${(seg.shareRate * 100).toFixed(1)}%${seg.subText ? ` · ${seg.subText}` : ""}）`}
             >
-              {!compact && pct >= 11 ? `${seg.label} ${(seg.shareRate * 100).toFixed(1)}%` : null}
+              {!compact && pct >= 15 ? `${seg.label} ${(seg.shareRate * 100).toFixed(1)}%` : null}
             </div>
           );
         })}
@@ -203,6 +203,61 @@ export function BcgQuadrantChart({
   const yTicks = [0, 0.25, 0.5, 0.75, 1].map((t) => minY + ySpan * t);
   const xTicks = [0, 0.33, 0.66, 1].map((t) => maxX * t);
 
+  const visibleItems = items.slice(0, 14).map((item, idx) => {
+    const cx = Math.max(padL + 10, Math.min(padL + pw - 10, mapX(item.xValue)));
+    const cy = Math.max(padT + 12, Math.min(padT + ph - 12, mapY(item.yValue)));
+    const r = 7 + Math.min(11, (Math.max(0, item.sizeValue) / maxSize) * 10);
+    const color = item.status === "warn" ? "#c43a49" : item.status === "core" ? "#396149" : "#2d8a7e";
+    const shortName = item.label.length > 8 ? `${item.label.slice(0, 7)}…` : item.label;
+    return { item, idx, cx, cy, r, color, shortName };
+  });
+
+  // Greedy 2D bounding-box label placement (above -> below -> right) to avoid overlapping left-cluster labels.
+  const placedBoxes: Array<{ x1: number; y1: number; x2: number; y2: number }> = [];
+  const labelPlacements = new Map<string, { x: number; y: number; anchor: "middle" | "start" }>();
+  for (const node of visibleItems) {
+    const labelW = Math.min(96, Math.max(36, node.shortName.length * 10.5));
+    const labelH = 13;
+    const candidates: Array<{ x: number; y: number; anchor: "middle" | "start"; x1: number; y1: number; x2: number; y2: number }> = [
+      {
+        x: Math.max(padL + labelW / 2, Math.min(padL + pw - labelW / 2, node.cx)),
+        y: node.cy - node.r - 5,
+        anchor: "middle",
+        x1: Math.max(padL, Math.min(padL + pw - labelW, node.cx - labelW / 2)),
+        y1: node.cy - node.r - 5 - labelH,
+        x2: Math.max(padL + labelW, Math.min(padL + pw, node.cx + labelW / 2)),
+        y2: node.cy - node.r - 3,
+      },
+      {
+        x: Math.max(padL + labelW / 2, Math.min(padL + pw - labelW / 2, node.cx)),
+        y: node.cy + node.r + 13,
+        anchor: "middle",
+        x1: Math.max(padL, Math.min(padL + pw - labelW, node.cx - labelW / 2)),
+        y1: node.cy + node.r + 2,
+        x2: Math.max(padL + labelW, Math.min(padL + pw, node.cx + labelW / 2)),
+        y2: node.cy + node.r + 15,
+      },
+      {
+        x: node.cx + node.r + 5,
+        y: node.cy + 3.5,
+        anchor: "start",
+        x1: node.cx + node.r + 4,
+        y1: node.cy - 7,
+        x2: node.cx + node.r + 5 + labelW,
+        y2: node.cy + 6,
+      },
+    ];
+    for (const c of candidates) {
+      if (c.y1 < padT + 14 || c.y2 > padT + ph - 14 || c.x2 > padL + pw - 2) continue;
+      const collides = placedBoxes.some((b) => !(c.x2 + 3 < b.x1 || c.x1 - 3 > b.x2 || c.y2 + 2 < b.y1 || c.y1 - 2 > b.y2));
+      if (!collides) {
+        placedBoxes.push({ x1: c.x1, y1: c.y1, x2: c.x2, y2: c.y2 });
+        labelPlacements.set(node.item.key, { x: c.x, y: c.y, anchor: c.anchor });
+        break;
+      }
+    }
+  }
+
   return (
     <div className="ar-chart-stage" onPointerLeave={() => setHovered(null)}>
       <svg className="ar-chart-svg" viewBox={`0 0 ${width} ${height}`} role="img" aria-label={ariaLabel}>
@@ -242,26 +297,56 @@ export function BcgQuadrantChart({
           </text>
         ))}
 
-        {items.slice(0, 14).map((item) => {
-          const cx = Math.max(padL + 10, Math.min(padL + pw - 10, mapX(item.xValue)));
-          const cy = Math.max(padT + 12, Math.min(padT + ph - 12, mapY(item.yValue)));
-          const r = 7 + Math.min(11, (Math.max(0, item.sizeValue) / maxSize) * 10);
-          const color = item.status === "warn" ? "#c43a49" : item.status === "core" ? "#396149" : "#2d8a7e";
-          const shortName = item.label.length > 9 ? `${item.label.slice(0, 8)}…` : item.label;
+        {[...visibleItems].sort((a, b) => b.r - a.r).map((node) => {
+          const placed = labelPlacements.get(node.item.key);
+          const isHovered = hovered?.key === node.item.key;
           return (
             <g
-              key={item.key}
+              key={node.item.key}
               className="ar-chart-hit"
-              onPointerEnter={() => setHovered(item)}
-              onClick={item.onClick}
+              onPointerEnter={() => setHovered(node.item)}
+              onClick={node.item.onClick}
             >
-              <circle cx={cx} cy={cy} r={r} fill={color} fillOpacity="0.78" stroke="#ffffff" strokeWidth="1.8" />
-              <text x={cx} y={Math.max(padT + 10, cy - r - 4)} textAnchor="middle" fill="#1e2d24" fontSize="10.2" fontWeight="600">
-                {shortName}
-              </text>
+              <circle
+                cx={node.cx}
+                cy={node.cy}
+                r={isHovered ? node.r + 2 : node.r}
+                fill={node.color}
+                fillOpacity={hovered && !isHovered ? "0.45" : "0.8"}
+                stroke="#ffffff"
+                strokeWidth="1.8"
+              />
+              {placed && !isHovered && (
+                <text x={placed.x} y={placed.y} textAnchor={placed.anchor} fill="#1e2d24" fontSize="10" fontWeight="600" pointerEvents="none">
+                  {node.shortName}
+                </text>
+              )}
             </g>
           );
         })}
+
+        {hovered && (() => {
+          const node = visibleItems.find((n) => n.item.key === hovered.key);
+          if (!node) return null;
+          const lx = Math.max(padL + 46, Math.min(padL + pw - 46, node.cx));
+          const ly = Math.max(padT + 14, node.cy - node.r - 7);
+          return (
+            <text
+              x={lx}
+              y={ly}
+              textAnchor="middle"
+              fill="#1b2a21"
+              stroke="#ffffff"
+              strokeWidth="3.5"
+              paintOrder="stroke"
+              fontSize="11"
+              fontWeight="700"
+              pointerEvents="none"
+            >
+              {node.shortName}
+            </text>
+          );
+        })()}
       </svg>
 
       {hovered && (

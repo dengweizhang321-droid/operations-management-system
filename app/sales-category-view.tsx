@@ -358,7 +358,12 @@ function CategoryTrend({ data }: { data: CategoryAnalysisResponse }) {
           const hitW = periods.length <= 1 ? pw : pw / periods.length;
           return <rect key={`hit-${period}`} x={Math.max(padL, x(index) - hitW / 2)} y={padT} width={Math.max(6, hitW)} height={ph} fill="transparent" className="ar-chart-hit" onPointerEnter={() => setHoveredIdx(index)} />;
         })}
-        {periods.map((period, index) => (periods.length <= 8 || index % Math.ceil(periods.length / 8) === 0 || index === periods.length - 1) && <text key={period} x={x(index)} y={height - 8} textAnchor="middle">{period.slice(5)}</text>)}
+        {periods.map((period, index) => {
+          const step = periods.length <= 8 ? 1 : Math.ceil(periods.length / 8);
+          const minEndGap = step <= 1 ? 1 : Math.max(2, Math.ceil(step * 0.55));
+          const showTick = index === periods.length - 1 || (index % step === 0 && periods.length - 1 - index >= minEndGap);
+          return showTick && <text key={period} x={x(index)} y={height - 8} textAnchor="middle">{period.slice(5)}</text>;
+        })}
       </svg>
       {activePeriod && hoveredIdx !== null && (
         <div className="ar-chart-tooltip" style={{ right: 12, top: 8 }}>

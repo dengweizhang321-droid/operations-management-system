@@ -123,7 +123,8 @@ export function AnimatedBarTrendChart({
           const isHovered = hoveredIndex === index;
           const isDim = hoveredIndex !== null && !isHovered;
           const delayMs = Math.min(340, index * 14);
-          const showLabel = index % labelStep === 0 || index === items.length - 1;
+          const minEndGap = labelStep <= 1 ? 1 : Math.max(2, Math.ceil(labelStep * 0.55));
+          const showLabel = index === items.length - 1 || (index % labelStep === 0 && items.length - 1 - index >= minEndGap);
 
           return (
             <g key={item.key}>
