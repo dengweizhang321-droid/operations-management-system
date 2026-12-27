@@ -540,6 +540,12 @@
   padding: 16px 20px;
 }
 
+.ar-drawer-body .finance-target-form-panel {
+  border: 0;
+  box-shadow: none;
+  padding: 0;
+}
+
 .ar-drawer-foot {
   display: flex;
   align-items: center;
