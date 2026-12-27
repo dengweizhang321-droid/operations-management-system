@@ -1,8 +1,9 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
+import { requestJson } from "@/lib/http/api-client";
+import { readViewSnapshot, writeViewSnapshot } from "@/lib/http/view-cache";
 import type { ShopKeywordRankGroup, ShopKeywordRanks } from "@/lib/netshop/jd-batch3-contract";
-import { loadPanoramaContext, loadStorePanorama } from "../panorama/data";
 import type { NetshopColumnProps } from "../shared/module-slots";
 import { NetshopSlideDrawer, NetshopSparkline } from "../shared/redesign-primitives";
 import { ProductPicture } from "./ProductsPrimitives";
@@ -23,7 +24,13 @@ function RankChangePill({ change }: { change: number | null }) {
   );
 }
 
-/** Pure-platform 排名定位 sub-tab (reads existing store-panorama keywordRanks + single-SKU /api/netshop/keyword-ranks). */
+type ShopKeywordRanksDirectoryPayload = {
+  shops: string[];
+  selectedShop: string | null;
+  ranks: ShopKeywordRanks | null;
+};
+
+/** Pure-platform 排名定位 sub-tab (reads lightweight /api/netshop/keyword-ranks?mode=shop + single-SKU /api/netshop/keyword-ranks). */
 export function ProductsRankingTab({
   props,
   jdShops,
@@ -31,84 +38,95 @@ export function ProductsRankingTab({
   props: NetshopColumnProps;
   jdShops: string[];
 }) {
-  const [loadedJdShops, setLoadedJdShops] = useState<{ key: string; loading: boolean; shops: string[] }>({
-    key: "",
-    loading: false,
-    shops: [],
-  });
-  const dirKey = `${props.startDate}|${props.endDate}|${props.periodKind}`;
-
-  useEffect(() => {
-    const controller = new AbortController();
-    setLoadedJdShops((prev) => (prev.key === dirKey ? prev : { key: dirKey, loading: true, shops: prev.shops }));
-    const params = new URLSearchParams({
-      platform: "京东",
-      dimension: "spu",
-      startDate: props.startDate,
-      endDate: props.endDate,
-      periodKind: props.periodKind,
-    });
-    void loadPanoramaContext(params, controller.signal)
-      .then((ctx) => {
-        if (controller.signal.aborted) return;
-        const found = ctx.effectiveScope.shopKeys.filter((k) => k.startsWith("京东\u001f"));
-        setLoadedJdShops({ key: dirKey, loading: false, shops: found });
-      })
-      .catch(() => {
-        if (controller.signal.aborted) return;
-        setLoadedJdShops({ key: dirKey, loading: false, shops: [] });
-      });
-    return () => controller.abort();
-  }, [dirKey, props.endDate, props.periodKind, props.startDate]);
-
-  const effectiveJdShops = useMemo(
-    () => [...new Set([...jdShops, ...loadedJdShops.shops])],
-    [jdShops, loadedJdShops.shops],
+  const preloadedJdShops = useMemo(
+    () => [
+      ...new Set([
+        ...jdShops,
+        ...(props.authorizedShops ?? []).filter((k) => k.startsWith("京东\u001f")),
+      ]),
+    ],
+    [jdShops, props.authorizedShops],
   );
-  const directoryLoading = effectiveJdShops.length === 0 && (loadedJdShops.key !== dirKey || loadedJdShops.loading);
-
   const selectedFromContext = props.context.outlets.find((k) => k.startsWith("京东\u001f")) ?? null;
   const [pickedShop, setPickedShop] = useState<string>("");
-  const activeShopKey =
-    (pickedShop && effectiveJdShops.includes(pickedShop) ? pickedShop : null) ??
-    selectedFromContext ??
-    effectiveJdShops[0] ??
-    "";
-  const activeShopName = activeShopKey ? activeShopKey.split("\u001f")[1] ?? "" : "";
-
   const [queryText, setQueryText] = useState("");
   const [onlyMovers, setOnlyMovers] = useState<"all" | "dropped" | "improved">("all");
   const [drawerItem, setDrawerItem] = useState<ShopKeywordRankGroup | null>(null);
+
+  const requestedShopKey = pickedShop || selectedFromContext || preloadedJdShops[0] || "";
+  const requestedShopName = requestedShopKey ? requestedShopKey.split("\u001f")[1] ?? "" : "";
+  const principal = JSON.stringify([
+    props.currentUser?.email ?? "edge-local",
+    props.currentUser?.role ?? "edge-local",
+    props.currentUser?.scopeRestricted ?? false,
+  ]);
+  const cacheScope = `${requestedShopName}|${props.endDate}`;
+  const readKey = `${principal}|${cacheScope}`;
+
   const [state, setState] = useState<{
     key: string;
     loading: boolean;
     error: string;
+    shops: string[];
+    selectedShop: string | null;
     ranks: ShopKeywordRanks | null;
-  }>({ key: "", loading: false, error: "", ranks: null });
-
-  const readKey = `${activeShopKey}|${props.startDate}|${props.endDate}|${props.periodKind}`;
+  }>(() => {
+    const cached = readViewSnapshot<ShopKeywordRanksDirectoryPayload>(principal, "netshop-shop-ranks", cacheScope);
+    return cached
+      ? {
+          key: readKey,
+          loading: false,
+          error: "",
+          shops: cached.value.shops,
+          selectedShop: cached.value.selectedShop,
+          ranks: cached.value.ranks,
+        }
+      : { key: "", loading: true, error: "", shops: [], selectedShop: null, ranks: null };
+  });
 
   useEffect(() => {
-    if (!activeShopKey) return;
     const controller = new AbortController();
-    setState({ key: readKey, loading: true, error: "", ranks: null });
-    const params = new URLSearchParams({
-      platform: "京东",
-      outlet: activeShopKey,
-      dimension: "spu",
-      startDate: props.startDate,
-      endDate: props.endDate,
-      periodKind: props.periodKind,
-      section: "performance",
-      q: "",
-      page: "1",
-      pageSize: "5",
-      grain: "day",
-    });
-    void loadStorePanorama(params, controller.signal)
+    const cached = readViewSnapshot<ShopKeywordRanksDirectoryPayload>(principal, "netshop-shop-ranks", cacheScope);
+    if (cached) {
+      setState({
+        key: readKey,
+        loading: false,
+        error: "",
+        shops: cached.value.shops,
+        selectedShop: cached.value.selectedShop,
+        ranks: cached.value.ranks,
+      });
+    } else {
+      setState((prev) => ({
+        key: readKey,
+        loading: prev.ranks === null,
+        error: "",
+        shops: prev.shops,
+        selectedShop: prev.selectedShop,
+        ranks: prev.ranks,
+      }));
+    }
+    const params = new URLSearchParams({ mode: "shop", endDate: props.endDate });
+    if (requestedShopName) params.set("shop", requestedShopName);
+    void requestJson<ShopKeywordRanksDirectoryPayload>(`/api/netshop/keyword-ranks?${params.toString()}`, {
+      signal: controller.signal,
+    })
       .then((res) => {
         if (controller.signal.aborted) return;
-        setState({ key: readKey, loading: false, error: "", ranks: res.shopInsights?.keywordRanks ?? null });
+        const payload: ShopKeywordRanksDirectoryPayload = {
+          shops: Array.isArray(res?.shops) ? res.shops : [],
+          selectedShop: typeof res?.selectedShop === "string" ? res.selectedShop : null,
+          ranks: res?.ranks ?? null,
+        };
+        writeViewSnapshot(principal, "netshop-shop-ranks", cacheScope, payload);
+        setState({
+          key: readKey,
+          loading: false,
+          error: "",
+          shops: payload.shops,
+          selectedShop: payload.selectedShop,
+          ranks: payload.ranks,
+        });
       })
       .catch((err) => {
         if (controller.signal.aborted) return;
@@ -116,14 +134,28 @@ export function ProductsRankingTab({
           key: readKey,
           loading: false,
           error: err instanceof Error ? err.message : "排名定位读取失败",
+          shops: [],
+          selectedShop: null,
           ranks: null,
         });
       });
     return () => controller.abort();
-  }, [activeShopKey, props.startDate, props.endDate, props.periodKind, readKey]);
+  }, [cacheScope, principal, props.endDate, readKey, requestedShopName]);
 
-  const ranks = state.key === readKey ? state.ranks : null;
-  const loading = state.key === readKey ? state.loading : Boolean(activeShopKey);
+  const effectiveJdShops = useMemo(
+    () => [...new Set([...preloadedJdShops, ...(state.key === readKey ? state.shops : [])])],
+    [preloadedJdShops, readKey, state.key, state.shops],
+  );
+  const activeShopKey =
+    (pickedShop && effectiveJdShops.includes(pickedShop) ? pickedShop : null) ??
+    (state.key === readKey ? state.selectedShop : null) ??
+    selectedFromContext ??
+    effectiveJdShops[0] ??
+    "";
+  const activeShopName = activeShopKey ? activeShopKey.split("\u001f")[1] ?? "" : "";
+  const directoryLoading = effectiveJdShops.length === 0 && (state.key !== readKey || state.loading);
+  const ranks = state.key === readKey ? state.ranks : readViewSnapshot<ShopKeywordRanksDirectoryPayload>(principal, "netshop-shop-ranks", cacheScope)?.value.ranks ?? null;
+  const loading = state.key === readKey ? state.loading : ranks === null;
   const error = state.key === readKey ? state.error : "";
 
   const filteredItems = useMemo(() => {

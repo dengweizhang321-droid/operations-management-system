@@ -284,7 +284,10 @@ export default function ComparisonColumn(props: NetshopColumnProps) {
     [familyKey, serialized],
   );
 
-  const read = useScopedRead<ComparisonResponse>(readKey, load);
+  const read = useScopedRead<ComparisonResponse>(readKey, load, undefined, {
+    retainKey: principal,
+    cache: { principalKey: principal, namespace: "netshop-comparison", scopeKey: serialized },
+  });
   const data = read.data;
 
   const publicPrefs = (value: ComparisonPrefs): ComparisonPresentationPrefs => ({

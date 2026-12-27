@@ -18,7 +18,7 @@ from django.db.models import Count
 
 from .errors import NetshopApiError
 from .models import NetshopImportBatch, NetshopRow
-from .context_queries import discover_shop_names, source_latest_date
+from .context_queries import discover_insight_shop_names, discover_shop_names, source_latest_date
 from .query import _canonical_token, parse_outlets, revision_value
 from .read_cache import cached_netshop_read, can_use_cache
 from .store_overview import NumericMetricPresent, days, grouped_dates, periods, source_versions
@@ -316,7 +316,7 @@ def _read_context(principal, spec, *, deadline):
         for platform in spec["platforms"]:
             names = [o["shopName"] for o in spec["outlets"] if o["platform"] == platform]
             if not spec["outlets"]:
-                names = discover_shop_names(platform, MAX_SHOPS + 1)
+                names = discover_insight_shop_names(platform, MAX_SHOPS + 1)
             effective.extend(platform+"\x1f"+n for n in names)
             if len(effective) > MAX_SHOPS: raise NetshopApiError("授权店铺超过50家，请缩小范围", code="quality_incomplete", status=422)
             sampled[platform] = context_versions(platform, names, before)
@@ -333,13 +333,25 @@ def _read_context(principal, spec, *, deadline):
                     w = spec["periods"][kind]
                     rows = base.filter(business_date__gte=w["startDate"], business_date__lt=w["endExclusive"])
                     annotations = {"rows": Count("id"), **{k: Count("id", filter=NumericMetricPresent(aliases)) for k, aliases in fields.items()}}
+                    if source == "tmall_promotion":
+                        annotations["grossAttributedPayment"] = Count(
+                            "id",
+                            filter=NumericMetricPresent(("grossTransactionAmountCents", "总成交金额")),
+                        )
                     observed = {(r["shop_name"], r["business_date"]): r for r in rows.values("shop_name", "business_date").annotate(**annotations)}
                     dates = days(w["startDate"], w["endDate"])
                     coverage_ref = ref+":"+kind
                     c = coverage_for(platform, names, dates, observed)
                     coverages[coverage_ref] = c
+                    use_tmall_gross = (
+                        source == "tmall_promotion"
+                        and bool(observed)
+                        and sum(r["attributedPayment"] for r in observed.values()) == 0
+                        and all(r["grossAttributedPayment"] == r["rows"] for r in observed.values())
+                    )
                     for key in fields:
-                        valid = sum(r[key] == r["rows"] for r in observed.values())
+                        field_key = "grossAttributedPayment" if (key == "attributedPayment" and use_tmall_gross) else key
+                        valid = sum(r[field_key] == r["rows"] for r in observed.values())
                         capabilities.append({"sourceId": ref, "period": kind, "field": key, "coverageRef": coverage_ref, "presentShopDatePairs": valid, "status": "available" if c["complete"] and valid == c["expectedShopDatePairs"] else "unavailable", "reasonCode": None if c["complete"] and valid == c["expectedShopDatePairs"] else "missing_field" if valid < len(observed) else "missing_day" if observed else "no_records"})
         binding = {"schema": SCHEMA_VERSION, "principal": actor, "request": {k: v for k, v in spec.items() if k != "token"}, "effective": sorted(effective)}
         scope = _canonical_token(binding)

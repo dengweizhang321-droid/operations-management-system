@@ -451,7 +451,7 @@ def load_comparison_sources(principal, spec, current, baseline, *, deadline):
                 continue
             contexts.append(reader.context)
             source_states.append({"period": period, "platform": platform, "state": "ready", "code": None})
-            definitions.append({"period": period, "platform": platform, "amountDefinition": "jd_total_order_amount" if platform == "京东" else "tmall_net_amount", "denominatorDimension": "sku" if platform == "京东" else "spu", "attributionWindow": None})
+            definitions.append({"period": period, "platform": platform, "amountDefinition": reader.facts.get("amountDefinition", "jd_total_order_amount" if platform == "京东" else "tmall_net_amount"), "denominatorDimension": "sku" if platform == "京东" else "spu", "attributionWindow": None})
             names = [k.split("\x1f", 1)[1] for k in context["effectiveScope"]["shopKeys"] if k.startswith(platform+"\x1f")]
             dates = days(context["periods"]["current"]["startDate"], context["periods"]["current"]["endDate"])
             total, _ = reader.totals(names, dates, "comparison:"+period+":promotion:"+platform+":summary")

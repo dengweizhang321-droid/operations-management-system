@@ -1126,7 +1126,11 @@ export default function BalancedOverview({
             <article className="nr-kpi-card">
               <div className="nr-kpi-head">
                 <span className="nr-kpi-label">推广 ROI (ROAS)</span>
-                <span className="nr-kpi-tag">平台归因</span>
+                <span className="nr-kpi-tag">
+                  {data.promotionAttribution === "tmall_gross_amount" || siblingData?.promotionAttribution === "tmall_gross_amount"
+                    ? "总成交归因（含退前）"
+                    : "平台归因"}
+                </span>
               </div>
               <div className="nr-kpi-main">
                 <strong className="nr-kpi-value">

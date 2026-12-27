@@ -495,7 +495,7 @@ function PanoramaSections({ data, props, onRetry, onChapter, onSavePosition }: {
     </Chapter>
     <Chapter id="promotion" data={data} note="复用推广专题完整口径；京东SKU推广与全景SPU商品范围保持独立，ROAS表示归因成交/花费倍数。" tools={<button type="button" onClick={drillPromotion}>进入同店同周期推广专题 →</button>}>
       <SourceIssue source={data.sources.promotion} label={sourceLabels.promotion} onRetry={onRetry}/>
-      {promotion && <><div className="sp-kpis">{(["spend", "attributedPayment", "roas", "cpc", "spendRate", "impressions", "clicks", "ctr"] as const).map((key, index) => <MetricCard key={key} label={["推广花费", "广告归因成交", "ROAS", "每次点击成本", "推广费率", "广告曝光", "广告点击", "广告点击率"][index]} metric={promotion.sections.summary[key]} previous={promotion.sections.comparisons[key].previous} yearAgo={promotion.sections.comparisons[key].yearAgo} props={props} change={key === "spend" || key === "attributedPayment" ? promotion.sections.changes[key].previous : undefined}/>)}</div><p className="sp-caption">{promotion.sections.attribution.amountDefinition === "jd_total_order_amount" ? "京东归因总订单金额" : "天猫归因净成交金额"}；{promotion.sections.attribution.orderDefinition === "jd_order_lines" ? "订单指标为归因订单行" : "订单指标为归因净成交笔数"}。归因窗口：{promotion.sections.attribution.window ?? "来源未核验"}；不据此拆出自然成交或推断增量利润。</p>
+      {promotion && <><div className="sp-kpis">{(["spend", "attributedPayment", "roas", "cpc", "spendRate", "impressions", "clicks", "ctr"] as const).map((key, index) => <MetricCard key={key} label={["推广花费", "广告归因成交", "ROAS", "每次点击成本", "推广费率", "广告曝光", "广告点击", "广告点击率"][index]} metric={promotion.sections.summary[key]} previous={promotion.sections.comparisons[key].previous} yearAgo={promotion.sections.comparisons[key].yearAgo} props={props} change={key === "spend" || key === "attributedPayment" ? promotion.sections.changes[key].previous : undefined}/>)}</div><p className="sp-caption">{promotion.sections.attribution.amountDefinition === "jd_total_order_amount" ? "京东归因总订单金额" : promotion.sections.attribution.amountDefinition === "tmall_gross_amount" ? "天猫总成交归因（含退前）" : "天猫归因净成交金额"}；{promotion.sections.attribution.orderDefinition === "jd_order_lines" ? "订单指标为归因订单行" : promotion.sections.attribution.orderDefinition === "tmall_gross_transactions" ? "订单指标为总成交笔数（含退前）" : "订单指标为归因净成交笔数"}。归因窗口：{promotion.sections.attribution.window ?? "来源未核验"}；不据此拆出自然成交或推断增量利润。</p>
         <div className="sp-pair"><div className="sp-box sp-chart promotion-insights"><h3>花费与广告归因成交趋势</h3><MetricTrend labels={["推广花费（元）", "广告归因成交（元）"]} points={promotion.sections.trend.items.map(point => ({ startDate: point.startDate, endDate: point.endDate, values: [point.metrics.spend, point.metrics.attributedPayment] }))} onSelect={(start, end) => focusDate(start, end)}/></div><div className="sp-box"><h3>推广商品投入分布</h3><Bars rows={promotion.sections.items.map(item => ({ label: `${item.title} · ${item.id ?? "来源未提供ID"}`, share: item.spendShare, payment: item.metrics.spend }))}/><p className="sp-caption">当前返回 {promotion.sections.pagination.returned} / {promotion.sections.pagination.total} 个对象；占比由推广服务使用完整集合计算，当前条目不是全部投入分布。</p><button type="button" onClick={drillPromotion}>查看完整推广对象</button></div></div>
         <div className="sp-source-group"><h3>推广日期明细</h3>{focus && <div className="sp-note" role="status"><p>已定位 {focus.start} — {focus.end}。全店整期汇总保持原范围。</p><button type="button" onClick={() => drillPromotionDate(focus.start, focus.end)}>查看这一日期的同店推广对象 →</button></div>}<div className="sp-table-wrap"><table className="sp-table"><thead><tr><th>来源日期</th><th className="sp-number">花费</th><th className="sp-number">广告归因成交</th><th className="sp-number">ROAS</th><th className="sp-number">点击成本</th><th>覆盖</th></tr></thead><tbody>{promotion.sections.trend.items.map(point => <tr id={`panorama-promotion-day-${point.startDate}`} key={point.startDate} data-focused={point.startDate === focus?.start && point.endDate === focus?.end}><td><button type="button" className="sp-link" onClick={() => focusDate(point.startDate, point.endDate)}>{point.startDate}{point.endDate !== point.startDate ? ` — ${point.endDate}` : ""}</button></td><td className="sp-number"><Value metric={point.metrics.spend}/></td><td className="sp-number"><Value metric={point.metrics.attributedPayment}/></td><td className="sp-number"><Value metric={point.metrics.roas}/></td><td className="sp-number"><Value metric={point.metrics.cpc}/></td><td>{promotion.sections.coverage[point.coverageRef]?.complete ? "完整" : "覆盖不足"}</td></tr>)}</tbody></table></div></div>
         {promotion.sections.matchedRange && <div className="sp-note"><strong>独立辅助匹配范围：{promotion.sections.matchedRange.scopeLabel}</strong><p>花费 <Value metric={promotion.sections.matchedRange.metrics.spend}/> · 平台成交 <Value metric={promotion.sections.matchedRange.metrics.payment}/> · 辅助费率 <Value metric={promotion.sections.matchedRange.metrics.spendRate}/></p><p className="sp-caption">仅属于已匹配店日子集，不能替换上方整期推广费率。</p></div>}
@@ -536,7 +536,9 @@ function PanoramaSections({ data, props, onRetry, onChapter, onSavePosition }: {
 }
 
 function SelectedPanorama({ props, refreshNonce, onChapter, onMeta }: { props: NetshopColumnProps; refreshNonce: number; onChapter: (id: PanoramaSectionKey) => void; onMeta?: (data: StorePanoramaResponse | null) => void }) {
+  const integrated = useNetshopIntegratedLayout();
   const query = panoramaQuery(props)!;
+  if (integrated) query.set("purePlatform", "1");
   const serialized = query.toString(), principal = panoramaPrincipalKey(props);
   const family = `${panoramaTokenFamily(query, principal)}:${refreshNonce}`;
   const token = useRef<{ family: string; snapshotToken: string; sectionToken: string } | null>(null);
@@ -549,8 +551,15 @@ function SelectedPanorama({ props, refreshNonce, onChapter, onMeta }: { props: N
       return data;
     } catch (error) { if (!signal.aborted) token.current = null; throw error; }
   }, [family, serialized]);
-  const read = useScopedRead<StorePanoramaResponse>(`${principal}:${serialized}:${refreshNonce}`, load);
-  const integrated = useNetshopIntegratedLayout();
+  const read = useScopedRead<StorePanoramaResponse>(
+    `${principal}:${serialized}:${refreshNonce}`,
+    load,
+    undefined,
+    {
+      retainKey: `${principal}:${panoramaShop(props.context)?.key ?? ""}`,
+      cache: { principalKey: principal, namespace: "netshop-panorama", scopeKey: serialized },
+    },
+  );
   useEffect(() => {
     onMeta?.(read.data ?? null);
   }, [read.data, onMeta]);
@@ -625,22 +634,30 @@ export default function StorePanoramaView(props: NetshopColumnProps) {
     catch (error) { if (!signal.aborted && error instanceof InsightReadError && ["unauthenticated", "access_denied", "insights_revision_changed"].includes(error.code)) setBlocked({ scope: directoryScope, code: error.code }); throw error; }
   }, [directoryQuery, directoryScope]);
   const directory = useScopedRead<InsightsContext | null>(`${directoryScope}:${directoryEnabled}`, loadDirectory);
+  const preloadedShops = useMemo(() => {
+    if (!directoryEnabled || !props.authorizedShops?.length) return [];
+    const filterPlat = props.context.platforms.length === 1 ? props.context.platforms[0] : null;
+    return filterPlat
+      ? props.authorizedShops.filter((k) => k.startsWith(`${filterPlat}\u001f`))
+      : [...props.authorizedShops];
+  }, [directoryEnabled, props.authorizedShops, props.context.platforms]);
   const shops = useMemo(
-    () => [...new Set([...(directory.data?.effectiveScope.shopKeys ?? []), ...props.context.outlets])],
-    [directory.data?.effectiveScope.shopKeys, props.context.outlets],
+    () => [...new Set([...preloadedShops, ...(directory.data?.effectiveScope.shopKeys ?? []), ...props.context.outlets])],
+    [directory.data?.effectiveScope.shopKeys, preloadedShops, props.context.outlets],
   );
   const onContextChange = props.onContextChange;
-  // 默认进入网店分析或切换平台后，自动选择第一家授权店铺展示，避免落入空选提示页。
+  // 默认进入网店分析或切换平台后，利用预取店铺列表或目录自动选择第一家授权店铺展示，消除串行等待瀑布。
   useEffect(() => {
     if (shop || userClearedShopRef.current || blocked?.scope === directoryScope) return;
     if (props.context.outlets.length > 0) return;
-    if (directory.status !== "ready" || shops.length === 0) return;
+    if (shops.length === 0) return;
+    if (preloadedShops.length === 0 && directory.status !== "ready") return;
     try {
       onContextChange(panoramaShopChange(shops[0]!));
     } catch {
       /* Ignore malformed shop keys and keep fallback prompt. */
     }
-  }, [shop, blocked?.scope, directoryScope, props.context.outlets.length, directory.status, shops, onContextChange]);
+  }, [shop, blocked?.scope, directoryScope, props.context.outlets.length, preloadedShops.length, directory.status, shops, onContextChange]);
   const activeChapter = panoramaChapter(props.context.section);
   const onChapter = (id: PanoramaSectionKey) => {
     props.onContextChange({ section: id });

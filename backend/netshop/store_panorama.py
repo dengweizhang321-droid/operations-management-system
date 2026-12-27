@@ -19,6 +19,7 @@ from .errors import NetshopApiError
 from .insights_common import actor_fence, context_versions, read_context, validate_context
 from .models import NetshopImportBatch, NetshopRow
 from .query import _canonical_token, positive, revision_value
+from .read_cache import cached_netshop_read, can_use_cache
 from . import product_insights, promotion_insights
 from .product_scope_series import read_product_scope_series
 from .panorama_workflow_client import read_panorama_workflow, verify_panorama_workflow
@@ -33,7 +34,7 @@ SECTION_KEYS = (
     "performance", "traffic", "products", "promotion", "margin", "customers", "targets", "dataQuality",
 )
 SHARED_PARAMS = {"platform", "outlet", "dimension", "startDate", "endDate", "periodKind", "snapshotToken"}
-TABLE_PARAMS = {"q", "page", "pageSize", "section", "sectionToken", "grain"}
+TABLE_PARAMS = {"q", "page", "pageSize", "section", "sectionToken", "grain", "purePlatform"}
 SECTION_SOURCES = {
     "performance": ["products", "productSeries", "sales", "promotion"], "traffic": ["products", "productSeries"], "products": ["products"],
     "promotion": ["promotion"], "margin": ["sales"], "customers": ["products"], "targets": ["finance", "workflow"],
@@ -75,6 +76,8 @@ def _validate(params: QueryDict):
     grain = params.get("grain", "day")
     if grain not in {"day", "week", "month"}:
         raise NetshopApiError("店铺全景趋势粒度无效")
+    if params.get("purePlatform", "0") not in {"0", "1"}:
+        raise NetshopApiError("店铺全景纯平台模式参数无效")
     for key in ("page", "pageSize"):
         if key in params and not re.fullmatch(r"[1-9]\d*", params[key]):
             raise NetshopApiError("店铺全景分页须无前导零的正整数")
@@ -371,6 +374,57 @@ def _sections(sources, context):
     return result
 
 
+# 京东商智流量来源二级渠道编码标准映射（当导出源仅写入数值 channelId 时还原中文业务渠道名）
+JD_TRAFFIC_CHANNEL_CODE_LABELS = {
+    "1001": "自主访问",
+    "1002": "我的京东",
+    "1003": "购物车",
+    "1004": "收藏与关注",
+    "2001": "京东搜索",
+    "2002": "类目导航",
+    "2003": "京东首页及频道",
+    "2004": "店铺首页及活动页",
+    "2005": "站内商品推荐",
+    "2006": "京东秒杀及促销活动",
+    "2007": "京东直播与短视频",
+    "2008": "京东主站自然搜索",
+    "2009": "企业购及行业频道",
+    "2010": "PLUS及会员专区",
+    "2999": "站内其他免费流量",
+    "3001": "京东快车（搜索付费）",
+    "3002": "京挑客（联盟推广）",
+    "3003": "京东展位（推荐付费）",
+    "3004": "购物触点（推荐广告）",
+    "3005": "全站营销（智能投放）",
+    "3006": "品牌聚效与海投",
+    "3999": "其他付费推广流量",
+    "4001": "站外社媒及合作引流",
+    "4999": "站外其他流量",
+}
+
+
+def _normalize_jd_traffic_channel(pcode: str | None, pname: str | None, raw: object = None) -> str:
+    name_str = (pname or "").strip()
+    code_str = (pcode or "").strip()
+    if isinstance(raw, dict):
+        for key in ("流量来源名称", "渠道名称", "二级流量来源", "channelName", "flowSourceName", "sourceName"):
+            candidate = str(raw.get(key) or "").strip()
+            if candidate and not candidate.isdigit():
+                return candidate
+    if name_str and not name_str.isdigit():
+        return name_str
+    token = code_str or name_str
+    if not token:
+        return ""
+    if token in JD_TRAFFIC_CHANNEL_CODE_LABELS:
+        return JD_TRAFFIC_CHANNEL_CODE_LABELS[token]
+    if token.isdigit():
+        prefix = token[0]
+        group = "自主访问渠道" if prefix == "1" else "站内免费渠道" if prefix == "2" else "京准通付费渠道" if prefix == "3" else "站外引流渠道" if prefix == "4" else "商智渠道"
+        return f"{group}（#{token}）"
+    return token
+
+
 def _num_val(value):
     if value is None or isinstance(value, bool):
         return None
@@ -542,14 +596,14 @@ def _read_shop_insights(platform: str, shop_name: str, periods: dict[str, dict[s
             business_date__lte=end_date,
         )
         .filter(Exists(completed))
-        .values_list("business_date", "product_code", "product_name", "metrics_json")
+        .values_list("business_date", "product_code", "product_name", "metrics_json", "raw_json")
     )
     traffic_dates = set()
     traffic_agg: dict[str, dict[str, object]] = {}
-    for bdate, pcode, pname, metrics in traffic_qs:
+    for bdate, pcode, pname, metrics, raw_obj in traffic_qs:
         if bdate:
             traffic_dates.add(bdate)
-        channel = (pcode or pname or "").strip()
+        channel = _normalize_jd_traffic_channel(pcode, pname, raw_obj)
         if not channel:
             continue
         m = metrics if isinstance(metrics, dict) else {}
@@ -636,7 +690,7 @@ def _read_shop_insights(platform: str, shop_name: str, periods: dict[str, dict[s
         if bdate:
             words_dates.add(bdate)
         keyword = (pname or pcode or "").strip()
-        if not keyword:
+        if not keyword or keyword in {"-100", "--", "null", "None"}:
             continue
         scene = (scene_raw or "").strip()
         if scene:
@@ -874,22 +928,35 @@ def _execute_parallel_map(tasks: list[tuple[str, object]], deadline: float, *, m
     return results
 
 
-def read_store_panorama(principal, params: QueryDict):
+def _read_store_panorama_uncached(principal, params: QueryDict, *, pure_platform: bool = False):
     deadline = time.monotonic() + READER_SECONDS
     with connection.execute_wrapper(_sql_fence(deadline)):
         actor = actor_fence(principal)
         _budget(deadline)
         spec, table, expected_token = _validate(params)
         context = read_context(principal, spec, deadline=deadline)
+        pure_skipped = {
+            "state": "unavailable",
+            "data": None,
+            "reasonCode": "not_applicable",
+            "message": "纯平台模式不读取ERP销售、月度财报或跨域工作流",
+        }
         source_tasks = [
             ("products", lambda: _read_source(lambda: _read_products(principal, _products_query(params, table), deadline), deadline)),
             ("productSeries", lambda: _read_source(lambda: _read_series(principal, params, table["grain"], deadline), deadline)),
             ("promotion", lambda: _read_source(lambda: _read_promotion(principal, _promotion_query(params, spec["platforms"][0], table["grain"]), deadline), deadline)),
-            ("sales", lambda: _sales_source(principal, context, deadline, table["grain"])),
-            ("finance", lambda: _finance_source(principal, context, deadline)),
-            ("workflow", lambda: _read_source(lambda: read_panorama_workflow(principal, _workflow_scope(context), deadline=deadline), deadline)),
         ]
-        sources = _execute_parallel_map(source_tasks, deadline, max_workers=4)
+        if not pure_platform:
+            source_tasks.extend([
+                ("sales", lambda: _sales_source(principal, context, deadline, table["grain"])),
+                ("finance", lambda: _finance_source(principal, context, deadline)),
+                ("workflow", lambda: _read_source(lambda: read_panorama_workflow(principal, _workflow_scope(context), deadline=deadline), deadline)),
+            ])
+        sources = _execute_parallel_map(source_tasks, deadline, max_workers=3 if pure_platform else 4)
+        if pure_platform:
+            sources["sales"] = dict(pure_skipped)
+            sources["finance"] = dict(pure_skipped)
+            sources["workflow"] = dict(pure_skipped)
         if actor_fence(principal) != actor:
             raise NetshopApiError("全景取数期间账号权限版本变化", code="access_denied", status=403)
         _budget(deadline)
@@ -956,3 +1023,36 @@ def read_store_panorama(principal, params: QueryDict):
             raise NetshopApiError("全景完整信封超过2MiB，请缩小范围", code="quality_incomplete", status=422)
         _budget(deadline)
         return payload
+
+
+def read_store_panorama(principal, params: QueryDict):
+    spec, table, expected_token = _validate(params)
+    pure_platform = params.get("purePlatform") == "1"
+    if not pure_platform or not can_use_cache(principal):
+        return _read_store_panorama_uncached(principal, params, pure_platform=pure_platform)
+    rev = revision_value()
+    actor = actor_fence(principal)
+    cache_params = params.copy()
+    cache_params.pop("snapshotToken", None)
+    cache_params.pop("sectionToken", None)
+    cache_scope = {
+        "spec": {k: v for k, v in spec.items() if k != "token"},
+        "table": table,
+        "purePlatform": True,
+    }
+
+    def _load():
+        return _read_store_panorama_uncached(principal, cache_params, pure_platform=True)
+
+    def _validate_cache():
+        if revision_value() != rev:
+            raise NetshopApiError("全景参与来源版本已变化，请重新读取", code="insights_revision_changed", status=409)
+        if actor_fence(principal) != actor:
+            raise NetshopApiError("全景取数期间账号权限版本变化", code="access_denied", status=403)
+
+    payload = cached_netshop_read("store-panorama-pure", principal, cache_scope, rev, _load, _validate_cache)
+    if spec.get("token") and payload.get("context", {}).get("snapshotToken") != spec["token"]:
+        raise NetshopApiError("共享范围版本已变化", code="insights_revision_changed", status=409)
+    if expected_token and payload.get("sectionToken") != expected_token:
+        raise NetshopApiError("全景sectionToken不属于本次范围或来源版本", code="insights_revision_changed", status=409)
+    return payload

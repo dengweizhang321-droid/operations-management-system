@@ -189,7 +189,9 @@ export function decodePromotionInsightsForQuery(value: unknown, query: URLSearch
   const { p, expected, context, sections: s, covers } = envelope(value, query, owningRevision, false);
   metricMap(s.summary, covers, context, "promotion:summary:current", context.effectiveScope.shopKeys.length*context.periods.current.days); comparisons(s.comparisons); changes(s.changes, covers, context);
   const a = rec(s.attribution);
-  if (a.amountDefinition !== (expected.platform === "京东" ? "jd_total_order_amount" : "tmall_net_amount") || a.orderDefinition !== (expected.platform === "京东" ? "jd_order_lines" : "tmall_net_transactions") || a.roiDisplayLabel !== "ROI" || a.window !== null && !txt(a.window)) fail("推广金额、订单或ROI定义被替换");
+  const validAmounts = expected.platform === "京东" ? ["jd_total_order_amount"] : ["tmall_net_amount", "tmall_gross_amount"];
+  const validOrders = expected.platform === "京东" ? ["jd_order_lines"] : ["tmall_net_transactions", "tmall_gross_transactions"];
+  if (!oneOf(a.amountDefinition, validAmounts) || !oneOf(a.orderDefinition, validOrders) || a.roiDisplayLabel !== "ROI" || a.window !== null && !txt(a.window)) fail("推广金额、订单或ROI定义被替换");
   const list = rec(s.listScope);
   if (list.objectKind !== expected.objectKind || list.q !== expected.q || list.objectStartDate !== expected.objectStartDate || list.objectEndDate !== expected.objectEndDate || list.summaryUnaffectedBySearch !== true) fail("对象列表或搜索改变了原范围");
   if (expected.productIdentity === null) { if (list.productFocus !== undefined && list.productFocus !== null) fail("响应带有未请求的精确商品焦点"); }

@@ -21,6 +21,8 @@ export const NETSHOP_STORE_PANORAMA_PATH = "/api/netshop/store-panorama";
 export const NETSHOP_CS_MANAGER_PATH = "/api/netshop/cs-manager";
 export const NETSHOP_HOT_KEYWORDS_PATH = "/api/netshop/hot-keywords";
 export const NETSHOP_KEYWORD_RANKS_PATH = "/api/netshop/keyword-ranks";
+export const NETSHOP_B2B_SUMMARY_PATH = "/api/netshop/b2b-summary";
+export const NETSHOP_FRESHNESS_PATH = "/api/netshop/freshness";
 export const NETSHOP_OVERVIEW_PATH = "/api/netshop/overview";
 export const NETSHOP_PRODUCTS_PATH = "/api/netshop/products";
 export const NETSHOP_PRODUCT_PERFORMANCE_PATH = "/api/netshop/product-performance";
@@ -71,6 +73,8 @@ const STATIC_PATHS = new Set([
   NETSHOP_CS_MANAGER_PATH,
   NETSHOP_HOT_KEYWORDS_PATH,
   NETSHOP_KEYWORD_RANKS_PATH,
+  NETSHOP_B2B_SUMMARY_PATH,
+  NETSHOP_FRESHNESS_PATH,
   NETSHOP_PRODUCTS_PATH,
   NETSHOP_PRODUCT_PERFORMANCE_PATH,
   NETSHOP_PROMOTION_PERFORMANCE_PATH,

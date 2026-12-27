@@ -9,6 +9,7 @@ from __future__ import annotations
 from datetime import date, timedelta
 from calendar import monthrange
 from math import isfinite
+from pathlib import Path
 import uuid
 import time
 import json
@@ -31,7 +32,31 @@ MAX_SAFE = 9_007_199_254_740_991
 KEYS = ("payment", "visitors", "customers", "spend", "promotionPayment", "spendRate", "conversion", "roas", "averageOrder", "uvValue", "paidVisitors", "freeVisitors", "b2bRate")
 PRODUCT = {"payment": ("transaction_amount_cents", ("transactionAmountCents", "成交金额")), "visitors": ("visitors", ("visitors", "商品访客数")), "customers": ("transaction_customers", ("transactionCustomers", "成交客户数"))}
 PROMOTION = {"spend": ("spend_cents", ("spendCents", "花费")), "promotionPayment": ("net_transaction_amount_cents", ("netTransactionAmountCents", "总订单金额"))}
+TMALL_PROMOTION_EXTENDED = {
+    **PROMOTION,
+    "grossPromotionPayment": ("gross_transaction_amount_cents", ("grossTransactionAmountCents", "总成交金额")),
+}
 SOURCES = {"京东": ("jd_sku_daily", "sku_daily", "jd_promotion", "ad"), "天猫": ("tmall_product_daily", "spu_daily", "tmall_promotion", "promotion_daily")}
+
+
+def _load_jd_not_applicable_shops() -> set[str]:
+    registry_path = Path(__file__).resolve().parents[2] / "config" / "jd-store-accounts.json"
+    result: set[str] = set()
+    try:
+        raw = json.loads(registry_path.read_text(encoding="utf-8"))
+        for item in raw.get("stores", []) if isinstance(raw, dict) else []:
+            if (
+                isinstance(item, dict)
+                and item.get("platform") == "京东"
+                and item.get("enabled", True) is not False
+                and str(item.get("promotionStatus") or "").strip() == "not_applicable"
+                and isinstance(item.get("shopName"), str)
+                and item["shopName"].strip()
+            ):
+                result.add(item["shopName"].strip())
+    except (OSError, ValueError):
+        pass
+    return result
 # JD Business Intelligence offline SKU/SPU daily workbooks leave additive
 # count/amount cells blank (<c/> -> raw_json[header] is JSON null, omitted from
 # metrics_json, typed integer column projected as 0) when a product has 0 events
@@ -389,11 +414,36 @@ def _read_once(principal, spec, revision, deadline):
         for offset in range(0, len(wd), step):
             check_budget()
             chunk = window(wd[offset], wd[min(offset + step - 1, len(wd) - 1)])
-            raw_promotion.update(aggregate(scoped_rows(promo_base, chunk), PROMOTION))
+            raw_promotion.update(
+                aggregate(
+                    scoped_rows(promo_base, chunk),
+                    TMALL_PROMOTION_EXTENDED if platform == "天猫" else PROMOTION,
+                )
+            )
     date_filter = Q(business_date__gte=before_start, business_date__lt=p["current"]["endExclusive"])
     for w in ranges[1:]: date_filter |= Q(business_date__gte=w["startDate"], business_date__lt=w["endExclusive"])
-    promoted = {(r["shop_name"], r["business_date"]): r for r in NetshopPromotionShopDaily.objects.filter(date_filter, platform=platform, shop_name__in=selected_names, source=promo_source).values("shop_name", "business_date", "spend_cents", "net_transaction_amount_cents", "source_row_count")}
+    promoted = {(r["shop_name"], r["business_date"]): r for r in NetshopPromotionShopDaily.objects.filter(date_filter, platform=platform, shop_name__in=selected_names, source=promo_source).values("shop_name", "business_date", "spend_cents", "net_transaction_amount_cents", "gross_transaction_amount_cents", "source_row_count")}
     states = {(r["shop_name"], r["business_date"]): r for r in NetshopPromotionAggregateState.objects.filter(date_filter, platform=platform, shop_name__in=selected_names, source=promo_source).values("shop_name", "business_date", "ready", "raw_row_count")}
+    not_applicable_shops = _load_jd_not_applicable_shops() if platform == "京东" else set()
+    use_tmall_gross_amount = (
+        platform == "天猫"
+        and bool(raw_promotion)
+        and sum(int(r.get("promotionPayment_present") or 0) for r in raw_promotion.values()) == 0
+        and all(int(r.get("grossPromotionPayment_present") or 0) == int(r["row_count"]) for r in raw_promotion.values())
+    )
+    promotion_attribution = (
+        "jd_total_order_amount"
+        if platform == "京东"
+        else ("tmall_gross_amount" if use_tmall_gross_amount else "tmall_net_amount")
+    )
+
+    def _verified_jd_non_ad_pair(name, day, names):
+        if platform != "京东" or len(names) <= 1 or name not in not_applicable_shops:
+            return False
+        if all(n in not_applicable_shops for n in names) or (name, day) in raw_promotion:
+            return False
+        prod_row = product.get((name, day))
+        return prod_row is not None and prod_row["payment_present"] == prod_row["row_count"]
 
     def value_for(key, names, dates):
         source = product_source if key in PRODUCT else promo_source
@@ -401,23 +451,34 @@ def _read_once(principal, spec, revision, deadline):
         expected = len(names) * len(dates)
         if not expected:
             return metric(key, reason="no_records", sources=[source])
+        all_not_applicable = (
+            key in PROMOTION
+            and platform == "京东"
+            and bool(names)
+            and all(n in not_applicable_shops for n in names)
+        )
         valid_values, missing_reason = [], "no_records"
         for name in names:
             for day in dates:
                 row = mapping.get((name, day))
-                if row is None: continue
-                if row[key + "_present"] != row["row_count"]:
+                if row is None:
+                    if key in PROMOTION and _verified_jd_non_ad_pair(name, day, names):
+                        valid_values.append(0)
+                    continue
+                row_key = "grossPromotionPayment" if (key == "promotionPayment" and use_tmall_gross_amount) else key
+                if row[row_key + "_present"] != row["row_count"]:
                     missing_reason = "missing_field"; continue
                 if key in PROMOTION:
                     if manifest is None or not manifest.ready:
                         missing_reason = "promotion_not_ready"; continue
                     a, state = promoted.get((name, day)), states.get((name, day))
-                    column = PROMOTION[key][0]
-                    if not a or not state or not state["ready"] or a["source_row_count"] != row["row_count"] or state["raw_row_count"] != row["row_count"] or a[column] != row[key]:
+                    column = "gross_transaction_amount_cents" if (key == "promotionPayment" and use_tmall_gross_amount) else PROMOTION[key][0]
+                    if not a or not state or not state["ready"] or a["source_row_count"] != row["row_count"] or state["raw_row_count"] != row["row_count"] or a[column] != row[row_key]:
                         missing_reason = "promotion_mismatch"; continue
-                valid_values.append(row[key])
+                valid_values.append(row[row_key])
         if not valid_values:
-            return metric(key, reason=missing_reason, sources=[source], coverage={"coveredShopDatePairs": 0, "expectedShopDatePairs": expected})
+            resolved_missing = "not_applicable" if (all_not_applicable and missing_reason == "no_records") else missing_reason
+            return metric(key, reason=resolved_missing, sources=[source], coverage={"coveredShopDatePairs": 0, "expectedShopDatePairs": expected})
         complete = len(valid_values) == expected
         return metric(key, sum(valid_values), "available" if complete else "partial", None if complete else "missing_field" if missing_reason == "missing_field" else "incomplete_coverage", [source], coverage={"coveredShopDatePairs": len(valid_values), "expectedShopDatePairs": expected})
 
@@ -517,8 +578,19 @@ def _read_once(principal, spec, revision, deadline):
         m = value_for("payment", selected_names, dates)
         moving.append({"date": d, "paymentCents": round(m["value"] / 7) if m["status"] == "available" else None})
 
-    def coverage(mapping):
-        missing = [{"shopKey": platform+"\x1f"+name, "dates": [d for d in current_dates if (name, d) not in mapping]} for name in selected_names]
+    def coverage(mapping, *, is_promo=False):
+        missing = [
+            {
+                "shopKey": platform+"\x1f"+name,
+                "dates": [
+                    d
+                    for d in current_dates
+                    if (name, d) not in mapping
+                    and not (is_promo and _verified_jd_non_ad_pair(name, d, selected_names))
+                ],
+            }
+            for name in selected_names
+        ]
         expected = len(selected_names)*len(current_dates)
         covered = expected - sum(len(s["dates"]) for s in missing)
         return {"expectedShopDatePairs": expected, "coveredShopDatePairs": covered, "complete": expected > 0 and covered == expected, "missingByShop": [s for s in missing if s["dates"]], "truncated": False}
@@ -544,8 +616,9 @@ def _read_once(principal, spec, revision, deadline):
         freshness.append({"sourceId": source, "dataThrough": data_through})
     check_budget()
     return {"schemaVersion": "netshop-store-overview-v1", "requestId": str(uuid.uuid4()), "scopeKey": scope_key, "overviewToken": token, "sourceRevisions": source_revisions,
+            "promotionAttribution": promotion_attribution,
             "filters": {"platform": platform, "shopKeys": [platform+"\x1f"+n for n in selected_names], "periodKind": spec["kind"], "trendGrain": spec["trend"], "detailGrain": spec["detail"]},
-            "periods": p, "freshness": freshness, "coverageBySource": {product_source: coverage(product), promo_source: coverage(raw_promotion)},
+            "periods": p, "freshness": freshness, "coverageBySource": {product_source: coverage(product), promo_source: coverage(raw_promotion, is_promo=True)},
             "summary": summary, "comparisons": comps, "daily": daily, "trend": trend, "details": details,
             "detailPagination": {"page": spec["detailPage"], "pageSize": 5, "total": len(detail_groups), "hasMore": detail_offset+5 < len(detail_groups)},
             "shopOptions": options, "shops": shops, "shopPagination": {"page": spec["shopPage"], "pageSize": shop_size, "total": len(selected_names), "hasMore": shop_offset+shop_size < len(selected_names)},

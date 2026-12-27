@@ -548,19 +548,39 @@ def _structure(base, spec, context, summary, baseline_errors, deadline, *, obser
     qualification = {"current": number, "paired": 0, "missingPrevious": 0, "missingYearAgo": 0, "incomplete": 0}
     classification = {}
     if "previous" not in baseline_errors:
-        # 将原本 5 次独立扫描 paired 子查询（count + 3 个状态过滤 count + aggregate）
-        # 合并为单条条件聚合 SQL，数学口径完全等价，大幅减少 PostgreSQL 重复扫描。
-        paired_summary = paired.aggregate(
-            pairedCount=Count("pk"),
-            continuous=Count("pk", filter=Q(current_payment__gt=0, previous_payment__gt=0)),
-            newlyTraded=Count("pk", filter=Q(current_payment__gt=0, previous_payment=0)),
-            noLongerTraded=Count("pk", filter=Q(current_payment=0, previous_payment__gt=0)),
-            pairedCurrentPayment=Sum("current_payment"),
-            pairedPreviousPayment=Sum("previous_payment"),
-            growthPayment=Sum("delta", filter=Q(delta__gt=0)),
-            declinePayment=Sum("delta", filter=Q(delta__lt=0)),
-            netChange=Sum("delta"),
+        # 直接在已按商品身份分组的 paired 子查询外层做单条 SQL 聚合，避免 ORM aggregate(Count("pk"))
+        # 将 netshop_rows.id 注入内层 GROUP BY 导致配对集恒为 0。
+        from django.core.exceptions import EmptyResultSet
+        try:
+            paired_sql, paired_params = paired.query.sql_with_params()
+            paired_stmt = (
+                "SELECT COUNT(*), "
+                "COUNT(*) FILTER (WHERE current_payment > 0 AND previous_payment > 0), "
+                "COUNT(*) FILTER (WHERE current_payment > 0 AND previous_payment = 0), "
+                "COUNT(*) FILTER (WHERE current_payment = 0 AND previous_payment > 0), "
+                "SUM(current_payment), SUM(previous_payment), "
+                "SUM(delta) FILTER (WHERE delta > 0), "
+                "SUM(delta) FILTER (WHERE delta < 0), "
+                "SUM(delta) "
+                f"FROM ({paired_sql}) AS paired_set"
+            )
+            with connection.cursor() as cursor:
+                cursor.execute(paired_stmt, paired_params)
+                paired_row = cursor.fetchone()
+        except EmptyResultSet:
+            paired_row = None
+        paired_keys = (
+            "pairedCount",
+            "continuous",
+            "newlyTraded",
+            "noLongerTraded",
+            "pairedCurrentPayment",
+            "pairedPreviousPayment",
+            "growthPayment",
+            "declinePayment",
+            "netChange",
         )
+        paired_summary = dict(zip(paired_keys, paired_row)) if paired_row else {k: 0 for k in paired_keys}
         paired_count = int(paired_summary["pairedCount"] or 0)
         qualification["paired"] = paired_count
         prior = _window_rows(base, spec["periods"]["previous"]).filter(platform=OuterRef("platform"), shop_name=OuterRef("shop_name"), **{spec["dimension"] + "_id": OuterRef(spec["dimension"] + "_id")})

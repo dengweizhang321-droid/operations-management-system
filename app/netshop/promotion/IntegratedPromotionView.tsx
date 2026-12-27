@@ -207,8 +207,18 @@ export function IntegratedPromotionView({
 
   const today = shanghaiIsoToday();
   const isWithinT15 = endDate >= addIsoDays(today, -15);
-  const amountLabel = s?.attribution.amountDefinition === "tmall_net_amount" ? "推广净成交（归因）" : "总订单金额（归因）";
-  const orderLabel = s?.attribution.orderDefinition === "tmall_net_transactions" ? "归因净成交笔数" : "归因订单行";
+  const amountLabel =
+    s?.attribution.amountDefinition === "tmall_net_amount"
+      ? "推广净成交（归因）"
+      : s?.attribution.amountDefinition === "tmall_gross_amount"
+        ? "总成交归因（含退前）"
+        : "总订单金额（归因）";
+  const orderLabel =
+    s?.attribution.orderDefinition === "tmall_net_transactions"
+      ? "归因净成交笔数"
+      : s?.attribution.orderDefinition === "tmall_gross_transactions"
+        ? "总成交笔数（含退前）"
+        : "归因订单行";
 
   const spendSpark = useMemo(
     () => (s?.trend.items ?? []).map((pt) => metricNum(pt.metrics.spend)),
@@ -580,7 +590,9 @@ export function IntegratedPromotionView({
                     <li>
                       {s.attribution.amountDefinition === "jd_total_order_amount"
                         ? "京东归因金额为平台总订单金额，非退款后净额。"
-                        : "天猫归因金额为推广来源净成交金额。"}
+                        : s.attribution.amountDefinition === "tmall_gross_amount"
+                          ? "天猫推广报表无净成交字段时，采用阿里妈妈已导入的总成交归因（含退前）计算归因成交与 ROI。"
+                          : "天猫归因金额为推广来源净成交金额。"}
                     </li>
                     <li>ROI = 平台归因成交 ÷ 推广花费（ROAS），目标 ROI 仅为页面参考线，不代表 ERP 保本线。</li>
                     <li>同一批事实的商品、计划、单元、关键词、搜索词 5 视角各自独立，切勿重复相加。</li>

@@ -1,7 +1,8 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import { loadPanoramaContext, loadStorePanorama } from "../panorama/data";
+import { requestJson } from "@/lib/http/api-client";
+import { readViewSnapshot, writeViewSnapshot } from "@/lib/http/view-cache";
 import type { PanoramaB2bSummary } from "../panorama/contract";
 import StatisticalPeriodPicker from "../../statistical-period-picker";
 import { shanghaiIsoToday, type CurrentUser } from "../../module-view-shared";
@@ -80,7 +81,15 @@ export default function B2bAnalysisView({
     currentUser?.role ?? "edge-local",
     currentUser?.scopeRestricted ?? false,
   ]);
-  const readKey = `${principal}|${startDate}|${endDate}|${periodKind}|${refreshNonce}`;
+type B2bSummaryApiResponse = {
+  startDate: string;
+  endDate: string;
+  latestB2bDate: string | null;
+  shops: ShopB2bEntry[];
+};
+
+  const cacheScope = `${startDate}|${endDate}`;
+  const readKey = `${principal}|${cacheScope}|${refreshNonce}`;
 
   useEffect(() => {
     if (!dateOpen) return;
@@ -100,57 +109,21 @@ export default function B2bAnalysisView({
 
   useEffect(() => {
     const controller = new AbortController();
-    setState({ key: readKey, loading: true, error: "", shops: [] });
+    const cached = readViewSnapshot<ShopB2bEntry[]>(principal, "netshop-b2b", cacheScope);
+    if (cached) {
+      setState({ key: readKey, loading: false, error: "", shops: cached.value });
+    } else {
+      setState((prev) => ({ key: readKey, loading: prev.shops.length === 0, error: "", shops: prev.shops }));
+    }
     void (async () => {
       try {
-        const dirQuery = new URLSearchParams({
-          platform: "京东",
-          dimension: "spu",
-          startDate,
-          endDate,
-          periodKind,
+        const params = new URLSearchParams({ startDate, endDate });
+        const res = await requestJson<B2bSummaryApiResponse>(`/api/netshop/b2b-summary?${params.toString()}`, {
+          signal: controller.signal,
         });
-        const ctx = await loadPanoramaContext(dirQuery, controller.signal);
         if (controller.signal.aborted) return;
-        const jdShopKeys = ctx.effectiveScope.shopKeys.filter((k) => k.startsWith("京东\u001f")).slice(0, 12);
-        if (!jdShopKeys.length) {
-          setState({ key: readKey, loading: false, error: "", shops: [] });
-          return;
-        }
-        const results = await Promise.allSettled(
-          jdShopKeys.map(async (shopKey): Promise<ShopB2bEntry> => {
-            const q = new URLSearchParams({
-              platform: "京东",
-              outlet: shopKey,
-              dimension: "spu",
-              startDate,
-              endDate,
-              periodKind,
-              section: "performance",
-              q: "",
-              page: "1",
-              pageSize: "5",
-              grain: "day",
-            });
-            const res = await loadStorePanorama(q, controller.signal);
-            const shopPayment =
-              res.sources.products.state === "ready" &&
-              res.sources.products.data.sections.summary.payment.status === "available"
-                ? res.sources.products.data.sections.summary.payment.value
-                : null;
-            return {
-              shopKey,
-              shopName: shopKey.split("\u001f")[1] ?? shopKey,
-              b2b: res.shopInsights?.b2bSummary ?? null,
-              shopPaymentCents: shopPayment,
-            };
-          }),
-        );
-        if (controller.signal.aborted) return;
-        const entries: ShopB2bEntry[] = results
-          .filter((r): r is PromiseFulfilledResult<ShopB2bEntry> => r.status === "fulfilled")
-          .map((r) => r.value)
-          .sort((a, b) => (b.b2b?.paymentCents ?? -1) - (a.b2b?.paymentCents ?? -1));
+        const entries: ShopB2bEntry[] = Array.isArray(res?.shops) ? res.shops : [];
+        writeViewSnapshot(principal, "netshop-b2b", cacheScope, entries);
         setState({ key: readKey, loading: false, error: "", shops: entries });
       } catch (err) {
         if (!controller.signal.aborted) {
@@ -164,7 +137,7 @@ export default function B2bAnalysisView({
       }
     })();
     return () => controller.abort();
-  }, [readKey, startDate, endDate, periodKind]);
+  }, [cacheScope, principal, readKey, startDate, endDate]);
 
   const shops = useMemo(
     () => (state.key === readKey ? state.shops : []),

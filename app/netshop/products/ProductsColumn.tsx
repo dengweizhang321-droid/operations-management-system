@@ -194,7 +194,13 @@ export function ProductsColumn(props: NetshopColumnProps) {
     exportFnRef.current = fn;
   }, []);
 
-  const availableShops = [...new Set([...(options.principal === principal ? options.shops : []), ...props.context.outlets])];
+  const availableShops = [
+    ...new Set([
+      ...(props.authorizedShops ?? []),
+      ...(options.principal === principal ? options.shops : []),
+      ...props.context.outlets,
+    ]),
+  ];
   const jdShops = availableShops.filter((k) => k.startsWith("京东\u001f"));
   const availableCategories = options.principal === principal ? options.categories : [];
 

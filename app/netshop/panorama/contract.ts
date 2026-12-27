@@ -179,7 +179,7 @@ export class PanoramaResponseError extends Error {
 }
 
 const sharedKeys = new Set(["platform", "outlet", "dimension", "startDate", "endDate", "periodKind", "snapshotToken"]);
-const ownKeys = new Set(["q", "page", "pageSize", "section", "sectionToken", "grain"]);
+const ownKeys = new Set(["q", "page", "pageSize", "section", "sectionToken", "grain", "purePlatform"]);
 const reject = (message: string): never => { throw new NetshopQueryError("invalid_store_panorama_contract", message); };
 function record(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) return reject("全景响应对象无效");
@@ -215,6 +215,7 @@ export function validatePanoramaQuery(params: URLSearchParams) {
   const section = params.get("section") ?? "performance";
   const grain = params.get("grain") ?? "day";
   if (!["day", "week", "month"].includes(grain)) return reject("全景趋势粒度无效");
+  if (params.has("purePlatform") && !["0", "1"].includes(params.get("purePlatform")!)) return reject("全景纯平台参数无效");
   if (!panoramaSections.includes(section as PanoramaSectionKey) || params.has("sectionToken") && !token(params.get("sectionToken"))) return reject("全景章节或来源令牌无效");
   return { query, shared, tableScope: { q, page: page(params.get("page"), 1, 10000), pageSize: page(params.get("pageSize"), 5, 100), section: section as PanoramaSectionKey, grain: grain as "day" | "week" | "month" } };
 }

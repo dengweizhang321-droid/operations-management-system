@@ -16,6 +16,7 @@ import re
 from django.db.models import Exists, OuterRef, Sum
 from django.utils import timezone
 
+from .context_queries import discover_insight_shop_names
 from .errors import NetshopApiError
 from .models import NetshopImportBatch, NetshopRow
 
@@ -30,6 +31,35 @@ SKU_KEYWORD_LIMIT = 50
 ROW_HARD_LIMIT = 30000
 TOP_RANK = 20
 DROP_POINTS = 10
+
+
+def validate_shop_keyword_ranks_query(params) -> dict[str, str]:
+    if set(params) - {"mode", "shop", "endDate"} or any(len(params.getlist(key)) != 1 for key in params):
+        raise NetshopApiError("店铺关键词排名请求包含未知或重复参数")
+    if params.get("mode") != "shop":
+        raise NetshopApiError("店铺关键词排名 mode 参数无效")
+    shop = params.get("shop", "").strip()
+    if len(shop) > 100 or any(ord(c) < 32 or ord(c) == 127 for c in shop):
+        raise NetshopApiError("店铺名称无效")
+    end_date = params.get("endDate") or (timezone.localdate() - timedelta(days=1)).isoformat()
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", end_date):
+        raise NetshopApiError("endDate 必须是 YYYY-MM-DD")
+    try:
+        date.fromisoformat(end_date)
+    except ValueError as error:
+        raise NetshopApiError("endDate 不是有效日期") from error
+    return {"shop": shop, "endDate": end_date}
+
+
+def read_shop_keyword_ranks_directory(shop_name: str, end_date: str) -> dict[str, object]:
+    jd_shops = discover_insight_shop_names(PLATFORM, 50)
+    target = shop_name if (shop_name and shop_name in jd_shops) else (shop_name or (jd_shops[0] if jd_shops else ""))
+    ranks = read_shop_keyword_ranks(target, end_date) if target else None
+    return {
+        "shops": [f"{PLATFORM}\x1f{s}" for s in jd_shops],
+        "selectedShop": f"{PLATFORM}\x1f{target}" if target else None,
+        "ranks": ranks,
+    }
 
 
 def validate_sku_keyword_ranks_query(params) -> dict[str, str]:

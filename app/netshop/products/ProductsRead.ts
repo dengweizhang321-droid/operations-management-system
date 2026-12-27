@@ -52,7 +52,10 @@ export function useProductRead<T extends ProductEnvelope>(query: URLSearchParams
     }
     throw new InsightReadError("insights_revision_changed", "来源版本持续变化，请重新读取");
   }, [familyKey, load, serialized]);
-  return useScopedRead<T>(scope, request);
+  return useScopedRead<T>(scope, request, undefined, {
+    retainKey: principal,
+    cache: { principalKey: principal, namespace: "netshop-products", scopeKey: serialized },
+  });
 }
 export const readInsights = (query: URLSearchParams, signal: AbortSignal): Promise<ProductInsightsResponse> => loadProductInsights(query, signal);
 export const readDetail = (query: URLSearchParams, signal: AbortSignal): Promise<ProductDetailResponse> => loadProductDetail(query, signal);

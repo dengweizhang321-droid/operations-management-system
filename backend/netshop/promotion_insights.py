@@ -13,7 +13,7 @@ from calendar import monthrange
 from datetime import date
 
 from django.db import connection
-from django.db.models import Count, Exists, Max, Min, OuterRef, Q, Sum
+from django.db.models import Count, Exists, F, Func, IntegerField, Max, Min, OuterRef, Q, Sum
 from django.http import QueryDict
 
 from .analysis import DIMENSION_FIELDS, _scalar
@@ -130,13 +130,48 @@ def _ratio(key, a, b, ref):
                    numerator=a["value"], denominator=b["value"])
 
 
+class _JsonIntegerMetric(Func):
+    output_field = IntegerField()
+
+    def __init__(self, names):
+        self.names = tuple(names)
+        super().__init__(F("metrics_json"))
+
+    def as_sql(self, compiler, connection, **extra):
+        column, params = compiler.compile(self.source_expressions[0])
+        if connection.vendor == "postgresql":
+            val_expr = "COALESCE(" + ",".join(f"{column} -> %s" for _ in self.names) + ")"
+            txt_expr = "COALESCE(" + ",".join(f"{column} ->> %s" for _ in self.names) + ")"
+            sql = f"CASE WHEN jsonb_typeof({val_expr}) = 'number' THEN ROUND(({txt_expr})::numeric)::bigint ELSE 0 END"
+            bound = [*[v for name in self.names for v in [*params, name]], *[v for name in self.names for v in [*params, name]]]
+            return sql, bound
+        clauses, values = [], []
+        for name in self.names:
+            path = "$." + json.dumps(name, ensure_ascii=False)
+            clauses.append(
+                f"CASE WHEN JSON_TYPE({column}, %s) IN ('integer','real') "
+                f"THEN CAST(ROUND(JSON_EXTRACT({column}, %s)) AS INTEGER) END"
+            )
+            values.extend([*params, path, *params, path])
+        return "COALESCE(" + ",".join(clauses) + ", 0)", values
+
+
 def _empty():
-    return {"row_count": 0, **{c: 0 for c in CONTROL_COLUMNS}, **{k+"_present": 0 for k in METRICS}}
+    return {
+        "row_count": 0,
+        **{c: 0 for c in CONTROL_COLUMNS},
+        **{k+"_present": 0 for k in METRICS},
+        "gross_payment_present": 0,
+        "gross_orders": 0,
+        "gross_orders_present": 0,
+    }
 
 
 def _add(target, row):
     for key in ("row_count", *CONTROL_COLUMNS, *(k+"_present" for k in METRICS)):
         target[key] += row[key]
+    for extra_key in ("gross_payment_present", "gross_orders", "gross_orders_present"):
+        target[extra_key] = int(target.get(extra_key, 0)) + int(row.get(extra_key, 0) or 0)
 
 
 def _source_rows(platform, names, source, dataset):
@@ -174,6 +209,16 @@ def _read_facts(
             annotations = {"row_count": Count("id"), "owned_count": Count("id", filter=Q(owner_ok=True)),
                 "title": Max("product_name"), **{c: Sum(c) for c in CONTROL_COLUMNS},
                 **{k+"_present": Count("id", filter=NumericMetricPresent(v[1])) for k, v in METRICS.items()}}
+            if platform == "天猫":
+                annotations["gross_payment_present"] = Count(
+                    "id",
+                    filter=NumericMetricPresent(("grossTransactionAmountCents", "总成交金额")),
+                )
+                annotations["gross_orders"] = Sum(_JsonIntegerMetric(("grossOrders", "总成交笔数")))
+                annotations["gross_orders_present"] = Count(
+                    "id",
+                    filter=NumericMetricPresent(("grossOrders", "总成交笔数")),
+                )
             for r in object_base.filter(**scoped).values("shop_name", "business_date", id_column).annotate(**annotations).order_by():
                 if len(r[id_column]) > 200 or any(ord(c) < 32 or ord(c) == 127 for c in r[id_column]):
                     raise NetshopApiError("推广商品源身份超过共享有界长度或包含控制字符", code="quality_incomplete", status=422)
@@ -275,8 +320,41 @@ def _read_facts(
         if not o or o.status != "completed" or o.row_count < 1 or o.warning_count < 0 or (o.platform, o.shop_name, o.source, o.dataset) != (platform, item["shop_name"], promo_source, promo_dataset) or not o.date_min or not o.date_max or not o.date_min <= item["business_date"] <= o.date_max:
             failures[(item["shop_name"], item["business_date"])] = "promotion_mismatch"
     product_universe = {key: all(bool(k[2]) for k in raw_by_day.get(key, {})) for key in shop_raw}
+    use_tmall_gross_amount = (
+        platform == "天猫"
+        and bool(shop_raw)
+        and sum(int(cell["attributedPayment_present"]) for cell in shop_raw.values()) == 0
+        and all(int(cell.get("gross_payment_present", 0)) == int(cell["row_count"]) for cell in shop_raw.values())
+    )
+    use_tmall_gross_orders = (
+        platform == "天猫"
+        and bool(shop_raw)
+        and sum(int(cell["orders_present"]) for cell in shop_raw.values()) == 0
+        and all(int(cell.get("gross_orders_present", 0)) == int(cell["row_count"]) for cell in shop_raw.values())
+    )
+    if use_tmall_gross_amount or use_tmall_gross_orders:
+        for collection in (raw.values(), store_raw.values(), shop_raw.values()):
+            for cell in collection:
+                if use_tmall_gross_amount:
+                    cell["net_transaction_amount_cents"] = int(cell.get("gross_transaction_amount_cents") or 0)
+                    cell["attributedPayment_present"] = int(cell.get("gross_payment_present", 0))
+                if use_tmall_gross_orders:
+                    cell["net_orders"] = int(cell.get("gross_orders") or 0)
+                    cell["orders_present"] = int(cell.get("gross_orders_present", 0))
+    amount_definition = (
+        "jd_total_order_amount"
+        if platform == "京东"
+        else ("tmall_gross_amount" if use_tmall_gross_amount else "tmall_net_amount")
+    )
+    order_definition = (
+        "jd_order_lines"
+        if platform == "京东"
+        else ("tmall_gross_transactions" if use_tmall_gross_orders else "tmall_net_transactions")
+    )
     return {"raw": raw, "product": product, "shopRaw": shop_raw, "storeRaw": store_raw, "productUniverse": product_universe, "rawByObject": raw_by_object, "productByObject": product_by_object, "productDaily": product_daily, "failures": failures,
             "ready": ready, "source": promo_source, "productSource": product_source, "idColumn": id_column,
+            "useTmallGrossAmount": use_tmall_gross_amount, "useTmallGrossOrders": use_tmall_gross_orders,
+            "amountDefinition": amount_definition, "orderDefinition": order_definition,
             "rawBase": raw_base, "metadata": {"aggregateReconciled": not failures, "invalidShopDates": [
                 {"shopKey": platform+"\x1f"+n, "date": d, "reasonCode": reason} for (n, d), reason in sorted(failures.items())]}}
 
@@ -317,16 +395,30 @@ class _Reader:
         raw = raw_override if raw_override is not None else facts["shopRaw"] if object_id is None else facts["rawByObject"].get((names[0], object_id), {})
         product = facts["productDaily"] if object_id is None else facts["productByObject"].get((names[0], object_id), {})
         universe = absence_universe if absence_universe is not None else facts["productUniverse"]
-        verified_absence = {key for key, control in facts["shopRaw"].items() if object_view and allow_absence and (object_id is None or bool(object_id)) and universe.get(key) and key not in raw and key not in facts["failures"]
-            and all(control[k+"_present"] == control["row_count"] and abs(control[v[0]]) <= MAX_SAFE for k, v in METRICS.items())}
-        observed = {key for key in set(raw) | verified_absence if key[0] in names and key[1] in dates and key not in facts["failures"]}
-        c = coverage_for(self.platform, names, dates, observed)
-        self.context["coverageBySource"][ref] = c
         all_not_applicable = (
             self.platform == "京东"
             and bool(names)
             and all(n in self.not_applicable_shops for n in names)
         )
+        not_applicable_zero = (
+            {
+                (n, d)
+                for n in names
+                if n in self.not_applicable_shops
+                for d in dates
+                if (n, d) not in raw
+                and (n, d) not in facts["failures"]
+                and (n, d) in product
+                and product[(n, d)]["payment_present"] == product[(n, d)]["row_count"]
+            }
+            if (self.platform == "京东" and not object_view and len(names) > 1 and not all_not_applicable)
+            else set()
+        )
+        verified_absence = {key for key, control in facts["shopRaw"].items() if object_view and allow_absence and (object_id is None or bool(object_id)) and universe.get(key) and key not in raw and key not in facts["failures"]
+            and all(control[k+"_present"] == control["row_count"] and abs(control[v[0]]) <= MAX_SAFE for k, v in METRICS.items())}
+        observed = {key for key in set(raw) | verified_absence | not_applicable_zero if key[0] in names and key[1] in dates and key not in facts["failures"]}
+        c = coverage_for(self.platform, names, dates, observed)
+        self.context["coverageBySource"][ref] = c
         result = {}
         for key in METRICS:
             provided, reason = [], "no_records"
@@ -335,6 +427,9 @@ class _Reader:
                     r = raw.get((n, d))
                     if (n, d) in facts["failures"]: reason = facts["failures"][(n, d)]; continue
                     if not r:
+                        if (n, d) in not_applicable_zero:
+                            provided.append(0)
+                            continue
                         control = facts["shopRaw"].get((n, d))
                         if (n, d) in verified_absence and control:
                             if control[key+"_present"] == control["row_count"]: provided.append(0)
@@ -362,7 +457,8 @@ class _Reader:
                 if key not in observed: continue
                 a, b = raw.get(key), product.get(key)
                 raw_control, product_control = facts["shopRaw"].get(key), facts["productDaily"].get(key)
-                if key in verified_absence and not a and raw_control and raw_control["spend_present"] == raw_control["row_count"]: a = _empty()
+                if key in not_applicable_zero and not a: a = _empty()
+                elif key in verified_absence and not a and raw_control and raw_control["spend_present"] == raw_control["row_count"]: a = _empty()
                 if object_id is not None and not b and product_control and product_control["payment_present"] == product_control["row_count"]:
                     b = {"payment": 0, "row_count": 0, "payment_present": 0}
                 if a is not None and b is not None and a["spend_present"] == a["row_count"] and b["payment_present"] == b["row_count"]:
@@ -644,6 +740,16 @@ def _tmall_keyword_dimensions(reader, names, options, deadline):
                     for k, v in METRICS.items()
                 },
             }
+            if reader.facts.get("useTmallGrossAmount") and source_row["attributedPayment_present"] == 0:
+                has_gross = any(type(source_metrics.get(alias)) in {int, float} for alias in ("grossTransactionAmountCents", "总成交金额"))
+                if has_gross:
+                    source_row["net_transaction_amount_cents"] = int(row.get("gross_transaction_amount_cents") or 0)
+                    source_row["attributedPayment_present"] = 1
+            if reader.facts.get("useTmallGrossOrders") and source_row["orders_present"] == 0:
+                gross_ord = next((source_metrics.get(alias) for alias in ("grossOrders", "总成交笔数") if type(source_metrics.get(alias)) in {int, float}), None)
+                if gross_ord is not None:
+                    source_row["net_orders"] = int(round(gross_ord))
+                    source_row["orders_present"] = 1
             _add(cell, source_row)
             group["relations"].add((row["spu_id"] or None, keyword, plan_id, unit_id, match_type))
 
@@ -850,7 +956,7 @@ def _dimensions(reader, names, options, deadline, principal):
                         {"objectKind": "unit", "id": v[6], "rowKey": _row_key(platform, target_shop, "unit", [v[5], v[6]]) if v[6] else None},
                         {"objectKind": "keyword", "id": v[3], "rowKey": _row_key(platform, target_shop, "keyword", [v[3], v[5], v[6], v[7]]) if v[3] else None},
                         {"objectKind": "search_term", "id": v[4], "rowKey": _row_key(platform, target_shop, "search_term", [v[4], v[5], v[6], v[7]]) if v[4] else None}]}
-                    for v in sorted(group["relations"], key=lambda v: tuple(x or "" for x in v))], "_sourceRows": all_period_rows,
+                    for v in sorted(group["relations"], key=lambda v: tuple(x or "" for x in v))[:100]], "_sourceRows": all_period_rows,
                 "_universe": universe, "_allowAbsence": real_identity})
         sections[kind] = items
     return sections, capability
@@ -934,10 +1040,12 @@ def _read_once(principal, params, detail, deadline):
     products = _page(objects, options)
     dimensions, diagnostic = _dimensions(reader, names, options, deadline, principal)
     active = products if options["objectKind"] == "product" else _page(dimensions[options["objectKind"]], options)
-    attribution = {"amountDefinition": "jd_total_order_amount" if platform == "京东" else "tmall_net_amount",
-        "orderDefinition": "jd_order_lines" if platform == "京东" else "tmall_net_transactions", "window": None,
-        "amountLabel": "京东归因总订单金额" if platform == "京东" else "天猫归因净成交金额",
-        "orderLabel": "京东总订单行" if platform == "京东" else "天猫净成交笔数", "roiDisplayLabel": "ROI",
+    amount_def = facts.get("amountDefinition", "jd_total_order_amount" if platform == "京东" else "tmall_net_amount")
+    order_def = facts.get("orderDefinition", "jd_order_lines" if platform == "京东" else "tmall_net_transactions")
+    attribution = {"amountDefinition": amount_def,
+        "orderDefinition": order_def, "window": None,
+        "amountLabel": "京东归因总订单金额" if platform == "京东" else ("天猫总成交归因（含退前）" if amount_def == "tmall_gross_amount" else "天猫归因净成交金额"),
+        "orderLabel": "京东总订单行" if platform == "京东" else ("天猫总成交笔数（含退前）" if order_def == "tmall_gross_transactions" else "天猫净成交笔数"), "roiDisplayLabel": "ROI",
         "roiMeaning": "platform_attributed_amount_divided_by_spend", "denominatorDataset": "sku_daily" if platform == "京东" else "spu_daily",
         "sourceMatrix": [{"sourceId": facts["source"], "metrics": list(METRICS), "aggregateReconciled": facts["metadata"]["aggregateReconciled"]},
                          {"sourceId": facts["productSource"], "metrics": ["payment"], "purpose": "exact_shop_date_denominator"}],

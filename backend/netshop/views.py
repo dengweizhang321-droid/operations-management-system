@@ -153,15 +153,52 @@ def hot_keywords(request: HttpRequest) -> JsonResponse:
 
 @require_GET
 def sku_keyword_ranks(request: HttpRequest) -> JsonResponse:
-    from .keyword_ranks import read_sku_keyword_ranks, validate_sku_keyword_ranks_query
+    from .keyword_ranks import (
+        read_shop_keyword_ranks_directory,
+        read_sku_keyword_ranks,
+        validate_shop_keyword_ranks_query,
+        validate_sku_keyword_ranks_query,
+    )
     try:
         principal = _principal(request)
         _platforms(principal, ["京东"])
+        if request.GET.get("mode") == "shop":
+            spec = validate_shop_keyword_ranks_query(request.GET)
+            payload, revision = _consistent_read(
+                lambda: read_shop_keyword_ranks_directory(spec["shop"], spec["endDate"])
+            )
+            return _json(payload, revision=revision)
         spec = validate_sku_keyword_ranks_query(request.GET)
         payload, revision = _consistent_read(lambda: {"ranks": read_sku_keyword_ranks(spec["shop"], spec["skuId"], spec["endDate"])})
         return _json(payload, revision=revision)
     except Exception as error:
         return _error(error, "关键词搜索排名读取失败")
+
+
+@require_GET
+def b2b_summary(request: HttpRequest) -> JsonResponse:
+    from .b2b_summary import read_b2b_summary, validate_b2b_summary_query
+    try:
+        principal = _principal(request)
+        _platforms(principal, ["京东"])
+        spec = validate_b2b_summary_query(request.GET)
+        payload, revision = _consistent_read(lambda: read_b2b_summary(principal, spec))
+        return _json(payload, revision=revision)
+    except Exception as error:
+        return _error(error, "企业购汇总读取失败")
+
+
+@require_GET
+def netshop_freshness(request: HttpRequest) -> JsonResponse:
+    from .b2b_summary import read_netshop_freshness
+    try:
+        principal = _principal(request)
+        requested = request.GET.getlist("platform")
+        allowed = _platforms(principal, requested or list(SUPPORTED_PLATFORMS))
+        payload, revision = _consistent_read(lambda: read_netshop_freshness(principal, allowed))
+        return _json(payload, revision=revision)
+    except Exception as error:
+        return _error(error, "网店数据截至日读取失败")
 
 
 @require_GET

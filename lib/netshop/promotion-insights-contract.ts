@@ -96,8 +96,8 @@ export type PromotionInsightsResponse = {
     storeLevel?: PromotionStoreLevel;
     summary: PromotionMetrics; comparisons: PromotionComparisons; changes: PromotionChanges;
     attribution: {
-      amountDefinition: "jd_total_order_amount" | "tmall_net_amount";
-      orderDefinition: "jd_order_lines" | "tmall_net_transactions";
+      amountDefinition: "jd_total_order_amount" | "tmall_net_amount" | "tmall_gross_amount";
+      orderDefinition: "jd_order_lines" | "tmall_net_transactions" | "tmall_gross_transactions";
       window: string | null; roiDisplayLabel: "ROI";
     };
     matchedRange: PromotionMatchedRange | null;

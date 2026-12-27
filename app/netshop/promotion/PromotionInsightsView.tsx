@@ -57,7 +57,7 @@ function ObjectTable({ data, props, onChoose, sort, onSort }: { data: PromotionI
         {s.items.map(item => <tr key={item.rowKey}>
           <td>{item.id !== null && item.drillable ? <button type="button" className="row-action" onClick={() => onChoose(item)}>{item.title || item.id}</button> : <strong>{item.title || "未提供对象名称"}</strong>}<small>{identityLabels[item.identityKind]} · {item.id ?? (item.objectKind === "keyword" || item.objectKind === "search_term" ? "来源未提供原词文本" : "来源未提供 ID")}</small>{item.planId && <small>计划 {item.planId}</small>}{item.unitId && <small>单元 {item.unitId}</small>}{item.matchType && <small>匹配方式 {item.matchType}</small>}</td>
           <td>{item.platform} · {item.shopName}</td><td><MetricCell metric={item.metrics.spend}/><small>对象全集花费占比</small><MetricCell metric={item.spendShare}/></td><td><MetricCell metric={item.metrics.attributedPayment}/></td><td><MetricCell metric={item.metrics.roas}/></td>
-          <td><MetricCell metric={item.metrics.clicks}/><small>{s.attribution.orderDefinition === "jd_order_lines" ? "归因订单行" : "归因净成交笔数"}</small><MetricCell metric={item.metrics.orders}/></td>
+          <td><MetricCell metric={item.metrics.clicks}/><small>{s.attribution.orderDefinition === "jd_order_lines" ? "归因订单行" : s.attribution.orderDefinition === "tmall_gross_transactions" ? "总成交笔数（含退前）" : "归因净成交笔数"}</small><MetricCell metric={item.metrics.orders}/></td>
           <td><MetricCell metric={item.metrics.ctr}/><br/><MetricCell metric={item.metrics.cpc}/></td>
           <td>{props.context.previous ? <><ComparisonCell value={item.comparisons.spend.previous}/><small>环比差额 <MetricCell metric={item.changes.spend.previous}/></small></> : "环比已关闭"}{props.context.yearAgo && <><small>同比 <ComparisonCell value={item.comparisons.spend.yearAgo}/></small><small>同比差额 <MetricCell metric={item.changes.spend.yearAgo}/></small></>}</td>
           <td>{mappingLabels[item.mapping.status]}<small>{coverageForRef(data, item.coverageRef)?.complete ? "完整覆盖" : "覆盖不足"}</small>{item.observation && <details><summary>来源观测</summary>{(["current", "previous", "yearAgo"] as const).map((period, index) => <p key={period}>{["本期", "基期", "去年同期"][index]}：{item.observation![period].observedDates.length} 天有来源记录；{item.observation![period].verifiedAbsentDates.length} 天完整导入来源未报告本对象。</p>)}<p>来源内已核验的缺席，不等于平台真实零花费。</p></details>}</td>
@@ -89,7 +89,7 @@ function ObjectDetail({ selected, data, query, onClose, onChoose, onDrill, onInv
     <div className="promotion-section-header"><div><h2>{objectLabels[selected.objectKind]}详情</h2><p className="promotion-identity">{selected.title} · {selected.id} · {selected.shopKey.replace("\u001f", " · ")}</p></div><button type="button" className="secondary-button" onClick={onClose}>关闭详情</button></div>
     <InsightReadState status={read.status} error={read.error} onRetry={read.refresh}/>
     {detail && <>
-      <div className="promotion-kpis">{(["spend", "attributedPayment", "roas", "orders"] as const).map((key, index) => <MetricCard key={key} label={[detail.item.identityKind === "follow_order_sku" ? "跟单分摊花费" : "推广花费", "平台归因成交", "ROI", data.sections.attribution.orderDefinition === "jd_order_lines" ? "归因订单行" : "归因净成交笔数"][index]} metric={detail.item.metrics[key]}/>)}</div>
+      <div className="promotion-kpis">{(["spend", "attributedPayment", "roas", "orders"] as const).map((key, index) => <MetricCard key={key} label={[detail.item.identityKind === "follow_order_sku" ? "跟单分摊花费" : "推广花费", data.sections.attribution.amountDefinition === "tmall_gross_amount" ? "总成交归因（含退前）" : "平台归因成交", "ROI", data.sections.attribution.orderDefinition === "jd_order_lines" ? "归因订单行" : data.sections.attribution.orderDefinition === "tmall_gross_transactions" ? "总成交笔数（含退前）" : "归因净成交笔数"][index]} metric={detail.item.metrics[key]}/>)}</div>
       <p className="promotion-note">{identityLabels[detail.item.identityKind]}。{mappingLabels[detail.item.mapping.status]}；同批事实的商品、计划、单元与词视角不能重复相加。</p>
       <div className="promotion-fact-list"><div className="promotion-fact-row"><span>推广 SKU</span><strong>{detail.item.mapping.advertisedSkuId ?? "来源未提供"}</strong></div><div className="promotion-fact-row"><span>触发 SKU</span><strong>{detail.item.mapping.triggerSkuId ?? "来源未提供"}</strong></div><div className="promotion-fact-row"><span>跟单 SKU</span><strong>{detail.item.mapping.followSkuId ?? "来源未提供"}</strong></div></div>
       {detail.item.id !== null && detail.item.drillable && detail.item.mapping.status === "matched" && detail.item.mapping.evidence === "exact_source_identity" && detail.item.mapping.linkIdentity
@@ -134,7 +134,10 @@ export default function PromotionInsightsView(props: NetshopColumnProps) {
     validatePromotionQuery(request);
     return readPromotion("/api/netshop/promotion-insights", request, signal, decodePromotionInsightsForQuery);
   }, [encoded, baseScope]);
-  const read = useScopedRead<PromotionInsightsResponse>(requestScope, load);
+  const read = useScopedRead<PromotionInsightsResponse>(requestScope, load, undefined, {
+    retainKey: authority,
+    cache: { principalKey: authority, namespace: "netshop-promotion", scopeKey: encoded },
+  });
   const isBlocked = blocked?.baseScope === baseScope;
   const data = isBlocked ? null : read.data, s = data?.sections;
   useEffect(() => { if (data) binding.current = { baseScope, sectionToken: data.sectionToken, snapshotToken: data.context.snapshotToken }; }, [data, baseScope]);
@@ -157,8 +160,18 @@ export default function PromotionInsightsView(props: NetshopColumnProps) {
     target?.scrollIntoView({ block: "start", behavior: "smooth" });
   }
   function selectTrend(from: string, to: string) { setChosen(null); onContextChange({ promotionPrefs: { schemaVersion: "promotion-ui-v1", sort, objectDateFocus: { startDate: from, endDate: to } }, page: 1 }); scrollChapter(objectKind === "product" ? "products" : objectKind === "plan" || objectKind === "unit" ? "plans" : "terms"); }
-  const amountLabel = s?.attribution.amountDefinition === "tmall_net_amount" ? "推广净成交（归因）" : "总订单金额（归因）";
-  const orderLabel = s?.attribution.orderDefinition === "tmall_net_transactions" ? "归因净成交笔数" : "归因订单行";
+  const amountLabel =
+    s?.attribution.amountDefinition === "tmall_net_amount"
+      ? "推广净成交（归因）"
+      : s?.attribution.amountDefinition === "tmall_gross_amount"
+        ? "总成交归因（含退前）"
+        : "总订单金额（归因）";
+  const orderLabel =
+    s?.attribution.orderDefinition === "tmall_net_transactions"
+      ? "归因净成交笔数"
+      : s?.attribution.orderDefinition === "tmall_gross_transactions"
+        ? "总成交笔数（含退前）"
+        : "归因订单行";
   const today = shanghaiIsoToday();
   const rateCoverage = data && coverageForRef(data, data.sections.summary.spendRate.coverageRef);
   const owningRevision = data?.context.sourceRevisions.find(source => source.kind === "owning_revision")?.revision;
@@ -207,7 +220,7 @@ export default function PromotionInsightsView(props: NetshopColumnProps) {
   ) : null;
   const sourcePanel = data && s ? (
 <PromotionSection id="promotion-sources" title="数据与归因" note="来源、范围、版本、字段存在与映射共同决定可用性。">
-        <div className="promotion-source-grid"><article><h3>金额与订单定义</h3><p>{amountLabel}：{s.attribution.amountDefinition === "jd_total_order_amount" ? "京准通归因总订单金额，不能表达退款后销售净额。" : "天猫推广来源净成交金额，保留原来源退款与归因规则。"}</p><p>{orderLabel}保持来源定义，不替换为客户数。ROI 为归因成交 ÷ 花费、单位倍数，不是利润或广告增量。</p></article><article><h3>归因与可比性</h3><p>归因窗口：{s.attribution.window ?? "来源尚未提供可信窗口"}。归因成交与平台成交的包含关系未核验，不标自然/付费渠道份额，不用相减推算自然成交。</p><p>推广 SKU、触发 SKU、跟单 SKU独立建模。商品映射未关联或多义时停止钻取。</p></article></div>
+        <div className="promotion-source-grid"><article><h3>金额与订单定义</h3><p>{amountLabel}：{s.attribution.amountDefinition === "jd_total_order_amount" ? "京准通归因总订单金额，不能表达退款后销售净额。" : s.attribution.amountDefinition === "tmall_gross_amount" ? "阿里妈妈推广报表未导出净成交时采用总成交归因（含退前），保留平台归因规则。" : "天猫推广来源净成交金额，保留原来源退款与归因规则。"}</p><p>{orderLabel}保持来源定义，不替换为客户数。ROI 为归因成交 ÷ 花费、单位倍数，不是利润或广告增量。</p></article><article><h3>归因与可比性</h3><p>归因窗口：{s.attribution.window ?? "来源尚未提供可信窗口"}。归因成交与平台成交的包含关系未核验，不标自然/付费渠道份额，不用相减推算自然成交。</p><p>推广 SKU、触发 SKU、跟单 SKU独立建模。商品映射未关联或多义时停止钻取。</p></article></div>
         <div className="data-table-wrap"><table className="data-table promotion-capability-table"><thead><tr><th>来源</th><th>字段能力</th><th>范围覆盖</th><th>说明</th></tr></thead><tbody>{s.sourceMatrix.map(source => <tr key={source.sourceId}><td>{source.label}<small>{source.sourceId}</small></td><td>{source.fields.map(field => <p key={field.field}>{field.field}：{field.status === "available" ? "已提供" : `缺口（${field.reasonCode ?? "未核验"}）`}</p>)}</td><td>{coverageForRef(data, source.coverageRef) && <InsightSourceCoverage coverage={coverageForRef(data, source.coverageRef)!} label="当前来源"/>}</td><td>{source.notes.map((note, index) => <p key={index}>{note}</p>)}</td></tr>)}</tbody></table></div>
         <details><summary>完整修订向量、截止日期与限制</summary><ul>{data.context.freshness.map(source => <li key={source.sourceId}>{source.sourceId} · 截止 {source.dataThrough ?? "无可信截止日期"}</li>)}</ul><ul>{data.context.sourceRevisions.map(source => <li key={`${source.kind}:${source.scopeKey}`}>{source.kind} · {source.scopeKey.replace("\u001f", " · ")} · {source.revision}</li>)}</ul><ul>{[...data.context.limitations, ...s.limitations].map((text, index) => <li key={index}>{text}</li>)}</ul></details>
       </PromotionSection>

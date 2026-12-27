@@ -44,6 +44,7 @@ export type ModuleViewKey<M extends ModuleKey = ModuleKey> =
 /** View opened by clicking the module itself in the sidebar, when it differs from the URL default. */
 export function getModuleEntryView(module: ModuleKey): ModuleViewKey | undefined {
   if (module === "ai") return "agents";
+  if (module === "shop") return "outlets";
   return undefined;
 }
 
@@ -112,8 +113,8 @@ export const moduleSubNavCatalog: {
   ],
   dashboard: [],
   shop: [
-    { view: "analysis", label: "店铺分析" },
     { view: "outlets", label: "网店总览" },
+    { view: "analysis", label: "店铺分析" },
     { view: "platforms", label: "平台对比" },
     { view: "products", label: "商品表现" },
     { view: "promotion", label: "推广分析" },

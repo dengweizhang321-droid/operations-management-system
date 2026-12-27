@@ -18,6 +18,7 @@ import { defaultShopLocationContext, type ShopLocationContext, type ShopDrillSco
 
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { requestJson } from "@/lib/http/api-client";
+import { readViewSnapshot, writeViewSnapshot } from "@/lib/http/view-cache";
 import { ApiError } from "@/lib/http/api-error";
 import type { ImportSourceKey, ModuleKey, ModuleViewKey } from "./shell/navigation-catalog";
 import { SearchableMultiSelect, SearchableSelect } from "./ui/searchable-select";
@@ -1731,6 +1732,48 @@ function ClassicShopView({ range, customStartDate, customEndDate, periodKind, on
   </>;
 }
 
+type NetshopFreshnessPayload = {
+  platforms: string[];
+  shopKeys: string[];
+  byPlatform: Record<string, { productThrough: string | null; promotionThrough: string | null; shopCount: number }>;
+  recommendedCutoffDate: string | null;
+};
+
+const ONGOING_PRESET_KINDS = new Set(["month", "last7", "last15", "last30", "today", "yesterday"]);
+
+function resolveNetshopAutoCutoffPeriod(
+  startDate: string,
+  endDate: string,
+  periodKind: string,
+  cutoffDate: string | null,
+  bypass: boolean,
+): { startDate: string; endDate: string; periodKind: string; autoAligned: boolean; canAlign: boolean } {
+  if (!cutoffDate || !ONGOING_PRESET_KINDS.has(periodKind) || endDate <= cutoffDate) {
+    return { startDate, endDate, periodKind, autoAligned: false, canAlign: false };
+  }
+  if (periodKind === "month" && startDate > cutoffDate) {
+    return { startDate, endDate, periodKind, autoAligned: false, canAlign: false };
+  }
+  if (bypass) {
+    return { startDate, endDate, periodKind, autoAligned: false, canAlign: true };
+  }
+  if (periodKind === "last7" || periodKind === "last15" || periodKind === "last30") {
+    const span = periodKind === "last7" ? 7 : periodKind === "last15" ? 15 : 30;
+    return {
+      startDate: addIsoDays(cutoffDate, -(span - 1)),
+      endDate: cutoffDate,
+      periodKind,
+      autoAligned: true,
+      canAlign: true,
+    };
+  }
+  if (periodKind === "today" || periodKind === "yesterday") {
+    return { startDate: cutoffDate, endDate: cutoffDate, periodKind: "custom", autoAligned: true, canAlign: true };
+  }
+  // month (本月): align 12-01..12-27 -> 12-01..12-25 (custom equal-length calendar MoM 11-01..11-25)
+  return { startDate, endDate: cutoffDate, periodKind: "custom", autoAligned: true, canAlign: true };
+}
+
 const { Component: BalancedOverview, controller: balancedOverviewCode } = createReloadableLazy("shop-balanced", () => import("./netshop-overview/balanced-overview"));
 const { Component: B2bAnalysisView, controller: b2bAnalysisCode } = createReloadableLazy("shop-b2b", () => import("./netshop/b2b/B2bAnalysisView"));
 function ShopViewContent(props: ShopViewProps & {
@@ -1752,12 +1795,147 @@ function ShopViewContent(props: ShopViewProps & {
   const [b2bRetry, setB2bRetry] = useState(0);
   const [classicFallback, setClassicFallback] = useState(false);
   const [columnRetry, setColumnRetry] = useState(0);
+  const rawPeriodKind = props.periodKind ?? salesRangeMap[props.range];
+  const rawPeriodSig = `${props.customStartDate}|${props.customEndDate}|${rawPeriodKind}`;
+  const [bypassCutoffSig, setBypassCutoffSig] = useState<string>("");
+
+  const principalKey = useMemo(
+    () => JSON.stringify([props.currentUser?.email ?? "edge-local", props.currentUser?.role ?? "edge-local", props.currentUser?.scopeRestricted ?? false]),
+    [props.currentUser?.email, props.currentUser?.role, props.currentUser?.scopeRestricted],
+  );
+  const freshnessCacheKey = `netshop:freshness:${principalKey}`;
+  const [freshnessState, setFreshnessState] = useState<{ key: string; resolved: boolean; data: NetshopFreshnessPayload | null }>(() => {
+    const cached = readViewSnapshot<NetshopFreshnessPayload>(principalKey, "netshop-freshness", "all");
+    return cached ? { key: freshnessCacheKey, resolved: true, data: cached.value } : { key: "", resolved: false, data: null };
+  });
+  // Avoid firing heavy unaligned/edge-local queries during the ~60ms cold window while /api/auth/me and /api/netshop/freshness settle.
+  const [coldGateReleased, setColdGateReleased] = useState<boolean>(() => Boolean(props.currentUser && readViewSnapshot(principalKey, "netshop-freshness", "all")));
+
+  useEffect(() => {
+    if (b2bActive) {
+      void b2bAnalysisCode.preload();
+    } else if (props.moduleView === "outlets") {
+      if (props.overview.view === "balanced" || !classicFallback) void balancedOverviewCode.preload();
+    } else {
+      preloadNetshopColumn(props.moduleView);
+    }
+  }, [b2bActive, classicFallback, props.moduleView, props.overview.view]);
+
+  useEffect(() => {
+    if (coldGateReleased) return;
+    if (props.currentUser !== null && freshnessState.resolved) {
+      setColdGateReleased(true);
+      return;
+    }
+    const timer = window.setTimeout(() => setColdGateReleased(true), 130);
+    return () => window.clearTimeout(timer);
+  }, [coldGateReleased, freshnessState.resolved, props.currentUser]);
+
+  useEffect(() => {
+    const cached = readViewSnapshot<NetshopFreshnessPayload>(principalKey, "netshop-freshness", "all");
+    if (cached && freshnessState.key !== freshnessCacheKey) {
+      setFreshnessState({ key: freshnessCacheKey, resolved: true, data: cached.value });
+    }
+    const controller = new AbortController();
+    void requestJson<NetshopFreshnessPayload>("/api/netshop/freshness", { signal: controller.signal })
+      .then((payload) => {
+        if (controller.signal.aborted) return;
+        if (payload && typeof payload === "object" && Array.isArray(payload.shopKeys)) {
+          writeViewSnapshot(principalKey, "netshop-freshness", "all", payload);
+          setFreshnessState({ key: freshnessCacheKey, resolved: true, data: payload });
+        } else {
+          setFreshnessState((prev) => ({ ...prev, resolved: true }));
+        }
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) {
+          setFreshnessState((prev) => ({ ...prev, resolved: true }));
+        }
+      });
+    return () => controller.abort();
+  }, [freshnessCacheKey, freshnessState.key, principalKey]);
+
+  const freshness = freshnessState.key === freshnessCacheKey ? freshnessState.data : readViewSnapshot<NetshopFreshnessPayload>(principalKey, "netshop-freshness", "all")?.value ?? null;
+  const activePlatformForCutoff = useMemo(() => {
+    if (b2bActive) return "京东";
+    if (props.moduleView !== "outlets" && props.context?.platforms.length === 1) return props.context.platforms[0];
+    return null;
+  }, [b2bActive, props.context?.platforms, props.moduleView]);
+  const cutoffDate = useMemo(() => {
+    if (!freshness) return null;
+    if (activePlatformForCutoff && freshness.byPlatform?.[activePlatformForCutoff]?.productThrough) {
+      return freshness.byPlatform[activePlatformForCutoff].productThrough;
+    }
+    return freshness.recommendedCutoffDate ?? null;
+  }, [activePlatformForCutoff, freshness]);
+
+  const effectivePeriod = useMemo(
+    () =>
+      resolveNetshopAutoCutoffPeriod(
+        props.customStartDate,
+        props.customEndDate,
+        rawPeriodKind,
+        cutoffDate,
+        bypassCutoffSig === rawPeriodSig,
+      ),
+    [bypassCutoffSig, cutoffDate, props.customEndDate, props.customStartDate, rawPeriodKind, rawPeriodSig],
+  );
+
+  const cutoffNotice = integrated && effectivePeriod.canAlign && cutoffDate ? (
+    <div
+      role="status"
+      aria-label="网店分析数据截至日自动对齐提示"
+      style={{
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "space-between",
+        gap: 12,
+        flexWrap: "wrap",
+        margin: "0 0 10px",
+        padding: "6px 12px",
+        borderRadius: 8,
+        background: effectivePeriod.autoAligned ? "#eef5f0" : "#fdf6ec",
+        border: `1px solid ${effectivePeriod.autoAligned ? "#cfe2d5" : "#f2d8b3"}`,
+        fontSize: 12,
+        color: "#2c3e33",
+      }}
+    >
+      <span>
+        <strong style={{ color: effectivePeriod.autoAligned ? "#2f6b47" : "#9c5e10" }}>
+          {effectivePeriod.autoAligned ? `● 已按平台最新完整数据日对齐至 ${cutoffDate}` : `○ 当前查看未对齐原始区间（含未入库尾日 ${props.customEndDate}）`}
+        </strong>
+        <span style={{ marginLeft: 8, color: "#55685c" }}>
+          {effectivePeriod.autoAligned
+            ? `网店分析内按 ${effectivePeriod.startDate} — ${effectivePeriod.endDate} 核算转化率、ROI 与等长环比/同比（不影响其他模块顶部周期）`
+            : `因 ${cutoffDate} 之后平台 T-1 日报尚未全部入库，整期比率与环比将按缺日置灰`}
+        </span>
+      </span>
+      <button
+        type="button"
+        onClick={() => setBypassCutoffSig(effectivePeriod.autoAligned ? rawPeriodSig : "")}
+        style={{
+          border: "1px solid #bfd3c5",
+          background: "#ffffff",
+          color: "#2f573d",
+          borderRadius: 6,
+          padding: "2px 10px",
+          fontSize: 12,
+          fontWeight: 600,
+          cursor: "pointer",
+        }}
+      >
+        {effectivePeriod.autoAligned ? `查看原始区间（至 ${props.customEndDate.slice(5)}）` : `恢复自动对齐（至 ${cutoffDate.slice(5)}）`}
+      </button>
+    </div>
+  ) : null;
+
   const handleSelectNetshopView = useCallback((view: OutletTab) => {
     setB2bActive(false);
     props.onModuleViewChange(view);
   }, [props]);
   const openShopAnalysisDirect = useCallback((platform: "京东" | "天猫", shopKey: string) => {
     setB2bActive(false);
+    void preloadNetshopColumn("analysis");
     props.onContextChange?.({ platforms: [platform], outlets: [shopKey], dimension: "spu", q: "", page: 1, product: null });
     props.onModuleViewChange("analysis");
   }, [props]);
@@ -1770,20 +1948,24 @@ function ShopViewContent(props: ShopViewProps & {
   }, [props.overview.view, classicFallback]);
   const switcher = !integrated && props.moduleView === "analysis" && netshopColumnModules.analysis && props.onContextChange ? <div className="overview-view-switch" role="group" aria-label="店铺分析视图">{(["panorama", "legacy"] as const).map(mode => <button type="button" key={mode} aria-pressed={(props.context?.analysisMode ?? "panorama") === mode} onClick={() => props.onContextChange!({ analysisMode: mode })}>{mode === "legacy" ? "原ERP分析" : "店铺全景"}</button>)}</div> : null;
   const Column = props.moduleView === "outlets" || props.moduleView === "analysis" && props.context?.analysisMode === "legacy" ? undefined : netshopColumnModules[props.moduleView];
-  useAiPageDetails("shop", netshopColumnPageDetails(props.moduleView, props.context ?? defaultShopLocationContext, props.periodKind ?? salesRangeMap[props.range]), Boolean(Column) && !b2bActive);
+  useAiPageDetails("shop", netshopColumnPageDetails(props.moduleView, props.context ?? defaultShopLocationContext, effectivePeriod.periodKind), Boolean(Column) && !b2bActive);
   const returnNavigation = !b2bActive && (props.moduleView === "products" || props.moduleView === "analysis") && props.context?.returnTo && props.onReturn ? <div className="overview-view-switch"><button type="button" onClick={props.onReturn}>返回原范围</button></div> : null;
+  if (!coldGateReleased && integrated) {
+    return <><NetshopNavigation active={props.moduleView} b2bActive={b2bActive} onChange={handleSelectNetshopView} onPrepareView={prepareNetshopView} onOpenB2b={() => { void b2bAnalysisCode.preload(); setB2bActive(true); }} onOpenCustomerService={() => props.onNavigate("customer_service", undefined, "manager")} /><ModuleLoadingState title="正在准备网店分析">正在同步平台授权范围与最新完整业务截至日…</ModuleLoadingState></>;
+  }
   if (b2bActive) {
-    return <><NetshopNavigation active={props.moduleView} b2bActive onChange={handleSelectNetshopView} onPrepareView={prepareNetshopView} onOpenB2b={() => setB2bActive(true)} onOpenCustomerService={() => props.onNavigate("customer_service", undefined, "manager")} /><ModuleErrorBoundary resetKey={`shop-b2b-${b2bRetry}`} onRetry={() => { resetReloadableLazyScope("shop-b2b"); setB2bRetry(v => v + 1); }} onOpenDashboard={() => setB2bActive(false)} returnLabel="返回网店分析"><Suspense fallback={<ModuleLoadingState title="正在加载企业购分析">正在按需载入京东企业购子集分析…</ModuleLoadingState>}><B2bAnalysisView startDate={props.customStartDate} endDate={props.customEndDate} periodKind={props.periodKind ?? salesRangeMap[props.range]} onApplyPeriod={props.onApplyPeriod} currentUser={props.currentUser} onOpenImport={() => props.onNavigate("import")} onOpenShopAnalysis={openShopAnalysisDirect} /></Suspense></ModuleErrorBoundary></>;
+    return <><NetshopNavigation active={props.moduleView} b2bActive onChange={handleSelectNetshopView} onPrepareView={prepareNetshopView} onOpenB2b={() => setB2bActive(true)} onOpenCustomerService={() => props.onNavigate("customer_service", undefined, "manager")} />{cutoffNotice}<ModuleErrorBoundary resetKey={`shop-b2b-${b2bRetry}`} onRetry={() => { resetReloadableLazyScope("shop-b2b"); setB2bRetry(v => v + 1); }} onOpenDashboard={() => setB2bActive(false)} returnLabel="返回网店分析"><Suspense fallback={<ModuleLoadingState title="正在加载企业购分析">正在按需载入京东企业购子集分析…</ModuleLoadingState>}><B2bAnalysisView startDate={effectivePeriod.startDate} endDate={effectivePeriod.endDate} periodKind={effectivePeriod.periodKind} onApplyPeriod={props.onApplyPeriod} currentUser={props.currentUser} onOpenImport={() => props.onNavigate("import")} onOpenShopAnalysis={openShopAnalysisDirect} /></Suspense></ModuleErrorBoundary></>;
   }
   if (Column && props.onContextChange && props.onDrill && props.onReturn) {
     const columnView = props.moduleView as Exclude<OutletTab, "outlets">;
     const columnLabel = columnView === "analysis" ? "店铺分析" : columnView === "platforms" ? "平台对比" : columnView === "products" ? "商品表现" : "推广分析";
-    return <><NetshopNavigation active={props.moduleView} onChange={handleSelectNetshopView} onPrepareView={prepareNetshopView} onOpenB2b={() => { void b2bAnalysisCode.preload(); setB2bActive(true); }} onOpenCustomerService={() => props.onNavigate("customer_service", undefined, "manager")} />{switcher}{returnNavigation}<ModuleErrorBoundary resetKey={`shop-col-${columnView}-${columnRetry}`} onRetry={() => { resetNetshopColumnScope(columnView); setColumnRetry(v => v + 1); }} onOpenDashboard={() => props.onModuleViewChange("outlets")} returnLabel="返回网店总览"><Suspense fallback={<ModuleLoadingState title={`正在加载${columnLabel}`}>正在按需载入网店分析子模块…</ModuleLoadingState>}><Column startDate={props.customStartDate} endDate={props.customEndDate} periodKind={props.periodKind ?? salesRangeMap[props.range]} context={props.context ?? defaultShopLocationContext} onContextChange={props.onContextChange} onDrill={props.onDrill} onReturn={props.onReturn} currentUser={props.currentUser} onModuleViewChange={handleSelectNetshopView} onApplyPeriod={props.onApplyPeriod} onNavigate={props.onNavigate} supportsPromotionProductDrill={Boolean(netshopColumnModules.promotion) && netshopColumnCapabilities.supportsPromotionProductDrill} /></Suspense></ModuleErrorBoundary></>;
+    return <><NetshopNavigation active={props.moduleView} onChange={handleSelectNetshopView} onPrepareView={prepareNetshopView} onOpenB2b={() => { void b2bAnalysisCode.preload(); setB2bActive(true); }} onOpenCustomerService={() => props.onNavigate("customer_service", undefined, "manager")} />{cutoffNotice}{switcher}{returnNavigation}<ModuleErrorBoundary resetKey={`shop-col-${columnView}-${columnRetry}`} onRetry={() => { resetNetshopColumnScope(columnView); setColumnRetry(v => v + 1); }} onOpenDashboard={() => props.onModuleViewChange("outlets")} returnLabel="返回网店总览"><Suspense fallback={<ModuleLoadingState title={`正在加载${columnLabel}`}>正在按需载入网店分析子模块…</ModuleLoadingState>}><Column startDate={effectivePeriod.startDate} endDate={effectivePeriod.endDate} periodKind={effectivePeriod.periodKind} context={props.context ?? defaultShopLocationContext} authorizedShops={freshness?.shopKeys} onContextChange={props.onContextChange} onDrill={props.onDrill} onReturn={props.onReturn} currentUser={props.currentUser} onModuleViewChange={handleSelectNetshopView} onApplyPeriod={props.onApplyPeriod} onNavigate={props.onNavigate} supportsPromotionProductDrill={Boolean(netshopColumnModules.promotion) && netshopColumnCapabilities.supportsPromotionProductDrill} /></Suspense></ModuleErrorBoundary></>;
   }
   const showPurePlatformOverview = props.moduleView === "outlets" && (!classicFallback || props.overview.view === "balanced");
   return <>{switcher}{showPurePlatformOverview ? <>
     <NetshopNavigation active={props.moduleView} onChange={handleSelectNetshopView} onPrepareView={prepareNetshopView} onOpenB2b={() => { void b2bAnalysisCode.preload(); setB2bActive(true); }} onOpenCustomerService={() => props.onNavigate("customer_service", undefined, "manager")} />
-    <ModuleErrorBoundary resetKey={`balanced-${balancedRetry}`} onRetry={() => { resetReloadableLazyScope("shop-balanced"); setBalancedRetry(v => v + 1); }} onOpenDashboard={() => { setClassicFallback(true); props.onOverviewChange({ ...props.overview, view: "classic" }); }} returnLabel="返回旧视图"><Suspense fallback={<ModuleLoadingState title="正在加载网店总览">正在按需载入纯平台网店总览…</ModuleLoadingState>}><BalancedOverview options={props.overview} onChange={props.onOverviewChange} startDate={props.customStartDate} endDate={props.customEndDate} periodKind={props.periodKind ?? salesRangeMap[props.range]} onApplyPeriod={props.onApplyPeriod} currentUser={props.currentUser} onClassic={() => { setClassicFallback(true); props.onOverviewChange({ ...props.overview, view: "classic" }); }} onOpenShopAnalysis={openShopAnalysisDirect} /></Suspense></ModuleErrorBoundary>
+    {cutoffNotice}
+    <ModuleErrorBoundary resetKey={`balanced-${balancedRetry}`} onRetry={() => { resetReloadableLazyScope("shop-balanced"); setBalancedRetry(v => v + 1); }} onOpenDashboard={() => { setClassicFallback(true); props.onOverviewChange({ ...props.overview, view: "classic" }); }} returnLabel="返回旧视图"><Suspense fallback={<ModuleLoadingState title="正在加载网店总览">正在按需载入纯平台网店总览…</ModuleLoadingState>}><BalancedOverview options={props.overview} onChange={props.onOverviewChange} startDate={effectivePeriod.startDate} endDate={effectivePeriod.endDate} periodKind={effectivePeriod.periodKind} onApplyPeriod={props.onApplyPeriod} currentUser={props.currentUser} onClassic={() => { setClassicFallback(true); props.onOverviewChange({ ...props.overview, view: "classic" }); }} onOpenShopAnalysis={openShopAnalysisDirect} /></Suspense></ModuleErrorBoundary>
   </> : <ClassicShopView {...props} platformSelection={classicPlatforms} onPlatformSelectionChange={setClassicPlatforms} outletSelection={classicOutlets} onOutletSelectionChange={setClassicOutlets} />}</>;
 }
 

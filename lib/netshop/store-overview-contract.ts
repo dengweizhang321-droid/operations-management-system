@@ -31,6 +31,7 @@ export type OverviewCoverage = {
 export type StoreOverviewResponse = {
   schemaVersion: "netshop-store-overview-v1";
   requestId: string; scopeKey: string; overviewToken: string;
+  promotionAttribution?: "jd_total_order_amount" | "tmall_net_amount" | "tmall_gross_amount";
   sourceRevisions: Record<string, string>;
   filters: { platform: "天猫" | "京东"; shopKeys: string[]; periodKind: string; trendGrain: "day" | "week" | "month"; detailGrain: "day" | "seven_days" };
   periods: { timezone: "Asia/Shanghai"; rule: string; ruleVersion: string; current: OverviewWindow; previous: OverviewWindow; yearAgo: OverviewWindow };
@@ -189,6 +190,7 @@ export function decodeStoreOverview(value: unknown): StoreOverviewResponse {
 
 export const overviewReasons: Record<string, string> = {
   no_records: "尚未导入对应商品日或推广日数据", missing_field: "可信口径所需字段缺失或尚未完成映射", incomplete_coverage: "所选店铺日期覆盖不完整",
+  not_applicable: "当前店铺未开通推广（不适用）",
   unverified_source: "暂无可信来源", zero_denominator: "分母为零", negative_baseline: "负基期不提供普通相对增幅", incomplete_baseline: "比较期数据不完整", no_comparable_date: "日期无法一一对齐",
   unsafe_integer: "指标超出无损整数范围", promotion_not_ready: "推广聚合版本未就绪", promotion_mismatch: "推广来源与聚合校验不一致",
 };

@@ -14,7 +14,7 @@ type PromotionMetric = "spend" | "attributedPayment" | "roas" | "impressions" | 
 export type PromotionMetrics = Omit<Record<PromotionMetric, MetricValue>, "cpc"> & { cpc: DerivedMoneyPerCountV1 };
 export type PromotionInsightsDTO = InsightSections<{
   summary: PromotionMetrics; comparisons: Comparisons<PromotionMetric>;
-  attribution: { amountDefinition: "jd_total_order_amount" | "tmall_net_amount"; orderDefinition: "jd_order_lines" | "tmall_net_transactions"; window: string | null };
+  attribution: { amountDefinition: "jd_total_order_amount" | "tmall_net_amount" | "tmall_gross_amount"; orderDefinition: "jd_order_lines" | "tmall_net_transactions" | "tmall_gross_transactions"; window: string | null };
   matchedRange: { scopeLabel: string; metrics: Record<"spend" | "payment" | "spendRate", MetricValue>; coverageRef: string } | null;
   items: Array<{ platform: "京东" | "天猫"; shopKey: string; objectKind: "product" | "plan" | "unit" | "keyword" | "search_term"; id: string | null; rowKey: string; title: string; metrics: PromotionMetrics }>;
   pagination: InsightPagination;

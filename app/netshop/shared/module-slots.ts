@@ -12,6 +12,8 @@ import { createNavigationPreloader } from "../../shell/navigation-preload";
 export type NetshopColumnProps = {
   startDate: string; endDate: string; periodKind: string;
   context: ShopLocationContext; currentUser: CurrentUser | null;
+  /** Pre-fetched authorized active storefront shop keys (avoids extra directory waterfall & single-shop strip collapse). */
+  authorizedShops?: readonly string[];
   onContextChange: (next: Partial<ShopLocationContext>) => void;
   onModuleViewChange: (view: NetshopView) => void;
   onDrill: (view: NetshopView, product: ProductIdentity | null, section?: string, scopePatch?: ShopDrillScope) => void;
