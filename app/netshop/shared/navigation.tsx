@@ -23,6 +23,7 @@ export function NetshopNavigation({
   b2bActive = false,
   onOpenB2b,
   onOpenCustomerService,
+  trailing,
 }: {
   active: NetshopView;
   onChange: (view: NetshopView) => void;
@@ -32,6 +33,8 @@ export function NetshopNavigation({
   onOpenB2b?: () => void;
   /** 打开「客服分析 › 客服管家」；未提供时按钮保持灰色。 */
   onOpenCustomerService?: () => void;
+  /** 极简行内状态胶囊（复用现有子导航栏最右侧空白，不新增横幅行、不改变现有模板布局） */
+  trailing?: React.ReactNode;
 }) {
   return <div className="subnav outlet-subnav" role="tablist" aria-label="网店分析子版块">
     {netshopViews.map((view, i) => <button
@@ -57,5 +60,6 @@ export function NetshopNavigation({
     {onOpenCustomerService
       ? <button type="button" title="打开客服分析 › 客服管家" onClick={onOpenCustomerService}>客服分析</button>
       : <button type="button" disabled title="待接入客服报表">客服分析</button>}
+    {trailing}
   </div>;
 }
