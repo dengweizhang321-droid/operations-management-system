@@ -14,9 +14,9 @@ from django.views.decorators.http import require_GET
 
 from . import jzt_maturity
 from .errors import NetshopApiError
-from .jd_sku_erp_lookup import _latest_master_batches, _merchant_code
+from .jd_sku_erp_lookup import _latest_master_batches
 from .models import NetshopRow
-from .shop_followup_facts import _completed_times, _revision
+from .shop_followup_facts import _completed_times, _jd_merchant_code, _revision
 
 SCHEMA_VERSION = "netshop-jzt-advice-v1"
 WINDOW_DAYS = 30
@@ -59,10 +59,10 @@ def _master(shop_name: str) -> tuple[dict[str, dict], str | None]:
             last_import_batch_id__in=[batch.id for batch in batches],
         ).values_list("sku_id", "spu_id", "product_name", "raw_json", "price_cents").iterator(chunk_size=2000):
             status = raw.get("商品状态") if isinstance(raw, dict) else None
-            code = _merchant_code(raw) or ""
+            code = _jd_merchant_code(raw) or ""
             master[sku_id] = {
                 "spuId": (spu_id or "").strip(), "name": name or "",
-                "code": "" if code == "--" else code,
+                "code": code,
                 "price": price,
                 "onSale": (status.strip() if isinstance(status, str) else "") != "下架",
             }

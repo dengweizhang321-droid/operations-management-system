@@ -1445,7 +1445,7 @@ function MarketWorkspace({ customStartDate, customEndDate, currentUser, moduleVi
   const [reloadKey, setReloadKey] = useState(0);
   useEffect(() => { setDraftStart(customStartDate); setDraftEnd(customEndDate); }, [customStartDate, customEndDate]);
   useEffect(() => {
-    if (activeSection === "settings" || activeSection === "compare") return;
+    if (activeSection === "settings") return;
     const controller = new AbortController();
     void readMarketJson<{ filters: MarketOverview["filters"] }>("/api/market/filters", controller.signal).then((payload) => {
       if (!controller.signal.aborted) { setFilterOptions(payload.filters); setFilterError(""); }

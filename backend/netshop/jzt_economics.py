@@ -413,7 +413,16 @@ def sku_economics(
     product_codes = []
     for sid, r in by_sku.items():
         raw = r.get("raw_json") if isinstance(r.get("raw_json"), dict) else {}
-        code = str(raw.get("SKU商家编码") or r.get("product_code") or "").strip()
+        merchant = str(raw.get("商家SKU") or "").strip()
+        if merchant == "--":
+            merchant = ""
+        sku_mc = str(raw.get("SKU商家编码") or "").strip()
+        if sku_mc == "--":
+            sku_mc = ""
+        fallback = str(r.get("product_code") or "").strip()
+        if fallback == "--":
+            fallback = ""
+        code = merchant or sku_mc or fallback
         if code:
             product_codes.append(code)
             r["_merchant_code"] = code

@@ -10,16 +10,18 @@
 .weekly-advice .weekly-advice-source > div { padding:9px 12px; border:1px solid var(--color-border-default,#e3e9e5); border-radius:7px; font-size:12px; line-height:1.7; color:var(--color-text-muted,#66756b); }
 .weekly-advice .weekly-advice-source > div.is-outside { border-color:var(--color-warning-border,#efd3ad); background:var(--color-warning-soft,#fff6ea); color:#7a470d; }
 .weekly-advice .weekly-advice-source b { display:block; color:var(--color-text-primary,#293f32); font-size:12px; }
-.weekly-advice .weekly-advice-shop { border:1px solid var(--color-border-default,#e3e9e5); border-radius:8px; overflow:hidden; }
+.weekly-advice .weekly-advice-shop { border:1px solid var(--color-border-default,#e3e9e5); border-radius:8px; overflow:hidden; min-width:0; }
+.weekly-advice .weekly-advice-shop > .data-table-wrap { overflow-x:auto; max-width:100%; }
 .weekly-advice .weekly-advice-shop > header { padding:12px 14px 8px; }
 .weekly-advice .weekly-advice-shop > header h3 { font-size:14px; }
 .weekly-advice .weekly-advice-shop > header p { margin:5px 0 0; font-size:13px; line-height:1.8; }
 .weekly-advice .weekly-advice-shop > header b { font-variant-numeric:tabular-nums; }
 .weekly-advice .weekly-advice-warn { margin:0 14px 9px; padding:8px 12px; border:1px solid var(--color-warning-border,#efd3ad); border-radius:7px; background:var(--color-warning-soft,#fff6ea); color:#7a470d; font-size:12px; line-height:1.7; }
-.weekly-advice.panel .data-table { min-width:930px; }
+.weekly-advice.panel .data-table { min-width:860px; width:100%; }
+.weekly-advice.panel .data-table th { white-space:nowrap; }
 .weekly-advice.panel .data-table th.num, .weekly-advice.panel .data-table td.num { text-align:right; font-variant-numeric:tabular-nums; white-space:nowrap; }
-.weekly-advice.panel .data-table td:first-child { font-weight:600; min-width:200px; max-width:300px; white-space:normal; overflow-wrap:anywhere; }
-.weekly-advice.panel .data-table td.why { white-space:normal; min-width:210px; }
+.weekly-advice.panel .data-table td:first-child { font-weight:600; min-width:190px; max-width:260px; white-space:normal; overflow-wrap:anywhere; }
+.weekly-advice.panel .data-table td.why { white-space:normal; min-width:180px; max-width:280px; overflow-wrap:anywhere; }
 .weekly-advice.panel .data-table tr.advice-group td { padding:8px 14px; height:auto; background:var(--color-bg-subtle,#f6f8f6); font-weight:400; font-size:12px; max-width:none; white-space:normal; }
 .weekly-advice.panel .data-table tr.advice-group span { margin-left:8px; color:var(--color-text-muted,#66756b); }
 .weekly-advice.panel .data-table td.weekly-advice-empty { text-align:center; padding:22px; font-weight:400; max-width:none; }

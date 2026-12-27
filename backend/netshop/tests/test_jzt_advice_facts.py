@@ -181,3 +181,17 @@ class JztAdviceFactsTests(TestCase):
                 self.assertEqual(response.status_code, status, (role, scope, response.content))
             bad = "/api/netshop/jzt-advice-facts?" + urlencode({"shopName": SHOP})
             self.assertEqual(self.client.get(bad, headers=signed_headers(bad, role="admin")).status_code, 400)
+
+    def test_jd_pop_shangjia_sku_field_is_extracted_and_dash_ignored(self):
+        row("m-300", "master", "jd_product_master", "product_master", sku_id="300", spu_id="P3",
+            product_name="切菜机", raw_json={"商家SKU": "ZG-GJ-801-005", "商品状态": "上架"}, price_cents=129900)
+        row("m-301", "master", "jd_product_master", "product_master", sku_id="301", spu_id="P3",
+            product_name="切菜机 未填码", raw_json={"商家SKU": "--", "商品状态": "上架"}, price_cents=139900)
+        row("m-302", "master", "jd_product_master", "product_master", sku_id="302", spu_id="P4",
+            product_name="净水器", raw_json={"商家SKU": "ZG-TM-RO-008", "SKU商家编码": "OLD-CODE", "商品状态": "上架"}, price_cents=199900)
+        ad("a-300", "2026-12-01", "300", 1_000, 5_000, 1)
+        ad("a-302", "2026-12-01", "302", 800, 4_000, 1)
+
+        p3, p4 = self.read()["products"]
+        self.assertEqual((p3["spuId"], p3["merchantCodes"], p3["codeMissing"]), ("P3", ["ZG-GJ-801-005"], True))
+        self.assertEqual((p4["spuId"], p4["merchantCodes"], p4["codeMissing"]), ("P4", ["ZG-TM-RO-008"], False))

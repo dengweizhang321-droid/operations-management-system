@@ -1561,3 +1561,25 @@ class SignedReadTests(TestCase):
         self.assertEqual(rules.sales_series(facts)["erp"][date(2026, 8, 19)]["amountCents"], 10_000)
         self.assertNotIn("orderNo", json.dumps(facts["sales"]["topOrders"]))
         self.assertEqual(facts["inventory"]["items"], [])
+
+    def test_jd_shop_followup_reads_shangjia_sku_field(self):
+        from netshop import shop_followup_facts
+        shop = shop_followup_config.load()["shops"][0]
+        name = shop["shopName"]
+        _batch("sku2", "jd_sku_daily", "sku_daily", name)
+        _batch("master2", "jd_product_master", "product_master", name, snapshot_date="2026-08-20")
+        _row("s2", "sku2", "jd_sku_daily", "sku_daily", name, business_date="2026-08-19", sku_id="200",
+             transaction_amount_cents=5000)
+        _row("s3", "sku2", "jd_sku_daily", "sku_daily", name, business_date="2026-08-19", sku_id="201",
+             transaction_amount_cents=3000)
+        _row("m2", "master2", "jd_product_master", "product_master", name, sku_id="200", price_cents=800,
+             product_name="切片机POP", raw_json={"商家SKU": "ZG-GJ-801-005", "商品状态": "上架"})
+        _row("m3", "master2", "jd_product_master", "product_master", name, sku_id="201", price_cents=900,
+             product_name="切片机空码", raw_json={"商家SKU": "--", "商品状态": "上架"})
+        NetshopDataRevision.objects.get_or_create(domain="netshop", defaults={"revision": 0, "source_digest": "0" * 64})
+        NetshopDataRevision.objects.filter(domain="netshop").update(revision=F("revision") + 1, source_digest="2" * 64)
+
+        facts = shop_followup_facts.read_facts("京东", name, date(2026, 8, 19))
+        by_sku = {item["skuId"]: item["merchantCode"] for item in facts["skus"]}
+        self.assertEqual(by_sku["200"], "ZG-GJ-801-005")
+        self.assertIsNone(by_sku["201"])

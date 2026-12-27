@@ -69,7 +69,7 @@ function ShopCard({ report }: { report: ShopReport }) {
         {breakeven?.low != null && <>按财报算，ROI 到 <b>{breakeven.low}</b> 才保本{breakeven.high != null && <>，算上管理等费用要到 <b>{breakeven.high}</b></>}。</>}</p>}
     </header>
     {warnings.map(text => <div className="weekly-advice-warn" key={text}>{text}</div>)}
-    {report.state !== "missing" && <div className="data-table-wrap"><table className="data-table">
+    {report.state !== "missing" && <div className="data-table-wrap"><table className="data-table" data-column-filter-scope="none">
       <thead><tr><th>商品（各规格合在一起）</th><th>建议</th><th className="num">30 天花费</th><th className="num">ROI</th><th className="num">成交单</th><th className="num">近 7 天花费</th><th>广东仓库存</th><th>为什么</th></tr></thead>
       <tbody>
         {!actionable && <tr><td colSpan={8} className="weekly-advice-empty">这周没有要调整的。</td></tr>}
