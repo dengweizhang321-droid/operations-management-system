@@ -148,20 +148,23 @@
   cursor: not-allowed;
 }
 
-.nr-btn-primary {
+.nr-btn-primary,
+.nr-root .nr-btn-primary {
   background: var(--nr-brand);
   border-color: var(--nr-brand);
   color: #ffffff;
   font-weight: 600;
 }
 
-.nr-btn-primary:hover {
+.nr-btn-primary:hover,
+.nr-root .nr-btn-primary:hover {
   background: var(--nr-brand-hover);
   border-color: var(--nr-brand-hover);
   color: #ffffff;
 }
 
-.nr-btn-ghost {
+.nr-btn-ghost,
+.nr-root .nr-btn-ghost {
   border-color: transparent;
   background: transparent;
   color: var(--nr-brand);

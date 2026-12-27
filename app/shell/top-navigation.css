@@ -6,9 +6,10 @@
   top: 0;
   z-index: var(--z-sidebar);
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 16px;
+  gap: 8px 16px;
   min-height: 56px;
   padding: 8px 24px;
   background: var(--color-brand-active, #24382c);
@@ -23,7 +24,7 @@
   min-width: 0;
   width: 100%;
 }
-.top-navigation-shell .masthead-tools { position: relative; z-index: 3; flex: 0 0 auto; }
+.top-navigation-shell .masthead-tools { position: relative; z-index: 3; flex: 0 0 auto; margin-left: auto; }
 .top-navigation-shell .topbar { position: relative; top: auto; min-height: 36px; padding: 0; gap: 8px; border: 0; background: transparent; backdrop-filter: none; }
 .top-navigation-shell .topbar-actions { min-width: 0; gap: 8px; }
 .top-navigation-shell .title-area { display: contents; }
@@ -61,7 +62,7 @@
   z-index: 4;
   width: auto;
   min-width: 0;
-  flex: 1 1 0;
+  flex: 1 1 auto;
   display: flex;
   flex-direction: row;
   align-items: center;
@@ -853,9 +854,10 @@
   box-sizing: border-box;
 }
 
-@media (max-width: 1140px) {
-  .top-navigation-shell .shell-masthead { padding: 8px 14px; gap: 10px; }
+@media (max-width: 1220px) {
+  .top-navigation-shell .shell-masthead { padding: 8px 14px; gap: 8px 10px; }
   .top-navigation-shell .nav-group-current { display: none; }
+  .top-navigation-shell .nav-group-trigger { padding: 0 9px; }
 }
 
 @media (max-width: 860px) {

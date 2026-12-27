@@ -197,7 +197,11 @@ export default function AiModuleView({
             aria-label="快速查找 AI 助理功能"
             onFocus={() => setFinderOpen(true)}
             onBlur={() => window.setTimeout(() => setFinderOpen(false), 180)}
-            onChange={(event) => { setFinderQuery(event.target.value); setFinderOpen(true); }}
+            onChange={(event) => {
+              const nextValue = event.target.value;
+              setFinderQuery(nextValue);
+              setFinderOpen(nextValue.length > 0);
+            }}
             onKeyDown={(event) => {
               if (event.key === "Escape") { setFinderOpen(false); setFinderQuery(""); }
               if (event.key === "Enter" && visibleQuickFeatures[0]) {
