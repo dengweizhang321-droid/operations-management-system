@@ -322,3 +322,10 @@ test("the alert tells the person about the window for Tmall stores only", () => 
   assert.match(alert("tmall-lili-daily", tmallLoginWindowOpenCode), /窗口还开着[\s\S]*自动接着跑/);
   assert.match(alert("jackyun-daily", "MANUAL_ACTION_CHALLENGE"), /处理后到 运行记录 点「重新排队」/);
 });
+
+test("tmall daily pipeline no longer triggers early session renewal after task completion", async () => {
+  const pipelineSource = await readFile(new URL("../tools/tmall-sycm-cookie-pipeline.ts", import.meta.url), "utf8");
+  assert.equal(pipelineSource.includes("renewTmallSellerSession"), false);
+  assert.equal(pipelineSource.includes("afterFinished"), false);
+  assert.equal(pipelineSource.includes("tmallSessionRenewalFailedCode"), false);
+});

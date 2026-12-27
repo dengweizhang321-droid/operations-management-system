@@ -113,9 +113,9 @@ import { jackyunDailyAutoimportRoute, jackyunDailyHelperRequestError, parseJacky
   type ReportAbandonEvent as JackyunDailyReportAbandonEvent, type ReportFinalEvent as JackyunDailyReportFinalEvent, type ReportSourceEvent as JackyunDailyReportSourceEvent } from "./autoimport/jackyun-daily-runner";
 import { startAutoimportScheduler } from "./autoimport/scheduler";
 import { createHelperRecovery } from "./autoimport/helper-recovery";
-import { notifyNeedsHuman, withNeedsHumanAlert } from "./autoimport/needs-human-alert";
-import { createTmallLoginAssistTick, requestTmallLoginAssist, requeueAutoimportTask, tmallSessionRenewalFailedCode, withTmallLoginAssist } from "./autoimport/tmall-login-assist";
-import { renewTmallSellerSession, tmallSellerLoginUrl } from "./tmall-session-renewal";
+import { withNeedsHumanAlert } from "./autoimport/needs-human-alert";
+import { createTmallLoginAssistTick, requeueAutoimportTask, withTmallLoginAssist } from "./autoimport/tmall-login-assist";
+import { tmallSellerLoginUrl } from "./tmall-session-renewal";
 import { planTmallWarehouse, publicWarehousePlan, runTmallWarehouse, verifyTmallWarehouse, type WarehousePlan } from "./tmall-warehouse-n8n-pipeline";
 import { runWarehouseTask } from "./autoimport/warehouse-runner";
 import {
@@ -2059,12 +2059,6 @@ async function serveCommand(argv: string[]) {
               root: projectRoot,
               report: withNeedsHumanAlert<TmallDailyReportSourceEvent | TmallDailyReportFinalEvent | TmallDailyReportAbandonEvent>(task,
                 withTmallLoginAssist(projectRoot, task, async event => autoimportApi(`/api/workflow/autoimport/report`, event)), {}),
-              afterFinished: async store => {
-                const renewal = await renewTmallSellerSession(store, { closeBrowser: closeTmallWorkflowBrowser });
-                if (renewal.status !== "needs_human" && renewal.status !== "waiting") return;
-                await requestTmallLoginAssist(projectRoot, { storeKey: store.storeKey, planDate: task.planDate, logicalRunId: null, surface: "seller" });
-                await notifyNeedsHuman(task, { kind: "final", outcome: "needs_human", errorClass: tmallSessionRenewalFailedCode }, {});
-              },
               heartbeat: async () => autoimportApi(`/api/workflow/autoimport/heartbeat`, { logicalRunId: task.logicalRunId, attemptId: task.attemptId }),
             });
             stage = "completed";
