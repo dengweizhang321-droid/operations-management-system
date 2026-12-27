@@ -211,7 +211,8 @@ def render_html_to_png(
         raise CommandError(f"{error_label} 缩放倍率无效")
     html_path = output_path.with_suffix(".html")
     html_path.write_text(document, encoding="utf-8", newline="\n")
-    with tempfile.TemporaryDirectory(prefix="teruisi-chrome-profile-") as profile_dir:
+    # A helper process of Chrome may still be writing into the profile when it has exited.
+    with tempfile.TemporaryDirectory(prefix="teruisi-chrome-profile-", ignore_cleanup_errors=True) as profile_dir:
         command = [
             str(chrome_executable()),
             "--headless=new",
@@ -222,6 +223,8 @@ def render_html_to_png(
             "--disable-background-networking",
             "--disable-sync",
             "--no-first-run",
+            # 一次性空白配置里没有要读的登录；不加这条，HOME 不是本人的环境会弹钥匙串窗口。
+            "--use-mock-keychain",
             "--hide-scrollbars",
             f"--force-device-scale-factor={scale_factor}",
             f"--window-size={width},{height}",

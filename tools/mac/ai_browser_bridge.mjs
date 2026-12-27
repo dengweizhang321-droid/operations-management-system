@@ -15,7 +15,7 @@ import { chromium } from "playwright-core";
 import {
   Occupancy, ServiceError, classifyStep, createResolver, createUrlGate, hostResolverRules, isInternalHost, isLoginAddress,
   isOwnBrowserCommand, isSensitiveElement, maskSnapshot, parsePublicHost, parseSteps, parseWebUrl, probeElement, redactQuery,
-  refsToInspect, scrubSecrets, sliceText,
+  refsToInspect, scrubSecrets, sliceText, testKeychainArguments,
 } from "./ai_browser_policy.mjs";
 
 const SELF = fileURLToPath(import.meta.url);
@@ -138,6 +138,7 @@ function launchArguments() {
     `--host-resolver-rules=${hostResolverRules(TEST_ORIGIN ? new URL(TEST_ORIGIN).hostname.replace(/^\[|\]$/g, "") : null)}`,
   ];
   if (HEADLESS) args.push("--headless=new");
+  args.push(...testKeychainArguments(env, HEADLESS));
   return args;
 }
 

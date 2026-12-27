@@ -399,7 +399,8 @@ def _minimal_pdf_fallback(title: str, text_summary: str) -> bytes:
 def build_pdf_bytes(title: str, markdown_body: str, tables: list[dict[str, Any]] | None = None, raw_html: str = "") -> bytes:
     html_bytes = build_html_bytes(title, markdown_body, tables=tables, raw_html=raw_html)
     if os.path.isfile(MAC_CHROME_BIN) and os.access(MAC_CHROME_BIN, os.X_OK):
-        with tempfile.TemporaryDirectory(prefix="teruisi-pdf-") as tmpdir:
+        # A helper process of Chrome may still be writing into the profile when it has exited.
+        with tempfile.TemporaryDirectory(prefix="teruisi-pdf-", ignore_cleanup_errors=True) as tmpdir:
             html_path = Path(tmpdir) / "report.html"
             pdf_path = Path(tmpdir) / "report.pdf"
             html_path.write_bytes(html_bytes)
@@ -407,6 +408,11 @@ def build_pdf_bytes(title: str, markdown_body: str, tables: list[dict[str, Any]]
                 [
                     MAC_CHROME_BIN,
                     "--headless=new",
+                    # Never the user's daily profile. The mock keychain goes only with a throwaway one.
+                    f"--user-data-dir={Path(tmpdir) / 'profile'}",
+                    "--use-mock-keychain",
+                    "--no-first-run",
+                    "--no-default-browser-check",
                     "--disable-gpu",
                     "--no-sandbox",
                     "--no-pdf-header-footer",

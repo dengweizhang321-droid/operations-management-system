@@ -491,8 +491,14 @@ class NewProductWeeklyFollowupTests(TestCase):
         self.assertEqual(repeated["status"], "already_enabled")
         self.assertEqual(repeated["config"]["version"], first["config"]["version"])
 
+    @patch("workflow.management.commands.new_product_weekly_report.render_weekly_report_png")
     @patch("workflow.management.commands.new_product_weekly_report._run_dws")
-    def test_management_command_dry_run_verifies_exact_group_robot_and_membership(self, run_dws) -> None:
+    def test_management_command_dry_run_verifies_exact_group_robot_and_membership(self, run_dws, render_png) -> None:
+        def render(report, image_path):
+            # The dry run only asks that the picture is there.
+            image_path.write_bytes(b"png")
+            return {"sha256": "a" * 64, "sizeBytes": 3, "width": 1280, "height": 300}
+        render_png.side_effect = render
         self.create_line()
         NewProductWeeklyReportConfig.objects.filter(id=1).update(enabled=True)
         run_dws.side_effect = [

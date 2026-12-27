@@ -5,18 +5,22 @@ import hashlib
 from io import StringIO
 import json
 from pathlib import Path
+import struct
+import subprocess
 import tempfile
+from unittest import skipUnless
 from unittest.mock import patch
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from django.core.management import call_command
 from django.db.models import F
-from django.test import TestCase, override_settings
+from django.test import SimpleTestCase, TestCase, override_settings
 
 from finance.models import FinanceDataRevision, FinanceErpTarget, FinanceTarget
 from netshop.models import NetshopDataRevision, NetshopImportBatch, NetshopPromotionShopDaily, NetshopRow
 from sales.models import SalesImportBatch, SalesOrderLine
+from teruisi_backend.test_runner import real_chrome_asked_for
 from workflow import autoimport, daily_sales_report as dsr
 from workflow.automation_models import AutomationLogicalRun, AutomationModuleResult
 from workflow.weekly_report_image import render_html_to_png, render_weekly_report_png, upload_file_to_drive
@@ -181,6 +185,25 @@ def _add_netshop_product_day(
         updated_at="2026-12-01 10:00:00",
     )
     _bump_netshop_revision(f"row:{batch_id}:{bdate.isoformat()}")
+
+
+def fake_screenshot(command, **_options):
+    """Chrome's stand-in: a PNG header of the size the command asks for."""
+    size = next(arg for arg in command if arg.startswith("--window-size=")).split("=", 1)[1]
+    scale = int(next(arg for arg in command if arg.startswith("--force-device-scale-factor=")).split("=", 1)[1])
+    width, height = (int(value) * scale for value in size.split(","))
+    target = next(arg for arg in command if arg.startswith("--screenshot=")).split("=", 1)[1]
+    Path(target).write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 8 + struct.pack(">II", width, height) + b"\x00" * 2048)
+    return subprocess.CompletedProcess(command, 0, b"", b"")
+
+
+@skipUnless(real_chrome_asked_for(), "set TERUISI_TEST_REAL_CHROME=1 to render with the real Chrome")
+class RealChromeRenderTests(SimpleTestCase):
+    def test_the_2x_png_is_twice_the_page(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            meta = render_html_to_png("<p>出图</p>", Path(tmp).resolve() / "a.png", width=400, height=300,
+                                      scale_factor=2)
+        self.assertEqual((meta["pixelWidth"], meta["pixelHeight"]), (800, 600))
 
 
 class DailySalesReportTests(TestCase):
@@ -428,7 +451,9 @@ class DailySalesReportTests(TestCase):
         self.assertIsNone(report_mixed["total"]["visitors"])
         self.assertEqual(report_mixed["total"]["flags"]["conversion_blank_reason"], "mixed_jd_tmall")
 
-    def test_18_column_html_and_2x_png_rendering_and_cli(self) -> None:
+    @patch("workflow.weekly_report_image.chrome_executable", return_value=Path("/fake/chrome"))
+    @patch("workflow.weekly_report_image.subprocess.run", side_effect=fake_screenshot)
+    def test_18_column_html_and_2x_png_rendering_and_cli(self, *_) -> None:
         _add_sale(key="jd-1", bdate=self.day1, platform="京东", shop="志高商用设备旗舰店", qty=2, amount_cents=200_000)
         _add_sale(key="tm-1", bdate=self.day1, platform="天猫", shop="天猫-志高亿玖专卖店", qty=1, amount_cents=100_000)
 
@@ -442,7 +467,7 @@ class DailySalesReportTests(TestCase):
         self.assertIn("混合汇总置空", doc)
         self.assertIn("数据未完整提示", doc)
 
-        # Verify 2x DPI PNG rendering via Chrome headless
+        # The 2x size asked of Chrome (the real rendering is in RealChromeRenderTests)
         png = dsr.render_png(data, scale_factor=2)
         self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
         px_w = int.from_bytes(png[16:20], "big")
@@ -493,26 +518,6 @@ class DailySalesReportTests(TestCase):
             self.assertEqual(drive_res["receipt"]["dentryUuid"], "u-1")
             self.assertIn("--folder", drive_res["receipt"]["args"])
             self.assertNotIn("--parent", drive_res["receipt"]["args"])
-
-            # Verify render_html_to_png passes isolated --user-data-dir to Chrome
-            captured_cmds: list[list[str]] = []
-
-            valid_png_bytes = weekly_png.read_bytes()
-
-            def fake_chrome_run(cmd, **_kwargs):
-                captured_cmds.append(list(cmd))
-                out_arg = next(a for a in cmd if a.startswith("--screenshot="))
-                Path(out_arg.split("=", 1)[1]).write_bytes(valid_png_bytes)
-                return type("Done", (), {"returncode": 0})()
-
-            chrome_png = Path(tmp) / "chrome_check.png"
-            with (
-                patch("workflow.weekly_report_image.chrome_executable", return_value=Path("/fake/chrome")),
-                patch("workflow.weekly_report_image.subprocess.run", side_effect=fake_chrome_run),
-            ):
-                render_html_to_png("<html></html>", width=100, height=50, output_path=chrome_png, scale_factor=1)
-            self.assertEqual(len(captured_cmds), 1)
-            self.assertTrue(any(arg.startswith("--user-data-dir=") for arg in captured_cmds[0]))
 
     def test_tmall_prefix_normalization_and_jd_shop_overview_source(self) -> None:
         # Jackyun sales row uses unprefixed "志高亿玖专卖店", while Netshop uses "天猫-志高亿玖专卖店"

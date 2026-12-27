@@ -7,6 +7,8 @@ from unittest.mock import Mock, patch
 
 from django.test import SimpleTestCase
 
+from teruisi_backend.test_runner import real_chrome_asked_for
+
 from . import dingtalk_format as fmt, dingtalk_transport as platform, transport
 from .policy import AiError
 from .test_dingtalk_transport import endpoint_replies
@@ -47,6 +49,15 @@ class DingTalkExecutiveFormatTests(SimpleTestCase):
         "groups": [{"id": "group", "name": "测试群聊"}],
     }
 
+    def assert_renders_a_card(self, out):
+        """Only with TERUISI_TEST_REAL_CHROME=1: unit runs start no real Chrome."""
+        if not real_chrome_asked_for():
+            return
+        png = fmt.render_executive_chart_png(out["title"], out["analysis"])
+        self.assertIsNotNone(png)
+        self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertGreater(len(png), 5000)
+
     def test_sales_report_transforms_into_executive_markdown_and_chart_spec(self):
         out = fmt.format_executive_markdown(SAMPLE_SALES_REPLY)
         md = out["markdown"]
@@ -80,11 +91,7 @@ class DingTalkExecutiveFormatTests(SimpleTestCase):
         self.assertIn("见下方快报图", concise)
         self.assertNotIn("🏆 平台分布", concise)  # Detailed breakdown stays in the chart card
         self.assertLess(len(concise), len(md))
-        # Real PNG card renders cleanly when Chrome is installed
-        png = fmt.render_executive_chart_png(out["title"], out["analysis"])
-        if png is not None:
-            self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
-            self.assertGreater(len(png), 5000)
+        self.assert_renders_a_card(out)
 
     def test_text_only_briefing_skips_chart_and_applies_typography_and_color(self):
         reply = (
@@ -192,11 +199,7 @@ class DingTalkExecutiveFormatTests(SimpleTestCase):
         # Concise Markdown colors 微降 / 同比 −78.6% / 增 63.9%
         self.assertIn('color="#0A7B58"', out["conciseMarkdown"])
         self.assertIn('color="#C43424"', out["conciseMarkdown"])
-        # Real PNG renders with full footer & auto-crop (never clipped)
-        png = fmt.render_executive_chart_png(out["title"], out["analysis"])
-        if png is not None:
-            self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
-            self.assertGreater(len(png), 5000)
+        self.assert_renders_a_card(out)
 
     def test_kpi_only_sales_reply_and_bullet_breakdown_still_render_hd_executive_card(self):
         """Regression for 23:31 screenshot: even when model omits ```analysis and pipe table, KPI-only & bullet replies still render HD card."""

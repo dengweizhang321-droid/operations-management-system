@@ -202,6 +202,9 @@ else:
         }
     }
 
+# Tests do not start the real Chrome unless TERUISI_TEST_REAL_CHROME=1.
+TEST_RUNNER = "teruisi_backend.test_runner.NoRealChromeRunner"
+
 if DJANGO_ENVIRONMENT == "test" and database_url:
     isolated = DATABASES["default"]
     if (isolated["HOST"] == "127.0.0.1" and

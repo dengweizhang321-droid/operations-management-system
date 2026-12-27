@@ -24,6 +24,16 @@ const blocked: string[] = JSON.parse(readFileSync(CONFIG, "utf8")).blockedDocume
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 describe("AI browser rules", () => {
+  it("asks Chrome for a mock keychain only in a headless test run", async () => {
+    const { testKeychainArguments } = await loadPolicy();
+    const asked = { TERUISI_AI_BROWSER_TEST_MOCK_KEYCHAIN: "1" };
+    // The real profile holds saved logins that a mock keychain cannot read: nothing by default.
+    for (const [env, headless] of [[{}, false], [{}, true], [asked, false], [{ TERUISI_AI_BROWSER_TEST_MOCK_KEYCHAIN: "0" }, true]]) {
+      assert.deepEqual(testKeychainArguments(env, headless), [], JSON.stringify([env, headless]));
+    }
+    assert.deepEqual(testKeychainArguments(asked, true), ["--use-mock-keychain"]);
+    assert.doesNotMatch(readFileSync(SCRIPT, "utf8"), /use-mock-keychain/); // no other way in
+  });
   it("treats every spelling of an internal address as internal", async () => {
     const { isInternalHost, parseWebUrl } = await loadPolicy();
     const internal = [
@@ -243,6 +253,7 @@ describe("AI browser service (headless Chrome)", { skip: !existsSync(CHROME) && 
     TERUISI_AI_BROWSER_PORT: String(port), TERUISI_AI_BROWSER_SECRET: SECRET,
     TERUISI_AI_BROWSER_DATA_DIR: path.join(dir, "data"), TERUISI_AI_BROWSER_STATE: path.join(dir, "run/state.json"),
     TERUISI_AI_BROWSER_CDP_PORT: String(cdpPort), TERUISI_AI_BROWSER_HEADLESS: "1",
+    TERUISI_AI_BROWSER_TEST_MOCK_KEYCHAIN: "1", // a throwaway profile under dir
     TERUISI_AI_BROWSER_TEST_ALLOW_ORIGIN: origin, TERUISI_AI_BROWSER_TEST_TIMEOUT_MS: "8000", ...extra,
   });
 
