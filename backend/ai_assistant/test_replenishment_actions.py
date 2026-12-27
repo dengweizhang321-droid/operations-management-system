@@ -1,0 +1,531 @@
+"""“新建备货计划并提交审批”在钉钉里的样子。库存写入服务用假的，钉钉收发走真实队列。"""
+from __future__ import annotations
+
+from datetime import timedelta
+import json
+from unittest.mock import patch
+
+from django.utils import timezone
+
+from . import action_drafts, action_outcomes, business_actions, dingtalk, models as m, pi_full_auto
+from . import replenishment_actions, replenishment_ticker, system_actions
+from .policy import AiError
+from .project_models import AiConfirmedActionDraft
+from .test_business_actions import INV
+from .test_dingtalk_quick_confirm import QuickConfirmCase
+
+PATH = "/api/inventory/replenishment/submissions"
+ORDER = (INV, {
+    "subAction": "submit_replenishment", "warehouse": "广东仓", "buyer": "张采购", "operatorName": "李运营",
+    "department": "运营组", "planType": "日常备货", "orderDate": "2026-12-26",
+    "items": [{"productCode": "A", "plannedQuantity": 38}, {"productCode": "B", "plannedQuantity": 21}],
+})
+
+
+# 反审第 16 轮列的、都不算本人要再备的说法。
+NOT_ASKING_AGAIN = (
+    '按建议给 P1 备 10 件，提交审批',
+    '不要再备一次，P1 备 10 件就行',
+    '别再备了',
+    'P1 没有再备过，备 10 件提交审批',
+    '这个货没再备过，备 10 件',
+    '从来没再下过单，P1 备 10 件',
+    'P1 不用再备一次',
+    'P1 要不要再备一次？',
+    'P1 再备一次行不行',
+    'P1 再备一次可以吗',
+    'P1 是否要再备一次',
+    '要再备一次的话先告诉我，P1 备 10 件',
+    '张三说再备一次，P1 备 10 件',
+    '采购让我再备一次，你先看看 P1 备 10 件',
+    '老板讲“再备一次”，P1 备 10 件',
+    '系统提示说明“再备一次”，P1 备 10 件',
+    '系统提示我写再备一次，P1 备 10 件',
+    '如果驳回了就再备一次，P1 备 10 件',
+    '万一不够再备一次，P1 先备 10 件',
+    '不够的话再备 10 件，P1 先备 10 件',
+    '先给 P1 备 10 件，再给 P2 备 5 件，提交审批',
+    '先备 P1 10 件，再备 P2 5 件，提交审批',
+    'P1 备 10 件，再下单 P2 5 件',
+    '给 P1 备 10 件，然后再给张采购备注一下',
+    '昨天已经再备过一次了，P1 备 10 件',
+    '上周再备的那批到了，P1 备 10 件',
+    'P1 再备一次是什么意思，P1 备 10 件',
+    '防止重复下单，P1 备 10 件',
+    '避免重复备货，P1 备 10 件',
+    '检查有没有重复提交，P1 备 10 件',
+    '有重复下单的提醒我，P1 备 10 件',
+    '重复提交的跳过，P1 备 10 件',
+    '有重复备货就停下，P1 备 10 件',
+    '月底再备 10 件，P1 现在备 10 件',
+    '明天再备一次，今天 P1 备 10 件',
+    '下个月再下一批，P1 备 10 件',
+    '到货了再备一次，P1 备 10 件',
+    '卖完再备一次，P1 备 10 件',
+    '再给我看看 P1 备货建议，然后备 10 件',
+    '我怕再备一次，P1 备 10 件',
+    '难道再备一次，P1 备 10 件',
+    '谁让你再备一次的，P1 备 10 件',
+    '为什么再备一次，P1 备 10 件',
+    'P1 追加审批人张三，备 10 件',
+    '追加备注：加急。P1 备 10 件',
+    '(再备一次)是系统的话，P1 备 10 件',
+    '【再备一次】P1 备 10 件',
+    '> 确实要再备一次，请在指令里直接写：再备一次',
+    '确实要再备一次，请在指令里直接写：再备一次',
+    '刚才那句再备一次作废，P1 备 10 件',
+    '再备一次的事先放一放，P1 备 10 件',
+    '按建议给 P1 备 10 件',
+    '不要重复',
+    '不要重复提交',
+    'P1 通过后再下单',
+    '审批中，通过后再下单',
+    '张三说“再备一次”，先别动',
+    '他说再备一次',
+    '张三说：再备一次',
+    '要不要再备一次？',
+    '能再备一次吗',
+    '等到货了再备',
+    '不用再备一次',
+    '下次再备',
+    '再备份一下表格',
+    '“再备一次”是什么意思',
+    '这条「追加 20 件」的消息是谁发的',
+    '如果缺货就再备一次',
+    '帮我看看有没有重复的',
+    '再来一次',
+    '老板发来：再备一次',
+    '张三：再备一次',
+    '采购要求再备一次',
+    '再备一次，算了不要了',
+    '先别，再备一次的事等通知',
+    '如果没货，再备一次',
+    '再备一次？',
+    '那天我说要再备一次',
+    '再备一次对吗',
+    '再备一次 P1 会怎样',
+    '再备一次的规则是什么',
+    '老板让我再备一次',
+    '张三叫再备一次',
+)
+
+# 反审第 18 轮：逗号隔开的问句、收回、条件和转述。
+TAKEN_BACK_AFTER_A_COMMA = (
+    "再备一次，可以吗",
+    "再备一次，行不行",
+    "再备一次，好吗",
+    "再备一次，会怎样",
+    "再备一次，是什么意思",
+    "再备一次，说错了",
+    "再备一次，我再想想",
+    "再备一次，等我确认",
+    "再备一次，老板说的",
+    "再备一次，等到货",
+    "再备一次，还是等等",
+    "要再备一次，还是算了",
+    "再备一次，这句话什么意思",
+    "再备一次，开玩笑的",
+    "再备一次，你觉得呢",
+    "再备一次，先不急",
+    "再备一次，但先别提交",
+    "老板的意思，再备一次",
+    "采购原话，再备一次",
+    "老板说，再备一次",
+    "他让我，再备一次",
+    "要是不够，再备一次",
+    "到货以后，再备一次",
+    "下个月，再备一次",
+    "要不，再备一次",
+    "再备一次，不对",
+    "再备一次，不行",
+    "不能，再备一次",
+    "别，再备一次",
+    "不，再备一次",
+    "没说要，再备一次",
+    "再备一批，不需要",
+    "别给 P1，再备一次",
+    "是要再备一次还是不要",
+    "再备一次、或者重新提交",
+)
+
+
+class FakeWriter:
+    """库存写入服务的提交接口：只记下收到了什么。"""
+
+    def __init__(self):
+        self.calls, self.submitted, self.followups, self.acked = [], {}, [], []
+        self.problems, self.notices, self.repeats = [], [], []
+        self.answer = {"handled": False, "text": "", "followup": None}
+        self.lose_submit, self.closed = False, ""
+
+    def of(self, action):
+        return [payload for payload in self.calls if payload["action"] == action]
+
+    def __call__(self, payload):
+        self.calls.append(payload)
+        action = payload["action"]
+        if action == "preview":
+            rows = [{"productCode": row["productCode"], "productName": "货品" + row["productCode"],
+                     "supplier": "供应商甲", "warehouse": row["warehouse"],
+                     "plannedQuantity": row["plannedQuantity"]} for row in payload["rows"]]
+            total = sum(row["plannedQuantity"] for row in rows)
+            repeats = self.repeats
+            problems = self.problems or ([] if payload.get("allowRepeat") else repeats)
+            return {
+                "ok": not problems, "problems": problems, "contentSha256": "a" * 64,
+                "repeats": repeats, "reminders": getattr(self, "reminders", []),
+                "totalQuantity": total, "rows": rows,
+                "approvals": [{
+                    "buyer": "张采购", "operator": "李运营", "warehouse": "广东仓", "supplier": "供应商甲",
+                    "count": len(rows), "quantity": total, "mode": "click", "mainProductCode": rows[0]["productCode"],
+                    "productCodes": [row["productCode"] for row in rows],
+                }],
+                "group": {"name": "志高/特睿思备货计划群", "robot": "志高助手", "mentions": ["张采购"]},
+            }
+        if action == "submit":
+            self.submitted.setdefault(payload["sourceKey"], payload)
+            if self.lose_submit:
+                raise action_outcomes.mark_unknown(AiError("库存写入服务没有回应", "writer_timeout", 503))
+            return {"ok": True, "submissionId": "s1", "importedCount": len(payload["rows"]), "planIds": []}
+        if action == "status":
+            found = payload["sourceKey"] in self.submitted
+            return {"found": found, "status": "completed" if found else "",
+                    "text": "这次备货已经提交过，没有再发起，也没有再发群。" if found else ""}
+        if action == "reply":
+            return self.answer
+        if action == "followup":
+            if self.closed:
+                return {"lines": [self.closed], "closed": self.closed}
+            return {"lines": ["影响：按“已发起”处理备货3021，只补发群消息，不会再发起审批。"]}
+        if action == "followupRun":
+            self.followups.append(payload)
+            return {"text": "已按“已发起”处理，不会再发起审批。群消息发出后告诉你。"}
+        if action == "tick":
+            return {"enabled": True, "retryAfter": 60, "notices": self.notices}
+        if action == "ack":
+            self.acked.append((payload["submissionId"], payload["seq"]))
+            return {"ok": True}
+        raise AssertionError("unexpected " + action)
+
+
+class SubmitCase(QuickConfirmCase):
+    def setUp(self):
+        super().setUp()
+        self.writer = FakeWriter()
+        for target in (replenishment_actions, replenishment_ticker):
+            patcher = patch.object(target, "switches", return_value={"enabled": True, "systemLaunch": False})
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _request(self, method, base, path, principal, *, payload=None, query="", **kwargs):
+        if path == PATH:
+            return self.writer(payload)
+        return super()._request(method, base, path, principal, payload=payload, query=query, **kwargs)
+
+    def ordered(self, **where):
+        return self.order(ORDER, **where)
+
+    def confirm(self):
+        return self.say(f"确认 {self.codes()[-1]}")
+
+
+class SummaryTests(SubmitCase):
+    def test_the_summary_says_what_goes_out_and_that_it_cannot_be_taken_back(self):
+        summary = self.ordered()
+        for expected in (
+            "新建备货计划并提交审批",
+            "影响：新建 2 条计划 → 写进备货表 → 发起 1 张审批 → 发 1 条群消息。审批和群消息发出后，系统收不回。",
+            "发群时审批还没通过。之后被驳回，群消息也收不回。",
+            "数量：2 个货品，共 59 件",
+            "A 货品A｜38 件", "B 货品B｜21 件",
+            "供应商甲，2 个货品，59 件。用 A 这一行发起，全部明细做成 1 张图附上",
+            "发起人 李运营，要本人在备货表点“备货流程发起”",
+            "由「志高助手」发到「志高/特睿思备货计划群」，@张采购",
+        ):
+            with self.subTest(expected=expected):
+                self.assertIn(expected, summary.replace("＠", "@"))
+        self.assertNotIn("直接回复「确认」", summary)
+        self.assertEqual((self.writer.of("submit"), self.statuses()), ([], ["draft"]))
+
+    def again(self, words):
+        return self.order((ORDER[0], {**ORDER[1], "allowRepeat": True}), words=words)
+
+    def test_asking_for_the_same_goods_again_is_said_in_the_summary_and_carried_to_the_submit(self):
+        self.writer.repeats = ["A（广东仓）：12-26 已随 备货3021 提交 38 件"]
+        summary = self.again("A 38 件、B 21 件，再备一次")
+        self.assertIn("⚠️ 这些货品已经备过（提交过审批或已有确认的计划），确认后会再备一次，数量加在一起", summary)
+        self.assertIn("已随 备货3021 提交 38 件", summary)
+        self.confirm()
+        self.assertEqual([call["allowRepeat"] for call in self.writer.of("preview")[-1:]
+                          + self.writer.of("submit")], [True, True])
+
+    def test_an_older_unfinished_plan_is_mentioned_without_blocking(self):
+        self.writer.reminders = ["A（广东仓）：另有未完成的计划 40 件"]
+        self.assertIn("提醒：A（广东仓）：另有未完成的计划 40 件", self.order(ORDER, words="A 38 件、B 21 件"))
+        self.assertEqual(self.statuses(), ["draft"])
+
+    def test_the_flag_the_model_adds_by_itself_is_not_taken(self):
+        self.writer.repeats = ["A（广东仓）：12-26 已随 备货3021 提交 38 件"]
+        self.again("按建议给 A 备 38 件、B 备 21 件")
+        self.assertEqual([call["allowRepeat"] for call in self.writer.of("preview")], [False])
+        self.assertEqual((self.statuses(), self.writer.of("submit")), ([], []))
+
+    def test_without_an_earlier_one_the_unasked_flag_changes_nothing(self):
+        summary = self.again("按建议给 A 备 38 件、B 备 21 件")
+        self.assertNotIn("再备一次", summary)
+        self.confirm()
+        self.assertEqual([call["allowRepeat"] for call in self.writer.of("submit")], [False])
+
+    def test_only_a_clause_that_is_wholly_recognised_counts(self):
+        for words in (
+            "再备一次", "再备一次。", "请再备一次", "确实还要再备一次", "P1 再备一次", "再备一批",
+            "给 P1 再备一次 10 件，提交审批", "驳回那张不用管，P1 再备一次 10 件", "按建议给 P1 备 10 件，再备一次",
+            "这个不用验货，再备一次", "备 10 件，不走空运，再备一次", "麻烦再备一次 P1，等会儿我去点",
+            "还要再备一次 P1，10件，备完提交审批", "P1、P2 各再备一次，提交审批。别的不变",
+        ):
+            with self.subTest(words=words):
+                self.assertTrue(replenishment_actions.said_again(words))
+        for words in (
+            "再备 10 件", "P1 再备 10 件，提交审批", "追加 20 件", "P1 再下一单", "再来一批", "再订50件",
+            "P1 加单 10 件", "P1 又要备 10 件", "可以重复提交，给P1备10件",
+            "再备一次，不要了", "再备一次，还是不用了", "确实要再备一次，请回复再备一次", "",
+        ):
+            with self.subTest(words=words):
+                self.assertFalse(replenishment_actions.said_again(words))
+
+    def test_nothing_on_the_reviewers_list_gets_through(self):
+        for words in NOT_ASKING_AGAIN:
+            with self.subTest(words=words):
+                self.assertFalse(replenishment_actions.said_again(words))
+
+    def test_a_question_or_condition_beside_it_takes_it_back(self):
+        for words in TAKEN_BACK_AFTER_A_COMMA:
+            with self.subTest(words=words):
+                self.assertFalse(replenishment_actions.said_again(words))
+
+    def test_the_wider_block_list_keeps_ordinary_ones(self):
+        for words in ("好的，再备一次", "不用管之前那次，再备一次", "前面那次照旧，再备一次", "没问题，再备一次",
+                      "我知道，再备一次", "麻烦再备一次 P1，等会儿我去点"):
+            with self.subTest(words=words):
+                self.assertTrue(replenishment_actions.said_again(words))
+
+    def test_without_being_asked_the_flag_is_off(self):
+        self.ordered()
+        self.confirm()
+        self.assertEqual([self.writer.of("preview")[0]["allowRepeat"],
+                          self.writer.of("submit")[0]["allowRepeat"]], [False, False])
+
+    def test_a_bare_word_never_submits(self):
+        self.ordered()
+        reply = self.say("确认")
+        self.assertIn("这次没有执行", reply)
+        self.assertIn("发起审批", reply)
+        self.assertEqual(self.writer.of("submit"), [])
+
+    def test_what_cannot_be_submitted_is_said_before_there_is_anything_to_confirm(self):
+        self.writer.problems = ["A：缺部门、下单日期", "B：是草稿，只能提交已确认的计划"]
+        with self.assertRaisesMessage(AiError, "A：缺部门、下单日期"):
+            self.draft(*ORDER)
+        self.assertEqual(self.statuses(), [])
+
+    def test_too_much_for_one_summary_is_refused_not_cut(self):
+        items = [{"productCode": code, "plannedQuantity": 1, "notes": code * 190} for code in ("A", "B", "C")] * 6
+        with self.assertRaisesMessage(AiError, "放不下完整摘要"):
+            self.draft(INV, {**ORDER[1], "items": items})
+
+    def test_the_web_cannot_draft_it(self):
+        with self.assertRaisesMessage(AiError, "钉钉私聊"):
+            action_drafts.create_draft(
+                {"actionKind": INV, "title": "t", "sourceChannel": "web", "payload": dict(ORDER[1])}, self.a)
+        self.assertEqual(self.writer.calls, [])
+
+
+class ConfirmTests(SubmitCase):
+    def test_the_code_starts_it_once_and_answers_started(self):
+        self.ordered()
+        reply = self.confirm()
+        self.assertIn("已开始，做完在这里告诉你", reply)
+        self.assertNotIn("执行状态", reply)
+        (sent,) = self.writer.of("submit")
+        draft = AiConfirmedActionDraft.objects.get()
+        self.assertEqual(
+            (sent["sourceKey"], sent["contentSha256"], sent["confirmerUserId"], len(sent["rows"])),
+            (f"ai-act-{draft.id}", "a" * 64, "a", 2))
+        again = self.confirm()
+        self.assertIn("已经提交过，没有再发起，也没有再发群", again)
+        self.assertEqual(len(self.writer.of("submit")), 1)
+
+    def test_a_group_or_the_web_cannot_confirm_it(self):
+        self.ordered(group=True)
+        reply = self.say(f"@志高助手 确认 {self.codes()[-1]}", group=True)
+        self.assertIn("私聊", reply)
+        draft = AiConfirmedActionDraft.objects.get()
+        with self.assertRaises(AiError):
+            action_drafts.confirm_and_execute(
+                {"action": "confirm", "id": draft.id, "expectedDigest": draft.payload_digest}, self.a)
+        self.assertEqual((self.writer.of("submit"), self.statuses()), ([], ["draft"]))
+
+    def test_a_lost_answer_is_looked_up_not_resent(self):
+        self.ordered()
+        self.writer.lose_submit = True
+        first = self.confirm()
+        self.assertIn("⚠️", first)
+        self.writer.lose_submit = False
+        again = self.confirm()
+        self.assertIn("已经提交过", again)
+        self.assertEqual((len(self.writer.of("submit")), self.statuses()), (1, ["executed"]))
+
+    def test_full_authorization_still_cannot_skip_the_code(self):
+        with patch.object(pi_full_auto, "is_operation_full_auto", return_value=True), \
+                patch.object(action_drafts, "dispatch_action_payload") as write:
+            with self.assertRaisesMessage(AiError, "钉钉私聊"):
+                pi_full_auto.run_command(
+                    "execute_inventory_plan_action", {**ORDER[1], "title": "备货"}, _operation(self.a), self.a, "r1")
+        write.assert_not_called()
+
+
+class ReplyTests(SubmitCase):
+    def test_words_nothing_is_waiting_for_reach_the_model_as_usual(self):
+        self.say("继续")
+        self.assertEqual(self.asked, ["继续"])
+        self.assertEqual([call["word"] for call in self.writer.of("reply")], ["continue"])
+
+    def test_a_word_is_answered_by_the_writer_without_the_model(self):
+        self.writer.answer = {"handled": True, "text": "好的，从没做完的地方接着做。", "followup": None}
+        self.assertIn("接着做", self.say("继续。"))
+        self.assertEqual(self.asked, [])
+
+    def test_in_a_group_the_word_is_ordinary(self):
+        self.say("@志高助手 继续", group=True)
+        self.assertEqual(self.writer.of("reply"), [])
+
+    def test_switched_off_the_word_is_ordinary(self):
+        with patch.object(replenishment_actions, "switches", return_value={"enabled": False, "systemLaunch": False}):
+            self.say("继续")
+        self.assertEqual((self.writer.calls, self.asked), ([], ["继续"]))
+
+    def test_sending_only_the_group_message_takes_a_code(self):
+        self.writer.answer = {
+            "handled": True, "text": "表里还没有链接。要按“已发起”处理，只补发群消息吗？",
+            "followup": {"step": "declare_launched", "approvalId": 7},
+        }
+        reply = self.say("已经发起了")
+        self.assertIn("只补发群消息吗", reply)
+        self.assertIn("不会再发起审批", reply)
+        self.assertIn(f"确认 {self.codes()[0]}", reply)
+        self.assertIn("这次没有执行", self.say("确认"))
+        self.assertEqual(self.writer.followups, [])
+        self.assertIn("已按“已发起”处理", self.confirm())
+        self.assertEqual(
+            [(call["step"], call["approvalId"]) for call in self.writer.followups], [("declare_launched", 7)])
+
+
+class NoticeTests(SubmitCase):
+    def notify(self):
+        draft = AiConfirmedActionDraft.objects.order_by("created_at").first()
+        self.writer.notices = [{
+            "submissionId": "s1", "sourceKey": f"ai-act-{draft.id}", "confirmedBy": self.a.email,
+            "seq": 1, "kind": "completed", "text": "备货3021 的审批已发起，群消息已发",
+        }]
+        replenishment_ticker.tick_once(post=system_actions._signed_request_json, config_reader=lambda: self.config)
+
+    def test_the_result_comes_back_to_the_same_private_chat_once(self):
+        self.ordered()
+        self.confirm()
+        sent = len(self.outbox)
+        self.notify()
+        self.notify()
+        self.work()
+        self.assertEqual(len(self.outbox), sent + 1)
+        self.assertIn("备货3021 的审批已发起，群消息已发", self.outbox[-1])
+        self.assertEqual(self.writer.acked, [("s1", 1), ("s1", 1)])
+
+    def test_after_a_notice_a_bare_word_no_longer_means_the_earlier_summary(self):
+        self.ordered()
+        self.confirm()
+        self.order((INV, {"subAction": "sync_plan_to_dingtalk", "planIds": ["p1"]}), words="同步一下")
+        self.notify()
+        self.work()
+        self.later()
+        self.assertIn("这次没有执行", self.say("确认"))
+
+    def test_a_notice_without_a_chat_to_go_to_stays_unacknowledged(self):
+        self.ordered()
+        self.confirm()
+        self.config["groups"] = []  # 配置变了，旧会话不能再发
+        self.notify()
+        self.assertEqual(self.writer.acked, [])
+
+
+def _operation(principal):
+    import json as _json
+
+    from . import pi_service
+    from .pi_models import PiOperation, PiSession
+
+    created = pi_service.create_session(
+        {"clientRequestId": "req-submit-fa", "engine": "codex", "executionAuthorization": "full_auto"}, principal)
+    return PiOperation.objects.create(
+        id="pi-op-submit", session=PiSession.objects.get(pk=created["session"]["id"]),
+        client_request_id="c-submit", request_digest="d", epoch=1, generation=1, seq=1, actor_role="admin",
+        scope_json="null", payload_json=_json.dumps({"engine": "codex", "message": "建备货", "fullAuto": True}))
+
+    def test_the_review_and_group_answers_reach_the_writer_with_the_number(self):
+        self.writer.answer = {"handled": True, "text": "收到。", "followup": None}
+        for words, word, number in (
+            ("通知采购", "notify", ""), ("通知采购 备货3021。", "notify", "备货3021"),
+            ("重新提交 备货3021", "resubmit", "备货3021"), ("取消 备货3021 的计划", "cancel_plans", "备货3021"),
+            ("继续 备货3021", "continue", "备货3021"), ("继续 14：05。", "continue", "14:05"),
+            ("群里有了", "group_sent", ""), ("群里没有 备货3021。", "group_missing", "备货3021"),
+        ):
+            with self.subTest(words=words):
+                self.assertIn("收到", self.say(words))
+                call = self.writer.of("reply")[-1]
+                self.assertEqual((call["word"], call.get("number", "")), (word, number))
+        self.assertEqual(self.asked, [])
+
+
+class FollowupTests(SubmitCase):
+    def test_each_step_needs_the_code_and_carries_the_draft_as_its_source(self):
+        for step, why in (
+            ("notify_purchase", "它会发群消息"), ("cancel_plans", "它一次取消整张审批的计划"),
+            ("resubmit", "它会发起审批、发群消息"),
+            ("resend_group", "它会发群消息"),
+        ):
+            with self.subTest(step=step):
+                self.writer.followups.clear()
+                self.writer.answer = {"handled": True, "text": "请看下面这份确认。",
+                                      "followup": {"step": step, "approvalId": 7}}
+                asked = self.say("重新提交 备货3021")
+                self.assertIn("备货审批后续", asked)
+                refused = self.say("确认")
+                self.assertIn(why, refused)
+                self.assertEqual(self.writer.followups, [])
+                self.confirm()
+                (sent,) = self.writer.followups
+                draft = AiConfirmedActionDraft.objects.order_by("created_at").last()
+                self.assertEqual((sent["step"], sent["approvalId"], sent["sourceKey"]), (step, 7, f"ai-act-{draft.id}"))
+
+
+    def test_an_old_resend_code_says_it_is_settled_and_runs_nothing(self):
+        self.writer.answer = {"handled": True, "text": "请看下面这份确认。",
+                              "followup": {"step": "resend_group", "approvalId": 7}}
+        self.say("群里没有")
+        self.writer.closed = "群消息刚处理过，不用再确认"
+        said = self.confirm()
+        self.assertIn("群消息刚处理过，不用再确认", said)
+        for words in ("稍后再确认", "重新下指令"):
+            self.assertNotIn(words, said)
+        self.assertEqual(self.writer.followups, [])
+
+
+class ReviewNoticeTests(SubmitCase):
+    def test_a_rejection_reminder_is_queued_back_to_the_private_chat(self):
+        self.ordered()
+        self.confirm()
+        draft = AiConfirmedActionDraft.objects.get()
+        notice = {"submissionId": "s1", "seq": 2, "kind": "review", "sourceKey": f"ai-act-{draft.id}",
+                  "confirmedBy": self.a.email, "text": "备货3021 的审批被撤销（供应商甲，2 个货品，6 件）。"}
+        self.assertTrue(replenishment_actions.queue_notice(notice, self.config))
+        queued = m.AiDingTalkReceipt.objects.get(status="ready")
+        self.assertIn("⚠️ 备货3021 的审批被撤销", queued.reply)

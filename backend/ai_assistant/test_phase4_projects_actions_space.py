@@ -269,6 +269,11 @@ class Phase4ProjectsActionsSpaceTests(TestCase):
             (["calendar", "+today", "--format", "json"], None),
         )
         self.assertEqual(
+            mod.build_command_invocation("calendar.get", {"eventId": "evt-1"}),
+            (["calendar", "+get", "--event", "evt-1", "--format", "json"], None),
+        )
+        self.assertEqual(mod.ALLOWLISTED_COMMANDS - mod.WRITE_COMMANDS, set(dws_bridge.READONLY_COMMANDS))
+        self.assertEqual(
             mod.build_command_invocation("calendar.create", {"title": "周会", "start": "2026-12-18T15:00:00+08:00", "end": "2026-12-18T16:00:00+08:00"}),
             (["calendar", "+create", "--title", "周会", "--start", "2026-12-18T15:00:00+08:00", "--end", "2026-12-18T16:00:00+08:00", "--yes", "--format", "json"], None),
         )

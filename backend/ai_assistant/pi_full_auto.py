@@ -24,7 +24,8 @@ from typing import Any
 from django.db.models import Q
 from django.utils import timezone
 
-from . import action_drafts, action_outcomes, business_actions, dws_bridge, pi_service as service
+from . import action_cards, action_drafts, action_outcomes, business_actions, dws_bridge, execution_guardrails, pi_service as service
+from . import replenishment_actions
 from .chat import audit
 from .pi_models import PiOperation, PiSession, PiWorkspace
 from .policy import AiError, canonical, choice, current_principal, digest, mutation, text, uid
@@ -277,6 +278,7 @@ def run_command(name: str, args: dict[str, Any], operation: PiOperation, princip
                 403,
             )
         dws_bridge.require_l1_admin(principal)
+        action_drafts.refuse_ignored(action_kind, raw_payload, title)
         clean_payload = action_drafts._validate_kind_payload(action_kind, raw_payload)
     except AiError as err:
         err.pre_dispatch = True
@@ -288,15 +290,39 @@ def run_command(name: str, args: dict[str, Any], operation: PiOperation, princip
     owner_email = principal.email.lower()
     started = timezone.now()
 
+    # Step 6-2: Emergency stop hard-blocks ALL automatic execution and auto-triggered drafts immediately.
+    execution_guardrails.check_emergency_stop(
+        principal=principal,
+        action_kind=action_kind,
+        request_id=request_id,
+        source="pi_full_auto" if full_auto else "pi_auto_trigger",
+    )
+
     # Ordering on out-of-date stock takes a person: the model setting the flag is not consent.
     ignores_stale = clean_payload.get("acknowledgeStale") is True or clean_payload.get("skipFreshnessCheck") is True
-    if not full_auto or ignores_stale:
+    # 发审批、发群收不回，采购清单发群草稿永久禁止免确认：全程授权也要本人输确认码。
+    needs_code = (
+        clean_payload.get("subAction") in replenishment_actions.ACTIONS
+        or clean_payload.get("purpose") == "purchase_sheet_group_notify"
+    )
+    # Step 6-4: Optional low-risk whitelist auto-approval (default OFF; hard-excludes high-risk actions in code).
+    low_risk_auto = (
+        not full_auto
+        and not ignores_stale
+        and not needs_code
+        and execution_guardrails.is_low_risk_auto_approved(action_kind, clean_payload)
+    )
+    if (not full_auto and not low_risk_auto) or ignores_stale or needs_code:
         # Read before the lock: it is the one row every AI write waits on.
         stock_warning = action_drafts.stale_stock_warning(action_kind, clean_payload, principal)
         described = None
-        if action_kind in business_actions.BUSINESS_KINDS:
+        if action_kind in business_actions.BUSINESS_KINDS | action_cards.CARD_KINDS:
             try:
-                described = business_actions.describe(action_kind, clean_payload, principal, web=True)
+                described = (
+                    business_actions.describe(action_kind, clean_payload, principal, web=True)
+                    if action_kind in business_actions.BUSINESS_KINDS
+                    else action_cards.describe(action_kind, clean_payload, principal)
+                )
             except AiError as err:
                 err.pre_dispatch = True
                 raise
@@ -343,19 +369,31 @@ def run_command(name: str, args: dict[str, Any], operation: PiOperation, princip
             "message": f"已生成待确认动作草稿（确认码 {confirm_code}，15 分钟内有效，尚未直接落库）。{next_step}",
         }
 
-    # Full-auto path: Phase 1 (inside mutation) — idempotency check + reserve confirmed ledger row
+    # Step 6-2: Hard guardrails before claiming ledger row (emergency stop -> per-turn cap A10 -> daily count & qty quota).
+    execution_guardrails.guard_automated_action(
+        action_kind,
+        clean_payload,
+        principal=principal,
+        operation_id=operation.id,
+        request_id=request_id,
+        source="low_risk_auto_approve" if low_risk_auto else "pi_full_auto",
+    )
+
+    # Full-auto / low-risk auto-approve path: Phase 1 (inside mutation) — idempotency check + reserve confirmed ledger row
+    exec_mode = "low_risk_auto_approve" if low_risk_auto else "full_auto"
     with mutation(principal):
-        existing = (
-            AiConfirmedActionDraft.objects.filter(
-                owner_email=owner_email,
-                action_kind=action_kind,
-                payload_digest=payload_digest,
-                status="executed",
-                receipt_json__contains=f'"operationId":"{operation.id}"',
-            )
-            .order_by("-created_at")
-            .first()
-        )
+        # By what would be written, not by its wording: a retry after a timeout renames it.
+        content = action_outcomes.content_digest(action_kind, clean_payload)
+        ran = AiConfirmedActionDraft.objects.filter(
+            owner_email=owner_email,
+            action_kind=action_kind,
+            status="executed",
+            receipt_json__contains=f'"operationId":"{operation.id}"',
+        ).order_by("-created_at")[:200]
+        sets_value = action_outcomes.sets_a_value(action_kind, clean_payload)
+        # A value is already at its target only if nothing of this kind was written since.
+        existing = next((row for row in ran[:1 if sets_value else 200]
+                         if action_outcomes.row_content_digest(row) == content), None)
         if existing is not None:
             rec = action_drafts.draft_record(existing)
             return {
@@ -368,12 +406,15 @@ def run_command(name: str, args: dict[str, Any], operation: PiOperation, princip
                 "title": rec["title"],
                 "summary": rec["summary"],
                 "receipt": rec["receipt"],
-                "message": f"本轮已自动执行过相同动作「{rec['title']}」（幂等防重命中，未重复写入）。",
+                "complete": not rec["shortfall"],
+                "message": (f"已经是这个状态：本轮刚执行过「{rec['title']}」，这次没有重复写入。" if sets_value
+                            else f"本轮已执行过内容相同的动作「{rec['title']}」，这次没有重复写入。")
+                + (f"上次没有全部成功：{rec['shortfall']}。" if rec["shortfall"] else "")
+                + ("" if sets_value else "用户确实要再建一份时，请他在新消息里说明。"),
             }
         now = timezone.now()
         # A write still running or with an unknown result is never started again, however it
         # is worded: the same content at any age, or the same kind of action in this turn.
-        content = action_outcomes.content_digest(action_kind, clean_payload)
         family = action_outcomes.action_family(clean_payload)
         pending = AiConfirmedActionDraft.objects.filter(
             Q(status="confirmed") | Q(status="failed", receipt_json__contains='"outcome":"unknown"'),
@@ -413,6 +454,12 @@ def run_command(name: str, args: dict[str, Any], operation: PiOperation, princip
             expires_at=now + timedelta(minutes=action_drafts.DRAFT_TTL_MINUTES),
             risk_level=action_drafts.RISK_BY_KIND.get(action_kind, "medium"),
             status="confirmed",
+            receipt_json=canonical({
+                "operationId": operation.id,
+                "requestId": request_id,
+                "executionMode": exec_mode,
+                "lowRiskAutoApproved": bool(low_risk_auto),
+            }),
             confirmed_at=now,
             created_at=now,
             updated_at=now,
@@ -439,7 +486,7 @@ def run_command(name: str, args: dict[str, Any], operation: PiOperation, princip
                 operation.id,
                 name,
                 "failed",
-                arguments={"actionKind": action_kind, "subAction": clean_payload.get("subAction"), "mode": "full_auto"},
+                arguments={"actionKind": action_kind, "subAction": clean_payload.get("subAction"), "mode": exec_mode},
                 provider_call_id=request_id,
                 error_code=failure.code,
                 duration=elapsed_ms,
@@ -447,7 +494,7 @@ def run_command(name: str, args: dict[str, Any], operation: PiOperation, princip
             )
         return {
             "ok": False,
-            "mode": "full_auto",
+            "mode": exec_mode,
             "autoExecuted": False,
             "draftId": draft_id,
             "actionKind": action_kind,
@@ -458,10 +505,15 @@ def run_command(name: str, args: dict[str, Any], operation: PiOperation, princip
     receipt_with_meta = {
         **receipt,
         "autoConfirmed": True,
+        "lowRiskAutoApproved": bool(low_risk_auto),
+        "executionMode": exec_mode,
         "operationId": operation.id,
         "requestId": request_id,
     }
     receipt_summary = _extract_receipt_summary(action_kind, clean_payload, receipt_with_meta)
+    missed = action_outcomes.shortfall(receipt_with_meta)
+    if missed:
+        receipt_summary["shortfall"] = missed
     elapsed_ms = int((timezone.now() - started).total_seconds() * 1000)
     # The write has happened: record that first, so a failing audit or chat event
     # cannot leave the draft looking unfinished.
@@ -480,7 +532,7 @@ def run_command(name: str, args: dict[str, Any], operation: PiOperation, princip
                 operation.id,
                 name,
                 "succeeded",
-                arguments={"actionKind": action_kind, "subAction": clean_payload.get("subAction"), "mode": "full_auto"},
+                arguments={"actionKind": action_kind, "subAction": clean_payload.get("subAction"), "mode": exec_mode},
                 result={"draftId": draft_id, **receipt_summary},
                 provider_call_id=request_id,
                 duration=elapsed_ms,
@@ -506,10 +558,19 @@ def run_command(name: str, args: dict[str, Any], operation: PiOperation, princip
     except Exception as error:
         logger.error("full_auto_record_failed draft=%s error=%s", draft_id, type(error).__name__)
 
+    mode_label = "低风险自动执行" if low_risk_auto else "全程自动授权"
+    message = (
+        f"已按当前会话【{mode_label}】处理「{title}」，但没有全部成功：{missed}。"
+        "请如实告诉用户哪些没有成功；不要自行重试，先核对。"
+        if missed else
+        f"已按当前会话【{mode_label}】直接落库执行成功：「{title}」。请向用户准确汇报回执中的单号、数量及链接。"
+    )
     return {
         "ok": True,
-        "mode": "full_auto",
+        "complete": not missed,
+        "mode": exec_mode,
         "autoExecuted": True,
+        "lowRiskAutoApproved": bool(low_risk_auto),
         "replayed": False,
         "draftId": draft_id,
         "actionKind": action_kind,
@@ -517,5 +578,5 @@ def run_command(name: str, args: dict[str, Any], operation: PiOperation, princip
         "summary": summary,
         "objectUrl": receipt_summary.get("objectUrl", ""),
         "receipt": receipt_with_meta,
-        "message": f"已按当前会话【全程自动授权】直接落库执行成功：「{title}」。请向用户准确汇报回执中的单号、数量及链接。",
+        "message": message,
     }

@@ -27,7 +27,7 @@ const statusLabel: Record<string, string> = { draft: "草稿", confirmed: "已�
 const basisLabel: Record<string, string> = { only: "只有这条在等", matched: "件数对得上", order: "按下单先后", overdue: "按下单先后", manual: "人工" };
 const actionLabel: Record<string, string> = {
   created: "新建计划", edited: "改草稿", confirmed: "确认", dingtalk_synced: "提交钉钉表", group_notified: "群通知",
-  received_set: "改到货数", received_cleared: "恢复自动计算", completed: "完成", cancelled: "取消",
+  submitted: "已提交审批", received_set: "改到货数", received_cleared: "恢复自动计算", completed: "完成", cancelled: "取消",
 };
 const fieldLabel: Record<string, string> = {
   productName: "货品名称", brand: "品牌", category: "分类", supplier: "供应商", buyer: "采购", operatorName: "运营",

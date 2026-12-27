@@ -18,7 +18,10 @@ export function confirmPartialText(data: unknown): string {
   const record = (value: unknown) => (value && typeof value === "object" ? value as Record<string, unknown> : {});
   const result = record(record(record(record(data).item).receipt).result);
   const failures = (Array.isArray(result.failures) ? result.failures : []).map(record);
-  if (!failures.length) return "";
+  if (!failures.length) {
+    const missed = record(record(data).item).shortfall;
+    return typeof missed === "string" && missed ? `没有全部成功：${missed}。请核对后再决定是否补做。` : "";
+  }
   const done = result.updatedCount ?? result.syncedCount ?? 0;
   const lines = failures.map((item) => {
     const name = String(item.name || item.planId || "未知条目");

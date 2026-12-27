@@ -160,8 +160,10 @@ def query_plans(options: dict[str, object]) -> dict[str, object]:
     total = rows.count()
     offset = (page - 1) * page_size
     page_rows = list(rows[offset : offset + page_size])
+    from .replenishment_review import with_submitted
+
     return {
-        "items": [plan_payload(plan) for plan in page_rows],
+        "items": with_submitted([plan_payload(plan) for plan in page_rows]),
         "pagination": {
             "page": page,
             "pageSize": page_size,

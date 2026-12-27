@@ -29,6 +29,13 @@ test("a partly successful batch says which failed and why", () => {
   assert.equal(confirmPartialText(null), "");
 });
 
+test("any other shortfall the server found is reported too", () => {
+  assert.equal(
+    confirmPartialText({ item: { shortfall: "群通知没有发出", receipt: { result: { ok: true } } } }),
+    "没有全部成功：群通知没有发出。请核对后再决定是否补做。",
+  );
+});
+
 test("both cards report it instead of plain success", async () => {
   for (const file of ["../app/ai-pending-drafts-bar.tsx", "../app/ai-projects-panel.tsx"]) {
     assert.match(await readFile(new URL(file, import.meta.url), "utf8"), /partial \|\| confirmFailureText/, file);

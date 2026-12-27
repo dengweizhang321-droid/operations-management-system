@@ -31,7 +31,7 @@ export async function forwardAiRequest(request: Request) {
       if ((await service.aiEnvironment()).AI_MARKET_V2_HUMAN_CAP_ENABLED !== "true")
         throw new PublicApiError(409, "conflict", "市场单报告费用上限审批尚未启用。");
     }
-    if (/^\/api\/ai\/(?:report-library|skill-packages|codex-guidance|prompt-settings|network-settings|browser-settings|dingtalk-settings|dingtalk-schedules(?:\/run)?|customer-service-auto-analysis-settings|models|model-costs|channels|space\/(?:profiles|templates))$/.test(url.pathname)) {
+    if (/^\/api\/ai\/(?:report-library|skill-packages|codex-guidance|prompt-settings|network-settings|browser-settings|dingtalk-settings|dingtalk-schedules(?:\/run)?|customer-service-auto-analysis-settings|execution-guardrails|models|model-costs|channels|space\/(?:profiles|templates))$/.test(url.pathname)) {
       if (principal.role !== "admin") throw new PublicApiError(403, "access_denied", "AI 管理仅允许管理员。");
       requireUnrestrictedDataScope(principal, "AI 管理");
     }
@@ -69,7 +69,7 @@ export async function forwardAiRequest(request: Request) {
       // model-costs aggregates chat receipts and Pi dispatches, and the network-search and
       // customer-service switch settings tables are writer-only; the reader database role
       // cannot read them, so Django serves these admin GETs on the writer.
-      ...(chatStatus || ((url.pathname === "/api/ai/models" || url.pathname === "/api/ai/model-costs" || url.pathname === "/api/ai/network-settings" || url.pathname === "/api/ai/customer-service-auto-analysis-settings") && read)
+      ...(chatStatus || url.pathname === "/api/ai/execution-guardrails" || ((url.pathname === "/api/ai/models" || url.pathname === "/api/ai/model-costs" || url.pathname === "/api/ai/network-settings" || url.pathname === "/api/ai/customer-service-auto-analysis-settings") && read)
         ? { service: "writer" as const }
         : (marketSourceQualification || url.pathname === "/api/ai/business-plan/preview" || /^\/api\/ai\/(?:reports|business-evidence)\/[A-Za-z0-9_-]{1,160}\/budget-preview$/.test(url.pathname)) && request.method === "POST"
           ? { service: "reader" as const }

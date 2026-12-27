@@ -141,12 +141,45 @@ def accept_occurrence(task_id, *, trigger_kind, occurrence_key, scheduled_at, _d
         return run, True
 
 
+def _check_run_guardrails(run_id, worker_id, *, now=None, exclude_run_id="", _daily_cycle=None):
+    """Step 6-1/6-2: Enforce emergency stop and daily task_executor quota before claim/handoff."""
+    from . import execution_guardrails, task_connectors
+    from .policy import AiError
+    run_meta = TaskRun.objects.select_related("task").filter(pk=identifier(run_id)).first()
+    if run_meta is None:
+        return
+    if run_meta.operation_id or run_meta.execution_ref:
+        return
+    if run_meta.status not in {"queued", "waiting_data", "leased"}:
+        return
+    try:
+        from sales.auth import Principal
+        actor = Principal(run_meta.task.owner_email, run_meta.task.owner_email,
+                          run_meta.task.actor_role, json.loads(run_meta.task.scope_json))
+        execution_guardrails.guard_automated_action(
+            "unified_task_run",
+            {},
+            principal=actor,
+            request_id=f"task-run-{run_meta.id}-{worker_id}",
+            source="unified_task_executor",
+            now=now,
+            exclude_run_id=exclude_run_id,
+        )
+    except AiError as err:
+        if err.code in {execution_guardrails.BLOCKED_BY_EMERGENCY_STOP, execution_guardrails.BLOCKED_BY_QUOTA}:
+            task_connectors._persist_blocked_run(run_meta.id, err.code, str(err))
+            raise
+        raise
+
+
 def claim(run_id, worker_id, *, now=None, _daily_cycle=None):
     """A lease may resume pre-delegation work, never re-dispatch an old effect."""
     if _daily_cycle is not None:
         require_daily_cycle(_daily_cycle)
     now = now or timezone.now()
     worker_id = identifier(worker_id, "执行者")
+    # Re-claiming an already leased run must not double-count itself.
+    _check_run_guardrails(run_id, worker_id, now=now, exclude_run_id=identifier(run_id), _daily_cycle=_daily_cycle)
     with mutation():
         run = TaskRun.objects.select_for_update().select_related("task", "revision").get(pk=identifier(run_id))
         if run.operation_id or run.execution_ref:
@@ -258,6 +291,12 @@ def handoff(run_id, worker_id, fence, operation_id, *, _daily_cycle=None):
     else:
         require_daily_cycle(_daily_cycle)
     from .pi_models import PiOperation
+    now = timezone.now()
+    run_pre = TaskRun.objects.select_related("task", "revision").get(pk=identifier(run_id))
+    check_lease(run_pre, worker_id, fence, now, _daily_cycle=_daily_cycle)
+    # Guardrails run only after executor admission and lease checks pass,
+    # and exclude this already-leased run from dailyCountLimit.
+    _check_run_guardrails(run_id, worker_id, now=now, exclude_run_id=run_pre.id, _daily_cycle=_daily_cycle)
     with mutation():
         run = TaskRun.objects.select_for_update().select_related("task", "revision").get(pk=identifier(run_id))
         check_lease(run, worker_id, fence, timezone.now(), _daily_cycle=_daily_cycle)

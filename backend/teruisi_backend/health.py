@@ -620,6 +620,21 @@ REQUIRED_INVENTORY_COLUMNS = {
         "plan_id", "lead_days", "lead_source", "lead_set_at", "due_date", "due_source",
         "grace_until", "recorded_at",
     },
+    "replenishment_submissions": {
+        "id", "source_key", "content_sha256", "confirmed_by", "confirmer_name", "status", "step",
+        "group_delivery_id", "group_status", "error", "detail", "lease_owner", "lease_until",
+        "created_at", "updated_at",
+    },
+    "replenishment_approvals": {
+        "id", "submission_id", "sequence", "main_plan_id", "mode", "status", "replaces_id",
+        "snapshot", "snapshot_sha256", "image_sha256", "progress", "execution_id",
+        "approval_url", "declared_by", "approval_status", "approval_checked_at",
+        "launch_started_at", "launched_at", "reject_notified_at", "purchase_notice_delivery_id",
+        "error", "created_at", "updated_at",
+    },
+    "replenishment_approval_items": {
+        "id", "approval_id", "plan_id", "position", "record_id", "record_no", "active",
+    },
 }
 REQUIRED_INVENTORY_WRITER_COLUMNS = {
     "inventory_tmall_warehouse_audits": {"id", "owner", "batch_id", "actor", "status", "result", "created_at"},
@@ -716,6 +731,9 @@ INVENTORY_WRITER_TABLE_PRIVILEGES = {
     "inventory_arrival_states": ("SELECT", "INSERT", "UPDATE"),
     "replenishment_plan_events": ("SELECT", "INSERT"),
     "replenishment_plan_baselines": ("SELECT", "INSERT"),
+    "replenishment_submissions": ("SELECT", "INSERT", "UPDATE"),
+    "replenishment_approvals": ("SELECT", "INSERT", "UPDATE"),
+    "replenishment_approval_items": ("SELECT", "INSERT", "UPDATE"),
 }
 INVENTORY_WRITER_AUTO_ID_TABLES = (
     "inventory_tmall_warehouse_facts",
@@ -725,6 +743,7 @@ INVENTORY_WRITER_AUTO_ID_TABLES = (
     "inventory_arrival_segments", "replenishment_plan_arrival_allocations",
     "replenishment_plan_arrival_overrides", "inventory_arrival_states",
     "replenishment_plan_events",
+    "replenishment_approvals", "replenishment_approval_items",
 )
 REQUIRED_WORKFLOW_COLUMNS = {
     "workflow_data_revisions": {"domain", "revision", "source_digest"},

@@ -2,9 +2,81 @@
 import json
 from .policy import current_principal
 
+EXECUTION_ENABLED = False
+
+
+def _persist_blocked_run(run_id: str, error_code: str, message: str) -> None:
+    if not run_id:
+        return
+    from django.utils import timezone
+    from .policy import canonical, identifier, mutation
+    from .task_models import TaskRun
+    now = timezone.now()
+    with mutation():
+        run = TaskRun.objects.select_for_update().filter(pk=identifier(run_id)).first()
+        if run is None or run.operation_id or run.execution_ref:
+            return
+        if run.status in {"succeeded", "failed", "unknown", "canceled", "expired", "missed"}:
+            return
+        try:
+            evidence = json.loads(run.evidence_json or "{}")
+        except ValueError:
+            evidence = {}
+        if not isinstance(evidence, dict):
+            evidence = {}
+        evidence.update({
+            "reason": error_code,
+            "blockedMessage": str(message)[:300],
+            "blockedAt": now.isoformat(),
+        })
+        run.status = "canceled"
+        run.error_code = error_code
+        run.evidence_json = canonical(evidence)
+        run.version += 1
+        run.updated_at = now
+        run.save(update_fields=["status", "error_code", "evidence_json", "version", "updated_at"])
+
+
+def guard_execution(
+    principal,
+    *,
+    action_kind: str = "unified_task_run",
+    payload=None,
+    operation_id: str = "",
+    task_id: str = "",
+    run_id: str = "",
+    request_id: str = "",
+):
+    """Step 6-1: Unified task executor pre-dispatch safety gate.
+
+    Always runs Step 6-2 guardrails (emergency stop -> per-turn limit -> daily quota)
+    before checking `EXECUTION_ENABLED` (default False), and persists blocked status on
+    `TaskRun` rather than pretending execution succeeded.
+    """
+    from . import execution_guardrails
+    from .policy import AiError
+    try:
+        guard_res = execution_guardrails.guard_automated_action(
+            action_kind,
+            payload if isinstance(payload, dict) else {},
+            principal=principal,
+            operation_id=operation_id,
+            request_id=request_id or f"task-guard-{task_id or 'unknown'}",
+            source="unified_task_executor",
+        )
+    except AiError as err:
+        _persist_blocked_run(run_id, err.code, str(err))
+        raise
+    if not EXECUTION_ENABLED:
+        err = AiError("统一任务执行器默认关闭，尚未启用", "task_executor_not_adopted", 409)
+        err.pre_dispatch = True
+        raise err
+    return guard_res
+
 
 def listing(principal, params=None):
     current_principal(principal, admin=True)
+    from . import execution_guardrails
     from .policy import AiError, fields, digest
     params = params or {}
     fields(params, {"draftOptions"})
@@ -17,7 +89,8 @@ def listing(principal, params=None):
         {"id": "netshop", "status": "existing_single_shop_readers",
          "capabilities": ["single_shop_authorized_read"], "automaticDependencyAdapterReady": False},
         {"id": "wechat", "status": "awaiting_account_type_and_api_permission", "capabilities": []}],
-        "executionEnabled": False}
+        "executionEnabled": EXECUTION_ENABLED,
+        "guardrails": execution_guardrails.public_summary()}
     if params.get("draftOptions") == "1":
         from . import models as m, report_library, pi_service
         library = report_library.snapshot()

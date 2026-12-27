@@ -1971,11 +1971,12 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
             const objectUrl = typeof d.objectUrl === "string" && d.objectUrl.startsWith("/") ? d.objectUrl : "";
             return <div key={`pi-auto-${item.eventSeq}`} className="ai-auto-receipt-card" role="status">
               <div className="ai-auto-receipt-head">
-                <span className="ai-auto-receipt-badge">⚡ 全程自动授权 · 已自动落库</span>
+                <span className="ai-auto-receipt-badge">⚡ 全程自动授权 · {summaryObj.shortfall ? "部分未成功" : "已自动落库"}</span>
                 <strong>{String(d.title || "系统业务动作")}</strong>
                 {typeof d.payloadDigest === "string" && d.payloadDigest && <code className="ai-auto-receipt-sha">SHA:{d.payloadDigest}</code>}
               </div>
               {typeof d.summary === "string" && d.summary && <p className="ai-auto-receipt-summary">{d.summary}</p>}
+              {typeof summaryObj.shortfall === "string" && summaryObj.shortfall && <p className="ai-auto-receipt-summary" role="alert">⚠️ 没有全部成功：{summaryObj.shortfall}</p>}
               <div className="ai-auto-receipt-meta">
                 {typeof summaryObj.warehouse === "string" && summaryObj.warehouse && <span>仓库：<strong>{summaryObj.warehouse}</strong></span>}
                 {typeof summaryObj.buyer === "string" && summaryObj.buyer && <span>采购员：<strong>{summaryObj.buyer}</strong></span>}

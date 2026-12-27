@@ -13,6 +13,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import time
 import uuid
 from typing import NoReturn
 
@@ -21,7 +22,7 @@ from django.db import transaction
 from django.utils import timezone
 
 from .errors import InventoryApiError
-from .models import ReplenishmentPlanItem
+from .models import ReplenishmentApproval, ReplenishmentApprovalItem, ReplenishmentPlanItem
 from .plan_evidence import record_event
 from .revisions import bump_revision
 from .write_requests import lock_active_authority
@@ -29,6 +30,7 @@ from .write_requests import lock_active_authority
 
 MAX_DWS_OUTPUT_BYTES = 1_048_576
 SYNC_LEASE = timedelta(minutes=5)
+RECHECK_AFTER = 60  # 秒：查过表以后隔了这么久才新建，先按计划编号再查一次
 NAME_SPLIT_RE = re.compile(r"[,，;；/、]+")
 RED_TAG_RE = re.compile(r"</?red>", re.I)
 REPLENISHMENT_MARKER_VERSION = 2
@@ -243,6 +245,7 @@ class DingTalkReplenishmentGateway:
     def __init__(self, target: DingTalkTarget | None = None, cli: DwsCli | None = None):
         self.target = target or load_target()
         self.cli = cli or DwsCli(self.target)
+        self._found: dict[tuple[str, str], object] = {}  # 这个实例里查到过的人和部门，不重复查
 
     def _field(self, key: str) -> dict[str, str]:
         return self.target.fields[key]
@@ -271,6 +274,17 @@ class DingTalkReplenishmentGateway:
                     code="service_unavailable",
                     status=503,
                 )
+        options = self.select_options()
+        for key, value in (("brand", plan.brand), ("warehouse", plan.warehouse), ("requiresInspection", "是" if plan.requires_inspection else "否")):
+            if value and value not in options[key]:
+                raise InventoryApiError(
+                    f"钉钉字段“{self._field(key)['name']}”没有选项“{value}”，请先在钉钉中维护该选项",
+                    code="invalid_request",
+                    status=422,
+                )
+
+    def select_options(self) -> dict[str, set[str]]:
+        """备货表里品牌、入库仓库、是否验货三个单选列现有的选项。"""
         options: dict[str, set[str]] = {}
         # Current DWS metadata advertises comma-separated field IDs, but the
         # live endpoint rejects that representation. Keep each request bound to
@@ -292,18 +306,14 @@ class DingTalkReplenishmentGateway:
             option_rows = field["config"].get("options")
             if not isinstance(option_rows, list):
                 raise InventoryApiError("钉钉单选字段配置无法确认", code="service_unavailable", status=503)
-            options[expected_id] = {
+            options[key] = {
                 str(option.get("name")) for option in option_rows if isinstance(option, dict) and option.get("name")
             }
-        for key, value in (("brand", plan.brand), ("warehouse", plan.warehouse), ("requiresInspection", "是" if plan.requires_inspection else "否")):
-            if value and value not in options.get(self._field(key)["id"], set()):
-                raise InventoryApiError(
-                    f"钉钉字段“{self._field(key)['name']}”没有选项“{value}”，请先在钉钉中维护该选项",
-                    code="invalid_request",
-                    status=422,
-                )
+        return options
 
     def _resolve_user(self, name: str) -> dict[str, str]:
+        if found := self._found.get(("user", name)):
+            return dict(found)
         payload = self.cli.run("contact", "user", "search", "--query", name)
         rows = payload.get("result")
         if not isinstance(rows, list):
@@ -320,7 +330,8 @@ class DingTalkReplenishmentGateway:
                 code="invalid_request",
                 status=422,
             )
-        return {"userId": matches.pop(), "corpId": self.target.corp_id}
+        found = self._found[("user", name)] = {"userId": matches.pop(), "corpId": self.target.corp_id}
+        return dict(found)
 
     def _resolve_users(self, value: str, *, multiple: bool) -> list[dict[str, str]]:
         names = list(dict.fromkeys(name.strip() for name in NAME_SPLIT_RE.split(value) if name.strip()))
@@ -333,6 +344,8 @@ class DingTalkReplenishmentGateway:
     def _resolve_department(self, name: str) -> list[dict[str, str]]:
         if not name.strip():
             return []
+        if found := self._found.get(("dept", name.strip())):
+            return [{"deptId": found}]
         payload = self.cli.run("contact", "dept", "search", "--query", name.strip())
         rows = payload.get("deptList")
         if not isinstance(rows, list):
@@ -351,7 +364,8 @@ class DingTalkReplenishmentGateway:
                 code="invalid_request",
                 status=422,
             )
-        return [{"deptId": next(iter(matches))}]
+        found = self._found[("dept", name.strip())] = next(iter(matches))
+        return [{"deptId": found}]
 
     @staticmethod
     def marker(plan_id: str) -> str:
@@ -363,7 +377,7 @@ class DingTalkReplenishmentGateway:
 
     def _cells(self, plan: ReplenishmentPlanItem) -> dict[str, object]:
         field = lambda key: self._field(key)["id"]
-        notes = plan.notes.strip()
+        notes = "\n".join(part for part in (main_row_note(plan.id), plan.notes.strip()) if part)
         cells: dict[str, object] = {
             field("productCode"): plan.product_code,
             field("productName"): plan.product_name,
@@ -485,7 +499,10 @@ class DingTalkReplenishmentGateway:
     def sync(self, plan: ReplenishmentPlanItem) -> tuple[str, str]:
         self._verify_schema(plan)
         cells = self._cells(plan)
+        checked = time.time()  # 用墙上时间：电脑睡着的时间要算进去
         matches = self._query_marker(plan.id)
+        if not matches and time.time() - checked > RECHECK_AFTER:  # 这么久了别处可能已经写上
+            matches = self._query_marker(plan.id)
         if len(matches) > 1:
             raise InventoryApiError(
                 "钉钉中存在多条相同系统计划记录，请先人工核对",
@@ -518,6 +535,18 @@ class DingTalkReplenishmentGateway:
         return str(verified[0]["recordId"]), outcome
 
 
+def main_row_note(plan_id: str) -> str:
+    """审批单上只显示主行的件数，所以主行备注开头说明整张有多少。其他行和单个货品返回空。"""
+    item = ReplenishmentApprovalItem.objects.filter(plan_id=plan_id, active=True).first()
+    if item is None:
+        return ""
+    approval = ReplenishmentApproval.objects.filter(id=item.approval_id).first()
+    rows = (approval.snapshot or {}).get("rows") if approval else None
+    if approval is None or approval.status == "voided" or approval.main_plan_id != plan_id or not rows or len(rows) < 2:
+        return ""
+    return f"本单共 {len(rows)} 个货品，合计 {sum(int(row['quantity']) for row in rows)} 件，明细见附图。"
+
+
 def _plan_digest(plan: ReplenishmentPlanItem) -> str:
     payload = {
         "markerVersion": REPLENISHMENT_MARKER_VERSION,
@@ -540,6 +569,10 @@ def _plan_digest(plan: ReplenishmentPlanItem) -> str:
         "coverageDaysTenths": plan.coverage_days_tenths,
         "notes": plan.notes,
     }
+    # 只有主行多这一项；别的计划摘要和以前一样，不会被当成要重传。
+    note = main_row_note(plan.id)
+    if note:
+        payload["mainRowNote"] = note
     canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 

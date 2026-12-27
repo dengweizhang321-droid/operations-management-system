@@ -18,7 +18,7 @@ import unicodedata
 from urllib.parse import quote, urlencode
 import uuid
 
-from . import action_outcomes
+from . import action_outcomes, replenishment_actions
 from .policy import AiError, canonical, digest, mutation
 from .project_models import AiConfirmedActionDraft
 
@@ -47,6 +47,8 @@ _ALLOWED = {
     "update_plan_status": {"planId", "planIds", "status", "plannedQuantity"},
     "sync_plan_to_dingtalk": {"planId", "planIds"},
     "notify_replenishment_group": {"planIds", "targetGroupName", "robotName"},
+    "submit_replenishment": {"items", "acknowledgeStale", "allowRepeat", *_PLAN_COMMON},
+    "replenishment_followup": {"step", "approvalId"},
     "update_guangdong_item": {"productCode", "leadDays", "bufferDays", "operatorName", "buyer", "risk", "riskReason"},
     "update_guangdong_supplier": {"supplier", "leadDays", "bufferDays"},
     "update_guangdong_category_rules": {"supplementCategories"},
@@ -74,6 +76,7 @@ _KIND_ACTIONS = {
         "batch_create_plans", "create_single_plan", "update_plan_status", "sync_plan_to_dingtalk",
         "notify_replenishment_group", "update_guangdong_item", "update_guangdong_supplier",
         "update_guangdong_category_rules", "update_guangdong_watchlist", "update_inventory_settings",
+        "submit_replenishment", "replenishment_followup",
     ),
     "workflow_operation_action": (
         "create_work_plan", "update_work_plan", "add_task_comment", "add_task_reminder",
@@ -91,6 +94,8 @@ _TITLES = {
     "update_plan_status": "修改备货计划状态",
     "sync_plan_to_dingtalk": "备货计划同步到钉钉表",
     "notify_replenishment_group": "发备货群通知",
+    "submit_replenishment": "新建备货计划并提交审批",
+    "replenishment_followup": "备货审批后续处理",
     "update_guangdong_item": "修改广东仓监控型号设置",
     "update_guangdong_supplier": "修改广东仓监控供应商周期",
     "update_guangdong_category_rules": "修改广东仓监控补充品类",
@@ -271,7 +276,9 @@ def _name(item: dict[str, Any]) -> str:
     return str(item.get("name") or item.get("title") or item.get("productName") or item.get("id") or "")
 
 
-def _plan_lines(plan_ids: list[str], principal, pins: dict[str, Any] | None) -> tuple[list[str], int]:
+def _plan_lines(
+    plan_ids: list[str], principal, pins: dict[str, Any] | None, *, submitted: list[str] | None = None,
+) -> tuple[list[str], int]:
     from . import system_actions
 
     lines, total = [], 0
@@ -279,6 +286,10 @@ def _plan_lines(plan_ids: list[str], principal, pins: dict[str, Any] | None) -> 
         plan = _item(_read(principal, system_actions._inventory_reader_base(),
                            "/api/inventory/replenishment", urlencode({"id": plan_id})))
         total += int(plan.get("plannedQuantity") or 0)
+        if submitted is not None and plan.get("submittedApproval"):
+            submitted.append(
+                f"注意：{_show(plan.get('productCode'))} {_show(str(plan.get('productName') or '')[:24])} "
+                f"已随 {_show(plan['submittedApproval'])} 提交审批，改了这里，审批单不会变")
         if pins is not None:
             pins.setdefault("plans", {})[plan_id] = {
                 "status": plan.get("status"), "plannedQuantity": plan.get("plannedQuantity")}
@@ -486,13 +497,18 @@ def _inventory(action: str, payload: dict[str, Any], principal, pins: dict[str, 
             principal, "/api/inventory/guangdong-monitor/watchlist", timeout=20).get("version")
     if action in {"batch_create_plans", "create_single_plan"}:
         return _creation_lines(action, payload)
+    if action == replenishment_actions.SUBMIT:
+        return replenishment_actions.submit_lines(payload, principal, pins)
+    if action == replenishment_actions.FOLLOWUP:
+        return replenishment_actions.followup_lines(payload, principal)
     if action == "update_plan_status":
         status = str(payload.get("status") or "")
         if status not in {"draft", "confirmed", "completed", "cancelled"}:
             raise _bad("status 必须是 draft/confirmed/completed/cancelled")
         ids = _plan_ids(payload)
-        rows, total = _plan_lines(ids, principal, pins)
-        lines = [f"对象：{len(ids)} 条备货计划，共 {total} 件", *rows]
+        submitted: list[str] = []
+        rows, total = _plan_lines(ids, principal, pins, submitted=submitted)
+        lines = [f"对象：{len(ids)} 条备货计划，共 {total} 件", *rows, *submitted]
         label = {"draft": "草稿", "confirmed": "已确认", "completed": "已完成", "cancelled": "已取消"}[status]
         lines.append(f"影响：状态改为「{label}」")
         if payload.get("plannedQuantity") is not None:
@@ -809,6 +825,8 @@ _ONE_RECORD = {"create_single_plan", "update_guangdong_item",
 def why_code_only(payload: dict[str, Any]) -> str:
     """Why a chat may not run this on a bare 「确认」, or "" for a single ordinary change."""
     action = str(payload.get("subAction") or "")
+    if action in replenishment_actions.ACTIONS:
+        return replenishment_actions.why_code_only(payload)
     if action == "notify_replenishment_group":
         return "它会发群消息"
     if action == "update_new_product_weekly_report_config":
@@ -836,6 +854,8 @@ def why_code_only(payload: dict[str, Any]) -> str:
 def describe(action_kind: str, payload: object, principal, *, web: bool = False,
              pins: dict[str, Any] | None = None) -> tuple[str, str, dict[str, Any]]:
     """Validate one request and return (title, summary, payload that will run)."""
+    if web and isinstance(payload, dict) and payload.get("subAction") in replenishment_actions.ACTIONS:
+        raise _bad(replenishment_actions.PRIVATE_ONLY)
     token = _limits.set(_CARD_LIMITS if web else _CHAT_LIMITS)
     try:
         return _describe(action_kind, payload, principal, pins)
@@ -942,6 +962,9 @@ def ai_note(title: str, summary: str) -> str:
     return f"附注（AI 填写，系统未核对，以上面的系统摘要为准）：{_clean(words)[:400]}" if words else ""
 
 
+REPLACED_DRAFT = "已被内容相同的新草稿取代"
+
+
 def bind_conversation(draft_id: str, conversation_id: str, principal) -> None:
     """Tie a fresh draft to the DingTalk conversation that asked for it (server side only)."""
     with mutation(principal):
@@ -964,7 +987,10 @@ def bind_conversation(draft_id: str, conversation_id: str, principal) -> None:
         # One live code per request with the same content, so it cannot be run twice.
         replaced = [other.id for other in others.filter(status="draft")[:200]
                     if action_outcomes.row_content_digest(other) == content]
-        others.filter(id__in=replaced).update(status="rejected", error_message="已被内容相同的新草稿取代")
+        others.filter(id__in=replaced).update(status="rejected", error_message=REPLACED_DRAFT)
+        if replaced and payload.get("subAction") in replenishment_actions.ACTIONS:
+            row.summary = action_outcomes.with_warning(
+                row.summary, "⚠️ 刚才那张内容相同的已作废，以这张为准", limit=None)
         row.summary = action_outcomes.with_warning(row.summary, action_outcomes.repeat_warning(
             row.owner_email, row.action_kind, payload, exclude_id=row.id), limit=None)
         row.save(update_fields=["payload_json", "payload_digest", "summary", "updated_at"])
