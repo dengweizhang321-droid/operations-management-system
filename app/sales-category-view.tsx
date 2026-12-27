@@ -12,6 +12,8 @@ import { HintBadge } from "./ui/hover-tip";
 import type { ReactNode } from "react";
 import SalesDetailDrawer, { detailRowProps } from "./sales-detail-drawer";
 import type { SalesSharedFilters, SalesSharedFilterOptions } from "./sales-filter-bar";
+import { AnalyticsSlideDrawer, CompositionStackBar, type CompositionSegment } from "./ui/analytics/analytics-primitives";
+import { buildSmoothAreaPath, buildSmoothPath, chartColorAt } from "./ui/charts/chart-utils";
 
 type CategoryMetric = {
   category: string;
@@ -177,7 +179,7 @@ const categoryOwnedUrlKeys = [
 // The shell owns `module` and `view=category`; this component only serializes its bounded analysis state.
 const validGranularities = new Set<CategoryGranularity>(["day", "week", "month"]);
 const validSortKeys = new Set<CategorySortKey>(["netSalesCents", "shareRate", "netQuantity", "refundRate", "refundAmountCents", "grossProfitCents", "grossMarginRate", "weekOverWeekRate", "yearOverYearRate"]);
-const chartColors = ["#3f7be0", "#29a77a", "#8a65d6", "#e7943f"];
+const chartColors = ["#396149", "#2d8a7e", "#d48a29", "#c84b58"];
 
 function positiveInteger(value: string | null, fallback: number, maximum: number) {
   const parsed = Number(value);
@@ -291,27 +293,86 @@ function MultiFilter({ label, values, selected, onChange, display }: {
 }
 
 function CategoryTrend({ data }: { data: CategoryAnalysisResponse }) {
+  const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
   const categories = data.ranking.slice(0, 4).map((item) => item.category);
   const periods = [...new Set(data.trend.items.map((item) => item.period))];
   const visibleValues = data.trend.items.filter((item) => categories.includes(item.category)).map((item) => item.netSalesCents);
   const minimum = Math.min(0, ...visibleValues);
   const maximum = Math.max(0, ...visibleValues);
   const span = Math.max(1, maximum - minimum);
-  const x = (index: number) => periods.length <= 1 ? 30 : 30 + index / (periods.length - 1) * 640;
-  const y = (value: number) => 30 + (maximum - value) / span * 140;
+  const padL = 46;
+  const padR = 16;
+  const padT = 18;
+  const padB = 30;
+  const width = 660;
+  const height = 228;
+  const pw = width - padL - padR;
+  const ph = height - padT - padB;
+  const x = (index: number) => periods.length <= 1 ? padL + pw / 2 : padL + (index / (periods.length - 1)) * pw;
+  const y = (value: number) => padT + ((maximum - value) / span) * ph;
   const zeroY = y(0);
-  return <section className="panel category-trend-panel">
-    <div className="category-section-heading"><div><span className="eyebrow">CATEGORY TREND</span><h2>品类统计周期趋势</h2><p>服务端按{data.trend.granularity === "day" ? "日" : data.trend.granularity === "week" ? "自然周" : "自然月"}汇总净销售额，最多展示前 {data.trend.categoryLimit} 个品类。</p></div><div className="category-trend-legend">{categories.map((category, index) => <span key={category}><i style={{ background: chartColors[index] }} />{category}</span>)}</div></div>
-    {periods.length > 0 ? <div className="category-trend-chart"><svg viewBox="0 0 700 210" role="img" aria-label="品类净销售额统计周期趋势">
-      <line x1="30" y1={zeroY} x2="670" y2={zeroY} className="category-chart-axis" />
-      {categories.map((category, categoryIndex) => {
-        const values = new Map(data.trend.items.filter((item) => item.category === category).map((item) => [item.period, item.netSalesCents]));
-        const points = periods.map((period, index) => `${x(index)},${y(values.get(period) ?? 0)}`).join(" ");
-        return <polyline key={category} points={points} fill="none" stroke={chartColors[categoryIndex]} strokeWidth="3" strokeLinejoin="round" strokeLinecap="round" />;
-      })}
-      {periods.map((period, index) => (periods.length <= 8 || index % Math.ceil(periods.length / 8) === 0) && <text key={period} x={x(index)} y="195" textAnchor="middle">{period.slice(5)}</text>)}
-    </svg></div> : <div className="table-state" role="status">当前筛选下没有可绘制的品类趋势。</div>}
-  </section>;
+  const yTicks = [0, 0.33, 0.66, 1].map((t) => minimum + span * t);
+
+  const seriesData = categories.map((category, categoryIndex) => {
+    const map = new Map(data.trend.items.filter((item) => item.category === category).map((item) => [item.period, item.netSalesCents]));
+    const pts = periods.map((period, index) => ({ x: x(index), y: y(map.get(period) ?? 0), value: map.get(period) ?? 0 }));
+    return { category, color: chartColors[categoryIndex % chartColors.length], pts };
+  });
+
+  const activePeriod = hoveredIdx !== null ? periods[hoveredIdx] : null;
+  return <article className="ar-panel category-trend-panel">
+    <div className="category-section-heading">
+      <div>
+        <h2>品类统计周期趋势</h2>
+        <p>按{data.trend.granularity === "day" ? "日" : data.trend.granularity === "week" ? "自然周" : "自然月"}汇总净销售额，悬停准星查看前 {data.trend.categoryLimit} 品类同步对比</p>
+      </div>
+      <div className="category-trend-legend">{categories.map((category, index) => <span key={category}><i style={{ background: chartColors[index % chartColors.length] }} />{category}</span>)}</div>
+    </div>
+    {periods.length > 0 ? <div className="ar-chart-stage category-trend-chart" onPointerLeave={() => setHoveredIdx(null)}>
+      <svg className="ar-chart-svg" viewBox={`0 0 ${width} ${height}`} role="img" aria-label="品类净销售额统计周期趋势">
+        {yTicks.map((yv, idx) => (
+          <g key={`yt-${idx}`}>
+            <line x1={padL} y1={y(yv)} x2={width - padR} y2={y(yv)} className="category-chart-axis" strokeDasharray="3 3" />
+            <text x={padL - 6} y={y(yv) + 3.5} textAnchor="end">{(yv / 1_000_000).toFixed(0)}万</text>
+          </g>
+        ))}
+        <line x1={padL} y1={zeroY} x2={width - padR} y2={zeroY} className="category-chart-axis" />
+        {seriesData[0] && seriesData[0].pts.length >= 2 && (
+          <path d={buildSmoothAreaPath(seriesData[0].pts, zeroY)} fill={seriesData[0].color} fillOpacity="0.11" />
+        )}
+        {seriesData.map((series) => (
+          series.pts.length === 1
+            ? <circle key={series.category} cx={series.pts[0].x} cy={series.pts[0].y} r="4" fill={series.color} />
+            : <path key={series.category} d={buildSmoothPath(series.pts)} fill="none" stroke={series.color} strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" />
+        ))}
+        {hoveredIdx !== null && (
+          <>
+            <line x1={x(hoveredIdx)} y1={padT} x2={x(hoveredIdx)} y2={padT + ph} stroke="#396149" strokeDasharray="3 3" strokeWidth="1.2" />
+            {seriesData.map((series) => {
+              const pt = series.pts[hoveredIdx];
+              return pt ? <circle key={`dot-${series.category}`} cx={pt.x} cy={pt.y} r="4.2" fill={series.color} stroke="#fff" strokeWidth="1.6" /> : null;
+            })}
+          </>
+        )}
+        {periods.map((period, index) => {
+          const hitW = periods.length <= 1 ? pw : pw / periods.length;
+          return <rect key={`hit-${period}`} x={Math.max(padL, x(index) - hitW / 2)} y={padT} width={Math.max(6, hitW)} height={ph} fill="transparent" className="ar-chart-hit" onPointerEnter={() => setHoveredIdx(index)} />;
+        })}
+        {periods.map((period, index) => (periods.length <= 8 || index % Math.ceil(periods.length / 8) === 0 || index === periods.length - 1) && <text key={period} x={x(index)} y={height - 8} textAnchor="middle">{period.slice(5)}</text>)}
+      </svg>
+      {activePeriod && hoveredIdx !== null && (
+        <div className="ar-chart-tooltip" style={{ right: 12, top: 8 }}>
+          <strong>{activePeriod}</strong>
+          {seriesData.map((series) => (
+            <div className="ar-chart-tooltip-row" key={series.category}>
+              <span><i style={{ display: "inline-block", width: 7, height: 7, borderRadius: "50%", background: series.color, marginRight: 5 }} />{series.category}</span>
+              <b>{formatCurrency(series.pts[hoveredIdx]?.value ?? 0)}</b>
+            </div>
+          ))}
+        </div>
+      )}
+    </div> : <div className="table-state" role="status">当前筛选下没有可绘制的品类趋势。</div>}
+  </article>;
 }
 
 const sortableColumns: Array<{ key: CategorySortKey; label: string }> = [
@@ -329,9 +390,9 @@ const sortableColumns: Array<{ key: CategorySortKey; label: string }> = [
 /** "parent" rolls 三级 labels up into their 二级类目; single-level majors look the same either way. */
 type SubdivisionLevel = "parent" | "leaf";
 
-function CategorySubdivisionTab({ identity, range, startDate, endDate, filters, onFiltersChange, channelOptions }: {
+function CategorySubdivisionTab({ identity, range, startDate, endDate, filters, onFiltersChange, channelOptions, workspaceSwitch }: {
   identity?: unknown; range?: string; startDate: string; endDate: string; filters: SalesSharedFilters;
-  onFiltersChange: (filters: SalesSharedFilters) => void; channelOptions: string[];
+  onFiltersChange: (filters: SalesSharedFilters) => void; channelOptions: string[]; workspaceSwitch: ReactNode;
 }) {
   const scopeKey = JSON.stringify([range, startDate, endDate, filters.channels, filters.platforms, filters.outletKeys, filters.productQuery.trim()]);
   const [view, setView] = useState<{ majorCategory: string; level: SubdivisionLevel; sortBy: SubdivisionSortKey; direction: SortDirection; page: number; scope: string }>(
@@ -345,12 +406,11 @@ function CategorySubdivisionTab({ identity, range, startDate, endDate, filters, 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [retryKey, setRetryKey] = useState(0);
-  const [expanded, setExpanded] = useState<string[]>([]);
+  const [drawerItem, setDrawerItem] = useState<{ title: string; subtitle: string; products: SubdivisionProduct[]; truncated: boolean } | null>(null);
   const [editing, setEditing] = useState("");
   const [newLabel, setNewLabel] = useState("");
   const [saving, setSaving] = useState(false);
   const [editError, setEditError] = useState("");
-  const [showUnclassified, setShowUnclassified] = useState(false);
   const generationRef = useRef(0);
   const data = result?.key === requestKey ? result.payload : null;
   const shown = data ?? (error ? result?.payload ?? null : null);
@@ -391,12 +451,16 @@ function CategorySubdivisionTab({ identity, range, startDate, endDate, filters, 
   }, [range, startDate, endDate, filters.channels, filters.platforms, filters.outletKeys, filters.productQuery, majorCategory, level, sortBy, direction, page, retryKey, requestKey]);
 
   const patchView = (patch: Partial<typeof view>) => setView({ ...view, page: 1, ...patch, scope: scopeKey });
-  const toggleExpanded = (label: string) => {
-    if (editing === label) setEditing("");
-    setExpanded((values) => values.includes(label) ? values.filter((value) => value !== label) : [...values, label]);
+  const openProductsDrawer = (item: SubdivisionMetric) => {
+    setEditing("");
+    setDrawerItem({
+      title: `${majorCategory} · ${item.subdivision}`,
+      subtitle: `净销售额 ${formatCurrency(item.netSalesCents)} · 净销量 ${formatCount(item.netQuantity)} · 共 ${formatCount(item.productCount)} 个货品`,
+      products: item.products,
+      truncated: item.productsTruncated,
+    });
   };
   const toggleEditing = (label: string) => {
-    setExpanded((values) => values.filter((value) => value !== label));
     setEditing((value) => value === label ? "" : label);
     setNewLabel(""); setEditError("");
   };
@@ -435,27 +499,24 @@ function CategorySubdivisionTab({ identity, range, startDate, endDate, filters, 
     </th>;
   };
 
-  const settingsPanel = <section className="panel category-filter-panel category-analysis-settings" aria-label="品类细分设置">
-    <div className="category-filter-heading"><div><span className="eyebrow">SUBDIVISION SETTINGS</span><h2>品类细分设置</h2><p>{startDate} 至 {endDate}{alignedPeriodNote(data)} · 公共筛选（渠道、平台、店铺、商品搜索）已同步应用；顶部品类多选不作用于品类细分；趋势固定按日。</p></div></div>
-    <div className="category-filter-layout">
-      <div className="category-level-field"><span>归集依据</span><strong>货品细分映射</strong><small>按吉客云规格代码归集，手动归类优先</small></div>
-      <div className="category-filter-controls">
-        <div className="category-filter-fields">
-          <MultiFilter label="渠道" values={channelOptions} selected={filters.channels} onChange={(channels) => onFiltersChange({ ...filters, channels })} />
-        </div>
-        <div className="category-filter-actions">
-          <button type="button" className="row-action" disabled={loading} onClick={() => setRetryKey((value) => value + 1)}>刷新品类细分</button>
-          <span>大类目</span>
-          <SearchableSelect ariaLabel="大类目" className="category-major-select" value={majorCategory}
-            options={majorOptions.length > 0 ? majorOptions : [{ value: majorCategory, label: majorCategory }]}
-            onChange={(value) => { setExpanded([]); setEditing(""); patchView({ majorCategory: value }); }} />
-          {hasLevels && <div className="segmented category-subdivision-level" role="group" aria-label="细分层级">
-            {([["parent", "按二级"], ["leaf", "按三级"]] as const).map(([key, label]) => <button type="button" key={key} className={level === key ? "active" : ""} aria-pressed={level === key}
-              onClick={() => { setExpanded([]); setEditing(""); patchView({ level: key }); }}>{label}</button>)}
-          </div>}
-          {filters.channels.length > 0 && <button type="button" className="secondary-button category-filter-reset" onClick={() => onFiltersChange({ ...filters, channels: [] })}>清空渠道</button>}
-        </div>
+  const settingsPanel = <section className="ar-ctx-bar category-workspace-bar" aria-label="品类细分设置">
+    <div className="ar-ctx-left">
+      {workspaceSwitch}
+      <SearchableSelect ariaLabel="大类目" className="category-major-select" value={majorCategory}
+        options={majorOptions.length > 0 ? majorOptions : [{ value: majorCategory, label: majorCategory }]}
+        onChange={(value) => { setDrawerItem(null); setEditing(""); patchView({ majorCategory: value }); }} />
+      {hasLevels && <div className="segmented category-subdivision-level" role="group" aria-label="细分层级">
+        {([["parent", "按二级"], ["leaf", "按三级"]] as const).map(([key, label]) => <button type="button" key={key} className={level === key ? "active" : ""} aria-pressed={level === key}
+          onClick={() => { setDrawerItem(null); setEditing(""); patchView({ level: key }); }}>{label}</button>)}
+      </div>}
+      <span className="ar-ctx-meta">{startDate} 至 {endDate}{alignedPeriodNote(data)} · 按货品细分映射归集，手动优先</span>
+    </div>
+    <div className="ar-ctx-right">
+      <div className="category-inline-filter">
+        <MultiFilter label="渠道" values={channelOptions} selected={filters.channels} onChange={(channels) => onFiltersChange({ ...filters, channels })} />
       </div>
+      {filters.channels.length > 0 && <button type="button" className="secondary-button category-filter-reset" onClick={() => onFiltersChange({ ...filters, channels: [] })}>清空渠道</button>}
+      <button type="button" className="row-action" disabled={loading} onClick={() => setRetryKey((value) => value + 1)}>刷新品类细分</button>
     </div>
     {(loading || error) && <div className={`category-filter-note ${error ? "error" : ""}`} role={error ? "alert" : "status"}>{error ? `${error}${shown ? "；当前仍显示上一次成功结果。" : ""}` : "正在读取当前范围，数据通过校验后显示。"}</div>}
   </section>;
@@ -481,31 +542,56 @@ function CategorySubdivisionTab({ identity, range, startDate, endDate, filters, 
       const unclassified = shown.unclassified;
       const coverage = shown.coverage;
       const covered = shown.mapping.coveredCategories.join("、");
-      const mappedProducts = coverage.manual.productCount + coverage.code.productCount + coverage.name_to_code.productCount + coverage.sales_name_to_code.productCount + coverage.name.productCount;
+      const nameToCodeCount = coverage.name_to_code.productCount + coverage.sales_name_to_code.productCount;
+      const mappedProducts = coverage.manual.productCount + coverage.code.productCount + nameToCodeCount + coverage.name.productCount;
+      const totalMatchedProducts = Math.max(1, mappedProducts + coverage.unclassified.productCount);
+      const coverageSegments: CompositionSegment[] = [
+        { key: "manual", label: "手动归类", value: coverage.manual.productCount, shareRate: coverage.manual.productCount / totalMatchedProducts, displayValue: `${formatCount(coverage.manual.productCount)} 款`, color: "#396149" },
+        { key: "code", label: "规格代码", value: coverage.code.productCount, shareRate: coverage.code.productCount / totalMatchedProducts, displayValue: `${formatCount(coverage.code.productCount)} 款`, color: "#2d8a7e" },
+        { key: "name_to_code", label: "名称转代码", value: nameToCodeCount, shareRate: nameToCodeCount / totalMatchedProducts, displayValue: `${formatCount(nameToCodeCount)} 款`, color: "#6c9a5e" },
+        { key: "name", label: "名称兜底", value: coverage.name.productCount, shareRate: coverage.name.productCount / totalMatchedProducts, displayValue: `${formatCount(coverage.name.productCount)} 款`, color: "#d48a29" },
+        { key: "unclassified", label: "未归类", value: coverage.unclassified.productCount, shareRate: coverage.unclassified.productCount / totalMatchedProducts, displayValue: `${formatCount(coverage.unclassified.productCount)} 款`, color: "#c84b58" },
+      ];
       return <>
         <section className="category-kpi-grid">
           <article><span>细分净销售额</span><strong>{formatCurrency(summary.netSalesCents)}</strong><small>共 {formatCount(summary.subdivisionCount)} 个细分，退款以负值参与</small></article>
           <article><span>净销量</span><strong>{formatCount(summary.netQuantity)}</strong><small>退货 {formatCount(summary.returnQuantity)} 件 · 退款 {formatCurrency(summary.refundAmountCents)}</small></article>
           {!subCostHidden && <article><span>毛利额</span><strong>{formatCurrency(summary.grossProfitCents ?? 0)}</strong><small>毛利率 {formatRate(summary.grossMarginRate ?? 0)}</small></article>}
-          <article><span>已归类货品</span><strong>{formatCount(mappedProducts)}</strong><small>手动 {formatCount(coverage.manual.productCount)} / 规格代码 {formatCount(coverage.code.productCount)} / 名称转代码 {formatCount(coverage.name_to_code.productCount + coverage.sales_name_to_code.productCount)} / 名称兜底 {formatCount(coverage.name.productCount)}</small></article>
+          <article><span>已归类货品</span><strong>{formatCount(mappedProducts)}</strong><small>映射覆盖率 {formatRate(mappedProducts / totalMatchedProducts)}</small></article>
           <article className={unclassified.visible ? "warning" : ""}><span>未归类货品</span><strong>{formatCount(coverage.unclassified.productCount)}</strong><small>{formatCurrency(unclassified.netSalesCents)} · 相当于已归类净额的 {formatRate(unclassified.shareRate)}</small></article>
         </section>
 
-        {unclassified.visible && <section className="category-unclassified-notice" role="note"><span>!</span><div><strong>存在未进入细分映射的货品</strong>
-          <p>{covered} 中有 {formatCount(coverage.unclassified.productCount)} 个货品未进入细分映射（净销售额 {formatCurrency(unclassified.netSalesCents)}），未计入细分。可到 系统设置 › 货品细分映射 查看并手动归类。{" "}
-            <button type="button" className="category-subdivision-toggle" aria-expanded={showUnclassified} onClick={() => setShowUnclassified((value) => !value)}>{showUnclassified ? "收起货品" : "展开货品"}</button></p>
-          {showUnclassified && <div className="data-table-wrap">{productTable(unclassified.products, unclassified.productsTruncated)}</div>}
-        </div></section>}
+        <section className="ar-panel" aria-label="细分映射归集覆盖结构">
+          <div className="ar-panel-head">
+            <div>
+              <h3>货品细分归集覆盖条</h3>
+              <p>覆盖分类：{covered} · 手动归类优先，按吉客云规格代码与名称兜底匹配</p>
+            </div>
+            {unclassified.visible && (
+              <button
+                type="button"
+                className="category-detail-button"
+                onClick={() => setDrawerItem({
+                  title: `${majorCategory} · 未归类货品`,
+                  subtitle: `共 ${formatCount(coverage.unclassified.productCount)} 个未归类货品 · 净销售额 ${formatCurrency(unclassified.netSalesCents)}（未计入细分合计）`,
+                  products: unclassified.products,
+                  truncated: unclassified.productsTruncated,
+                })}
+              >
+                抽屉查看未归类货品（{formatCount(coverage.unclassified.productCount)}）
+              </button>
+            )}
+          </div>
+          <CompositionStackBar segments={coverageSegments} compact ariaLabel="货品细分匹配方式分布" />
+        </section>
 
         {shown.details.pagination.total === 0 ? <section className="panel data-state" role="status"><span className="state-symbol">∅</span><strong>该大类目下还没有细分</strong><p>可在 系统设置 › 货品细分映射 查看映射；系统不会用模拟数据填充空结果。</p></section> : <section className="panel table-panel category-detail-panel">
           <div className="table-toolbar"><div className="title-with-hint"><h2>品类细分明细</h2><HintBadge content="贡献率以已归类细分合计为分母，未归类不计入；同比为去年同期净销售额变化；环比上周按截止日近 7 天对比此前 7 天；退货率按退款金额 ÷ 正向销售额计算。点击表头可在降序、升序间切换。" label="品类细分明细说明" /></div><span className="soft-tag">显示 {formatCount(shown.details.pagination.returned)} / {formatCount(shown.details.pagination.total)}{shown.details.pagination.truncated ? " · 后续页未加载" : ""}</span></div>
           <div className="data-table-wrap"><table className="data-table category-detail-table"><thead><tr><th>排名</th>{sortHeader("subdivision", levelName)}{visibleSubColumns.map((column) => sortHeader(column.key, column.label))}<th>细分趋势</th>{sortHeader("productCount", "货品数")}<th>操作</th></tr></thead><tbody>
             {shown.details.items.map((item, index) => {
-              const open = expanded.includes(item.subdivision);
               const editingRow = editing === item.subdivision;
               return <Fragment key={item.subdivision}>
-                <tr><td>{(shown.details.pagination.page - 1) * shown.details.pagination.pageSize + index + 1}</td><td><strong>{item.subdivision}</strong>{hasLevels && shownLevel === "leaf" && item.parent && item.parent !== item.subdivision && <small className="cell-note">二级：{item.parent}</small>}</td><td><strong>{formatCurrency(item.netSalesCents)}</strong></td><td>{formatRate(item.shareRate)}</td><td>{formatCount(item.netQuantity)}</td><td>{formatRate(item.refundRate)}</td><td>{formatCurrency(item.refundAmountCents)}</td>{!subCostHidden && <><td>{formatCurrency(item.grossProfitCents ?? 0)}</td><td className={(item.grossMarginRate ?? 0) < 0 ? "orange-text" : "green-text"}>{formatRate(item.grossMarginRate ?? 0)}</td></>}<td className={comparisonTone(item.yearOverYearRate)} title={`去年同期 ${formatCurrency(item.yearAgoNetSalesCents)}`}>{formatComparison(item.yearOverYearRate)}</td><td className={comparisonTone(item.weekOverWeekRate)} title={`近7天 ${formatCurrency(item.currentWeekNetSalesCents)}；此前7天 ${formatCurrency(item.previousWeekNetSalesCents)}`}>{formatComparison(item.weekOverWeekRate)}</td><td><CategoryDetailTrend item={item} /></td><td>{formatCount(item.productCount)}</td><td><div className="category-subdivision-actions"><button type="button" className="category-detail-button" aria-expanded={open} onClick={() => toggleExpanded(item.subdivision)}>{open ? "收起货品" : "查看货品"}</button>{canEditLabels && <button type="button" className="category-detail-button" aria-expanded={editingRow} onClick={() => toggleEditing(item.subdivision)}>{editingRow ? "收起编辑" : "编辑"}</button>}</div></td></tr>
-                {open && !editingRow && <tr className="category-subdivision-products"><td colSpan={subColSpan}>{productTable(item.products, item.productsTruncated)}</td></tr>}
+                <tr><td>{(shown.details.pagination.page - 1) * shown.details.pagination.pageSize + index + 1}</td><td><strong>{item.subdivision}</strong>{hasLevels && shownLevel === "leaf" && item.parent && item.parent !== item.subdivision && <small className="cell-note">二级：{item.parent}</small>}</td><td><strong>{formatCurrency(item.netSalesCents)}</strong></td><td>{formatRate(item.shareRate)}</td><td>{formatCount(item.netQuantity)}</td><td>{formatRate(item.refundRate)}</td><td>{formatCurrency(item.refundAmountCents)}</td>{!subCostHidden && <><td>{formatCurrency(item.grossProfitCents ?? 0)}</td><td className={(item.grossMarginRate ?? 0) < 0 ? "orange-text" : "green-text"}>{formatRate(item.grossMarginRate ?? 0)}</td></>}<td className={comparisonTone(item.yearOverYearRate)} title={`去年同期 ${formatCurrency(item.yearAgoNetSalesCents)}`}>{formatComparison(item.yearOverYearRate)}</td><td className={comparisonTone(item.weekOverWeekRate)} title={`近7天 ${formatCurrency(item.currentWeekNetSalesCents)}；此前7天 ${formatCurrency(item.previousWeekNetSalesCents)}`}>{formatComparison(item.weekOverWeekRate)}</td><td><CategoryDetailTrend item={item} /></td><td>{formatCount(item.productCount)}</td><td><div className="category-subdivision-actions"><button type="button" className="category-detail-button" onClick={() => openProductsDrawer(item)}>查看货品</button>{canEditLabels && <button type="button" className="category-detail-button" aria-expanded={editingRow} onClick={() => toggleEditing(item.subdivision)}>{editingRow ? "收起编辑" : "编辑"}</button>}</div></td></tr>
                 {editingRow && <tr className="category-subdivision-products category-subdivision-edit"><td colSpan={subColSpan}>
                   <p>细分：<strong>{item.subdivision}</strong>（{item.labelSource === "custom" ? "自定义" : "静态"}）</p>
                   <div className="category-subdivision-edit-row">
@@ -530,7 +616,19 @@ function CategorySubdivisionTab({ identity, range, startDate, endDate, filters, 
       </>;
     })();
 
-  return <>{settingsPanel}<StableReadContent owner={JSON.stringify([range, startDate, endDate])} identity={identity} pending={loading || !data} complete={Boolean(data)} error={Boolean(error)}>{body}</StableReadContent></>;
+  return <>
+    {settingsPanel}
+    <StableReadContent owner={JSON.stringify([range, startDate, endDate])} identity={identity} pending={loading || !data} complete={Boolean(data)} error={Boolean(error)}>{body}</StableReadContent>
+    <AnalyticsSlideDrawer
+      open={Boolean(drawerItem)}
+      title={drawerItem?.title ?? ""}
+      subtitle={drawerItem?.subtitle}
+      onClose={() => setDrawerItem(null)}
+      footer={<span>按当前统计周期与筛选汇总 · 最多展示前 50 款货品，更多可在「系统设置 › 货品细分映射」查看</span>}
+    >
+      {drawerItem && <div className="data-table-wrap">{productTable(drawerItem.products, drawerItem.truncated)}</div>}
+    </AnalyticsSlideDrawer>
+  </>;
 }
 
 export default function SalesCategoryView({ identity, range, startDate, endDate, filters, onFiltersChange, onFilterOptionsChange }: { identity?: unknown; range?: string; startDate: string; endDate: string; filters: SalesSharedFilters; onFiltersChange: (filters: SalesSharedFilters) => void; onFilterOptionsChange?: (options: SalesSharedFilterOptions) => void }) {
@@ -653,21 +751,21 @@ export default function SalesCategoryView({ identity, range, startDate, endDate,
     ?? (retainedOptions?.key === optionsScopeKey ? retainedOptions.options : { categories: [], channels: [], platforms: [], outlets: [], totals: { categories: 0, channels: 0, platforms: 0, outlets: 0 }, truncated: false, limit: 200 });
   const hasChannelFilter = filters.channels.length > 0;
 
-  const settingsPanel = (<section className="panel category-filter-panel category-analysis-settings" aria-label="品类分析设置">
-      <div className="category-filter-heading"><div><span className="eyebrow">CATEGORY SETTINGS</span><h2>品类分析设置</h2><p>{startDate} 至 {endDate}{alignedPeriodNote(data)} · 公共筛选已同步应用，渠道与趋势粒度为品类页专属设置。</p></div><span className="soft-tag">{data?.filtersApplied.dataScope.mode === "restricted" ? "已应用账号数据范围" : "全部授权范围"}</span></div>
-      <div className="category-filter-layout">
-        <div className="category-level-field"><span>当前分析层级</span><strong>一级品类</strong><small>品类以 ERP 商品主数据为准，暂无下级类目</small></div>
-        <div className="category-filter-controls">
-          <div className="category-filter-fields">
-            <MultiFilter label="渠道" values={filterOptions.channels} selected={filters.channels} onChange={(channels) => onFiltersChange({ ...filters, channels })} />
-          </div>
-          <div className="category-filter-actions">
-            <button type="button" className="row-action" disabled={loading} onClick={() => setRetryKey((value) => value + 1)}>刷新品类</button>
-            <span>趋势粒度</span>
-            <div className="segmented category-granularity" role="group" aria-label="品类趋势统计粒度">{(["day", "week", "month"] as const).map((value) => <button key={value} type="button" className={urlState.granularity === value ? "active" : ""} onClick={() => updateUrlState({ granularity: value })}>{value === "day" ? "按日" : value === "week" ? "按周" : "按月"}</button>)}</div>
-            {hasChannelFilter && <button type="button" className="secondary-button category-filter-reset" onClick={() => onFiltersChange({ ...filters, channels: [] })}>清空渠道</button>}
-          </div>
+  const workspaceSwitch = <div className="segmented" role="tablist" aria-label="品类分析工作区">{([["operations", "品类经营"], ["subdivision", "品类细分"]] as const).map(([key, label]) => <button type="button" key={key} role="tab" aria-selected={tab === key} className={tab === key ? "active" : ""} onClick={() => selectTab(key)}>{label}</button>)}</div>;
+  const settingsPanel = (<section className="ar-ctx-bar category-workspace-bar" aria-label="品类分析设置">
+      <div className="ar-ctx-left">
+        {workspaceSwitch}
+        <span className="ar-badge ar-badge-brand">一级品类（ERP主数据）</span>
+        <span className="ar-ctx-meta">{startDate} 至 {endDate}{alignedPeriodNote(data)}</span>
+        <span className="soft-tag">{data?.filtersApplied.dataScope.mode === "restricted" ? "已应用账号数据范围" : "全部授权范围"}</span>
+      </div>
+      <div className="ar-ctx-right">
+        <div className="category-inline-filter">
+          <MultiFilter label="渠道" values={filterOptions.channels} selected={filters.channels} onChange={(channels) => onFiltersChange({ ...filters, channels })} />
         </div>
+        <div className="segmented category-granularity" role="group" aria-label="品类趋势统计粒度">{(["day", "week", "month"] as const).map((value) => <button key={value} type="button" className={urlState.granularity === value ? "active" : ""} onClick={() => updateUrlState({ granularity: value })}>{value === "day" ? "按日" : value === "week" ? "按周" : "按月"}</button>)}</div>
+        {hasChannelFilter && <button type="button" className="secondary-button category-filter-reset" onClick={() => onFiltersChange({ ...filters, channels: [] })}>清空渠道</button>}
+        <button type="button" className="row-action" disabled={loading} onClick={() => setRetryKey((value) => value + 1)}>刷新品类</button>
       </div>
       {(filterOptions.truncated || loading || error) && <div className={`category-filter-note ${error ? "error" : ""}`} role={error ? "alert" : "status"}>{error || (loading ? "正在读取当前范围，数据通过校验后显示。" : `筛选选项每类最多返回 ${filterOptions.limit} 个，当前已截断。`)}</div>}
     </section>);
@@ -682,9 +780,8 @@ export default function SalesCategoryView({ identity, range, startDate, endDate,
   if (filters.productQuery.trim()) detailQuery.set("productQuery", filters.productQuery.trim());
   const drawer = detailCategory && <SalesDetailDrawer target={{ kind: "category", category: detailCategory }}
     query={detailQuery.toString()} identity={identity} onClose={closeCategoryDetail} />;
-  const tabNav = <div className="subnav outlet-subnav" role="tablist" aria-label="品类分析工作区">{([["operations", "品类经营"], ["subdivision", "品类细分"]] as const).map(([key, label]) => <button type="button" key={key} role="tab" aria-selected={tab === key} className={tab === key ? "active" : ""} onClick={() => selectTab(key)}>{label}</button>)}</div>;
-  const withContent = (content: ReactNode) => <div className="sales-category-view">{tabNav}{settingsPanel}<StableReadContent owner={JSON.stringify([range, startDate, endDate])} identity={identity} pending={loading || !data} complete={Boolean(data)} error={Boolean(error)}>{content}</StableReadContent>{drawer}</div>;
-  if (tab === "subdivision") return <div className="sales-category-view">{tabNav}<CategorySubdivisionTab identity={identity} range={range} startDate={startDate} endDate={endDate} filters={filters} onFiltersChange={onFiltersChange} channelOptions={filterOptions.channels} /></div>;
+  const withContent = (content: ReactNode) => <div className="sales-category-view ar-root">{settingsPanel}<StableReadContent owner={JSON.stringify([range, startDate, endDate])} identity={identity} pending={loading || !data} complete={Boolean(data)} error={Boolean(error)}>{content}</StableReadContent>{drawer}</div>;
+  if (tab === "subdivision") return <div className="sales-category-view ar-root"><CategorySubdivisionTab identity={identity} range={range} startDate={startDate} endDate={endDate} filters={filters} onFiltersChange={onFiltersChange} channelOptions={filterOptions.channels} workspaceSwitch={workspaceSwitch} /></div>;
   if (!data) return withContent(<section className="panel data-state sales-data-state" role={error ? "alert" : "status"}>
     <strong>{error ? "品类分析加载失败" : "正在汇总品类经营数据"}</strong><p>{error || "正在按当前范围汇总销售、退款和毛利…"}</p>
     {error && <button className="secondary-button" onClick={() => setRetryKey((value) => value + 1)}>重新加载</button>}
@@ -694,7 +791,25 @@ export default function SalesCategoryView({ identity, range, startDate, endDate,
   const visibleColumns = costHidden
     ? sortableColumns.filter((column) => column.key !== "grossProfitCents" && column.key !== "grossMarginRate")
     : sortableColumns;
-  const maxRankingSales = Math.max(1, ...data.ranking.map((item) => Math.max(0, item.netSalesCents)));
+  const mixSegments: CompositionSegment[] = [
+    ...data.structure.items.slice(0, 6).map((item, idx) => ({
+      key: item.category,
+      label: item.category,
+      value: Math.max(0, item.netSalesCents),
+      shareRate: Math.max(0, item.shareRate),
+      displayValue: `${formatCurrency(item.netSalesCents)}（${formatRate(item.shareRate)}）`,
+      subText: !costHidden ? `毛利 ${formatRate(item.grossMarginRate ?? 0)}` : undefined,
+      color: chartColorAt(idx),
+    })),
+    ...(data.structure.otherShareRate > 0 ? [{
+      key: "__other_cat__",
+      label: "其他品类",
+      value: Math.max(0, data.structure.otherNetSalesCents),
+      shareRate: Math.max(0, data.structure.otherShareRate),
+      displayValue: `${formatCurrency(data.structure.otherNetSalesCents)}（${formatRate(data.structure.otherShareRate)}）`,
+      color: "#8aa394",
+    }] : []),
+  ];
   return withContent(<>
     <section className="category-kpi-grid">
       <article><span>品类净销售额</span><strong>{formatCurrency(summary.netSalesCents)}</strong><small>销售额扣除退款，退款以负值参与</small></article>
@@ -707,11 +822,45 @@ export default function SalesCategoryView({ identity, range, startDate, endDate,
     {data.uncategorized.visible && <section className="category-unclassified-notice" role="note"><span>!</span><div><strong>存在未匹配品类的商品</strong><p>{formatCount(data.uncategorized.productCount)} 个商品未在 ERP 商品主数据或销售明细中找到品类，已统一归入“未分类”并参与总计、贡献率、趋势和明细核对。</p></div></section>}
 
     {summary.categoryCount === 0 ? <section className="panel data-state" role="status"><span className="state-symbol">∅</span><strong>当前筛选没有品类销售数据</strong><p>可清空筛选或切换顶部统计周期；系统不会用模拟数据填充空结果。</p></section> : <>
-      <section className="category-main-grid">
-        <article className="panel category-structure-panel"><div className="category-section-heading"><div><span className="eyebrow">SALES MIX</span><h2>品类结构占比</h2><p>贡献率由服务端按完整筛选范围计算，合计 {formatRate(data.structure.contributionRateTotal)}。</p></div></div><div className="category-structure-list">{data.structure.items.map((item, index) => <div key={item.category}><span className={`table-rank ${index < 3 ? `top-${index + 1}` : ""}`}>{item.rank}</span><div><strong>{item.category}</strong><small>{formatCurrency(item.netSalesCents)} · {formatRate(item.shareRate)}</small><i><b style={{ width: `${Math.max(0, Math.min(100, item.shareRate * 100))}%` }} /></i></div></div>)}{data.structure.otherNetSalesCents !== 0 && <div><span className="table-rank">+</span><div><strong>其他品类</strong><small>{formatCurrency(data.structure.otherNetSalesCents)} · {formatRate(data.structure.otherShareRate)}</small><i><b style={{ width: `${Math.max(0, Math.min(100, data.structure.otherShareRate * 100))}%` }} /></i></div></div>}</div></article>
-        <article className="panel category-ranking-panel"><div className="category-section-heading"><div><span className="eyebrow">CATEGORY RANKING</span><h2>品类销售排名</h2><p>按净销售额排序，退款负值已计入。</p></div></div><div className="category-ranking-list">{data.ranking.slice(0, 8).map((item) => <div key={item.category}><span>{item.rank}</span><div><strong>{item.category}</strong><i><b style={{ width: `${Math.max(2, Math.max(0, item.netSalesCents) / maxRankingSales * 100)}%` }} /></i></div><div><strong>{formatCurrency(item.netSalesCents)}</strong>{!costHidden && <small>毛利率 {formatRate(item.grossMarginRate ?? 0)}</small>}</div></div>)}</div></article>
+      <section className="ar-split-main">
+        <article className="ar-panel category-structure-panel">
+          <div className="category-section-heading">
+            <div>
+              <h2>品类结构与毛利排行</h2>
+              <p>合并占比与净额排行（合计贡献率 {formatRate(data.structure.contributionRateTotal)}），点击品类行可打开下钻抽屉</p>
+            </div>
+          </div>
+          <div style={{ marginTop: 10 }}>
+            <CompositionStackBar segments={mixSegments} compact showLegend={false} ariaLabel="品类净销售额构成条" />
+          </div>
+          <div className="category-structure-list">
+            {data.structure.items.map((item, index) => (
+              <div key={item.category} className="category-merged-row" onClick={() => setDetailCategory(item.category)}>
+                <span className={`table-rank ${index < 3 ? `top-${index + 1}` : ""}`}>{item.rank}</span>
+                <div>
+                  <strong>{item.category}</strong>
+                  <small>
+                    {formatCurrency(item.netSalesCents)} · {formatRate(item.shareRate)}
+                    {!costHidden ? ` · 毛利 ${formatRate(item.grossMarginRate ?? 0)}` : ""}
+                  </small>
+                  <i><b style={{ width: `${Math.max(0, Math.min(100, item.shareRate * 100))}%`, background: chartColorAt(index) }} /></i>
+                </div>
+              </div>
+            ))}
+            {data.structure.otherNetSalesCents !== 0 && (
+              <div>
+                <span className="table-rank">+</span>
+                <div>
+                  <strong>其他品类</strong>
+                  <small>{formatCurrency(data.structure.otherNetSalesCents)} · {formatRate(data.structure.otherShareRate)}</small>
+                  <i><b style={{ width: `${Math.max(0, Math.min(100, data.structure.otherShareRate * 100))}%`, background: "#8aa394" }} /></i>
+                </div>
+              </div>
+            )}
+          </div>
+        </article>
+        <CategoryTrend data={data} />
       </section>
-      <CategoryTrend data={data} />
       <section className="panel table-panel category-detail-panel">
         <div className="table-toolbar"><div className="title-with-hint"><h2>品类经营明细</h2><HintBadge content="同比为去年同期净销售额变化；环比上周按截止日近 7 天对比此前 7 天；退货率按退款金额 ÷ 正向销售额计算。" label="品类经营明细说明" /></div><span className="soft-tag">显示 {formatCount(data.details.pagination.returned)} / {formatCount(data.details.pagination.total)}{data.details.pagination.truncated ? " · 后续页未加载" : ""}</span></div>
         <div className="data-table-wrap"><table className="data-table category-detail-table"><thead><tr><th>排名</th><th>品类</th>{visibleColumns.map((column) => <th key={column.key}><button type="button" onClick={() => updateUrlState({ sortBy: column.key, direction: urlState.sortBy === column.key && urlState.direction === "desc" ? "asc" : "desc" })}>{column.label}{urlState.sortBy === column.key ? (urlState.direction === "desc" ? " ↓" : " ↑") : ""}</button></th>)}<th>品类趋势</th><th>详情</th></tr></thead><tbody>{data.details.items.map((item, index) => <tr key={item.category} {...detailRowProps(() => setDetailCategory(item.category))}><td>{(data.details.pagination.page - 1) * data.details.pagination.pageSize + index + 1}</td><td><strong>{item.category}</strong><span className="sales-detail-chevron" aria-hidden="true">›</span>{item.category === "未分类" && <small className="category-unclassified-tag">需补充映射</small>}</td><td><strong>{formatCurrency(item.netSalesCents)}</strong></td><td>{formatRate(item.shareRate)}</td><td>{formatCount(item.netQuantity)}</td><td>{formatRate(item.refundRate)}</td><td>{formatCurrency(item.refundAmountCents)}</td>{!costHidden && <><td>{formatCurrency(item.grossProfitCents ?? 0)}</td><td className={(item.grossMarginRate ?? 0) < 0 ? "orange-text" : "green-text"}>{formatRate(item.grossMarginRate ?? 0)}</td></>}<td className={comparisonTone(item.yearOverYearRate)} title={`去年同期 ${formatCurrency(item.yearAgoNetSalesCents)}`}>{formatComparison(item.yearOverYearRate)}</td><td className={comparisonTone(item.weekOverWeekRate)} title={`近7天 ${formatCurrency(item.currentWeekNetSalesCents)}；此前7天 ${formatCurrency(item.previousWeekNetSalesCents)}`}>{formatComparison(item.weekOverWeekRate)}</td><td><CategoryDetailTrend item={item} /></td><td><button type="button" className="category-detail-button" onClick={(event) => { event.stopPropagation(); setDetailCategory(item.category); }}>查看详情</button></td></tr>)}</tbody></table></div>

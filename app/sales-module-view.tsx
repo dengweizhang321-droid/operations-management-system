@@ -15,6 +15,8 @@ import { ProductSalesTrend, ShopSalesDistribution } from "./module-view-business
 import SalesDetailDrawer, { detailRowProps, SalesSparkline } from "./sales-detail-drawer";
 import type { DetailTarget } from "@/lib/sales/detail-response";
 import { InteractiveDonutChart } from "./ui/charts/InteractiveDonutChart";
+import { BcgQuadrantChart, CompositionStackBar, type CompositionSegment, type QuadrantDatum } from "./ui/analytics/analytics-primitives";
+import { chartColorAt } from "./ui/charts/chart-utils";
 import { createReloadableLazy } from "./shell/reloadable-lazy";
 import SalesFilterBar, { readSalesSharedFilters, writeSalesSharedFilters,
   type SalesSharedFilterOptions, type SalesSharedFilters } from "./sales-filter-bar";
@@ -86,80 +88,119 @@ function ChannelAnalysisView({
   }, rows[0]);
   const topThreeShare = Math.min(1, Math.max(0, rows.slice(0, 3).reduce((sum, item) => sum + item.shareRate, 0)));
   const concentrationLabel = topThreeShare >= .75 ? "集中度较高" : topThreeShare >= .5 ? "集中度适中" : "渠道较均衡";
-  const maxSales = Math.max(1, ...rows.map((item) => Math.max(0, item.netSalesCents)));
   const dimensionLabel = dimension === "shop" ? "店铺" : dimension === "channel" ? "销售渠道" : "平台";
   const dimensionPagination = dimension === "shop" ? pagination?.shop : dimension === "channel" ? pagination?.channel : pagination?.platform;
   const refundLeaderRate = refundLeader.grossSalesCents === 0 ? 0 : refundLeader.refundAmountCents / refundLeader.grossSalesCents;
 
+  const mixSegments: CompositionSegment[] = (() => {
+    const topRows = rows.slice(0, 5);
+    const list: CompositionSegment[] = topRows.map((item, idx) => ({
+      key: item.groupKey || item.name || String(idx),
+      label: item.name || "未分类",
+      value: Math.max(0, item.netSalesCents),
+      shareRate: Math.max(0, item.shareRate),
+      displayValue: `${formatCurrencyFromCents(item.netSalesCents)}（${formatRate(item.shareRate)}）`,
+      subText: `毛利 ${formatRate(item.grossMarginRate)}`,
+      color: chartColorAt(idx),
+    }));
+    const rest = rows.slice(5);
+    if (rest.length > 0) {
+      const restNet = rest.reduce((sum, item) => sum + item.netSalesCents, 0);
+      const restShare = Math.max(0, rest.reduce((sum, item) => sum + item.shareRate, 0));
+      if (restShare > 0) {
+        list.push({
+          key: "__other__",
+          label: `其余 ${rest.length} 个${dimensionLabel}`,
+          value: Math.max(0, restNet),
+          shareRate: restShare,
+          displayValue: `${formatCurrencyFromCents(restNet)}（${formatRate(restShare)}）`,
+          color: "#8aa394",
+        });
+      }
+    }
+    return list;
+  })();
+
+  const quadrantItems: QuadrantDatum[] = rows.slice(0, 14).map((item, index) => {
+    const refundRate = item.grossSalesCents === 0 ? 0 : item.refundAmountCents / item.grossSalesCents;
+    const needsAttention = item.grossMarginRate < current.grossMarginRate - .05 || refundRate > current.refundRate + .03;
+    const isCore = index < 3 && item.shareRate >= .1;
+    return {
+      key: item.groupKey || item.name || String(index),
+      label: item.name || "未分类",
+      subLabel: dimension === "shop" ? item.platform : undefined,
+      xValue: Math.max(0, item.netSalesCents),
+      yValue: item.grossMarginRate,
+      sizeValue: refundRate,
+      xFormatted: `${formatCurrencyFromCents(item.netSalesCents)}（占比 ${formatRate(item.shareRate)}）`,
+      yFormatted: formatRate(item.grossMarginRate),
+      sizeFormatted: formatRate(refundRate),
+      status: needsAttention ? "warn" : isCore ? "core" : "steady",
+      onClick: dimension === "shop" ? () => onOpenShop(item) : undefined,
+    };
+  });
+
   return (
-    <>
-      <section className="channel-analysis-toolbar" aria-label="渠道分析维度">
-        <div>
-          <span className="eyebrow">渠道经营诊断</span>
-          <h2>看清渠道贡献与经营质量</h2>
-          <p>从销售规模、利润质量和退货风险三个角度，识别核心渠道与改善机会。</p>
+    <div className="ar-root">
+      <section className="ar-ctx-bar" aria-label="渠道分析维度">
+        <div className="ar-ctx-left">
+          <span className="ar-live-dot" aria-hidden="true" />
+          <h2 className="ar-ctx-title">规模 × 毛利诊断舱</h2>
+          <span className="ar-badge ar-badge-brand">有效{dimensionLabel} {formatCount(rows.length)} 个</span>
+          <span className="ar-badge ar-badge-neutral">Top 3 集中度 {formatRate(topThreeShare)}（{concentrationLabel}）</span>
+          <span className="ar-ctx-meta">头部：{topChannel.name || "未分类"} {formatCurrencyFromCents(topChannel.netSalesCents)} · 综合毛利 {formatRate(current.grossMarginRate)}</span>
         </div>
-        <div className="segmented" role="group" aria-label="渠道分析口径">
-          <button type="button" className={dimension === "shop" ? "active" : ""} aria-pressed={dimension === "shop"} onClick={() => setDimension("shop")}>店铺明细</button>
-          <button type="button" className={dimension === "channel" ? "active" : ""} aria-pressed={dimension === "channel"} onClick={() => setDimension("channel")}>销售渠道</button>
-          <button type="button" className={dimension === "platform" ? "active" : ""} aria-pressed={dimension === "platform"} onClick={() => setDimension("platform")}>平台汇总</button>
-        </div>
-      </section>
-
-      <section className="channel-kpi-grid">
-        <article className="channel-kpi-card">
-          <div><span>有效{dimensionLabel}</span><i className="channel-kpi-icon blue">渠</i></div>
-          <strong>{formatCount(rows.length)}<small> 个</small></strong>
-          <p>本周期产生销售净额的{dimensionLabel}</p>
-        </article>
-        <article className="channel-kpi-card">
-          <div><span>头部{dimensionLabel}</span><i className="channel-kpi-icon purple">冠</i></div>
-          <strong>{formatCurrencyFromCents(topChannel.netSalesCents)}</strong>
-          <p title={topChannel.name}>{topChannel.name || "未分类"} · 占比 {formatRate(topChannel.shareRate)}</p>
-        </article>
-        <article className="channel-kpi-card">
-          <div><span>Top 3 集中度</span><i className="channel-kpi-icon orange">集</i></div>
-          <strong>{formatRate(topThreeShare)}</strong>
-          <p>{concentrationLabel} · 按销售净额计算</p>
-        </article>
-        <article className="channel-kpi-card">
-          <div><span>毛利表现最佳</span><i className="channel-kpi-icon green">利</i></div>
-          <strong>{formatRate(marginLeader.grossMarginRate)}</strong>
-          <p title={marginLeader.name}>{marginLeader.name || "未分类"} · 综合 {formatRate(current.grossMarginRate)}</p>
-        </article>
-      </section>
-
-      <section className="channel-analysis-grid">
-        <article className="panel channel-ranking-panel">
-          <SectionHeader title={`${dimensionLabel}贡献排行`} note="销售净额、占比与毛利率综合查看" />
-          <div className="channel-ranking-list">
-            {rows.slice(0, 8).map((item, index) => (
-              <div className="channel-ranking-row" key={item.groupKey || item.name || index}>
-                <span className={`channel-rank-number ${index < 3 ? `top-${index + 1}` : ""}`}>{index + 1}</span>
-                <div className="channel-ranking-main">
-                  <div><strong title={item.name}>{item.name || "未分类"}</strong><small>{formatCurrencyFromCents(item.netSalesCents)} · 占比 {formatRate(item.shareRate)} · 净销售同比 {formatNetSalesYearOverYear(item.salesYearOverYearRate)}</small></div>
-                  <span><i style={{ width: `${Math.max(2, Math.max(0, item.netSalesCents) / maxSales * 100)}%` }} /></span>
-                </div>
-                <div className="channel-ranking-margin"><small>毛利率</small><strong className={item.grossMarginRate < current.grossMarginRate ? "orange-text" : "green-text"}>{formatRate(item.grossMarginRate)}</strong></div>
-              </div>
-            ))}
+        <div className="ar-ctx-right">
+          <div className="segmented" role="group" aria-label="渠道分析口径">
+            <button type="button" className={dimension === "shop" ? "active" : ""} aria-pressed={dimension === "shop"} onClick={() => setDimension("shop")}>店铺明细</button>
+            <button type="button" className={dimension === "channel" ? "active" : ""} aria-pressed={dimension === "channel"} onClick={() => setDimension("channel")}>销售渠道</button>
+            <button type="button" className={dimension === "platform" ? "active" : ""} aria-pressed={dimension === "platform"} onClick={() => setDimension("platform")}>平台汇总</button>
           </div>
+        </div>
+      </section>
+
+      <section className="ar-panel" aria-label={`${dimensionLabel}净销售额占比色带`}>
+        <div className="ar-panel-head">
+          <div>
+            <h3>{dimensionLabel}净额份额分布</h3>
+            <p>按销售净额 100% 堆叠展示头部贡献与长尾格局，悬停可查金额与大毛利率</p>
+          </div>
+          <span className="ar-ctx-meta">综合大毛利率 {formatRate(current.grossMarginRate)} · 综合退货率 {formatRate(current.refundRate)} · 订单量 {formatCount(current.orderCount)}</span>
+        </div>
+        <CompositionStackBar segments={mixSegments} ariaLabel={`${dimensionLabel}净额占比分布条`} />
+      </section>
+
+      <section className="ar-split-main">
+        <article className="ar-panel">
+          <div className="ar-panel-head">
+            <div>
+              <h3>{dimensionLabel}规模 × 大毛利率四象限</h3>
+              <p>横轴为销售净额、纵轴为大毛利率、气泡面积映射退货率；{dimension === "shop" ? "点击店铺气泡可直接下钻经营明细抽屉" : "虚线为当前周期综合大毛利率基准"}</p>
+            </div>
+            <span className="ar-badge ar-badge-ok">基准毛利 {formatRate(current.grossMarginRate)}</span>
+          </div>
+          <BcgQuadrantChart
+            items={quadrantItems}
+            yBenchmark={current.grossMarginRate}
+            yBenchmarkLabel={`综合毛利 ${formatRate(current.grossMarginRate)}`}
+            ariaLabel={`${dimensionLabel}规模与大毛利率四象限气泡图`}
+          />
         </article>
 
-        <article className="panel channel-insight-panel">
-          <SectionHeader title="经营洞察" note="基于当前周期自动识别" />
+        <article className="ar-panel channel-insight-panel">
+          <SectionHeader title="质量分化洞察" note="基于当前周期自动识别核心、高利与退货风险" />
           <div className="channel-insight-list">
             <article>
               <span className="insight-badge blue">集中度</span>
-              <div><strong>{concentrationLabel}</strong><p>Top 3 {dimensionLabel}贡献 {formatRate(topThreeShare)} 的销售净额。</p></div>
+              <div><strong>{concentrationLabel}（Top 3 占 {formatRate(topThreeShare)}）</strong><p>头部{dimensionLabel}「{topChannel.name || "未分类"}」净销 {formatCurrencyFromCents(topChannel.netSalesCents)}，占比 {formatRate(topChannel.shareRate)}。</p></div>
             </article>
             <article>
-              <span className="insight-badge green">利润</span>
-              <div><strong title={marginLeader.name}>{marginLeader.name || "未分类"}</strong><p>毛利率 {formatRate(marginLeader.grossMarginRate)}，高于综合水平 {formatRate(marginLeader.grossMarginRate - current.grossMarginRate)}。</p></div>
+              <span className="insight-badge green">利润标杆</span>
+              <div><strong title={marginLeader.name}>{marginLeader.name || "未分类"} · {formatRate(marginLeader.grossMarginRate)}</strong><p>高于综合大毛利率 {formatRate(marginLeader.grossMarginRate - current.grossMarginRate)}，净销 {formatCurrencyFromCents(marginLeader.netSalesCents)}。</p></div>
             </article>
             <article>
-              <span className="insight-badge orange">退货</span>
-              <div><strong title={refundLeader.name}>{refundLeader.name || "未分类"}</strong><p>退货率 {formatRate(refundLeaderRate)}，为当前{dimensionLabel}中的最高值。</p></div>
+              <span className="insight-badge orange">退货风险</span>
+              <div><strong title={refundLeader.name}>{refundLeader.name || "未分类"} · {formatRate(refundLeaderRate)}</strong><p>为当前{dimensionLabel}退货率最高项，较综合水平 {refundLeaderRate >= current.refundRate ? `高 ${formatRate(refundLeaderRate - current.refundRate)}` : `低 ${formatRate(current.refundRate - refundLeaderRate)}`}。</p></div>
             </article>
           </div>
           <div className="channel-benchmark">
@@ -202,7 +243,7 @@ function ChannelAnalysisView({
           </table>
         </div>
       </section>
-    </>
+    </div>
   );
 }
 
