@@ -74,7 +74,7 @@
 .ai-workbench-markdown code { font-family:var(--font-family-mono,Consolas,monospace); background:#eef4f0; color:#396149; border-radius:3px; padding:2px 4px; font-size:.92em; }
 .ai-workbench-markdown pre code { background:transparent; padding:0; }
 .ai-workbench-markdown a { color:var(--color-brand); text-underline-offset:3px; }
-.ai-workbench-message-actions { display:flex; align-items:center; gap:15px; margin-top:7px; }
+.ai-workbench-message-actions { position:relative; display:flex; align-items:center; gap:15px; margin-top:7px; }
 .ai-workbench-message-actions time { font-size:12px; color:var(--color-text-muted); }
 .ai-workbench-message-actions .ai-workbench-text { font-size:12px; padding-left:0; }
 .ai-workbench-message-actions svg { height:14px; width:14px; }
@@ -308,7 +308,8 @@
 .ai-unified-chat .ai-workbench-message-actions time { margin-left:auto; font-size:11px; color:var(--color-text-muted); }
 
 /* Lightweight execution metadata popover anchored above message actions (flips below on top messages) */
-.ai-exec-pop { position:absolute; left:0; bottom:calc(100% + 6px); width:min(320px,calc(100vw - 40px)); padding:11px 13px; border:1px solid #d2ddd6; border-radius:12px; background:#fff; box-shadow:0 12px 32px rgba(20,36,26,.14); z-index:45; font-size:12px; color:var(--color-text-primary); }
+.ai-exec-pop { position:absolute; left:0; bottom:calc(100% + 6px); width:min(320px,calc(100vw - 40px)); max-height:min(360px,55vh); overflow-y:auto; padding:11px 13px; border:1px solid #d2ddd6; border-radius:12px; background:#fff; box-shadow:0 12px 32px rgba(20,36,26,.14); z-index:45; font-size:12px; color:var(--color-text-primary); }
+.ai-workbench-compact .ai-exec-pop { max-width:calc(100% - 8px); }
 .ai-exec-pop.is-below { bottom:auto; top:calc(100% + 6px); }
 .ai-exec-pop h5 { margin:0 0 8px; font-size:12px; font-weight:600; color:var(--color-text-secondary); }
 .ai-exec-pop dl { display:grid; gap:5px; margin:0; }
@@ -1308,6 +1309,57 @@
 .ai-composer-queue-btn.is-stop-ask:hover:not(:disabled) {
   background: #fbeae6;
   border-color: #c87b6b;
+}
+.ai-pending-stopped-ask-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 10px;
+  border: 1px solid #f0d7a8;
+  border-radius: 9px;
+  background: #fff9ed;
+  font-size: 12px;
+  line-height: 1.45;
+  color: #6f4a0d;
+}
+.ai-pending-stopped-ask-text {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ai-pending-stopped-ask-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.ai-pending-stopped-ask-primary {
+  height: 26px;
+  padding: 0 10px;
+  border: 1px solid #d9a043;
+  border-radius: 7px;
+  background: #c9861f;
+  color: #fff;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.ai-pending-stopped-ask-primary:hover:not(:disabled) {
+  background: #b17316;
+}
+.ai-pending-stopped-ask-primary:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+.ai-pending-stopped-ask-actions .ai-workbench-text {
+  padding: 2px 6px;
+  font-size: 12px;
+  color: #8a5a10;
+  white-space: nowrap;
 }
 
 /* B1-5: 结构化澄清卡 */

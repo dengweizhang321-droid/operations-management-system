@@ -316,6 +316,9 @@ function AiMarkdownInner({ content, partial = false, expandTables = false, codex
             const first = Array.isArray(children) ? children[0] : children;
             if (first && typeof first === "object" && "props" in first) {
               const codeProps = (first as { props?: { className?: string; children?: ReactNode } }).props;
+              if (codeProps?.className === "language-clarify" && (partial || analysis?.waiting)) {
+                return <span className="ai-workbench-stage">正在整理确认选项…</span>;
+              }
               if (analysis && codeProps?.className === "language-analysis") {
                 if (partial || analysis?.waiting) return <span className="ai-workbench-stage">正在整理图表…</span>;
                 const start = node?.position?.start.offset;

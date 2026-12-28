@@ -587,6 +587,7 @@ function AiAssistantView({
   const [messagePagination, setMessagePagination] = useState<AiMessagePagination>({ pageSize: 30, total: 0, returned: 0, truncated: false, hasMore: false, nextBefore: null });
   const [messageDraft, setMessageDraft] = useState("");
   const [queuedFollowUp, setQueuedFollowUp] = useState<{ conversationKey: string; turnGeneration: number; text: string } | null>(null);
+  const [pendingStoppedAsk, setPendingStoppedAsk] = useState<{ conversationKey: string; text: string } | null>(null);
   const [autoSendPending, setAutoSendPending] = useState<{ conversationId: string; conversationKey: string; turnGeneration: number; text: string } | null>(null);
   const [attachedImages, setAttachedImages] = useState<PendingChatImage[]>([]);
   const [attachedDocuments, setAttachedDocuments] = useState<PendingChatDocument[]>([]);
@@ -624,7 +625,7 @@ function AiAssistantView({
   const [loadingMoreConversations, setLoadingMoreConversations] = useState(false);
   const [loadingOlderMessages, setLoadingOlderMessages] = useState(false);
   const sendControllerRef = useRef<AbortController | null>(null);
-  const stopRequestRef = useRef<{ controller: AbortController; active: boolean } | null>(null);
+  const stopRequestRef = useRef<{ controller: AbortController; active: boolean; cancelPoll?: () => void } | null>(null);
   const refreshControllerRef = useRef<AbortController | null>(null);
   const conversationControllerRef = useRef<AbortController | null>(null);
   const messageControllerRef = useRef<AbortController | null>(null);
@@ -633,6 +634,7 @@ function AiAssistantView({
   const costSummaryControllerRef = useRef<AbortController | null>(null);
   const pendingChatRequestRef = useRef<PendingAiChatRequest | null>(null);
   const queuedFollowUpRef = useRef<{ conversationKey: string; turnGeneration: number; text: string } | null>(null);
+  const pendingStoppedAskRef = useRef<{ conversationKey: string; text: string } | null>(null);
   const pendingReplaceDraftRef = useRef("");
   const turnGenerationRef = useRef(0);
   const readyToAutoSendRef = useRef<{ conversationId: string; conversationKey: string; turnGeneration: number; text: string } | null>(null);
@@ -667,8 +669,39 @@ function AiAssistantView({
     queuedFollowUpRef.current = null;
     readyToAutoSendRef.current = null;
     pendingReplaceDraftRef.current = "";
+    pendingStoppedAskRef.current = null;
     setQueuedFollowUp(null);
     setAutoSendPending(null);
+    setPendingStoppedAsk(null);
+  }, []);
+  const parkPendingStoppedAsk = useCallback((conversationKey: string, text: string) => {
+    const item = { conversationKey, text };
+    pendingStoppedAskRef.current = item;
+    setPendingStoppedAsk(item);
+    setMessageDraft("");
+  }, []);
+  const scheduleAutoSend = useCallback((conversationId: string, text: string) => {
+    const conversationKey = `${chatModule}:${conversationId || "__new__"}`;
+    const turnGeneration = turnGenerationRef.current;
+    const item = { conversationKey, turnGeneration, text };
+    queuedFollowUpRef.current = item;
+    setQueuedFollowUp(item);
+    const pendingNext = { conversationId, conversationKey, turnGeneration, text };
+    readyToAutoSendRef.current = pendingNext;
+    setAutoSendPending(pendingNext);
+  }, [chatModule]);
+  const restorePendingStoppedAskToDraft = useCallback((reasonNotice?: string) => {
+    const parked = pendingStoppedAskRef.current;
+    if (!parked) return false;
+    pendingStoppedAskRef.current = null;
+    setPendingStoppedAsk(null);
+    setMessageDraft((current) => {
+      if (!current.trim()) return parked.text;
+      if (current.trim() === parked.text) return current;
+      return `${parked.text}\n${current}`;
+    });
+    if (reasonNotice) setNotice(reasonNotice);
+    return true;
   }, []);
   const restoreQueuedFollowUpToDraft = useCallback((reasonNotice: string) => {
     const queued = queuedFollowUpRef.current;
@@ -918,13 +951,15 @@ function AiAssistantView({
     const notDispatched = receipt.status === "failed" && receipt.dispatchState === "not_sent";
     const dispatchedFailed = receipt.status === "failed" && receipt.dispatchState === "dispatched";
     const terminal = receipt.status === "cancelled" || receipt.status === "stopped" || notDispatched || dispatchedFailed;
+    let restoredStoppedAsk = false;
     if (terminal) {
       if (!pendingReplaceDraftRef.current) {
         restoreQueuedFollowUpToDraft("上一轮未完成，排队消息已退回输入框草稿");
+        restoredStoppedAsk = restorePendingStoppedAskToDraft();
       } else {
         clearQueuedFollowUp(true);
       }
-      if (notDispatched || dispatchedFailed) rememberPending(null);
+      if (notDispatched || dispatchedFailed || receipt.status === "cancelled" || receipt.status === "stopped") rememberPending(null);
       if (receipt.conversationId) adoptDraftSettings(pendingChatRequestRef.current?.requestPayload, receipt.conversationId);
       pendingChatRequestRef.current = null;
       setRecoveryBlocked(false);
@@ -933,20 +968,21 @@ function AiAssistantView({
     } else {
       setRecoveryBlocked(true);
     }
+    const restoredSuffix = restoredStoppedAsk ? " 暂存的新问题已退回输入框草稿。" : "";
     switch (receipt.status) {
       case "cancelled":
-        setNotice("已保存停止请求，未向模型发送。");
+        setNotice(`已保存停止请求，未向模型发送。${restoredSuffix}`);
         break;
       case "stopped":
-        setNotice("已停止后续生成。已结束的模型调用和工具查询记录仍保留。");
+        setNotice(`已停止后续生成。已结束的模型调用和工具查询记录仍保留。${restoredSuffix}`);
         break;
       case "failed":
         setNotice(
-          notDispatched
+          (notDispatched
             ? "原请求已经结束，未向模型发送。"
             : dispatchedFailed
               ? "原请求已发送至模型但执行失败，未自动重发。已解除锁定，可重新提问或新建对话。"
-              : "原请求未确认，刷新可核对，也可新建对话。",
+              : "原请求未确认，刷新可核对，也可新建对话。") + restoredSuffix,
         );
         break;
       case "stopping":
@@ -958,7 +994,7 @@ function AiAssistantView({
       default:
         setNotice("停止尚未确认。已保留原请求号，请刷新核对，也可新建对话。");
     }
-  }, [rememberPending, setRecoveryBlocked, adoptDraftSettings, clearQueuedFollowUp, restoreQueuedFollowUpToDraft]);
+  }, [rememberPending, setRecoveryBlocked, adoptDraftSettings, clearQueuedFollowUp, restoreQueuedFollowUpToDraft, restorePendingStoppedAskToDraft]);
 
   const recoverPending = useCallback(async (signal: AbortSignal, explicitId?: string) => {
     let id = explicitId ?? null;
@@ -982,17 +1018,20 @@ function AiAssistantView({
       rememberPending(null);
       adoptDraftSettings(pendingChatRequestRef.current?.requestPayload, recovered.conversationId);
       pendingChatRequestRef.current = null;
+      const restoredStoppedAsk = restorePendingStoppedAskToDraft("原回复已同步完成，暂存的新问题已退回输入框草稿。");
       clearQueuedFollowUp(true);
       setRecoveryBlocked(false);
       setLiveAnswer(null);
-      setMessageDraft((current) => (originalPrompt && current.trim() === originalPrompt.trim() ? "" : current));
+      if (!restoredStoppedAsk) {
+        setMessageDraft((current) => (originalPrompt && current.trim() === originalPrompt.trim() ? "" : current));
+      }
       setMessages([]);
       setActiveConversationId(recovered.conversationId);
       await loadMessages(recovered.conversationId);
       if (signal.aborted || !mountedRef.current || generation !== navigationGenerationRef.current) return;
-      setNotice("上次回复已恢复，可继续提问。");
+      setNotice(restoredStoppedAsk ? "原回复已同步完成，暂存的新问题已退回输入框草稿。" : "上次回复已恢复，可继续提问。");
     } else setNotice("上次请求尚未确认完成。刷新可核对原请求，也可新建对话。");
-  }, [recoveryKey, chatModule, rememberPending, loadMessages, showUnfinishedReceipt, setRecoveryBlocked, adoptDraftSettings, clearQueuedFollowUp]);
+  }, [recoveryKey, chatModule, rememberPending, loadMessages, showUnfinishedReceipt, setRecoveryBlocked, adoptDraftSettings, clearQueuedFollowUp, restorePendingStoppedAskToDraft]);
 
   const refresh = useCallback(async () => {
     if (sendControllerRef.current || stopRequestRef.current?.active || conversationMutationRef.current) return;
@@ -1060,6 +1099,7 @@ function AiAssistantView({
 
   useEffect(() => { mountedRef.current = true; return () => {
     mountedRef.current = false;
+    stopRequestRef.current?.cancelPoll?.();
     sendControllerRef.current?.abort();
     refreshControllerRef.current?.abort();
     conversationControllerRef.current?.abort();
@@ -1071,17 +1111,21 @@ function AiAssistantView({
     costSummaryGenerationRef.current += 1;
   }; }, []);
 
-  const stopMessage = async () => {
+  const stopMessage = async (options?: { replaceDraft?: string }) => {
     const controller = sendControllerRef.current;
     const pending = pendingChatRequestRef.current;
     if (!controller || !pending || stopRequestRef.current?.active) return;
-    const hasReplaceDraft = Boolean(pendingReplaceDraftRef.current);
+    const replaceDraft = options?.replaceDraft?.trim() || pendingReplaceDraftRef.current.trim();
+    const hasReplaceDraft = Boolean(replaceDraft);
+    const targetConversationKey = currentConversationKey;
+    const stopNavGeneration = navigationGenerationRef.current;
+    const moduleForStop = pending.requestPayload.workspaceModule ?? chatModule;
     const restoredQueued = !hasReplaceDraft && restoreQueuedFollowUpToDraft("上一轮未完成，排队消息已退回输入框草稿");
-    const stop = { controller, active: true };
+    const stop: { controller: AbortController; active: boolean; cancelPoll?: () => void } = { controller, active: true };
     stopRequestRef.current = stop;
     setStopping(true);
     setNotice(hasReplaceDraft
-      ? "正在停止当前回复，新问题已保留在输入框草稿，停止完成后可点击发送。"
+      ? "正在停止当前回复，停止完成后将自动发送新问题…"
       : restoredQueued
         ? "正在保存停止请求… 上一轮未完成，排队消息已退回输入框草稿。"
         : "正在保存停止请求…");
@@ -1089,23 +1133,159 @@ function AiAssistantView({
     controller.abort();
     const current = () => mountedRef.current && stopRequestRef.current === stop
       && pendingChatRequestRef.current?.clientRequestId === pending.clientRequestId;
+    const stopStillCurrent = () => current() && navigationGenerationRef.current === stopNavGeneration;
+    const finalizeReplacedSend = (resolvedConvId: string | null | undefined) => {
+      if (!hasReplaceDraft) return;
+      const nextConvId = resolvedConvId ?? activeConversationId ?? "";
+      if (!mountedRef.current || stopRequestRef.current !== stop || navigationGenerationRef.current !== stopNavGeneration) return;
+      if (recoveryBlockedRef.current || !canChat || (contextError && pageContext)) {
+        setMessageDraft(replaceDraft);
+        setNotice(contextError && pageContext
+          ? "上一轮已停止，因当前页面上下文异常，新问题已保留在输入框草稿。"
+          : "上一轮已停止，新问题已保留在输入框草稿，确认后可点击发送。");
+        return;
+      }
+      scheduleAutoSend(nextConvId, replaceDraft);
+      setMessageDraft("");
+      setNotice("已停止上一轮回复，正在自动发送新问题…");
+    };
     try {
-      const receipt = await requestAiChatStop(pending.clientRequestId, pending.requestPayload.workspaceModule ?? "ai");
+      let receipt = await requestAiChatStop(pending.clientRequestId, pending.requestPayload.workspaceModule ?? "ai");
       if (!current()) return;
+
+      if (hasReplaceDraft && receipt.status === "stopping") {
+        setNotice("正在等待当前回复停止完成，随后将自动发送新问题…");
+        const pollController = new AbortController();
+        stop.cancelPoll = () => pollController.abort();
+        const maxPolls = 8;
+        let recoveredSuccessConvId: string | null = null;
+        for (let attempt = 0; attempt < maxPolls; attempt += 1) {
+          await new Promise<void>((resolve) => {
+            const timer = window.setTimeout(resolve, 400);
+            const onAbort = () => {
+              window.clearTimeout(timer);
+              resolve();
+            };
+            pollController.signal.addEventListener("abort", onAbort, { once: true });
+            if (pollController.signal.aborted) onAbort();
+          });
+          if (!stopStillCurrent() || pollController.signal.aborted) return;
+          try {
+            const recovered = await recoverAiWorkspaceRequest({
+              clientRequestId: pending.clientRequestId,
+              module: moduleForStop,
+              signal: pollController.signal,
+              isCurrent: stopStillCurrent,
+            });
+            if (!stopStillCurrent() || pollController.signal.aborted) return;
+            if (recovered && "status" in recovered) {
+              receipt = recovered;
+              if (receipt.status !== "stopping") break;
+            } else if (recovered && !("status" in recovered)) {
+              recoveredSuccessConvId = recovered.conversationId;
+              break;
+            }
+          } catch {
+            if (!stopStillCurrent() || pollController.signal.aborted) return;
+            // Ignore transient poll errors and keep bounded polling until attempts are exhausted.
+          }
+        }
+        stop.cancelPoll = undefined;
+        if (recoveredSuccessConvId) {
+          rememberPending(null);
+          adoptDraftSettings(pendingChatRequestRef.current?.requestPayload, recoveredSuccessConvId);
+          pendingChatRequestRef.current = null;
+          clearQueuedFollowUp(true);
+          setRecoveryBlocked(false);
+          setLiveAnswer(null);
+          setMessages([]);
+          if (recoveredSuccessConvId !== activeConversationId) skipAutoLoadConversationRef.current = recoveredSuccessConvId;
+          setActiveConversationId(recoveredSuccessConvId);
+          await loadMessages(recoveredSuccessConvId).catch(() => undefined);
+          finalizeReplacedSend(recoveredSuccessConvId);
+          return;
+        }
+      }
+
       if (receipt.status === "succeeded") {
-        await recoverPending(new AbortController().signal, pending.clientRequestId);
-      } else {
-        showUnfinishedReceipt(receipt);
-        if ((receipt.status === "cancelled" || receipt.status === "stopped")
-          && receipt.conversationId && receipt.conversationId === activeConversationId) {
-          await loadMessages(receipt.conversationId).catch(() => undefined);
+        if (!hasReplaceDraft) {
+          await recoverPending(new AbortController().signal, pending.clientRequestId);
+          return;
+        }
+        const pollController = new AbortController();
+        stop.cancelPoll = () => pollController.abort();
+        let recoveredSuccessConvId: string | null = null;
+        try {
+          const recovered = await recoverAiWorkspaceRequest({
+            clientRequestId: pending.clientRequestId,
+            module: moduleForStop,
+            signal: pollController.signal,
+            isCurrent: stopStillCurrent,
+          });
+          if (!stopStillCurrent()) return;
+          if (recovered && "status" in recovered) {
+            receipt = recovered;
+          } else if (recovered && !("status" in recovered)) {
+            recoveredSuccessConvId = recovered.conversationId;
+          }
+        } catch {
+          if (!stopStillCurrent()) return;
+        } finally {
+          stop.cancelPoll = undefined;
+        }
+        if (recoveredSuccessConvId) {
+          rememberPending(null);
+          adoptDraftSettings(pendingChatRequestRef.current?.requestPayload, recoveredSuccessConvId);
+          pendingChatRequestRef.current = null;
+          clearQueuedFollowUp(true);
+          setRecoveryBlocked(false);
+          setLiveAnswer(null);
+          setMessages([]);
+          if (recoveredSuccessConvId !== activeConversationId) skipAutoLoadConversationRef.current = recoveredSuccessConvId;
+          setActiveConversationId(recoveredSuccessConvId);
+          await loadMessages(recoveredSuccessConvId).catch(() => undefined);
+          finalizeReplacedSend(recoveredSuccessConvId);
+          return;
+        }
+        if (receipt.status === "succeeded") {
+          setRecoveryBlocked(true);
+          parkPendingStoppedAsk(targetConversationKey, replaceDraft);
+          setNotice("原回复结果待核实（已保留原请求号）。可将新问题在新对话发送，或稍后刷新核对原请求。");
+          return;
+        }
+      }
+
+      const notDispatched = receipt.status === "failed" && receipt.dispatchState === "not_sent";
+      const dispatchedFailed = receipt.status === "failed" && receipt.dispatchState === "dispatched";
+      const terminal = receipt.status === "cancelled" || receipt.status === "stopped" || notDispatched || dispatchedFailed;
+      if (hasReplaceDraft && terminal && receipt.conversationId && receipt.conversationId !== activeConversationId) {
+        skipAutoLoadConversationRef.current = receipt.conversationId;
+      }
+      showUnfinishedReceipt(receipt);
+      if ((receipt.status === "cancelled" || receipt.status === "stopped")
+        && receipt.conversationId && receipt.conversationId === activeConversationId) {
+        await loadMessages(receipt.conversationId).catch(() => undefined);
+      } else if (hasReplaceDraft && terminal && receipt.conversationId) {
+        await loadMessages(receipt.conversationId).catch(() => undefined);
+      }
+      if (hasReplaceDraft) {
+        if (terminal) {
+          finalizeReplacedSend(receipt.conversationId);
+        } else if (stopStillCurrent()) {
+          parkPendingStoppedAsk(targetConversationKey, replaceDraft);
         }
       }
     } catch {
       if (!current()) return;
       setRecoveryBlocked(true);
-      setNotice("已停止等待，停止请求尚未确认。请刷新核对原请求，也可新建对话。");
+      if (hasReplaceDraft) {
+        parkPendingStoppedAsk(targetConversationKey, replaceDraft);
+        setNotice("已停止等待，停止请求尚未确认。原对话已锁定防重复扣费，可将新问题在新对话发送。");
+      } else {
+        setNotice("已停止等待，停止请求尚未确认。请刷新核对原请求，也可新建对话。");
+      }
     } finally {
+      stop.cancelPoll = undefined;
       pendingReplaceDraftRef.current = "";
       stop.active = false;
       if (mountedRef.current && stopRequestRef.current === stop) setStopping(false);
@@ -1159,9 +1339,11 @@ function AiAssistantView({
     setMessageDraft(trimmed);
     queuedFollowUpRef.current = null;
     readyToAutoSendRef.current = null;
+    pendingStoppedAskRef.current = null;
     setAutoSendPending(null);
     setQueuedFollowUp(null);
-    void stopMessage();
+    setPendingStoppedAsk(null);
+    void stopMessage({ replaceDraft: trimmed });
   };
 
   // Per-conversation settings live in this browser only; they are re-read when the conversation changes.
@@ -1279,8 +1461,10 @@ function AiAssistantView({
     queuedFollowUpRef.current = null;
     readyToAutoSendRef.current = null;
     pendingReplaceDraftRef.current = "";
+    pendingStoppedAskRef.current = null;
     setQueuedFollowUp(null);
     setAutoSendPending(null);
+    setPendingStoppedAsk(null);
     if (overrideMessage === undefined) {
       setMessageDraft("");
       setAttachedImages([]);
@@ -1593,8 +1777,7 @@ function AiAssistantView({
     return true;
   };
 
-  const startNewConversation = () => {
-    if (conversationBusy || conversationMutationRef.current) return;
+  const resetToNewConversation = () => {
     navigationGenerationRef.current += 1;
     clearQueuedFollowUp(true);
     rememberPending(null);
@@ -1614,6 +1797,27 @@ function AiAssistantView({
     setError("");
     setNotice("");
     setSelectedModelId(availableChatModels.find((model) => model.isDefault)?.id || availableChatModels[0]?.id || "");
+    if (settingsEnabled) {
+      setChatSettings(readChatSettings(chatSettingsKey(settingsOwner, chatModule, "")));
+    }
+  };
+
+  const startNewConversation = () => {
+    if (conversationBusy || conversationMutationRef.current) return;
+    resetToNewConversation();
+  };
+
+  const sendPendingStoppedAskInNew = () => {
+    const parked = pendingStoppedAskRef.current;
+    const nextText = parked?.text.trim() ?? "";
+    if (!nextText || conversationBusy || conversationMutationRef.current || sendControllerRef.current || stopRequestRef.current?.active || !canChat) return;
+    resetToNewConversation();
+    scheduleAutoSend("", nextText);
+  };
+
+  const dismissPendingStoppedAsk = () => {
+    pendingStoppedAskRef.current = null;
+    setPendingStoppedAsk(null);
   };
 
   const openConversation = async (conversationId: string) => {
@@ -2084,10 +2288,13 @@ function AiAssistantView({
       onCompressContext={() => void compressConversationContext()}
       error={error} notice={notice} context={pageContext} contextError={contextError} liveAnswer={liveAnswer}
       queuedFollowUp={queuedFollowUp && queuedFollowUp.conversationKey === currentConversationKey ? queuedFollowUp.text : ""}
+      pendingStoppedAsk={pendingStoppedAsk && pendingStoppedAsk.conversationKey === currentConversationKey ? pendingStoppedAsk.text : ""}
       onQueueFollowUp={queueFollowUp}
       onCancelQueuedFollowUp={cancelQueuedFollowUp}
       onEditQueuedFollowUp={editQueuedFollowUp}
       onStopAndAsk={stopAndAsk}
+      onSendPendingStoppedAskInNew={sendPendingStoppedAskInNew}
+      onDismissPendingStoppedAsk={dismissPendingStoppedAsk}
       onSelectClarification={handleSelectClarification}
       onDraft={setMessageDraft} onSend={() => void sendMessage()} onStop={() => void stopMessage()}
       onNew={startNewConversation} onOpen={id => { setLiveAnswer(null); void openConversation(id); }}

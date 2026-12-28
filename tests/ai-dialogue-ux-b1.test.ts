@@ -2,14 +2,20 @@ import assert from "node:assert/strict";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
+import { setTimeout as wait } from "node:timers/promises";
+import { build } from "esbuild";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import AiChatWorkbench, {
   AiChatClarificationCard,
+  computeExecPopoverBelow,
+  computeExecPopoverMaxHeight,
   ExecutionPopover,
   ToolStepsTimeline,
   type AiWorkbenchProps,
 } from "../app/ai-chat-workbench";
+import AiMarkdown from "../app/ai-markdown";
+import { piFailureLabel } from "../app/ai-pi-agent-view";
 import type { AiExecutionInfo, AiToolStepInfo } from "../lib/ai/model-generation";
 
 function makeProps(overrides: Partial<AiWorkbenchProps> = {}): AiWorkbenchProps {
@@ -566,4 +572,388 @@ test("app/ has zero remaining legacy 小特 wording and Pi active foreground pol
   assert.match(assistantSource, /clearQueuedFollowUp\(true\);\s*setActiveConversationId\(newConv\.id\);/);
   assert.match(assistantSource, /const handleSelectClarification = \(_messageId: string, answerText: string\): boolean =>/);
   assert.match(assistantSource, /\[autoSendPending, sending, stopping, recoveryBlocked/);
+});
+
+test("stopAndAsk auto-sends after terminal stop receipt and parks safely with new-chat CTA on unknown/stopping", async t => {
+  type Node = { type: unknown; props: { children?: unknown[] } };
+  type Ref = { current: unknown };
+  type HooksState = { values: unknown[]; refs: Ref[]; callbacks: Array<{ fn: unknown; deps?: unknown[] }>; effectDeps: Array<unknown[] | undefined>; stateIndex: number; refIndex: number; callbackIndex: number; effectIndex: number; effects: Array<() => unknown> };
+  type Post = { clientRequestId: string; message: string; conversationId?: string; extraInstructions?: string; promptPreset?: string; thinkingLevel?: string };
+  let active: HooksState;
+  const depsEqual = (prev: unknown[] | undefined, next: unknown[] | undefined) =>
+    Boolean(prev && next && prev.length === next.length && prev.every((v, i) => Object.is(v, next[i])));
+  const hooks = {
+    useState(initial: unknown) {
+      const current = active;
+      const index = current.stateIndex++;
+      if (!(index in current.values)) current.values[index] = typeof initial === "function" ? initial() : initial;
+      return [current.values[index], (value: unknown) => {
+        current.values[index] = typeof value === "function" ? value(current.values[index]) : value;
+      }];
+    },
+    useRef(initial: unknown) { return active.refs[active.refIndex++] ??= { current: initial }; },
+    useEffect(effect: () => unknown, deps?: unknown[]) {
+      const current = active;
+      const index = current.effectIndex++;
+      const hasPrev = index in current.effectDeps;
+      const prev = current.effectDeps[index];
+      if (!hasPrev || !deps || !depsEqual(prev, deps)) {
+        current.effectDeps[index] = deps;
+        current.effects.push(effect);
+      }
+    },
+    useCallback(fn: unknown, deps?: unknown[]) {
+      const current = active;
+      const index = current.callbackIndex++;
+      const prev = current.callbacks[index];
+      if (!prev || !deps || !depsEqual(prev.deps, deps)) {
+        current.callbacks[index] = { fn, deps };
+        return fn;
+      }
+      return prev.fn;
+    },
+  };
+  const globals = globalThis as unknown as Record<string, unknown>;
+  const saved = Object.fromEntries(["__stopAndAskHooks", "window", "sessionStorage", "localStorage", "fetch"].map(
+    key => [key, Object.getOwnPropertyDescriptor(globalThis, key)],
+  ));
+  globals.__stopAndAskHooks = hooks;
+  globals.window = {
+    setTimeout: (fn: () => void, ms?: number) => setTimeout(fn, ms && ms >= 400 ? 1 : ms),
+    clearTimeout,
+  };
+  t.after(() => {
+    for (const [key, descriptor] of Object.entries(saved)) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else delete globals[key];
+    }
+  });
+
+  const compiled = await build({
+    entryPoints: ["app/ai-assistant-view.tsx"], bundle: true, write: false,
+    platform: "node", format: "esm", jsx: "automatic", jsxImportSource: "fixture-stopask",
+    plugins: [{ name: "stopask-leaves", setup(builder) {
+      builder.onResolve({ filter: /^(react|fixture-stopask\/jsx-runtime)$/ },
+        args => ({ path: args.path, namespace: "fixture" }));
+      builder.onResolve({ filter: /^\.\/(ui\/searchable-select|ai-chat-workbench|ai-model-generation-fields)$/ },
+        args => ({ path: args.path, namespace: "fixture" }));
+      builder.onLoad({ filter: /.*/, namespace: "fixture" }, args => ({
+        loader: "js",
+        contents: args.path === "react" ? "export const {useState,useRef,useEffect,useCallback}=globalThis.__stopAndAskHooks;"
+          : args.path === "fixture-stopask/jsx-runtime" ? "export const jsx=(type,props)=>({type,props}); export const jsxs=jsx; export const Fragment=Symbol.for('fragment');"
+          : args.path.includes("searchable-select") ? 'export const SearchableSelect="Select";'
+          : args.path.includes("workbench") ? 'export default "Workbench";' : 'export default "Generation";',
+      }));
+    } }],
+  });
+  const { default: View } = await import(
+    `data:text/javascript;base64,${Buffer.from(compiled.outputFiles[0].text).toString("base64")}`
+  ) as { default: (props: object) => Node };
+  const workbenchOf = (tree: Node) => tree.props.children?.find(
+    (node): node is { type: "Workbench"; props: AiWorkbenchProps } =>
+      Boolean(node && typeof node === "object" && "type" in node && node.type === "Workbench"),
+  )?.props;
+
+  const email = "stopask@example.invalid";
+  const recoveryKey = `teruisi.ai.pending.v1:${email}:sales`;
+
+  async function mountScenario(
+    cancelReceipt: object,
+    pollReceipts: object[],
+    options: { settingsEnabled?: boolean; initialConvSettings?: Record<string, string> } = {},
+  ) {
+    active = { values: [], refs: [], callbacks: [], effectDeps: [], stateIndex: 0, refIndex: 0, callbackIndex: 0, effectIndex: 0, effects: [] };
+    const storage = new Map<string, string>();
+    const localMap = new Map<string, string>(Object.entries(options.initialConvSettings ?? {}));
+    const posts: Post[] = [];
+    let pollList = pollReceipts;
+    let pollIdx = 0;
+    globals.sessionStorage = {
+      setItem: (k: string, v: string) => storage.set(k, v),
+      getItem: (k: string) => storage.get(k) ?? null,
+      removeItem: (k: string) => storage.delete(k),
+    };
+    globals.localStorage = {
+      setItem: (k: string, v: string) => localMap.set(k, v),
+      getItem: (k: string) => localMap.get(k) ?? null,
+      removeItem: (k: string) => localMap.delete(k),
+    };
+    globalThis.fetch = async (input, fetchOpts) => {
+      const url = new URL(String(input), "https://fixture.invalid");
+      if (url.pathname === "/api/ai/chat" && fetchOpts?.method === "POST") {
+        const body = JSON.parse(String(fetchOpts.body)) as Post;
+        posts.push(body);
+        if (posts.length === 1) {
+          return await new Promise<Response>((_resolve, reject) => {
+            fetchOpts.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true });
+          });
+        }
+        return Response.json({
+          conversationId: body.conversationId || "new-conv",
+          assistantMessageId: `reply-${posts.length}`,
+          reply: `已回复：${body.message}`,
+        });
+      }
+      if (url.pathname === "/api/ai/chat/cancel") {
+        return Response.json({ ok: true, request: cancelReceipt });
+      }
+      if (url.pathname === "/api/ai/conversations") {
+        return Response.json({ items: [{ id: "conv-1" }], models: [] });
+      }
+      if (url.pathname === "/api/ai/chat" && url.searchParams.has("clientRequestId")) {
+        const next = pollList[Math.min(pollIdx, pollList.length - 1)] ?? { status: "unknown" };
+        pollIdx += 1;
+        return Response.json({ request: next });
+      }
+      if (url.pathname === "/api/ai/chat" && url.searchParams.has("conversationId")) {
+        const cid = url.searchParams.get("conversationId")!;
+        return Response.json({
+          conversation: { id: cid },
+          items: url.searchParams.has("messageId")
+            ? [{ id: url.searchParams.get("messageId"), conversationId: cid }]
+            : [],
+        });
+      }
+      throw new Error(`Unexpected route ${url.pathname}`);
+    };
+    const currentUser = { email, displayName: "t", role: "analyst" as const, roleLabel: "analyst" };
+    const render = () => {
+      active.stateIndex = active.refIndex = active.callbackIndex = active.effectIndex = 0;
+      active.effects = [];
+      const ui = workbenchOf(View({
+        currentUser,
+        workspaceModule: "sales",
+        ...(options.settingsEnabled ? { composerModeControl: "mode-switch" } : {}),
+      }));
+      for (const eff of active.effects) eff();
+      return ui;
+    };
+    const renderReady = () => render()!;
+    const until = async (pred: (ui: AiWorkbenchProps) => boolean) => {
+      let last: AiWorkbenchProps | undefined;
+      for (let i = 0; i < 150; i++) {
+        const ui = render();
+        last = ui;
+        if (ui && pred(ui)) return ui;
+        await wait(2);
+      }
+      throw new Error(`stopAndAsk fixture timed out (posts=${posts.length}, sending=${last?.sending}, stopping=${last?.stopping}, busy=${last?.busy}, blocked=${last?.recoveryBlocked}, parked=${last?.pendingStoppedAsk}, notice=${last?.notice})`);
+    };
+    const ready = await until(ui => !ui.busy);
+    ready.onDraft("原问题");
+    renderReady().onSend();
+    await until(ui => ui.sending);
+    return {
+      posts,
+      storage,
+      render: renderReady,
+      until,
+      getPollCount: () => pollIdx,
+      setPollReceipts: (next: object[]) => { pollList = next; pollIdx = 0; },
+    };
+  }
+
+  // Branch A: stopping -> polled stopped -> auto-send replacement in same conversation
+  const a = await mountScenario(
+    { status: "stopping", cancelRequested: true, conversationId: "conv-1" },
+    [
+      { status: "stopping", cancelRequested: true, conversationId: "conv-1" },
+      { status: "stopped", cancelRequested: true, conversationId: "conv-1" },
+    ],
+  );
+  a.render().onStopAndAsk?.("改问新问题");
+  const afterA = await a.until(() => a.posts.length === 2);
+  assert.equal(a.getPollCount(), 2);
+  assert.equal(a.posts[1].message, "改问新问题");
+  assert.equal(a.posts[1].conversationId, "conv-1");
+  assert.equal(afterA.recoveryBlocked, false);
+  assert.equal(afterA.pendingStoppedAsk, "");
+
+  // Branch A2: stopping -> polled succeeded with saved reply -> auto-send replacement
+  const a2 = await mountScenario(
+    { status: "stopping", cancelRequested: true, conversationId: "conv-1" },
+    [{ status: "succeeded", conversationId: "conv-1", assistantMessageId: "saved-msg" }],
+  );
+  a2.render().onStopAndAsk?.("追问第二题");
+  const afterA2 = await a2.until(() => a2.posts.length === 2);
+  assert.equal(a2.posts[1].message, "追问第二题");
+  assert.equal(a2.posts[1].conversationId, "conv-1");
+  assert.equal(afterA2.recoveryBlocked, false);
+
+  // Branch B: stopping stays stopping/unknown -> keep recoveryBlocked=true, park new question, allow send in new conversation
+  const b = await mountScenario(
+    { status: "stopping", cancelRequested: true, conversationId: "conv-1" },
+    [{ status: "unknown", cancelRequested: true, conversationId: "conv-1" }],
+  );
+  const originalId = b.posts[0].clientRequestId;
+  b.render().onStopAndAsk?.("新问题暂存");
+  const parked = await b.until(ui => !ui.stopping && Boolean(ui.pendingStoppedAsk));
+  assert.equal(b.posts.length, 1, "must NOT replay while original request is unknown");
+  assert.equal(parked.recoveryBlocked, true, "must keep recoveryBlocked=true on original conversation");
+  assert.equal(parked.pendingStoppedAsk, "新问题暂存");
+  assert.equal(parked.draft, "", "must clear disabled textarea draft instead of locking text in grey input");
+  assert.equal(b.storage.get(recoveryKey), originalId);
+
+  parked.onSendPendingStoppedAskInNew?.();
+  const afterNew = await b.until(() => b.posts.length === 2);
+  assert.equal(b.posts[1].message, "新问题暂存");
+  assert.equal(b.posts[1].conversationId, undefined, "new-chat CTA must start a brand-new conversation");
+  assert.notEqual(b.posts[1].clientRequestId, originalId, "must use a fresh clientRequestId");
+  assert.equal(afterNew.pendingStoppedAsk, "");
+
+  // Branch B dismiss: clears pendingStoppedAsk while keeping recoveryBlocked=true
+  const c = await mountScenario(
+    { status: "unknown", cancelRequested: true, conversationId: "conv-1" },
+    [],
+  );
+  c.render().onStopAndAsk?.("放弃的问题");
+  const parkedC = await c.until(ui => !ui.stopping && ui.pendingStoppedAsk === "放弃的问题");
+  parkedC.onDismissPendingStoppedAsk?.();
+  const dismissedC = c.render();
+  assert.equal(dismissedC.pendingStoppedAsk, "");
+  assert.equal(dismissedC.recoveryBlocked, true);
+  assert.equal(c.posts.length, 1);
+
+  // [P1-1] Refresh recovery after pendingStoppedAsk: succeeded restores draft & clears amber bar
+  const rOk = await mountScenario(
+    { status: "unknown", cancelRequested: true, conversationId: "conv-1" },
+    [{ status: "succeeded", conversationId: "conv-1", assistantMessageId: "saved-reply" }],
+  );
+  rOk.render().onStopAndAsk?.("恢复后保留的新问题");
+  const parkedOk = await rOk.until(ui => !ui.stopping && ui.pendingStoppedAsk === "恢复后保留的新问题");
+  parkedOk.onRefresh();
+  const unlockedOk = await rOk.until(ui => !ui.busy && !ui.recoveryBlocked);
+  assert.equal(unlockedOk.pendingStoppedAsk, "");
+  assert.equal(unlockedOk.draft, "恢复后保留的新问题");
+  assert.match(unlockedOk.notice, /暂存的新问题已退回输入框草稿/);
+
+  // [P1-1] Refresh recovery after pendingStoppedAsk: terminal stopped restores draft & clears amber bar
+  const rStop = await mountScenario(
+    { status: "unknown", cancelRequested: true, conversationId: "conv-1" },
+    [{ status: "stopped", cancelRequested: true, conversationId: "conv-1" }],
+  );
+  rStop.render().onStopAndAsk?.("停止后退回的新问题");
+  const parkedStop = await rStop.until(ui => !ui.stopping && ui.pendingStoppedAsk === "停止后退回的新问题");
+  parkedStop.onRefresh();
+  const unlockedStop = await rStop.until(ui => !ui.busy && !ui.recoveryBlocked);
+  assert.equal(unlockedStop.pendingStoppedAsk, "");
+  assert.equal(unlockedStop.draft, "停止后退回的新问题");
+  assert.match(unlockedStop.notice, /暂存的新问题已退回输入框草稿/);
+
+  // [P1-2] settingsEnabled=true: sendPendingStoppedAskInNew must NOT leak old conversation chatSettings
+  const oldSettingsKey = `teruisi.ai.settings.v1:${email}:sales:conv-1`;
+  const s = await mountScenario(
+    { status: "unknown", cancelRequested: true, conversationId: "conv-1" },
+    [],
+    {
+      settingsEnabled: true,
+      initialConvSettings: {
+        [oldSettingsKey]: JSON.stringify({
+          promptPreset: "concise",
+          extraInstructions: "旧会话专属指令",
+          thinkingLevel: "high",
+        }),
+      },
+    },
+  );
+  s.render().onStopAndAsk?.("新会话干净问题");
+  const parkedS = await s.until(ui => !ui.stopping && ui.pendingStoppedAsk === "新会话干净问题");
+  parkedS.onSendPendingStoppedAskInNew?.();
+  await s.until(() => s.posts.length === 2);
+  assert.equal(s.posts[1].conversationId, undefined);
+  assert.equal(s.posts[1].message, "新会话干净问题");
+  assert.equal(s.posts[1].extraInstructions, undefined, "must not leak old conversation extraInstructions");
+  assert.equal(s.posts[1].promptPreset, undefined, "must not leak old conversation promptPreset");
+  assert.equal(s.posts[1].thinkingLevel, undefined, "must not leak old conversation thinkingLevel");
+
+  // Workbench UI renders the amber bar and keeps the primary button enabled under recoveryBlocked
+  const barHtml = renderToStaticMarkup(
+    createElement(
+      AiChatWorkbench,
+      makeProps({
+        recoveryBlocked: true,
+        pendingStoppedAsk: "帮我重算毛利率",
+        onSendPendingStoppedAskInNew: () => {},
+        onDismissPendingStoppedAsk: () => {},
+      }),
+    ),
+  );
+  assert.match(barHtml, /ai-pending-stopped-ask-bar/);
+  assert.match(barHtml, /原回复结果待核实（已保留原请求号，不会重复扣费）。新问题已暂存：「帮我重算毛利率」/);
+  assert.match(barHtml, /<button[^>]*class="ai-pending-stopped-ask-primary"[^>]*>在新对话发送<\/button>/);
+  assert.doesNotMatch(barHtml, /<button[^>]*class="ai-pending-stopped-ask-primary"[^>]*disabled/);
+  assert.match(barHtml, />放弃</);
+
+  // [P2-1] + [P2-2] stopping sets textarea readOnly and updates stop-and-ask tooltip
+  const stoppingReadOnlyHtml = renderToStaticMarkup(
+    createElement(
+      AiChatWorkbench,
+      makeProps({
+        sending: true,
+        stopping: true,
+        draft: "正在停止的新问题",
+        onStopAndAsk: () => {},
+      }),
+    ),
+  );
+  const roTextarea = stoppingReadOnlyHtml.match(/<textarea[^>]*aria-label="输入 AI 问题"[^>]*>/);
+  assert.ok(roTextarea, "textarea should render while stopping");
+  assert.match(roTextarea[0], /\breadonly\b/i, "textarea must be readOnly while stopping");
+  assert.match(stoppingReadOnlyHtml, /title="立即停止当前回复；确认停止后自动发送新问题，若结果待核实则安全暂存供一键新开对话发送"/);
+});
+
+test("ExecutionPopover flips dynamically with max-height fallback, streaming clarify hides raw JSON, and piFailureLabel covers new codes", () => {
+  // Dynamic popover direction (368px upward-preference threshold)
+  assert.equal(computeExecPopoverBelow(400, 420), false, "prefers opening upward when spaceAbove >= 368");
+  assert.equal(computeExecPopoverBelow(368, 500), false, "stays upward at the 368px boundary");
+  assert.equal(computeExecPopoverBelow(340, 400), true, "flips below in the 300-367px dead zone when below has more room");
+  assert.equal(computeExecPopoverBelow(200, 150), false, "stays upward when below has even less room");
+
+  // Dynamic max-height clamping
+  assert.equal(computeExecPopoverMaxHeight(500), 360);
+  assert.equal(computeExecPopoverMaxHeight(260), 248);
+  assert.equal(computeExecPopoverMaxHeight(100), 150);
+
+  const inlinePopHtml = renderToStaticMarkup(
+    createElement(ExecutionPopover, {
+      value: { durationMs: 1200, providerCalls: 1 },
+      open: true,
+      maxHeight: 248,
+    }),
+  );
+  assert.match(inlinePopHtml, /style="max-height:248px"/);
+
+  const css = readFileSync(join(process.cwd(), "app/ai-chat-workbench.css"), "utf8");
+  assert.match(css, /\.ai-workbench-message-actions\s*\{[^}]*position:\s*relative;/);
+  assert.match(css, /\.ai-exec-pop\s*\{[^}]*max-height:\s*min\(360px,\s*55vh\);[^}]*overflow-y:\s*auto;/);
+  assert.match(css, /\.ai-workbench-compact\s+\.ai-exec-pop\s*\{[^}]*max-width:\s*calc\(100%\s*-\s*8px\);/);
+
+  const workbenchSrc = readFileSync(join(process.cwd(), "app/ai-chat-workbench.tsx"), "utf8");
+  assert.doesNotMatch(workbenchSrc, /below=\{messageIdx\s*<=\s*1\}/);
+  assert.match(workbenchSrc, /below=\{openExecBelow\}/);
+  assert.match(workbenchSrc, /maxHeight=\{openExecMaxHeight\}/);
+
+  // Streaming clarify code fence hidden during partial or waiting render
+  const clarifyReply = '先确认查询范围：\n\n```clarify\n{"question":"看哪个平台？","options":[{"label":"京东"},{"label":"天猫"}]}\n```';
+  const partialHtml = renderToStaticMarkup(createElement(AiMarkdown, { content: clarifyReply, partial: true }));
+  assert.match(partialHtml, /正在整理确认选项…/);
+  assert.doesNotMatch(partialHtml, /复制代码/);
+  assert.doesNotMatch(partialHtml, /"question"/);
+
+  const waitingHtml = renderToStaticMarkup(
+    createElement(AiMarkdown, { content: clarifyReply, partial: false, analysis: { waiting: true } }),
+  );
+  assert.match(waitingHtml, /正在整理确认选项…/);
+  assert.doesNotMatch(waitingHtml, /复制代码/);
+  assert.doesNotMatch(waitingHtml, /"question"/);
+
+  // Pi failure labels
+  assert.equal(
+    piFailureLabel("pi_state_poll_transient"),
+    "状态轮询连续瞬断，结果待核实。请稍候刷新确认，不要重复提交。",
+  );
+  assert.equal(
+    piFailureLabel("pi_runner_unknown"),
+    "执行器响应校验异常，结果待核实。请保留原任务并联系管理员核查。",
+  );
 });

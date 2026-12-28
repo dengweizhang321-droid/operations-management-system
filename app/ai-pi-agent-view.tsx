@@ -79,6 +79,8 @@ export const piFailureLabel = (code?: string) => ({
   codex_guidance_budget: "补充规则超出剩余预算，请精简规则或缩短上下文。",
   ai_context_budget_exceeded: "对话上下文超过模型配置预算，执行已暂停。",
   ai_cancellation_check_unavailable: "任务状态暂时无法核验，结果待核实。请保留原任务，不要重复提交。",
+  pi_state_poll_transient: "状态轮询连续瞬断，结果待核实。请稍候刷新确认，不要重复提交。",
+  pi_runner_unknown: "执行器响应校验异常，结果待核实。请保留原任务并联系管理员核查。",
 } as Record<string, string>)[code ?? ""];
 
 export function formatCodexNoticeMessage(message: string): string {

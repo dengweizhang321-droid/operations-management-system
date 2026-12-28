@@ -51,10 +51,13 @@ export type AiWorkbenchProps = {
   models: ChatModel[]; skills?: ChatSkill[]; selectedModelId: string; canChat: boolean; busy: boolean; sending: boolean; stopping?: boolean; loading: boolean; recoveryBlocked: boolean;
   draft: string; images?: PendingChatImage[]; documents?: PendingChatDocument[]; error: string; notice: string; context: AiPageContext | null; contextError: string; liveAnswer: LiveAiAnswer | null;
   queuedFollowUp?: string;
+  pendingStoppedAsk?: string;
   onQueueFollowUp?: (text: string) => void;
   onCancelQueuedFollowUp?: () => void;
   onEditQueuedFollowUp?: () => void;
   onStopAndAsk?: (text: string) => void;
+  onSendPendingStoppedAskInNew?: () => void;
+  onDismissPendingStoppedAsk?: () => void;
   onSelectClarification?: (messageId: string, answerText: string) => boolean | void;
   onDraft: (value: string) => void; onAddImages?: (files: File[]) => void; onRemoveImage?: (id: string) => void;
   onAddDocuments?: (files: File[]) => void; onRemoveDocument?: (id: string) => void;
@@ -317,7 +320,15 @@ export function AiChatClarificationCard({
   );
 }
 
-export function ExecutionPopover({ value, open, below = false }: { value?: AiExecutionInfo; open: boolean; below?: boolean }) {
+export function computeExecPopoverBelow(spaceAbove: number, spaceBelow: number): boolean {
+  return spaceAbove < 368 && spaceBelow > spaceAbove;
+}
+
+export function computeExecPopoverMaxHeight(availSpace: number): number {
+  return Math.max(150, Math.min(360, Math.floor(availSpace - 12)));
+}
+
+export function ExecutionPopover({ value, open, below = false, maxHeight }: { value?: AiExecutionInfo; open: boolean; below?: boolean; maxHeight?: number }) {
   if (!open || (!value?.durationMs && !value?.providerCalls)) return null;
   const guidance = executionSelection(value.guidance, "rules");
   const skills = executionSelection(value.skills, "skills");
@@ -333,7 +344,7 @@ export function ExecutionPopover({ value, open, below = false }: { value?: AiExe
     if (validMs(value.stageTimings.admitMs) && value.stageTimings.admitMs > 0) timingParts.push(`准入 ${formatDurationMs(value.stageTimings.admitMs)}`);
   }
   return (
-    <div className={`ai-exec-pop${below ? " is-below" : ""}`} role="dialog" aria-label="本轮执行与用量">
+    <div className={`ai-exec-pop${below ? " is-below" : ""}`} style={maxHeight != null ? { maxHeight } : undefined} role="dialog" aria-label="本轮执行与用量">
       <h5>本轮执行与用量</h5>
       <dl>
         <div><dt>状态与耗时</dt><dd>{value.outputTruncated ? "达到输出上限" : stops[value.stopReason ?? ""] ?? "已完成"} · {((value.durationMs ?? 0) / 1000).toFixed(1)}s</dd></div>
@@ -412,6 +423,8 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
   const [mentionIndex, setMentionIndex] = useState(0);
   const [mentionDismissed, setMentionDismissed] = useState(false);
   const [openExecId, setOpenExecId] = useState("");
+  const [openExecBelow, setOpenExecBelow] = useState(false);
+  const [openExecMaxHeight, setOpenExecMaxHeight] = useState<number | undefined>(undefined);
   const [localNotice, setLocalNotice] = useState("");
   const [largeFileGuide, setLargeFileGuide] = useState<{ fileName: string; sizeBytes: number; files: File[] } | null>(null);
   const [memoryDialog, setMemoryDialog] = useState<{ kind: "preference" | "glossary" | "business_context"; key: string; content: string; saving?: boolean; error?: string } | null>(null);
@@ -449,6 +462,8 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
   useEffect(() => {
     pinned.current = true;
     setOpenExecId("");
+    setOpenExecBelow(false);
+    setOpenExecMaxHeight(undefined);
     setCanvasPayload(null);
     setSkillMenuOpen(false); setMentionDismissed(true);
     setMentionIndex(0);
@@ -762,9 +777,38 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
   const hasExtra = shared && !!settings.extraInstructions.trim();
   const hasCustomPreset = shared && settings.promptPreset !== "general";
   const queuedFollowUpText = props.queuedFollowUp?.trim() ?? "";
+  const pendingStoppedAskText = props.pendingStoppedAsk?.trim() ?? "";
   const canQueueNextTurn = props.sending && !props.stopping && !props.recoveryBlocked;
-  const contextStrip = (queuedFollowUpText || props.context || hasExtra || hasCustomPreset || images.length > 0 || documents.length > 0) ? (
+  const contextStrip = (pendingStoppedAskText || queuedFollowUpText || props.context || hasExtra || hasCustomPreset || images.length > 0 || documents.length > 0) ? (
     <div className="ai-composer-tray">
+      {pendingStoppedAskText && (
+        <div className="ai-pending-stopped-ask-bar" role="status" aria-live="polite">
+          <span className="ai-pending-stopped-ask-text" title={pendingStoppedAskText}>
+            原回复结果待核实（已保留原请求号，不会重复扣费）。新问题已暂存：「{pendingStoppedAskText}」
+          </span>
+          <span className="ai-pending-stopped-ask-actions">
+            {props.onSendPendingStoppedAskInNew && (
+              <button
+                type="button"
+                className="ai-pending-stopped-ask-primary"
+                disabled={!props.canChat || props.busy || activeSend}
+                onClick={props.onSendPendingStoppedAskInNew}
+              >
+                在新对话发送
+              </button>
+            )}
+            {props.onDismissPendingStoppedAsk && (
+              <button
+                type="button"
+                className="ai-workbench-text"
+                onClick={props.onDismissPendingStoppedAsk}
+              >
+                放弃
+              </button>
+            )}
+          </span>
+        </div>
+      )}
       {queuedFollowUpText && (
         <div className="ai-queued-followup-bar" role="status" aria-live="polite">
           <span className="ai-queued-followup-text" title={queuedFollowUpText}>
@@ -823,6 +867,7 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
       rows={1}
       placeholder={props.canChat ? (activeSend ? (props.stopping ? "正在停止当前回复…" : "正在回复中，可先输入下一轮问题（Enter 排入下一轮）…") : shared ? "给 AI 助理发消息…  输入 /技能 调用技能，@ 引用数据" : "向 AI 助理提问，支持拖拽或粘贴图片…") : "登录并获得操作权限后可发送消息"}
       disabled={!props.canChat || Boolean(props.recoveryBlocked)}
+      readOnly={Boolean(props.stopping)}
       onChange={e => { props.onDraft(e.target.value); setSkillMenuOpen(false); setMentionDismissed(false); setMentionIndex(0); }}
       onPaste={handlePaste}
       onKeyDown={e => {
@@ -911,7 +956,7 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
         <button
           type="button"
           className="ai-composer-queue-btn is-stop-ask"
-          title="立即停止当前回复，并保留新问题在输入框草稿"
+          title="立即停止当前回复；确认停止后自动发送新问题，若结果待核实则安全暂存供一键新开对话发送"
           disabled={!canQueueNextTurn}
           onClick={() => props.onStopAndAsk?.(props.draft.trim())}
         >
@@ -1155,7 +1200,7 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
                     />
                   )}
                   <div className="ai-workbench-message-actions">
-                    <ExecutionPopover value={message.execution} open={openExecId === message.id} below={messageIdx <= 1} />
+                    <ExecutionPopover value={message.execution} open={openExecId === message.id} below={openExecBelow} maxHeight={openExecMaxHeight} />
                     {message.role === "user" && props.canChat && message.messageKind === "message" && props.onEditAndResend && !activeSend && !props.busy && (
                       <button type="button" className="ai-workbench-text" onClick={() => { setEditingMsgId(message.id); setEditingMsgDraft(message.content); }}><span>编辑重发</span></button>
                     )}
@@ -1185,7 +1230,23 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
                         <span>设为定时推送</span>
                       </button>
                     )}
-                    {message.role === "assistant" && hasExec && <button type="button" className="ai-workbench-text" data-exec-toggle={message.id} aria-expanded={openExecId === message.id} title="查看本轮执行与用量" onClick={() => setOpenExecId(cur => cur === message.id ? "" : message.id)}><Icon name="info" /><span>{durationSec}s</span></button>}
+                    {message.role === "assistant" && hasExec && <button type="button" className="ai-workbench-text" data-exec-toggle={message.id} aria-expanded={openExecId === message.id} title="查看本轮执行与用量" onClick={event => {
+                      if (openExecId === message.id) {
+                        setOpenExecId("");
+                        setOpenExecMaxHeight(undefined);
+                        return;
+                      }
+                      const rect = event.currentTarget.getBoundingClientRect();
+                      const containerRect = scroll.current ? scroll.current.getBoundingClientRect() : null;
+                      const containerTop = containerRect ? Math.max(0, containerRect.top) : 0;
+                      const containerBottom = containerRect ? Math.min(window.innerHeight, containerRect.bottom) : window.innerHeight;
+                      const spaceAbove = rect.top - containerTop;
+                      const spaceBelow = containerBottom - rect.bottom;
+                      const below = computeExecPopoverBelow(spaceAbove, spaceBelow);
+                      setOpenExecBelow(below);
+                      setOpenExecMaxHeight(computeExecPopoverMaxHeight(below ? spaceBelow : spaceAbove));
+                      setOpenExecId(message.id);
+                    }}><Icon name="info" /><span>{durationSec}s</span></button>}
                     <time dateTime={message.createdAt}>{date(message.createdAt)}</time>
                   </div>
                 </div>

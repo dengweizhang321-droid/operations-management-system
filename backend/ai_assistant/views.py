@@ -961,7 +961,7 @@ def mutate_model_probe(parts, params, payload, principal, request_id):
         return {"error": str(error), "code": error.code}, error.status
 
 
-_KB_ALLOWED_ERROR_STATUSES = {400, 401, 403, 404, 409, 413, 422, 429, 500, 503}
+_KB_ALLOWED_ERROR_STATUSES = {400, 401, 403, 404, 409, 413, 422, 429, 503}
 
 
 def mutate_knowledge_base(payload, principal):
