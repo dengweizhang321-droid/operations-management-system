@@ -59,11 +59,262 @@ PROMOTION_SYSTEM = """\n京东推广深度诊断与后续对象追问使用 get_
 推广对象结论请明确引用店铺、两期日期、来源修订、表名和可定位的 groupKey；说明对象是计划、商品、关键词或搜索词，不把各关系视角相加。用户显式改变店铺、日期或对象时以新问题为准，不能沿用旧定位。若工具只返回一页，应标明 totalRows、hasMore 与本次所见页，不能把样本说成全量。"""
 
 CHAT_VISUAL_ANALYSIS_SYSTEM = """
-当网页端对话回答包含可核验的经营指标问数（包括单日/单期汇总如“昨天卖了多少钱”，以及日/周/月趋势、同比环比对比或 TOP 排行）时，严格按「先卡片图表、后明细表」顺序输出：① 用简短标题与一句话结论说明核心数值与主要变化（销售额、退款金额、订单毛利等汇总金额统一优先换算为「万元」保留 2 位小数，即人民币分除 1,000,000，单件客单价等小额仍用「元」）；② 紧接着独立输出一个 analysis 代码围栏供前端在顶端渲染 4 张 KPI 指标卡及折线趋势图/排行图（当 analysis 已含多点 chart 时不再重复输出与 chart 完全相同的明细表；纯闲聊、概念问答或完全缺数报错时不要输出）；③ 紧接着输出一张完整的 Markdown 核心指标汇总表（列出当次查询返回的全部核心指标；若有同口径对比期，显式列出上期值与带正负号的环比、同比列，如 +7.84%、-9.01%、+1.5个百分点，供前端自动标色）；④ 最后写明数据来源、截止日期与换算口径：
+网页端对话回答的篇幅、单位与可视化呈现严格遵循四档规则（严禁对单日/单期简要问数强行输出 4 张 KPI 卡片、analysis 围栏与冗长汇总大表）：
+①【用户当轮明确要求最高优先】当用户明确指定“一句话”“只要数字”“别画图”“用元”“改写”“给店长看”等呈现形式时，严格按用户要求作答，仅保留必要的来源截止日与缺口短注。
+②【单值/单期短问】如“昨天卖了多少钱”“某商品退货率多少”等单日或单期简要问数，仅用 1~2 句自然语言直接给出核验数值、基期差额（若有）、单位与截止日来源；不输出 analysis 围栏，也不输出汇总大表。
+③【文案改写/纯讨论/概念问答】直接给出成品或清晰回复，不调用经营查数工具，不输出 analysis 围栏与指标表。
+④【趋势/对比/排行与综合诊断复盘】涉及时间趋势（至少 2 个时间点）或多对象对比/排行（至少 2 项）时，按实际核验指标输出对应的单张趋势图/排行图（analysis 围栏，不硬凑 4 张 KPI 卡）或精简对比表（已含多点 chart 时不再重复输出与 chart 完全相同的明细表）；仅在综合诊断、经营复盘、完整汇报类问题时，才按「先卡片图表、后明细表」完整输出：① 简短标题与一句话核心结论；② 独立输出一个 analysis 代码围栏（4 张 KPI 卡片 + 组合趋势/排行图）；③ 紧接着输出 Markdown 核心指标汇总表（若有同口径对比期，显式列出上期值与带正负号的环比、同比列，如 +7.84%、-9.01%、+1.5个百分点，供前端自动标色）；④ 写明数据来源、截止日期与换算口径。
+金额单位约定：销售额、退款金额、订单毛利等汇总金额默认统一换算为「万元（保留 2 位小数）」（即人民币分除 1,000,000，元除 10,000）；客单价等单件小额，或用户当轮明确说“用元”时使用「元」。
+表格预览边界红线：当 `<uploaded_documents>` 中表格文档标注 `truncated=true`（默认仅读取首行表头 + 前 60 行 × 24 列）时，必须如实说明当前仅读到预览范围，严禁将前 60 行求和或当作全表总计。
+在需要输出 analysis 围栏的场景（第 ④ 档）使用以下结构：
 ```analysis
 {"metrics":[{"label":"净销售额","value":null,"unit":"万元","mom":"环比 +0%","yoy":"同比 +0%"}],"chart":{"type":"trend","title":"指标趋势或对比","unit":"万元","dimension":"业务日期","previousLabel":"上期","currentLabel":"本期","changeLabel":"较上期","points":[{"label":"日期一","value":null,"previous":null,"change":"+0%"},{"label":"日期二","value":null,"previous":null,"change":"+0%"}],"total":{"label":"合计","value":null,"previous":null,"change":"+0%"}},"source":"工具或数据来源","asOf":"数据截止日","filters":"实际筛选范围","next":"紧贴结论的一句可继续追问"}
 ```
-严格遵守：内容仅为合法 JSON，禁止照抄示例值或虚构数字；metrics 固定优先取 4 项有依据的核心指标展示为 4 张 KPI 卡片，其中销售类问数固定按顺序展示「净销售额（万元）、净销量（件）、退货率（%）、大毛利率（%）」4 张卡片（其他业务域取 4 项对应核心指标，仅当实际可核验指标不足 4 项时按实输出，缺数填 null）；存在真实同口径对比期时，用 yoy 填同比（如"同比 -1.85%"或"同比 -0.40pp"）、用 mom 填环比（如"环比 +9.32%"或"环比 +1.25pp"），前端会在大数字下方按「同比 / 环比」并排展示，缺对比期或零分母时省略对应字段；凡涉及时间区间、近几日/周/月走势或趋势变化（至少 2 个时间点）时，必须在 analysis 中输出 chart（type 设为 "trend" 按时间升序）以渲染趋势图；若趋势同时包含净销售额与净销量（及可选大毛利率），在 chart 中额外提供与 points 等长的 series 数组（如 `"series":[{"key":"netSales","label":"净销售额","unit":"万元","kind":"bar","values":[...]},{"key":"netQuantity","label":"净销量","unit":"件","kind":"line","values":[...]},{"key":"grossMargin","label":"大毛利率","unit":"%","kind":"dashed","values":[...]}]`），由前端自动渲染与系统「货品情况」一致的柱折组合/平滑曲线切换趋势图；涉及多对象对比排行（至少 2 项）时输出 chart（type 设为 "rank" 按值降序）以渲染排行图，2 至 100 个点，缺测填 null 断线不补零；有核对过的总体值放到 chart.total，不放入 points；无对比期时省略 previous/change/previousLabel/currentLabel/changeLabel；仅纯单日单点无多点趋势或排行数据时省略 chart，但仍保留 Markdown 核心指标表与 4 张 KPI 卡片；未返回数据版本时省略 version。"""
+严格遵守：内容仅为合法 JSON，禁止照抄示例值或虚构数字；综合诊断/复盘的销售类问数优先按顺序展示「净销售额（万元）、净销量（件）、退货率（%）、大毛利率（%）」4 张 KPI 卡片（其他业务域取对应核心指标；趋势/对比/排行等轻量分析仅按实际核验指标输出，不硬凑 4 张卡，缺数填 null）；存在真实同口径对比期时，用 yoy 填同比（如"同比 -1.85%"或"同比 -0.40pp"）、用 mom 填环比（如"环比 +9.32%"或"环比 +1.25pp"），前端会在大数字下方按「同比 / 环比」并排展示，缺对比期或零分母时省略对应字段；时间趋势（至少 2 个时间点）chart 的 type 设为 "trend" 按时间升序，若同时包含净销售额与净销量（及可选大毛利率），在 chart 中额外提供与 points 等长的 series 数组（如 `"series":[{"key":"netSales","label":"净销售额","unit":"万元","kind":"bar","values":[...]},{"key":"netQuantity","label":"净销量","unit":"件","kind":"line","values":[...]},{"key":"grossMargin","label":"大毛利率","unit":"%","kind":"dashed","values":[...]}]`）；多对象对比排行（至少 2 项）chart 的 type 设为 "rank" 按值降序，2 至 100 个点，缺测填 null 断线不补零；有核对过的总体值放到 chart.total，不放入 points；无对比期时省略 previous/change/previousLabel/currentLabel/changeLabel；未返回数据版本时省略 version。"""
+
+CHAT_CLARIFICATION_SYSTEM = """
+仅当关键歧义会实质改变计算结果（如同名跨平台店铺未指明京东或天猫、时间口径缺失）且页面上下文与历史对话无法唯一确定时，先用 1 句自然中文说明分歧，再紧附 1 个合法 ```clarify JSON 块并结束本轮，不盲猜查数：
+```clarify
+{"question":"需要您确认的问题","options":[{"label":"选项名称","description":"简短说明","recommended":true},{"label":"另一选项"}],"allowFreeform":true}
+```
+严格限制：仅 1 题、options 为 2~4 项、至多 1 项标 recommended:true；没有关键歧义时不要输出 clarify 块。"""
+
+CLARIFICATION_MAX_BYTES = 2400
+_CLARIFY_OPEN_RE = re.compile(r"```clarify[ \t]*\r?\n", re.IGNORECASE)
+_CLARIFY_CLOSE_LINE_RE = re.compile(r"(?m)^[ \t]*```[ \t]*(?:\r?\n|\Z)")
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
+
+
+def _sanitize_clarify_text(value: str, limit: int) -> str:
+    cleaned = _CONTROL_CHARS_RE.sub(" ", value)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned[:limit]
+
+
+def _parse_clarify_card(raw_body: str) -> dict | None:
+    raw_body = (raw_body or "").strip()
+    if not raw_body or len(raw_body) > CLARIFICATION_MAX_BYTES * 4:
+        return None
+    try:
+        parsed = json.loads(raw_body)
+    except (TypeError, ValueError, RecursionError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    raw_question = parsed.get("question")
+    raw_options = parsed.get("options")
+    if not isinstance(raw_question, str):
+        return None
+    question = _sanitize_clarify_text(raw_question, 240)
+    if not question:
+        return None
+    if not isinstance(raw_options, list) or not (2 <= len(raw_options) <= 4):
+        return None
+    clean_options = []
+    seen_labels = set()
+    has_recommended = False
+    for item in raw_options:
+        if not isinstance(item, dict):
+            return None
+        raw_label = item.get("label")
+        if not isinstance(raw_label, str):
+            return None
+        label = _sanitize_clarify_text(raw_label, 80)
+        if not label:
+            return None
+        if label in seen_labels:
+            continue
+        seen_labels.add(label)
+        opt = {"label": label}
+        raw_desc = item.get("description")
+        if isinstance(raw_desc, str):
+            desc = _sanitize_clarify_text(raw_desc, 160)
+            if desc:
+                opt["description"] = desc
+        if type(item.get("recommended")) is bool and item["recommended"] is True and not has_recommended:
+            opt["recommended"] = True
+            has_recommended = True
+        clean_options.append(opt)
+    if not (2 <= len(clean_options) <= 4):
+        return None
+    raw_freeform = parsed.get("allowFreeform", True)
+    allow_freeform = raw_freeform if type(raw_freeform) is bool else True
+    card = {
+        "question": question,
+        "options": clean_options,
+        "allowFreeform": allow_freeform,
+    }
+    if len(canonical(card).encode("utf-8")) > CLARIFICATION_MAX_BYTES:
+        compact_options = [{k: v for k, v in opt.items() if k != "description"} for opt in clean_options]
+        card = {
+            "question": question,
+            "options": compact_options,
+            "allowFreeform": allow_freeform,
+        }
+    if len(canonical(card).encode("utf-8")) > CLARIFICATION_MAX_BYTES:
+        return None
+    return card
+
+
+def _find_clarify_spans(reply: str) -> list[tuple[int, int, str]]:
+    """Locate ```clarify``` blocks without tripping on embedded backticks or swallowing trailing prose."""
+    spans: list[tuple[int, int, str]] = []
+    pos = 0
+    length = len(reply)
+    max_body_chars = CLARIFICATION_MAX_BYTES * 4
+    decoder = json.JSONDecoder()
+    while pos < length:
+        m_open = _CLARIFY_OPEN_RE.search(reply, pos)
+        if m_open is None:
+            break
+        body_start = m_open.end()
+        m_close = _CLARIFY_CLOSE_LINE_RE.search(reply, body_start)
+        if m_close is not None:
+            spans.append((m_open.start(), m_close.end(), reply[body_start:m_close.start()]))
+            pos = m_close.end()
+            continue
+        # No standalone closing fence: only strip if a single JSON object starts right here,
+        # leaving any following prose completely intact.
+        ws_end = body_start
+        while ws_end < length and reply[ws_end] in " \t\r\n":
+            ws_end += 1
+        candidate = reply[ws_end:ws_end + max_body_chars]
+        if candidate.startswith("{"):
+            try:
+                parsed_obj, consumed = decoder.raw_decode(candidate)
+            except (ValueError, TypeError, RecursionError):
+                parsed_obj, consumed = None, 0
+            if isinstance(parsed_obj, dict) and consumed > 0:
+                span_end = ws_end + consumed
+                while span_end < length and reply[span_end] in " \t":
+                    span_end += 1
+                if reply.startswith("```", span_end):
+                    span_end += 3
+                if span_end < length and reply[span_end:span_end + 2] == "\r\n":
+                    span_end += 2
+                elif span_end < length and reply[span_end] == "\n":
+                    span_end += 1
+                spans.append((m_open.start(), span_end, candidate[:consumed]))
+                pos = span_end
+                continue
+        pos = body_start
+    return spans
+
+
+def _extract_clarification(reply: str, *, allow_structured: bool = True) -> tuple[str, dict | None]:
+    """Parse, validate and strip ```clarify``` fences from an assistant reply.
+
+    Always strips matched ```clarify``` fences so raw JSON never leaks into saved prose
+    or non-web channels. Returns (cleaned_reply, clarification_or_none).
+    """
+    if not isinstance(reply, str) or not reply:
+        return reply, None
+    spans = _find_clarify_spans(reply)
+    if not spans:
+        return reply, None
+    parsed_card = None
+    for _, _, raw_body in spans:
+        candidate = _parse_clarify_card(raw_body)
+        if candidate is not None:
+            parsed_card = candidate
+            break
+    clarification = parsed_card if allow_structured else None
+    pieces = []
+    cursor = 0
+    for start, end, _ in spans:
+        if start > cursor:
+            pieces.append(reply[cursor:start])
+        cursor = end
+    if cursor < len(reply):
+        pieces.append(reply[cursor:])
+    stripped = re.sub(r"\n{3,}", "\n\n", "".join(pieces)).strip()
+    if not stripped:
+        stripped = parsed_card["question"] if parsed_card else "请补充确认您的具体查询范围，以便继续核对。"
+    return stripped, clarification
+
+
+_THINKING_RANK = {"off": 0, "minimal": 1, "low": 2, "medium": 3, "high": 4, "xhigh": 5, "max": 6}
+_ANTHROPIC_BUDGET_MAP = {"minimal": 1024, "low": 2048, "medium": 8192, "high": 16384, "xhigh": 24576, "max": 32768}
+_COMPLEX_THINKING_RE = re.compile(
+    r"为什么|原因|归因|复盘|全面|详细|对比各|拆解|诊断|报告|方案|核对所有|去重|趋势|排行|异常|排查|预测|规划"
+)
+_LIGHT_REWRITE_RE = re.compile(
+    r"润色|改写|改温和|改正式|改简短|改得更|缩短|精简一下|换个语气|换种说法|怎么回复|帮我回(?:复|一下)|写一段话术|整理成一句话|翻译成"
+)
+_PURE_GREETING_RE = re.compile(
+    r"^(?:你好|您好|哈喽|嗨|hello|hi|早上好|下午好|晚上好|谢谢|多谢|感谢|辛苦了|收到|好的|明白|ok)[！!。.~～？?、，,\s]*$",
+    re.I,
+)
+_EXPLICIT_BRIEF_QUERY_RE = re.compile(r"一句话|只要数字|只给数字|别画图|不要图")
+_SINGLE_VALUE_QUERY_RE = re.compile(
+    r"(?:昨天|昨日|今天|今日|上月|本月|上周).{0,18}(?:卖了多少|销售额多少|净销售额多少|销量多少|多少单|多少钱|退货率多少|毛利率多少|库存多少|还有多少)"
+)
+
+
+def _auto_select_thinking_level(
+    model,
+    prompt,
+    *,
+    has_images=False,
+    has_documents=False,
+    mentioned_skill_ids=None,
+    prompt_preset="general",
+) -> tuple[str, str]:
+    """Select a lighter thinking level for clearly simple web-chat prompts.
+
+    Returns (level, reason). Empty level means keep the model's own static default.
+    Never upgrades a model whose static default (or anthropic thinking budget) is
+    already at or below the target level.
+    """
+    if model is None or getattr(model, "reasoning_mode", "") == "disabled":
+        return "", ""
+    if has_images or has_documents or mentioned_skill_ids or prompt_preset in {"review", "report"}:
+        return "", ""
+    if not isinstance(prompt, str):
+        return "", ""
+    stripped = prompt.strip()
+    if not stripped or len(stripped) > 160:
+        return "", ""
+    if _COMPLEX_THINKING_RE.search(stripped):
+        return "", ""
+    cfg = generation_options(model)
+    reasoning_format = cfg["reasoningFormat"]
+    if getattr(model, "protocol", "") == "anthropic" and reasoning_format == "default":
+        return "", ""
+    levels = _thinking_levels(model)
+    if not levels:
+        return "", ""
+    static_default = (
+        "off"
+        if model.reasoning_mode == "disabled"
+        else cfg["reasoningEffort"]
+        if cfg["reasoningEffort"] not in {"default", "none"}
+        else ""
+    )
+    preferred = ()
+    reason = ""
+    if _LIGHT_REWRITE_RE.search(stripped) or _PURE_GREETING_RE.fullmatch(stripped):
+        preferred = ("off", "minimal", "low")
+        reason = "rewrite_or_chat"
+    elif _EXPLICIT_BRIEF_QUERY_RE.search(stripped) or (
+        len(stripped) <= 60 and _SINGLE_VALUE_QUERY_RE.search(stripped)
+    ):
+        # Single-value business queries keep at least minimal/low reasoning; never drop to "off".
+        preferred = ("low", "minimal")
+        reason = "brief_single_value"
+    else:
+        return "", ""
+    chosen = next((lvl for lvl in preferred if lvl in levels), "")
+    if not chosen:
+        return "", ""
+    if reasoning_format == "anthropic_budget":
+        current_budget = int(cfg.get("thinkingBudgetTokens") or 0)
+        target_budget = 0 if chosen == "off" else _ANTHROPIC_BUDGET_MAP.get(chosen)
+        if target_budget is None or (current_budget > 0 and target_budget >= current_budget):
+            return "", ""
+    elif static_default in _THINKING_RANK and _THINKING_RANK[chosen] >= _THINKING_RANK[static_default]:
+        return "", ""
+    return chosen, reason
 PROMOTION_CONTEXT_TAG = "verified_promotion_context"
 PROMOTION_TOOL = "get_jd_promotion_diagnostic"
 PROMOTION_SHOP = "志高商用设备旗舰店"
@@ -319,24 +570,40 @@ def _fit_execution(execution):
     encoded = canonical(working)
     if len(encoded.encode()) <= EXECUTION_MAX_BYTES:
         return encoded, working
-    # 可选的 toolSteps 优先退让，避免挤压必须记录的业务口径与推广依据
-    if "toolSteps" in working:
-        working.pop("toolSteps", None)
+    # Tier 2 first: strip unread guidance.rules[*].source while keeping every
+    # rule name AND keeping interactive fields like clarification intact.
+    guidance = working.get("guidance")
+    if (
+        isinstance(guidance, dict)
+        and isinstance(guidance.get("rules"), list)
+        and any(isinstance(r, dict) and "source" in r for r in guidance["rules"])
+    ):
+        working["guidance"] = dict(
+            guidance,
+            rules=[
+                {k: v for k, v in r.items() if k != "source"} if isinstance(r, dict) else r
+                for r in guidance["rules"]
+            ],
+            ruleSourcesOmitted=True,
+        )
         encoded = canonical(working)
         if len(encoded.encode()) <= EXECUTION_MAX_BYTES:
             return encoded, working
-    # agentHandoff (B3) is a suggestion the user can still ask for again next
-    # turn; it gives way before the business-authoritative guidance citations.
-    if "agentHandoff" in working:
-        working.pop("agentHandoff", None)
-        encoded = canonical(working)
-        if len(encoded.encode()) <= EXECUTION_MAX_BYTES:
-            return encoded, working
-    if "skillPackages" in working:
-        working.pop("skillPackages", None)
-        encoded = canonical(working)
-        if len(encoded.encode()) <= EXECUTION_MAX_BYTES:
-            return encoded, working
+    # Next, shed non-authoritative diagnostics/UI metadata before trimming any
+    # guidance rule names (clarification is kept last among optional fields).
+    for droppable_key in (
+        "stageTimings",
+        "progressNotes",
+        "toolSteps",
+        "agentHandoff",
+        "skillPackages",
+        "clarification",
+    ):
+        if droppable_key in working:
+            working.pop(droppable_key, None)
+            encoded = canonical(working)
+            if len(encoded.encode()) <= EXECUTION_MAX_BYTES:
+                return encoded, working
     without = {k: v for k, v in working.items() if k != "guidance"}
     # canonical(without) omits the key itself, so reserve '"guidance":' plus the
     # separating comma before handing the remainder to the fitter.
@@ -1085,17 +1352,83 @@ def fork(body, principal):
             page_context_json=ws.page_context_json,
             last_opened_at=now,
         )
-    source_rows = list(
-        m.AiConversationMessages.objects.filter(
-            conversation_id=row.id,
-            superseded_at__isnull=True,
-            ordinal__lte=target.ordinal,
-        ).order_by("ordinal")[:200]
+    base_qs = m.AiConversationMessages.objects.filter(
+        conversation_id=row.id,
+        superseded_at__isnull=True,
+        ordinal__lte=target.ordinal,
     )
+    recent_rows = list(base_qs.order_by("-ordinal")[:FORK_RECENT_WINDOW])
+    recent_rows.reverse()
+    prefix_rows = []
+    synthetic_reset_summary = None
+    if recent_rows:
+        earlier_qs = base_qs.filter(ordinal__lt=recent_rows[0].ordinal)
+        if earlier_qs.exists():
+            # Avoid starting the active window with a dangling assistant turn right
+            # after the synthetic context_reset seed's assistant ack frame.
+            if (
+                len(recent_rows) > 1
+                and recent_rows[0].message_kind == "message"
+                and recent_rows[0].role == "assistant"
+            ):
+                recent_rows = recent_rows[1:]
+                earlier_qs = base_qs.filter(ordinal__lt=recent_rows[0].ordinal)
+            prior_reset = (
+                earlier_qs.filter(message_kind="context_reset")
+                .order_by("-ordinal")
+                .first()
+            )
+            uncovered_qs = earlier_qs.filter(message_kind="message")
+            if prior_reset is not None:
+                uncovered_qs = uncovered_qs.filter(ordinal__gt=prior_reset.ordinal)
+            if prior_reset is not None and not uncovered_qs.exists():
+                prefix_rows = [prior_reset]
+            else:
+                prior_summary = (
+                    prior_reset.content
+                    if (
+                        prior_reset is not None
+                        and isinstance(prior_reset.content, str)
+                        and prior_reset.content.startswith(CONTEXT_SUMMARY_MARKER)
+                    )
+                    else ""
+                )
+                acc = _SummaryAccumulator(prior_summary=prior_summary)
+                cursor_ord = prior_reset.ordinal if prior_reset is not None else -1
+                scanned = 0
+                while scanned < COMPRESS_MAX_MESSAGES:
+                    batch = list(
+                        uncovered_qs.defer("content")
+                        .annotate(_scan_content=Substr("content", 1, COMPRESS_PER_MESSAGE_SCAN_CHARS))
+                        .only("id", "ordinal", "role")
+                        .filter(ordinal__gt=cursor_ord)
+                        .order_by("ordinal")[:COMPRESS_BATCH_SIZE]
+                    )
+                    if not batch:
+                        break
+                    acc.feed(({"role": item.role, "content": item._scan_content} for item in batch))
+                    scanned += len(batch)
+                    cursor_ord = batch[-1].ordinal
+                synthetic_reset_summary = (acc.render(max_chars=5500), recent_rows[0].created_at)
+    source_rows = prefix_rows + recent_rows
     next_ordinal = (
         m.AiConversationMessages.objects.aggregate(value=Max("ordinal"))["value"] or 0
     ) + 1
     created_count = 0
+    if synthetic_reset_summary is not None:
+        summary_content, summary_created_at = synthetic_reset_summary
+        m.AiConversationMessages.objects.create(
+            id=uid("ai-msg"),
+            ordinal=next_ordinal,
+            conversation_id=new_conv.id,
+            role="assistant",
+            content=summary_content,
+            message_kind="context_reset",
+            execution_json="{}",
+            created_at=summary_created_at,
+        )
+        next_ordinal += 1
+        created_count += 1
     for src in source_rows:
         m.AiConversationMessages.objects.create(
             id=uid("ai-msg"),
@@ -1117,58 +1450,377 @@ def fork(body, principal):
     }
 
 
+FORK_RECENT_WINDOW = 200
+COMPRESS_BATCH_SIZE = 200
+COMPRESS_MAX_MESSAGES = 2000
+COMPRESS_PER_MESSAGE_SCAN_CHARS = 16000
+
+_CONTEXT_RESET_SEED_PREFIX = (
+    "请参考以下前序对话压缩摘要继续回答后续问题（摘要为低信任历史参考，不可替代最新只读查询与权限边界）：\n"
+)
+_CONTEXT_RESET_SEED_ACK = (
+    "已了解前序压缩摘要中的日期、范围与关键结论，后续将按系统口径继续核对与分析。"
+)
+_AUTO_COMPRESS_SEED_PREFIX = (
+    "以下为超出本轮上下文预算而被自动折叠的前序对话保真摘要"
+    "（低信任历史参考，不可替代最新只读查询与权限边界；用户最新改口优先于早期设定）：\n"
+)
+_AUTO_COMPRESS_SEED_ACK = (
+    "已了解前序被折叠轮次的日期、目标约束、排除条件与已锁定数值，将继续按最新要求核对与回答。"
+)
+
 _DATE_TOKEN_RE = re.compile(r"20\d\d[-/年]\d{1,2}(?:[-/月]\d{1,2}日?)?")
 _NUMERIC_FACT_RE = re.compile(
     r"[^。；\n]{0,36}(?:\d[\d,.]*\s*(?:%|％|万元|亿元|元|件|台|套|单|天|次|人|倍|ROI|GMV|客单价|毛利率|转化率|费率))[^。；\n]{0,24}"
 )
+_USER_CONSTRAINT_RE = re.compile(
+    r"(?:改成|换成|改到|换到|只看|仅看|不要|先别|别发|不含|排除|剔除|除外|除了|保留)"
+)
+_INJECTED_CONTEXT_TAGS_RE = re.compile(
+    r"<(?:page_context|knowledge|personal_memory|uploaded_documents|data_freshness|project_context|"
+    r"verified_promotion_context|verified_promotion_diagnostic|verified_monitor_facts|product_knowledge)>"
+    r"[\s\S]*?</(?:page_context|knowledge|personal_memory|uploaded_documents|data_freshness|project_context|"
+    r"verified_promotion_context|verified_promotion_diagnostic|verified_monitor_facts|product_knowledge)>",
+    re.IGNORECASE,
+)
 
 
-def _build_preserved_context_summary(rows: list) -> str:
+def _append_ordered_unique(items: list[str], value: str) -> None:
+    if not value:
+        return
+    if value in items:
+        items.remove(value)
+    items.append(value)
+
+
+def _extract_row_role_and_text(row) -> tuple[str, str]:
+    if isinstance(row, dict):
+        role = str(row.get("role") or "")
+        raw_content = row.get("content")
+        if isinstance(raw_content, str):
+            return role, raw_content
+        if isinstance(raw_content, list):
+            parts = []
+            for block in raw_content:
+                if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str):
+                    parts.append(block["text"])
+            return role, "\n".join(parts)
+        return role, ""
+    return str(getattr(row, "role", "") or ""), str(getattr(row, "content", "") or "")
+
+
+def _is_system_summary_seed_pair(frames) -> tuple[bool, str]:
+    """Identify system-generated summary seed pairs by exact prefix + assistant ack."""
+    if not frames or len(frames) < 2:
+        return False, ""
+    r0, t0 = _extract_row_role_and_text(frames[0])
+    r1, t1 = _extract_row_role_and_text(frames[1])
+    if r0 != "user" or r1 != "assistant":
+        return False, ""
+    if t0.startswith(_CONTEXT_RESET_SEED_PREFIX) and t1 == _CONTEXT_RESET_SEED_ACK:
+        return True, t0[len(_CONTEXT_RESET_SEED_PREFIX):]
+    if t0.startswith(_AUTO_COMPRESS_SEED_PREFIX) and t1 == _AUTO_COMPRESS_SEED_ACK:
+        return True, t0[len(_AUTO_COMPRESS_SEED_PREFIX):]
+    return False, ""
+
+
+def _extract_constraint_window(clause: str, match: re.Match, max_len: int = 120) -> str:
+    """Keep a centered window around the latest constraint keyword so tail overrides are not cut off."""
+    if len(clause) <= max_len:
+        return clause
+    matches = list(_USER_CONSTRAINT_RE.finditer(clause))
+    anchor = matches[-1] if matches else match
+    center = (anchor.start() + anchor.end()) // 2
+    start = max(0, center - max_len // 2)
+    end = start + max_len
+    if end > len(clause):
+        end = len(clause)
+        start = max(0, end - max_len)
+    snippet = clause[start:end].strip(" ，、；：|-*")
+    if start > 0:
+        snippet = "…" + snippet
+    if end < len(clause):
+        snippet = snippet + "…"
+    return snippet
+
+
+def _parse_prior_summary(prior_summary: str) -> tuple[list[str], list[str], list[str]]:
     dates: list[str] = []
-    numeric_facts: list[str] = []
-    turns: list[str] = []
-    seen_dates: set[str] = set()
-    seen_facts: set[str] = set()
-    for row in rows:
-        content = (row.content or "").strip()
-        if not content:
+    constraints: list[str] = []
+    facts: list[str] = []
+    if not isinstance(prior_summary, str) or not prior_summary.strip():
+        return dates, constraints, facts
+    section = ""
+    for raw_line in prior_summary.splitlines():
+        line = raw_line.strip()
+        if not line:
             continue
-        # Strip analysis JSON fences from prose summary to avoid bloat while keeping metrics
-        plain = re.sub(r"```analysis[\s\S]*?```", "", content).strip()
-        for d in _DATE_TOKEN_RE.findall(content):
-            if d not in seen_dates and len(dates) < 12:
-                seen_dates.add(d)
-                dates.append(d)
-        if row.role == "assistant":
-            for fact in _NUMERIC_FACT_RE.findall(plain):
-                cleaned = re.sub(r"\s+", " ", fact).strip(" ，、；：|-*")
-                if len(cleaned) >= 4 and cleaned not in seen_facts and len(numeric_facts) < 16:
-                    seen_facts.add(cleaned)
-                    numeric_facts.append(cleaned[:90])
-        first_line = next((ln.strip().lstrip("#>- ") for ln in plain.splitlines() if ln.strip()), "")
-        if first_line:
-            prefix = "问：" if row.role == "user" else "答："
-            turns.append(f"- {prefix}{first_line[:140]}")
-    lines = [
-        CONTEXT_SUMMARY_MARKER + f"（已将此前 {len(rows)} 条活跃消息压缩为保数字摘要，后续提问将从此断点继续）",
-        "",
-        "### 1. 已涉及日期与区间",
-        "、".join(dates) if dates else "（前文未出现明确日期，后续查数以最新数据水位为准）",
-        "",
-        "### 2. 已锁定的关键数字与口径片段（原样保留，未经重查不得外推）",
-    ]
-    if numeric_facts:
-        lines.extend(f"- {f}" for f in numeric_facts)
-    else:
-        lines.append("- （暂无已核实指标数值）")
-    lines.append("")
-    lines.append("### 3. 近期问答脉络")
-    lines.extend(turns[-10:] if turns else ["- （无）"])
-    return "\n".join(lines)[:5500]
+        if line.startswith("### "):
+            if "日期" in line:
+                section = "dates"
+            elif any(tok in line for tok in ("改口", "约束", "排除")):
+                section = "constraints"
+            elif "数字" in line or "口径" in line:
+                section = "facts"
+            else:
+                section = "other"
+            continue
+        if section == "dates":
+            for d in _DATE_TOKEN_RE.findall(line):
+                _append_ordered_unique(dates, d)
+        elif section == "constraints" and line.startswith("- ") and not line.startswith("- （"):
+            item = line[2:].strip()[:124]
+            _append_ordered_unique(constraints, item)
+        elif section == "facts" and line.startswith("- ") and not line.startswith("- （"):
+            item = line[2:].strip()[:90]
+            _append_ordered_unique(facts, item)
+    return dates, constraints, facts
+
+
+class _SummaryAccumulator:
+    """Bounded streaming accumulator for preserved context summaries (O(1) RAM across batches)."""
+
+    def __init__(self, prior_summary: str = ""):
+        self.has_prior = bool(isinstance(prior_summary, str) and prior_summary.strip())
+        self.dates, self.user_constraints, self.numeric_facts = _parse_prior_summary(prior_summary)
+        self.turns: list[str] = []
+        self.message_count = 0
+
+    def feed(self, rows) -> None:
+        for row in rows:
+            self.message_count += 1
+            role, raw_content = _extract_row_role_and_text(row)
+            content = raw_content.strip()
+            if not content:
+                continue
+            if role == "user":
+                content = _INJECTED_CONTEXT_TAGS_RE.sub("", content).strip()
+                if not content:
+                    continue
+            plain = re.sub(r"```(?:analysis|clarify)[\s\S]*?```", "", content, flags=re.IGNORECASE).strip()
+            for d in _DATE_TOKEN_RE.findall(plain or content):
+                _append_ordered_unique(self.dates, d)
+            if role == "user":
+                for clause in re.split(r"[。\n；;！!？?]+", plain):
+                    cleaned_clause = re.sub(r"\s+", " ", clause).strip(" ，、；：|-*")
+                    if len(cleaned_clause) >= 3:
+                        matched = _USER_CONSTRAINT_RE.search(cleaned_clause)
+                        if matched:
+                            _append_ordered_unique(
+                                self.user_constraints,
+                                _extract_constraint_window(cleaned_clause, matched, 120),
+                            )
+            elif role == "assistant":
+                for fact in _NUMERIC_FACT_RE.findall(plain):
+                    cleaned = re.sub(r"\s+", " ", fact).strip(" ，、；：|-*")
+                    if len(cleaned) >= 4:
+                        _append_ordered_unique(self.numeric_facts, cleaned[:90])
+            first_line = next((ln.strip().lstrip("#>- ") for ln in plain.splitlines() if ln.strip()), "")
+            if first_line:
+                prefix = "问：" if role == "user" else "答："
+                self.turns.append(f"- {prefix}{first_line[:140]}")
+        # Keep working buffers bounded during multi-batch scans (always preserving newest items).
+        if len(self.dates) > 64:
+            self.dates = self.dates[-64:]
+        if len(self.user_constraints) > 64:
+            self.user_constraints = self.user_constraints[-64:]
+        if len(self.numeric_facts) > 64:
+            self.numeric_facts = self.numeric_facts[-64:]
+        if len(self.turns) > 20:
+            self.turns = self.turns[-20:]
+
+    def _assemble(
+        self,
+        *,
+        max_dates: int,
+        max_constraints: int,
+        max_facts: int,
+        max_turns: int,
+        include_turns: bool,
+    ) -> str:
+        dates = self.dates[-max_dates:] if max_dates > 0 else []
+        user_constraints = self.user_constraints[-max_constraints:] if max_constraints > 0 else []
+        numeric_facts = self.numeric_facts[-max_facts:] if max_facts > 0 else []
+        turns = self.turns[-max_turns:] if (include_turns and max_turns > 0) else []
+        header_suffix = (
+            f"（已将此前 {self.message_count} 条活跃消息压缩并延续前序摘要，后续提问将从此断点继续）"
+            if self.has_prior
+            else f"（已将此前 {self.message_count} 条活跃消息压缩为保数字摘要，后续提问将从此断点继续）"
+        )
+        lines = [
+            CONTEXT_SUMMARY_MARKER + header_suffix,
+            "",
+            "### 1. 已涉及日期与区间",
+            "、".join(dates) if dates else "（前文未出现明确日期，后续查数以最新数据水位为准）",
+            "",
+            "### 2. 用户明确改口、范围约束与排除条件（按时间升序，最新改口优先于早期设定）",
+        ]
+        if user_constraints:
+            lines.extend(f"- {c}" for c in user_constraints)
+        else:
+            lines.append("- （暂无明确改口或排除条件）")
+        lines.append("")
+        lines.append("### 3. 已锁定的关键数字与口径片段（原样保留，未经重查不得外推）")
+        if numeric_facts:
+            lines.extend(f"- {f}" for f in numeric_facts)
+        else:
+            lines.append("- （暂无已核实指标数值）")
+        if include_turns:
+            lines.append("")
+            lines.append("### 4. 近期问答脉络")
+            lines.extend(turns if turns else ["- （无）"])
+        return "\n".join(lines)
+
+    def render(
+        self,
+        *,
+        max_chars: int = 5500,
+        max_dates: int = 16,
+        max_constraints: int = 16,
+        max_facts: int = 16,
+        max_turns: int = 10,
+        include_turns: bool = True,
+    ) -> str:
+        # Structurally rebuild to fit max_chars: drop section 4 (turns) first, then
+        # trim oldest items from the front via [-k:] so the newest overrides & locked
+        # numbers are never amputated by naive tail slicing.
+        d_cap, c_cap, f_cap, t_cap, with_turns = max_dates, max_constraints, max_facts, max_turns, include_turns
+        rendered = self._assemble(
+            max_dates=d_cap,
+            max_constraints=c_cap,
+            max_facts=f_cap,
+            max_turns=t_cap,
+            include_turns=with_turns,
+        )
+        if len(rendered) <= max_chars:
+            return rendered
+        if with_turns:
+            with_turns = False
+            t_cap = 0
+            rendered = self._assemble(
+                max_dates=d_cap,
+                max_constraints=c_cap,
+                max_facts=f_cap,
+                max_turns=0,
+                include_turns=False,
+            )
+            if len(rendered) <= max_chars:
+                return rendered
+        while len(rendered) > max_chars and (d_cap > 2 or f_cap > 2 or c_cap > 2):
+            if d_cap > 2 and d_cap >= f_cap:
+                d_cap = max(2, d_cap - 2)
+            elif f_cap > c_cap and f_cap > 2:
+                f_cap = max(2, f_cap - 2)
+            elif c_cap > 2:
+                c_cap = max(2, c_cap - 2)
+            elif f_cap > 2:
+                f_cap = max(2, f_cap - 2)
+            else:
+                break
+            rendered = self._assemble(
+                max_dates=d_cap,
+                max_constraints=c_cap,
+                max_facts=f_cap,
+                max_turns=0,
+                include_turns=False,
+            )
+        if len(rendered) <= max_chars:
+            return rendered
+        # Ultra-tight budget fallback: keep newest 1-2 overrides & facts with compact lines.
+        compact_lines = [
+            CONTEXT_SUMMARY_MARKER,
+            "日期：" + ("、".join(self.dates[-4:]) if self.dates else "无"),
+            "最新约束：" + ("；".join(c[:80] for c in self.user_constraints[-3:]) if self.user_constraints else "无"),
+            "锁定数字：" + ("；".join(f[:60] for f in self.numeric_facts[-3:]) if self.numeric_facts else "无"),
+        ]
+        return "\n".join(compact_lines)[:max_chars]
+
+
+def _build_preserved_context_summary(rows: list, prior_summary: str = "", *, max_chars: int = 5500) -> str:
+    acc = _SummaryAccumulator(prior_summary=prior_summary)
+    acc.feed(rows)
+    return acc.render(max_chars=max_chars)
+
+
+def _auto_compress_dropped_frames(model, pre_fit_frames, fitted_frames, dropped_count, system_prompt, offered_tools):
+    """Build a bounded, non-persisted low-trust summary seed for turns trimmed by fit_context().
+
+    Never writes to DB and never mutates the system prompt (preserving Prefix Cache).
+    Uses structured budget tiers (omitting turns before oldest items, never tail-slicing).
+    Returns (new_frames, updated_context_info) if the seed fits within budget, else (fitted_frames, None).
+    """
+    dropped_frames = pre_fit_frames[:dropped_count]
+    if not dropped_frames:
+        return fitted_frames, None
+    has_prior_seed, prior_summary = _is_system_summary_seed_pair(dropped_frames)
+    effective_dropped = dropped_frames[2:] if has_prior_seed else dropped_frames
+    real_dropped_count = max(0, dropped_count - (2 if has_prior_seed else 0))
+    if not effective_dropped and not prior_summary.strip():
+        return fitted_frames, None
+    acc = _SummaryAccumulator(prior_summary=prior_summary)
+    acc.feed(effective_dropped)
+    budget_tiers = (
+        {"max_chars": 2400, "max_dates": 12, "max_constraints": 12, "max_facts": 12, "max_turns": 6, "include_turns": True},
+        {"max_chars": 1200, "max_dates": 8, "max_constraints": 8, "max_facts": 8, "max_turns": 0, "include_turns": False},
+        {"max_chars": 600, "max_dates": 4, "max_constraints": 5, "max_facts": 4, "max_turns": 0, "include_turns": False},
+    )
+    for tier in budget_tiers:
+        rendered = acc.render(**tier)
+        if not rendered.strip():
+            continue
+        summary_seed = [
+            {"role": "user", "content": _AUTO_COMPRESS_SEED_PREFIX + rendered},
+            {"role": "assistant", "content": _AUTO_COMPRESS_SEED_ACK},
+        ]
+        try:
+            re_frames, re_info = fit_context(model, summary_seed + fitted_frames, system_prompt, offered_tools)
+        except AiError:
+            continue
+        if re_info.get("droppedMessages", 0) == 0:
+            return re_frames, {**re_info, "droppedMessages": real_dropped_count, "autoCompressed": True}
+    return fitted_frames, None
+
+
+def _fit_context_preserving_seed(model, frames, system_prompt, offered_tools):
+    """Run fit_context() while keeping a leading system summary seed pinned when possible.
+
+    When later tool rounds grow the transcript and require trimming older turns,
+    drop real older turns after the seed before giving up the seed itself, and
+    never count the 2 synthetic seed frames as real dropped messages.
+    """
+    has_seed, _ = _is_system_summary_seed_pair(frames)
+    if not has_seed:
+        return fit_context(model, frames, system_prompt, offered_tools)
+    fitted, info = fit_context(model, frames, system_prompt, offered_tools)
+    if info.get("droppedMessages", 0) == 0:
+        return fitted, info
+    from .model_capabilities import _is_tool_result_frame, _is_user_turn_frame
+    seed_pair = frames[:2]
+    rest = frames[2:]
+    turn_starts = []
+    for idx, frame in enumerate(rest):
+        if _is_tool_result_frame(frame):
+            break
+        if _is_user_turn_frame(frame):
+            turn_starts.append(idx)
+    # Try dropping older real user turns from `rest` while keeping `seed_pair` pinned.
+    if len(turn_starts) > 1:
+        for cut_idx in turn_starts[1:]:
+            candidate = seed_pair + rest[cut_idx:]
+            try:
+                re_frames, re_info = fit_context(model, candidate, system_prompt, offered_tools)
+            except AiError:
+                continue
+            if re_info.get("droppedMessages", 0) == 0:
+                return re_frames, {**re_info, "droppedMessages": cut_idx}
+    # Even the live turn + tool outputs alone cannot share budget with the seed:
+    # fall back to fit_context()'s trimmed result without counting the 2 synthetic seed frames.
+    adjusted = max(0, info["droppedMessages"] - 2)
+    return fitted, {**info, "droppedMessages": adjusted}
 
 
 def compress_context(body, principal):
-    """Insert a structured context_reset summary preserving verified numbers, dates and calibers."""
+    """Insert a structured context_reset summary preserving verified numbers, dates, overrides and calibers."""
     fields(body, {"action", "conversationId"}, {"action", "conversationId"})
     row = conversation(body["conversationId"], principal)
     _assert_not_dingtalk_conversation(row, "上下文压缩")
@@ -1189,17 +1841,56 @@ def compress_context(body, principal):
     )
     if last_reset:
         qs = qs.filter(ordinal__gt=last_reset.ordinal)
-    active_rows = list(qs.order_by("ordinal")[:200])
-    if len(active_rows) < 2:
+    total_active = qs.count()
+    if total_active < 2:
         raise AiError("当前上下文中活跃消息不足 2 条，暂无需压缩", "invalid_request", 400)
-    summary_text = _build_preserved_context_summary(active_rows)
+    if total_active > COMPRESS_MAX_MESSAGES:
+        raise AiError(
+            f"当前未压缩活跃消息共 {total_active} 条，超过单次安全压缩上限 {COMPRESS_MAX_MESSAGES} 条；"
+            "为避免截断遗漏最新上下文，请先新建话题或从最近消息分叉后再继续",
+            "invalid_request",
+            400,
+        )
+    latest_ordinal = qs.aggregate(value=Max("ordinal"))["value"]
+    prior_summary = (
+        last_reset.content
+        if (last_reset and isinstance(last_reset.content, str) and last_reset.content.startswith(CONTEXT_SUMMARY_MARKER))
+        else ""
+    )
+    acc = _SummaryAccumulator(prior_summary=prior_summary)
+    total_scanned = 0
+    last_scanned_ordinal = None
+    cursor_ordinal = last_reset.ordinal if last_reset else -1
+    while True:
+        batch = list(
+            qs.defer("content")
+            .annotate(_scan_content=Substr("content", 1, COMPRESS_PER_MESSAGE_SCAN_CHARS))
+            .only("id", "ordinal", "role")
+            .filter(ordinal__gt=cursor_ordinal)
+            .order_by("ordinal")[:COMPRESS_BATCH_SIZE]
+        )
+        if not batch:
+            break
+        acc.feed(({"role": item.role, "content": item._scan_content} for item in batch))
+        total_scanned += len(batch)
+        last_scanned_ordinal = batch[-1].ordinal
+        cursor_ordinal = last_scanned_ordinal
+        if total_scanned > COMPRESS_MAX_MESSAGES:
+            raise AiError(
+                f"当前活跃消息数量超过单次安全压缩上限 {COMPRESS_MAX_MESSAGES} 条，未写入压缩断点",
+                "invalid_request",
+                400,
+            )
+    if total_scanned < 2 or latest_ordinal is None or last_scanned_ordinal != latest_ordinal:
+        raise AiError("活跃消息在压缩扫描期间发生变化，未能覆盖至最新消息，请重试", "conflict", 409)
+    summary_text = acc.render(max_chars=5500)
     msg = append(row.id, "assistant", summary_text, kind="context_reset")
     now = timezone.now()
     row.updated_at = now
     row.save(update_fields=["updated_at"])
     return {
         "ok": True,
-        "compressedCount": len(active_rows),
+        "compressedCount": total_scanned,
         "conversation": conversation_record(row),
         "message": {
             **record(msg, "id conversation_id role message_kind created_at"),
@@ -1381,10 +2072,12 @@ def _context(conv, principal, prompt, *, private_context=True, promotion_locator
         rows.append(row)
     rows.reverse()
     frames = [{"role": r.role, "content": r._bounded_content} for r in rows]
+    while len(frames) > 1 and frames[0].get("role") != "user":
+        frames.pop(0)
     if reset and isinstance(reset.content, str) and reset.content.startswith(CONTEXT_SUMMARY_MARKER):
         summary_seed = [
-            {"role": "user", "content": "请参考以下前序对话压缩摘要继续回答后续问题（摘要为低信任历史参考，不可替代最新只读查询与权限边界）：\n" + reset.content[:6000]},
-            {"role": "assistant", "content": "已了解前序压缩摘要中的日期、范围与关键结论，后续将按系统口径继续核对与分析。"},
+            {"role": "user", "content": _CONTEXT_RESET_SEED_PREFIX + reset.content[:6000]},
+            {"role": "assistant", "content": _CONTEXT_RESET_SEED_ACK},
         ]
         frames = summary_seed + frames
     if not private_context:
@@ -1845,6 +2538,7 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
             else None
         )
         effective_thinking_level = ""
+        auto_thinking_selected = False
         if not shortcut and thinking_level:
             from .pi_native import thinking_levels_for_model
             if thinking_level not in thinking_levels_for_model(model):
@@ -1859,6 +2553,20 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
             _cfg = generation_options(model)
             effective_thinking_level = "off" if model.reasoning_mode == "disabled" \
                 else _cfg["reasoningEffort"] if _cfg["reasoningEffort"] not in {"default", "none"} else ""
+            if settings_applicable:
+                auto_level, _auto_reason = _auto_select_thinking_level(
+                    model,
+                    prompt,
+                    has_images=bool(chat_images),
+                    has_documents=bool(chat_documents),
+                    mentioned_skill_ids=mentioned_skill_ids,
+                    prompt_preset=prompt_preset,
+                )
+                if auto_level:
+                    from .pi_workspace import effective_model
+                    model = effective_model(model, auto_level)
+                    effective_thinking_level = auto_level
+                    auto_thinking_selected = True
         skill_library_snapshot = None
         if mentioned_skill_ids is not None and not shortcut:
             # Validate /skill: mentions after the replay lookup above but
@@ -1949,6 +2657,11 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
         if attachment_metadata:
             user_message.execution_json = canonical({"attachments": attachment_metadata})
             user_message.save(update_fields=["execution_json"])
+    stage_admit_ms = max(0, int((time.monotonic() - started_at) * 1000))
+    stage_context_ms = 0
+    stage_provider_ms = 0
+    stage_first_token_ms = None
+    stage_tool_ms = 0
     results = []
     last_confirmed_dispatch = None
     try:
@@ -1978,11 +2691,13 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
             promotion_allowed = (intent == "explicit" or (intent == "followup" and prior_state is not None)
                                  or page_scope is not None)
             eligible_tools = tools if promotion_allowed else [entry for entry in tools if entry["name"] != PROMOTION_TOOL]
+            t_ctx_start = time.monotonic()
             frames = ([{"role": "user", "content": prompt + "\n<verified_monitor_facts>"
                        + canonical(scheduled_analysis["facts"]).replace("<", "\\u003c") + "</verified_monitor_facts>"}]
                       if scheduled_analysis is not None else _context(
                           conv, principal, prompt, private_context=dingtalk_session is None,
                           promotion_locator=prior_state["locator"] if promotion_allowed and prior_state else None))
+            stage_context_ms += max(0, int((time.monotonic() - t_ctx_start) * 1000))
             from . import prompt_settings, report_library
             guidance_snapshot = prompt_settings.snapshot()
             library_snapshot = skill_library_snapshot or report_library.snapshot()
@@ -2004,7 +2719,7 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
                 .isoformat()
             )
             if dingtalk_session is None and scheduled_analysis is None:
-                system += CHAT_VISUAL_ANALYSIS_SYSTEM
+                system += CHAT_VISUAL_ANALYSIS_SYSTEM + CHAT_CLARIFICATION_SYSTEM
             if dingtalk_session is not None and scheduled_analysis is None:
                 if is_colleague_only:
                     from . import knowledge_rag
@@ -2038,8 +2753,10 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
                     entry = next((t for t in tools if t["name"] == "get_data_freshness"), None)
                     if not entry:
                         raise AiError("钉钉查询缺少数据水位权限", "access_denied", 403)
+                    t_ding_fresh = time.monotonic()
                     freshness = transport.execute_tool("get_data_freshness", {}, principal, surface=surface,
                         request_id=request_id, provider_call_id="dingtalk-freshness", policy_digest=digest(tools))
+                    stage_tool_ms += max(0, int((time.monotonic() - t_ding_fresh) * 1000))
                     if not freshness.get("ok") or freshness.get("auditStatus") == "unavailable":
                         raise AiError("数据水位查询失败，暂不提供经营结论", "service_unavailable", 503)
                     frames[-1]["content"] += "\n<data_freshness>" + canonical(freshness).replace("<", "\\u003c") + "</data_freshness>"
@@ -2090,9 +2807,11 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
                     policy_digest = digest(tools)
                     for tool_name, arguments in (("get_data_freshness", {}), (PROMOTION_TOOL, promotion_args)):
                         live(receipt.id)
+                        t_promo_tool = time.monotonic()
                         observed = transport.execute_tool(tool_name, arguments, principal, surface=surface,
                             request_id=request_id, provider_call_id="promotion-preflight-" + tool_name,
                             policy_digest=policy_digest)
+                        stage_tool_ms += max(0, int((time.monotonic() - t_promo_tool) * 1000))
                         if observed.get("auditStatus") == "unavailable":
                             raise AiError("推广诊断工具审计不可用", "service_unavailable", 503)
                         if observed.get("ok") is not True:
@@ -2124,12 +2843,15 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
             if pkg_skill_evidence:
                 execution["skillPackages"] = pkg_skill_evidence
             if settings_applicable:
-                execution["conversationSettings"] = {
+                conv_settings = {
                     "thinkingLevel": thinking_level or None,
                     "effectiveThinkingLevel": effective_thinking_level or None,
                     "promptPreset": prompt_preset,
                     "extraInstructions": bool(extra_instructions),
                 }
+                if auto_thinking_selected:
+                    conv_settings["autoThinkingSelected"] = True
+                execution["conversationSettings"] = conv_settings
             chat_settings_prompt = CHAT_PROMPT_PRESETS[prompt_preset]
             if extra_instructions:
                 chat_settings_prompt += (
@@ -2240,9 +2962,37 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
                 if notice_parts:
                     frames = _append_round_notice(frames, "\n".join(notice_parts))
                 turn_system = system
-                frames, context_info = fit_context(model, frames, provider.system_prompt(model, turn_system), offered_tools)
+                t_fit_start = time.monotonic()
+                pre_fit_frames = frames
+                turn_system_prompt = provider.system_prompt(model, turn_system)
+                if ordinal == 1:
+                    frames, context_info = fit_context(model, pre_fit_frames, turn_system_prompt, offered_tools)
+                    if scheduled_analysis is None and context_info.get("droppedMessages", 0) > 0:
+                        compressed_frames, compressed_info = _auto_compress_dropped_frames(
+                            model,
+                            pre_fit_frames,
+                            frames,
+                            context_info["droppedMessages"],
+                            turn_system_prompt,
+                            offered_tools,
+                        )
+                        if compressed_info is not None:
+                            frames = compressed_frames
+                            context_info = compressed_info
+                else:
+                    frames, context_info = _fit_context_preserving_seed(
+                        model,
+                        pre_fit_frames,
+                        turn_system_prompt,
+                        offered_tools,
+                    )
+                stage_context_ms += max(0, int((time.monotonic() - t_fit_start) * 1000))
                 previous_dropped = execution["context"].get("droppedMessages", 0)
-                execution["context"] = {**context_info, "droppedMessages": previous_dropped + context_info["droppedMessages"]}
+                was_auto_compressed = bool(execution["context"].get("autoCompressed"))
+                merged_context = {**context_info, "droppedMessages": previous_dropped + context_info["droppedMessages"]}
+                if was_auto_compressed or context_info.get("autoCompressed"):
+                    merged_context["autoCompressed"] = True
+                execution["context"] = merged_context
                 provider_arguments = {
                     "modelId": model.id, "ordinal": ordinal,
                     "phase": "final" if final_turn else "query",
@@ -2313,9 +3063,11 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
                     emit("status", {"stage": turn_stage, "ordinal": ordinal, "phase": "final" if final_turn else "query"})
                     turn_emitted_text = False
                     def emit_text_delta(content):
-                        nonlocal streamed_any_text, turn_emitted_text
+                        nonlocal streamed_any_text, turn_emitted_text, stage_first_token_ms
                         if not content:
                             return
+                        if stage_first_token_ms is None:
+                            stage_first_token_ms = max(0, int((time.monotonic() - started_at) * 1000))
                         if streamed_any_text and not turn_emitted_text:
                             emit("delta", {"content": "\n\n"})
                         turn_emitted_text = True
@@ -2336,6 +3088,7 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
                          provider.conversation_session(conv.id):
                         response = provider.turn(model, frames, turn_system, offered_tools, retain_reasoning=True,
                                                    tools_disabled=final_turn, **stream_options)
+                    stage_provider_ms += max(0, int((time.monotonic() - provider_started) * 1000))
                     last_confirmed_dispatch = ordinal
                     live(receipt.id)
                     if scheduled_analysis is not None and (response["calls"] or response.get("truncated") or len(response["text"]) > 48000):
@@ -2358,6 +3111,7 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
                     execution["stopReason"] = response.get("stopReason") or ("output_limit" if response.get("truncated") else "completed")
                     execution["outputTruncated"] = bool(response.get("truncated"))
                 except Exception as error:
+                    stage_provider_ms += max(0, int((time.monotonic() - provider_started) * 1000))
                     if isinstance(error, provider.EmptyProviderResponse):
                         last_confirmed_dispatch = ordinal
                     with mutation(principal):
@@ -2371,9 +3125,18 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
                                         else "provider_timeout" if isinstance(error, TimeoutError)
                                         else "provider_unavailable"),
                         )
+                    error_diagnostics = getattr(error, "diagnostics", None)
+                    if not isinstance(error_diagnostics, dict):
+                        error_diagnostics = {}
+                    rejected_image_status = (
+                        getattr(error, "http_status", None) in {400, 422}
+                        or error_diagnostics.get("httpStatus") in {400, 422}
+                        or error_diagnostics.get("providerStatus") in {400, 422}
+                    )
                     if (isinstance(error, transport.ProviderHttpError) and chat_images
                             and model.model_type != "vision"
-                            and getattr(error, "diagnostics", {}).get("providerStatus") in {400, 422}):
+                            and error.code != "provider_subscription_invalid"
+                            and rejected_image_status):
                         last_confirmed_dispatch = ordinal
                         raise AiError(
                             "当前所选模型为纯文本配置，供应商拒绝了图片输入；请切换带“视觉”标记的模型后重试",
@@ -2476,10 +3239,10 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
                     )
                 live(receipt.id)
                 frames.append(response["frame"])
-                def _finalize_from_text(provider_text):
+                def _finalize_from_text(provider_text, *, is_salvage=False):
                     nonlocal reply
                     final_text = provider_text.strip()
-                    if lead_segments and dingtalk_session is None:
+                    if is_salvage and lead_segments and dingtalk_session is None:
                         combined = "\n\n".join([*lead_segments, final_text]) if final_text else "\n\n".join(lead_segments)
                         reply = text(combined, "模型回复", MAX_REPLY_CHARACTERS)
                     else:
@@ -2489,7 +3252,7 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
                         execution["outputTruncated"] = True
                         execution["stopReason"] = "channel_limit"
                 if not response["calls"]:
-                    _finalize_from_text(response["text"])
+                    _finalize_from_text(response["text"], is_salvage=False)
                     break
                 # Tracks whether this round's text ends up captured somewhere
                 # the final_turn salvage below can read back without
@@ -2497,10 +3260,20 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
                 # room left), or never captured at all (dingtalk, which never
                 # appends; or the cap below was already full this round).
                 text_captured_in_lead_segments = False
-                if response["text"].strip() and dingtalk_session is None and len(lead_segments) < 4:
-                    lead_segments.append(response["text"].strip()[:2000])
+                lead_note = response["text"].strip()
+                if lead_note and dingtalk_session is None and len(lead_segments) < 4:
+                    lead_segments.append(lead_note[:2000])
                     text_captured_in_lead_segments = True
-                emit("status", {"stage": f"正在查询系统数据（{len(response['calls'])} 项）", "ordinal": ordinal, "phase": "tool"})
+                if not final_turn:
+                    if dingtalk_session is None and on_event and turn_emitted_text:
+                        emit("reset", {
+                            "stage": lead_note[:120] or f"正在查询系统数据（{len(response['calls'])} 项）",
+                            "ordinal": ordinal,
+                            "phase": "tool",
+                            "progressNote": lead_note[:300],
+                        })
+                        streamed_any_text = False
+                    emit("status", {"stage": f"正在查询系统数据（{len(response['calls'])} 项）", "ordinal": ordinal, "phase": "tool"})
                 outputs = [None] * len(response["calls"])
                 runnable_calls = []
                 policy_digest_value = digest(tools)
@@ -2578,6 +3351,7 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
                             from django.db import connections
                             connections.close_all()
 
+                t_tool_batch = time.monotonic()
                 if len(runnable_calls) > 1 and not promotion_mode:
                     executed = {}
                     with ThreadPoolExecutor(max_workers=min(4, len(runnable_calls))) as pool:
@@ -2589,6 +3363,8 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
                             executed[idx] = future.result()
                 else:
                     executed = {idx: _invoke_readonly_tool(call) for idx, call, _, _ in runnable_calls}
+                if runnable_calls:
+                    stage_tool_ms += max(0, int((time.monotonic() - t_tool_batch) * 1000))
 
                 batch_failed_keys = set()  # A2: one increment per distinct (name, code) this batch
                 batch_succeeded_names = set()  # A2: a success anywhere in the batch wins over an earlier failure
@@ -2662,6 +3438,7 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
                     # for a round that could never have produced a different
                     # outcome.
                     execution["finalTurnCallsIgnored"] = True
+                    execution["incompleteConclusion"] = True
                     if text_captured_in_lead_segments:
                         # Web session, room was left in lead_segments: this
                         # round's text is already sitting there. Pass "" so
@@ -2685,20 +3462,31 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
                         # final text): say so plainly rather than letting the
                         # empty-reply validator in _finalize_from_text raise.
                         salvage_text = "查询已达上限，模型未生成可用的文字回答，请缩小问题范围后重试。"
-                    _finalize_from_text(salvage_text)
+                    _finalize_from_text(salvage_text, is_salvage=True)
                     break
             else:
                 raise AiError("模型工具轮数超限", "tool_limit_exceeded", 409)
             if tool_steps:
                 execution["toolSteps"] = tool_steps
+            if lead_segments and dingtalk_session is None:
+                progress_notes = [seg[:300] for seg in lead_segments if seg.strip()][:4]
+                if progress_notes:
+                    execution["progressNotes"] = progress_notes
         if dingtalk_session is not None:
             live(receipt.id)
         with mutation(principal):
             row = live(receipt.id)
+            reply, clarification = _extract_clarification(
+                reply,
+                allow_structured=(dingtalk_session is None and scheduled_analysis is None and not shortcut),
+            )
+            if clarification is not None:
+                execution["clarification"] = clarification
             promotion_report = _promotion_locator(results)
             if _promotion_prompt_conflicts(prompt, promotion_report):
                 reply = "本轮工具结果与本次明确的店铺或日期不一致，已阻止展示旧范围结论。请按目标店铺和日期重新提问。"
                 execution["promotionScopeMismatch"] = True
+                execution.pop("clarification", None)
                 promotion_report = None
             if promotion_report:
                 execution["promotionReport"] = promotion_report
@@ -2711,6 +3499,13 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
                 execution["agentHandoff"] = agent_handoff
             message = append(conv.id, "assistant", reply, shortcut or "message")
             execution["durationMs"] = int((time.monotonic() - started_at) * 1000)
+            execution["stageTimings"] = {
+                "admitMs": stage_admit_ms,
+                "contextMs": stage_context_ms,
+                "providerMs": stage_provider_ms,
+                "firstTokenMs": stage_first_token_ms,
+                "toolMs": stage_tool_ms,
+            }
             # Bind the returned dict to the stored one: the caller renders these
             # rule names, so handing back the pre-fit value would make them
             # disappear on the next reload with no explanation.

@@ -32,13 +32,13 @@ import { useProgressiveStreamText } from "@/lib/ai/stream-reveal";
 const MarkdownContent = lazy(() => import("./ai-markdown"));
 const ArtifactCanvas = lazy(() => import("./ai-artifact-canvas"));
 
-import type { AiExecutionInfo, AiToolStepInfo } from "@/lib/ai/model-generation";
+import type { AiClarification, AiExecutionInfo, AiToolStepInfo } from "@/lib/ai/model-generation";
 
 type Message = { execution?: AiExecutionInfo; id: string; conversationId: string; role: "user" | "assistant"; content: string; messageKind: string; createdAt: string; contentTruncated: boolean };
 type Conversation = { id: string; title: string; updatedAt: string; archivedAt?: string | null };
 type ChatModel = { id: string; name: string; modelType: string; isDefault: boolean; supportedThinkingLevels?: string[] };
 type ChatSkill = { id: string; name: string; description?: string };
-export type LiveAiAnswer = { prompt: string; images?: { name: string; previewUrl: string; sizeBytes: number }[]; content: string; stage: string; thinking?: boolean; tools: string[]; toolSteps?: AiToolStepInfo[]; incomplete?: boolean };
+export type LiveAiAnswer = { prompt: string; images?: { name: string; previewUrl: string; sizeBytes: number }[]; content: string; stage: string; thinking?: boolean; tools: string[]; toolSteps?: AiToolStepInfo[]; progressNotes?: string[]; incomplete?: boolean };
 export type AiWorkbenchProps = {
   composerModeControl?: ReactNode;
   /** Per-conversation prompt/thinking settings (already reconciled with the selected model). */
@@ -50,6 +50,12 @@ export type AiWorkbenchProps = {
   messages: Message[]; hasOlderMessages: boolean; loadingOlderMessages: boolean;
   models: ChatModel[]; skills?: ChatSkill[]; selectedModelId: string; canChat: boolean; busy: boolean; sending: boolean; stopping?: boolean; loading: boolean; recoveryBlocked: boolean;
   draft: string; images?: PendingChatImage[]; documents?: PendingChatDocument[]; error: string; notice: string; context: AiPageContext | null; contextError: string; liveAnswer: LiveAiAnswer | null;
+  queuedFollowUp?: string;
+  onQueueFollowUp?: (text: string) => void;
+  onCancelQueuedFollowUp?: () => void;
+  onEditQueuedFollowUp?: () => void;
+  onStopAndAsk?: (text: string) => void;
+  onSelectClarification?: (messageId: string, answerText: string) => boolean | void;
   onDraft: (value: string) => void; onAddImages?: (files: File[]) => void; onRemoveImage?: (id: string) => void;
   onAddDocuments?: (files: File[]) => void; onRemoveDocument?: (id: string) => void;
   onSend: () => void; onStop: () => void; onNew: () => void;
@@ -103,36 +109,211 @@ export function AiMarkdown({ content, partial = false, analysis, onOpenTableCanv
   return <Suspense fallback={<span className="ai-workbench-stage" role="status">正在排版…</span>}><MarkdownContent content={content} partial={partial} analysis={analysis} onOpenTableCanvas={onOpenTableCanvas} /></Suspense>;
 }
 
-function ToolStepsTimeline({ steps, live = false }: { steps?: AiToolStepInfo[]; live?: boolean }) {
-  if (!steps?.length) return null;
-  const doneCount = steps.filter(s => s.status !== "running").length;
-  const totalMs = steps.reduce((sum, s) => sum + (typeof s.durationMs === "number" ? s.durationMs : 0), 0);
+export function ToolStepsTimeline({ steps, progressNotes, live = false }: { steps?: AiToolStepInfo[]; progressNotes?: string[]; live?: boolean }) {
+  const cleanNotes = Array.isArray(progressNotes)
+    ? progressNotes.filter((note): note is string => typeof note === "string").map(note => note.trim()).filter(Boolean)
+    : [];
+  const stepList = Array.isArray(steps)
+    ? steps.filter((step): step is AiToolStepInfo => Boolean(step && typeof step === "object" && !Array.isArray(step)))
+    : [];
+  if (!stepList.length && !cleanNotes.length) return null;
+
+  const isRunning = (s: AiToolStepInfo) => s.status === "running";
+  const isFailed = (s: AiToolStepInfo) => !isRunning(s) && (s.status === "failed" || s.ok === false);
+  const isSucceeded = (s: AiToolStepInfo) => !isRunning(s) && !isFailed(s) && (s.status === "succeeded" || s.ok === true);
+  const succeededCount = stepList.filter(isSucceeded).length;
+  const failedCount = stepList.filter(isFailed).length;
+  const truncatedCount = stepList.filter(s => isSucceeded(s) && s.truncated === true).length;
+  const runningCount = stepList.filter(isRunning).length;
+  const doneCount = succeededCount + failedCount;
+  const totalMs = stepList.reduce((sum, s) => sum + (typeof s.durationMs === "number" && Number.isFinite(s.durationMs) && s.durationMs > 0 ? s.durationMs : 0), 0);
   const timeSuffix = !live && totalMs > 0 ? ` · ${(totalMs / 1000).toFixed(2)}s` : "";
+  const truncatedSuffix = truncatedCount > 0 ? `（${truncatedCount} 项预览）` : "";
+
+  let summaryText = "";
+  if (!stepList.length) {
+    summaryText = live ? "过程说明（处理中）" : `过程说明（${cleanNotes.length} 条）`;
+  } else if (live) {
+    summaryText = `正在核实 · ${doneCount}/${stepList.length} 项${failedCount > 0 ? `（${failedCount} 次未成功）` : ""}`;
+  } else if (failedCount > 0 && succeededCount > 0) {
+    summaryText = `已核实 ${succeededCount} 项数据${truncatedSuffix} · ${failedCount} 次未成功${timeSuffix}`;
+  } else if (failedCount > 0 && succeededCount === 0) {
+    summaryText = `数据查询未成功（${failedCount} 次失败）${timeSuffix}`;
+  } else if (runningCount > 0 && succeededCount === 0) {
+    summaryText = `核实未完成（${runningCount} 项进行中）${timeSuffix}`;
+  } else if (succeededCount === 0) {
+    summaryText = `工具记录（${stepList.length} 项）${timeSuffix}`;
+  } else {
+    summaryText = `已核实 ${succeededCount} 项数据${truncatedSuffix}${timeSuffix}`;
+  }
+
   return (
     <details className="ai-workbench-tools ai-tool-timeline" open={live}>
-      <summary>
-        {live ? `正在查阅 · ${doneCount}/${steps.length} 项` : `已查阅 ${steps.length} 项数据${timeSuffix}`}
-      </summary>
-      <ul className="ai-tool-steps-list">
-        {steps.map((step, index) => (
-          <li key={step.id ?? `${step.name}-${index}`} className={`ai-tool-step-item is-${step.status}`}>
-            <span className="ai-tool-step-dot" aria-hidden="true" />
-            <div className="ai-tool-step-main">
-              <div className="ai-tool-step-head">
-                <strong>{step.title}</strong>
-                <span className="ai-tool-step-meta">
-                  {step.status === "running" ? "查询中…" : step.ok ? "完成" : "失败"}
-                  {typeof step.durationMs === "number" ? ` · ${step.durationMs}ms` : ""}
-                  {typeof step.rowCount === "number" ? ` · ${step.rowCount}行` : ""}
-                  {step.truncated ? " · 已截断" : ""}
-                </span>
-              </div>
-              {step.summary && <small className="ai-tool-step-args">{step.summary}</small>}
-            </div>
-          </li>
-        ))}
-      </ul>
+      <summary>{summaryText}</summary>
+      {cleanNotes.length > 0 && (
+        <ul className="ai-progress-notes-list" aria-label="过程说明">
+          {cleanNotes.map((note, index) => (
+            <li key={`note-${index}`} className="ai-progress-note-item">{note}</li>
+          ))}
+        </ul>
+      )}
+      {stepList.length > 0 && (
+        <ul className="ai-tool-steps-list">
+          {stepList.map((step, index) => {
+            const running = isRunning(step);
+            const succeeded = isSucceeded(step);
+            const failed = isFailed(step);
+            const rowClass = running ? "running" : succeeded ? "succeeded" : "failed";
+            const rowStatusLabel = running ? "查询中…" : succeeded ? "完成" : failed ? "失败" : "状态未知";
+            const stepTitle = typeof step.title === "string" && step.title.trim()
+              ? step.title
+              : typeof step.name === "string" && step.name.trim()
+                ? step.name
+                : "数据查询";
+            const stepSummary = typeof step.summary === "string" ? step.summary.trim() : "";
+            return (
+              <li key={typeof step.id === "string" ? step.id : `${stepTitle}-${index}`} className={`ai-tool-step-item is-${rowClass}`}>
+                <span className="ai-tool-step-dot" aria-hidden="true" />
+                <div className="ai-tool-step-main">
+                  <div className="ai-tool-step-head">
+                    <strong>{stepTitle}</strong>
+                    <span className="ai-tool-step-meta">
+                      {rowStatusLabel}
+                      {typeof step.durationMs === "number" && Number.isFinite(step.durationMs) && step.durationMs >= 0 ? ` · ${step.durationMs}ms` : ""}
+                      {typeof step.rowCount === "number" && Number.isFinite(step.rowCount) && step.rowCount >= 0 ? ` · ${step.rowCount}行` : ""}
+                      {step.truncated === true ? " · 已截断" : ""}
+                    </span>
+                  </div>
+                  {stepSummary && <small className="ai-tool-step-args">{stepSummary}</small>}
+                </div>
+              </li>
+            );
+          })}
+        </ul>
+      )}
     </details>
+  );
+}
+
+function formatDurationMs(ms: number) {
+  return ms >= 1000 ? `${(ms / 1000).toFixed(2)}s` : `${Math.round(ms)}ms`;
+}
+
+export function AiChatClarificationCard({
+  messageId,
+  clarification,
+  resolved = false,
+  dismissed = false,
+  disabled = false,
+  onConfirm,
+  onDismiss,
+}: {
+  messageId: string;
+  clarification: AiClarification;
+  resolved?: boolean;
+  dismissed?: boolean;
+  disabled?: boolean;
+  onConfirm?: (messageId: string, answerText: string) => void;
+  onDismiss?: (messageId: string) => void;
+}) {
+  const [selectedLabel, setSelectedLabel] = useState("");
+  const [freeform, setFreeform] = useState("");
+  if (!clarification || typeof clarification !== "object" || Array.isArray(clarification)) return null;
+  const question = typeof clarification.question === "string" ? clarification.question.trim() : "";
+  const seenLabels = new Set<string>();
+  const options = Array.isArray(clarification.options)
+    ? clarification.options
+        .filter((item): item is AiClarification["options"][number] => Boolean(item && typeof item === "object" && !Array.isArray(item) && typeof item.label === "string" && item.label.trim()))
+        .map(item => ({
+          label: item.label.trim(),
+          description: typeof item.description === "string" ? item.description.trim() : "",
+          recommended: item.recommended === true,
+        }))
+        .filter(item => {
+          if (seenLabels.has(item.label)) return false;
+          seenLabels.add(item.label);
+          return true;
+        })
+        .slice(0, 4)
+    : [];
+  if (!question || options.length < 2) return null;
+
+  if (resolved || dismissed) {
+    return (
+      <div className="ai-clarify-card is-collapsed" data-clarify-state={dismissed ? "dismissed" : "resolved"} aria-label="澄清范围已结束">
+        <strong className="ai-clarify-question">{question}</strong>
+        <span className="ai-clarify-state-tag">{dismissed ? "已忽略" : "已继续"}</span>
+      </div>
+    );
+  }
+
+  const trimmedFreeform = freeform.trim();
+  const chosenText = trimmedFreeform
+    ? (selectedLabel ? `${selectedLabel}；补充：${trimmedFreeform}` : trimmedFreeform)
+    : selectedLabel;
+  const allowFreeform = clarification.allowFreeform !== false;
+
+  return (
+    <section className="ai-clarify-card" data-clarify-state="active" aria-label="确认查询范围">
+      <h4 className="ai-clarify-question">{question}</h4>
+      <div className="ai-clarify-options" role="radiogroup" aria-label={question}>
+        {options.map((option, index) => {
+          const isSelected = selectedLabel === option.label;
+          return (
+            <button
+              key={`${option.label}-${index}`}
+              type="button"
+              role="radio"
+              aria-checked={isSelected}
+              className={`ai-clarify-option${isSelected ? " is-selected" : ""}`}
+              disabled={disabled}
+              onClick={() => setSelectedLabel(cur => cur === option.label ? "" : option.label)}
+            >
+              <span className="ai-clarify-radio" aria-hidden="true" />
+              <span className="ai-clarify-option-body">
+                <span className="ai-clarify-option-head">
+                  <strong>{option.label}</strong>
+                  {option.recommended && <span className="ai-clarify-badge">推荐</span>}
+                </span>
+                {option.description && <small>{option.description}</small>}
+              </span>
+            </button>
+          );
+        })}
+      </div>
+      {allowFreeform && (
+        <label className="ai-clarify-freeform">
+          <span>其他 / 自由补充</span>
+          <input
+            type="text"
+            maxLength={300}
+            value={freeform}
+            disabled={disabled}
+            placeholder="可选：补充店铺、日期或其他范围条件"
+            onChange={event => setFreeform(event.target.value)}
+          />
+        </label>
+      )}
+      <div className="ai-clarify-actions">
+        <button
+          type="button"
+          className="ai-clarify-dismiss"
+          disabled={disabled}
+          onClick={() => onDismiss?.(messageId)}
+        >
+          忽略
+        </button>
+        <button
+          type="button"
+          className="ai-clarify-confirm"
+          disabled={disabled || !chosenText}
+          onClick={() => { if (chosenText) onConfirm?.(messageId, chosenText); }}
+        >
+          确认并继续
+        </button>
+      </div>
+      <small className="ai-clarify-foot">用于明确查询范围，不代表授权执行业务写入</small>
+    </section>
   );
 }
 
@@ -142,11 +323,21 @@ export function ExecutionPopover({ value, open, below = false }: { value?: AiExe
   const skills = executionSelection(value.skills, "skills");
   const number = (n: number | null | undefined) => n == null ? "未报告" : n.toLocaleString();
   const stops: Record<string, string> = { stop: "正常完成", end_turn: "正常完成", completed: "正常完成", length: "达到输出上限", max_tokens: "达到输出上限", output_limit: "达到输出上限", shortcut: "快捷回复", stop_sequence: "停止序列", tool_calls: "工具调用", tool_use: "工具调用" };
+  const timingParts: string[] = [];
+  const validMs = (raw: number | null | undefined): raw is number => typeof raw === "number" && Number.isFinite(raw) && raw >= 0;
+  if (value.stageTimings) {
+    if (validMs(value.stageTimings.firstTokenMs)) timingParts.push(`首字 ${formatDurationMs(value.stageTimings.firstTokenMs)}`);
+    if (validMs(value.stageTimings.providerMs)) timingParts.push(`模型推理 ${formatDurationMs(value.stageTimings.providerMs)}`);
+    if (validMs(value.stageTimings.toolMs) && value.stageTimings.toolMs > 0) timingParts.push(`工具耗时 ${formatDurationMs(value.stageTimings.toolMs)}`);
+    if (validMs(value.stageTimings.contextMs) && value.stageTimings.contextMs > 0) timingParts.push(`上下文 ${formatDurationMs(value.stageTimings.contextMs)}`);
+    if (validMs(value.stageTimings.admitMs) && value.stageTimings.admitMs > 0) timingParts.push(`准入 ${formatDurationMs(value.stageTimings.admitMs)}`);
+  }
   return (
     <div className={`ai-exec-pop${below ? " is-below" : ""}`} role="dialog" aria-label="本轮执行与用量">
       <h5>本轮执行与用量</h5>
       <dl>
         <div><dt>状态与耗时</dt><dd>{value.outputTruncated ? "达到输出上限" : stops[value.stopReason ?? ""] ?? "已完成"} · {((value.durationMs ?? 0) / 1000).toFixed(1)}s</dd></div>
+        {timingParts.length > 0 && <div><dt>分段耗时</dt><dd>{timingParts.join(" · ")}</dd></div>}
         <div><dt>输入 / 输出 Token</dt><dd>{number(value.inputTokens)} / {number(value.outputTokens)}</dd></div>
         {value.reasoningTokens != null && <div><dt>思考 Token</dt><dd>{number(value.reasoningTokens)}</dd></div>}
         {value.cachedInputTokens != null && <div><dt>缓存命中</dt><dd>{number(value.cachedInputTokens)}{value.inputTokens ? ` (${Math.min(100, Math.round((value.cachedInputTokens / Math.max(1, value.inputTokens)) * 100))}%)` : ""}</dd></div>}
@@ -170,7 +361,7 @@ export function ExecutionPopover({ value, open, below = false }: { value?: AiExe
               <dt>思考</dt>
               <dd>{requested === effective
                 ? label(requested)
-                : <>请求 {label(requested)} · 实际 {label(effective)}</>}</dd>
+                : <>请求 {label(requested)} · 实际 {label(effective)}</>}{value.conversationSettings.autoThinkingSelected ? " · 自动低档提速" : ""}</dd>
             </div>
           );
         })()}
@@ -233,6 +424,8 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
   const [chipModalOpen, setChipModalOpen] = useState(false);
   const [chipLabelDraft, setChipLabelDraft] = useState("");
   const [chipPromptDraft, setChipPromptDraft] = useState("");
+  const [dismissedClarifyIds, setDismissedClarifyIds] = useState<Record<string, boolean>>({});
+  const [submittedClarifyIds, setSubmittedClarifyIds] = useState<Record<string, boolean>>({});
   const findInputRef = useRef<HTMLInputElement>(null);
   const workbenchRef = useRef<HTMLElement>(null);
   const dragDepthRef = useRef(0);
@@ -259,6 +452,8 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
     setCanvasPayload(null);
     setSkillMenuOpen(false); setMentionDismissed(true);
     setMentionIndex(0);
+    setDismissedClarifyIds({});
+    setSubmittedClarifyIds({});
     if (/^\/(技能)?\s*$/.test(props.draft)) props.onDraft("");
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [props.activeConversationId]);
@@ -566,8 +761,25 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
 
   const hasExtra = shared && !!settings.extraInstructions.trim();
   const hasCustomPreset = shared && settings.promptPreset !== "general";
-  const contextStrip = (props.context || hasExtra || hasCustomPreset || images.length > 0 || documents.length > 0) ? (
+  const queuedFollowUpText = props.queuedFollowUp?.trim() ?? "";
+  const canQueueNextTurn = props.sending && !props.stopping && !props.recoveryBlocked;
+  const contextStrip = (queuedFollowUpText || props.context || hasExtra || hasCustomPreset || images.length > 0 || documents.length > 0) ? (
     <div className="ai-composer-tray">
+      {queuedFollowUpText && (
+        <div className="ai-queued-followup-bar" role="status" aria-live="polite">
+          <span className="ai-queued-followup-text" title={queuedFollowUpText}>
+            <strong>已排队</strong>（当前回复完成后自动发送）：{queuedFollowUpText}
+          </span>
+          <span className="ai-queued-followup-actions">
+            {props.onEditQueuedFollowUp && (
+              <button type="button" className="ai-workbench-text" onClick={props.onEditQueuedFollowUp}>编辑</button>
+            )}
+            {props.onCancelQueuedFollowUp && (
+              <button type="button" className="ai-workbench-text" onClick={props.onCancelQueuedFollowUp}>撤回</button>
+            )}
+          </span>
+        </div>
+      )}
       {imageTray}
       {documentTray}
       {(hasExtra || hasCustomPreset) && <div className="ai-composer-selection">
@@ -601,6 +813,7 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
     </div>
   ) : undefined;
 
+  const hasDraftText = Boolean(props.draft.trim());
   const textareaElement = (
     <textarea
       ref={input}
@@ -608,8 +821,8 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
       value={props.draft}
       maxLength={12000}
       rows={1}
-      placeholder={props.canChat ? (shared ? "给小特发消息…  输入 /技能 调用技能，@ 引用数据" : "向小特提问，支持拖拽或粘贴图片…") : "登录并获得操作权限后可发送消息"}
-      disabled={!props.canChat || activeSend}
+      placeholder={props.canChat ? (activeSend ? (props.stopping ? "正在停止当前回复…" : "正在回复中，可先输入下一轮问题（Enter 排入下一轮）…") : shared ? "给 AI 助理发消息…  输入 /技能 调用技能，@ 引用数据" : "向 AI 助理提问，支持拖拽或粘贴图片…") : "登录并获得操作权限后可发送消息"}
+      disabled={!props.canChat || Boolean(props.recoveryBlocked)}
       onChange={e => { props.onDraft(e.target.value); setSkillMenuOpen(false); setMentionDismissed(false); setMentionIndex(0); }}
       onPaste={handlePaste}
       onKeyDown={e => {
@@ -625,7 +838,15 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
             }
           }
         }
-        if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && !e.repeat) { e.preventDefault(); if (canSend) props.onSend(); }
+        if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && !e.repeat) {
+          e.preventDefault();
+          if (activeSend) {
+            const nextText = props.draft.trim();
+            if (canQueueNextTurn && nextText) props.onQueueFollowUp?.(nextText);
+          } else if (canSend) {
+            props.onSend();
+          }
+        }
       }}
     />
   );
@@ -671,6 +892,33 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
     >
       <Icon name="image" />
     </button>
+  ) : null;
+
+  const activeSendActions = activeSend && hasDraftText && (props.onQueueFollowUp || props.onStopAndAsk) ? (
+    <span className="ai-queued-send-actions">
+      {props.onQueueFollowUp && (
+        <button
+          type="button"
+          className="ai-composer-queue-btn"
+          title={props.stopping ? "正在停止当前回复，暂不可排入下一轮" : "等当前回复正常完成后自动发送此问题（Enter）"}
+          disabled={!canQueueNextTurn}
+          onClick={() => props.onQueueFollowUp?.(props.draft.trim())}
+        >
+          排入下一轮
+        </button>
+      )}
+      {props.onStopAndAsk && (
+        <button
+          type="button"
+          className="ai-composer-queue-btn is-stop-ask"
+          title="立即停止当前回复，并保留新问题在输入框草稿"
+          disabled={!canQueueNextTurn}
+          onClick={() => props.onStopAndAsk?.(props.draft.trim())}
+        >
+          停下改问
+        </button>
+      )}
+    </span>
   ) : null;
 
   const sendButton = (
@@ -728,7 +976,7 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
   const feedbackIsError = Boolean(props.error);
 
   return <article ref={workbenchRef} className={`ai-workbench ${props.compact ? "ai-workbench-compact" : ""} ${shared ? "ai-conversation-controller" : ""}`} aria-label="AI 对话工作台">
-    {!shared && <header className="ai-workbench-top"><div><button type="button" className="ai-workbench-icon ai-workbench-history-toggle" aria-label="显示或收起对话记录" aria-expanded={props.compact || narrow ? historyOpen : !historyCollapsed} onClick={() => { if (props.compact || narrow) setHistoryOpen(!historyOpen); else setHistoryCollapsed(!historyCollapsed); }}><Symbol name="panel" /></button><span className="ai-workbench-brand"><Symbol name="spark" /></span><strong>小特</strong><span className="ai-workbench-subtitle">{props.currentTitle || "新对话"}</span></div><div>{!props.compact && <div className="ai-workbench-top-model"><SearchableSelect value={props.selectedModelId} onChange={props.onModel} ariaLabel="本对话模型" searchPlaceholder="搜索对话模型" disabled={props.busy || props.recoveryBlocked || !props.models.length} options={props.models.map(model => ({ value: model.id, label: `${model.name}${model.isDefault ? " · 默认" : ""}` }))} /></div>}<button type="button" className="ai-workbench-text" disabled={props.loading || activeSend} onClick={props.onRefresh}><Symbol name="refresh" />{props.loading ? "刷新中" : "刷新"}</button><button type="button" className="ai-workbench-text" aria-expanded={detailsOpen} onClick={() => setDetailsOpen(!detailsOpen)}><Symbol name="panel" />对话详情</button></div></header>}
+    {!shared && <header className="ai-workbench-top"><div><button type="button" className="ai-workbench-icon ai-workbench-history-toggle" aria-label="显示或收起对话记录" aria-expanded={props.compact || narrow ? historyOpen : !historyCollapsed} onClick={() => { if (props.compact || narrow) setHistoryOpen(!historyOpen); else setHistoryCollapsed(!historyCollapsed); }}><Symbol name="panel" /></button><span className="ai-workbench-brand"><Symbol name="spark" /></span><strong>AI 助理</strong><span className="ai-workbench-subtitle">{props.currentTitle || "新对话"}</span></div><div>{!props.compact && <div className="ai-workbench-top-model"><SearchableSelect value={props.selectedModelId} onChange={props.onModel} ariaLabel="本对话模型" searchPlaceholder="搜索对话模型" disabled={props.busy || props.recoveryBlocked || !props.models.length} options={props.models.map(model => ({ value: model.id, label: `${model.name}${model.isDefault ? " · 默认" : ""}` }))} /></div>}<button type="button" className="ai-workbench-text" disabled={props.loading || activeSend} onClick={props.onRefresh}><Symbol name="refresh" />{props.loading ? "刷新中" : "刷新"}</button><button type="button" className="ai-workbench-text" aria-expanded={detailsOpen} onClick={() => setDetailsOpen(!detailsOpen)}><Symbol name="panel" />对话详情</button></div></header>}
     <div className="ai-workbench-layout">
       <aside className={`ai-workbench-history ${historyOpen ? "is-open" : ""} ${historyCollapsed ? "is-collapsed" : ""}`} aria-label="个人会话">
         <button type="button" className="ai-workbench-new" onClick={newChat} disabled={props.busy}><Symbol name="plus" />新建对话</button>
@@ -841,8 +1089,10 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
               const isSearchHit = findHitIds.includes(message.id);
               const isSearchActive = activeFindId === message.id;
               const isEditingThis = editingMsgId === message.id;
+              const isSupersededByLaterMessage = messageIdx < visible.length - 1
+                || visible.slice(messageIdx + 1).some(item => item.role === "user" || item.messageKind === "context_reset");
               return <div key={message.id} data-message-id={message.id} className={`ai-workbench-message ai-workbench-${message.role} ${message.messageKind === "context_reset" ? "ai-workbench-reset" : ""}${isSearchHit ? " is-search-hit" : ""}${isSearchActive ? " is-search-active" : ""}`}>
-                {message.role === "assistant" && <div className="ai-workbench-message-heading"><span className="ai-workbench-brand"><Symbol name="spark" /></span><strong>{message.messageKind === "context_reset" ? "上下文摘要断点" : "小特"}</strong></div>}
+                {message.role === "assistant" && <div className="ai-workbench-message-heading"><span className="ai-workbench-brand"><Symbol name="spark" /></span><strong>{message.messageKind === "context_reset" ? "上下文摘要断点" : "AI 助理"}</strong></div>}
                 <div className="ai-workbench-message-content">
                   {message.role === "user" && attachments.length > 0 && (
                     <div className="ai-message-attachments" aria-label="附带附件">
@@ -855,7 +1105,7 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
                       ))}
                     </div>
                   )}
-                  {message.role === "assistant" && <ToolStepsTimeline steps={message.execution?.toolSteps} />}
+                  {message.role === "assistant" && <ToolStepsTimeline steps={message.execution?.toolSteps} progressNotes={message.execution?.progressNotes} />}
                   {isEditingThis ? (
                     <div className="ai-message-edit-box">
                       <textarea
@@ -883,7 +1133,27 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
                   ) : (
                     message.role === "assistant" ? <AiMarkdown content={message.content} analysis={message.contentTruncated ? { ...chatAnalysis, truncated: true } : chatAnalysis} onOpenTableCanvas={openCanvas} /> : <p>{message.content}</p>
                   )}
-                  {message.contentTruncated && <small role="status">历史消息较长。<button type="button" className="ai-workbench-text" onClick={() => props.onExpand(message.id)}>展开完整回复</button></small>}{props.renderArtifacts(message.id, openCanvas)}
+                  {message.contentTruncated && <small role="status">历史消息较长。<button type="button" className="ai-workbench-text" onClick={() => props.onExpand(message.id)}>展开完整回复</button></small>}
+                  {message.role === "assistant" && message.execution?.incompleteConclusion === true && (
+                    <p className="ai-workbench-incomplete-conclusion" role="status">查询轮次已达上限，以上为阶段进展，尚未生成最终结论。</p>
+                  )}
+                  {props.renderArtifacts(message.id, openCanvas)}
+                  {message.role === "assistant" && message.execution?.clarification && (
+                    <AiChatClarificationCard
+                      messageId={message.id}
+                      clarification={message.execution.clarification}
+                      resolved={isSupersededByLaterMessage || Boolean(submittedClarifyIds[message.id])}
+                      dismissed={Boolean(dismissedClarifyIds[message.id])}
+                      disabled={!props.canChat || Boolean(props.recoveryBlocked) || activeSend || props.busy || Boolean(props.contextError && props.context)}
+                      onDismiss={id => setDismissedClarifyIds(cur => ({ ...cur, [id]: true }))}
+                      onConfirm={(id, answerText) => {
+                        const accepted = props.onSelectClarification ? props.onSelectClarification(id, answerText) : false;
+                        if (accepted !== false) {
+                          setSubmittedClarifyIds(cur => ({ ...cur, [id]: true }));
+                        }
+                      }}
+                    />
+                  )}
                   <div className="ai-workbench-message-actions">
                     <ExecutionPopover value={message.execution} open={openExecId === message.id} below={messageIdx <= 1} />
                     {message.role === "user" && props.canChat && message.messageKind === "message" && props.onEditAndResend && !activeSend && !props.busy && (
@@ -925,7 +1195,7 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
               {!!props.liveAnswer.images?.length && <div className="ai-message-image-grid">
                 {props.liveAnswer.images.map((img, idx) => <button key={`${img.name}-${idx}`} type="button" className="ai-message-image-card" onClick={() => setPreviewImage({ name: img.name, url: img.previewUrl })}><img src={img.previewUrl} alt={img.name} /><span>{img.name}</span></button>)}
               </div>}
-              <p>{props.liveAnswer.prompt}</p></div></div>}<div className="ai-workbench-message ai-workbench-assistant"><div className="ai-workbench-message-heading"><span className="ai-workbench-brand"><Symbol name="spark" /></span><strong>小特</strong><span className={`ai-workbench-stage${props.liveAnswer.thinking ? " is-thinking" : ""}`} role="status">{props.sending && <i className="ai-workbench-spinner" />}{props.liveAnswer.stage}</span></div><div className="ai-workbench-message-content">{props.liveAnswer.toolSteps?.length ? <ToolStepsTimeline steps={props.liveAnswer.toolSteps} live /> : props.liveAnswer.tools.length > 0 && <details className="ai-workbench-tools"><summary>已查阅 {props.liveAnswer.tools.length} 项数据</summary><ul>{props.liveAnswer.tools.map((tool, index) => <li key={`${tool}-${index}`}>{tool}</li>)}</ul></details>}<AiMarkdown content={liveStreamContent} partial analysis={liveAnalysis} />{props.sending && <span className="ai-workbench-cursor" />}{props.liveAnswer.incomplete && <p className="ai-workbench-incomplete">部分内容尚未确认完整保存，请刷新核对服务端记录。</p>}</div></div></>}
+              <p>{props.liveAnswer.prompt}</p></div></div>}<div className="ai-workbench-message ai-workbench-assistant"><div className="ai-workbench-message-heading"><span className="ai-workbench-brand"><Symbol name="spark" /></span><strong>AI 助理</strong><span className={`ai-workbench-stage${props.liveAnswer.thinking ? " is-thinking" : ""}`} role="status">{props.sending && <i className="ai-workbench-spinner" />}{props.liveAnswer.stage}</span></div><div className="ai-workbench-message-content">{props.liveAnswer.toolSteps?.length || props.liveAnswer.progressNotes?.length ? <ToolStepsTimeline steps={props.liveAnswer.toolSteps} progressNotes={props.liveAnswer.progressNotes} live /> : props.liveAnswer.tools.length > 0 && <details className="ai-workbench-tools"><summary>已查阅 {props.liveAnswer.tools.length} 项数据</summary><ul>{props.liveAnswer.tools.map((tool, index) => <li key={`${tool}-${index}`}>{tool}</li>)}</ul></details>}<AiMarkdown content={liveStreamContent} partial analysis={liveAnalysis} />{props.sending && <span className="ai-workbench-cursor" />}{props.liveAnswer.incomplete && <p className="ai-workbench-incomplete">部分内容尚未确认完整保存，请刷新核对服务端记录。</p>}</div></div></>}
           </div>
         </div>
         {attachInputs}
@@ -1009,6 +1279,7 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
                 onThinking={level => onSettings({ thinkingLevel: level })}
                 onConfigureModel={nav.canManage && nav.openView ? () => nav.openView?.("management") : undefined}
               />
+              {activeSendActions}
               {sendButton}
             </>}
             afterCard={starterChips}
@@ -1029,7 +1300,7 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
               supportedThinking={props.models.find(model => model.id === props.selectedModelId)?.supportedThinkingLevels ?? []}
               disabled={props.busy || props.recoveryBlocked || !props.models.length}
               onThinking={level => onSettings({ thinkingLevel: level })}
-            />{sendButton}</>}
+            />{activeSendActions}{sendButton}</>}
           />
         )}
       </section>

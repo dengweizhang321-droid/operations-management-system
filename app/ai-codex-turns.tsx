@@ -447,7 +447,7 @@ function TurnView({ session, turn, files = [], actions, caughtUp, Entry, stateLa
     </article>)}
     <TurnFiles actions={actions} files={attached} title="本轮引用"/>
     <article ref={article} className="ai-workbench-message ai-workbench-assistant">
-      <div className="ai-workbench-message-heading"><span className="ai-workbench-brand"><Icon name="spark" /></span><strong>小特</strong>
+      <div className="ai-workbench-message-heading"><span className="ai-workbench-brand"><Icon name="spark" /></span><strong>AI 助理</strong>
         {status && (pending || stopped || (succeeded && !caughtUp) || delivery === "file_failed" || delivery === "file_pending" || turn.capacityRetried) && (
           <span className="ai-workbench-stage">
             {pending && <i className="ai-workbench-spinner"/>}

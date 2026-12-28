@@ -54,9 +54,30 @@ export type AiToolStepInfo = {
   rowCount?: number;
   truncated?: boolean;
 };
+export type AiStageTimings = {
+  admitMs?: number;
+  contextMs?: number;
+  providerMs?: number;
+  firstTokenMs?: number | null;
+  toolMs?: number;
+};
+export type AiClarificationOption = {
+  label: string;
+  description?: string;
+  recommended?: boolean;
+};
+export type AiClarification = {
+  question: string;
+  options: AiClarificationOption[];
+  allowFreeform?: boolean;
+};
 export type AiExecutionInfo = {
   attachments?: AiMessageAttachmentInfo[];
   toolSteps?: AiToolStepInfo[];
+  progressNotes?: string[];
+  incompleteConclusion?: boolean;
+  stageTimings?: AiStageTimings;
+  clarification?: AiClarification;
   inputTokens?: number | null; outputTokens?: number | null; reasoningTokens?: number | null;
   cachedInputTokens?: number | null; cacheWriteTokens?: number | null;
   durationMs?: number; providerCalls?: number; usageReportedCalls?: number; toolCalls?: number;
@@ -96,5 +117,5 @@ export type AiExecutionInfo = {
   // was accepted (chat.py rejects an unsupported level outright rather than
   // silently clamping it), or the model's own static default when the
   // request was Auto.
-  conversationSettings?: { thinkingLevel: string | null; effectiveThinkingLevel: string | null; promptPreset: string; extraInstructions: boolean };
+  conversationSettings?: { thinkingLevel: string | null; effectiveThinkingLevel: string | null; promptPreset: string; extraInstructions: boolean; autoThinkingSelected?: boolean };
 };

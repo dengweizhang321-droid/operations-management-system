@@ -713,6 +713,28 @@ def _dispatch(request, path=""):
             return response(consumer(payload, principal, request_id))
         if not writer:
             return response(read(parts, params, principal))
+        if root == "knowledge-base" and request.method == "POST":
+            from . import knowledge_rag
+            fields(params, set())
+            raw_action = payload.get("action")
+            action = "ingest" if raw_action is None or raw_action == "" else raw_action
+            if not isinstance(action, str):
+                raise AiError("不支持的产品知识库操作", "invalid_request", 400)
+            if action == "search":
+                # Pure read-only retrieval: keep outside write() so it never acquires
+                # AiDataRevision lock, increments revision, or creates write receipts/audits.
+                return response(knowledge_rag.handle_post(payload, principal))
+            if action in {"ingest", "reindex"}:
+                # Gate admin permission before creating any external AiWriteReceipt;
+                # deterministic AiError inside handler is converged to a completed receipt
+                # so no processing/stale_manual_review receipt can leak on 400/403/404/413.
+                current_principal(principal, write=True, admin=True)
+                return write(
+                    request,
+                    principal,
+                    lambda: mutate_knowledge_base(payload, principal),
+                    external=True,
+                )
         if root == "workflow-runs" and len(parts) == 5 and parts[2] == "nodes" and parts[4] == "review":
             from .business_screening_readiness import report_for as screening_report_for
             from .business_promotion_readiness import report_for as promotion_report_for
@@ -937,6 +959,25 @@ def mutate_model_probe(parts, params, payload, principal, request_id):
         if not probe_outcome_known(error):
             raise
         return {"error": str(error), "code": error.code}, error.status
+
+
+_KB_ALLOWED_ERROR_STATUSES = {400, 401, 403, 404, 409, 413, 422, 429, 500, 503}
+
+
+def mutate_knowledge_base(payload, principal):
+    """Run external knowledge-base ingest/reindex outside AiDataRevision lock while
+    converging any error into a completed receipt response so no processing receipt leaks.
+    """
+    from . import knowledge_rag
+
+    try:
+        return knowledge_rag.handle_post(payload, principal), 200
+    except AiError as error:
+        status = error.status if error.status in _KB_ALLOWED_ERROR_STATUSES else 503
+        return {"error": str(error), "code": error.code}, status
+    except Exception:
+        logger.exception("knowledge_base mutation failed")
+        return {"error": "知识库写入未完成，请检查文件格式后重试", "code": "service_unavailable"}, 503
 
 
 def mutate(parts, params, payload, principal, request_id, method):

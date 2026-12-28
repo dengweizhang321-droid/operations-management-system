@@ -270,10 +270,13 @@ def _fit_context_block(row, query, max_encoded_chars):
 
 
 def context(query, principal):
-    if len(query.strip()) < 2:
+    if len((query or "").strip()) < 2:
         return ""
-    clipped_query = query[:80]
-    ranked, admission_truncated = rank(clipped_query, principal)
+    from . import knowledge_rag
+    retrieval_query, _ = knowledge_rag._build_retrieval_query(query, max_chars=200)
+    if len(retrieval_query) < 2:
+        return ""
+    ranked, admission_truncated = rank(retrieval_query, principal)
     blocks = []
     used = 0
     for row, _ in ranked[:4]:
@@ -282,13 +285,12 @@ def context(query, principal):
             break
         # Cap any single oversized entry to preserve room when multiple strong hits exist.
         per_entry_budget = min(remaining, 1800) if len(ranked) > 1 and not blocks else remaining
-        encoded = _fit_context_block(row, clipped_query, per_entry_budget)
+        encoded = _fit_context_block(row, retrieval_query, per_entry_budget)
         if encoded is None:
             continue
         blocks.append(encoded)
         used += len(encoded)
     note = "<truncated>知识库候选超过扫描上限，结果可能不完整</truncated>" if admission_truncated else ""
     legacy_block = ("\n<knowledge>" + "\n".join(blocks) + note + "</knowledge>") if (blocks or admission_truncated) else ""
-    from . import knowledge_rag
     product_block = knowledge_rag.product_context(query, principal)
     return legacy_block + product_block

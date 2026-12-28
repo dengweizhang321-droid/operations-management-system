@@ -586,6 +586,8 @@ function AiAssistantView({
   const [messages, setMessages] = useState<AiConversationMessage[]>([]);
   const [messagePagination, setMessagePagination] = useState<AiMessagePagination>({ pageSize: 30, total: 0, returned: 0, truncated: false, hasMore: false, nextBefore: null });
   const [messageDraft, setMessageDraft] = useState("");
+  const [queuedFollowUp, setQueuedFollowUp] = useState<{ conversationKey: string; turnGeneration: number; text: string } | null>(null);
+  const [autoSendPending, setAutoSendPending] = useState<{ conversationId: string; conversationKey: string; turnGeneration: number; text: string } | null>(null);
   const [attachedImages, setAttachedImages] = useState<PendingChatImage[]>([]);
   const [attachedDocuments, setAttachedDocuments] = useState<PendingChatDocument[]>([]);
   const [preparingImages, setPreparingImages] = useState(false);
@@ -630,6 +632,10 @@ function AiAssistantView({
   const configurationControllerRef = useRef<AbortController | null>(null);
   const costSummaryControllerRef = useRef<AbortController | null>(null);
   const pendingChatRequestRef = useRef<PendingAiChatRequest | null>(null);
+  const queuedFollowUpRef = useRef<{ conversationKey: string; turnGeneration: number; text: string } | null>(null);
+  const pendingReplaceDraftRef = useRef("");
+  const turnGenerationRef = useRef(0);
+  const readyToAutoSendRef = useRef<{ conversationId: string; conversationKey: string; turnGeneration: number; text: string } | null>(null);
   const refreshGenerationRef = useRef(0);
   const conversationGenerationRef = useRef(0);
   const messageGenerationRef = useRef(0);
@@ -655,6 +661,37 @@ function AiAssistantView({
   useEffect(() => { currentContextRef.current = initialPageContext; }, [initialPageContext]);
   const conversationBusy = sending || stopping || chatLoading || activatingConversation || switchingModel || Boolean(busyConversationId);
   const chatModule = workspaceModule ?? "ai";
+  const currentConversationKey = `${chatModule}:${activeConversationId || "__new__"}`;
+  const clearQueuedFollowUp = useCallback((advanceTurn = false) => {
+    if (advanceTurn) turnGenerationRef.current += 1;
+    queuedFollowUpRef.current = null;
+    readyToAutoSendRef.current = null;
+    pendingReplaceDraftRef.current = "";
+    setQueuedFollowUp(null);
+    setAutoSendPending(null);
+  }, []);
+  const restoreQueuedFollowUpToDraft = useCallback((reasonNotice: string) => {
+    const queued = queuedFollowUpRef.current;
+    readyToAutoSendRef.current = null;
+    setAutoSendPending(null);
+    if (!queued) return false;
+    queuedFollowUpRef.current = null;
+    setQueuedFollowUp(null);
+    setMessageDraft((current) => {
+      if (!current.trim()) return queued.text;
+      if (current.trim() === queued.text) return current;
+      return `${queued.text}\n${current}`;
+    });
+    setNotice(reasonNotice);
+    return true;
+  }, []);
+  const previousChatModuleRef = useRef(chatModule);
+  useEffect(() => {
+    if (previousChatModuleRef.current !== chatModule) {
+      previousChatModuleRef.current = chatModule;
+      clearQueuedFollowUp(true);
+    }
+  }, [chatModule, clearQueuedFollowUp]);
   // Only the unified conversation shell (it passes the mode control) has these controls; drawers never read, write or send them.
   const settingsEnabled = composerModeControl != null;
   const settingsOwner = currentUser?.email;
@@ -882,6 +919,11 @@ function AiAssistantView({
     const dispatchedFailed = receipt.status === "failed" && receipt.dispatchState === "dispatched";
     const terminal = receipt.status === "cancelled" || receipt.status === "stopped" || notDispatched || dispatchedFailed;
     if (terminal) {
+      if (!pendingReplaceDraftRef.current) {
+        restoreQueuedFollowUpToDraft("上一轮未完成，排队消息已退回输入框草稿");
+      } else {
+        clearQueuedFollowUp(true);
+      }
       if (notDispatched || dispatchedFailed) rememberPending(null);
       if (receipt.conversationId) adoptDraftSettings(pendingChatRequestRef.current?.requestPayload, receipt.conversationId);
       pendingChatRequestRef.current = null;
@@ -916,7 +958,7 @@ function AiAssistantView({
       default:
         setNotice("停止尚未确认。已保留原请求号，请刷新核对，也可新建对话。");
     }
-  }, [rememberPending, setRecoveryBlocked, adoptDraftSettings]);
+  }, [rememberPending, setRecoveryBlocked, adoptDraftSettings, clearQueuedFollowUp, restoreQueuedFollowUpToDraft]);
 
   const recoverPending = useCallback(async (signal: AbortSignal, explicitId?: string) => {
     let id = explicitId ?? null;
@@ -936,19 +978,21 @@ function AiAssistantView({
     if (recovered && "status" in recovered) {
       showUnfinishedReceipt(recovered);
     } else if (recovered) {
+      const originalPrompt = pendingChatRequestRef.current?.requestPayload.message ?? "";
       rememberPending(null);
       adoptDraftSettings(pendingChatRequestRef.current?.requestPayload, recovered.conversationId);
       pendingChatRequestRef.current = null;
+      clearQueuedFollowUp(true);
       setRecoveryBlocked(false);
       setLiveAnswer(null);
-      setMessageDraft("");
+      setMessageDraft((current) => (originalPrompt && current.trim() === originalPrompt.trim() ? "" : current));
       setMessages([]);
       setActiveConversationId(recovered.conversationId);
       await loadMessages(recovered.conversationId);
       if (signal.aborted || !mountedRef.current || generation !== navigationGenerationRef.current) return;
       setNotice("上次回复已恢复，可继续提问。");
     } else setNotice("上次请求尚未确认完成。刷新可核对原请求，也可新建对话。");
-  }, [recoveryKey, chatModule, rememberPending, loadMessages, showUnfinishedReceipt, setRecoveryBlocked, adoptDraftSettings]);
+  }, [recoveryKey, chatModule, rememberPending, loadMessages, showUnfinishedReceipt, setRecoveryBlocked, adoptDraftSettings, clearQueuedFollowUp]);
 
   const refresh = useCallback(async () => {
     if (sendControllerRef.current || stopRequestRef.current?.active || conversationMutationRef.current) return;
@@ -1031,10 +1075,16 @@ function AiAssistantView({
     const controller = sendControllerRef.current;
     const pending = pendingChatRequestRef.current;
     if (!controller || !pending || stopRequestRef.current?.active) return;
+    const hasReplaceDraft = Boolean(pendingReplaceDraftRef.current);
+    const restoredQueued = !hasReplaceDraft && restoreQueuedFollowUpToDraft("上一轮未完成，排队消息已退回输入框草稿");
     const stop = { controller, active: true };
     stopRequestRef.current = stop;
     setStopping(true);
-    setNotice("正在保存停止请求…");
+    setNotice(hasReplaceDraft
+      ? "正在停止当前回复，新问题已保留在输入框草稿，停止完成后可点击发送。"
+      : restoredQueued
+        ? "正在保存停止请求… 上一轮未完成，排队消息已退回输入框草稿。"
+        : "正在保存停止请求…");
     // Abort the local SSE stream immediately for instant UI responsiveness while the server persists the stop receipt.
     controller.abort();
     const current = () => mountedRef.current && stopRequestRef.current === stop
@@ -1056,9 +1106,62 @@ function AiAssistantView({
       setRecoveryBlocked(true);
       setNotice("已停止等待，停止请求尚未确认。请刷新核对原请求，也可新建对话。");
     } finally {
+      pendingReplaceDraftRef.current = "";
       stop.active = false;
       if (mountedRef.current && stopRequestRef.current === stop) setStopping(false);
     }
+  };
+
+  const queueFollowUp = (text: string): boolean => {
+    const trimmed = text.trim();
+    if (!trimmed || !canChat || recoveryBlockedRef.current || !sending || stopping || !sendControllerRef.current || stopRequestRef.current?.active) return false;
+    const replacing = Boolean(queuedFollowUpRef.current);
+    const item = {
+      conversationKey: currentConversationKey,
+      turnGeneration: turnGenerationRef.current,
+      text: trimmed,
+    };
+    queuedFollowUpRef.current = item;
+    setQueuedFollowUp(item);
+    setMessageDraft("");
+    setNotice(replacing ? "已更新排队消息，当前回复完成后自动发送。" : "已排入下一轮，当前回复完成后自动发送。");
+    return true;
+  };
+
+  const editQueuedFollowUp = () => {
+    const queued = queuedFollowUpRef.current;
+    if (!queued) return;
+    queuedFollowUpRef.current = null;
+    readyToAutoSendRef.current = null;
+    setAutoSendPending(null);
+    setQueuedFollowUp(null);
+    setMessageDraft((current) => current.trim() ? `${queued.text}\n${current}` : queued.text);
+  };
+
+  const cancelQueuedFollowUp = () => {
+    if (!queuedFollowUpRef.current) return;
+    queuedFollowUpRef.current = null;
+    readyToAutoSendRef.current = null;
+    setAutoSendPending(null);
+    setQueuedFollowUp(null);
+    setNotice("已撤回排队消息。");
+  };
+
+  const stopAndAsk = (nextText: string) => {
+    const trimmed = nextText.trim();
+    if (!trimmed) return;
+    const canStop = Boolean(sendControllerRef.current && pendingChatRequestRef.current && !stopRequestRef.current?.active);
+    if (!canStop) {
+      pendingReplaceDraftRef.current = "";
+      return;
+    }
+    pendingReplaceDraftRef.current = trimmed;
+    setMessageDraft(trimmed);
+    queuedFollowUpRef.current = null;
+    readyToAutoSendRef.current = null;
+    setAutoSendPending(null);
+    setQueuedFollowUp(null);
+    void stopMessage();
   };
 
   // Per-conversation settings live in this browser only; they are re-read when the conversation changes.
@@ -1164,25 +1267,40 @@ function AiAssistantView({
 
   const sendMessage = async (overrideMessage?: string) => {
     const text = (overrideMessage !== undefined ? overrideMessage : messageDraft).trim();
-    const hasImages = overrideMessage === undefined && attachedImages.length > 0;
-    const hasDocuments = overrideMessage === undefined && attachedDocuments.length > 0;
+    const sentDraft = overrideMessage === undefined ? messageDraft : "";
+    const sentImages = overrideMessage === undefined ? attachedImages : [];
+    const sentDocuments = overrideMessage === undefined ? attachedDocuments : [];
+    const hasImages = sentImages.length > 0;
+    const hasDocuments = sentDocuments.length > 0;
     if ((!text && !hasImages && !hasDocuments) || conversationBusy || preparingImages || conversationMutationRef.current || sendControllerRef.current || stopRequestRef.current?.active
       || recoveryBlocked || recoveryBlockedRef.current || (contextError && pageContext) || !canChat) return;
+    const startedConversationId = activeConversationId;
+    const thisTurnGeneration = ++turnGenerationRef.current;
+    queuedFollowUpRef.current = null;
+    readyToAutoSendRef.current = null;
+    pendingReplaceDraftRef.current = "";
+    setQueuedFollowUp(null);
+    setAutoSendPending(null);
+    if (overrideMessage === undefined) {
+      setMessageDraft("");
+      setAttachedImages([]);
+      setAttachedDocuments([]);
+    }
     const displayPrompt = text || (hasDocuments && !hasImages ? "请阅读并分析附带的文档" : "请查看并分析附带的图片");
     const imagePayloads: ChatImagePayload[] | undefined = hasImages
-      ? attachedImages.map(({ name, mimeType, base64 }) => ({ name, mimeType, base64 }))
+      ? sentImages.map(({ name, mimeType, base64 }) => ({ name, mimeType, base64 }))
       : undefined;
     const documentPayloads: ChatDocumentPayload[] | undefined = hasDocuments
-      ? attachedDocuments.map(({ name, mimeType, base64 }) => ({ name, mimeType, base64 }))
+      ? sentDocuments.map(({ name, mimeType, base64 }) => ({ name, mimeType, base64 }))
       : undefined;
     const previewImages = hasImages
-      ? attachedImages.map(({ name, previewUrl, sizeBytes }) => ({ name, previewUrl, sizeBytes }))
+      ? sentImages.map(({ name, previewUrl, sizeBytes }) => ({ name, previewUrl, sizeBytes }))
       : undefined;
     const requestPayload = {
       conversationId: activeConversationId || undefined,
       modelId: selectedModelId || undefined,
       message: text,
-      title: Array.from(text || attachedDocuments[0]?.name || attachedImages[0]?.name || "新对话").slice(0, 40).join(""),
+      title: Array.from(text || sentDocuments[0]?.name || sentImages[0]?.name || "新对话").slice(0, 40).join(""),
       workspaceModule,
       pageContext: workspaceModule ? pageContext : pageContext ?? undefined,
       ...(settingsEnabled ? chatSettingsRequestFields({ ...chatSettings, thinkingLevel: effectiveThinkingLevel }) : {}),
@@ -1198,7 +1316,7 @@ function AiAssistantView({
     stopRequestRef.current = null;
     const stopWasRequested = () => stopRequestRef.current?.controller === controller;
     setSending(true); setError(""); setNotice("");
-    setLiveAnswer({ prompt: displayPrompt, images: previewImages, content: "", stage: "正在连接", tools: [], toolSteps: [] });
+    setLiveAnswer({ prompt: displayPrompt, images: previewImages, content: "", stage: "正在连接", tools: [], toolSteps: [], progressNotes: [] });
     let deltaBuffer = "";
     let deltaTimer: ReturnType<typeof setTimeout> | undefined;
     let hasFlushedDelta = false;
@@ -1233,7 +1351,20 @@ function AiAssistantView({
           else { flushDelta(); }
           setLiveAnswer(current => {
             if (!current) return current;
-            if (event === "reset") return { ...current, content: "", stage: typeof value.stage === "string" ? value.stage : "正在生成" };
+            if (event === "reset") {
+              const note = typeof value.progressNote === "string" ? value.progressNote.trim().slice(0, 300) : "";
+              const existingNotes = current.progressNotes ?? [];
+              const nextNotes = note && !existingNotes.includes(note)
+                ? [...existingNotes, note].slice(-4)
+                : existingNotes;
+              return {
+                ...current,
+                content: "",
+                stage: typeof value.stage === "string" ? value.stage : "正在生成",
+                thinking: false,
+                progressNotes: nextNotes,
+              };
+            }
             if (event === "status") return {
               ...current,
               stage: typeof value.stage === "string" ? value.stage : current.stage,
@@ -1288,14 +1419,17 @@ function AiAssistantView({
         assistantMessageId: payload.assistantMessageId,
       });
       clearTimeout(deltaTimer); deltaBuffer = "";
-      setMessageDraft("");
-      setAttachedImages([]);
-      setAttachedDocuments([]);
       setLiveAnswer(null);
       if (payload?.modelId) setSelectedModelId(payload.modelId);
       adoptDraftSettings(pendingRequest.requestPayload, conversationId);
       if (conversationId !== activeConversationId) {
         skipAutoLoadConversationRef.current = conversationId;
+      }
+      const currentQueued = queuedFollowUpRef.current as { conversationKey: string; turnGeneration: number; text: string } | null;
+      if (!startedConversationId && thisTurnGeneration === turnGenerationRef.current && currentQueued?.conversationKey === `${chatModule}:__new__` && currentQueued.turnGeneration === thisTurnGeneration) {
+        const promotedEarly = { ...currentQueued, conversationKey: `${chatModule}:${conversationId}` };
+        queuedFollowUpRef.current = promotedEarly;
+        setQueuedFollowUp(promotedEarly);
       }
       setActiveConversationId(conversationId);
       const visibleMessage: AiConversationMessage = {
@@ -1335,25 +1469,78 @@ function AiAssistantView({
         loadConversations(),
         loadMessages(conversationId),
       ]);
+      const sameTurn = thisTurnGeneration === turnGenerationRef.current;
+      const queued = queuedFollowUpRef.current;
+      const exactConversationKey = `${chatModule}:${conversationId}`;
+      const matchesConversation = Boolean(
+        queued && queued.turnGeneration === thisTurnGeneration && (
+          queued.conversationKey === exactConversationKey
+          || (!startedConversationId && queued.conversationKey === `${chatModule}:__new__`)
+        ),
+      );
       if (pendingChatRequestRef.current?.clientRequestId === clientRequestId) {
-        setNotice("消息已发送，但服务端同步尚未完整确认；原请求号已保留，再试只会读取原结果，不会重复调用模型。");
+        if (sameTurn && queued) {
+          restoreQueuedFollowUpToDraft("上一轮未完成，排队消息已退回输入框草稿。");
+        } else {
+          setNotice("消息已发送，但服务端同步尚未完整确认；原请求号已保留，再试只会读取原结果，不会重复调用模型。");
+        }
+      } else if (sameTurn && queued && !stopWasRequested() && !recoveryBlockedRef.current && !pendingChatRequestRef.current) {
+        if (matchesConversation) {
+          const promoted = queued.conversationKey === exactConversationKey
+            ? queued
+            : { ...queued, conversationKey: exactConversationKey };
+          queuedFollowUpRef.current = promoted;
+          setQueuedFollowUp(promoted);
+          const pendingNext = {
+            conversationId,
+            conversationKey: exactConversationKey,
+            turnGeneration: thisTurnGeneration,
+            text: promoted.text,
+          };
+          readyToAutoSendRef.current = pendingNext;
+          setAutoSendPending(pendingNext);
+        } else {
+          restoreQueuedFollowUpToDraft("会话已切换，排队消息已退回输入框草稿。");
+        }
       }
     } catch (reason) {
       if (!mountedRef.current) { clearTimeout(deltaTimer); return; }
       flushDelta();
+      const sameTurn = thisTurnGeneration === turnGenerationRef.current;
       if (stopWasRequested()) {
         setLiveAnswer(current => current ? { ...current, stage: "正在保存停止请求…" } : null);
         return;
       }
       setLiveAnswer(current => current ? { ...current, incomplete: true, stage: "连接已结束" } : null);
-      if (reason instanceof AiChatStreamError && shouldReleasePendingAiChatRequest(reason.code)) {
+      const shouldRelease = reason instanceof AiChatStreamError && shouldReleasePendingAiChatRequest(reason.code);
+      if (shouldRelease) {
         pendingChatRequestRef.current = null;
         rememberPending(null);
       } else {
         // The browser cannot infer a durable outcome from a transport or
         // stream error. Keep this request fenced until recovery or New.
         setRecoveryBlocked(true);
+      }
+      const restoredQueued = sameTurn && queuedFollowUpRef.current
+        ? restoreQueuedFollowUpToDraft(
+            shouldRelease
+              ? "上一轮未完成，排队消息已退回输入框草稿。"
+              : "原请求结果尚未确认，排队消息已退回输入框草稿；请刷新核对原请求，也可新建对话。",
+          )
+        : false;
+      if (!shouldRelease && !restoredQueued) {
         setNotice("原请求结果尚未确认。刷新可核对原请求，也可新建对话。");
+      }
+      if (shouldRelease && overrideMessage === undefined && (sentDraft || sentImages.length || sentDocuments.length)) {
+        if (sentDraft && !restoredQueued) {
+          setMessageDraft((current) => current.trim() ? current : sentDraft);
+        }
+        if (sentImages.length) {
+          setAttachedImages((current) => current.length ? current : sentImages);
+        }
+        if (sentDocuments.length) {
+          setAttachedDocuments((current) => current.length ? current : sentDocuments);
+        }
       }
       if (!controller.signal.aborted && !(reason instanceof AiChatStreamError && reason.code === "ai_chat_result_unknown")) {
         setError(reason instanceof Error ? reason.message : "发送失败");
@@ -1364,9 +1551,52 @@ function AiAssistantView({
     }
   };
 
+  useEffect(() => {
+    if (!autoSendPending) return;
+    const ready = readyToAutoSendRef.current;
+    if (!ready || ready.turnGeneration !== autoSendPending.turnGeneration || ready.conversationKey !== autoSendPending.conversationKey) return;
+    if (sending || stopping || chatLoading || activatingConversation || switchingModel || busyConversationId || preparingImages) return;
+    if (ready.turnGeneration !== turnGenerationRef.current || ready.conversationId !== activeConversationId || ready.conversationKey !== currentConversationKey) return;
+    if (recoveryBlocked || recoveryBlockedRef.current || !canChat || (contextError && pageContext)) {
+      readyToAutoSendRef.current = null;
+      setAutoSendPending(null);
+      restoreQueuedFollowUpToDraft(
+        contextError && pageContext
+          ? "当前页面上下文异常，排队消息已退回输入框草稿。"
+          : "当前无法自动发送，排队消息已退回输入框草稿。",
+      );
+      return;
+    }
+    if (conversationMutationRef.current || pendingChatRequestRef.current || sendControllerRef.current || stopRequestRef.current?.active) return;
+    const queued = queuedFollowUpRef.current;
+    if (!queued || queued.turnGeneration !== ready.turnGeneration || queued.conversationKey !== ready.conversationKey) {
+      readyToAutoSendRef.current = null;
+      setAutoSendPending(null);
+      return;
+    }
+    readyToAutoSendRef.current = null;
+    setAutoSendPending(null);
+    queuedFollowUpRef.current = null;
+    setQueuedFollowUp(null);
+    void sendMessage(ready.text);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autoSendPending, sending, stopping, recoveryBlocked, chatLoading, activatingConversation, switchingModel, busyConversationId, preparingImages, activeConversationId, currentConversationKey, canChat, contextError, pageContext, restoreQueuedFollowUpToDraft]);
+
+  const handleSelectClarification = (_messageId: string, answerText: string): boolean => {
+    const trimmed = answerText.trim();
+    if (!trimmed || !canChat || recoveryBlockedRef.current || stopping || stopRequestRef.current?.active || (contextError && pageContext)) return false;
+    if (sending && sendControllerRef.current) {
+      return queueFollowUp(trimmed);
+    }
+    if (conversationBusy || preparingImages || conversationMutationRef.current || sendControllerRef.current) return false;
+    void sendMessage(trimmed);
+    return true;
+  };
+
   const startNewConversation = () => {
     if (conversationBusy || conversationMutationRef.current) return;
     navigationGenerationRef.current += 1;
+    clearQueuedFollowUp(true);
     rememberPending(null);
     setRecoveryBlocked(false);
     messageControllerRef.current?.abort();
@@ -1404,6 +1634,7 @@ function AiAssistantView({
         if (!response.ok) throw new Error("未能保存本次会话选择，请重试。");
       }
       if (!mountedRef.current) return;
+      clearQueuedFollowUp(true);
       if (recoveryBlockedRef.current) {
         setMessageDraft("");
       } else {
@@ -1524,6 +1755,7 @@ function AiAssistantView({
       if (!response.ok || !payload?.item) throw new Error(payload?.error || (shouldArchive ? "归档对话失败" : "恢复对话失败"));
       setNotice(shouldArchive ? `对话「${payload.item.title}」已移入归档夹。` : `对话「${payload.item.title}」已恢复至活跃列表。`);
       if (activeConversationId === conversationId && shouldArchive && !showingArchivedRef.current) {
+        clearQueuedFollowUp(true);
         setActiveConversationId("");
         setMessages([]);
       }
@@ -1591,6 +1823,7 @@ function AiAssistantView({
         showingArchivedRef.current = false;
         setShowingArchived(false);
       }
+      clearQueuedFollowUp(true);
       setActiveConversationId(newConv.id);
       setNotice(`已从此处创建分支会话「${newConv.title}」（继承 ${payload.copiedMessages ?? 0} 条消息）。`);
       await Promise.allSettled([loadConversations({ page: 1, archived: false }), loadMessages(newConv.id)]);
@@ -1684,6 +1917,7 @@ function AiAssistantView({
       const remaining = conversationItems.filter((conversation) => conversation.id !== item.id);
       setConversationItems(current => current.filter(conversation => conversation.id !== item.id));
       if (activeConversationId === item.id) {
+        clearQueuedFollowUp(true);
         messageControllerRef.current?.abort();
         messageGenerationRef.current += 1;
         setActiveConversationId(remaining[0]?.id || "");
@@ -1849,6 +2083,12 @@ function AiAssistantView({
       onFork={(messageId) => void forkFromMessage(messageId)}
       onCompressContext={() => void compressConversationContext()}
       error={error} notice={notice} context={pageContext} contextError={contextError} liveAnswer={liveAnswer}
+      queuedFollowUp={queuedFollowUp && queuedFollowUp.conversationKey === currentConversationKey ? queuedFollowUp.text : ""}
+      onQueueFollowUp={queueFollowUp}
+      onCancelQueuedFollowUp={cancelQueuedFollowUp}
+      onEditQueuedFollowUp={editQueuedFollowUp}
+      onStopAndAsk={stopAndAsk}
+      onSelectClarification={handleSelectClarification}
       onDraft={setMessageDraft} onSend={() => void sendMessage()} onStop={() => void stopMessage()}
       onNew={startNewConversation} onOpen={id => { setLiveAnswer(null); void openConversation(id); }}
       onDelete={id => { const item = conversationItems.find(item => item.id === id); if (item) void deleteConversation(item); }}
@@ -1895,7 +2135,7 @@ function AiAssistantView({
           <label className="ai-check-field"><input type="checkbox" checked={modelDraft.isDefaultTextModel} disabled={modelDraft.status !== "enabled"} onChange={(event) => setModelDraft((current) => ({ ...current, isDefaultTextModel: event.target.checked }))} /><span>设为默认对话模型</span></label>
           <div className="ai-form-actions"><button type="submit" className="primary-button" disabled={savingModel || !pricingValid} title={!pricingValid ? "输入单价和输出单价必须同时填写，不能只填一项" : undefined}>{savingModel ? "保存中…" : isEditingModel ? "保存修改" : "新增模型"}</button></div>
         </form>
-        <div className="ai-config-list">{modelItems.length === 0 && <p className="soft-text">暂无模型配置。新增并测试成功后，小特才能对话。</p>}{modelItems.map((item) => <div key={item.id} className="ai-config-card"><div><strong>{item.name}</strong><small>{aiModelTypeLabel(item.modelType)} · {item.protocol === "anthropic" ? "Anthropic" : item.generationOptions?.openaiApiMode === "responses" ? "OpenAI Responses" : "OpenAI 兼容"} · {item.modelName} · 密钥 {item.apiKeySuffix || "未配置"}</small>{<small>输出 {item.maxTokens} · 上下文 {(item.generationOptions?.contextWindowTokens ?? DEFAULT_AI_GENERATION.contextWindowTokens).toLocaleString()} · 推理 {item.reasoningMode === "disabled" ? "关闭" : item.generationOptions?.reasoningFormat && item.generationOptions.reasoningFormat !== "default" ? "自定义" : "供应商默认"} · 温度 {item.generationOptions?.temperatureMode === "default" ? "供应商默认" : (item.temperatureMilli / 1000).toFixed(2)} · 工具 {item.maxToolRounds} 轮/{item.maxTotalToolCalls} 次</small>}<small>{item.isDefaultTextModel ? "默认对话模型 · " : ""}{item.lastTestedAt ? `最近测试：${formatDateTime(item.lastTestedAt)} · ${item.lastTestResult || "完成"}` : "尚未测试"}</small><small>非流式工具闭环：{capabilityProbeLabel(item.capabilityProbe?.nonStreaming.status)} · SSE 工具闭环：{capabilityProbeLabel(item.capabilityProbe?.sse.status)}。</small><small>Skill 原生 JSON Schema：{capabilityProbeLabel(item.capabilityProbe?.structuredOutput?.status)}</small>{item.thinkingLevelsProbe && <small className={item.thinkingLevelsProbe.suspectedIgnored ? "ai-thinking-levels-warning" : undefined}>逐档思考实测（{formatDateTime(item.thinkingLevelsProbe.testedAt)}）：{item.thinkingLevelsProbe.levels.map(entry => `${entry.level}=${entry.status === "ok" ? (entry.reasoningTokens ?? "—") : entry.status === "truncated" ? "输出上限截断" : entry.status === "rejected" ? "拒绝" : "未知"}`).join("、")}{item.thinkingLevelsProbe.stoppedEarly && "（已在未知结果处停止）"}{item.thinkingLevelsProbe.suspectedIgnored && `；疑似未生效：${item.thinkingLevelsProbe.suspectedIgnoredReason ?? ""}`}</small>}</div><span className={`status ${item.status === "enabled" ? "status-success" : "status-warning"}`}>{item.status === "enabled" ? "启用" : "停用"}</span><div className="ai-card-actions"><button type="button" className="row-action" onClick={() => editModel(item)}>编辑</button><button type="button" className="row-action" disabled={Boolean(busyConfigId) || item.status !== "enabled" || item.isDefaultTextModel} onClick={() => void setDefaultModel(item)}>{item.isDefaultTextModel ? "当前默认" : "设为默认"}</button><button type="button" className="row-action" disabled={busyConfigId === `model:${item.id}`} onClick={() => void testConfiguration("model", item.id)}>{busyConfigId === `model:${item.id}` ? "测试中…" : item.modelType === "vision" ? "测试图片识别" : "测试普通连接"}</button><button type="button" className="row-action" disabled={Boolean(busyConfigId)} onClick={() => void testConfiguration("model", item.id, "tool_roundtrip_json")}>测试非流式工具闭环</button><button type="button" className="row-action" disabled={Boolean(busyConfigId)} onClick={() => void testConfiguration("model", item.id, "tool_roundtrip_sse")}>测试 SSE 工具闭环</button><button type="button" className="row-action" disabled={Boolean(busyConfigId) || item.status !== "enabled" || item.generationOptions?.structuredOutputSupport !== "json_schema"} onClick={() => void testConfiguration("model", item.id, "structured_output", item.version)}>测试 Skill 原生 JSON Schema</button><button type="button" className="row-action" disabled={Boolean(busyConfigId) || item.status !== "enabled"} title="会对每个档位各发一次请求，产生真实供应商费用" onClick={() => void testConfiguration("model", item.id, "thinking_levels")}>{busyConfigId === `model:${item.id}` ? "测试中…" : "测思考档"}</button><button type="button" className="row-action danger" disabled={busyConfigId === `model:${item.id}`} onClick={() => void deleteConfiguration("model", item.id, item.name, item.version)}>删除</button></div></div>)}</div>
+        <div className="ai-config-list">{modelItems.length === 0 && <p className="soft-text">暂无模型配置。新增并测试成功后，AI 助理才能对话。</p>}{modelItems.map((item) => <div key={item.id} className="ai-config-card"><div><strong>{item.name}</strong><small>{aiModelTypeLabel(item.modelType)} · {item.protocol === "anthropic" ? "Anthropic" : item.generationOptions?.openaiApiMode === "responses" ? "OpenAI Responses" : "OpenAI 兼容"} · {item.modelName} · 密钥 {item.apiKeySuffix || "未配置"}</small>{<small>输出 {item.maxTokens} · 上下文 {(item.generationOptions?.contextWindowTokens ?? DEFAULT_AI_GENERATION.contextWindowTokens).toLocaleString()} · 推理 {item.reasoningMode === "disabled" ? "关闭" : item.generationOptions?.reasoningFormat && item.generationOptions.reasoningFormat !== "default" ? "自定义" : "供应商默认"} · 温度 {item.generationOptions?.temperatureMode === "default" ? "供应商默认" : (item.temperatureMilli / 1000).toFixed(2)} · 工具 {item.maxToolRounds} 轮/{item.maxTotalToolCalls} 次</small>}<small>{item.isDefaultTextModel ? "默认对话模型 · " : ""}{item.lastTestedAt ? `最近测试：${formatDateTime(item.lastTestedAt)} · ${item.lastTestResult || "完成"}` : "尚未测试"}</small><small>非流式工具闭环：{capabilityProbeLabel(item.capabilityProbe?.nonStreaming.status)} · SSE 工具闭环：{capabilityProbeLabel(item.capabilityProbe?.sse.status)}。</small><small>Skill 原生 JSON Schema：{capabilityProbeLabel(item.capabilityProbe?.structuredOutput?.status)}</small>{item.thinkingLevelsProbe && <small className={item.thinkingLevelsProbe.suspectedIgnored ? "ai-thinking-levels-warning" : undefined}>逐档思考实测（{formatDateTime(item.thinkingLevelsProbe.testedAt)}）：{item.thinkingLevelsProbe.levels.map(entry => `${entry.level}=${entry.status === "ok" ? (entry.reasoningTokens ?? "—") : entry.status === "truncated" ? "输出上限截断" : entry.status === "rejected" ? "拒绝" : "未知"}`).join("、")}{item.thinkingLevelsProbe.stoppedEarly && "（已在未知结果处停止）"}{item.thinkingLevelsProbe.suspectedIgnored && `；疑似未生效：${item.thinkingLevelsProbe.suspectedIgnoredReason ?? ""}`}</small>}</div><span className={`status ${item.status === "enabled" ? "status-success" : "status-warning"}`}>{item.status === "enabled" ? "启用" : "停用"}</span><div className="ai-card-actions"><button type="button" className="row-action" onClick={() => editModel(item)}>编辑</button><button type="button" className="row-action" disabled={Boolean(busyConfigId) || item.status !== "enabled" || item.isDefaultTextModel} onClick={() => void setDefaultModel(item)}>{item.isDefaultTextModel ? "当前默认" : "设为默认"}</button><button type="button" className="row-action" disabled={busyConfigId === `model:${item.id}`} onClick={() => void testConfiguration("model", item.id)}>{busyConfigId === `model:${item.id}` ? "测试中…" : item.modelType === "vision" ? "测试图片识别" : "测试普通连接"}</button><button type="button" className="row-action" disabled={Boolean(busyConfigId)} onClick={() => void testConfiguration("model", item.id, "tool_roundtrip_json")}>测试非流式工具闭环</button><button type="button" className="row-action" disabled={Boolean(busyConfigId)} onClick={() => void testConfiguration("model", item.id, "tool_roundtrip_sse")}>测试 SSE 工具闭环</button><button type="button" className="row-action" disabled={Boolean(busyConfigId) || item.status !== "enabled" || item.generationOptions?.structuredOutputSupport !== "json_schema"} onClick={() => void testConfiguration("model", item.id, "structured_output", item.version)}>测试 Skill 原生 JSON Schema</button><button type="button" className="row-action" disabled={Boolean(busyConfigId) || item.status !== "enabled"} title="会对每个档位各发一次请求，产生真实供应商费用" onClick={() => void testConfiguration("model", item.id, "thinking_levels")}>{busyConfigId === `model:${item.id}` ? "测试中…" : "测思考档"}</button><button type="button" className="row-action danger" disabled={busyConfigId === `model:${item.id}`} onClick={() => void deleteConfiguration("model", item.id, item.name, item.version)}>删除</button></div></div>)}</div>
       </article>
       <article className="panel ai-admin-card data-refresh-region" aria-busy={costSummaryState === "loading"}>
         <div className="section-header"><div><h3>近 7 天费用（按模型）</h3><p>只读汇总，来自 Django 模型派发账本与 Pi 用量记录。只统计成功完成的轮次或派发；失败或中断的轮次费用不计入。Chat 按“轮”计（一次完整的 Chat 回答，可能内部多次调用模型但只有一个总金额），Pi 按“次派发”计（单次模型调用）；未计价的模型或调用计入“未计价次数”。</p></div><button type="button" className="secondary-button" onClick={() => void loadCostSummary()} disabled={costSummaryState === "loading"}>{costSummaryState === "loading" ? "刷新中…" : "刷新费用"}</button></div>

@@ -370,7 +370,7 @@ export default function GuangdongInventoryView({ identity, canManage, filters, o
           </HoverTip>
           <HoverTip content="带着当前筛选范围向 AI 助理咨询广东仓风险分析（只读，不自动建单）">
             <button type="button" className={styles.aiButton} onClick={() => onAskAi(`请使用广东入仓监控只读工具分析当前风险。货品搜索：${filters.productQuery || "全部"}；品牌：${filters.brands.join("、") || "全部"}；品类：${filters.categories.join("、") || "全部"}；供应商：${filters.suppliers.join("、") || "全部"}；状态：${activeTagMeta?.label || risk || "全部"}。不要创建备货计划。`)}>
-              ✦ 问问小特
+              ✦ 问问 AI 助理
             </button>
           </HoverTip>
         </div>

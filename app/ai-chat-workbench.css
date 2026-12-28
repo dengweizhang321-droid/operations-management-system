@@ -1213,3 +1213,270 @@
     box-shadow: 0 18px 48px rgba(17, 36, 25, 0.28);
   }
 }
+
+/* B1-2: 过程说明折叠区与未达最终结论温和提示 */
+.ai-progress-notes-list {
+  list-style: none;
+  margin: 8px 0 0;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px dashed #d3e0d8;
+  background: #fbfdfb;
+  display: grid;
+  gap: 4px;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--color-text-secondary, #4f6457);
+}
+.ai-progress-note-item {
+  word-break: break-word;
+}
+.ai-workbench-incomplete-conclusion {
+  margin: 12px 0 0;
+  padding: 8px 12px;
+  border-radius: 8px;
+  border: 1px solid #e7d9b8;
+  background: #fcf8ee;
+  color: #7c5c1d;
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+/* B1-3: 生成期排队预览条与停下改问按钮 */
+.ai-queued-followup-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 10px;
+  border-radius: 9px;
+  border: 1px solid #cdded4;
+  background: #f4f9f6;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--color-text-primary, #22382b);
+}
+.ai-queued-followup-text {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ai-queued-followup-text strong {
+  color: var(--color-brand, #2c5b43);
+  font-weight: 600;
+}
+.ai-queued-followup-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.ai-queued-followup-actions .ai-workbench-text {
+  padding: 2px 6px;
+  font-size: 12px;
+  color: var(--color-brand, #2c5b43);
+}
+.ai-queued-send-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+.ai-composer-queue-btn {
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 8px;
+  border: 1px solid #bfd3c6;
+  background: #f4f9f6;
+  color: var(--color-brand, #2c5b43);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  transition: background .12s ease, border-color .12s ease, color .12s ease;
+}
+.ai-composer-queue-btn:hover:not(:disabled) {
+  background: #e6f2eb;
+  border-color: var(--color-brand, #2c5b43);
+}
+.ai-composer-queue-btn.is-stop-ask {
+  border-color: #e4c6bf;
+  background: #fdf6f4;
+  color: #9b3f2e;
+}
+.ai-composer-queue-btn.is-stop-ask:hover:not(:disabled) {
+  background: #fbeae6;
+  border-color: #c87b6b;
+}
+
+/* B1-5: 结构化澄清卡 */
+.ai-clarify-card {
+  margin: 12px 0 6px;
+  padding: 13px 14px 11px;
+  border: 1px solid #d4e2d9;
+  border-radius: 12px;
+  background: #f8fbf9;
+  display: grid;
+  gap: 10px;
+}
+.ai-clarify-card.is-collapsed {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  background: #f5f7f6;
+  border-color: #e2e9e4;
+}
+.ai-clarify-question {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.5;
+  color: var(--color-text-primary, #1f3328);
+}
+.ai-clarify-card.is-collapsed .ai-clarify-question {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--color-text-secondary, #516459);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ai-clarify-state-tag {
+  flex-shrink: 0;
+  font-size: 11px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: #e6eee9;
+  color: var(--color-text-secondary, #4f6457);
+}
+.ai-clarify-options {
+  display: grid;
+  gap: 6px;
+}
+.ai-clarify-option {
+  width: 100%;
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 8px 10px;
+  border: 1px solid #dce6df;
+  border-radius: 9px;
+  background: #fff;
+  text-align: left;
+  color: var(--color-text-primary, #1f3328);
+  transition: border-color .12s ease, background .12s ease, box-shadow .12s ease;
+}
+.ai-clarify-option:hover:not(:disabled) {
+  border-color: #9cb8a6;
+  background: #f6fbf8;
+}
+.ai-clarify-option.is-selected {
+  border-color: var(--color-brand, #2c5b43);
+  background: #eef6f1;
+  box-shadow: 0 0 0 1px rgba(44, 91, 67, .12);
+}
+.ai-clarify-radio {
+  flex-shrink: 0;
+  width: 14px;
+  height: 14px;
+  margin-top: 2px;
+  border-radius: 50%;
+  border: 1.5px solid #adbbb2;
+  background: #fff;
+}
+.ai-clarify-option.is-selected .ai-clarify-radio {
+  border-color: var(--color-brand, #2c5b43);
+  background: var(--color-brand, #2c5b43);
+  box-shadow: inset 0 0 0 3px #fff;
+}
+.ai-clarify-option-body {
+  min-width: 0;
+  display: grid;
+  gap: 2px;
+}
+.ai-clarify-option-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.ai-clarify-option-head strong {
+  font-size: 12.5px;
+  font-weight: 550;
+  color: var(--color-text-primary, #1f3328);
+}
+.ai-clarify-badge {
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.3;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: #e1efe6;
+  color: var(--color-brand, #2c5b43);
+}
+.ai-clarify-option-body small {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--color-text-muted, #6a7c71);
+}
+.ai-clarify-freeform {
+  display: grid;
+  gap: 4px;
+}
+.ai-clarify-freeform span {
+  font-size: 11.5px;
+  color: var(--color-text-secondary, #4f6457);
+}
+.ai-clarify-freeform input {
+  width: 100%;
+  box-sizing: border-box;
+  height: 32px;
+  padding: 0 10px;
+  border: 1px solid #d5e0d9;
+  border-radius: 8px;
+  background: #fff;
+  font-size: 12.5px;
+  color: var(--color-text-primary, #1f3328);
+}
+.ai-clarify-freeform input:focus {
+  outline: none;
+  border-color: var(--color-brand, #2c5b43);
+  box-shadow: 0 0 0 2px rgba(44, 91, 67, .10);
+}
+.ai-clarify-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.ai-clarify-dismiss,
+.ai-clarify-confirm {
+  height: 30px;
+  padding: 0 12px;
+  border-radius: 8px;
+  font-size: 12px;
+  font-weight: 500;
+}
+.ai-clarify-dismiss {
+  border: 1px solid #d5e0d9;
+  background: #fff;
+  color: var(--color-text-secondary, #4f6457);
+}
+.ai-clarify-dismiss:hover:not(:disabled) {
+  background: #f2f5f3;
+}
+.ai-clarify-confirm {
+  border: 1px solid var(--color-brand, #2c5b43);
+  background: var(--color-brand, #2c5b43);
+  color: #fff;
+}
+.ai-clarify-confirm:hover:not(:disabled) {
+  background: var(--color-brand-hover, #224835);
+}
+.ai-clarify-foot {
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--color-text-muted, #6f7f75);
+}

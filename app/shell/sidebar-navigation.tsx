@@ -177,7 +177,7 @@ export default function SidebarNavigation({
               href={hrefForModule("ai", "assistant")}
               className={`sidebar-navigation-link nav-ai-direct${aiChatSelected ? " active" : ""}`}
               aria-current={aiChatSelected ? "page" : undefined}
-              title="AI 对话 · 小特对话工作台"
+              title="AI 对话 · AI 助理对话工作台"
               aria-label="AI 对话"
               onClick={(event) => {
                 setOpenGroup(null);
@@ -187,7 +187,7 @@ export default function SidebarNavigation({
               onMouseEnter={() => onPrepareModule?.("ai")}
             >
               <span className="nav-icon" aria-hidden="true"><ShellModuleIcon moduleKey="ai" /></span>
-              <span className="nav-copy"><b>AI 对话</b><small>小特对话工作台</small></span>
+              <span className="nav-copy"><b>AI 对话</b><small>AI 助理对话工作台</small></span>
             </a>
           </li>}
 

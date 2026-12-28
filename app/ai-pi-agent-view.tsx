@@ -695,7 +695,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
             : !inView
               ? 10_000
               : isOperationActive || hasPendingForSession
-                ? 2500
+                ? 1000
                 : 15_000;
         if (codex && inView && !catchUp && effective.activeOperationId && !document.hidden && Date.now() >= retryStreamAt.current) {
           let batch: PiEvent[] = [], more = false, frame = 0, invalid = false, gap = false;
@@ -1829,7 +1829,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
   ) : undefined;
 
   return <section ref={rootRef} className={`ai-workbench ai-pi${embedded ? " ai-pi-embedded" : ""} ${shared ? "ai-conversation-controller" : ""} ${detailsOpen ? "is-details-open" : ""}`} aria-label="Pi Agent 工作区">
-    {!shared && <header className="ai-workbench-top"><div><strong>小特 · 智能体</strong><span className="ai-workbench-subtitle">技能 · 数据 · 持久执行环境</span></div><button type="button" className="ai-workbench-text" onClick={() => setRevision(value => value + 1)}>刷新</button></header>}
+    {!shared && <header className="ai-workbench-top"><div><strong>AI 助理 · 智能体</strong><span className="ai-workbench-subtitle">技能 · 数据 · 持久执行环境</span></div><button type="button" className="ai-workbench-text" onClick={() => setRevision(value => value + 1)}>刷新</button></header>}
     <div className="ai-workbench-layout">
       <aside className="ai-workbench-history" aria-label="执行环境">
         <div className="ai-pi-new-session-row">
@@ -1962,7 +1962,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
               Entry={PiProcessEntry} stateLabel={stateLabel} failure={piFailureLabel} />
           ) : <>
           {messages.map(item => <article key={item.eventSeq} ref={item.eventSeq === finalAnswerSeq ? lastAnswer : undefined} className={`ai-workbench-message ai-workbench-${item.type === "user_message" ? "user" : "assistant"}`}>
-            {item.type === "assistant_message" && <div className="ai-workbench-message-heading"><span className="ai-workbench-brand"><Icon name="spark" /></span><strong>小特 · 智能体</strong></div>}
+            {item.type === "assistant_message" && <div className="ai-workbench-message-heading"><span className="ai-workbench-brand"><Icon name="spark" /></span><strong>AI 助理 · 智能体</strong></div>}
             <div className="ai-workbench-message-content">{item.type === "user_message" ? <p>{eventText(item)}</p> : <><AiMarkdown content={eventText(item)} analysis={piAnalysisFor(item)} /><div className="ai-workbench-message-actions"><button type="button" className="ai-workbench-text" onClick={() => { void navigator.clipboard.writeText(renderAnalysisFencesToReadableMarkdown(eventText(item))).then(() => setCopiedSeq(item.eventSeq)).catch(() => undefined); }}><Icon name={copiedSeq === item.eventSeq ? "check" : "copy"} /><span>{copiedSeq === item.eventSeq ? "已复制" : "复制"}</span></button></div></>}</div>
           </article>)}
           {events.filter(item => item.type === "auto_action_executed").map(item => {
@@ -1986,7 +1986,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
               </div>
             </div>;
           })}
-          {liveText && <article className="ai-workbench-message ai-workbench-assistant" aria-live="polite"><div className="ai-workbench-message-heading"><span className="ai-workbench-brand"><Icon name="spark" /></span><strong>小特 · 智能体</strong><span className="ai-workbench-stage"><i className="ai-workbench-spinner" />正在执行</span></div><div className="ai-workbench-message-content"><AiMarkdown content={liveText} partial analysis={piLiveAnalysis} /><span className="ai-workbench-cursor" /></div></article>}
+          {liveText && <article className="ai-workbench-message ai-workbench-assistant" aria-live="polite"><div className="ai-workbench-message-heading"><span className="ai-workbench-brand"><Icon name="spark" /></span><strong>AI 助理 · 智能体</strong><span className="ai-workbench-stage"><i className="ai-workbench-spinner" />正在执行</span></div><div className="ai-workbench-message-content"><AiMarkdown content={liveText} partial analysis={piLiveAnalysis} /><span className="ai-workbench-cursor" /></div></article>}
           {latest?.status === "succeeded" && !frozen && <div className="ai-pi-completed" role="status"><strong>任务已完成</strong><button type="button" className="ai-workbench-text" disabled={finalAnswerSeq === undefined} onClick={() => lastAnswer.current?.scrollIntoView({ block: "start" })}>{finalAnswerSeq === undefined ? eventsCaughtUp ? "本轮未返回正文" : "正在恢复结果…" : "跳至结论"}</button>{completedFiles.map(file => <PiFileDownload key={file.id} file={file}/>)}</div>}
           {!!visibleProcess.length && <details className="ai-workbench-execution"><summary>执行步骤 ({visibleProcess.length})</summary><ol className="ai-pi-events">{visibleProcess.map(item => <li key={item.eventSeq}><strong>#{item.eventSeq} {({ status: "状态", tool_start: "工具开始", tool_end: "工具完成", error: "执行异常", file_ready: "文件就绪", usage: "用量", notice: "提示", reasoning_summary: "思考摘要", subagent: "子代理" } as Record<string, string>)[item.type] || item.type}</strong><PiProcessEntry item={item} isCodex={isCodexSession} /></li>)}</ol></details>}
           </>}

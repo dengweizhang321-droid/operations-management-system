@@ -2029,7 +2029,7 @@ export default function InventoryView({ customStartDate, customEndDate, currentU
       <div className="inventory-source-status" aria-label="库存数据源状态">
         {usesInventoryOverview && (overview?.sources ?? []).map((source) => <span className={`source-status source-status-${source.status}`} key={source.key}><Dot tone={source.status === "ready" ? "green" : source.status === "stale" ? "orange" : "gray"} />{source.label}<small>{source.status === "ready" ? "已同步" : source.status === "stale" ? "待更新" : "未接入"}</small></span>)}
       </div>
-      <div className="inventory-ai-actions" aria-label="库存上下文 AI"><button type="button" className="row-action" onClick={() => askInventoryAi("analyze")}>问问小特 · 分析</button><button type="button" className="row-action" onClick={() => askInventoryAi("explain")}>指标解读</button><button type="button" className="row-action" onClick={() => askInventoryAi("export")}>导出表格</button></div>
+      <div className="inventory-ai-actions" aria-label="库存上下文 AI"><button type="button" className="row-action" onClick={() => askInventoryAi("analyze")}>问问 AI 助理 · 分析</button><button type="button" className="row-action" onClick={() => askInventoryAi("explain")}>指标解读</button><button type="button" className="row-action" onClick={() => askInventoryAi("export")}>导出表格</button></div>
       {canSyncInventory ? <>
         <label className="inventory-snapshot-input"><span>快照日期</span><input type="date" value={snapshotDate} onChange={(event) => setSnapshotDate(event.target.value)} disabled={syncing} /></label>
         <input ref={syncInputRef} className="file-input-hidden" type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" onChange={(event) => void syncInventory(event.currentTarget.files?.[0])} />

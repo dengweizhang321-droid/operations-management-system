@@ -20,6 +20,7 @@ from . import document_parser, embedding_client
 from .knowledge_rag_models import AiKnowledgeChunk, AiKnowledgeDocument, DOC_KINDS
 from .policy import (
     AiError,
+    boolean,
     canonical,
     choice,
     current_principal,
@@ -36,12 +37,146 @@ MAX_CHUNKS_PER_DOC = 4000
 CHUNK_TARGET_CHARS = 650
 CHUNK_OVERLAP_CHARS = 100
 HYBRID_SCAN_LIMIT = 5000
+MAX_QUERY_SCAN_CHARS = 12_000
 
 PRODUCT_CODE_COLS = ("货品编码", "规格编码", "型号", "产品型号", "款号", "货号", "model", "product_code", "spec_code")
 SKU_ID_COLS = ("sku", "skuid", "sku_id", "sku编码", "商品id", "商品编码", "条码")
 BRAND_COLS = ("品牌", "brand")
 CATEGORY_COLS = ("品类", "类目", "二级类目", "细分品类", "category")
 MODEL_CODE_RE = re.compile(r"[A-Za-z]{1,6}[-_]?[0-9]{2,}[A-Za-z0-9\-_]*")
+_SUFFIX_WORD_RE = r"(?:pro|max|plus|ultra|lite|mini|air|se|gt|ti|turbo|neo|evo|v\d+(?:\.\d+)*)"
+# Linear-time (ReDoS-free) model/SKU extractor:
+# 1. Alphanumeric model/version code with disjoint separator runs + optional space-delimited suffixes
+# 2. Short letter prefix + required suffix (e.g. "A Pro", "A-Pro", "Mate Pro")
+# 3. Pure numeric SKU / barcode (6-18 digits)
+_MODEL_EXTRACT_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:"
+    r"[A-Za-z]{1,6}[-_]?[0-9]+[A-Za-z0-9]*(?:[._-][A-Za-z0-9]+)*(?: " + _SUFFIX_WORD_RE + r")*"
+    r"|"
+    r"[A-Za-z]{1,6}(?:[ _-]" + _SUFFIX_WORD_RE + r")+"
+    r"|"
+    r"[0-9]{6,18}"
+    r")(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+_EN_PREFIX_STOPWORDS = frozenset({
+    "the", "this", "that", "for", "and", "with", "from", "need", "use", "buy",
+    "get", "see", "new", "old", "all", "one", "two", "our", "its", "you",
+    "can", "not", "are", "was", "has", "had", "but", "out", "too", "it",
+    "is", "to", "in", "of", "on", "at", "by", "or", "as", "an", "be",
+    "do", "go", "if", "no", "so", "up", "we", "my",
+})
+_DATE_8DIGIT_RE = re.compile(r"(?:19|20)\d{6}")
+_CN_MOBILE_RE = re.compile(r"1[3-9]\d{9}")
+_SINGLE_CHAR_BEFORE_RE = r"(?:型号|款号|货号|产品|机型|款式|系列)(?:\s*[:：为是]?\s*)"
+_SINGLE_CHAR_AFTER_RE = r"(?:\s*(?:型号|款|系列|标准版|基础版|版))"
+
+
+def _normalize_code_key(code: str) -> str:
+    return re.sub(r"[\s_-]+", " ", (code or "").strip().lower())
+
+
+def _extract_model_codes(raw_query: str) -> list[str]:
+    """Scan up to MAX_QUERY_SCAN_CHARS and extract ordered, deduplicated model/SKU codes."""
+    scanned = re.sub(r"\s+", " ", (raw_query or "").replace("\0", "")).strip()[:MAX_QUERY_SCAN_CHARS]
+    if not scanned:
+        return []
+    codes: list[str] = []
+    seen: set[str] = set()
+    for match in _MODEL_EXTRACT_RE.finditer(scanned):
+        token = match.group(0).strip("._- ")
+        if not token:
+            continue
+        if token.isdigit():
+            if _DATE_8DIGIT_RE.fullmatch(token) or _CN_MOBILE_RE.fullmatch(token):
+                continue
+        else:
+            if not any(ch.isdigit() for ch in token):
+                first_seg = re.split(r"[\s_-]+", token, maxsplit=1)[0]
+                if first_seg.isalpha() and first_seg.lower() in _EN_PREFIX_STOPWORDS:
+                    continue
+        key = token.lower()
+        if key not in seen:
+            seen.add(key)
+            codes.append(token)
+    return codes
+
+
+def _build_retrieval_query_with_codes(raw_query: str, max_chars: int = 200) -> tuple[str, list[str], set[str]]:
+    """Build a bounded retrieval query preserving full-text extracted model codes, tail question, and head context."""
+    scanned = re.sub(r"\s+", " ", (raw_query or "").replace("\0", "")).strip()[:MAX_QUERY_SCAN_CHARS]
+    codes = _extract_model_codes(scanned)
+    q_codes = {c.lower() for c in codes}
+    if len(scanned) <= max_chars:
+        return scanned, codes, q_codes
+
+    code_budget = min(max_chars, max(40, int(max_chars * 0.45))) if codes else 0
+    selected_codes: list[str] = []
+    used_code_chars = 0
+    for code in codes:
+        add_len = len(code) + (1 if selected_codes else 0)
+        if used_code_chars + add_len > code_budget:
+            if not selected_codes:
+                selected_codes.append(code[:code_budget])
+                used_code_chars = len(selected_codes[0])
+            break
+        selected_codes.append(code)
+        used_code_chars += add_len
+    code_prefix = " ".join(selected_codes).strip()
+
+    remaining = max_chars - len(code_prefix) - (1 if code_prefix else 0)
+    if remaining <= 0:
+        return code_prefix[:max_chars].strip(), codes, q_codes
+
+    tail_budget = max(1, int(remaining * 0.65))
+    head_budget = max(0, remaining - tail_budget - 1)
+    if head_budget < 12:
+        tail_part = scanned[-remaining:].strip()
+        parts = [p for p in (code_prefix, tail_part) if p]
+    else:
+        tail_part = scanned[-tail_budget:].strip()
+        head_part = scanned[:head_budget].strip()
+        parts = [p for p in (code_prefix, tail_part, head_part) if p]
+    combined = " ".join(parts)
+    if len(combined) > max_chars:
+        combined = combined[:max_chars].strip()
+    return combined, codes, q_codes
+
+
+def _build_retrieval_query(raw_query: str, max_chars: int = 200) -> tuple[str, set[str]]:
+    combined, _, q_codes = _build_retrieval_query_with_codes(raw_query, max_chars=max_chars)
+    return combined, q_codes
+
+
+def _is_exact_code_match(code: str, query_lower: str, query_codes_norm: set[str]) -> bool:
+    """Boundary-aware exact model/SKU matching that prevents base models (e.g. 'A', 'V2.0', 'ZG-70L')
+    from receiving exact_hit boosts when the query specifies a suffixed/sub-version variant
+    (e.g. 'A Pro', 'V2.0.1', 'ZG-70L.Pro'), and requires explicit model context for 1-char codes.
+    """
+    cleaned = re.sub(r"\s+", " ", (code or "").strip().lower())
+    if not cleaned:
+        return False
+    norm_key = _normalize_code_key(cleaned)
+    if norm_key in query_codes_norm:
+        return True
+    parts = [re.escape(p) for p in re.split(r"[\s_-]+", cleaned) if p]
+    if not parts:
+        return False
+    code_pattern = r"[\s_-]+".join(parts)
+    base_boundary = (
+        r"(?<![A-Za-z0-9])(?<![A-Za-z0-9][._-])"
+        + code_pattern
+        + r"(?![A-Za-z0-9])(?![._-][A-Za-z0-9])"
+        + r"(?!\s*[._-]?\s*"
+        + _SUFFIX_WORD_RE
+        + r"(?![A-Za-z0-9]))"
+    )
+    if len(cleaned) == 1:
+        return bool(
+            re.search(_SINGLE_CHAR_BEFORE_RE + base_boundary, query_lower, re.IGNORECASE)
+            or re.search(base_boundary + _SINGLE_CHAR_AFTER_RE, query_lower, re.IGNORECASE)
+        )
+    return bool(re.search(base_boundary, query_lower, re.IGNORECASE))
 
 
 def _sha256_text(value: str) -> str:
@@ -63,60 +198,62 @@ def _read_xlsx_tables(raw: bytes) -> list[tuple[str, list[str], list[list[str]]]
     if document_parser._DOCTYPE_RE.search(raw[:4096]):
         raise AiError("工作簿包含不允许的 XML 实体声明", "invalid_document", 400)
     tables: list[tuple[str, list[str], list[list[str]]]] = []
-    with zipfile.ZipFile(io.BytesIO(raw), "r") as zf:
-        names = zf.namelist()
-        shared: list[str] = []
-        if "xl/sharedStrings.xml" in names:
-            ss_bytes = zf.read("xl/sharedStrings.xml")
-            if document_parser._DOCTYPE_RE.search(ss_bytes):
-                raise AiError("共享字符串包含不允许的 XML 声明", "invalid_document", 400)
-            root = ET.fromstring(ss_bytes)
-            for si in root.findall(".//{*}si"):
-                shared.append("".join(t.text or "" for t in si.findall(".//{*}t")))
-        sheet_names = sorted(n for n in names if re.fullmatch(r"xl/worksheets/sheet\d+\.xml", n))
-        for sheet_idx, sheet_path in enumerate(sheet_names[:8], 1):
-            xml_bytes = zf.read(sheet_path)
-            if document_parser._DOCTYPE_RE.search(xml_bytes):
-                raise AiError("工作表包含不允许的 XML 声明", "invalid_document", 400)
-            root = ET.fromstring(xml_bytes)
-            rows_raw: list[list[str]] = []
-            for row_el in root.findall(".//{*}sheetData/{*}row"):
-                cells: dict[int, str] = {}
-                max_col = -1
-                for c in row_el.findall("{*}c"):
-                    col_i = _col_index_from_ref(c.attrib.get("r", ""))
-                    if col_i > 60:
-                        continue
-                    c_type = c.attrib.get("t", "")
-                    val = ""
-                    if c_type == "s":
-                        v_el = c.find("{*}v")
-                        if v_el is not None and v_el.text and v_el.text.isdigit():
-                            si_i = int(v_el.text)
-                            val = shared[si_i] if 0 <= si_i < len(shared) else ""
-                    elif c_type == "inlineStr":
-                        val = "".join(t.text or "" for t in c.findall(".//{*}t"))
-                    else:
-                        v_el = c.find("{*}v")
-                        val = (v_el.text or "").strip() if v_el is not None else ""
-                    cells[col_i] = val.strip()
-                    max_col = max(max_col, col_i)
-                if max_col >= 0:
-                    row_vals = [cells.get(i, "") for i in range(max_col + 1)]
-                    if any(v for v in row_vals):
-                        rows_raw.append(row_vals)
-                if len(rows_raw) > MAX_STRUCTURED_ROWS:
-                    break
-            if len(rows_raw) >= 2:
-                headers = [h.strip() or f"列{i + 1}" for i, h in enumerate(rows_raw[0])]
-                tables.append((f"Sheet{sheet_idx}", headers, rows_raw[1:]))
+    try:
+        with document_parser._safe_zip_open(raw) as zf:
+            names = zf.namelist()
+            shared: list[str] = []
+            if "xl/sharedStrings.xml" in names:
+                ss_bytes = zf.read("xl/sharedStrings.xml")
+                root = document_parser._parse_safe_xml(ss_bytes)
+                for si in root.findall(".//{*}si"):
+                    shared.append("".join(t.text or "" for t in si.findall(".//{*}t")))
+            sheet_names = sorted(n for n in names if re.fullmatch(r"xl/worksheets/sheet\d+\.xml", n))
+            for sheet_idx, sheet_path in enumerate(sheet_names[:8], 1):
+                xml_bytes = zf.read(sheet_path)
+                root = document_parser._parse_safe_xml(xml_bytes)
+                rows_raw: list[list[str]] = []
+                for row_el in root.findall(".//{*}sheetData/{*}row"):
+                    cells: dict[int, str] = {}
+                    max_col = -1
+                    for c in row_el.findall("{*}c"):
+                        col_i = _col_index_from_ref(c.attrib.get("r", ""))
+                        if col_i > 60:
+                            continue
+                        c_type = c.attrib.get("t", "")
+                        val = ""
+                        if c_type == "s":
+                            v_el = c.find("{*}v")
+                            if v_el is not None and v_el.text and v_el.text.isdigit():
+                                si_i = int(v_el.text)
+                                val = shared[si_i] if 0 <= si_i < len(shared) else ""
+                        elif c_type == "inlineStr":
+                            val = "".join(t.text or "" for t in c.findall(".//{*}t"))
+                        else:
+                            v_el = c.find("{*}v")
+                            val = (v_el.text or "").strip() if v_el is not None else ""
+                        cells[col_i] = val.strip()
+                        max_col = max(max_col, col_i)
+                    if max_col >= 0:
+                        row_vals = [cells.get(i, "") for i in range(max_col + 1)]
+                        if any(v for v in row_vals):
+                            rows_raw.append(row_vals)
+                    if len(rows_raw) > MAX_STRUCTURED_ROWS:
+                        break
+                if len(rows_raw) >= 2:
+                    headers = [h.strip() or f"列{i + 1}" for i, h in enumerate(rows_raw[0])]
+                    tables.append((f"Sheet{sheet_idx}", headers, rows_raw[1:]))
+    except (zipfile.BadZipFile, ET.ParseError, ValueError, KeyError) as error:
+        raise AiError("Excel 文件格式损坏或不受支持，无法解析", "invalid_document", 400) from error
     return tables
 
 
 def _read_csv_tables(raw: bytes) -> list[tuple[str, list[str], list[list[str]]]]:
-    decoded = document_parser._decode_text_bytes(raw)
-    reader = csv.reader(io.StringIO(decoded))
-    rows = [r for r in reader if any(cell.strip() for cell in r)]
+    decoded = document_parser._decode_text_bytes(raw).replace("\x00", "")
+    try:
+        reader = csv.reader(io.StringIO(decoded))
+        rows = [r for r in reader if any(cell.strip() for cell in r)]
+    except csv.Error as error:
+        raise AiError("CSV 文件格式损坏，无法解析", "invalid_document", 400) from error
     if len(rows) < 2:
         return []
     headers = [h.strip() or f"列{i + 1}" for i, h in enumerate(rows[0])]
@@ -232,7 +369,7 @@ def _build_unstructured_chunks(
         page_suffix = f" › 第{page_num}页" if page_num else ""
         heading_path = f"{title} v{version} › {sec_heading}{page_suffix}"
         for piece in _split_window(sec_text):
-            codes = MODEL_CODE_RE.findall(piece)
+            codes = _extract_model_codes(piece) or _extract_model_codes(sec_heading)
             inferred_code = codes[0][:120] if codes else ""
             chunks.append({
                 "chunkKind": "section_chunk",
@@ -255,21 +392,48 @@ def _build_unstructured_chunks(
 
 
 def reindex_document(doc_id: str, *, force: bool = False) -> dict[str, Any]:
-    """Incrementally embed pending/changed chunks; reuses vectors for unchanged content_sha256."""
+    """Incrementally embed pending/changed chunks outside any DB lock/transaction;
+    reuses vectors for unchanged content_sha256 and writes back in a short atomic block
+    guarded by (id, content_sha256).
+    """
     doc = AiKnowledgeDocument.objects.filter(id=doc_id).first()
     if not doc:
         raise AiError("知识文档不存在", "not_found", 404)
     model = embedding_client.get_active_embedding_model()
-    chunks = list(doc.chunks.order_by("chunk_index"))
-    if model is None or not model.api_key_encrypted:
-        AiKnowledgeChunk.objects.filter(document=doc, embedding_status="pending").update(
-            embedding_status="skipped", updated_at=timezone.now()
+    chunks = list(
+        doc.chunks.order_by("chunk_index").values(
+            "id",
+            "content_sha256",
+            "heading_path",
+            "content",
+            "embedding_status",
+            "embedding_model_id",
+            "embedding_blob_b64",
         )
-        doc.indexed_chunk_count = doc.chunks.filter(embedding_status="ready").count()
-        doc.updated_at = timezone.now()
-        doc.save(update_fields=["indexed_chunk_count", "updated_at"])
+    )
+    if model is None or not model.api_key_encrypted:
+        now = timezone.now()
+        with transaction.atomic():
+            live_doc = AiKnowledgeDocument.objects.select_for_update().filter(id=doc_id).first()
+            if live_doc is None:
+                return {
+                    "documentId": doc_id,
+                    "modelId": "",
+                    "embedded": 0,
+                    "reused": 0,
+                    "skipped": 0,
+                    "skippedDeleted": True,
+                    "degradedToLexical": True,
+                }
+            AiKnowledgeChunk.objects.filter(document_id=doc_id, embedding_status="pending").update(
+                embedding_status="skipped", updated_at=now
+            )
+            indexed_count = AiKnowledgeChunk.objects.filter(document_id=doc_id, embedding_status="ready").count()
+            AiKnowledgeDocument.objects.filter(id=doc_id).update(
+                indexed_chunk_count=indexed_count, updated_at=now
+            )
         return {
-            "documentId": doc.id,
+            "documentId": doc_id,
             "modelId": "",
             "embedded": 0,
             "reused": 0,
@@ -277,69 +441,125 @@ def reindex_document(doc_id: str, *, force: bool = False) -> dict[str, Any]:
             "degradedToLexical": True,
         }
 
-    # Build reuse cache from any already-indexed chunks with the same (content_sha256, model.id)
-    hashes = {c.content_sha256 for c in chunks}
+    # Build reuse cache read-only outside any write lock/transaction
+    hashes = {c["content_sha256"] for c in chunks}
     existing_vectors = {
-        row.content_sha256: (row.embedding_blob_b64, row.embedding_dim)
+        row["content_sha256"]: (row["embedding_blob_b64"], row["embedding_dim"])
         for row in AiKnowledgeChunk.objects.filter(
             content_sha256__in=hashes,
             embedding_model_id=model.id,
             embedding_status="ready",
-        ).exclude(embedding_blob_b64="")
+        )
+        .exclude(embedding_blob_b64="")
+        .values("content_sha256", "embedding_blob_b64", "embedding_dim")
     }
-    to_embed: list[AiKnowledgeChunk] = []
-    reused = 0
-    now = timezone.now()
+    already_ready = 0
+    reuse_updates: list[tuple[str, str, str, int]] = []
+    to_embed: list[tuple[str, str, str]] = []
     for c in chunks:
-        if not force and c.embedding_status == "ready" and c.embedding_model_id == model.id and c.embedding_blob_b64:
-            reused += 1
+        if (
+            not force
+            and c["embedding_status"] == "ready"
+            and c["embedding_model_id"] == model.id
+            and c["embedding_blob_b64"]
+        ):
+            already_ready += 1
             continue
-        if not force and c.content_sha256 in existing_vectors:
-            blob, dim = existing_vectors[c.content_sha256]
-            c.embedding_model_id = model.id
-            c.embedding_dim = dim
-            c.embedding_blob_b64 = blob
-            c.embedding_status = "ready"
-            c.updated_at = now
-            c.save(update_fields=["embedding_model_id", "embedding_dim", "embedding_blob_b64", "embedding_status", "updated_at"])
-            reused += 1
+        if not force and c["content_sha256"] in existing_vectors:
+            blob, dim = existing_vectors[c["content_sha256"]]
+            reuse_updates.append((c["id"], c["content_sha256"], blob, dim))
         else:
-            to_embed.append(c)
+            to_embed.append((c["id"], c["content_sha256"], f"{c['heading_path']}\n{c['content']}"))
 
-    embedded = 0
-    failed = 0
+    # Perform all external embedding HTTP calls completely outside transaction.atomic() / locks
+    embedded_updates: list[tuple[str, str, str, int, str]] = []
+    failed_updates: list[tuple[str, str]] = []
     if to_embed:
         try:
-            texts = [f"{c.heading_path}\n{c.content}" for c in to_embed]
+            texts = [item[2] for item in to_embed]
             vectors, model_id = embedding_client.embed_texts(texts, model=model)
-            for c, vec in zip(to_embed, vectors):
+            for (cid, c_sha, _), vec in zip(to_embed, vectors):
                 blob, dim = embedding_client.pack_vector(vec)
-                c.embedding_model_id = model_id
-                c.embedding_dim = dim
-                c.embedding_blob_b64 = blob
-                c.embedding_status = "ready"
-                c.updated_at = timezone.now()
-                c.save(update_fields=["embedding_model_id", "embedding_dim", "embedding_blob_b64", "embedding_status", "updated_at"])
-                embedded += 1
-        except AiError:
-            for c in to_embed:
-                c.embedding_status = "failed"
-                c.updated_at = timezone.now()
-                c.save(update_fields=["embedding_status", "updated_at"])
-                failed += 1
+                embedded_updates.append((cid, c_sha, blob, dim, model_id))
+            if len(vectors) < len(to_embed):
+                for cid, c_sha, _ in to_embed[len(vectors) :]:
+                    failed_updates.append((cid, c_sha))
+        except (AiError, ValueError, TypeError):
+            failed_updates = [(cid, c_sha) for cid, c_sha, _ in to_embed]
 
-    doc.indexed_chunk_count = doc.chunks.filter(embedding_status="ready").count()
-    doc.updated_at = timezone.now()
-    doc.save(update_fields=["indexed_chunk_count", "updated_at"])
+    # Write back in a short local atomic transaction serialized on document row lock
+    # and guarded by (id, content_sha256)
+    now = timezone.now()
+    reused = already_ready
+    embedded = 0
+    failed = 0
+    with transaction.atomic():
+        live_doc = AiKnowledgeDocument.objects.select_for_update().filter(id=doc_id).first()
+        if live_doc is None:
+            return {
+                "documentId": doc_id,
+                "modelId": model.id,
+                "embedded": 0,
+                "reused": 0,
+                "failed": 0,
+                "indexedCount": 0,
+                "totalChunks": len(chunks),
+                "skippedDeleted": True,
+                "degradedToLexical": False,
+            }
+        for cid, c_sha, blob, dim in reuse_updates:
+            updated = AiKnowledgeChunk.objects.filter(
+                id=cid,
+                document_id=doc_id,
+                content_sha256=c_sha,
+            ).update(
+                embedding_model_id=model.id,
+                embedding_dim=dim,
+                embedding_blob_b64=blob,
+                embedding_status="ready",
+                updated_at=now,
+            )
+            if updated:
+                reused += 1
+        for cid, c_sha, blob, dim, model_id in embedded_updates:
+            updated = AiKnowledgeChunk.objects.filter(
+                id=cid,
+                document_id=doc_id,
+                content_sha256=c_sha,
+            ).update(
+                embedding_model_id=model_id,
+                embedding_dim=dim,
+                embedding_blob_b64=blob,
+                embedding_status="ready",
+                updated_at=now,
+            )
+            if updated:
+                embedded += 1
+        for cid, c_sha in failed_updates:
+            updated = AiKnowledgeChunk.objects.filter(
+                id=cid,
+                document_id=doc_id,
+                content_sha256=c_sha,
+            ).update(
+                embedding_status="failed",
+                updated_at=now,
+            )
+            if updated:
+                failed += 1
+        indexed_count = AiKnowledgeChunk.objects.filter(document_id=doc_id, embedding_status="ready").count()
+        AiKnowledgeDocument.objects.filter(id=doc_id).update(
+            indexed_chunk_count=indexed_count, updated_at=now
+        )
+
     return {
-        "documentId": doc.id,
+        "documentId": doc_id,
         "modelId": model.id,
         "embedded": embedded,
         "reused": reused,
         "failed": failed,
-        "indexedCount": doc.indexed_chunk_count,
+        "indexedCount": indexed_count,
         "totalChunks": len(chunks),
-        "degradedToLexical": failed > 0 and doc.indexed_chunk_count == 0,
+        "degradedToLexical": failed > 0 and indexed_count == 0,
     }
 
 
@@ -357,6 +577,7 @@ def ingest_document(payload: dict[str, Any], principal) -> dict[str, Any]:
     category = text(payload.get("category", ""), "category", 100, empty=True)
     brand = text(payload.get("brand", ""), "brand", 100, empty=True)
     version = text(payload.get("version") or "1.0", "version", 40)
+    auto_index = bool(boolean(payload["autoIndex"], "autoIndex")) if "autoIndex" in payload else True
 
     if payload.get("base64"):
         try:
@@ -394,13 +615,14 @@ def ingest_document(payload: dict[str, Any], principal) -> dict[str, Any]:
 
     source_sha = hashlib.sha256(raw).hexdigest()
     now = timezone.now()
-    existing_doc = (
-        AiKnowledgeDocument.objects.filter(id=identifier(payload["documentId"], "documentId")).first()
-        if payload.get("documentId")
-        else None
-    )
+    target_doc_id = identifier(payload["documentId"], "documentId") if payload.get("documentId") else None
 
     with transaction.atomic():
+        existing_doc = (
+            AiKnowledgeDocument.objects.select_for_update().filter(id=target_doc_id).first()
+            if target_doc_id
+            else None
+        )
         # Preserve prior embeddings by content_sha256 for incremental reuse
         prior_map: dict[str, tuple[str, int, str]] = {}
         if existing_doc:
@@ -466,9 +688,9 @@ def ingest_document(payload: dict[str, Any], principal) -> dict[str, Any]:
             )
         AiKnowledgeChunk.objects.bulk_create(chunk_rows, batch_size=200)
 
-    index_report = reindex_document(doc.id) if payload.get("autoIndex", True) else None
-    doc.refresh_from_db()
-    return {"item": document_record(doc), "indexReport": index_report}
+    index_report = reindex_document(doc.id) if auto_index else None
+    live_doc = AiKnowledgeDocument.objects.filter(id=doc.id).first()
+    return {"item": document_record(live_doc or doc), "indexReport": index_report}
 
 
 def _tokenize(query: str) -> list[str]:
@@ -496,7 +718,8 @@ def hybrid_search(
     doc_kind: str = "",
 ) -> dict[str, Any]:
     """Hybrid RRF Retrieval: Exact Code Boost + Lexical BM25 + Dense Vector Cosine + Optional Rerank."""
-    q = text(query, "query", 200)
+    raw_q = text(query, "query", MAX_QUERY_SCAN_CHARS)
+    q, extracted_codes, q_codes = _build_retrieval_query_with_codes(raw_q, max_chars=200)
     limit = integer(limit, "limit", 1, 12)
     qs = AiKnowledgeChunk.objects.select_related("document").filter(document__status="active")
     if category:
@@ -522,17 +745,19 @@ def hybrid_search(
         }
 
     q_lower = q.lower()
-    terms = _tokenize(q)
-    q_codes = {m.lower() for m in MODEL_CODE_RE.findall(q)}
+    raw_q_lower = re.sub(r"\s+", " ", raw_q.lower()).strip()
+    q_codes_norm = {_normalize_code_key(code) for code in q_codes}
+    code_terms = [code for code in extracted_codes if len(code) >= 2]
+    terms = list(dict.fromkeys([c.lower() for c in code_terms] + _tokenize(q)))[:28]
 
-    # Path 1: Exact product-code / SKU priority + BM25-weighted lexical score
+    # Path 1: Exact product-code / SKU priority (boundary-safe) + BM25-weighted lexical score
     lex_scored: list[tuple[AiKnowledgeChunk, float, bool]] = []
     for c in candidates:
         c_code = c.product_code.lower()
         c_sku = c.sku_id.lower()
         exact_hit = bool(
-            (c_code and (c_code in q_lower or c_code in q_codes))
-            or (c_sku and (c_sku in q_lower or c_sku in q_codes))
+            (c_code and _is_exact_code_match(c_code, raw_q_lower, q_codes_norm))
+            or (c_sku and _is_exact_code_match(c_sku, raw_q_lower, q_codes_norm))
         )
         score = 200.0 if exact_hit else 0.0
         hay_head = f"{c.heading_path} {c.brand} {c.category}".lower()
@@ -640,11 +865,12 @@ def hybrid_search(
 
 def product_context(query: str, principal) -> str:
     """Build bounded <product_knowledge> prompt block for Chat when product KB matches exist."""
-    if len((query or "").strip()) < 2:
+    cleaned = (query or "").replace("\r\n", "\n").replace("\r", "\n").replace("\0", "").strip()
+    if len(cleaned) < 2:
         return ""
     if not AiKnowledgeDocument.objects.filter(status="active").exists():
         return ""
-    res = hybrid_search(query[:180], principal, limit=5)
+    res = hybrid_search(cleaned[:MAX_QUERY_SCAN_CHARS], principal, limit=5)
     items = res.get("items") or []
     if not items:
         return ""
@@ -735,7 +961,8 @@ def handle_post(payload: dict[str, Any], principal) -> dict[str, Any]:
     if action == "reindex":
         current_principal(principal, write=True, admin=True)
         fields(payload, {"action", "documentId", "force"}, {"action", "documentId"})
-        return reindex_document(identifier(payload["documentId"], "documentId"), force=bool(payload.get("force")))
+        force = bool(boolean(payload["force"], "force")) if "force" in payload else False
+        return reindex_document(identifier(payload["documentId"], "documentId"), force=force)
     if action == "search":
         current_principal(principal, write=False)
         fields(payload, {"action", "query", "limit", "category", "brand", "productCode", "skuId", "docKind"}, {"action", "query"})

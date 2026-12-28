@@ -19,6 +19,31 @@ from types import SimpleNamespace
 
 os.environ.setdefault("DJANGO_SETTINGS_MODULE", "teruisi_backend.settings")
 
+STATE_POLL_TRANSIENT_BACKOFFS = (0.4, 1.0, 2.0)
+
+
+def _verify_state_poll_retry_invariants(op, expected_event_seq, stopped):
+    """Re-verify DB operation/session invariants before retrying a strictly read-only `state` poll."""
+    if stopped.is_set() or not op.lease_token:
+        return False
+    from django.utils import timezone
+    from .pi_models import PiOperation, PiSession
+    live_op = PiOperation.objects.filter(pk=op.pk).first()
+    live_session = PiSession.objects.filter(pk=op.session_id).first()
+    if live_op is None or live_session is None:
+        return False
+    return (
+        live_op.status in {"running", "canceling"}
+        and live_op.lease_token == op.lease_token
+        and live_op.lease_expires_at is not None
+        and live_op.lease_expires_at > timezone.now()
+        and live_session.status not in {"frozen", "closed", "unknown"}
+        and live_session.epoch == op.epoch
+        and live_session.generation == op.generation
+        and live_session.active_operation_id == op.id
+        and live_session.runner_event_seq == expected_event_seq
+    )
+
 
 def ensure_loop_connection(stopped):
     """Retry only a pure connection timeout before any queue work begins."""
@@ -1986,6 +2011,7 @@ def perform(op, stopped=None):
         result = accepted
         aborted = False
         fast_poll_until = time.monotonic() + 2.5
+        transient_state_failures = 0
         while not stopped.is_set():
             current = PiOperation.objects.get(pk=op.pk)
             if finish_unstarted_compact(op): return
@@ -2130,7 +2156,34 @@ def perform(op, stopped=None):
                     _settle_codex_follow_up(op, succeeded=terminal_status == "succeeded")
                 return
             session = PiSession.objects.get(pk=op.session_id)
-            result = pi_transport.command({**identity(op), "command": "state", "payload": {"afterEventSeq": session.runner_event_seq}})
+            expected_event_seq = session.runner_event_seq
+            try:
+                result = pi_transport.command({**identity(op), "command": "state", "payload": {"afterEventSeq": expected_event_seq}})
+                transient_state_failures = 0
+            except pi_transport.StatePollTransientError:
+                if transient_state_failures >= len(STATE_POLL_TRANSIENT_BACKOFFS):
+                    raise
+                if not _verify_state_poll_retry_invariants(op, expected_event_seq, stopped):
+                    raise
+                delay = STATE_POLL_TRANSIENT_BACKOFFS[transient_state_failures]
+                transient_state_failures += 1
+                from .pi_gateway import remaining_seconds
+                remaining = remaining_seconds(op)
+                if remaining <= 0:
+                    raise
+                logging.getLogger(__name__).warning(
+                    "pi_worker transient state poll failure (%d/%d) for operation %s; retrying after %.1fs",
+                    transient_state_failures,
+                    len(STATE_POLL_TRANSIENT_BACKOFFS),
+                    op.id,
+                    delay,
+                )
+                if stopped.wait(min(delay, remaining)):
+                    break
+                if not _verify_state_poll_retry_invariants(op, expected_event_seq, stopped):
+                    raise
+                result = {}
+                continue
             if result.get("status") == "unknown":
                 raise AiError("PiRunner 执行结果未知", "pi_runner_unknown", 503)
             settled = ingest(op, result) or handled(result) or (op.kind == "workspace:compact" and result.get("status") in {"settled", "handled", "failed", "aborted"}) or settled

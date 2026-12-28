@@ -72,7 +72,7 @@ const QUICK_FEATURES: readonly QuickFeatureEntry[] = [
   { id: "memory", title: "个人记忆（偏好 / 术语 / 业务背景）", zone: "个人记忆", view: "memory", keywords: "个人记忆 偏好 术语 习惯 仅自己生效" },
   { id: "business-rules", title: "业务口径规则（通用与分领域口径）", zone: "口径与知识", view: "configuration", subTab: "business", adminOnly: true, keywords: "业务口径 指标 公式 领域规则 毛利 退货 库存口径" },
   { id: "knowledge-rag", title: "产品知识库（参数表 / 说明书 RAG）", zone: "口径与知识", view: "configuration", subTab: "knowledge", adminOnly: true, keywords: "产品知识库 rag 向量 参数表 说明书 售后问答 召回" },
-  { id: "global-prompt", title: "全局提示词（角色与回答风格）", zone: "口径与知识", view: "configuration", subTab: "global", adminOnly: true, keywords: "全局提示词 system prompt 角色 语气 小特" },
+  { id: "global-prompt", title: "全局提示词（角色与回答风格）", zone: "口径与知识", view: "configuration", subTab: "global", adminOnly: true, keywords: "全局提示词 system prompt 角色 语气 AI 助理" },
   { id: "codex-guidance", title: "Codex 智能体独立指令与预算仿真", zone: "口径与知识", view: "configuration", subTab: "codex", adminOnly: true, keywords: "codex 智能体 指令 试点 预算 token 规则v2" },
   { id: "ai-browser", title: "AI 浏览器（启用 / 停用 / 登录网站）", zone: "AI 管理", view: "management", adminOnly: true, keywords: "浏览器 网页 登录网站 启用 停用 专用浏览器 本轮浏览器" },
   { id: "management", title: "AI 管理（模型 / 费用 / 渠道 / 生图模型 / 联网搜索）", zone: "AI 管理", view: "management", adminOnly: true, keywords: "模型 api key 密钥 默认模型 费用 账单 token 生图模型 渠道 webhook 钉钉机器人 企业微信 联网搜索 bocha tavily 中央工具" },

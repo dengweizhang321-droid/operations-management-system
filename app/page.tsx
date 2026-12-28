@@ -552,7 +552,7 @@ export default function Home() {
 
   const isStaffRouteAllowed = !isStaffMode || isModuleViewAllowedForPages(active, activeModuleView, currentUser?.pages ?? []);
   const isAiChat = !isStaffMode && active === "ai" && activeModuleView === "assistant";
-  const current = isAiChat ? { label: "AI 对话", description: "小特对话工作台" } : navItems.find((item) => item.key === active) ?? navItems[0];
+  const current = isAiChat ? { label: "AI 对话", description: "AI 助理对话工作台" } : navItems.find((item) => item.key === active) ?? navItems[0];
   const View = viewMap[active];
 
   const currentShopLocation = useCallback(() => {

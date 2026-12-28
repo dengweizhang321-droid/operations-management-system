@@ -103,6 +103,26 @@ class EngineUnsupportedRejected(AiError):
         super().__init__("当前运行器不支持对该引擎执行此工作区控制", "pi_engine_unsupported", 409)
 
 
+class RunnerIntegrityError(AiError):
+    """Response failed HMAC signature, Content-Type, size bound, or 6-field identity check.
+    Must never be retried; callers isolate and freeze immediately.
+    Keeps code="pi_runner_unknown" for backward compatibility with existing security tests
+    and frontend error mappings while isolating integrity failures by exception type.
+    """
+
+    def __init__(self, message="PiRunner 响应完整性或身份不匹配，立即隔离"):
+        super().__init__(message, "pi_runner_unknown", 503)
+
+
+class StatePollTransientError(AiError):
+    """Transient loopback transport interruption on a strictly read-only `state` poll.
+    Never raised for any write/mutating command (create/prompt/abort/dispose/skills/workspace).
+    """
+
+    def __init__(self, message="PiRunner 状态轮询连接瞬断"):
+        super().__init__(message, "pi_state_poll_transient", 503)
+
+
 def secret():
     path = os.getenv("PI_RUNNER_HMAC_KEY_FILE", "")
     if path:
@@ -145,7 +165,7 @@ def command(value):
         if (len(body) > MAX_RESPONSE
                 or reply.getheader("Content-Type", "").split(";")[0] != "application/json"
                 or not hmac.compare_digest(reply.getheader("X-Signature", ""), signature(key, stamp, nonce, body, "response"))):
-            raise AiError("PiRunner 响应未知，禁止重发", "pi_runner_unknown", 503)
+            raise RunnerIntegrityError("PiRunner 响应完整性校验失败，立即隔离")
         if reply.status == 400 and body == b'{"error":"session_limit"}' and value.get("command") == "create":
             raise SessionLimitRejected()
         if reply.status == 400 and body == b'{"error":"session_creating"}' and value.get("command") == "create":
@@ -164,10 +184,14 @@ def command(value):
         if reply.status != 200 or not isinstance(result, dict):
             raise AiError("PiRunner 响应未知，禁止重发", "pi_runner_unknown", 503)
         for field in ("operationId", "ownerId", "conversationId", "epoch", "generation", "seq"):
-            if result.get(field) != value[field]:
-                raise AiError("PiRunner 响应身份不匹配", "pi_runner_unknown", 503)
+            if type(result.get(field)) is not type(value[field]) or result.get(field) != value[field]:
+                raise RunnerIntegrityError("PiRunner 响应身份不匹配，立即隔离")
         return result
-    except (OSError, ValueError, TypeError, http.client.HTTPException) as error:
+    except (OSError, http.client.HTTPException) as error:
+        if value.get("command") == "state":
+            raise StatePollTransientError() from error
+        raise AiError("PiRunner 响应未知，禁止重发", "pi_runner_unknown", 503) from error
+    except (ValueError, TypeError) as error:
         raise AiError("PiRunner 响应未知，禁止重发", "pi_runner_unknown", 503) from error
     finally:
         conn.close()
