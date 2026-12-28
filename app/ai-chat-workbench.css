@@ -339,7 +339,7 @@
 .ai-unified-chat .ai-conversation-composer .ai-workbench-composer.ai-composer-card { display:block; border:1px solid rgba(31,45,37,.14); border-radius:18px; padding:11px 14px 9px; background:#fff; box-shadow:0 4px 20px rgba(24,41,31,.055); transition:border-color .16s ease,box-shadow .16s ease,background .16s ease; }
 .ai-unified-chat .ai-conversation-composer .ai-workbench-composer.ai-composer-card:focus-within { border-color:rgba(57,97,73,.42); box-shadow:0 6px 24px rgba(57,97,73,.085); }
 .ai-unified-chat .ai-conversation-composer .ai-workbench-composer.ai-composer-card.is-drag-active { border-color:var(--color-brand); background:#f5faf7; box-shadow:0 0 0 3px rgba(57,97,73,.14); }
-.ai-composer-tray { display:grid; gap:7px; margin-bottom:8px; padding-bottom:7px; border-bottom:1px solid rgba(31,45,37,.06); }
+.ai-composer-tray { display:grid; grid-template-columns:minmax(0,1fr); min-width:0; gap:7px; margin-bottom:8px; padding-bottom:7px; border-bottom:1px solid rgba(31,45,37,.06); }
 .ai-composer-field-wrap { flex:1; min-width:0; display:flex; }
 .ai-unified-chat .ai-composer-card .ai-composer-field-wrap textarea { width:100%; min-height:38px; max-height:168px; border:0; background:transparent; padding:1px 2px 4px; font-size:14px; line-height:1.6; color:var(--color-text-primary); resize:none; outline:none; }
 .ai-composer-foot { display:flex; align-items:center; justify-content:space-between; gap:6px; padding-top:4px; flex-wrap:wrap; }
@@ -1312,9 +1312,13 @@
 }
 .ai-pending-stopped-ask-bar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 6px 10px;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
   padding: 7px 10px;
   border: 1px solid #f0d7a8;
   border-radius: 9px;
@@ -1325,10 +1329,9 @@
 }
 .ai-pending-stopped-ask-text {
   min-width: 0;
-  flex: 1;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  flex: 1 1 240px;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 .ai-pending-stopped-ask-actions {
   display: inline-flex;
