@@ -62,6 +62,12 @@
   min-width: 0;
 }
 
+.ar-ctx-right > a,
+.ar-ctx-right > button {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
 .ar-live-dot {
   width: 8px;
   height: 8px;
@@ -593,16 +599,60 @@
   font-variant-numeric: tabular-nums;
 }
 
-/* Prevent badge vertical wrapping & tighten annual progress table for 1440px zero-overflow */
+/* Prevent badge vertical wrapping & fix finance filter pills + annual progress table for 1440px zero-overflow */
 .finance-panel-heading .soft-tag {
   white-space: nowrap;
   flex-shrink: 0;
 }
 
+.finance-expense-filter-bar > .ar-pills {
+  flex-direction: row;
+  flex-wrap: wrap;
+  min-width: 0;
+  gap: 2px;
+  margin-right: auto;
+}
+
+.annual-target-progress-table {
+  min-width: 0;
+  width: 100%;
+}
+
 .annual-target-progress-table th,
 .annual-target-progress-table td {
-  padding-left: 8px;
-  padding-right: 8px;
+  padding-left: 7px;
+  padding-right: 7px;
+}
+
+.annual-target-progress-table th:first-child,
+.annual-target-progress-table td:first-child {
+  min-width: 168px;
+  max-width: 210px;
+  white-space: normal;
+  word-break: break-word;
+}
+
+.annual-target-progress-table .annual-target-metric {
+  min-width: 116px;
+}
+
+.annual-target-progress-table .annual-rate-metric {
+  min-width: 94px;
+}
+
+.annual-target-progress-table .table-progress {
+  min-width: 96px;
+  gap: 5px;
+}
+
+.annual-target-progress-table .table-progress > span {
+  width: 52px;
+}
+
+.annual-target-progress-table .ar-month-dot {
+  width: 14px;
+  height: 14px;
+  font-size: 8.5px;
 }
 
 .ar-month-dot-ok {

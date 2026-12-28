@@ -226,14 +226,33 @@ export function BcgQuadrantChart({
 
   const hovered = hoveredKey ? (visibleItems.find((n) => n.item.key === hoveredKey)?.item ?? null) : null;
 
-  // Pre-seed all bubble circles + quadrant labels + benchmark label as obstacles so static labels have ZERO overlaps.
+  const bubbleBoxes = visibleItems.map((n) => ({ x1: n.cx - n.r - 3, y1: n.cy - n.r - 3, x2: n.cx + n.r + 3, y2: n.cy + n.r + 3 }));
+  const yBenchW = Math.min(126, Math.max(78, yBenchmarkLabel.length * 8.8));
+  const yBenchCandidates: Array<{ x: number; y: number; anchor: "start" | "middle" | "end"; x1: number; y1: number; x2: number; y2: number }> = [
+    { x: padL + pw - 6, y: Math.max(padT + 26, midY - 5), anchor: "end", x1: padL + pw - 6 - yBenchW, y1: Math.max(padT + 14, midY - 17), x2: padL + pw - 6, y2: Math.max(padT + 27, midY - 3) },
+    { x: padL + pw - 6, y: Math.min(padT + ph - 20, midY + 13), anchor: "end", x1: padL + pw - 6 - yBenchW, y1: Math.min(padT + ph - 32, midY + 1), x2: padL + pw - 6, y2: Math.min(padT + ph - 18, midY + 15) },
+    { x: padL + pw * 0.52, y: Math.max(padT + 26, midY - 5), anchor: "middle", x1: padL + pw * 0.52 - yBenchW / 2, y1: Math.max(padT + 14, midY - 17), x2: padL + pw * 0.52 + yBenchW / 2, y2: Math.max(padT + 27, midY - 3) },
+    { x: padL + pw * 0.52, y: Math.min(padT + ph - 20, midY + 13), anchor: "middle", x1: padL + pw * 0.52 - yBenchW / 2, y1: Math.min(padT + ph - 32, midY + 1), x2: padL + pw * 0.52 + yBenchW / 2, y2: Math.min(padT + ph - 18, midY + 15) },
+    { x: padL + 6, y: Math.max(padT + 26, midY - 5), anchor: "start", x1: padL + 6, y1: Math.max(padT + 14, midY - 17), x2: padL + 6 + yBenchW, y2: Math.max(padT + 27, midY - 3) },
+  ];
+  const overlapArea = (a: { x1: number; y1: number; x2: number; y2: number }, b: { x1: number; y1: number; x2: number; y2: number }) => {
+    const ox = Math.max(0, Math.min(a.x2, b.x2) - Math.max(a.x1, b.x1));
+    const oy = Math.max(0, Math.min(a.y2, b.y2) - Math.max(a.y1, b.y1));
+    return ox * oy;
+  };
+  const yBenchPos = yBenchCandidates.reduce((best, cand) => {
+    const score = bubbleBoxes.reduce((sum, b) => sum + overlapArea(cand, b), 0);
+    return score < best.score ? { cand, score } : best;
+  }, { cand: yBenchCandidates[0], score: Number.POSITIVE_INFINITY }).cand;
+
+  // Pre-seed all bubble circles + quadrant labels + chosen benchmark label as obstacles so static labels have ZERO overlaps.
   const placedBoxes: Array<{ x1: number; y1: number; x2: number; y2: number }> = [
-    ...visibleItems.map((n) => ({ x1: n.cx - n.r - 3, y1: n.cy - n.r - 3, x2: n.cx + n.r + 3, y2: n.cy + n.r + 3 })),
+    ...bubbleBoxes,
     { x1: padL + pw - 135, y1: padT, x2: padL + pw, y2: padT + 20 },
     { x1: padL + pw - 120, y1: padT + ph - 20, x2: padL + pw, y2: padT + ph },
     { x1: padL, y1: padT, x2: padL + 84, y2: padT + 20 },
     { x1: padL, y1: padT + ph - 20, x2: padL + 102, y2: padT + ph },
-    { x1: padL + pw - 105, y1: midY - 18, x2: padL + pw, y2: midY + 2 },
+    { x1: yBenchPos.x1 - 2, y1: yBenchPos.y1 - 2, x2: yBenchPos.x2 + 2, y2: yBenchPos.y2 + 2 },
   ];
   const labelPlacements = new Map<string, { x: number; y: number; anchor: "middle" | "start" }>();
   for (const node of visibleItems) {
@@ -302,7 +321,7 @@ export function BcgQuadrantChart({
         <text x={padL + 8} y={padT + ph - 8} fill="#c43a49" fontSize="10.5">
           尾部低毛利关注区
         </text>
-        <text x={padL + pw - 6} y={Math.max(padT + 26, midY - 5)} textAnchor="end" fill="#396149" stroke="#ffffff" strokeWidth="3" paintOrder="stroke" fontSize="10" fontWeight="700">
+        <text x={yBenchPos.x} y={yBenchPos.y} textAnchor={yBenchPos.anchor} fill="#396149" stroke="#ffffff" strokeWidth="3" paintOrder="stroke" fontSize="10" fontWeight="700">
           {yBenchmarkLabel}
         </text>
         <text x={Math.min(padL + pw - 42, Math.max(padL + 42, midX))} y={padT - 6} textAnchor="middle" fill="#607569" fontSize="9.5">
