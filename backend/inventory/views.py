@@ -566,8 +566,16 @@ def _unique_import_rows(raw_rows: list) -> list[dict[str, object]]:
     return rows
 
 
+APPROVAL_DEFAULT_BRAND = "志高"
+
+
 def _import_payloads(
-    principal: Principal, rows: list[dict[str, object]], acknowledge_stale: bool, reason: str
+    principal: Principal,
+    rows: list[dict[str, object]],
+    acknowledge_stale: bool,
+    reason: str,
+    *,
+    apply_approval_defaults: bool = False,
 ) -> tuple[dict[str, object], list[dict[str, object]]]:
     """按最新库存快照补齐每一行。返回（快照来源, 可以直接建计划的数据）。"""
     sources = replenishment_plan_sources(principal)
@@ -591,11 +599,21 @@ def _import_payloads(
                 status=404,
             )
         coverage = row["expectedConsumptionDays"] if row["expectedConsumptionDays"] is not None else item.get("coverageDays")
-        payloads.append({
+        brand = str(item.get("brand") or "").strip() if apply_approval_defaults else item["brand"]
+        sales_30d = item.get("productSales30d")
+        row_auto_filled: list[str] = []
+        if apply_approval_defaults:
+            if not brand:
+                brand = APPROVAL_DEFAULT_BRAND
+                row_auto_filled.append("brand")
+            if sales_30d is None:
+                sales_30d = 0
+                row_auto_filled.append("sales30dQuantity")
+        entry: dict[str, object] = {
             "sourceBatchId": sources["latestBatchId"],
             "productCode": item["productCode"],
             "productName": item["productName"],
-            "brand": item["brand"],
+            "brand": brand,
             "category": item["category"],
             "supplier": item["supplier"],
             "warehouse": item["warehouse"],
@@ -607,14 +625,17 @@ def _import_payloads(
             "expectedArrivalDate": row["expectedArrivalDate"],
             "requiresInspection": row["requiresInspection"],
             "currentStockQuantity": item["availableQuantity"],
-            "sales30dQuantity": item.get("productSales30d"),
+            "sales30dQuantity": sales_30d,
             "suggestedQuantity": item.get("suggestedQuantity") or 0,
             "plannedQuantity": row["plannedQuantity"],
             "coverageDays": coverage,
             "reason": f"{reason}；{item['reason']}",
             "notes": row["notes"],
             "status": row["status"],
-        })
+        }
+        if row_auto_filled:
+            entry["_autoFilled"] = row_auto_filled
+        payloads.append(entry)
     return sources, payloads
 
 
@@ -634,7 +655,12 @@ def _submission_request(principal: Principal, body: dict) -> dict[str, object]:
         raise InventoryApiError("allowRepeat 必须是布尔值")
     confirmer = _body_text(body, "confirmerUserId", "确认人", 128)
     sources, payloads = _import_payloads(
-        principal, _unique_import_rows(raw_rows), body["acknowledgeStale"], "钉钉下单提交审批")
+        principal,
+        _unique_import_rows(raw_rows),
+        body["acknowledgeStale"],
+        "钉钉下单提交审批",
+        apply_approval_defaults=True,
+    )
     if action == "preview":
         return {**replenishment_run.examine(
                     payloads, confirmer_user_id=confirmer, allow_repeat=body["allowRepeat"]),

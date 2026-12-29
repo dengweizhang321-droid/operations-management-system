@@ -66,6 +66,9 @@ class DingTalkDirectory:
     def user(self, name: str) -> str:
         return self.gateway._resolve_user(name)["userId"]
 
+    def user_name(self, user_id: str) -> str:
+        return self.gateway.resolve_user_name(user_id)
+
     def department(self, name: str) -> str:
         return str(self.gateway._resolve_department(name)[0]["deptId"])
 
@@ -74,6 +77,10 @@ class DingTalkDirectory:
             self._options = self.gateway.select_options()
         return self._options
 
+    def invalidate_options(self) -> None:
+        self._options = None
+        self.gateway._invalidate_table_cache()
+
 
 def check_rows(rows: Sequence[dict], directory) -> list[str]:
     """提交不了的原因，一次列全；空列表表示可以提交。钉钉连不上时照常抛错，不当成数据问题。"""
@@ -81,6 +88,7 @@ def check_rows(rows: Sequence[dict], directory) -> list[str]:
         return [f"一次提交 1 到 {MAX_ROWS} 条，这次是 {len(rows)} 条"]
     problems: list[str] = []
     found: dict[tuple[str, str], str] = {}
+    missing_option = False
 
     def lookup(kind: str, name: str) -> str:
         """找不到唯一的人或部门时返回原因。"""
@@ -114,5 +122,8 @@ def check_rows(rows: Sequence[dict], directory) -> list[str]:
         for field, label in (("warehouse", "仓库"), ("brand", "品牌")):
             value = _text(row.get(field))
             if value and value not in options.get(field, set()):
+                missing_option = True
                 problems.append(f"{code}：审批单里没有{label}“{value}”")
+    if missing_option and hasattr(directory, "invalidate_options"):
+        directory.invalidate_options()
     return problems

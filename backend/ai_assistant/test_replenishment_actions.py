@@ -1,9 +1,10 @@
 """“新建备货计划并提交审批”在钉钉里的样子。库存写入服务用假的，钉钉收发走真实队列。"""
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import datetime, timedelta
 import json
 from unittest.mock import patch
+from zoneinfo import ZoneInfo
 
 from django.utils import timezone
 
@@ -529,3 +530,189 @@ class ReviewNoticeTests(SubmitCase):
         self.assertTrue(replenishment_actions.queue_notice(notice, self.config))
         queued = m.AiDingTalkReceipt.objects.get(status="ready")
         self.assertIn("⚠️ 备货3021 的审批被撤销", queued.reply)
+
+
+class MinimalSubmitDefaultsTests(SubmitCase):
+    """极简打字默认补齐：仅作用于 submit_replenishment，冻结防跨天漂移，不影响普通建单。"""
+
+    def setUp(self):
+        super().setUp()
+        self.resolved_operator = "邓伟章"
+        self.auto_fill_brand = True
+        self.auto_fill_sales = True
+        original_writer = self.writer
+
+        def smart_writer(payload):
+            if payload["action"] == "preview":
+                original_writer.calls.append(payload)
+                rows_out = []
+                auto_filled = []
+                for row in payload["rows"]:
+                    op = row.get("operatorName") or self.resolved_operator
+                    brand = "志高" if self.auto_fill_brand else "特睿思"
+                    sales30d = 0 if self.auto_fill_sales else 40
+                    row_auto = []
+                    if not row.get("operatorName") and op:
+                        row_auto.append("operatorName")
+                    if self.auto_fill_brand:
+                        row_auto.append("brand")
+                    if self.auto_fill_sales:
+                        row_auto.append("sales30dQuantity")
+                    rows_out.append({
+                        "productCode": row["productCode"],
+                        "productName": "货品" + row["productCode"],
+                        "brand": brand,
+                        "supplier": "华泉工厂",
+                        "warehouse": row["warehouse"],
+                        "buyer": row["buyer"],
+                        "operatorName": op,
+                        "plannedQuantity": row["plannedQuantity"],
+                        "sales30dQuantity": sales30d,
+                        "department": row["department"],
+                        "planType": row["planType"],
+                        "orderDate": row["orderDate"],
+                        "requiresInspection": row["requiresInspection"],
+                        "notes": row.get("notes") or "",
+                    })
+                    if row_auto:
+                        auto_filled.append({
+                            "productCode": row["productCode"],
+                            "warehouse": row["warehouse"],
+                            "fields": row_auto,
+                            "values": {"brand": brand, "sales30dQuantity": sales30d, "operatorName": op},
+                        })
+                problems = list(original_writer.problems)
+                for r in rows_out:
+                    if not r["buyer"]:
+                        problems.append(f"{r['productCode']}：缺采购")
+                total = sum(r["plannedQuantity"] for r in rows_out)
+                return {
+                    "ok": not problems,
+                    "problems": problems,
+                    "repeats": [],
+                    "reminders": [],
+                    "autoFilled": auto_filled,
+                    "contentSha256": "c" * 64,
+                    "totalQuantity": total,
+                    "rows": rows_out,
+                    "approvals": [{
+                        "buyer": rows_out[0]["buyer"],
+                        "operator": rows_out[0]["operatorName"],
+                        "warehouse": rows_out[0]["warehouse"],
+                        "supplier": "华泉工厂",
+                        "department": rows_out[0]["department"],
+                        "requiresInspection": rows_out[0]["requiresInspection"],
+                        "count": len(rows_out),
+                        "quantity": total,
+                        "mode": "click",
+                        "mainProductCode": rows_out[0]["productCode"],
+                        "productCodes": [r["productCode"] for r in rows_out],
+                    }],
+                    "group": {"name": "志高/特睿思备货计划群", "robot": "志高助手", "mentions": [rows_out[0]["buyer"]]},
+                }
+            return original_writer(payload)
+
+        self.smart_writer = smart_writer
+
+    def _request(self, method, base, path, principal, *, payload=None, query="", **kwargs):
+        if path == PATH:
+            return self.smart_writer(payload)
+        return super()._request(method, base, path, principal, payload=payload, query=query, **kwargs)
+
+    def test_minimal_input_auto_fills_all_defaults_and_freezes_into_draft_payload(self):
+        fixed_now = datetime(2026, 12, 29, 23, 55, tzinfo=ZoneInfo("Asia/Shanghai"))
+        minimal = (INV, {
+            "subAction": "submit_replenishment",
+            "buyer": "梁家明",
+            "items": [{"productCode": "PJ-HQ-01", "plannedQuantity": 500, "expectedConsumptionDays": 60}],
+        })
+        with patch.object(replenishment_actions.timezone, "now", return_value=fixed_now):
+            summary = self.order(minimal, words="PJ-HQ-01 备500 采购梁家明 预计消耗60天")
+
+        for expected in (
+            "自动补齐：",
+            "仓库 广东仓",
+            "部门 志高项目组",
+            "下单日期 2026-12-29",
+            "备货类型 常规备货",
+            "默认不验货",
+            "对应运营 邓伟章",
+            "近30天销量无记录→按0填入",
+            "ERP品牌为空→默认填志高",
+            "品牌 志高（默认）",
+            "近30天销量 0（无记录按0）",
+        ):
+            with self.subTest(expected=expected):
+                self.assertIn(expected, summary)
+
+        draft = AiConfirmedActionDraft.objects.get()
+        stored = json.loads(draft.payload_json)
+        self.assertEqual(stored["warehouse"], "广东仓")
+        self.assertEqual(stored["department"], "志高项目组")
+        self.assertEqual(stored["orderDate"], "2026-12-29")
+        self.assertEqual(stored["planType"], "常规备货")
+        self.assertEqual(stored["operatorName"], "邓伟章")
+        self.assertIs(stored["requiresInspection"], False)
+
+        # Cross-midnight confirmation (2026-12-30 00:05): orderDate stays frozen at 2026-12-29 without drift!
+        next_day = datetime(2026, 12, 30, 0, 5, tzinfo=ZoneInfo("Asia/Shanghai"))
+        with patch.object(replenishment_actions.timezone, "now", return_value=next_day):
+            reply = self.confirm()
+        self.assertIn("已开始", reply)
+        (sent,) = self.writer.of("submit")
+        self.assertEqual(sent["rows"][0]["warehouse"], "广东仓")
+        self.assertEqual(sent["rows"][0]["department"], "志高项目组")
+        self.assertEqual(sent["rows"][0]["orderDate"], "2026-12-29")
+        self.assertEqual(sent["rows"][0]["planType"], "常规备货")
+        self.assertEqual(sent["rows"][0]["operatorName"], "邓伟章")
+        self.assertIs(sent["rows"][0]["requiresInspection"], False)
+
+    def test_user_overrides_take_effect_and_are_not_marked_as_auto_filled(self):
+        self.auto_fill_brand = False
+        self.auto_fill_sales = False
+        custom = (INV, {
+            "subAction": "submit_replenishment",
+            "warehouse": "其他仓",
+            "department": "自品牌项目组",
+            "planType": "促销",
+            "operatorName": "其他运营",
+            "orderDate": "2026-12-31",
+            "requiresInspection": True,
+            "buyer": "梁家明",
+            "items": [{"productCode": "P1", "plannedQuantity": 20, "expectedConsumptionDays": 30}],
+        })
+        summary = self.order(custom, words="按我指定参数备货")
+        self.assertNotIn("自动补齐：", summary)
+        self.assertIn("仓库 其他仓", summary)
+        self.assertIn("部门 自品牌项目组", summary)
+        self.assertIn("备货类型 促销", summary)
+        self.assertIn("运营 其他运营", summary)
+        self.assertIn("下单日期 2026-12-31", summary)
+        self.assertIn("验货 需验货", summary)
+        self.confirm()
+        (sent,) = self.writer.of("submit")
+        row = sent["rows"][0]
+        self.assertEqual(
+            (row["warehouse"], row["department"], row["planType"], row["operatorName"], row["orderDate"], row["requiresInspection"]),
+            ("其他仓", "自品牌项目组", "促销", "其他运营", "2026-12-31", True),
+        )
+
+    def test_missing_buyer_is_never_guessed_and_ordinary_batch_create_plans_is_unchanged(self):
+        # submit_replenishment without buyer still fails preview validation.
+        with self.assertRaisesMessage(AiError, "缺采购"):
+            self.draft(INV, {
+                "subAction": "submit_replenishment",
+                "items": [{"productCode": "P1", "plannedQuantity": 10, "expectedConsumptionDays": 30}],
+            })
+        # Ordinary batch_create_plans still requires warehouse and defaults planType to "常规".
+        with self.assertRaisesMessage(AiError, "缺少入库仓库"):
+            business_actions._creation_rows("batch_create_plans", {
+                "items": [{"productCode": "P1", "plannedQuantity": 10}],
+            })
+        normal_rows = business_actions._creation_rows("batch_create_plans", {
+            "warehouse": "广东仓",
+            "items": [{"productCode": "P1", "plannedQuantity": 10}],
+        })
+        self.assertEqual(normal_rows[0]["planType"], "常规")
+        self.assertEqual(normal_rows[0]["department"], "")
+        self.assertIsNone(normal_rows[0]["orderDate"])

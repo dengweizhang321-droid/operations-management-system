@@ -164,3 +164,64 @@ class SubmitApiTests(RunCase):
                         {"action": "preview", "rows": [self.row()], "acknowledgeStale": False, "allowRepeat": False,
                          "confirmerUserId": "", "extra": 1}):
             self.assertEqual(self.post(payload).status_code, 400)
+
+    def test_approval_defaults_fill_operator_brand_and_zero_sales_only_for_submissions(self):
+        items = {
+            "广东仓\x1fPJ-HQ-01": {
+                **overview_item("广东仓", available=15, sales=0, product_sales=None),
+                "key": "广东仓\x1fPJ-HQ-01",
+                "productCode": "PJ-HQ-01",
+                "productName": "华泉滤芯",
+                "brand": "",
+                "supplier": "华泉工厂",
+                "productSales30d": None,
+                "coverageDays": None,
+            }
+        }
+        sources = {"latestBatchId": "batch-1", "inventoryAsOf": "2026-12-26", "inventoryStale": False,
+                   "itemsByKey": items}
+        with patch("inventory.views.replenishment_plan_sources", return_value=sources):
+            # Missing operatorName resolved from confirmerUserId; brand="" -> "志高"; productSales30d=None -> 0.
+            minimal_row = self.row("PJ-HQ-01", 500, operatorName="", expectedConsumptionDays=60)
+            preview = self.preview([minimal_row], confirmerUserId="user-邓伟章").json()
+            self.assertEqual(preview["problems"], [])
+            self.assertEqual(preview["rows"][0]["operatorName"], "邓伟章")
+            self.assertEqual(preview["rows"][0]["brand"], "志高")
+            self.assertEqual(preview["rows"][0]["sales30dQuantity"], 0)
+            self.assertEqual(len(preview["autoFilled"]), 1)
+            self.assertEqual(set(preview["autoFilled"][0]["fields"]), {"brand", "sales30dQuantity", "operatorName"})
+
+            # Submit persists the auto-filled values identically.
+            submitted = self.submit([minimal_row], preview["contentSha256"], confirmerUserId="user-邓伟章")
+            self.assertEqual(submitted.status_code, 200, submitted.content)
+            plan = ReplenishmentPlanItem.objects.get(product_code="PJ-HQ-01")
+            self.assertEqual((plan.operator_name, plan.brand, plan.sales_30d_quantity), ("邓伟章", "志高", 0))
+
+            # Missing buyer or missing expectedConsumptionDays (when snapshot coverageDays is None) is strictly rejected!
+            no_buyer = self.preview([self.row("PJ-HQ-01", 10, buyer="", expectedConsumptionDays=30)]).json()
+            self.assertTrue(any("缺采购" in p for p in no_buyer["problems"]), no_buyer["problems"])
+            no_days = self.preview([self.row("PJ-HQ-01", 10, expectedConsumptionDays=None)]).json()
+            self.assertTrue(any("预计消耗天数" in p for p in no_days["problems"]), no_days["problems"])
+
+            # Unknown confirmerUserId leaves operatorName empty and reports missing operator.
+            unknown_op = self.preview([minimal_row], confirmerUserId="unknown-uid").json()
+            self.assertTrue(any("缺运营" in p for p in unknown_op["problems"]), unknown_op["problems"])
+
+            # Ordinary replenishment_import is 100% unchanged: keeps brand="" and sales_30d_quantity=None.
+            import_url = "/api/inventory/replenishment/import"
+            import_body = canonical({
+                "rows": [self.row("PJ-HQ-01", 10, operatorName="胡博", expectedConsumptionDays=30)],
+                "acknowledgeStale": False,
+                "fileSha256": "b" * 64,
+            }).encode("utf-8")
+            import_headers = _signed_internal_headers(
+                "POST", import_url, "", import_body, Principal("op@example.invalid", "运营", "operator", None)
+            )
+            imp_resp = self.client.generic("POST", import_url, import_body, **{
+                "CONTENT_TYPE" if k == "Content-Type" else "HTTP_" + k.upper().replace("-", "_"): v
+                for k, v in import_headers.items()
+            })
+            self.assertEqual(imp_resp.status_code, 201, imp_resp.content)
+            imported_plan = ReplenishmentPlanItem.objects.filter(product_code="PJ-HQ-01").order_by("-created_at").first()
+            self.assertEqual(imported_plan.brand, "")
+            self.assertIsNone(imported_plan.sales_30d_quantity)

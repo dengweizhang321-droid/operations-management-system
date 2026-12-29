@@ -389,19 +389,10 @@ class ApprovalTable:
         return ["--base-id", target.base_id, "--table-id", target.table_id]
 
     def verify_schema(self) -> None:
-        payload = self.gateway.cli.run(
-            "aitable", "table", "get",
-            "--base-id", self.gateway.target.base_id, "--table-ids", self.gateway.target.table_id,
-        )
-        tables = _data(payload).get("tables")
-        if not isinstance(tables, list) or len(tables) != 1 or not isinstance(tables[0], dict):
-            raise _unavailable("钉钉备货管理表结构无法确认")
-        actual = {
-            field.get("fieldId"): (field.get("fieldName"), field.get("type"))
-            for field in tables[0].get("fields", []) if isinstance(field, dict)
-        }
+        _table_name, actual = self.gateway.table_schema()
         for field in self.config.fields.values():
             if actual.get(field["id"]) != (field["name"], field["type"]):
+                self.gateway._invalidate_table_cache()
                 raise _unavailable(f"钉钉字段“{field['name']}”已变化，请管理员重新核验映射")
 
     def _records(self, record_ids: Sequence[str], field_ids: Sequence[str]) -> dict[str, dict[str, object]]:

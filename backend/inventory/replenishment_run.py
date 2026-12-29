@@ -267,7 +267,26 @@ def examine(
     table = approval_table()
     table.verify_schema()
     directory = DingTalkDirectory(table.gateway)
-    rows = [{**payload, "id": str(index)} for index, payload in enumerate(payloads)]
+    resolved_operator = ""
+    if confirmer_user_id and any(not str(payload.get("operatorName") or "").strip() for payload in payloads):
+        resolved_operator = directory.user_name(confirmer_user_id)
+    rows: list[dict] = []
+    auto_filled: list[dict[str, object]] = []
+    for index, payload in enumerate(payloads):
+        row = {**payload, "id": str(index)}
+        row_auto = list(row.pop("_autoFilled", ()) or ())
+        if not str(row.get("operatorName") or "").strip() and resolved_operator:
+            row["operatorName"] = resolved_operator
+            if "operatorName" not in row_auto:
+                row_auto.append("operatorName")
+        if row_auto:
+            auto_filled.append({
+                "productCode": row["productCode"],
+                "warehouse": row["warehouse"],
+                "fields": row_auto,
+                "values": {field: row.get(field) for field in row_auto},
+            })
+        rows.append(row)
     problems = check_rows(rows, directory)
     digest = content_digest(rows)
     found = [] if problems else _repeats(rows, source_key, table.config.rejected, table.approval_states)
@@ -286,12 +305,14 @@ def examine(
         "problems": problems,
         "repeats": repeats,
         "reminders": [] if problems else reminders(rows, source_key),
+        "autoFilled": auto_filled,
         "contentSha256": digest,
         "totalQuantity": sum(int(row["plannedQuantity"]) for row in rows),
         "rows": [
             {key: row.get(key) for key in (
-                "productCode", "productName", "supplier", "warehouse", "buyer", "operatorName", "plannedQuantity",
-                "department", "planType", "orderDate", "requiresInspection", "notes")}
+                "productCode", "productName", "brand", "supplier", "warehouse", "buyer", "operatorName",
+                "plannedQuantity", "sales30dQuantity", "department", "planType", "orderDate",
+                "requiresInspection", "notes")}
             for row in rows
         ],
         "approvals": [
@@ -328,12 +349,26 @@ def submit(
         raise InventoryApiError("内容变了，没有建计划，请重新下指令", code="conflict", status=409)
     if facts["problems"]:
         raise InventoryApiError("不能提交：" + "；".join(facts["problems"]), code="conflict", status=409)
+    fact_rows = facts.get("rows")
+    if isinstance(fact_rows, list) and len(fact_rows) == len(payloads):
+        resolved_payloads = [
+            {
+                **{key: value for key, value in payload.items() if key != "_autoFilled"},
+                "operatorName": fact_row.get("operatorName") or payload.get("operatorName") or "",
+            }
+            for payload, fact_row in zip(payloads, fact_rows)
+        ]
+    else:
+        resolved_payloads = [
+            {key: value for key, value in payload.items() if key != "_autoFilled"}
+            for payload in payloads
+        ]
     operators = {item["operator"] for item in facts["approvals"] if item["mode"] == "system"}
     try:
         with _write():
             existing = _existing(source_key)
             if existing is None:
-                plans = import_plans(payloads, actor_email, content_sha256, source_batch_id)
+                plans = import_plans(resolved_payloads, actor_email, content_sha256, source_batch_id)
                 # 导入计划时会锁库存范围头：同一时刻的另一次走到这里时，先到的那次已经提交了。
                 if _existing(source_key) is not None:
                     raise _AlreadyRegistered()
@@ -736,7 +771,13 @@ class Engine:
                 number = main_no(approval)
                 self._set(approval, status="uncertain", error=_asking(message, number))
             message, status = _asking(message, "、".join(main_no(item) for item in asked)), "uncertain"
-        self._save(submission, status=status, error=message[:500],
+        hint = "（前面已完成的步骤不会重做，直接回复“继续”即可从断点接着做）"
+        if status == "stopped" and "回复" not in message:
+            stored_error = f"{message[:500 - len(hint)]}{hint}"
+            message = f"{message}{hint}"
+        else:
+            stored_error = message[:500]
+        self._save(submission, status=status, error=stored_error,
                    detail=_with_notice(submission.detail, status, message))
         return DONE
 

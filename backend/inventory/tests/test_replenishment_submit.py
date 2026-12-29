@@ -1,13 +1,17 @@
 """备货自动提交审批：分张、提交前检查、三张表的限制。钉钉全部用假接口。"""
 from __future__ import annotations
 
+import json
+import subprocess
 import unittest
+from unittest.mock import patch
 
 from django.db import IntegrityError, connection, transaction
 from django.test import SimpleTestCase, TestCase
 
+from inventory import dingtalk_sync
 from inventory import replenishment_submit as submit
-from inventory.dingtalk_sync import DingTalkReplenishmentGateway, DwsCli, load_target
+from inventory.dingtalk_sync import DingTalkReplenishmentGateway, DwsCli, invalidate_metadata_cache, load_target
 from inventory.errors import InventoryApiError
 from inventory.models import (
     PlanEvent,
@@ -149,6 +153,51 @@ class CheckTests(SimpleTestCase):
         self.assertIn("志高", directory.options()["brand"])
         # 只读：没有任何写入命令。
         self.assertFalse([args for args in fake.commands if args[2] in {"create", "update", "delete"}])
+
+    def test_missing_select_option_invalidates_options_cache_so_newly_added_option_works_immediately(self):
+        invalidate_metadata_cache()
+        self.addCleanup(invalidate_metadata_cache)
+        dingtalk_sync._DWS_LAST_CALL_MONOTONIC = 0.0
+        target = load_target()
+        brands = ["志高"]
+
+        def fake_subprocess(command, **_kwargs):
+            args = command[2:-6]
+            path = tuple(args[:3])
+            if path == ("aitable", "field", "get"):
+                field_id = args[args.index("--field-ids") + 1]
+                mapping = {
+                    target.fields["brand"]["id"]: brands,
+                    target.fields["warehouse"]["id"]: ["广东仓"],
+                    target.fields["requiresInspection"]["id"]: ["是", "否"],
+                }
+                payload = {"data": {"fields": [{"fieldId": field_id, "config": {
+                    "options": [{"id": f"opt-{name}", "name": name} for name in mapping[field_id]]}}]}}
+            elif path == ("contact", "user", "search"):
+                name = args[args.index("--query") + 1]
+                payload = {"result": [{"name": name, "userId": f"user-{name}"}]}
+            elif path == ("contact", "dept", "search"):
+                name = args[args.index("--query") + 1]
+                payload = {"deptList": [{"deptId": 9001, "deptName": f"公司-{name}"}]}
+            else:
+                raise AssertionError(f"unexpected {args}")
+            return subprocess.CompletedProcess(command, 0, json.dumps(payload, ensure_ascii=False), "")
+
+        with patch.object(DwsCli, "_command_prefix", return_value=["node", "dws.js"]), patch(
+            "inventory.dingtalk_sync.subprocess.run", side_effect=fake_subprocess,
+        ):
+            gw1 = DingTalkReplenishmentGateway(target, DwsCli(target, sleep=lambda _: None))
+            dir1 = submit.DingTalkDirectory(gw1)
+            # First check fails because "新品牌" is not in DingTalk options yet -> must invalidate shared cache!
+            problems = submit.check_rows([row(brand="新品牌", buyer="梁家明", operatorName="胡博")], dir1)
+            self.assertTrue(any("审批单里没有品牌“新品牌”" in p for p in problems), problems)
+            self.assertIsNone(dir1._options)
+
+            # Admin adds "新品牌" in DingTalk -> next check immediately re-fetches and passes!
+            brands.append("新品牌")
+            gw2 = DingTalkReplenishmentGateway(target, DwsCli(target, sleep=lambda _: None))
+            dir2 = submit.DingTalkDirectory(gw2)
+            self.assertEqual(submit.check_rows([row(brand="新品牌", buyer="梁家明", operatorName="胡博")], dir2), [])
 
 
 class ConstraintTests(TestCase):

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+import copy
 from dataclasses import dataclass
 from datetime import timedelta
 from decimal import Decimal, InvalidOperation
@@ -13,6 +14,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import threading
 import time
 import uuid
 from typing import NoReturn
@@ -34,7 +36,52 @@ RECHECK_AFTER = 60  # 秒：查过表以后隔了这么久才新建，先按计�
 NAME_SPLIT_RE = re.compile(r"[,，;；/、]+")
 RED_TAG_RE = re.compile(r"</?red>", re.I)
 REPLENISHMENT_MARKER_VERSION = 2
+READ_ONLY_DWS_COMMANDS = frozenset({
+    ("aitable", "table", "get"),
+    ("aitable", "field", "get"),
+    ("aitable", "record", "query"),
+    ("contact", "user", "search"),
+    ("contact", "user", "get"),
+    ("contact", "dept", "search"),
+})
+RETRYABLE_READ_CATEGORIES = frozenset({"rate_limited", "request_failed", "network_error", "timeout"})
+READ_RETRY_DELAYS = (1.5, 3.0)
+MIN_DWS_INTERVAL_SECONDS = 0.3
+META_CACHE_TTL_SECONDS = 300.0
+_DWS_THROTTLE_LOCK = threading.Lock()
+_DWS_LAST_CALL_MONOTONIC = 0.0
+_META_LOCK = threading.Lock()
+_META_CACHE: dict[tuple[object, ...], tuple[float, object]] = {}
 logger = logging.getLogger(__name__)
+
+
+def _meta_get(key: tuple[object, ...]) -> object | None:
+    now = time.monotonic()
+    with _META_LOCK:
+        entry = _META_CACHE.get(key)
+        if entry is None:
+            return None
+        expires_at, value = entry
+        if now >= expires_at:
+            _META_CACHE.pop(key, None)
+            return None
+        return copy.deepcopy(value)
+
+
+def _meta_set(key: tuple[object, ...], value: object) -> None:
+    with _META_LOCK:
+        _META_CACHE[key] = (time.monotonic() + META_CACHE_TTL_SECONDS, copy.deepcopy(value))
+
+
+def invalidate_metadata_cache(base_id: str | None = None, table_id: str | None = None) -> None:
+    with _META_LOCK:
+        if base_id is None and table_id is None:
+            _META_CACHE.clear()
+            return
+        for key in list(_META_CACHE):
+            if len(key) >= 3 and key[0] in {"table_fields", "select_options"}:
+                if (base_id is None or key[1] == base_id) and (table_id is None or key[2] == table_id):
+                    _META_CACHE.pop(key, None)
 
 
 def _dws_failure_details(stdout: str, stderr: str) -> tuple[str, str]:
@@ -59,7 +106,10 @@ def _dws_failure_details(stdout: str, stderr: str) -> tuple[str, str]:
         return "auth_required", "钉钉登录授权已失效，请管理员为系统绑定的钉钉账号重新授权后，再重试原备货计划。"
     if any(signal in detail for signal in ("permission_denied", "access_denied", "forbidden", "无权限", "权限不足")):
         return "permission_denied", "钉钉访问权限不足，请管理员检查系统绑定账号的表格访问权限和应用授权后，再重试原备货计划。"
-    if any(signal in detail for signal in ("rate_limit", "too many requests", "限流", "请求过于频繁")):
+    if any(signal in detail for signal in (
+        "rate_limit", "rate limit", "too many requests", "too many", "限流", "请求过于频繁",
+        "throttl", "qps", "system busy", "系统繁忙", "flow control",
+    )) or re.search(r"\b429\b", detail):
         return "rate_limited", "钉钉请求过于频繁，请稍后重试原备货计划。"
     if any(signal in detail for signal in ("confirmation_required", "当前环境无法交互确认")):
         return "confirmation_required", "钉钉操作需要确认，请管理员检查同步程序与钉钉组件的确认流程。"
@@ -159,9 +209,16 @@ def load_target() -> DingTalkTarget:
 
 
 class DwsCli:
-    def __init__(self, target: DingTalkTarget, runner: Callable[[list[str]], dict[str, object]] | None = None):
+    def __init__(
+        self,
+        target: DingTalkTarget,
+        runner: Callable[[list[str]], dict[str, object]] | None = None,
+        *,
+        sleep: Callable[[float], None] = time.sleep,
+    ):
         self.target = target
         self.runner = runner or self._run_process
+        self.sleep = sleep
 
     def _command_prefix(self) -> list[str]:
         node = os.getenv("TERUISI_DWS_NODE_PATH", "").strip() or shutil.which("node.exe") or shutil.which("node")
@@ -177,12 +234,21 @@ class DwsCli:
             )
         return [str(Path(node).resolve()), str(Path(script).resolve())]
 
-    def _run_process(self, args: list[str]) -> dict[str, object]:
-        def fail(category: str, message: str, returncode: int | None = None) -> NoReturn:
-            stage = " ".join(part if re.fullmatch(r"[a-z-]+", part) else "?" for part in args[:3])
-            logger.warning("dws_sync_failed command=%s category=%s exit_code=%s", stage, category, returncode)
-            raise InventoryApiError(message, code="service_unavailable", status=503) from None
+    def _throttle(self) -> None:
+        global _DWS_LAST_CALL_MONOTONIC
+        wait = 0.0
+        with _DWS_THROTTLE_LOCK:
+            now = time.monotonic()
+            elapsed = now - _DWS_LAST_CALL_MONOTONIC
+            if _DWS_LAST_CALL_MONOTONIC > 0.0 and elapsed < MIN_DWS_INTERVAL_SECONDS:
+                wait = MIN_DWS_INTERVAL_SECONDS - elapsed
+                _DWS_LAST_CALL_MONOTONIC = now + wait
+            else:
+                _DWS_LAST_CALL_MONOTONIC = now
+        if wait > 0:
+            self.sleep(wait)
 
+    def _run_process_once(self, args: list[str]) -> tuple[dict[str, object] | None, str | None, str, int | None]:
         command = [
             *self._command_prefix(),
             *args,
@@ -205,29 +271,60 @@ class DwsCli:
                 creationflags=creation_flags,
             )
         except subprocess.TimeoutExpired:
-            fail("timeout", "钉钉请求超时；若已进入写入，请先核对钉钉记录，再重试原备货计划。")
+            return None, "timeout", "钉钉请求超时；若已进入写入，请先核对钉钉记录，再重试原备货计划。", None
         except OSError:
-            fail("process_unavailable", "钉钉同步程序无法启动，请管理员检查 DWS 运行组件。")
+            return None, "process_unavailable", "钉钉同步程序无法启动，请管理员检查 DWS 运行组件。", None
         except UnicodeError:
-            fail("invalid_encoding", "钉钉响应编码异常，请管理员检查 DWS 运行组件。")
+            return None, "invalid_encoding", "钉钉响应编码异常，请管理员检查 DWS 运行组件。", None
         if len(result.stdout.encode("utf-8")) + len(result.stderr.encode("utf-8")) > MAX_DWS_OUTPUT_BYTES:
-            fail("output_too_large", "钉钉返回内容超过安全上限", result.returncode)
+            return None, "output_too_large", "钉钉返回内容超过安全上限", result.returncode
         stdout = result.stdout.strip()
         # The CLI can send an authentication error to stderr with empty stdout.
         # Inspect failure diagnostics before trying to parse the success payload.
         if result.returncode != 0:
-            fail(*_dws_failure_details(stdout, result.stderr), result.returncode)
+            category, message = _dws_failure_details(stdout, result.stderr)
+            return None, category, message, result.returncode
         try:
             payload = json.loads(stdout)
         except (ValueError, RecursionError):
             if not stdout and result.stderr.strip():
-                fail(*_dws_failure_details(stdout, result.stderr), result.returncode)
-            fail("invalid_response", "钉钉返回内容无效，请管理员检查 DWS 响应格式。", result.returncode)
+                category, message = _dws_failure_details(stdout, result.stderr)
+                return None, category, message, result.returncode
+            return None, "invalid_response", "钉钉返回内容无效，请管理员检查 DWS 响应格式。", result.returncode
         if not isinstance(payload, dict):
-            fail("invalid_response", "钉钉返回内容无效，请管理员检查 DWS 响应格式。", result.returncode)
+            return None, "invalid_response", "钉钉返回内容无效，请管理员检查 DWS 响应格式。", result.returncode
         if payload.get("success") is False or payload.get("status") == "error" or payload.get("error"):
-            fail(*_dws_failure_details(stdout, result.stderr), result.returncode)
-        return payload
+            category, message = _dws_failure_details(stdout, result.stderr)
+            return None, category, message, result.returncode
+        return payload, None, "", result.returncode
+
+    def _run_process(self, args: list[str]) -> dict[str, object]:
+        is_read_only = tuple(args[:3]) in READ_ONLY_DWS_COMMANDS
+        stage = " ".join(part if re.fullmatch(r"[a-z-]+", part) else "?" for part in args[:3])
+        max_retries = len(READ_RETRY_DELAYS) if is_read_only else 0
+
+        for attempt in range(max_retries + 1):
+            if attempt == 0:
+                self._throttle()
+            else:
+                with _DWS_THROTTLE_LOCK:
+                    global _DWS_LAST_CALL_MONOTONIC
+                    _DWS_LAST_CALL_MONOTONIC = max(_DWS_LAST_CALL_MONOTONIC, time.monotonic())
+            payload, category, message, returncode = self._run_process_once(args)
+            if category is None and payload is not None:
+                return payload
+            if is_read_only and category in RETRYABLE_READ_CATEGORIES and attempt < max_retries:
+                logger.warning(
+                    "dws_sync_read_retry command=%s attempt=%s category=%s",
+                    stage,
+                    attempt + 1,
+                    category,
+                )
+                self.sleep(READ_RETRY_DELAYS[attempt])
+                continue
+            logger.warning("dws_sync_failed command=%s category=%s exit_code=%s", stage, category, returncode)
+            raise InventoryApiError(message, code="service_unavailable", status=503) from None
+        raise AssertionError("unreachable")
 
     def run(self, *args: str) -> dict[str, object]:
         payload = self.runner(list(args))
@@ -245,12 +342,29 @@ class DingTalkReplenishmentGateway:
     def __init__(self, target: DingTalkTarget | None = None, cli: DwsCli | None = None):
         self.target = target or load_target()
         self.cli = cli or DwsCli(self.target)
-        self._found: dict[tuple[str, str], object] = {}  # 这个实例里查到过的人和部门，不重复查
+        self._found: dict[tuple[object, ...], object] = {}  # 这个实例里查到过的人、部门和只读元数据，不重复查
+
+    def _use_shared_cache(self) -> bool:
+        return self.cli.runner == self.cli._run_process
+
+    def _invalidate_table_cache(self) -> None:
+        self._found.pop(("table_fields", self.target.base_id, self.target.table_id), None)
+        self._found.pop(("select_options", self.target.base_id, self.target.table_id), None)
+        if self._use_shared_cache():
+            invalidate_metadata_cache(self.target.base_id, self.target.table_id)
 
     def _field(self, key: str) -> dict[str, str]:
         return self.target.fields[key]
 
-    def _verify_schema(self, plan: ReplenishmentPlanItem) -> None:
+    def table_schema(self) -> tuple[str, dict[object, tuple[object, object]]]:
+        cache_key = ("table_fields", self.target.base_id, self.target.table_id)
+        if cached := self._found.get(cache_key):
+            return copy.deepcopy(cached)  # type: ignore[return-value]
+        if self._use_shared_cache():
+            shared = _meta_get(cache_key)
+            if isinstance(shared, tuple) and len(shared) == 2 and isinstance(shared[1], dict):
+                self._found[cache_key] = copy.deepcopy(shared)
+                return shared  # type: ignore[return-value]
         payload = self.cli.run(
             "aitable", "table", "get",
             "--base-id", self.target.base_id,
@@ -260,15 +374,28 @@ class DingTalkReplenishmentGateway:
         if not isinstance(tables, list) or len(tables) != 1 or not isinstance(tables[0], dict):
             raise InventoryApiError("钉钉备货管理表结构无法确认", code="service_unavailable", status=503)
         table = tables[0]
-        if table.get("tableId") != self.target.table_id or table.get("tableName") != self.target.table_name:
+        if table.get("tableId") != self.target.table_id:
             raise InventoryApiError("钉钉备货管理表身份已变化", code="service_unavailable", status=503)
+        table_name = str(table.get("tableName") or "")
         actual = {
             field.get("fieldId"): (field.get("fieldName"), field.get("type"))
             for field in table.get("fields", [])
             if isinstance(field, dict)
         }
+        result = (table_name, actual)
+        self._found[cache_key] = copy.deepcopy(result)
+        if self._use_shared_cache():
+            _meta_set(cache_key, result)
+        return result
+
+    def _verify_schema(self, plan: ReplenishmentPlanItem) -> None:
+        table_name, actual = self.table_schema()
+        if table_name != self.target.table_name:
+            self._invalidate_table_cache()
+            raise InventoryApiError("钉钉备货管理表身份已变化", code="service_unavailable", status=503)
         for expected in self.target.fields.values():
             if actual.get(expected["id"]) != (expected["name"], expected["type"]):
+                self._invalidate_table_cache()
                 raise InventoryApiError(
                     f"钉钉字段“{expected['name']}”已变化，请管理员重新核验映射",
                     code="service_unavailable",
@@ -277,6 +404,7 @@ class DingTalkReplenishmentGateway:
         options = self.select_options()
         for key, value in (("brand", plan.brand), ("warehouse", plan.warehouse), ("requiresInspection", "是" if plan.requires_inspection else "否")):
             if value and value not in options[key]:
+                self._invalidate_table_cache()
                 raise InventoryApiError(
                     f"钉钉字段“{self._field(key)['name']}”没有选项“{value}”，请先在钉钉中维护该选项",
                     code="invalid_request",
@@ -285,6 +413,14 @@ class DingTalkReplenishmentGateway:
 
     def select_options(self) -> dict[str, set[str]]:
         """备货表里品牌、入库仓库、是否验货三个单选列现有的选项。"""
+        cache_key = ("select_options", self.target.base_id, self.target.table_id)
+        if cached := self._found.get(cache_key):
+            return copy.deepcopy(cached)  # type: ignore[return-value]
+        if self._use_shared_cache():
+            shared = _meta_get(cache_key)
+            if isinstance(shared, dict):
+                self._found[cache_key] = copy.deepcopy(shared)
+                return shared  # type: ignore[return-value]
         options: dict[str, set[str]] = {}
         # Current DWS metadata advertises comma-separated field IDs, but the
         # live endpoint rejects that representation. Keep each request bound to
@@ -309,11 +445,20 @@ class DingTalkReplenishmentGateway:
             options[key] = {
                 str(option.get("name")) for option in option_rows if isinstance(option, dict) and option.get("name")
             }
+        self._found[cache_key] = copy.deepcopy(options)
+        if self._use_shared_cache():
+            _meta_set(cache_key, options)
         return options
 
     def _resolve_user(self, name: str) -> dict[str, str]:
         if found := self._found.get(("user", name)):
-            return dict(found)
+            return dict(found)  # type: ignore[arg-type]
+        shared_key = ("user", self.target.corp_id, name)
+        if self._use_shared_cache():
+            shared = _meta_get(shared_key)
+            if isinstance(shared, dict) and shared.get("userId"):
+                self._found[("user", name)] = dict(shared)
+                return dict(shared)
         payload = self.cli.run("contact", "user", "search", "--query", name)
         rows = payload.get("result")
         if not isinstance(rows, list):
@@ -330,8 +475,49 @@ class DingTalkReplenishmentGateway:
                 code="invalid_request",
                 status=422,
             )
-        found = self._found[("user", name)] = {"userId": matches.pop(), "corpId": self.target.corp_id}
+        user_id = matches.pop()
+        found = {"userId": user_id, "corpId": self.target.corp_id}
+        self._found[("user", name)] = dict(found)
+        if self._use_shared_cache():
+            _meta_set(shared_key, found)
         return dict(found)
+
+    def resolve_user_name(self, user_id: str) -> str:
+        uid = str(user_id or "").strip()
+        if not uid:
+            return ""
+        if cached := self._found.get(("user_name", uid)):
+            return str(cached)
+        shared_key = ("user_name", self.target.corp_id, uid)
+        if self._use_shared_cache():
+            shared = _meta_get(shared_key)
+            if isinstance(shared, str) and shared:
+                self._found[("user_name", uid)] = shared
+                return shared
+        payload = self.cli.run("contact", "user", "get", "--ids", uid)
+        data = payload.get("data")
+        if isinstance(data, list):
+            rows = data
+        elif isinstance(data, dict) and isinstance(data.get("result"), list):
+            rows = data["result"]
+        elif isinstance(payload.get("result"), list):
+            rows = payload["result"]
+        else:
+            rows = []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            model = row.get("orgEmployeeModel")
+            if not isinstance(model, dict):
+                continue
+            if str(model.get("orgUserId") or "").strip() == uid:
+                name = str(model.get("orgUserName") or "").strip()
+                if name:
+                    self._found[("user_name", uid)] = name
+                    if self._use_shared_cache():
+                        _meta_set(shared_key, name)
+                    return name
+        return ""
 
     def _resolve_users(self, value: str, *, multiple: bool) -> list[dict[str, str]]:
         names = list(dict.fromkeys(name.strip() for name in NAME_SPLIT_RE.split(value) if name.strip()))
@@ -342,11 +528,18 @@ class DingTalkReplenishmentGateway:
         return [self._resolve_user(name) for name in names]
 
     def _resolve_department(self, name: str) -> list[dict[str, str]]:
-        if not name.strip():
+        clean_name = name.strip()
+        if not clean_name:
             return []
-        if found := self._found.get(("dept", name.strip())):
-            return [{"deptId": found}]
-        payload = self.cli.run("contact", "dept", "search", "--query", name.strip())
+        if found := self._found.get(("dept", clean_name)):
+            return [{"deptId": str(found)}]
+        shared_key = ("dept", self.target.corp_id, clean_name)
+        if self._use_shared_cache():
+            shared = _meta_get(shared_key)
+            if isinstance(shared, str) and shared:
+                self._found[("dept", clean_name)] = shared
+                return [{"deptId": shared}]
+        payload = self.cli.run("contact", "dept", "search", "--query", clean_name)
         rows = payload.get("deptList")
         if not isinstance(rows, list):
             rows = _data(payload).get("deptList")
@@ -356,16 +549,19 @@ class DingTalkReplenishmentGateway:
                 if not isinstance(row, dict) or row.get("deptId") is None:
                     continue
                 full_name = RED_TAG_RE.sub("", str(row.get("deptName") or "")).strip()
-                if full_name == name.strip() or full_name.rsplit("-", 1)[-1] == name.strip():
+                if full_name == clean_name or full_name.rsplit("-", 1)[-1] == clean_name:
                     matches[str(row["deptId"])] = full_name
         if len(matches) != 1:
             raise InventoryApiError(
-                f"钉钉部门“{name.strip()}”无法唯一匹配，请填写完整且准确的末级部门名称",
+                f"钉钉部门“{clean_name}”无法唯一匹配，请填写完整且准确的末级部门名称",
                 code="invalid_request",
                 status=422,
             )
-        found = self._found[("dept", name.strip())] = next(iter(matches))
-        return [{"deptId": found}]
+        dept_id = next(iter(matches))
+        self._found[("dept", clean_name)] = dept_id
+        if self._use_shared_cache():
+            _meta_set(shared_key, dept_id)
+        return [{"deptId": dept_id}]
 
     @staticmethod
     def marker(plan_id: str) -> str:
@@ -482,14 +678,44 @@ class DingTalkReplenishmentGateway:
             }
         return actual == expected
 
+    def _query_by_record_id(self, record_id: str, *, all_fields: bool = False) -> dict[str, object] | None:
+        rid = str(record_id or "").strip()
+        if not rid:
+            return None
+        notes_field = self._field("notes")["id"]
+        field_ids = ",".join(field["id"] for field in self.target.fields.values()) if all_fields else notes_field
+        payload = self.cli.run(
+            "aitable", "record", "query",
+            "--base-id", self.target.base_id,
+            "--table-id", self.target.table_id,
+            "--record-ids", rid,
+            "--field-ids", field_ids,
+        )
+        rows = _data(payload).get("records")
+        if not isinstance(rows, list):
+            return None
+        for row in rows:
+            if isinstance(row, dict) and str(row.get("recordId") or "").strip() == rid:
+                return row
+        return None
+
+    def _record_matches_plan(self, record: dict[str, object], plan_id: str) -> bool:
+        cells = record.get("cells")
+        if not isinstance(cells, dict):
+            return False
+        notes_value = str(cells.get(self._field("notes")["id"]) or "")
+        return any(marker in notes_value for marker in (self.marker(plan_id), *self.legacy_markers(plan_id)))
+
     def _verify_record(self, record: dict[str, object], cells: dict[str, object]) -> None:
         actual = record.get("cells")
         if not isinstance(actual, dict):
+            self._invalidate_table_cache()
             raise InventoryApiError("钉钉备货记录回查失败", code="service_unavailable", status=503)
         keys_by_id = {field["id"]: key for key, field in self.target.fields.items()}
         for field_id, expected in cells.items():
             key = keys_by_id[field_id]
             if not self._cell_equal(key, actual.get(field_id), expected):
+                self._invalidate_table_cache()
                 raise InventoryApiError(
                     f"钉钉字段“{self._field(key)['name']}”写入后回查不一致",
                     code="service_unavailable",
@@ -500,9 +726,18 @@ class DingTalkReplenishmentGateway:
         self._verify_schema(plan)
         cells = self._cells(plan)
         checked = time.time()  # 用墙上时间：电脑睡着的时间要算进去
-        matches = self._query_marker(plan.id)
-        if not matches and time.time() - checked > RECHECK_AFTER:  # 这么久了别处可能已经写上
+        matched_by_id = False
+        matches: list[dict[str, object]] = []
+        known_record_id = str(plan.dingtalk_record_id or "").strip()
+        if known_record_id:
+            found = self._query_by_record_id(known_record_id, all_fields=False)
+            if found is not None and self._record_matches_plan(found, plan.id):
+                matches = [found]
+                matched_by_id = True
+        if not matches:
             matches = self._query_marker(plan.id)
+            if not matches and time.time() - checked > RECHECK_AFTER:  # 这么久了别处可能已经写上
+                matches = self._query_marker(plan.id)
         if len(matches) > 1:
             raise InventoryApiError(
                 "钉钉中存在多条相同系统计划记录，请先人工核对",
@@ -528,9 +763,17 @@ class DingTalkReplenishmentGateway:
                 "--table-id", self.target.table_id,
                 "--records", json.dumps([{"cells": cells}], ensure_ascii=False, separators=(",", ":")),
             )
-        verified = self._query_marker(plan.id, all_fields=True)
-        if len(verified) != 1 or not verified[0].get("recordId"):
-            raise InventoryApiError("钉钉备货记录写入后未通过唯一性回查", code="service_unavailable", status=503)
+        if outcome == "updated" and matched_by_id:
+            verified_row = self._query_by_record_id(record_id, all_fields=True)
+            if verified_row is None or not self._record_matches_plan(verified_row, plan.id):
+                self._invalidate_table_cache()
+                raise InventoryApiError("钉钉备货记录写入后未通过唯一性回查", code="service_unavailable", status=503)
+            verified = [verified_row]
+        else:
+            verified = self._query_marker(plan.id, all_fields=True)
+            if len(verified) != 1 or not verified[0].get("recordId"):
+                self._invalidate_table_cache()
+                raise InventoryApiError("钉钉备货记录写入后未通过唯一性回查", code="service_unavailable", status=503)
         self._verify_record(verified[0], cells)
         return str(verified[0]["recordId"]), outcome
 

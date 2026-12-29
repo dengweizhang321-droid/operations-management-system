@@ -581,3 +581,38 @@ class TickTests(RunCase):
             response = signed("operator", {"action": "tick"})
             self.assertEqual((response.status_code, response.json()["enabled"]), (200, True))
             self.assertEqual(signed("operator", {"action": "resume"}).status_code, 400)
+
+
+class StopMessageTests(RunCase):
+    def test_stopped_transient_503_appends_resume_hint_without_duplicating(self):
+        plans = self.plans("P1", "P2")
+        submission = self.submit(plans)
+        self.fake.fail("aitable record create")
+        submission = self.drive(submission)
+        self.assertEqual(submission.status, "stopped")
+        hint = "（前面已完成的步骤不会重做，直接回复“继续”即可从断点接着做）"
+        self.assertIn(hint, submission.error)
+        self.assertIn(hint, submission.detail["notice"]["text"])
+        self.assertLessEqual(len(submission.error), 500)
+
+        # Already containing "回复" is NOT duplicated.
+        engine = self.engine()
+        engine._stop(submission, "请手工清空后回复“继续”")
+        submission.refresh_from_db()
+        self.assertNotIn(hint, submission.error)
+        self.assertEqual(submission.error, "请手工清空后回复“继续”")
+
+        # status="uncertain" does NOT append the stopped hint.
+        engine._stop(submission, "流程结果不确定", status="uncertain", ask_others=False)
+        submission.refresh_from_db()
+        self.assertNotIn(hint, submission.error)
+        self.assertEqual(submission.error, "流程结果不确定")
+
+        # 485-char boundary and 600-char error: prefix is truncated first so hint stays intact within 500 chars.
+        for length in (485, 600):
+            with self.subTest(length=length):
+                engine._stop(submission, "错" * length, status="stopped", ask_others=False)
+                submission.refresh_from_db()
+                self.assertLessEqual(len(submission.error), 500)
+                self.assertTrue(submission.error.endswith(hint), submission.error)
+                self.assertIn("回复", submission.error)

@@ -10,6 +10,7 @@ import json
 import logging
 import math
 import re
+from zoneinfo import ZoneInfo
 
 from django.utils import timezone
 
@@ -23,6 +24,10 @@ SUBMIT = "submit_replenishment"
 FOLLOWUP = "replenishment_followup"
 ACTIONS = (SUBMIT, FOLLOWUP)
 PATH = "/api/inventory/replenishment/submissions"
+DEFAULT_WAREHOUSE = "广东仓"
+DEFAULT_DEPARTMENT = "志高项目组"
+DEFAULT_PLAN_TYPE = "常规备货"
+SHANGHAI = ZoneInfo("Asia/Shanghai")
 PRIVATE_ONLY = "备货提交审批只能在和志高助手的钉钉私聊里下达和确认"
 REPLY_WORDS = {
     "继续": "continue", "已经发起了": "declared", "已发起": "declared",
@@ -95,10 +100,115 @@ def _value(key: str, value) -> str:
     return _show(value)
 
 
+def _shanghai_today() -> str:
+    return timezone.now().astimezone(SHANGHAI).date().isoformat()
+
+
+def _has_text(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def prepare_submit_rows(
+    payload: dict,
+    *,
+    default_order_date: str | None = None,
+) -> tuple[list[dict], list[tuple[str, object]], list[int]]:
+    """Validate submit_replenishment payload, apply defaults, and freeze them into payload."""
+    from . import business_actions, system_actions
+
+    items = payload.get("items")
+    if not isinstance(items, list) or not items:
+        raise business_actions._bad("请提供备货明细 items")
+    if len(items) > business_actions._limits.get()["items"]:
+        raise business_actions._bad(
+            f"一张草稿最多 {business_actions._limits.get()['items']} 个品项，请分批下达或到页面操作"
+        )
+    for index, item in enumerate(items, start=1):
+        if not isinstance(item, dict) or set(item) - business_actions._ITEM_KEYS:
+            raise business_actions._bad(f"第 {index} 条备货明细含有无法识别的字段")
+        code = business_actions._text(item, "productCode", 100)
+        business_actions._quantity(item.get("plannedQuantity"), f"{code} ")
+
+    today = (default_order_date or "").strip() or _shanghai_today()
+    auto_filled: list[tuple[str, object]] = []
+
+    for key, default_value in (
+        ("warehouse", DEFAULT_WAREHOUSE),
+        ("department", DEFAULT_DEPARTMENT),
+        ("orderDate", today),
+        ("planType", DEFAULT_PLAN_TYPE),
+    ):
+        top_supplied = _has_text(payload.get(key))
+        used_default = False
+        for item in items:
+            if _has_text(item.get(key)):
+                continue
+            if key in item:
+                item.pop(key, None)
+            if not top_supplied:
+                used_default = True
+        if used_default:
+            payload[key] = default_value
+            auto_filled.append((key, default_value))
+        elif top_supplied:
+            payload[key] = str(payload[key]).strip()
+
+    top_inspection = payload.get("requiresInspection")
+    if top_inspection is not None and not isinstance(top_inspection, bool):
+        raise business_actions._bad("requiresInspection 必须是布尔值")
+    used_inspection_default = False
+    for item in items:
+        item_inspection = item.get("requiresInspection")
+        if item_inspection is not None:
+            if not isinstance(item_inspection, bool):
+                raise business_actions._bad("requiresInspection 必须是布尔值")
+            continue
+        if "requiresInspection" in item:
+            item.pop("requiresInspection", None)
+        if top_inspection is None:
+            used_inspection_default = True
+    if used_inspection_default:
+        payload["requiresInspection"] = False
+        auto_filled.append(("requiresInspection", False))
+
+    top_operator_supplied = _has_text(payload.get("operatorName"))
+    missing_operator_indices: list[int] = []
+    for index, item in enumerate(items):
+        if _has_text(item.get("operatorName")):
+            continue
+        if "operatorName" in item:
+            item.pop("operatorName", None)
+        if not top_operator_supplied:
+            missing_operator_indices.append(index)
+
+    rows = system_actions.batch_plan_rows(payload)
+    return rows, auto_filled, missing_operator_indices
+
+
+def _auto_fill_label(key: str, value: object) -> str:
+    if key == "warehouse":
+        return f"仓库 {value}"
+    if key == "department":
+        return f"部门 {value}"
+    if key == "orderDate":
+        return f"下单日期 {value}"
+    if key == "planType":
+        return f"备货类型 {value}"
+    if key == "operatorName":
+        return f"对应运营 {value}"
+    if key == "requiresInspection":
+        return "默认不验货" if not value else "默认需验货"
+    return f"{key} {value}"
+
+
 def submit_lines(payload: dict, principal, pins: dict | None) -> list[str]:
     from . import business_actions
 
-    rows = business_actions._creation_rows("batch_create_plans", payload)
+    frozen_order_date = str((pins or {}).get("_frozenOrderDate") or "").strip() or None
+    rows, auto_filled, missing_operator_indices = prepare_submit_rows(
+        payload,
+        default_order_date=frozen_order_date,
+    )
     confirmer = (pins or {}).get("confirmerUserId") or _bound_sender(principal)
     preview = _post(principal, {
         "action": "preview", "rows": rows, "acknowledgeStale": payload.get("acknowledgeStale") is True,
@@ -112,10 +222,57 @@ def submit_lines(payload: dict, principal, pins: dict | None) -> list[str]:
         pins["submission"] = {"contentSha256": preview["contentSha256"], "confirmerUserId": confirmer}
 
     facts = {(item["productCode"], item["warehouse"]): item for item in preview["rows"]}
+
+    # Freeze operatorName resolved by inventory_writer from confirmerUserId into payload.
+    if missing_operator_indices:
+        resolved_operators: list[str] = []
+        for idx in missing_operator_indices:
+            row = rows[idx]
+            fact = facts.get((row["productCode"], row["warehouse"])) or {}
+            resolved_op = str(fact.get("operatorName") or "").strip()
+            if resolved_op:
+                row["operatorName"] = resolved_op
+                resolved_operators.append(resolved_op)
+        unique_ops = list(dict.fromkeys(resolved_operators))
+        if len(unique_ops) == 1:
+            payload["operatorName"] = unique_ops[0]
+            auto_filled.append(("operatorName", unique_ops[0]))
+        elif unique_ops:
+            raw_items = payload.get("items") or []
+            for idx in missing_operator_indices:
+                if idx < len(raw_items) and isinstance(raw_items[idx], dict):
+                    raw_items[idx]["operatorName"] = rows[idx]["operatorName"]
+            auto_filled.append(("operatorName", "、".join(unique_ops)))
+
+    preview_auto_by_key: dict[tuple[str, str], dict[str, object]] = {}
+    sales_zero_codes: list[str] = []
+    brand_default_entries: list[tuple[str, str]] = []
+    for entry in preview.get("autoFilled") or []:
+        if not isinstance(entry, dict):
+            continue
+        code = str(entry.get("productCode") or "")
+        wh = str(entry.get("warehouse") or "")
+        fields_list = [str(f) for f in (entry.get("fields") or [])]
+        values_map = entry.get("values") if isinstance(entry.get("values"), dict) else {}
+        preview_auto_by_key[(code, wh)] = {"fields": set(fields_list), "values": values_map}
+        if "sales30dQuantity" in fields_list and code not in sales_zero_codes:
+            sales_zero_codes.append(code)
+        if "brand" in fields_list:
+            brand_val = str(values_map.get("brand") or (facts.get((code, wh)) or {}).get("brand") or "志高")
+            brand_default_entries.append((code, brand_val))
+
     detail = {}
     for row in rows:
         key = (row["productCode"], row["warehouse"])
-        detail[key] = {**row, "productName": facts[key]["productName"], "supplier": facts[key]["supplier"]}
+        fact = facts[key]
+        detail[key] = {
+            **row,
+            "productName": fact["productName"],
+            "supplier": fact["supplier"],
+            "brand": fact.get("brand"),
+            "sales30dQuantity": fact.get("sales30dQuantity"),
+            "_previewAuto": preview_auto_by_key.get(key) or {"fields": set(), "values": {}},
+        }
     values = list(detail.values())
     common = [(key, label) for key, label in _FIELDS
               if values[0].get(key) not in (None, "") and len({str(row.get(key)) for row in values}) == 1]
@@ -125,7 +282,27 @@ def submit_lines(payload: dict, principal, pins: dict | None) -> list[str]:
         extra = "".join(
             f"｜{label} {_value(key, row.get(key))}" for key, label in _FIELDS
             if key not in shared and key != "supplier" and row.get(key) not in (None, ""))
+        row_auto_fields = row.get("_previewAuto", {}).get("fields") or set()
+        if "brand" in row_auto_fields:
+            brand_shown = clean(str(row.get("brand") or "志高"))
+            extra += f"｜品牌 {brand_shown}（默认）"
+        if "sales30dQuantity" in row_auto_fields:
+            extra += "｜近30天销量 0（无记录按0）"
         return (f"  {clean(row['productCode'])} {clean(row['productName'])}｜{row['plannedQuantity']} 件{extra}")
+
+    auto_parts = [clean(_auto_fill_label(key, val)) for key, val in auto_filled]
+    if sales_zero_codes:
+        if len(sales_zero_codes) == len(values):
+            auto_parts.append("近30天销量无记录→按0填入")
+        else:
+            auto_parts.append(f"{clean('、'.join(sales_zero_codes))} 近30天销量无记录→按0填入")
+    if brand_default_entries:
+        default_brand = clean(brand_default_entries[0][1])
+        brand_codes = [code for code, _ in brand_default_entries]
+        if len(brand_codes) == len(values):
+            auto_parts.append(f"ERP品牌为空→默认填{default_brand}")
+        else:
+            auto_parts.append(f"{clean('、'.join(brand_codes))} ERP品牌为空→默认填{default_brand}")
 
     approvals, total = preview["approvals"], preview["totalQuantity"]
     lines = [
@@ -134,6 +311,8 @@ def submit_lines(payload: dict, principal, pins: dict | None) -> list[str]:
         "注意：发群时审批还没通过。之后被驳回，群消息也收不回。",
         f"数量：{len(values)} 个货品，共 {total} 件",
     ]
+    if auto_parts:
+        lines.append("自动补齐：" + "；".join(auto_parts))
     if preview.get("repeats"):
         lines.append("⚠️ 这些货品已经备过（提交过审批或已有确认的计划），确认后会再备一次，数量加在一起："
                      + "；".join(clean(str(item)) for item in preview["repeats"]))

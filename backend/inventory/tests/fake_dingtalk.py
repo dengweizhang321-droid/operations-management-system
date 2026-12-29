@@ -125,6 +125,11 @@ class FakeTable:
         if path == ("contact", "user", "search"):
             name = self._arg(args, "--query")
             return {"result": [{"name": name, "userId": f"user-{name}"}]}
+        if path == ("contact", "user", "get"):
+            uid = self._arg(args, "--ids")
+            if uid.startswith("user-") and len(uid) > len("user-"):
+                return {"data": [{"orgEmployeeModel": {"orgUserId": uid, "orgUserName": uid.removeprefix("user-")}}]}
+            return {"data": []}
         if path == ("contact", "dept", "search"):
             name = self._arg(args, "--query")
             return {"deptList": [{"deptId": 9001, "deptName": f"公司-运营部-<red>{name}</red>"}]}

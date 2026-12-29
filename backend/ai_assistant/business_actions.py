@@ -310,6 +310,9 @@ def _creation_rows(action: str, payload: dict[str, Any]) -> list[dict[str, Any]]
     """The rows exactly as they will be written, defaults and overrides resolved."""
     from . import system_actions
 
+    if action == replenishment_actions.SUBMIT:
+        rows, _, _ = replenishment_actions.prepare_submit_rows(payload)
+        return rows
     if action == "create_single_plan":
         _text(payload, "warehouse", 100)
         _text(payload, "productCode", 100)
@@ -929,9 +932,18 @@ def changes_since_draft(action_kind: str, payload: dict[str, Any], principal,
     if not has_basis(payload):
         return ""
     basis = payload["basis"]
+    check_pins = pins if pins is not None else {}
+    frozen_date = (
+        str(payload.get("orderDate") or "").strip()
+        if action_kind == "inventory_plan_action"
+        and payload.get("subAction") == replenishment_actions.SUBMIT
+        else ""
+    )
+    if frozen_date:
+        check_pins["_frozenOrderDate"] = frozen_date
     try:
         _title, summary, current = describe(
-            action_kind, basis["request"], principal, web=basis.get("web") is True, pins=pins)
+            action_kind, basis["request"], principal, web=basis.get("web") is True, pins=check_pins)
     except AiError as error:
         # Only a rejection of the values themselves retires the draft. A busy or unreachable
         # service (409 during an import included) keeps it; nothing has run either way.
@@ -939,6 +951,9 @@ def changes_since_draft(action_kind: str, payload: dict[str, Any], principal,
             raise AiError(f"暂时读不到现值（可能正在导入库存），本次没有执行，草稿还在，请稍后再确认：{error}",
                           "current_value_unreadable", 409) from error
         return str(error)
+    finally:
+        if frozen_date:
+            check_pins.pop("_frozenOrderDate", None)
     approved = {key: value for key, value in payload.items() if key not in {"basis", "sourceConversationId"}}
     before, after = basis["summary"].split("\n"), summary.split("\n")
     # Line order follows key order, which storing the request does not keep.
