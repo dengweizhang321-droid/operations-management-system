@@ -735,8 +735,10 @@ def extract_document_authority_signals(url: str, title: str, body_text: str) -> 
             day_mentions.append(token)
 
     clauses: list[str] = []
+    clause_spans: list[tuple[int, str]] = []
     for m_clause in _CLAUSE_RE.finditer(sample):
         norm_clause = _normalize_clause(m_clause.group(1))
+        clause_spans.append((m_clause.start(), norm_clause))
         if norm_clause not in clauses:
             clauses.append(norm_clause)
 
@@ -749,6 +751,15 @@ def extract_document_authority_signals(url: str, title: str, body_text: str) -> 
         day_num = _parse_cn_int(target_m.group(1) or target_m.group(2) or target_m.group(3) or "")
         if day_num is not None and 1 <= day_num <= 31:
             effective_target_day = f"{day_num}日"
+
+    governing_clause = ""
+    if clause_spans:
+        anchor_match = target_m if target_m is not None else sup_match
+        if anchor_match is not None:
+            prior = [c for pos, c in clause_spans if pos <= anchor_match.start()]
+            governing_clause = prior[-1] if prior else clauses[0]
+        else:
+            governing_clause = clauses[0]
 
     revision_excerpt = ""
     if sup_match is not None:
@@ -771,6 +782,7 @@ def extract_document_authority_signals(url: str, title: str, body_text: str) -> 
         "effectiveDayMentions": day_mentions[:8],
         "effectiveTargetDay": effective_target_day,
         "clauseNumbers": clauses[:6],
+        "governingClause": governing_clause,
         "supersedesPrior": supersedes_prior,
         "revisionExcerpt": revision_excerpt,
     }
@@ -919,6 +931,7 @@ def resolve_source_conflicts(sources: list[dict[str, Any]]) -> dict[str, Any]:
         is_repost = bool(signals.get("isRepost", False)) and not is_official
         supersedes = bool(signals.get("supersedesPrior", False))
         clauses = list(signals.get("clauseNumbers") or [])
+        governing_clause = str(signals.get("governingClause") or (clauses[0] if clauses else ""))
         latest_date = str(src.get("publishedDate") or signals.get("latestDate") or "")
         effective_target_day = str(signals.get("effectiveTargetDay") or "")
 
@@ -939,6 +952,7 @@ def resolve_source_conflicts(sources: list[dict[str, Any]]) -> dict[str, Any]:
             "isRepost": is_repost,
             "supersedes": supersedes,
             "clauses": clauses,
+            "governingClause": governing_clause,
             "latestDate": latest_date,
             "days": _day_skeleton(signals),
             "effectiveTargetDay": effective_target_day,
@@ -1003,7 +1017,7 @@ def resolve_source_conflicts(sources: list[dict[str, Any]]) -> dict[str, Any]:
     else:
         rule = "official_primary_preferred"
 
-    winning_clause = winner["clauses"][0] if winner["clauses"] else ""
+    winning_clause = winner["governingClause"] or (winner["clauses"][0] if winner["clauses"] else "")
     hint_parts = []
     if winner["isOfficial"]:
         hint_parts.append("以最新官方一手原文为准")

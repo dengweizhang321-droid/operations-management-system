@@ -624,6 +624,40 @@ class ResearchGovernanceAndPiNetworkTests(TestCase):
         ])
         self.assertTrue(verdict["hasConflict"])
 
+    def test_benchmark_15_multi_clause_official_notice_locates_governing_clause(self):
+        multi_clause_body = (
+            "第一条 适用范围。"
+            "第2条：原定2026年12月7日开始的活动，现调整为2026年12月9日开始，原日期作废。"
+            "第三条 附则。"
+        )
+        sig = rg.extract_document_authority_signals(
+            "https://rule.jd.com/rule/2026-multi",
+            "平台大促补充公告",
+            multi_clause_body,
+        )
+        self.assertEqual(sig["clauseNumbers"], ["第1条", "第2条", "第3条"])
+        self.assertEqual(sig["governingClause"], "第2条")
+        self.assertEqual(sig["effectiveTargetDay"], "9日")
+
+        verdict = rg.resolve_source_conflicts([
+            {
+                "url": "https://www.sohu.com/a/repost-old",
+                "title": "【转载】大促时间公告",
+                "snippet": "活动于2026年12月7日开始。",
+                "readStatus": "snippet_only",
+            },
+            {
+                "url": "https://rule.jd.com/rule/2026-multi",
+                "title": "平台大促补充公告",
+                "text": multi_clause_body,
+                "readStatus": "full_text_verified",
+            },
+        ])
+        self.assertTrue(verdict["hasConflict"])
+        self.assertEqual(verdict["authoritativeSourceUrl"], "https://rule.jd.com/rule/2026-multi")
+        self.assertEqual(verdict["winningClause"], "第2条")
+        self.assertIn("依据第2条", verdict["effectiveConclusionHint"])
+
 
 @override_settings(
     DJANGO_PROCESS_ROLE="development",
