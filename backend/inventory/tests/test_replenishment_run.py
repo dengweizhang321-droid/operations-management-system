@@ -573,5 +573,5 @@ class TickTests(RunCase):
 
         self.assertEqual(signed("viewer", {"action": "tick"}).status_code, 403)
         response = signed("operator", {"action": "tick"})
-        self.assertEqual((response.status_code, response.json()["enabled"]), (200, False))
+        self.assertEqual((response.status_code, response.json()["enabled"]), (200, True))
         self.assertEqual(signed("operator", {"action": "resume"}).status_code, 400)

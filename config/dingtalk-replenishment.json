@@ -30,7 +30,7 @@
     "requiresInspection": { "id": "PTUCVgS", "name": "是否验货", "type": "singleSelect" }
   },
   "approval": {
-    "enabled": false,
+    "enabled": true,
     "systemLaunch": false,
     "workflowId": "G-FLOW-1039BC3A7DD3212C7D5D000Z",
     "rejectedStatuses": ["审批拒绝", "已撤销"],

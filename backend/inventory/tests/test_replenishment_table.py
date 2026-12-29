@@ -67,14 +67,15 @@ class ReadRowsTests(TableCase):
         with self.assertRaisesMessage(InventoryApiError, "读不到"):
             self.table.read_rows([plan])
 
-    def test_the_shipped_config_names_the_real_columns_and_stays_switched_off(self):
+    def test_the_shipped_config_names_the_real_columns_and_matches_current_switches(self):
         config = table_module.approval_config()
         self.assertEqual(config.workflow_id, "G-FLOW-1039BC3A7DD3212C7D5D000Z")
         self.assertEqual(
             {key: (field["id"], field["type"]) for key, field in config.fields.items()},
             {"recordNo": ("lC9pI5f", "autoNumber"), "approvalStatus": ("djVrd93", "text"),
              "approvalUrl": ("NQQwPJx", "url"), "attachments": ("dhF1JtD", "attachment")})
-        self.assertEqual(table_module.switches(), {"enabled": False, "systemLaunch": False})
+        self.assertEqual(table_module.switches(), {"enabled": True, "systemLaunch": False})
+        self.assertEqual(table_module.switches({}), {"enabled": False, "systemLaunch": False})
 
     def test_a_number_written_any_other_way_stops(self):
         plan = self.synced()
