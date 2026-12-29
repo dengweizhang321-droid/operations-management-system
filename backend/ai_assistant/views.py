@@ -258,6 +258,7 @@ def _dispatch(request, path=""):
             r"conversations": {"GET", "PATCH", "DELETE"},
             r"mentions": {"GET"},
             r"evidence/[A-Za-z0-9_-]{1,160}": {"GET"},
+            r"chat-feedback": {"GET", "POST"},
             r"chat|memories|sandbox|agent-jobs|workflow-runs|space/jobs": {
                 "GET",
                 "POST",
@@ -326,7 +327,7 @@ def _dispatch(request, path=""):
         if report_detail_shape and path != endpoint:
             raise AiError("AI 接口不存在", "not_found", 404)
         report_detail_read = report_detail_shape and path == endpoint
-        if root in {"mentions", "evidence"} and path != endpoint:
+        if root in {"mentions", "evidence", "chat-feedback"} and path != endpoint:
             raise AiError("AI 接口不存在", "not_found", 404)
         human_cap_path = root == "market-v2-cap-approvals"
         if human_cap_path and path != endpoint:
@@ -914,6 +915,9 @@ def read(parts, params, principal):
     if root == "evidence" and len(parts) == 2:
         from . import evidence
         return evidence.get_message_evidence(principal, parts[1], params)
+    if root == "chat-feedback":
+        from . import sentence_feedback
+        return sentence_feedback.list_feedback(params, principal)
     if root == "chat":
         return chat.messages(params, principal)
     if root == "memories":
@@ -1089,6 +1093,8 @@ def mutate(parts, params, payload, principal, request_id, method):
             return chat.fork(payload, principal), 200
         if method == "PATCH" and payload.get("action") == "compress":
             return chat.compress_context(payload, principal), 200
+        if method == "PATCH" and payload.get("action") == "switch_version":
+            return chat.switch_version(payload, principal), 200
         if method == "DELETE":
             fields(params, {"id"}, {"id"})
             return chat.delete(params["id"], principal), 200
@@ -1100,6 +1106,10 @@ def mutate(parts, params, payload, principal, request_id, method):
             payload, principal, request_id, parts[1] if len(parts) > 1 else None
         )
         return result, 201 if result.get("created") else 200
+    if root == "chat-feedback":
+        from . import sentence_feedback
+        fields(params, set())
+        return sentence_feedback.handle_post(payload, principal, request_id), 200
     if root == "chat" and parts[1:] == ["cancel"]:
         fields(params, set())
         return chat.cancel(payload, principal), 200
@@ -1405,6 +1415,7 @@ _dataset_slots = BoundedSemaphore(2)
 
 _LIGHTWEIGHT_WRITE_ROOTS = frozenset({
     "conversations",
+    "chat-feedback",
     "memories",
     "codex-guidance",
     "prompt-settings",

@@ -1,7 +1,11 @@
 """Run inside the pinned Pi image with python3 -I -B test_office.py."""
+import contextlib
 import io
+import json
 from pathlib import Path
 import sys
+import tempfile
+import types
 import unittest
 from xml.etree import ElementTree as ET
 from zipfile import ZipFile
@@ -99,6 +103,195 @@ class OfficeReports(unittest.TestCase):
         for target in anchors:
             self.assertRegex(target, r'^_Toc[0-9]+$')
         self.assertEqual(len(list(xml.iter(w + 'cantSplit'))), 3)
+
+    def test_revise_compatible_prior_generator_xlsx_with_row_formulas_and_docx(self):
+        baseline_hash = '86030ed2515c466dddcb4f969cd6d309277c7c68c8c12f20add2b2ab47db8e88'
+        for fmt in ('xlsx', 'docx'):
+            with self.subTest(fmt=fmt), tempfile.TemporaryDirectory() as tmp:
+                tmp_dir = Path(tmp)
+                d = sample()
+                if fmt == 'xlsx':
+                    d['rowFormulas'] = rules()
+                orig_path = tmp_dir / f'orig.{fmt}'
+                raw, _ = rebuild.generate(d, fmt, legacy=False)
+                orig_path.write_bytes(raw)
+                recipe_path = tmp_dir / f'orig.{fmt}.recipe.json'
+                manifest = {
+                    'schema': 'codex-report-v1',
+                    'format': fmt,
+                    'version': 1,
+                    'generatorSha256': baseline_hash,
+                    'sha256': rebuild.digest(raw),
+                    'data': d,
+                    'dataSha256': rebuild.digest(rebuild.encoded(d)),
+                    'formulas': rebuild.metrics(d, fmt),
+                    'changes': {},
+                    'visualReview': 'required',
+                }
+                recipe_path.write_bytes(rebuild.encoded(manifest))
+                changes_path = tmp_dir / 'changes.json'
+                changes_path.write_text(json.dumps({'title': '修订后标题'}, ensure_ascii=False), encoding='utf-8')
+                out_path = tmp_dir / f'revised.{fmt}'
+                args = types.SimpleNamespace(
+                    command='revise',
+                    original=orig_path,
+                    recipe=recipe_path,
+                    changes=changes_path,
+                    output=out_path,
+                )
+                rebuild.build(args)
+                self.assertTrue(out_path.is_file())
+                new_manifest = json.loads((tmp_dir / f'revised.{fmt}.recipe.json').read_text(encoding='utf-8'))
+                self.assertEqual(new_manifest['version'], 2)
+                self.assertNotIn('templateUpgrade', new_manifest['changes'])
+
+    def test_create_minimal_xlsx_without_sum_columns_or_notes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            minimal = {
+                'title': '最小报表', 'summary': '仅含必填项', 'scope': '元',
+                'asOf': '2026-12-28', 'source': '示例',
+                'columns': ['店铺', '净销售额（元）'], 'rows': [['甲店', 100]],
+            }
+            recipe = tmp_dir / 'min.json'
+            recipe.write_text(json.dumps(minimal, ensure_ascii=False), encoding='utf-8')
+            out_path = tmp_dir / 'min.xlsx'
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rebuild.build(types.SimpleNamespace(command='create', recipe=recipe, output=out_path))
+            self.assertTrue(out_path.is_file())
+            summary = json.loads(buf.getvalue())
+            self.assertEqual(summary['format'], 'xlsx')
+
+
+class OfficeDeliverableSelfChecks(unittest.TestCase):
+    """Dependency-free checks for deliverable header, sum-column, HTML visual audit and generator lineage."""
+
+    def test_create_minimal_json_omitting_sum_columns_and_notes_html_and_csv(self):
+        for fmt in ('html', 'csv'):
+            with self.subTest(fmt=fmt), tempfile.TemporaryDirectory() as tmp:
+                tmp_dir = Path(tmp)
+                minimal = {
+                    'title': '最小报表', 'summary': '不含可选字段', 'scope': '元',
+                    'asOf': '2026-12-28', 'source': '示例',
+                    'columns': ['店铺', '净销售额（元）'], 'rows': [['甲店', 100], ['乙店', 200]],
+                }
+                recipe = tmp_dir / 'min.json'
+                recipe.write_text(json.dumps(minimal, ensure_ascii=False), encoding='utf-8')
+                out_path = tmp_dir / f'min.{fmt}'
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rebuild.build(types.SimpleNamespace(command='create', recipe=recipe, output=out_path))
+                self.assertTrue(out_path.is_file())
+                summary = json.loads(buf.getvalue())
+                if fmt == 'html':
+                    self.assertEqual(summary['visualReview'], 'passed')
+
+    def test_prior_generators_retains_baseline_hash_as_compatible_not_legacy(self):
+        baseline_hash = '86030ed2515c466dddcb4f969cd6d309277c7c68c8c12f20add2b2ab47db8e88'
+        self.assertIn(baseline_hash, rebuild.PRIOR_GENERATORS)
+        self.assertIn(baseline_hash, rebuild.COMPATIBLE_PRIOR_GENERATORS)
+        self.assertNotIn(baseline_hash, rebuild.LEGACY_PRIOR_GENERATORS)
+        # Simulate real origin/main HTML recipe whose snapshot['data'] includes '_htmlVisualReview'
+        # and participates in dataSha256; verify v1 -> v2 -> v3 revise all succeed with visualReview='passed'.
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            d = sample()
+            raw, _ = rebuild.generate(d, 'html')
+            self.assertIn('_htmlVisualReview', d)
+            orig_path = tmp_dir / 'orig.html'
+            orig_path.write_bytes(raw)
+            recipe_path = tmp_dir / 'orig.html.recipe.json'
+            manifest = {
+                'schema': 'codex-report-v1',
+                'format': 'html',
+                'version': 1,
+                'generatorSha256': baseline_hash,
+                'sha256': rebuild.digest(raw),
+                'data': d,
+                'dataSha256': rebuild.digest(rebuild.encoded(d)),
+                'formulas': rebuild.metrics(d, 'html'),
+                'changes': {},
+                'visualReview': 'required',
+            }
+            recipe_path.write_bytes(rebuild.encoded(manifest))
+            changes_v2 = tmp_dir / 'changes_v2.json'
+            changes_v2.write_text(json.dumps({'title': '修订后网页标题V2'}, ensure_ascii=False), encoding='utf-8')
+            out_v2 = tmp_dir / 'revised_v2.html'
+            buf_v2 = io.StringIO()
+            with contextlib.redirect_stdout(buf_v2):
+                rebuild.build(types.SimpleNamespace(
+                    command='revise',
+                    original=orig_path,
+                    recipe=recipe_path,
+                    changes=changes_v2,
+                    output=out_v2,
+                ))
+            self.assertIn('修订后网页标题V2', out_v2.read_text(encoding='utf-8'))
+            self.assertEqual(json.loads(buf_v2.getvalue())['visualReview'], 'passed')
+            v2_recipe = tmp_dir / 'revised_v2.html.recipe.json'
+            self.assertNotIn('_htmlVisualReview', json.loads(v2_recipe.read_text(encoding='utf-8'))['data'])
+
+            # Revise v2 -> v3 as well
+            changes_v3 = tmp_dir / 'changes_v3.json'
+            changes_v3.write_text(json.dumps({'title': '修订后网页标题V3'}, ensure_ascii=False), encoding='utf-8')
+            out_v3 = tmp_dir / 'revised_v3.html'
+            buf_v3 = io.StringIO()
+            with contextlib.redirect_stdout(buf_v3):
+                rebuild.build(types.SimpleNamespace(
+                    command='revise',
+                    original=out_v2,
+                    recipe=v2_recipe,
+                    changes=changes_v3,
+                    output=out_v3,
+                ))
+            self.assertIn('修订后网页标题V3', out_v3.read_text(encoding='utf-8'))
+            self.assertEqual(json.loads(buf_v3.getvalue())['visualReview'], 'passed')
+
+    def test_reject_raw_internal_column_headers_and_allow_valid_headers(self):
+        for bad_col in ('netSalesCents', 'grossMarginRate', 'conv_rate', 'gmv_cents', 'skuCount'):
+            d = sample()
+            d['columns'] = ['组', bad_col, '调整', '净额']
+            with self.subTest(bad_col=bad_col), self.assertRaisesRegex(ValueError, 'raw_internal_column_header'):
+                office.validate(d, 'xlsx')
+        # Valid Chinese and standard uppercase acronyms (SKU, ROI) must pass.
+        ok = sample()
+        ok['columns'] = ['SKU', '净销售额（元）', 'ROI', '净额']
+        ok['sumColumns'] = [1, 3]
+        office.validate(ok, 'xlsx')
+
+    def test_reject_non_additive_sum_columns(self):
+        for bad_header in ('退货率（%）', 'ROI', 'ROAS', '客单价（元）', '均价', '周转天数', '类目排名'):
+            d = sample()
+            d['columns'] = ['组', bad_header, '调整', '净额']
+            d['sumColumns'] = [1, 3]
+            with self.subTest(bad_header=bad_header), self.assertRaisesRegex(ValueError, 'non_additive_sum_column'):
+                office.validate(d, 'xlsx')
+
+    def test_html_visual_audit_blocks_broken_svg_placeholders_and_raw_analysis_fence(self):
+        good = sample()
+        office.validate(good, 'html')
+        out = io.BytesIO()
+        office.html(good, out)
+        self.assertTrue(good['_htmlVisualReview']['passed'])
+
+        bad_fence = sample()
+        bad_fence['summary'] = '摘要含未转换围栏 ```analysis {"metrics":[]}```'
+        office.validate(bad_fence, 'html')
+        with self.assertRaisesRegex(ValueError, 'html_visual_check_failed'):
+            office.html(bad_fence, io.BytesIO())
+
+        audit_empty_svg = office._audit_html_static('<html><body><svg viewBox="0 0 10 10"></svg></body></html>')
+        self.assertFalse(audit_empty_svg['passed'])
+        self.assertIn('empty_svg_chart', audit_empty_svg['issues'])
+
+        audit_nan = office._audit_html_static('<html><body><svg><rect x="NaN" y="0" width="10" height="10"/></svg></body></html>')
+        self.assertFalse(audit_nan['passed'])
+        self.assertIn('svg_invalid_coords', audit_nan['issues'])
+
+        audit_obj = office._audit_html_static('<html><body><p>[object Object]</p></body></html>')
+        self.assertFalse(audit_obj['passed'])
+        self.assertIn('raw_placeholder_leak', audit_obj['issues'])
 
 
 if __name__ == '__main__':

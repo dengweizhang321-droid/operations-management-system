@@ -39,13 +39,20 @@ import zipfile
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import office
 
-# Retain the preceding generation only when a full deterministic rebuild
+# Retain preceding generations only when a full deterministic rebuild
 # below also reproduces the supplied original byte for byte.
-PRIOR_GENERATORS = (
+# LEGACY_PRIOR_GENERATORS predated the live-formula/WPS-bookmark template
+# upgrade and must regenerate with legacy=True; COMPATIBLE_PRIOR_GENERATORS
+# already use the current template layout and regenerate with legacy=False.
+LEGACY_PRIOR_GENERATORS = (
     'fe662d1d503b840db299452d314e4636b3140a9a199bdc6836180db54942b384',
     'c8950278d48b8ccfc6cb9cd42193d252b16ed46f031e4b63523e3e00c26f4bfd',
     '2ca0e4c88d246fb7edc0c928dd44d410340226aecb939bb6adae723376e1037b',
 )
+COMPATIBLE_PRIOR_GENERATORS = (
+    '86030ed2515c466dddcb4f969cd6d309277c7c68c8c12f20add2b2ab47db8e88',
+)
+PRIOR_GENERATORS = (*LEGACY_PRIOR_GENERATORS, *COMPATIBLE_PRIOR_GENERATORS)
 TYPES = ('docx', 'xlsx', 'pptx', 'html', 'csv')
 DESCRIPTORS = {'title', 'summary', 'scope', 'source', 'asOf', 'notes'}
 PATCH_KEYS = DESCRIPTORS | {'summaryTable', 'cells', 'chartKind', 'sectionEdits', 'rowFormulas'}
@@ -257,21 +264,26 @@ def build(args):
         require(snapshot['dataSha256'] == digest(encoded(old)), 'snapshot_changed')
         require(type(snapshot['version']) is int and 1 <= snapshot['version'] <= 1000000, 'invalid_version')
         version = snapshot['version'] + 1
+        # Strip runtime-only underscore keys (e.g. _htmlVisualReview persisted by
+        # origin/main HTML recipes) AFTER authenticating dataSha256, then validate
+        # and reproduce the original bytes against a clean copy.
+        clean_old = {k: v for k, v in old.items() if not str(k).startswith('_')}
         # Do not parse a supplied Office file. Regenerate the old version
         # from passive data and compare *all bytes* before applying edits.
-        legacy = snapshot['generatorSha256'] in PRIOR_GENERATORS
-        baseline, before = generate(old, fmt, legacy=legacy)
+        legacy = snapshot['generatorSha256'] in LEGACY_PRIOR_GENERATORS
+        baseline_data = deepcopy(clean_old)
+        baseline, before = generate(baseline_data, fmt, legacy=legacy)
         require(digest(baseline) == original, 'original_not_reproducible')
-        require(snapshot.get('formulas') == metrics(old, fmt), 'snapshot_formulas_changed')
+        require(snapshot.get('formulas') == metrics(baseline_data, fmt), 'snapshot_formulas_changed')
         # First authenticate the old bytes. Compare edits separately against
         # the current rendition, disclosing template changes in the new recipe.
         migrated = []
         if legacy and fmt in ('xlsx', 'docx'):
-            _, current = generate(old, fmt)
+            _, current = generate(deepcopy(clean_old), fmt)
             migrated = sorted(k for k in set(current) | set(before) if before.get(k) != current.get(k))
             before = current
         patch = decode(read(args.changes, 1024 * 1024))
-        d, differences = edit(old, patch, fmt)
+        d, differences = edit(clean_old, patch, fmt)
         raw, after = generate(d, fmt)
         changes = {'parentSha256': original, 'fields': sorted(patch), 'cells': differences,
                    'parts': check_parts(fmt, before, after, patch)}
@@ -279,9 +291,10 @@ def build(args):
             changes['templateUpgrade'] = migrated
         if 'sectionEdits' in patch:
             changes['paragraphs'] = [[item['section'], item['paragraph']] for item in patch['sectionEdits']]
+    clean_d = {k: v for k, v in d.items() if not k.startswith('_')}
     manifest = {'schema': 'codex-report-v1', 'format': fmt, 'version': version,
-                'generatorSha256': generator(), 'sha256': digest(raw), 'data': d,
-                'dataSha256': digest(encoded(d)), 'formulas': metrics(d, fmt), 'changes': changes,
+                'generatorSha256': generator(), 'sha256': digest(raw), 'data': clean_d,
+                'dataSha256': digest(encoded(clean_d)), 'formulas': metrics(clean_d, fmt), 'changes': changes,
                 'visualReview': 'required'}
     payload = encoded(manifest)
     require(len(payload) <= 10 * 1024 * 1024 and len(raw) <= office.MAX_INPUT, 'output_limit')

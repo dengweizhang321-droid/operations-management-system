@@ -352,35 +352,62 @@ def _strip_unused_mcp_resource_tools(tools):
     ]
 
 
-def _strip_network_tools(tools):
-    """G3 (coordinator review, 2026-12-09): a collaborator subagent thread
-    gets exactly the same cooperative-client restriction _strip_spawn_agent
-    already gives multi_agent_v1 -- the mcp__teruisi namespace's own declared
-    inner tool list loses web_search/web_fetch/image_generate and the browser_*
-    tools before it ever reaches the real provider, so a subagent's own model never sees them
-    declared and (trusting the client not to call an undeclared tool, the
-    same trust _strip_spawn_agent already relies on) never asks the
-    forwarder for one. This is necessarily cooperative, not cryptographic:
-    the codex_mcp gateway kind's own wire shape ({kind, requestId,
-    capability, admission, mcp: {method, params}}, backend/pi_runner/
-    codex.py's bridge_request) carries no per-thread marker at all, so a
-    tools/call for one of these three names cannot be tied to a specific
-    thread at the point mcp() actually executes it -- there is no signal to
-    reject against there. Keeping Pi's own child-agent tree and Codex's own
-    collaborator threads consistent (neither ever gets these tools) is the
-    point; this is the enforceable half of that for Codex. Documented as a
-    cooperative (not enforced) limitation in
-    docs/规范/安全与AI工具.md's 中央 AI 工具注册表 section.
+_SUBAGENT_STRIPPED_EXTRA_TOOLS = frozenset({
+    "get_pi_business_action",
+    "get_pi_business_options",
+    "generate_business_file",
+    "save_personal_memory",
+    "delete_personal_memory",
+    "archive_personal_memory",
+    "query_dingtalk_workspace",
+})
+
+
+def _strip_network_tools(tools, *, catalog_entries=None):
+    """G3 + B3-2: a collaborator/review subagent thread loses every external
+    network tool, browser tool, full-auto/business write tool, draft prepare_*
+    tool, execute_* tool, file-generation/memory-write tool, pi_native tree
+    tool, and any central catalog entry whose risk != "read_only" before the
+    tool catalog ever reaches the provider. Subagent context therefore only
+    ever sees read-only query tools within the caller's own principal.scope.
     """
+    non_readonly_names = set()
+    if isinstance(catalog_entries, list):
+        for entry in catalog_entries:
+            if isinstance(entry, dict) and entry.get("name") and entry.get("risk") != "read_only":
+                non_readonly_names.add(entry["name"])
+    from . import pi_browser, pi_business, pi_full_auto, pi_native, pi_network
+    hidden = (
+        set(pi_network.TOOLS)
+        | set(pi_browser.TOOLS)
+        | set(pi_full_auto.TOOLS)
+        | set(pi_business.TOOLS)
+        | set(pi_native.TOOLS)
+        | set(_SUBAGENT_STRIPPED_EXTRA_TOOLS)
+        | non_readonly_names
+    )
+
+    def _is_forbidden_for_subagent(entry):
+        if not isinstance(entry, dict):
+            return False
+        name = entry.get("name")
+        if not isinstance(name, str):
+            return False
+        if name in hidden:
+            return True
+        if name.startswith(("prepare_", "execute_", "create_")):
+            return True
+        return False
+
     result = []
     for item in tools:
         if isinstance(item, dict) and item.get("type") == "namespace" and item.get("name") == CODEX_MCP_NAMESPACE:
             inner = item.get("tools")
             if isinstance(inner, list):
-                from . import pi_browser, pi_full_auto, pi_network
-                hidden = set(pi_network.TOOLS) | set(pi_browser.TOOLS) | set(pi_full_auto.TOOLS)
-                item = {**item, "tools": [entry for entry in inner
-                    if not (isinstance(entry, dict) and entry.get("name") in hidden)]}
+                filtered_inner = [entry for entry in inner if not _is_forbidden_for_subagent(entry)]
+                if not filtered_inner:
+                    continue
+                item = {**item, "tools": filtered_inner}
         result.append(item)
     return result
 
@@ -588,7 +615,10 @@ def model_relay(payload, op, principal):
     if "tools" in relayed:
         relayed["tools"] = _strip_unused_mcp_resource_tools(relayed["tools"])
     if is_subagent:
-        relayed["tools"] = _strip_network_tools(_strip_spawn_agent(relayed.get("tools", [])))
+        relayed["tools"] = _strip_network_tools(
+            _strip_spawn_agent(relayed.get("tools", [])),
+            catalog_entries=catalog_entries,
+        )
     if "service_tier" not in relayed or relayed["service_tier"] is None:
         relayed.pop("service_tier", None)
     else:

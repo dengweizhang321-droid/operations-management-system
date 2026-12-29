@@ -368,3 +368,7 @@ CALIBER_CASES_V1: tuple[dict[str, Any], ...] = (
 def cases_sha256() -> str:
     payload = json.dumps(CALIBER_CASES_V1, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+# Side-export Batch 3 multi-turn scenarios without modifying CALIBER_CASES_V1 or cases_sha256().
+from .multi_turn_cases import MULTI_TURN_SCENARIOS_V1, multi_turn_cases_sha256  # noqa: E402,F401

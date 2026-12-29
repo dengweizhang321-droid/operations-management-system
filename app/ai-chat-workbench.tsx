@@ -33,11 +33,20 @@ const MarkdownContent = lazy(() => import("./ai-markdown"));
 const ArtifactCanvas = lazy(() => import("./ai-artifact-canvas"));
 
 import type {
+  AiCanvasEditSpec,
   AiClarification,
   AiDataFreshnessPreflight,
   AiExecutionInfo,
   AiMessageEvidenceResponse,
+  AiMessageVersionGroup,
   AiProjectScopeSummary,
+  AiReportVerificationSummary,
+  AiRewriteMode,
+  AiRewriteSpec,
+  AiSelectionQuote,
+  AiSentenceEffectScope,
+  AiSentenceErrorReason,
+  AiSentenceFeedbackItem,
   AiStagedAttachmentSummary,
   AiToolStepInfo,
 } from "@/lib/ai/model-generation";
@@ -51,7 +60,105 @@ import {
   type AiStructuredHandoffPayload,
 } from "@/lib/ai/handoff-builder";
 
-type Message = { execution?: AiExecutionInfo; id: string; conversationId: string; role: "user" | "assistant"; content: string; messageKind: string; createdAt: string; contentTruncated: boolean };
+export const REWRITE_MODE_OPTIONS: ReadonlyArray<{ mode: AiRewriteMode; label: string; hint: string }> = [
+  { mode: "concise", label: "精简", hint: "压缩冗余表述，保留核心结论与数字" },
+  { mode: "expand", label: "展开", hint: "补充逻辑解释与执行细节（复用原数据）" },
+  { mode: "to_table", label: "转表格", hint: "将要点整理为干净可读的中文表格" },
+  { mode: "for_store_manager", label: "改给店长看", hint: "聚焦门店动作并强制剥离成本敏感字段" },
+];
+
+export const SENTENCE_ERROR_REASON_OPTIONS: ReadonlyArray<{ code: AiSentenceErrorReason; label: string }> = [
+  { code: "off_topic", label: "答非所问" },
+  { code: "wrong_number", label: "数字错" },
+  { code: "too_long", label: "太长" },
+  { code: "forgot_override", label: "忘改口" },
+  { code: "attachment_incomplete", label: "附件未读全" },
+  { code: "too_slow", label: "太慢" },
+];
+
+export const SENTENCE_EFFECT_SCOPE_OPTIONS: ReadonlyArray<{ code: AiSentenceEffectScope; label: string }> = [
+  { code: "this_turn", label: "仅本次" },
+  { code: "this_project", label: "本项目" },
+  { code: "personal_preference", label: "个人偏好" },
+];
+
+export function extractSelectionQuoteFromText(
+  rawText: string,
+  sourceMessageId: string,
+  opts?: { kind?: "paragraph" | "table_row"; rowHeaders?: string[]; rowCells?: string[] },
+): AiSelectionQuote | null {
+  const cleaned = (rawText || "").replace(/\s+/g, " ").trim();
+  if (!sourceMessageId || cleaned.length < 4) return null;
+  const text = cleaned.slice(0, 600);
+  return {
+    sourceMessageId,
+    kind: opts?.kind ?? "paragraph",
+    text,
+    ...(opts?.rowHeaders?.length ? { rowHeaders: opts.rowHeaders.slice(0, 12) } : {}),
+    ...(opts?.rowCells?.length ? { rowCells: opts.rowCells.slice(0, 12) } : {}),
+  };
+}
+
+export function resolveReportVerificationBadge(
+  rv: AiReportVerificationSummary | null | undefined,
+): { visible: boolean; warn: boolean; subagentRan: boolean; label: string; title: string } | null {
+  if (!rv || !(rv.checked || typeof rv.deterministicPassed === "boolean" || rv.subagentReviewed || rv.subagentTriggered)) {
+    return null;
+  }
+  const subagentRan = Boolean(rv.subagentTriggered || rv.subagentReviewed);
+  const resolvedByRevision = Boolean(
+    rv.postRevisionPassed === true
+    || (rv.subagentRevised === true && rv.postRevisionPassed !== false && rv.subagentVerdict !== "blocked")
+    || rv.subagentVerdict === "revised",
+  );
+  const hasUnresolvedIssues =
+    rv.postRevisionPassed === false
+    || (rv.deterministicPassed === false && !resolvedByRevision);
+  return {
+    visible: true,
+    warn: hasUnresolvedIssues,
+    subagentRan,
+    label: hasUnresolvedIssues
+      ? "⚠ 检出核数差异待复核"
+      : (subagentRan ? "✓ 已过确定性核数 + 只读独立复核" : "✓ 已过确定性核数"),
+    title: rv.summary || (hasUnresolvedIssues ? "程序核数发现差异，请结合证据锚点复核" : "已完成确定性核数校验"),
+  };
+}
+
+export function resolveVersionGroupZeroIndex(vg: AiMessageVersionGroup): number {
+  if (!vg.versions?.length) return 0;
+  const activeIdx = vg.versions.findIndex((v) => v.isActive);
+  if (activeIdx >= 0) return activeIdx;
+  const raw = typeof vg.currentIndex === "number" && Number.isFinite(vg.currentIndex) ? vg.currentIndex : 1;
+  // Backend returns 1-based currentIndex (1..totalVersions). Convert safely to 0-based index.
+  return Math.max(0, Math.min(vg.versions.length - 1, raw - 1));
+}
+
+export function isScopeOptionDisabled(
+  scope: AiSentenceEffectScope,
+  opts: { ephemeralMode: boolean; hasBoundProject: boolean },
+): { disabled: boolean; reason?: string } {
+  if (scope === "this_turn") return { disabled: false };
+  if (opts.ephemeralMode) {
+    return { disabled: true, reason: "临时对话不落跨会话偏好或项目规则" };
+  }
+  if (scope === "this_project" && !opts.hasBoundProject) {
+    return { disabled: true, reason: "当前对话未绑定专题项目" };
+  }
+  return { disabled: false };
+}
+
+type Message = {
+  execution?: AiExecutionInfo;
+  versionGroup?: AiMessageVersionGroup;
+  id: string;
+  conversationId: string;
+  role: "user" | "assistant";
+  content: string;
+  messageKind: string;
+  createdAt: string;
+  contentTruncated: boolean;
+};
 type Conversation = { id: string; title: string; updatedAt: string; archivedAt?: string | null; ephemeral?: boolean; ephemeralExpiresAt?: string | null; projectId?: string | null };
 type ChatModel = { id: string; name: string; modelType: string; isDefault: boolean; supportedThinkingLevels?: string[] };
 type ChatSkill = { id: string; name: string; description?: string };
@@ -95,6 +202,21 @@ export type AiWorkbenchProps = {
   activeProjectScope?: AiProjectScopeSummary | null;
   onClearProjectScope?: () => void;
   stagedAttachments?: AiStagedAttachmentSummary[];
+  selectionQuote?: AiSelectionQuote | null;
+  onSelectionQuote?: (quote: AiSelectionQuote | null) => void;
+  onRewriteMessage?: (spec: AiRewriteSpec) => void;
+  onRegenerateMessage?: (messageId: string) => void;
+  onSwitchVersion?: (messageId: string) => void;
+  onRequestCanvasPartialEdit?: (spec: AiCanvasEditSpec) => Promise<string | null | void> | string | null | void;
+  sentenceFeedbacks?: AiSentenceFeedbackItem[];
+  onSubmitSentenceFeedback?: (payload: {
+    messageId: string;
+    selectedSentence: string;
+    errorReason: AiSentenceErrorReason;
+    effectScope: AiSentenceEffectScope;
+    correctionNote?: string;
+  }) => Promise<{ ok: boolean; error?: string }>;
+  onWithdrawSentenceFeedback?: (feedbackId: string, messageId?: string) => Promise<{ ok: boolean; error?: string }>;
   onExpand: (id: string) => void; onMore: () => void; onOlder: () => void; onRefresh: () => void; onRemoveContext: () => void;
   renderArtifacts: (messageId: string, onOpenCanvas?: (payload: CanvasPayload) => void) => ReactNode;
 };
@@ -969,6 +1091,18 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
   const [chipPromptDraft, setChipPromptDraft] = useState("");
   const [dismissedClarifyIds, setDismissedClarifyIds] = useState<Record<string, boolean>>({});
   const [submittedClarifyIds, setSubmittedClarifyIds] = useState<Record<string, boolean>>({});
+  const [floatingSelection, setFloatingSelection] = useState<AiSelectionQuote | null>(null);
+  const [rewriteMenuMsgId, setRewriteMenuMsgId] = useState("");
+  const [feedbackModal, setFeedbackModal] = useState<{
+    messageId: string;
+    selectedSentence: string;
+    errorReason: AiSentenceErrorReason;
+    effectScope: AiSentenceEffectScope;
+    correctionNote: string;
+    submitting?: boolean;
+    error?: string;
+  } | null>(null);
+  const [withdrawingFbId, setWithdrawingFbId] = useState("");
   const findInputRef = useRef<HTMLInputElement>(null);
   const workbenchRef = useRef<HTMLElement>(null);
   const dragDepthRef = useRef(0);
@@ -1002,11 +1136,16 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
     setMentionIndex(0);
     setDismissedClarifyIds({});
     setSubmittedClarifyIds({});
+    setFloatingSelection(null);
+    setRewriteMenuMsgId("");
+    setEditingMsgId("");
+    setFeedbackModal(null);
+    props.onSelectionQuote?.(null);
     if (/^\/(技能)?\s*$/.test(props.draft)) props.onDraft("");
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [props.activeConversationId]);
   useEffect(() => {
-    if (!previewImage && !memoryDialog && !openExecId && !canvasPayload && !evidencePanel && !handoffModal && !detailsOpen && !findOpen && !chipModalOpen) return;
+    if (!previewImage && !memoryDialog && !openExecId && !canvasPayload && !evidencePanel && !handoffModal && !detailsOpen && !findOpen && !chipModalOpen && !feedbackModal && !rewriteMenuMsgId && !floatingSelection) return;
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || event.defaultPrevented) return;
       if (document.querySelector("dialog[open]")) return;
@@ -1014,6 +1153,18 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
         event.preventDefault();
         event.stopPropagation();
         setPreviewImage(null);
+      } else if (feedbackModal) {
+        event.preventDefault();
+        event.stopPropagation();
+        if (!feedbackModal.submitting) setFeedbackModal(null);
+      } else if (rewriteMenuMsgId) {
+        event.preventDefault();
+        event.stopPropagation();
+        setRewriteMenuMsgId("");
+      } else if (floatingSelection) {
+        event.preventDefault();
+        event.stopPropagation();
+        setFloatingSelection(null);
       } else if (handoffModal) {
         event.preventDefault();
         event.stopPropagation();
@@ -1050,7 +1201,7 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [previewImage, memoryDialog, openExecId, canvasPayload, evidencePanel, handoffModal, detailsOpen, findOpen, chipModalOpen]);
+  }, [previewImage, memoryDialog, openExecId, canvasPayload, evidencePanel, handoffModal, detailsOpen, findOpen, chipModalOpen, feedbackModal, rewriteMenuMsgId, floatingSelection]);
   useEffect(() => {
     const onFindShortcut = (event: KeyboardEvent) => {
       if (!(event.metaKey || event.ctrlKey) || event.key.toLowerCase() !== "f") return;
@@ -1075,14 +1226,25 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
     element.style.height = `${Math.min(element.scrollHeight, props.compact ? 96 : 168)}px`;
   }, [props.draft, props.compact]);
   useEffect(() => {
-    if (!openExecId) return;
+    if (!openExecId && !rewriteMenuMsgId && !floatingSelection) return;
     const onPointerDown = (event: PointerEvent) => {
       const target = event.target instanceof Element ? event.target : null;
-      if (!target?.closest(".ai-exec-pop, [data-exec-toggle]")) setOpenExecId("");
+      if (openExecId && !target?.closest(".ai-exec-pop, [data-exec-toggle]")) setOpenExecId("");
+      if (rewriteMenuMsgId && !target?.closest(".ai-rewrite-menu-wrap")) setRewriteMenuMsgId("");
+      if (floatingSelection && !target?.closest(".ai-selection-action-bar")) setFloatingSelection(null);
+    };
+    const onSelectionChange = () => {
+      if (!floatingSelection || typeof window === "undefined") return;
+      const sel = window.getSelection?.();
+      if (!sel || sel.isCollapsed) setFloatingSelection(null);
     };
     document.addEventListener("pointerdown", onPointerDown);
-    return () => { document.removeEventListener("pointerdown", onPointerDown); };
-  }, [openExecId]);
+    document.addEventListener("selectionchange", onSelectionChange);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown);
+      document.removeEventListener("selectionchange", onSelectionChange);
+    };
+  }, [openExecId, rewriteMenuMsgId, floatingSelection]);
 
   const activeSend = props.sending || Boolean(props.stopping);
   const visible = props.messages.filter(m => m.conversationId === props.activeConversationId);
@@ -1405,8 +1567,23 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
   const stagedAttachments = props.stagedAttachments ?? [];
   const hasProjectScope = Boolean(props.activeProjectScope && !props.ephemeralMode);
   const hasEphemeralBar = Boolean(props.ephemeralMode);
-  const contextStrip = (hasEphemeralBar || hasProjectScope || stagedAttachments.length > 0 || pendingStoppedAskText || queuedFollowUpText || props.context || hasExtra || hasCustomPreset || images.length > 0 || documents.length > 0) ? (
+  const hasSelectionQuote = Boolean(props.selectionQuote);
+  const contextStrip = (hasSelectionQuote || hasEphemeralBar || hasProjectScope || stagedAttachments.length > 0 || pendingStoppedAskText || queuedFollowUpText || props.context || hasExtra || hasCustomPreset || images.length > 0 || documents.length > 0) ? (
     <div className="ai-composer-tray">
+      {props.selectionQuote && (
+        <div className="ai-selection-quote-pill" role="status" aria-label="已引用定向追问内容">
+          <span className="ai-selection-quote-badge">{props.selectionQuote.kind === "table_row" ? "引用表格行" : "定向追问"}</span>
+          <span className="ai-selection-quote-text" title={props.selectionQuote.text}>{props.selectionQuote.text}</span>
+          <button
+            type="button"
+            className="ai-workbench-icon"
+            aria-label="移除定向引用"
+            onClick={() => props.onSelectionQuote?.(null)}
+          >
+            <Symbol name="close" />
+          </button>
+        </div>
+      )}
       {hasEphemeralBar && (
         <div className="ai-ephemeral-banner" role="status" aria-live="polite">
           <span className="ai-ephemeral-banner-text">
@@ -1702,6 +1879,114 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
     </div>
   ) : undefined;
 
+  const handleAssistantTextSelection = useCallback((messageId: string, eventTarget: EventTarget | null) => {
+    if (typeof window === "undefined" || typeof document === "undefined") return;
+    if (eventTarget instanceof Element && eventTarget.closest(".ai-selection-action-bar")) return;
+    const sel = window.getSelection?.();
+    if (!sel || sel.isCollapsed || !sel.anchorNode || !sel.focusNode) {
+      setFloatingSelection((cur) => (cur?.sourceMessageId === messageId ? null : cur));
+      return;
+    }
+    const anchorEl = sel.anchorNode instanceof Element ? sel.anchorNode : sel.anchorNode.parentElement;
+    const focusEl = sel.focusNode instanceof Element ? sel.focusNode : sel.focusNode.parentElement;
+    if (anchorEl?.closest("input, textarea") || focusEl?.closest("input, textarea")) {
+      setFloatingSelection(null);
+      return;
+    }
+    const container = (eventTarget instanceof Element ? eventTarget.closest(".ai-assistant-selectable-body") : null);
+    if (!container || !container.contains(sel.anchorNode) || !container.contains(sel.focusNode)) {
+      setFloatingSelection((cur) => (cur?.sourceMessageId === messageId ? null : cur));
+      return;
+    }
+    const rawText = sel.toString();
+    const trimmed = rawText.trim();
+    if (trimmed.length >= 4) {
+      let kind: "paragraph" | "table_row" = "paragraph";
+      let rowHeaders: string[] | undefined;
+      let rowCells: string[] | undefined;
+      const anchorTr = anchorEl?.closest("tbody tr");
+      const focusTr = focusEl?.closest("tbody tr");
+      const table = anchorTr?.closest("table");
+      if (anchorTr && anchorTr === focusTr && table) {
+        kind = "table_row";
+        rowHeaders = Array.from(table.querySelectorAll("thead th")).map((th) => (th.textContent || "").trim()).filter(Boolean).slice(0, 12);
+        rowCells = Array.from(anchorTr.querySelectorAll("td")).map((td) => (td.textContent || "").trim()).slice(0, 12);
+      }
+      const quote = extractSelectionQuoteFromText(trimmed, messageId, { kind, rowHeaders, rowCells });
+      setFloatingSelection(quote);
+      return;
+    }
+    setFloatingSelection((cur) => (cur?.sourceMessageId === messageId ? null : cur));
+  }, []);
+
+  const submitFeedbackModal = async () => {
+    if (!feedbackModal || !props.onSubmitSentenceFeedback || feedbackModal.submitting) return;
+    const sentence = feedbackModal.selectedSentence.trim();
+    if (!sentence) {
+      setFeedbackModal((cur) => (cur ? { ...cur, error: "请先保留或填写需要纠偏的问题句。" } : null));
+      return;
+    }
+    const scopeState = isScopeOptionDisabled(feedbackModal.effectScope, {
+      ephemeralMode: Boolean(props.ephemeralMode),
+      hasBoundProject: Boolean(props.activeProjectScope && !props.ephemeralMode),
+    });
+    if (scopeState.disabled) {
+      setFeedbackModal((cur) => (cur ? { ...cur, error: scopeState.reason || "当前生效范围不可用。" } : null));
+      return;
+    }
+    setFeedbackModal((cur) => (cur ? { ...cur, submitting: true, error: "" } : null));
+    try {
+      const res = await props.onSubmitSentenceFeedback({
+        messageId: feedbackModal.messageId,
+        selectedSentence: sentence.slice(0, 600),
+        errorReason: feedbackModal.errorReason,
+        effectScope: feedbackModal.effectScope,
+        correctionNote: feedbackModal.correctionNote.trim() || undefined,
+      });
+      if (!res.ok) {
+        setFeedbackModal((cur) => (cur ? { ...cur, submitting: false, error: res.error || "提交纠偏失败，请检查权限或口径保护规则。" } : null));
+        return;
+      }
+      setFeedbackModal(null);
+      setFloatingSelection(null);
+    } catch (reason) {
+      setFeedbackModal((cur) => (cur ? { ...cur, submitting: false, error: reason instanceof Error ? reason.message : "提交纠偏失败" } : null));
+    }
+  };
+
+  const handleWithdrawFeedback = async (feedbackId: string, messageId?: string) => {
+    if (!props.onWithdrawSentenceFeedback || withdrawingFbId) return;
+    setWithdrawingFbId(feedbackId);
+    try {
+      await props.onWithdrawSentenceFeedback(feedbackId, messageId);
+    } finally {
+      setWithdrawingFbId("");
+    }
+  };
+
+  const allConversationFeedbacks = props.sentenceFeedbacks ?? [];
+  const feedbackByMessageId = useMemo(() => {
+    const byMsgAndId = new Map<string, Map<string, AiSentenceFeedbackItem>>();
+    for (const msg of visible) {
+      const embedded = msg.execution?.sentenceFeedbacks;
+      if (!embedded?.length) continue;
+      const bucket = byMsgAndId.get(msg.id) ?? new Map<string, AiSentenceFeedbackItem>();
+      for (const fb of embedded) bucket.set(fb.id, fb);
+      byMsgAndId.set(msg.id, bucket);
+    }
+    // Live conversation feedback list overrides embedded snapshot entries with matching IDs.
+    for (const fb of allConversationFeedbacks) {
+      const bucket = byMsgAndId.get(fb.messageId) ?? new Map<string, AiSentenceFeedbackItem>();
+      bucket.set(fb.id, fb);
+      byMsgAndId.set(fb.messageId, bucket);
+    }
+    const map = new Map<string, AiSentenceFeedbackItem[]>();
+    for (const [msgId, bucket] of byMsgAndId.entries()) {
+      map.set(msgId, Array.from(bucket.values()));
+    }
+    return map;
+  }, [allConversationFeedbacks, visible]);
+
   const feedbackText = props.error || props.notice || localNotice;
   const feedbackIsError = Boolean(props.error);
 
@@ -1795,7 +2080,7 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
           </div>
         )}
         {feedbackText && <div className={`ai-workbench-feedback ${feedbackIsError ? "is-error" : ""}`} role={feedbackIsError ? "alert" : "status"}>{feedbackText}</div>}
-        <div className="ai-workbench-scroll" ref={scroll} onScroll={() => { const element = scroll.current; if (element) pinned.current = element.scrollHeight - element.scrollTop - element.clientHeight < 80; }}>
+        <div className="ai-workbench-scroll" ref={scroll} onScroll={() => { const element = scroll.current; if (element) pinned.current = element.scrollHeight - element.scrollTop - element.clientHeight < 80; if (floatingSelection) setFloatingSelection(null); }}>
           <div className="ai-workbench-messages">
             {props.hasOlderMessages && <button type="button" className="ai-workbench-older" disabled={props.loadingOlderMessages || props.sending} onClick={() => { pinned.current = false; props.onOlder(); }}>{props.loadingOlderMessages ? "加载中…" : "加载更早消息"}</button>}
             {isBlank && (shared ? (
@@ -1872,12 +2157,127 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
                             props.onEditAndResend?.(message.id, nextText);
                           }}
                         >
-                          回退并重新发送
+                          保存并生成新版本
                         </button>
                       </div>
                     </div>
                   ) : (
-                    message.role === "assistant" ? <AiMarkdown content={message.content} analysis={message.contentTruncated ? { ...chatAnalysis, truncated: true } : chatAnalysis} onOpenTableCanvas={openCanvas} onSelectEvidence={(evidenceId) => openEvidence(message.id, evidenceId)} /> : <p>{message.content}</p>
+                    message.role === "assistant" ? (
+                      <div
+                        className="ai-assistant-selectable-body"
+                        onMouseUp={(e) => handleAssistantTextSelection(message.id, e.target)}
+                        onKeyUp={(e) => handleAssistantTextSelection(message.id, e.target)}
+                      >
+                        <AiMarkdown content={message.content} analysis={message.contentTruncated ? { ...chatAnalysis, truncated: true } : chatAnalysis} onOpenTableCanvas={openCanvas} onSelectEvidence={(evidenceId) => openEvidence(message.id, evidenceId)} />
+                        {floatingSelection && floatingSelection.sourceMessageId === message.id && (
+                          <div
+                            className="ai-selection-action-bar"
+                            role="toolbar"
+                            aria-label="选段快捷操作"
+                            onMouseDown={(e) => e.preventDefault()}
+                            onPointerDown={(e) => e.stopPropagation()}
+                            onMouseUp={(e) => e.stopPropagation()}
+                            onKeyUp={(e) => e.stopPropagation()}
+                          >
+                            <span className="ai-selection-action-preview">已选：{floatingSelection.kind === "table_row" ? "表格行 · " : ""}{floatingSelection.text.slice(0, 26)}{floatingSelection.text.length > 26 ? "…" : ""}</span>
+                            <button
+                              type="button"
+                              className="ai-selection-action-btn"
+                              onClick={() => {
+                                props.onSelectionQuote?.(floatingSelection);
+                                setFloatingSelection(null);
+                                input.current?.focus();
+                              }}
+                            >
+                              定向追问
+                            </button>
+                            {props.onRewriteMessage && props.canChat && !activeSend && !props.busy && !props.recoveryBlocked && (
+                              <button
+                                type="button"
+                                className="ai-selection-action-btn"
+                                onClick={() => {
+                                  props.onRewriteMessage?.({
+                                    sourceMessageId: message.id,
+                                    mode: "concise",
+                                    selectedText: floatingSelection.text,
+                                    replaceAsVersion: false,
+                                  });
+                                  setFloatingSelection(null);
+                                }}
+                              >
+                                精简此段
+                              </button>
+                            )}
+                            {props.onSubmitSentenceFeedback && props.canChat && (
+                              <button
+                                type="button"
+                                className="ai-selection-action-btn is-warn"
+                                onClick={() => {
+                                  setFeedbackModal({
+                                    messageId: message.id,
+                                    selectedSentence: floatingSelection.text,
+                                    errorReason: "wrong_number",
+                                    effectScope: "this_turn",
+                                    correctionNote: "",
+                                  });
+                                  setFloatingSelection(null);
+                                }}
+                              >
+                                句级纠偏
+                              </button>
+                            )}
+                            <button type="button" className="ai-workbench-icon" aria-label="关闭选段操作条" onClick={() => setFloatingSelection(null)}>×</button>
+                          </div>
+                        )}
+                      </div>
+                    ) : <p>{message.content}</p>
+                  )}
+                  {message.role === "assistant" && (() => {
+                    const rvBadge = resolveReportVerificationBadge(message.execution?.reportVerification);
+                    if (!message.execution?.rewriteMeta && !rvBadge) return null;
+                    return (
+                      <div className="ai-b3-meta-badges">
+                        {message.execution?.rewriteMeta && (
+                          <span className="ai-b3-badge is-rewrite" title="仅调整表达，零重查库、零外部写触发">
+                            轻量重写 · {REWRITE_MODE_OPTIONS.find((x) => x.mode === message.execution?.rewriteMeta?.mode)?.label ?? message.execution.rewriteMeta.mode}（0 工具调用）
+                          </span>
+                        )}
+                        {rvBadge && (
+                          <span
+                            className={`ai-b3-badge${rvBadge.warn ? " is-warn" : (rvBadge.subagentRan ? " is-verified" : " is-neutral")}`}
+                            title={rvBadge.title}
+                          >
+                            {rvBadge.label}
+                          </span>
+                        )}
+                      </div>
+                    );
+                  })()}
+                  {message.role === "assistant" && (feedbackByMessageId.get(message.id)?.length ?? 0) > 0 && (
+                    <div className="ai-msg-feedback-chips" aria-label="已记录句级纠偏">
+                      {feedbackByMessageId.get(message.id)!.map((fb) => (
+                        <div key={fb.id} className={`ai-msg-feedback-chip${fb.status === "withdrawn" ? " is-withdrawn" : ""}`}>
+                          <span className="ai-msg-feedback-tag">
+                            {SENTENCE_ERROR_REASON_OPTIONS.find((x) => x.code === fb.errorReason)?.label ?? fb.errorReason}
+                            {" · "}
+                            {SENTENCE_EFFECT_SCOPE_OPTIONS.find((x) => x.code === fb.effectScope)?.label ?? fb.effectScope}
+                          </span>
+                          <span className="ai-msg-feedback-text" title={fb.selectedSentence}>{fb.selectedSentence.slice(0, 32)}{fb.selectedSentence.length > 32 ? "…" : ""}</span>
+                          {fb.status === "withdrawn" ? (
+                            <em className="ai-msg-feedback-status">已撤回</em>
+                          ) : props.onWithdrawSentenceFeedback ? (
+                            <button
+                              type="button"
+                              className="ai-workbench-text"
+                              disabled={withdrawingFbId === fb.id}
+                              onClick={() => void handleWithdrawFeedback(fb.id, message.id)}
+                            >
+                              {withdrawingFbId === fb.id ? "撤回中…" : "撤回"}
+                            </button>
+                          ) : null}
+                        </div>
+                      ))}
+                    </div>
                   )}
                   {message.contentTruncated && <small role="status">历史消息较长。<button type="button" className="ai-workbench-text" onClick={() => props.onExpand(message.id)}>展开完整回复</button></small>}
                   {message.role === "assistant" && message.execution?.incompleteConclusion === true && (
@@ -1902,8 +2302,98 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
                   )}
                   <div className="ai-workbench-message-actions">
                     <ExecutionPopover value={message.execution} open={openExecId === message.id} below={openExecBelow} maxHeight={openExecMaxHeight} />
-                    {message.role === "user" && props.canChat && message.messageKind === "message" && props.onEditAndResend && !activeSend && !props.busy && (
+                    {message.versionGroup && message.versionGroup.totalVersions > 1 && props.onSwitchVersion && (() => {
+                      const vg = message.versionGroup;
+                      const zeroIdx = resolveVersionGroupZeroIndex(vg);
+                      const prevIdx = zeroIdx - 1;
+                      const nextIdx = zeroIdx + 1;
+                      const currentVer = vg.versions[zeroIdx];
+                      return (
+                        <span className="ai-version-switcher" aria-label="切换回答版本">
+                          <button
+                            type="button"
+                            className="ai-version-btn"
+                            aria-label="上一版本"
+                            disabled={prevIdx < 0 || props.busy || activeSend || props.recoveryBlocked}
+                            onClick={() => { if (vg.versions[prevIdx]) props.onSwitchVersion?.(vg.versions[prevIdx]!.messageId); }}
+                          >
+                            ‹
+                          </button>
+                          <span className="ai-version-label" title="后续追问将绑定当前所看版本">
+                            {zeroIdx + 1}/{vg.totalVersions}{currentVer?.versionLabel ? ` · ${currentVer.versionLabel}` : ""}
+                          </span>
+                          <button
+                            type="button"
+                            className="ai-version-btn"
+                            aria-label="下一版本"
+                            disabled={nextIdx >= vg.versions.length || props.busy || activeSend || props.recoveryBlocked}
+                            onClick={() => { if (vg.versions[nextIdx]) props.onSwitchVersion?.(vg.versions[nextIdx]!.messageId); }}
+                          >
+                            ›
+                          </button>
+                        </span>
+                      );
+                    })()}
+                    {message.role === "user" && props.canChat && message.messageKind === "message" && props.onEditAndResend && !activeSend && !props.busy && !props.recoveryBlocked && (
                       <button type="button" className="ai-workbench-text" onClick={() => { setEditingMsgId(message.id); setEditingMsgDraft(message.content); }}><span>编辑重发</span></button>
+                    )}
+                    {message.role === "assistant" && props.canChat && message.messageKind === "message" && props.onRegenerateMessage && !activeSend && !props.busy && !props.recoveryBlocked && (
+                      <button type="button" className="ai-workbench-text" title="保留原版本并生成新候选版本" onClick={() => props.onRegenerateMessage?.(message.id)}><span>重新回答</span></button>
+                    )}
+                    {message.role === "assistant" && props.canChat && message.messageKind === "message" && props.onRewriteMessage && !activeSend && !props.busy && !props.recoveryBlocked && (
+                      <span className="ai-rewrite-menu-wrap">
+                        <button
+                          type="button"
+                          className={`ai-workbench-text${rewriteMenuMsgId === message.id ? " is-active" : ""}`}
+                          aria-expanded={rewriteMenuMsgId === message.id}
+                          onClick={() => setRewriteMenuMsgId((cur) => (cur === message.id ? "" : message.id))}
+                        >
+                          <span>重写 ▾</span>
+                        </button>
+                        {rewriteMenuMsgId === message.id && (
+                          <div className="ai-rewrite-popover" role="menu" aria-label="四档轻量重写">
+                            <small className="ai-rewrite-hint">仅调整表达并复用已核实数据，不重查库、不触发外部动作</small>
+                            {REWRITE_MODE_OPTIONS.map((opt) => (
+                              <button
+                                key={opt.mode}
+                                type="button"
+                                role="menuitem"
+                                className="ai-rewrite-item"
+                                onClick={() => {
+                                  setRewriteMenuMsgId("");
+                                  props.onRewriteMessage?.({
+                                    sourceMessageId: message.id,
+                                    mode: opt.mode,
+                                    replaceAsVersion: true,
+                                  });
+                                }}
+                              >
+                                <strong>{opt.label}</strong>
+                                <span>{opt.hint}</span>
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                      </span>
+                    )}
+                    {message.role === "assistant" && props.canChat && message.messageKind === "message" && props.onSubmitSentenceFeedback && (
+                      <button
+                        type="button"
+                        className="ai-workbench-text"
+                        title="选中问题句并记录错因（可限定生效范围与撤回）"
+                        onClick={() => {
+                          const defaultSentence = message.content.replace(/\s+/g, " ").trim().slice(0, 120);
+                          setFeedbackModal({
+                            messageId: message.id,
+                            selectedSentence: defaultSentence,
+                            errorReason: "wrong_number",
+                            effectScope: "this_turn",
+                            correctionNote: "",
+                          });
+                        }}
+                      >
+                        <span>纠偏反馈</span>
+                      </button>
                     )}
                     {props.canChat && message.messageKind === "message" && props.onRewind && !activeSend && !props.busy && messageIdx < visible.length - 1 && (
                       <button type="button" className="ai-workbench-text" onClick={() => { if (window.confirm("回退到此处将隐藏该消息之后的回复（历史计费与审计账本保留），确认继续？")) props.onRewind?.(message.id); }}><span>回退至此</span></button>
@@ -2104,6 +2594,9 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
             key={canvasPayload.kind === "table" ? `table:${canvasPayload.artifact.id}` : `report:${canvasPayload.title}:${canvasPayload.createdAt ?? ""}`}
             payload={canvasPayload}
             overlay={props.compact || narrow}
+            onRequestPartialEdit={props.onRequestCanvasPartialEdit}
+            onUpdateReportContent={(nextMd) => setCanvasPayload((cur) => (cur && cur.kind === "report" ? { ...cur, content: nextMd } : cur))}
+            partialEditBusy={activeSend}
             onClose={() => setCanvasPayload(null)}
           />
         </Suspense>
@@ -2175,6 +2668,93 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
           <div className="ai-composer-pop-actions">
             <button type="button" onClick={() => setChipModalOpen(false)}>关闭</button>
             <button type="button" className="is-primary" disabled={!chipLabelDraft.trim() || !chipPromptDraft.trim()} onClick={saveCustomChip}>添加指令</button>
+          </div>
+        </div>
+      </div>
+    )}
+    {feedbackModal && (
+      <div className="ai-image-lightbox" role="dialog" aria-modal="true" aria-label="句级错因反馈与纠偏" onClick={() => !feedbackModal.submitting && setFeedbackModal(null)}>
+        <div className="ai-memory-quick-modal ai-sentence-feedback-modal" onClick={(e) => e.stopPropagation()}>
+          <header>
+            <strong>句级错因反馈（可撤回）</strong>
+            <button type="button" className="ai-workbench-icon" aria-label="关闭纠偏窗口" disabled={feedbackModal.submitting} onClick={() => setFeedbackModal(null)}><Symbol name="close" /></button>
+          </header>
+          <p className="ai-composer-note">公司统一业务口径受最高层保护，不会被个人反馈篡改。</p>
+          <label className="ai-composer-field">
+            <span>问题句（可微调范围）</span>
+            <textarea
+              rows={2}
+              maxLength={600}
+              disabled={feedbackModal.submitting}
+              value={feedbackModal.selectedSentence}
+              onChange={(e) => setFeedbackModal((cur) => (cur ? { ...cur, selectedSentence: e.target.value } : null))}
+            />
+          </label>
+          <div className="ai-fb-group">
+            <span className="ai-fb-group-label">错因（单选）</span>
+            <div className="ai-fb-pills" role="radiogroup" aria-label="错因分类">
+              {SENTENCE_ERROR_REASON_OPTIONS.map((opt) => (
+                <button
+                  key={opt.code}
+                  type="button"
+                  role="radio"
+                  aria-checked={feedbackModal.errorReason === opt.code}
+                  className={`ai-fb-pill${feedbackModal.errorReason === opt.code ? " is-selected" : ""}`}
+                  disabled={feedbackModal.submitting}
+                  onClick={() => setFeedbackModal((cur) => (cur ? { ...cur, errorReason: opt.code } : null))}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+          <div className="ai-fb-group">
+            <span className="ai-fb-group-label">生效范围（单选）</span>
+            <div className="ai-fb-pills" role="radiogroup" aria-label="纠偏生效范围">
+              {SENTENCE_EFFECT_SCOPE_OPTIONS.map((opt) => {
+                const state = isScopeOptionDisabled(opt.code, {
+                  ephemeralMode: Boolean(props.ephemeralMode),
+                  hasBoundProject: Boolean(props.activeProjectScope && !props.ephemeralMode),
+                });
+                return (
+                  <button
+                    key={opt.code}
+                    type="button"
+                    role="radio"
+                    aria-checked={feedbackModal.effectScope === opt.code}
+                    title={state.reason || opt.label}
+                    className={`ai-fb-pill${feedbackModal.effectScope === opt.code ? " is-selected" : ""}${state.disabled ? " is-disabled" : ""}`}
+                    disabled={feedbackModal.submitting || state.disabled}
+                    onClick={() => setFeedbackModal((cur) => (cur ? { ...cur, effectScope: opt.code } : null))}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+            {(props.ephemeralMode || !props.activeProjectScope) && (
+              <small className="ai-fb-scope-hint">
+                {props.ephemeralMode ? "临时对话不落跨会话偏好或项目规则，仅支持「仅本次」。" : "当前对话未绑定项目，「本项目」暂不可选。"}
+              </small>
+            )}
+          </div>
+          <label className="ai-composer-field">
+            <span>纠正说明（可选）</span>
+            <textarea
+              rows={2}
+              maxLength={400}
+              disabled={feedbackModal.submitting}
+              placeholder="例如：这里应按净销售额汇总，或下次只给一句话结论"
+              value={feedbackModal.correctionNote}
+              onChange={(e) => setFeedbackModal((cur) => (cur ? { ...cur, correctionNote: e.target.value } : null))}
+            />
+          </label>
+          {feedbackModal.error && <p role="alert" className="ai-workbench-feedback is-error">{feedbackModal.error}</p>}
+          <div className="ai-composer-pop-actions">
+            <button type="button" disabled={feedbackModal.submitting} onClick={() => setFeedbackModal(null)}>取消</button>
+            <button type="button" className="is-primary" disabled={feedbackModal.submitting || !feedbackModal.selectedSentence.trim()} onClick={() => void submitFeedbackModal()}>
+              {feedbackModal.submitting ? "提交中…" : "提交纠偏"}
+            </button>
           </div>
         </div>
       </div>

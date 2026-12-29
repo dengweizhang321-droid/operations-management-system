@@ -25,8 +25,59 @@ COMMANDS = {"mode_set", "plan_save", "agent_spawn", "agent_list", "agent_send",
     "agent_follow_up", "agent_wait", "agent_cancel", "agent_close"}
 TOOLS = COMMANDS
 PLAN_LOCAL = {"read", "grep", "find", "ls", "questionnaire", "analysis_helper"}
+READONLY_REVIEW_LOCAL = {"read", "grep", "find", "ls"}
 PLAN_CONTROLS = {"tree", "stats", "file_list", "file_read", "file_download", "steer",
     "follow_up", "clear_queue", "abort_bash", "ui_response", "pause", "wake", "terminal_close"}
+
+
+def is_readonly_reviewer(operation=None, *, session=None):
+    """True when this Pi operation or its agent session is frozen as a pure
+    read-only review subagent (zero network, zero browser, zero write/draft,
+    zero nested agent_spawn, read/grep/find/ls local tools only).
+    """
+    if operation is not None:
+        try:
+            payload = json.loads(operation.payload_json or "{}")
+            if isinstance(payload, dict) and payload.get("readOnlyReviewer") is True:
+                return True
+        except (ValueError, TypeError):
+            pass
+    target_session = session if session is not None else (getattr(operation, "session", None) if operation is not None else None)
+    if target_session is not None:
+        agent = PiAgent.objects.filter(session=target_session).first()
+        if agent is not None:
+            try:
+                settings = json.loads(agent.settings_json or "{}")
+                if isinstance(settings, dict) and settings.get("readOnlyReviewer") is True:
+                    return True
+            except (ValueError, TypeError):
+                pass
+    return False
+
+
+def is_forbidden_readonly_tool(name):
+    """Central tool names forbidden to a readOnlyReviewer Pi subagent."""
+    if not isinstance(name, str) or not name:
+        return False
+    from . import pi_browser, pi_business, pi_full_auto, pi_network
+    if name in (
+        set(TOOLS)
+        | set(pi_network.TOOLS)
+        | set(pi_browser.TOOLS)
+        | set(pi_full_auto.TOOLS)
+        | set(pi_business.TOOLS)
+        | {
+            "get_pi_business_action",
+            "get_pi_business_options",
+            "generate_business_file",
+            "save_personal_memory",
+            "delete_personal_memory",
+            "archive_personal_memory",
+            "query_dingtalk_workspace",
+        }
+    ):
+        return True
+    return name.startswith(("prepare_", "execute_", "create_"))
 
 
 def state_for(session, *, lock=False):
@@ -82,6 +133,13 @@ def authorize(operation, supplied=None, *, kind="model", name="", lock=False, re
             raise AiError("计划模式禁止此执行能力", "pi_plan_read_only", 403)
         if kind == "admission" and name not in PLAN_LOCAL:
             raise AiError("计划模式只允许读取隔离输入和内置资源", "pi_plan_read_only", 403)
+    if is_readonly_reviewer(operation):
+        if kind in {"business", "workspace"}:
+            raise AiError("只读复核子代理禁止执行业务或写入能力", "access_denied", 403)
+        if kind == "admission" and name not in READONLY_REVIEW_LOCAL:
+            raise AiError("只读复核子代理仅允许只读文件查看工具（read/grep/find/ls）", "access_denied", 403)
+        if kind == "tool" and name and is_forbidden_readonly_tool(name):
+            raise AiError("只读复核子代理禁止调用联网、浏览器、写操作、草稿或代理树工具", "access_denied", 403)
     return state
 
 
@@ -335,15 +393,18 @@ def _new_run(target, message, *, parent=None, message_cursor=None):
     if target.lifecycle != "open" or session.status in {"unknown", "frozen", "canceling"} or PiOperation.objects.filter(session=session, status__in=service.ACTIVE).exists():
         raise AiError("目标代理已有运行或保留未知围栏", "pi_operation_active", 409)
     session.operation_seq += 1
+    op_payload = {"message": message,
+        "messageCursor": state_for(session).message_seq if message_cursor is None else message_cursor,
+        "skillIds": [s["id"] for s in settings.get("skills", [])], "fileIds": [],
+        "handoffIds": list(PiFileHandoff.objects.filter(target_session=session, target_generation=session.generation).values_list("id", flat=True)),
+        "thinkingLevel": level, "shopSelection": json.loads(session.selection_json)}
+    if settings.get("readOnlyReviewer") is True:
+        op_payload["readOnlyReviewer"] = True
     op = PiOperation.objects.create(id=uid("pi-op"), session=session, client_request_id=uid("pi-child-run"),
         request_digest=digest({"message": message, "settings": settings}), epoch=session.epoch,
         generation=session.generation, seq=session.operation_seq, actor_role=session.actor_role,
         scope_json=session.scope_json, model_id=model.id, model_version=model.version,
-        skills_json=canonical(settings.get("skills", [])), payload_json=canonical({"message": message,
-            "messageCursor": state_for(session).message_seq if message_cursor is None else message_cursor,
-            "skillIds": [s["id"] for s in settings.get("skills", [])], "fileIds": [],
-            "handoffIds": list(PiFileHandoff.objects.filter(target_session=session, target_generation=session.generation).values_list("id", flat=True)),
-            "thinkingLevel": level, "shopSelection": json.loads(session.selection_json)}))
+        skills_json=canonical(settings.get("skills", [])), payload_json=canonical(op_payload))
     session.status, session.active_operation_id = "queued", op.id
     session.save(update_fields=["operation_seq", "status", "active_operation_id"])
     service.event(session, "user_message", {"text": message}, op)
@@ -352,7 +413,12 @@ def _new_run(target, message, *, parent=None, message_cursor=None):
 
 
 def spawn(session, payload, operation, principal):
-    fields(payload, {"task", "title", "context", "fileIds", "dependencies", "modelId", "thinkingLevel", "skills", "businessActionIds"}, {"task"})
+    fields(payload, {"task", "title", "context", "fileIds", "dependencies", "modelId", "thinkingLevel", "skills", "businessActionIds", "readOnlyReview"}, {"task"})
+    if is_readonly_reviewer(operation, session=session):
+        raise AiError("只读复核子代理禁止派生子代理", "access_denied", 403)
+    read_only_review = payload.get("readOnlyReview", False)
+    if type(read_only_review) is not bool:
+        raise AiError("readOnlyReview 必须为布尔值")
     task = text(payload["task"], "任务", 200000)
     context = text(payload.get("context", ""), "显式上下文", 200000, empty=True)
     state = state_for(session, lock=True)
@@ -383,6 +449,8 @@ def spawn(session, payload, operation, principal):
     for values in (deps, files, actions):
         if not isinstance(values, list) or len(values) > 16 or any(not isinstance(x, str) for x in values) or len(set(values)) != len(values):
             raise AiError("代理依赖、文件或动作集合无效")
+    if read_only_review and actions:
+        raise AiError("只读复核子代理禁止绑定或委派任何业务动作意图", "access_denied", 403)
     for dep in deps:
         _target(state, dep)
         ancestor = session.id
@@ -397,6 +465,8 @@ def spawn(session, payload, operation, principal):
     settings = {"modelId": model.id, "modelVersion": model.version, "thinkingLevel": level,
         "skills": [s for s in skills if s["id"] in selected], "rootGeneration": PiSession.objects.get(pk=state.root_session_id).generation,
         "rootEpoch": PiSession.objects.get(pk=state.root_session_id).epoch}
+    if read_only_review:
+        settings["readOnlyReviewer"] = True
     agent = PiAgent.objects.create(session=child, root_session_id=state.root_session_id, parent_session=session,
         parent_operation=operation, dependencies_json=canonical(deps), settings_json=canonical(settings))
     for file_id in files:
@@ -600,6 +670,8 @@ def wait_for(session, payload, operation):
 
 
 def run_command(session, command, payload, operation, principal, *, from_model=False):
+    if from_model and is_readonly_reviewer(operation, session=session):
+        raise AiError("只读复核子代理禁止调用代理树控制工具", "access_denied", 403)
     if command not in {"agent_list", "agent_cancel"}:
         reject_during_compact(session)
     state = state_for(session, lock=True)

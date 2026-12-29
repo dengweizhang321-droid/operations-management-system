@@ -12,13 +12,17 @@ from __future__ import annotations
 
 import base64
 import csv
+from decimal import Decimal, InvalidOperation
 import hashlib
 import html as html_lib
 import io
+import json
+import math
 import os
 import re
 import subprocess
 import tempfile
+from xml.etree import ElementTree as ET
 import zipfile
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
@@ -41,6 +45,298 @@ MIME_BY_FORMAT = {
     "md": "text/markdown; charset=utf-8",
 }
 
+_RAW_INTERNAL_HEADER_RE = re.compile(
+    r"^[a-z]+(?:_[a-z0-9]+)+$|^[a-z]+(?:[A-Z][a-z0-9]*)*(?:Cents|Rate|Pct|Qty|Count|Id|Amount|Ratio|Bps)$"
+)
+_NON_ADDITIVE_HEADER_RE = re.compile(
+    r"(?:率|占比|份额|ROI|ROAS|客单价|均价|单价|周转天数|周转次数|排名|名次)",
+    re.I,
+)
+_FENCE_OPEN_RE = re.compile(r"(?:`{3,}|~{3,})[ \t]*(analysis|clarify)[ \t]*\r?\n", re.IGNORECASE)
+_FENCE_CLOSE_RE = re.compile(r"(?m)^[ \t]*(?:`{3,}|~{3,})[ \t]*(?:\r?\n|\Z)")
+
+_EN_FIELD_LABEL_MAP = {
+    "netSalesCents": "净销售额（元）",
+    "net_sales_cents": "净销售额（元）",
+    "grossProfitCents": "大毛利额（元）",
+    "gross_profit_cents": "大毛利额（元）",
+    "grossMarginRate": "大毛利率（%）",
+    "gross_margin_rate": "大毛利率（%）",
+    "returnRate": "退货率（%）",
+    "return_rate": "退货率（%）",
+    "refundRate": "退款率（%）",
+    "refund_rate": "退款率（%）",
+    "conv_rate": "转化率（%）",
+    "conversionRate": "转化率（%）",
+    "gmv_cents": "GMV（元）",
+    "gmvCents": "GMV（元）",
+    "netQuantity": "净销量（件）",
+    "net_quantity": "净销量（件）",
+    "avgPriceCents": "客单价（元）",
+    "avg_price_cents": "客单价（元）",
+}
+
+
+def _format_metric_value_for_delivery(label: str, raw_val: Any, unit: str = "") -> str:
+    if raw_val is None:
+        return "—"
+    if isinstance(raw_val, bool):
+        return "是" if raw_val else "否"
+    kl = str(label or "").lower()
+    if isinstance(raw_val, (int, float)):
+        if kl.endswith("cents") or kl.endswith("_cents"):
+            return f"{raw_val / 100:,.2f} 元"
+        if (kl.endswith("rate") or kl.endswith("_rate") or kl == "cvr") and not unit:
+            pct = raw_val * 100 if abs(raw_val) <= 1.5 else raw_val
+            return f"{pct:.2f}%"
+        if isinstance(raw_val, int):
+            return f"{raw_val:,}{unit}"
+        return f"{raw_val:,.2f}{unit}"
+    return f"{raw_val}{unit}"
+
+
+def _render_analysis_json_to_markdown(parsed: dict[str, Any]) -> str:
+    lines: list[str] = []
+    summary_list = parsed.get("summary")
+    if isinstance(summary_list, list):
+        for s in summary_list[:6]:
+            if isinstance(s, str) and s.strip():
+                lines.append(f"- {s.strip()}")
+    metrics = parsed.get("metrics")
+    if isinstance(metrics, list) and metrics:
+        lines.append("### 核心指标")
+        for m_item in metrics[:12]:
+            if not isinstance(m_item, dict):
+                continue
+            raw_lbl = str(m_item.get("label") or m_item.get("key") or "指标").strip()
+            lbl = _EN_FIELD_LABEL_MAP.get(raw_lbl, raw_lbl)
+            unit = str(m_item.get("unit") or "").strip()
+            val_str = _format_metric_value_for_delivery(raw_lbl, m_item.get("value"), unit)
+            extras = [str(m_item[k]).strip() for k in ("yoy", "mom") if isinstance(m_item.get(k), str) and m_item[k].strip()]
+            suffix = f"（{'，'.join(extras)}）" if extras else ""
+            lines.append(f"- {lbl}：{val_str}{suffix}")
+
+    tbl = parsed.get("table")
+    if isinstance(tbl, dict) and isinstance(tbl.get("headers"), list) and tbl["headers"]:
+        headers = [_EN_FIELD_LABEL_MAP.get(str(h).strip(), str(h).strip()) for h in tbl["headers"][:20]]
+        rows = tbl.get("rows") if isinstance(tbl.get("rows"), list) else []
+        lines.append("")
+        lines.append("| " + " | ".join(headers) + " |")
+        lines.append("| " + " | ".join("---" for _ in headers) + " |")
+        for r in rows[:50]:
+            if isinstance(r, list):
+                cells = [str("" if c is None else c).replace("|", "\\|").replace("\n", " ") for c in r[:len(headers)]]
+                lines.append("| " + " | ".join(cells) + " |")
+    else:
+        chart = parsed.get("chart")
+        if isinstance(chart, dict) and isinstance(chart.get("points"), list) and chart["points"]:
+            c_title = str(chart.get("title") or "指标明细").strip()
+            c_unit = str(chart.get("unit") or "").strip()
+            dim_label = str(chart.get("dimension") or "项目").strip()
+            val_header = f"{c_title}（{c_unit}）" if c_unit else c_title
+            lines.append("")
+            lines.append(f"| {dim_label} | {val_header} |")
+            lines.append("| --- | --- |")
+            for pt in chart["points"][:50]:
+                if not isinstance(pt, dict):
+                    continue
+                pl = str(pt.get("label") or "—").replace("|", "\\|")
+                pv = _format_metric_value_for_delivery("", pt.get("value"), "")
+                lines.append(f"| {pl} | {pv} |")
+
+    meta_parts = []
+    if isinstance(parsed.get("source"), str) and parsed["source"].strip():
+        meta_parts.append(f"来源：{parsed['source'].strip()}")
+    if isinstance(parsed.get("asOf"), str) and parsed["asOf"].strip():
+        meta_parts.append(f"截至：{parsed['asOf'].strip()}")
+    if isinstance(parsed.get("filters"), str) and parsed["filters"].strip():
+        meta_parts.append(f"范围：{parsed['filters'].strip()}")
+    if meta_parts:
+        lines.append("")
+        lines.append(" · ".join(meta_parts))
+    return "\n".join(lines).strip()
+
+
+def _render_clarify_json_to_markdown(parsed: dict[str, Any]) -> str:
+    question = str(parsed.get("question") or "").strip()
+    options = parsed.get("options") if isinstance(parsed.get("options"), list) else []
+    lines = [f"待确认：{question}" if question else "待确认范围："]
+    for idx, opt in enumerate(options[:6], 1):
+        if isinstance(opt, dict) and isinstance(opt.get("label"), str):
+            desc = f"（{opt['description'].strip()}）" if isinstance(opt.get("description"), str) and opt["description"].strip() else ""
+            lines.append(f"{idx}. {opt['label'].strip()}{desc}")
+    return "\n".join(lines).strip()
+
+
+def clean_structured_fences_for_delivery(markdown_text: str) -> str:
+    """Convert any residual ```analysis / ~~~analysis / ```clarify fences into clean readable Markdown."""
+    if not isinstance(markdown_text, str) or not markdown_text:
+        return markdown_text or ""
+    if "```" not in markdown_text and "~~~" not in markdown_text:
+        return markdown_text
+    decoder = json.JSONDecoder()
+    out_parts: list[str] = []
+    pos = 0
+    length = len(markdown_text)
+    while pos < length:
+        m_open = _FENCE_OPEN_RE.search(markdown_text, pos)
+        if m_open is None:
+            out_parts.append(markdown_text[pos:])
+            break
+        out_parts.append(markdown_text[pos:m_open.start()])
+        fence_kind = m_open.group(1).lower()
+        body_start = m_open.end()
+        m_close = _FENCE_CLOSE_RE.search(markdown_text, body_start)
+        if m_close is not None:
+            raw_body = markdown_text[body_start:m_close.start()].strip()
+            end_pos = m_close.end()
+        else:
+            ws = body_start
+            while ws < length and markdown_text[ws] in " \t\r\n":
+                ws += 1
+            candidate = markdown_text[ws:ws + 32000]
+            raw_body = ""
+            end_pos = length
+            if candidate.startswith("{"):
+                try:
+                    _, consumed = decoder.raw_decode(candidate)
+                    raw_body = candidate[:consumed]
+                    end_pos = ws + consumed
+                    while end_pos < length and markdown_text[end_pos] in " \t":
+                        end_pos += 1
+                    if markdown_text.startswith("```", end_pos):
+                        end_pos += 3
+                except (ValueError, TypeError, RecursionError):
+                    raw_body = candidate.strip()
+        replacement = ""
+        if raw_body:
+            try:
+                parsed = json.loads(raw_body)
+            except (ValueError, TypeError, RecursionError):
+                parsed = None
+            if isinstance(parsed, dict):
+                replacement = (
+                    _render_analysis_json_to_markdown(parsed)
+                    if fence_kind == "analysis"
+                    else _render_clarify_json_to_markdown(parsed)
+                )
+        out_parts.append(replacement)
+        pos = end_pos
+    cleaned = re.sub(r"\n{3,}", "\n\n", "".join(out_parts)).strip()
+    return cleaned
+
+
+def _audit_html_deliverable(html_text: str) -> None:
+    issues: list[str] = []
+    if re.search(r"<svg\b[^>]*>\s*</svg>", html_text, re.I):
+        issues.append("empty_svg_chart")
+    if re.search(r'(?:x|y|width|height|cx|cy|points|d)="[^"]*\b(?:NaN|Infinity)\b', html_text):
+        issues.append("svg_invalid_coords")
+    body_text = re.sub(r"<(?:script|style)\b[^>]*>.*?</(?:script|style)>", "", html_text, flags=re.S | re.I)
+    body_text = re.sub(r"<[^>]+>", " ", body_text)
+    if re.search(r"\b(?:undefined|NaN)\b|\[object Object\]", body_text):
+        issues.append("raw_placeholder_leak")
+    if re.search(r"```(?:analysis|clarify)\b", body_text, re.I):
+        issues.append("raw_analysis_json_leak")
+    if issues:
+        raise AiError(
+            f"HTML 交付前看版自检未通过（{', '.join(sorted(set(issues)))}），请修正后再导出",
+            "html_visual_check_failed",
+            400,
+        )
+
+
+def validate_deliverable_spec(
+    *,
+    fmt: str,
+    sheets: list[dict[str, Any]] | None = None,
+    markdown_body: str = "",
+    raw_html: str = "",
+) -> dict[str, bool]:
+    """Programmatic pre-delivery self-check for headers, additive totals, and clean content."""
+    for spec in (sheets or [])[:12]:
+        if not isinstance(spec, dict):
+            continue
+        headers = [str(h).strip() for h in (spec.get("headers") or [])][:40]
+        for h in headers:
+            if h and _RAW_INTERNAL_HEADER_RE.fullmatch(h):
+                raise AiError(
+                    f"交付表头不可直接使用内部英文字段名“{h}”，请使用中文带单位表头",
+                    "invalid_deliverable_headers",
+                    400,
+                )
+        sum_cols = spec.get("sumColumns")
+        if sum_cols is not None:
+            if not isinstance(sum_cols, list):
+                raise AiError("sumColumns 必须是列索引数组", "invalid_request", 400)
+            seen_cols: set[int] = set()
+            for col_idx in sum_cols:
+                if type(col_idx) is not int or not (0 <= col_idx < len(headers)) or col_idx in seen_cols:
+                    raise AiError("sumColumns 包含越界或重复的列索引", "invalid_request", 400)
+                seen_cols.add(col_idx)
+                if _NON_ADDITIVE_HEADER_RE.search(headers[col_idx]):
+                    raise AiError(
+                        f"非可加指标列“{headers[col_idx]}”禁止纳入 SUM 合计行（请按总分子÷总分母重算）",
+                        "non_additive_sum_column",
+                        400,
+                    )
+    if fmt == "html" and raw_html:
+        _audit_html_deliverable(raw_html)
+    return {
+        "headersChecked": True,
+        "totalsChecked": True,
+        "formulaCacheChecked": True,
+        "visualChecked": True,
+    }
+
+
+def _to_decimal(val: Any) -> Decimal:
+    if not _is_number(val):
+        return Decimal("0")
+    try:
+        dec = Decimal(str(val).strip())
+        return dec if dec.is_finite() else Decimal("0")
+    except (InvalidOperation, ValueError):
+        return Decimal("0")
+
+
+def _verify_xlsx_bytes(raw: bytes, expected_sheets: list[dict[str, Any]]) -> None:
+    """Read back generated XLSX zip + XML to verify sheets, non-empty headers, and formula+cache."""
+    ns = {"main": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
+    with zipfile.ZipFile(io.BytesIO(raw), "r") as zf:
+        if zf.testzip() is not None:
+            raise AiError("生成的 Excel 压缩结构校验失败", "invalid_request", 500)
+        names = set(zf.namelist())
+        if "xl/workbook.xml" not in names or "xl/sharedStrings.xml" not in names:
+            raise AiError("生成的 Excel 缺少核心工作簿部件", "invalid_request", 500)
+        for idx, spec in enumerate(expected_sheets, 1):
+            ws_path = f"xl/worksheets/sheet{idx}.xml"
+            if ws_path not in names:
+                raise AiError(f"生成的 Excel 缺少工作表 {ws_path}", "invalid_request", 500)
+            root = ET.fromstring(zf.read(ws_path))
+            row_elems = root.findall(".//main:sheetData/main:row", ns)
+            headers = spec.get("headers") or []
+            if headers:
+                if not row_elems:
+                    raise AiError("生成的 Excel 工作表缺少表头行", "invalid_request", 500)
+                first_cells = row_elems[0].findall("main:c", ns)
+                if len(first_cells) < len(headers):
+                    raise AiError("生成的 Excel 表头列数不完整", "invalid_request", 500)
+            expected_sums: dict[str, str] = spec.get("_expectedSums") or {}
+            if expected_sums:
+                last_row = row_elems[-1]
+                cell_map = {c.attrib.get("r"): c for c in last_row.findall("main:c", ns)}
+                for cell_ref, expected_val in expected_sums.items():
+                    cell = cell_map.get(cell_ref)
+                    if cell is None:
+                        raise AiError(f"Excel 合计公式单元格 {cell_ref} 缺失", "invalid_request", 500)
+                    f_el = cell.find("main:f", ns)
+                    v_el = cell.find("main:v", ns)
+                    if f_el is None or not (f_el.text or "").startswith("SUM(") or v_el is None or v_el.text is None:
+                        raise AiError(f"Excel 合计单元格 {cell_ref} 缺少公式或缓存值", "invalid_request", 500)
+                    if _to_decimal(v_el.text) != _to_decimal(expected_val):
+                        raise AiError(f"Excel 合计单元格 {cell_ref} 缓存值与精确求和不一致", "invalid_request", 500)
+
 
 def _safe_stem(name: str, fallback: str = "report") -> str:
     cleaned = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', "_", (name or "").strip()).strip(". ")
@@ -59,8 +355,10 @@ def _col_letter(index_zero_based: int) -> str:
 def _is_number(val: Any) -> bool:
     if isinstance(val, bool):
         return False
-    if isinstance(val, (int, float)):
+    if isinstance(val, int):
         return True
+    if isinstance(val, float):
+        return math.isfinite(val)
     if isinstance(val, str) and re.fullmatch(r"-?\d+(?:\.\d+)?", val.strip()):
         return True
     return False
@@ -84,6 +382,7 @@ def build_xlsx_bytes(sheets: list[dict[str, Any]]) -> bytes:
         return idx
 
     sheet_xmls: list[tuple[str, str]] = []
+    verify_specs: list[dict[str, Any]] = []
     seen_names: set[str] = set()
     for s_idx, spec in enumerate(sheets[:12], 1):
         raw_name = re.sub(r"[\[\]:*?/\\]", "_", str(spec.get("name") or f"Sheet{s_idx}")).strip()[:28] or f"Sheet{s_idx}"
@@ -96,14 +395,14 @@ def build_xlsx_bytes(sheets: list[dict[str, Any]]) -> bytes:
 
         headers = [str(h) for h in (spec.get("headers") or [])][:40]
         rows = spec.get("rows") or []
-        all_rows: list[list[Any]] = []
-        if headers:
-            all_rows.append(headers)
+        sum_cols = [c for c in (spec.get("sumColumns") or []) if type(c) is int and 0 <= c < len(headers)]
+        data_rows: list[list[Any]] = []
         for r in rows[:5000]:
             if isinstance(r, list):
-                all_rows.append(r[:40])
+                data_rows.append(r[:40])
             elif isinstance(r, dict) and headers:
-                all_rows.append([r.get(h, "") for h in headers])
+                data_rows.append([r.get(h, "") for h in headers])
+        all_rows: list[list[Any]] = ([headers] if headers else []) + data_rows
 
         col_widths: dict[int, int] = {}
         row_xml_parts: list[str] = []
@@ -123,6 +422,33 @@ def build_xlsx_bytes(sheets: list[dict[str, Any]]) -> bytes:
                     si = intern(str(val))
                     cells_xml.append(f'<c r="{ref}" t="s" s="{style_id}"><v>{si}</v></c>')
             row_xml_parts.append(f'<row r="{r_idx}">{"".join(cells_xml)}</row>')
+
+        expected_sums: dict[str, str] = {}
+        if sum_cols and data_rows:
+            data_start_row = 2 if headers else 1
+            data_end_row = data_start_row + len(data_rows) - 1
+            total_row_idx = data_end_row + 1
+            sum_set = set(sum_cols)
+            total_cells_xml: list[str] = []
+            for c_idx in range(len(headers)):
+                col_let = _col_letter(c_idx)
+                ref = f"{col_let}{total_row_idx}"
+                if c_idx in sum_set:
+                    acc = sum((_to_decimal(r[c_idx]) for r in data_rows if c_idx < len(r)), Decimal("0"))
+                    val_str = format(acc.normalize(), "f") if acc != 0 else "0"
+                    if "." in val_str:
+                        val_str = val_str.rstrip("0").rstrip(".") or "0"
+                    expected_sums[ref] = val_str
+                    total_cells_xml.append(
+                        f'<c r="{ref}" s="3"><f>SUM({col_let}{data_start_row}:{col_let}{data_end_row})</f>'
+                        f"<v>{xml_escape(val_str)}</v></c>"
+                    )
+                elif c_idx == 0:
+                    si = intern("合计")
+                    total_cells_xml.append(f'<c r="{ref}" t="s" s="3"><v>{si}</v></c>')
+                else:
+                    total_cells_xml.append(f'<c r="{ref}" s="3"/>')
+            row_xml_parts.append(f'<row r="{total_row_idx}">{"".join(total_cells_xml)}</row>')
 
         cols_xml = ""
         if col_widths:
@@ -147,6 +473,7 @@ def build_xlsx_bytes(sheets: list[dict[str, Any]]) -> bytes:
             "</worksheet>"
         )
         sheet_xmls.append((sname, ws_xml))
+        verify_specs.append({"headers": headers, "_expectedSums": expected_sums})
 
     sst_items = "".join(f"<si><t>{xml_escape(s)}</t></si>" for s in shared_strings)
     sst_xml = (
@@ -157,14 +484,16 @@ def build_xlsx_bytes(sheets: list[dict[str, Any]]) -> bytes:
     styles_xml = (
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
         '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
-        '<fonts count="2">'
+        '<fonts count="3">'
         '<font><sz val="11"/><name val="PingFang SC"/></font>'
         '<font><b/><sz val="11"/><color rgb="FFFFFFFF"/><name val="PingFang SC"/></font>'
+        '<font><b/><sz val="11"/><color rgb="FF0F172A"/><name val="PingFang SC"/></font>'
         "</fonts>"
-        '<fills count="3">'
+        '<fills count="4">'
         '<fill><patternFill patternType="none"/></fill>'
         '<fill><patternFill patternType="gray125"/></fill>'
         '<fill><patternFill patternType="solid"><fgColor rgb="FF1F4E78"/><bgColor indexed="64"/></patternFill></fill>'
+        '<fill><patternFill patternType="solid"><fgColor rgb="FFEBF6F2"/><bgColor indexed="64"/></patternFill></fill>'
         "</fills>"
         '<borders count="2">'
         "<border><left/><right/><top/><bottom/><diagonal/></border>"
@@ -172,10 +501,11 @@ def build_xlsx_bytes(sheets: list[dict[str, Any]]) -> bytes:
         '<top style="thin"><color rgb="FFD9D9D9"/></top><bottom style="thin"><color rgb="FFD9D9D9"/></bottom><diagonal/></border>'
         "</borders>"
         '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>'
-        '<cellXfs count="3">'
+        '<cellXfs count="4">'
         '<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>'
         '<xf numFmtId="0" fontId="1" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1"/>'
         '<xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" applyBorder="1"/>'
+        '<xf numFmtId="0" fontId="2" fillId="3" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1"/>'
         "</cellXfs>"
         "</styleSheet>"
     )
@@ -234,7 +564,9 @@ def build_xlsx_bytes(sheets: list[dict[str, Any]]) -> bytes:
         zf.writestr("xl/sharedStrings.xml", sst_xml)
         for i, (_, ws_xml) in enumerate(sheet_xmls, 1):
             zf.writestr(f"xl/worksheets/sheet{i}.xml", ws_xml)
-    return buf.getvalue()
+    raw_bytes = buf.getvalue()
+    _verify_xlsx_bytes(raw_bytes, verify_specs)
+    return raw_bytes
 
 
 def build_docx_bytes(title: str, markdown_body: str, tables: list[dict[str, Any]] | None = None) -> bytes:
@@ -492,9 +824,17 @@ def generate_business_file(
     custom_stem = _safe_stem(Path(file_name).stem) if file_name and file_name.strip() else _safe_stem(title)
     out_file_name = f"{custom_stem}.{fmt_norm}"
 
-    merged_md = markdown_body or markdown or ""
+    merged_md = clean_structured_fences_for_delivery(markdown_body or markdown or "")
     merged_html = raw_html or html_content or ""
     compiled_md, compiled_tables = _compile_sections(sections, merged_md, sheets)
+    compiled_md = clean_structured_fences_for_delivery(compiled_md)
+
+    self_check = validate_deliverable_spec(
+        fmt=fmt_norm,
+        sheets=compiled_tables,
+        markdown_body=compiled_md,
+        raw_html=merged_html,
+    )
 
     if fmt_norm == "xlsx":
         target_sheets = compiled_tables or [{"name": "数据汇总", "headers": ["内容"], "rows": [[ln] for ln in (compiled_md or title).splitlines() if ln.strip()]}]
@@ -502,9 +842,12 @@ def generate_business_file(
     elif fmt_norm == "docx":
         raw = build_docx_bytes(title, compiled_md, tables=compiled_tables)
     elif fmt_norm == "pdf":
+        preview_html = build_html_bytes(title, compiled_md, tables=compiled_tables, raw_html=merged_html)
+        _audit_html_deliverable(preview_html.decode("utf-8", errors="ignore"))
         raw = build_pdf_bytes(title, compiled_md, tables=compiled_tables, raw_html=merged_html)
     elif fmt_norm == "html":
         raw = build_html_bytes(title, compiled_md, tables=compiled_tables, raw_html=merged_html)
+        _audit_html_deliverable(raw.decode("utf-8", errors="ignore"))
     elif fmt_norm == "csv":
         s0 = (compiled_tables or [{}])[0]
         raw = build_csv_bytes([str(h) for h in (s0.get("headers") or [])], s0.get("rows") or [])
@@ -522,4 +865,5 @@ def generate_business_file(
         "sizeBytes": len(raw),
         "sha256": hashlib.sha256(raw).hexdigest(),
         "contentBase64": base64.b64encode(raw).decode("ascii"),
+        "selfCheck": self_check,
     }

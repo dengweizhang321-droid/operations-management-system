@@ -41,6 +41,13 @@ TEAL = '12655D'
 INK = '183338'
 MINT = 'EBF6F2'
 MAX_INPUT = 20 * 1024 * 1024
+_RAW_INTERNAL_HEADER_RE = re.compile(
+    r'^[a-z]+(?:_[a-z0-9]+)+$|^[a-z]+(?:[A-Z][a-z0-9]*)*(?:Cents|Rate|Pct|Qty|Count|Id|Amount|Ratio|Bps)$'
+)
+_NON_ADDITIVE_HEADER_RE = re.compile(
+    r'(?:率|占比|份额|ROI|ROAS|客单价|均价|单价|周转天数|周转次数|排名|名次)',
+    re.I,
+)
 
 
 def require(condition, reason):
@@ -94,6 +101,8 @@ def validate(d, fmt):
     headers, rows = d.get('columns'), d.get('rows')
     require(isinstance(headers, list) and 1 <= len(headers) <= 128 and
             all(text(c, 120) and c.strip() for c in headers) and len(set(headers)) == len(headers), 'invalid_columns')
+    for col_name in headers:
+        require(not _RAW_INTERNAL_HEADER_RE.fullmatch(col_name.strip()), 'raw_internal_column_header')
     require(isinstance(rows, list) and 1 <= len(rows) <= 100000 and
             len(rows) * len(headers) <= 500000, 'use_smaller_dataset')
     for row in rows:
@@ -120,6 +129,8 @@ def validate(d, fmt):
     sums = d.setdefault('sumColumns', [])
     require(isinstance(sums, list) and all(type(j) is int and 0 <= j < len(headers)
             and all(number(row[j]) for row in rows) for j in sums) and len(set(sums)) == len(sums), 'invalid_sum_columns')
+    for j in sums:
+        require(not _NON_ADDITIVE_HEADER_RE.search(headers[j]), 'non_additive_sum_column')
     if 'imageColumn' in d:
         ic = d['imageColumn']
         require(fmt == 'html' and type(ic) is int and 0 <= ic < len(headers), 'invalid_image_column')
@@ -838,6 +849,8 @@ def _audit_html_static(page_html):
     body_text = re.sub(r'<[^>]+>', ' ', body_text)
     if re.search(r'\b(?:undefined|NaN)\b|\[object Object\]', body_text):
         issues.append('raw_placeholder_leak')
+    if re.search(r'```(?:analysis|clarify)\b', body_text, re.I):
+        issues.append('raw_analysis_json_leak')
     return {'passed': not issues, 'issues': sorted(set(issues))}
 
 
@@ -892,6 +905,7 @@ document.getElementById('save').onclick = () => {
 };
 </script></html>"""
     d['_htmlVisualReview'] = _audit_html_static(page)
+    require(d['_htmlVisualReview']['passed'], 'html_visual_check_failed')
     out.write(page.encode('utf-8'))
 
 

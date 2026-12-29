@@ -235,6 +235,7 @@ export const aiToolRegistry = [
       fileIds: { type: "array", maxItems: 16, uniqueItems: true, items: { type: "string" } }, dependencies: { type: "array", maxItems: 16, uniqueItems: true, items: { type: "string" } },
       modelId: { type: "string" }, thinkingLevel: { type: "string", enum: ["off", "minimal", "low", "medium", "high", "xhigh", "max"] },
       skills: { type: "array", maxItems: 16, uniqueItems: true, items: { type: "string" } }, businessActionIds: { type: "array", maxItems: 4, uniqueItems: true, items: { type: "string" } },
+      readOnlyReview: { type: "boolean", description: "设为 true 时创建纯只读独立复核子代理（剥离外网、浏览器、写操作与代理树控制权限）" },
     }, required: ["task"], additionalProperties: false }, allowedRoles: allRoles, scopePolicy: "principal_scope", risk: "write", annotations: { ...readOnlyAnnotations, readOnlyHint: false },
     execution: { ...synchronousReadOnlyExecution, mode: "background_job", allowedSurfaces: ["pi_business"], maxCallsPerRequest: 12 }, handler: (args, ctx) => callPiNativeTool("agent_spawn", args, ctx),
   },

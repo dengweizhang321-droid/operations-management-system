@@ -43,6 +43,9 @@ export type PublicApiErrorCode =
   | "provider_dns_timeout"
   | "blocked_by_emergency_stop"
   | "blocked_by_quota"
+  | "company_caliber_immutable"
+  | "public_query_internal_data_forbidden"
+  | "research_domain_not_allowed"
   | "service_unavailable";
 
 export const PUBLIC_AI_ERROR_CODES = new Set<string>([
@@ -66,6 +69,9 @@ export const PUBLIC_AI_ERROR_CODES = new Set<string>([
   "provider_dns_timeout",
   "blocked_by_emergency_stop",
   "blocked_by_quota",
+  "company_caliber_immutable",
+  "public_query_internal_data_forbidden",
+  "research_domain_not_allowed",
   "service_unavailable",
 ]);
 

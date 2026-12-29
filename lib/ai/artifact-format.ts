@@ -239,6 +239,25 @@ export function isIdentifierColumn(column: string): boolean {
   return IDENTIFIER_CAMEL_RE.test(trimmed) || IDENTIFIER_BOUNDARY_RE.test(trimmed);
 }
 
+const CAMEL_CASE_TECH_RE = /^[a-z][a-z0-9]*(?:[A-Z][a-z0-9]*)+$/;
+const SNAKE_CASE_TECH_RE = /^[a-z][a-z0-9]*(?:_[a-z0-9]+)+$/;
+const SHORT_TECH_RE = /^(?:cvr|uv|pv|aov)$/i;
+const ALLOWED_BUSINESS_ACRONYMS_RE = /^(?:SKU|SPU|ROI|ROAS|ERP|GMV|POP|VIP|B2B|B2C|W|KW|ID|NO\.?)$/i;
+
+export function isInternalTechnicalHeader(column: string): boolean {
+  const trimmed = safeTrim(column);
+  if (!trimmed || trimmed.length > 80 || CHINESE_CHAR_RE.test(trimmed)) return false;
+  if (ALLOWED_BUSINESS_ACRONYMS_RE.test(trimmed)) return false;
+  return (
+    isCentsColumn(trimmed)
+    || isRateColumn(trimmed)
+    || isPctColumn(trimmed)
+    || SHORT_TECH_RE.test(trimmed)
+    || CAMEL_CASE_TECH_RE.test(trimmed)
+    || SNAKE_CASE_TECH_RE.test(trimmed)
+  );
+}
+
 export function formatArtifactToolTitle(sourceTool: string, rawTitle: string): string {
   const trimmedTitle = safeTrim(rawTitle);
   const trimmedTool = safeTrim(sourceTool);

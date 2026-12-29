@@ -13,7 +13,8 @@ import { piLiveText } from "@/lib/ai/pi-live-text";
 import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type ClipboardEvent, type DragEvent, type FormEvent, type ReactNode, type RefObject } from "react";
 import type { AppCurrentUser } from "./shell/view-contract";
 import { SearchableSelect } from "./ui/searchable-select";
-import { AiMarkdown } from "./ai-chat-workbench";
+import { AiMarkdown, SENTENCE_ERROR_REASON_OPTIONS } from "./ai-chat-workbench";
+import type { AiResearchPlan, AiSentenceErrorReason } from "@/lib/ai/model-generation";
 import type { AnalysisOptions } from "./ai-codex-analysis";
 import { renderAnalysisFencesToReadableMarkdown } from "@/lib/ai/codex-analysis";
 import { buildAiPageContextPrompt, type AiPageContext } from "@/lib/ai/page-context";
@@ -291,6 +292,63 @@ const AGENT_PERM_LABELS: Record<AgentPermissionChoice, string> = {
   full_auto: "全程自动授权",
 };
 
+const INTERNAL_TOPIC_PATTERNS: ReadonlyArray<{ label: string; re: RegExp }> = [
+  { label: "手机号", re: /(?<!\d)1[3-9]\d{9}(?!\d)/g },
+  { label: "内部标识/表名", re: /\b(?:teruisi|storeKey|netSalesCents|grossMarginRate|ai-conversation-[\w-]+|pi-session-[\w-]+|att_[\w-]+|127\.0\.0\.1|[a-z0-9-]+\.(?:local|internal|lan))\b/gi },
+  { label: "内部仓/ERP名", re: /(?:刷刷仓|吉客云)/g },
+  { label: "内部金额/成本数", re: /(?:净销售额|货品成本|成本额|毛利额|毛利率|结算价|保本\s*ROI)\s*[:：]?\s*[¥￥]?\s*\d[\d,]*(?:\.\d+)?\s*(?:万元|元|分|%)?/gi },
+];
+
+const FORBIDDEN_DOMAIN_SUFFIX_RE = /\.(?:local|localhost|internal|lan|test|invalid|home\.arpa)$/i;
+
+export function detectInternalDataInResearchTopic(topic: string): { hasRisk: boolean; matches: string[]; cleaned: string } {
+  const input = (topic || "").slice(0, 600);
+  if (!input.trim()) return { hasRisk: false, matches: [], cleaned: "" };
+  const matches: string[] = [];
+  let cleaned = input;
+  for (const rule of INTERNAL_TOPIC_PATTERNS) {
+    const found = input.match(rule.re);
+    if (found?.length) {
+      matches.push(`${rule.label}（${found.slice(0, 2).join("、")}）`);
+      cleaned = cleaned.replace(rule.re, " ").replace(/\s{2,}/g, " ").trim();
+    }
+  }
+  return { hasRisk: matches.length > 0, matches, cleaned };
+}
+
+export function normalizeResearchPlanInput(input: {
+  topicScope: string;
+  allowedDomainsText: string;
+  officialOnly: boolean;
+  maxSearchCalls: number;
+}): AiResearchPlan {
+  const allowedDomains = Array.from(
+    new Set(
+      (input.allowedDomainsText || "")
+        .split(/[,，\s]+/)
+        .map((d) => d.trim().toLowerCase().replace(/^https?:\/\//, "").replace(/\/.*$/, ""))
+        .filter((d) => {
+          if (!d || d.length > 253 || d.includes("..") || FORBIDDEN_DOMAIN_SUFFIX_RE.test(d)) return false;
+          const labels = d.split(".");
+          if (labels.length < 2) return false;
+          const tld = labels[labels.length - 1]!;
+          if (!/^[a-z]{2,24}$/.test(tld)) return false;
+          return labels.every((lbl) => lbl.length >= 1 && lbl.length <= 63 && /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(lbl));
+        }),
+    ),
+  ).slice(0, 12);
+  const clampedCalls = Math.min(6, Math.max(1, Math.round(Number.isFinite(input.maxSearchCalls) ? input.maxSearchCalls : 4)));
+  return {
+    topicScope: (input.topicScope || "").trim().slice(0, 300),
+    allowedDomains,
+    blockedDomains: [],
+    officialOnly: Boolean(input.officialOnly),
+    preferOfficialPrimary: true,
+    markSnippetOnly: true,
+    maxSearchCalls: clampedCalls,
+  };
+}
+
 export default function AiPiAgentView({ currentUser, initialContextPrompt = "", initialPageContext = null, contextRequestId = 0, handoffTask = null, onHandoffApplied, embedded = false, foreground = true, composerModeControl, browserContinueRef }: { currentUser: AppCurrentUser | null; initialContextPrompt?: string; initialPageContext?: AiPageContext | null; contextRequestId?: number; /** B3: set by AiConversationWorkspace when a Chat "交给 Agent" card is pressed. Appended (never overwriting) to any draft already in progress, then onHandoffApplied clears it on the caller's side so the same handoff (same nonce) cannot be applied twice even if this component remounts. Never auto-sent. */ handoffTask?: { text: string; nonce: number; preferredEngine?: "codex"; files?: File[]; structuredHandoff?: AiStructuredHandoffPayload } | null; onHandoffApplied?: () => void; embedded?: boolean; foreground?: boolean; composerModeControl?: ReactNode; browserContinueRef?: RefObject<BrowserContinueHandler | null> }) {
   const canWrite = !!currentUser && currentUser.role !== "viewer";
   const storageKey = `ai-pi-v1:${currentUser?.email ?? "anonymous"}`;
@@ -318,6 +376,19 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
   const [draftFullAuto, setDraftFullAuto] = useState(false);
   const [updatingAuth, setUpdatingAuth] = useState(false);
   const [networkEnabled, setNetworkEnabled] = useState(false);
+  const [researchPlanOpen, setResearchPlanOpen] = useState(true);
+  const [researchTopicScope, setResearchTopicScope] = useState("");
+  const [researchAllowedDomainsText, setResearchAllowedDomainsText] = useState("");
+  const [researchOfficialOnly, setResearchOfficialOnly] = useState(false);
+  const [researchMaxSearchCalls, setResearchMaxSearchCalls] = useState(4);
+  const [piFbOpen, setPiFbOpen] = useState(false);
+  const [piFbSentence, setPiFbSentence] = useState("");
+  const [piFbReason, setPiFbReason] = useState<AiSentenceErrorReason>("wrong_number");
+  const [piFbNote, setPiFbNote] = useState("");
+  const [piFbSaving, setPiFbSaving] = useState(false);
+  const [piFbWithdrawingId, setPiFbWithdrawingId] = useState("");
+  const [piFbError, setPiFbError] = useState("");
+  const [piFbItems, setPiFbItems] = useState<Array<{ id: string; version: number; status: string; targetRef: string; newValue: Record<string, unknown> }>>([]);
   const [imageGenEnabled, setImageGenEnabled] = useState(false);
   const [browserChoice, setBrowserChoice] = useState<BrowserChoice>(null);
   const [imageProfileId, setImageProfileId] = useState("");
@@ -489,6 +560,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
     setFilePreviews({}); setPreviewImage(null); setStagedFiles([]); setFileIssues([]); setLargeFileSuggestion(null);
     setCompareFile(undefined); setPreviewFile(undefined); setHistorySelections([]);
     setHistoryOpen(false); setQueueEdit(null); setQueueNotice(null); setNotice(""); setUnseen(false); setShowReturn(false);
+    setPiFbOpen(false); setPiFbSentence(""); setPiFbNote(""); setPiFbError(""); setPiFbItems([]);
   }, [clearStreamDelay]);
   const denyAccess = useCallback(() => {
     generation.current++;
@@ -521,6 +593,8 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
     setStagedFiles([]);
     setFilePreviews({}); setPreviewImage(null);
     setSessionId(id); setDraftFullAuto(false); setBusinessActions([]); setNetworkEnabled(false); setImageGenEnabled(false); setDetail(null); setEvents([]); setFileIds([]); setSkillRefs([]); setScope({ warehouses: "", channels: "", platforms: "" }); setShopName(""); setForbidden(false); setError(""); setNotice(""); setReceivedHandoff(null);
+    setResearchTopicScope(""); setResearchAllowedDomainsText(""); setResearchOfficialOnly(false); setResearchMaxSearchCalls(4);
+    setPiFbOpen(false); setPiFbSentence(""); setPiFbNote(""); setPiFbError(""); setPiFbItems([]);
     if (id) handoffClaimedRef.current = false;
     if (!keepBrowserChoice) setBrowserChoice(null);
     setSkillMenuOpen(false); setMentionDismissed(true); setMentionIndex(0); setThinkingOverride(null);
@@ -542,6 +616,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
     // Always reset execution/network/browser/image/business privileges to safe defaults.
     // Note: functional updater preserves tests/ai-browser-control.test.ts literal call count.
     setDraftFullAuto(false);
+    setResearchTopicScope(""); setResearchAllowedDomainsText(""); setResearchOfficialOnly(false); setResearchMaxSearchCalls(4);
     setAgentPermPref("plan");
     setNetworkEnabled(() => false);
     setImageGenEnabled(false);
@@ -1497,13 +1572,36 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
   // whenever this session carries a single-shop selection. Hiding the
   // toggles here is only the UX half; both are still enforced server-side
   // regardless of what this client sends.
-  const networkToolsAvailable = isNetworkAdmin && effectivePerm !== "plan" && !detail?.session.shopSelection;
+  const networkToolsAvailable = isNetworkAdmin && effectivePerm !== "plan" && !(shopSelection ?? detail?.session.shopSelection);
   // A draft has no server mode yet and is always created in execute mode, whatever the
   // permission picker's default shows; an existing session follows its own mode.
   const browserReason = browserSwitchReason({ planMode: !!sessionId && effectivePerm === "plan", shopSelected: !!(shopSelection ?? detail?.session.shopSelection), status: browserStatus });
   const browserButton = browserSwitch({ choice: browserChoice, fullAuto: isSessionFullAuto, reason: browserReason });
-  const networkPayload = browserNetworkPayload({ available: networkToolsAvailable, search: networkEnabled, image: imageGenReady,
+  const piFbOpRef = useRef("");
+  piFbOpRef.current = latest?.id ?? "";
+  useEffect(() => {
+    setPiFbOpen(false);
+    setPiFbSentence("");
+    setPiFbNote("");
+    setPiFbError("");
+    setPiFbItems([]);
+  }, [sessionId, latest?.id]);
+
+  const researchTopicRisk = useMemo(() => detectInternalDataInResearchTopic(researchTopicScope), [researchTopicScope]);
+  const normalizedResearchPlan = useMemo(
+    () => normalizeResearchPlanInput({
+      topicScope: researchTopicScope,
+      allowedDomainsText: researchAllowedDomainsText,
+      officialOnly: researchOfficialOnly,
+      maxSearchCalls: researchMaxSearchCalls,
+    }),
+    [researchTopicScope, researchAllowedDomainsText, researchOfficialOnly, researchMaxSearchCalls],
+  );
+  const rawNetworkPayload = browserNetworkPayload({ available: networkToolsAvailable, search: networkEnabled, image: imageGenReady,
     imageProfileId, imageSize, browser: isNetworkAdmin && browserButton.on });
+  const networkPayload = rawNetworkPayload.network && networkEnabled && networkToolsAvailable
+    ? { network: { ...rawNetworkPayload.network, researchPlan: normalizedResearchPlan } }
+    : rawNetworkPayload;
   // Follow-up after a confirmed browser action (the pending bar asks through browserContinueRef).
   // mutate is read through a ref: handing it straight to the hook makes the React lint distrust every state setter.
   const mutateRef = useRef<typeof mutate | null>(null);
@@ -2016,6 +2114,157 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
           {latest?.status === "succeeded" && !frozen && <div className="ai-pi-completed" role="status"><strong>任务已完成</strong><button type="button" className="ai-workbench-text" disabled={finalAnswerSeq === undefined} onClick={() => lastAnswer.current?.scrollIntoView({ block: "start" })}>{finalAnswerSeq === undefined ? eventsCaughtUp ? "本轮未返回正文" : "正在恢复结果…" : "跳至结论"}</button>{completedFiles.map(file => <PiFileDownload key={file.id} file={file}/>)}</div>}
           {!!visibleProcess.length && <details className="ai-workbench-execution"><summary>执行步骤 ({visibleProcess.length})</summary><ol className="ai-pi-events">{visibleProcess.map(item => <li key={item.eventSeq}><strong>#{item.eventSeq} {({ status: "状态", tool_start: "工具开始", tool_end: "工具完成", error: "执行异常", file_ready: "文件就绪", usage: "用量", notice: "提示", reasoning_summary: "思考摘要", subagent: "子代理" } as Record<string, string>)[item.type] || item.type}</strong><PiProcessEntry item={item} isCodex={isCodexSession} /></li>)}</ol></details>}
           </>}
+          {latest && ["succeeded", "failed", "canceled", "unknown", "frozen"].includes(latest.status) && (
+            <div className="ai-pi-task-feedback-wrap">
+              <div className="ai-pi-task-feedback-bar">
+                <button
+                  type="button"
+                  className="ai-workbench-text"
+                  onClick={() => {
+                    const nextOpen = !piFbOpen;
+                    setPiFbOpen(nextOpen);
+                    if (nextOpen) {
+                      const startedOpId = latest.id;
+                      setPiFbError("");
+                      void fetch(`/api/ai/pi/operations/${encodeURIComponent(startedOpId)}/feedback`, { cache: "no-store" })
+                        .then(async (res) => {
+                          if (!res.ok || piFbOpRef.current !== startedOpId) return;
+                          const body = await res.json().catch(() => null) as { items?: Array<{ id: string; version: number; status: string; targetRef: string; newValue: Record<string, unknown> }> } | null;
+                          if (piFbOpRef.current === startedOpId && Array.isArray(body?.items)) setPiFbItems(body.items);
+                        })
+                        .catch(() => undefined);
+                    }
+                  }}
+                >
+                  {piFbOpen ? "收起句级纠偏反馈" : "句级纠偏反馈"}
+                </button>
+                {piFbItems.filter((x) => x.status === "confirmed").length > 0 && (
+                  <small className="ai-pi-fb-count">已记录 {piFbItems.filter((x) => x.status === "confirmed").length} 条</small>
+                )}
+              </div>
+              {piFbOpen && (
+                <div className="ai-pi-task-feedback-panel">
+                  <small className="ai-composer-note">针对本轮已结束任务的报告纠偏（仅作用于本报告，不自动篡改公司统一口径）。</small>
+                  <label className="ai-composer-field">
+                    <span>问题句 / 段落位置</span>
+                    <textarea rows={2} maxLength={300} value={piFbSentence} onChange={(e) => setPiFbSentence(e.target.value)} placeholder="粘贴需要纠偏的句子或指标描述…" />
+                  </label>
+                  <div className="ai-fb-pills">
+                    {SENTENCE_ERROR_REASON_OPTIONS.map((opt) => (
+                      <button
+                        key={opt.code}
+                        type="button"
+                        className={`ai-fb-pill${piFbReason === opt.code ? " is-selected" : ""}`}
+                        onClick={() => setPiFbReason(opt.code)}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                  <label className="ai-composer-field">
+                    <span>纠正说明（可选）</span>
+                    <input value={piFbNote} maxLength={300} onChange={(e) => setPiFbNote(e.target.value)} placeholder="说明正确口径或希望调整的表达" />
+                  </label>
+                  {piFbError && <p role="alert" className="ai-workbench-feedback is-error">{piFbError}</p>}
+                  <div className="ai-composer-pop-actions">
+                    <button
+                      type="button"
+                      className="is-primary"
+                      disabled={piFbSaving || !piFbSentence.trim()}
+                      onClick={() => {
+                        void (async () => {
+                          const startedOpId = latest.id;
+                          setPiFbSaving(true);
+                          setPiFbError("");
+                          try {
+                            const nonce = Math.random().toString(36).slice(2, 8);
+                            const refText = `op:${startedOpId.slice(-12)}:${piFbReason}:${nonce}`;
+                            const res = await fetch(`/api/ai/pi/operations/${encodeURIComponent(startedOpId)}/feedback`, {
+                              method: "POST",
+                              headers: { "content-type": "application/json" },
+                              body: JSON.stringify({
+                                targetKind: "section",
+                                targetRef: refText,
+                                newValue: {
+                                  selectedSentence: piFbSentence.trim(),
+                                  errorReason: piFbReason,
+                                  effectScope: "this_turn",
+                                  correctionNote: piFbNote.trim(),
+                                },
+                                appliesTo: "this_report",
+                                source: "user",
+                                confirmed: true,
+                              }),
+                            });
+                            if (piFbOpRef.current !== startedOpId) return;
+                            const body = await res.json().catch(() => null) as { item?: { id: string; version: number; status: string; targetRef: string; newValue: Record<string, unknown> }; error?: string } | null;
+                            if (!res.ok) {
+                              setPiFbError(body?.error || (res.status === 422 ? "公司统一业务口径受最高层保护，不会被个人反馈篡改。" : "提交纠偏失败"));
+                              return;
+                            }
+                            if (body?.item) setPiFbItems((cur) => [body.item!, ...cur]);
+                            setPiFbSentence("");
+                            setPiFbNote("");
+                          } finally {
+                            if (piFbOpRef.current === startedOpId) setPiFbSaving(false);
+                          }
+                        })();
+                      }}
+                    >
+                      {piFbSaving ? "提交中…" : "提交纠偏"}
+                    </button>
+                  </div>
+                  {piFbItems.length > 0 && (
+                    <ul className="ai-pi-fb-list">
+                      {piFbItems.slice(0, 6).map((item) => (
+                        <li key={item.id} className={item.status === "withdrawn" ? "is-withdrawn" : undefined}>
+                          <span>
+                            <strong>{SENTENCE_ERROR_REASON_OPTIONS.find((x) => x.code === String(item.newValue?.errorReason ?? ""))?.label ?? "纠偏"}</strong>
+                            {" · "}
+                            {String(item.newValue?.selectedSentence ?? item.targetRef).slice(0, 48)}
+                          </span>
+                          {item.status === "confirmed" ? (
+                            <button
+                              type="button"
+                              className="ai-workbench-text"
+                              disabled={piFbWithdrawingId === item.id}
+                              onClick={() => {
+                                if (piFbWithdrawingId === item.id) return;
+                                const startedOpId = latest.id;
+                                setPiFbWithdrawingId(item.id);
+                                setPiFbError("");
+                                void fetch(`/api/ai/pi/operations/${encodeURIComponent(startedOpId)}/feedback/${encodeURIComponent(item.id)}/withdraw`, {
+                                  method: "POST",
+                                  headers: { "content-type": "application/json" },
+                                  body: JSON.stringify({ expectedVersion: item.version }),
+                                }).then(async (r) => {
+                                  if (piFbOpRef.current !== startedOpId) return;
+                                  if (r.ok) {
+                                    setPiFbItems((cur) => cur.map((x) => (x.id === item.id ? { ...x, status: "withdrawn" } : x)));
+                                  } else {
+                                    const errBody = await r.json().catch(() => null) as { error?: string } | null;
+                                    setPiFbError(errBody?.error || "撤回纠偏失败，请刷新后重试。");
+                                  }
+                                }).catch(() => {
+                                  if (piFbOpRef.current === startedOpId) setPiFbError("撤回请求失败，请检查网络后重试。");
+                                }).finally(() => {
+                                  setPiFbWithdrawingId((cur) => (cur === item.id ? "" : cur));
+                                });
+                              }}
+                            >
+                              {piFbWithdrawingId === item.id ? "撤回中…" : "撤回"}
+                            </button>
+                          ) : (
+                            <em>{item.status === "withdrawn" ? "已撤回" : "已替代"}</em>
+                          )}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
           {!!detail?.files.length && (!shared || !isCodexSession) && (isCodexSession
             ? <details className="ai-pi-files"><summary>选择本轮附件 · 最近 {detail.files.length} 个文件</summary>
                 {detail.files.map(renderFile)}
@@ -2112,6 +2361,93 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
                     )}
                   </div>
                 </details>
+              )}
+              {(networkEnabled || receivedHandoff?.targetMode === "research") && (
+                <section className="ai-research-plan-card" aria-label="受控联网研究计划卡">
+                  <header className="ai-research-plan-head">
+                    <div>
+                      <strong>受控联网研究计划卡</strong>
+                      <small>开始前可收窄主题与来源域名，严禁内数外发</small>
+                    </div>
+                    <button type="button" className="ai-workbench-text" onClick={() => setResearchPlanOpen((v) => !v)}>
+                      {researchPlanOpen ? "收起" : "展开微调"}
+                    </button>
+                  </header>
+                  <div className="ai-research-rule-badges">
+                    <span className="ai-research-rule-badge">✓ 自动合并同源转载，最新官方原文优先</span>
+                    <span className="ai-research-rule-badge">✓ 未读一手正文强制标“仅见摘要”</span>
+                  </div>
+                  {(!networkEnabled || !networkToolsAvailable) && (
+                    <div className="ai-research-risk-banner" role="status">
+                      <span>
+                        {!networkToolsAvailable
+                          ? "当前为单店范围、计划模式或非管理员身份，系统不会外发联网搜索请求；该研究计划仅作备忘展示。"
+                          : "当前未开启「联网搜索」开关，研究计划暂不会随消息下发；如需联网研究，请在下方 + 菜单开启。"}
+                      </span>
+                    </div>
+                  )}
+                  {researchPlanOpen && (
+                    <div className="ai-research-plan-body">
+                      <label className="ai-composer-field">
+                        <span>研究主题边界（topicScope，最多 300 字）</span>
+                        <input
+                          type="text"
+                          maxLength={300}
+                          value={researchTopicScope}
+                          disabled={!writable}
+                          placeholder="例如：2026 年商用净水设备国家能效标准最新修订公告"
+                          onChange={(e) => setResearchTopicScope(e.target.value)}
+                        />
+                      </label>
+                      {researchTopicRisk.hasRisk && (
+                        <div className="ai-research-risk-banner" role="alert">
+                          <span>检测到疑似内部敏感信息：{researchTopicRisk.matches.join("、")}，公网搜索将被服务端拦截。</span>
+                          <button
+                            type="button"
+                            className="ai-vision-switch-btn"
+                            onClick={() => setResearchTopicScope(researchTopicRisk.cleaned)}
+                          >
+                            一键清洗内部数字
+                          </button>
+                        </div>
+                      )}
+                      <div className="ai-research-plan-grid">
+                        <label className="ai-composer-field">
+                          <span>来源域名约束</span>
+                          <select
+                            value={researchOfficialOnly ? "official" : "public"}
+                            disabled={!writable}
+                            onChange={(e) => setResearchOfficialOnly(e.target.value === "official")}
+                          >
+                            <option value="public">不限公网源（优先官方原文）</option>
+                            <option value="official">仅官方与权威公告源</option>
+                          </select>
+                        </label>
+                        <label className="ai-composer-field">
+                          <span>最大搜索次数（1~6 次）</span>
+                          <input
+                            type="number"
+                            min={1}
+                            max={6}
+                            value={researchMaxSearchCalls}
+                            disabled={!writable}
+                            onChange={(e) => setResearchMaxSearchCalls(Math.min(6, Math.max(1, Number(e.target.value) || 4)))}
+                          />
+                        </label>
+                      </div>
+                      <label className="ai-composer-field">
+                        <span>自定义限定域名白名单（逗号分隔，可选）</span>
+                        <input
+                          type="text"
+                          value={researchAllowedDomainsText}
+                          disabled={!writable}
+                          placeholder="例如：gov.cn, jd.com"
+                          onChange={(e) => setResearchAllowedDomainsText(e.target.value)}
+                        />
+                      </label>
+                    </div>
+                  )}
+                </section>
               )}
               {(fileIds.some(id => !!filePreviews[id]) || stagedFiles.some(f => !!f.previewUrl)) && (
                 <div className="ai-composer-images" aria-label="本轮已附带图片">

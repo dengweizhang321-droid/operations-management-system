@@ -1,3 +1,12 @@
+import {
+  formatArtifactColumnHeader,
+  formatArtifactDisplayCell,
+  isCentsColumn,
+  isInternalTechnicalHeader,
+  isPctColumn,
+  isRateColumn,
+} from "./artifact-format";
+
 export type Point = {label: string; value: number | null; previous?: number | null; change?: string | null};
 export type ChartSeries = {
   key: string; label: string; unit?: string; kind?: "bar" | "line" | "dashed"; values: Array<number | null>;
@@ -168,17 +177,272 @@ export function parseAnalysisBlock(block: string, raw: string) {
 }
 
 /**
- * Convert ```analysis JSON fences into human-readable Markdown (KPI bullets + GFM table)
- * for clipboard copy, memory prefill, and offline HTML/MD report exports.
+ * Detect leaked raw structured JSON fences or unparsed analysis/clarify payloads.
+ */
+export function containsRawStructuredJsonLeak(text: string): boolean {
+  if (!text) return false;
+  if (/^[ \t]*(?:`{3,}|~{3,})[ \t]*(?:analysis|clarify)\b/im.test(text)) return true;
+  if (/\{\s*"(?:metrics|chart|clarification)"\s*:/.test(text)) return true;
+  return false;
+}
+
+function tryLooseJsonParse(raw: string): Record<string, unknown> | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const candidates = [
+    trimmed,
+    trimmed.replace(/,\s*([}\]])/g, "$1"),
+  ];
+  const firstBrace = trimmed.indexOf("{");
+  const lastBrace = trimmed.lastIndexOf("}");
+  if (firstBrace >= 0 && lastBrace > firstBrace) {
+    const slice = trimmed.slice(firstBrace, lastBrace + 1);
+    candidates.push(slice, slice.replace(/,\s*([}\]])/g, "$1"));
+  }
+  for (const candidate of candidates) {
+    try {
+      const parsed = JSON.parse(candidate);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch { /* try next candidate */ }
+  }
+  return null;
+}
+
+function formatReadableValue(rawKey: string, val: unknown, unit?: string): string {
+  if (val === null || val === undefined || val === "") return "缺测";
+  const normUnit = (unit || "").trim();
+  if (typeof val === "number") {
+    if (!Number.isFinite(val)) return "缺测";
+    const explicitYuan = normUnit === "元" || normUnit === "万元";
+    const explicitPct = normUnit === "%";
+    if (isCentsColumn(rawKey) && !explicitYuan) {
+      return formatArtifactDisplayCell(rawKey, val);
+    }
+    if (isRateColumn(rawKey) && !explicitPct) {
+      return formatArtifactDisplayCell(rawKey, val);
+    }
+    if (isPctColumn(rawKey) || explicitPct) {
+      const displayNum = Number.isInteger(val) ? String(val) : val.toFixed(2);
+      return `${displayNum}%`;
+    }
+    if (explicitYuan) {
+      const formatted = Number.isInteger(val)
+        ? val.toLocaleString("zh-CN")
+        : val.toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+      return `${formatted}${normUnit}`;
+    }
+    const base = Number.isInteger(val)
+      ? val.toLocaleString("zh-CN")
+      : val.toLocaleString("zh-CN", { maximumFractionDigits: 2 });
+    return normUnit ? `${base}${normUnit}` : base;
+  }
+  if (typeof val === "boolean") return val ? "是" : "否";
+  if (typeof val === "string") {
+    const s = val.trim();
+    return normUnit && s && !s.endsWith(normUnit) && /^[+−-]?(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?$/.test(s) ? `${s}${normUnit}` : (s || "—");
+  }
+  return "—";
+}
+
+function appendUnitIfMissing(label: string, unit?: string): string {
+  const normUnit = (unit || "").trim();
+  if (!normUnit || /[（(]/.test(label)) return label;
+  return `${label}（${normUnit}）`;
+}
+
+function sanitizeReadableLabel(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "指标";
+  if (isInternalTechnicalHeader(trimmed)) return formatArtifactColumnHeader(trimmed);
+  return trimmed;
+}
+
+function renderClarifyObjectToMarkdown(rawObj: Record<string, unknown>): string[] {
+  const obj = rawObj.clarification && typeof rawObj.clarification === "object" && !Array.isArray(rawObj.clarification)
+    ? rawObj.clarification as Record<string, unknown>
+    : rawObj;
+  const lines: string[] = [];
+  const question = typeof obj.question === "string" && obj.question.trim() ? obj.question.trim() : "请确认查询范围";
+  lines.push(`**${question}**`);
+  const options = Array.isArray(obj.options) ? obj.options : [];
+  for (const opt of options) {
+    if (typeof opt === "string" && opt.trim()) {
+      lines.push(`- ${opt.trim()}`);
+    } else if (opt && typeof opt === "object" && !Array.isArray(opt)) {
+      const rec = opt as Record<string, unknown>;
+      const label = typeof rec.label === "string" ? rec.label.trim() : "";
+      if (!label) continue;
+      const desc = typeof rec.description === "string" && rec.description.trim() ? `：${rec.description.trim()}` : "";
+      const tag = rec.recommended === true ? "（推荐）" : "";
+      lines.push(`- ${label}${tag}${desc}`);
+    }
+  }
+  return lines;
+}
+
+function renderLooseAnalysisObjectToMarkdown(obj: Record<string, unknown>): string[] {
+  const out: string[] = [];
+  const rawMetrics = Array.isArray(obj.metrics) ? obj.metrics : [];
+  if (rawMetrics.length) {
+    out.push("**核心指标**");
+    for (const item of rawMetrics) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+      const m = item as Record<string, unknown>;
+      const rawLabel = typeof m.label === "string" ? m.label : (typeof m.key === "string" ? m.key : "指标");
+      const label = sanitizeReadableLabel(rawLabel);
+      const unit = typeof m.unit === "string" && m.unit.trim() ? m.unit.trim() : undefined;
+      const formattedVal = formatReadableValue(rawLabel, m.value as unknown, unit);
+      const delta = splitMetricChanges({
+        change: typeof m.change === "string" ? m.change : undefined,
+        mom: typeof m.mom === "string" ? m.mom : undefined,
+        yoy: typeof m.yoy === "string" ? m.yoy : undefined,
+      });
+      const deltaText = [delta.top, delta.bottom].filter(Boolean).join("，");
+      out.push(`- ${label}：${formattedVal}${deltaText ? `（${deltaText}）` : ""}`);
+    }
+    out.push("");
+  }
+
+  const rawChart = obj.chart && typeof obj.chart === "object" && !Array.isArray(obj.chart)
+    ? obj.chart as Record<string, unknown>
+    : null;
+  if (rawChart && Array.isArray(rawChart.points) && rawChart.points.length) {
+    const title = typeof rawChart.title === "string" && rawChart.title.trim() ? rawChart.title.trim() : "数据分析明细";
+    const chartUnit = typeof rawChart.unit === "string" && rawChart.unit.trim() ? rawChart.unit.trim() : "";
+    const unitSuffix = chartUnit ? `（${chartUnit}）` : "";
+    const rawDim = typeof rawChart.dimension === "string" && rawChart.dimension.trim() ? rawChart.dimension.trim() : "项目";
+    const first = sanitizeReadableLabel(rawDim);
+    const points = rawChart.points.filter((p): p is Record<string, unknown> => Boolean(p && typeof p === "object" && !Array.isArray(p)));
+    const total = rawChart.total && typeof rawChart.total === "object" && !Array.isArray(rawChart.total)
+      ? rawChart.total as Record<string, unknown>
+      : null;
+    const allPts = total ? [...points, total] : points;
+    const rawSeries = Array.isArray(rawChart.series)
+      ? rawChart.series.filter((s): s is Record<string, unknown> => Boolean(s && typeof s === "object" && !Array.isArray(s)))
+      : [];
+    const hasPrev = allPts.some(p => p.previous !== undefined);
+    out.push(`**${title}**${chartUnit && !rawSeries.length ? `（单位：${chartUnit}）` : ""}`);
+    if (rawSeries.length) {
+      const headers = [first, ...rawSeries.map((s, idx) => {
+        const key = typeof s.key === "string" ? s.key : "";
+        const rawLabel = typeof s.label === "string" ? s.label : (key || `系列${idx + 1}`);
+        const sLabel = sanitizeReadableLabel(rawLabel);
+        const sUnit = typeof s.unit === "string" && s.unit.trim() ? s.unit.trim() : "";
+        return appendUnitIfMissing(sLabel, sUnit);
+      })];
+      out.push(`| ${headers.join(" | ")} |`);
+      out.push(`| ${headers.map(() => "---").join(" | ")} |`);
+      points.forEach((p, idx) => {
+        const label = typeof p.label === "string" ? p.label : `第${idx + 1}项`;
+        const cells = rawSeries.map((s) => {
+          const vals = Array.isArray(s.values) ? s.values : [];
+          const key = typeof s.key === "string" ? s.key : (typeof s.label === "string" ? s.label : "");
+          const sUnit = typeof s.unit === "string" ? s.unit : undefined;
+          return formatReadableValue(key, vals[idx], sUnit);
+        });
+        out.push(`| ${label} | ${cells.join(" | ")} |`);
+      });
+    } else if (hasPrev) {
+      const prevHeader = appendUnitIfMissing(sanitizeReadableLabel(typeof rawChart.previousLabel === "string" ? rawChart.previousLabel : "上期"), chartUnit);
+      const curHeader = appendUnitIfMissing(sanitizeReadableLabel(typeof rawChart.currentLabel === "string" ? rawChart.currentLabel : "本期"), chartUnit);
+      const chgHeader = typeof rawChart.changeLabel === "string" && rawChart.changeLabel.trim() ? rawChart.changeLabel.trim() : "变动";
+      out.push(`| ${first} | ${prevHeader} | ${curHeader} | ${chgHeader} |`);
+      out.push("| --- | --- | --- | --- |");
+      for (const p of allPts) {
+        const label = typeof p.label === "string" ? p.label : "—";
+        out.push(`| ${label} | ${formatReadableValue("", p.previous)} | ${formatReadableValue("", p.value)} | ${typeof p.change === "string" && p.change.trim() ? p.change.trim() : "—"} |`);
+      }
+    } else {
+      const curHeader = appendUnitIfMissing(sanitizeReadableLabel(typeof rawChart.currentLabel === "string" ? rawChart.currentLabel : title), chartUnit);
+      out.push(`| ${first} | ${curHeader} |`);
+      out.push("| --- | --- |");
+      for (const p of allPts) {
+        const label = typeof p.label === "string" ? p.label : "—";
+        out.push(`| ${label} | ${formatReadableValue("", p.value)} |`);
+      }
+    }
+    out.push("");
+  }
+
+  // Fallback for loose table / rows payloads inside analysis blocks
+  const tableObj = obj.table && typeof obj.table === "object" && !Array.isArray(obj.table)
+    ? obj.table as Record<string, unknown>
+    : null;
+  const rawCols = Array.isArray(tableObj?.columns)
+    ? tableObj!.columns
+    : Array.isArray(tableObj?.headers)
+      ? tableObj!.headers
+      : Array.isArray(obj.columns)
+        ? obj.columns
+        : null;
+  const rawRows = Array.isArray(tableObj?.rows)
+    ? tableObj!.rows
+    : Array.isArray(obj.rows)
+      ? obj.rows
+      : null;
+  if (rawRows && rawRows.length) {
+    const firstRow = rawRows[0];
+    const colKeys = rawCols && rawCols.length
+      ? rawCols.map((c) => String(c))
+      : firstRow && typeof firstRow === "object" && !Array.isArray(firstRow)
+        ? Object.keys(firstRow as Record<string, unknown>)
+        : [];
+    if (colKeys.length) {
+      const displayHeaders = colKeys.map((k) => sanitizeReadableLabel(k));
+      out.push(`| ${displayHeaders.join(" | ")} |`);
+      out.push(`| ${displayHeaders.map(() => "---").join(" | ")} |`);
+      for (const r of rawRows.slice(0, 100)) {
+        if (Array.isArray(r)) {
+          out.push(`| ${colKeys.map((k, idx) => formatReadableValue(k, r[idx])).join(" | ")} |`);
+        } else if (r && typeof r === "object") {
+          const rec = r as Record<string, unknown>;
+          out.push(`| ${colKeys.map((k) => formatReadableValue(k, rec[k])).join(" | ")} |`);
+        }
+      }
+      out.push("");
+    }
+  }
+
+  if (typeof obj.question === "string" && Array.isArray(obj.options)) {
+    out.push(...renderClarifyObjectToMarkdown(obj), "");
+  }
+
+  if (typeof obj.note === "string" && obj.note.trim()) {
+    out.push(`> 说明：${obj.note.trim()}`);
+    out.push("");
+  }
+  const meta = [
+    typeof obj.source === "string" && obj.source.trim() ? `来源：${obj.source.trim()}` : "",
+    typeof obj.version === "string" && obj.version.trim() ? `版本：${obj.version.trim()}` : "",
+    typeof obj.asOf === "string" && obj.asOf.trim() ? `截至：${obj.asOf.trim()}` : "",
+    typeof obj.filters === "string" && obj.filters.trim() ? `筛选：${obj.filters.trim()}` : "",
+  ].filter(Boolean);
+  if (meta.length) {
+    out.push(`> ${meta.join(" · ")}`);
+    out.push("");
+  }
+  if (typeof obj.next === "string" && obj.next.trim()) {
+    out.push(`下一步建议：${obj.next.trim()}`);
+    out.push("");
+  }
+  return out;
+}
+
+/**
+ * Convert ```analysis and ```clarify JSON fences into human-readable Markdown
+ * (KPI bullets + GFM table) for clipboard copy, memory prefill, and offline
+ * HTML/MD/XLSX exports. Never leaks raw JSON fences or unparsed payloads.
  */
 export function renderAnalysisFencesToReadableMarkdown(markdown: string): string {
-  if (!markdown.includes("analysis")) return markdown;
+  if (!/analysis|clarify/i.test(markdown)) return markdown;
   const lines = markdown.replace(/\r\n/g, "\n").split("\n");
   const out: string[] = [];
   let i = 0;
   while (i < lines.length) {
     const line = lines[i] ?? "";
-    const open = /^(\s*)(`{3,}|~{3,})analysis[ \t]*$/.exec(line);
+    const open = /^(\s*)(`{3,}|~{3,})[ \t]*(analysis|clarify)(?:[ \t]+[^\n]*)?$/i.exec(line);
     if (!open) {
       out.push(line);
       i += 1;
@@ -186,6 +450,7 @@ export function renderAnalysisFencesToReadableMarkdown(markdown: string): string
     }
     const fenceChar = open[2]![0]!;
     const fenceLen = open[2]!.length;
+    const fenceKind = open[3]!.toLowerCase();
     const blockLines = [line];
     const bodyLines: string[] = [];
     i += 1;
@@ -202,47 +467,68 @@ export function renderAnalysisFencesToReadableMarkdown(markdown: string): string
       bodyLines.push(cur);
       i += 1;
     }
-    const parsed = closed ? parseAnalysisBlock(blockLines.join("\n"), bodyLines.join("\n")) : null;
-    if (!parsed) {
-      out.push(...blockLines);
+    const bodyText = bodyLines.join("\n");
+    if (fenceKind === "clarify") {
+      const loose = tryLooseJsonParse(bodyText);
+      if (loose) {
+        out.push(...renderClarifyObjectToMarkdown(loose), "");
+      } else {
+        const cleaned = bodyText.replace(/[{}[\]"]/g, "").trim();
+        out.push(cleaned ? `> 待确认范围：${cleaned.slice(0, 200)}` : "> （范围澄清卡片已隐藏原始标记）");
+        out.push("");
+      }
       continue;
     }
-    const fmt = (v: number | string | null | undefined) =>
-      v === null || v === undefined ? "缺测" : typeof v === "number" ? v.toLocaleString("zh-CN") : v;
+    const parsed = closed ? parseAnalysisBlock(blockLines.join("\n"), bodyText) : null;
+    if (!parsed) {
+      const loose = tryLooseJsonParse(bodyText);
+      if (loose) {
+        const rendered = renderLooseAnalysisObjectToMarkdown(loose);
+        if (rendered.length) {
+          out.push(...rendered);
+          continue;
+        }
+      }
+      // Never leak raw JSON or unclosed ```analysis fence markers.
+      out.push("> （此处结构化分析数据格式不完整，已隐藏原始 JSON 内容）");
+      out.push("");
+      continue;
+    }
     if (parsed.metrics.length) {
       out.push("**核心指标**");
       for (const m of parsed.metrics) {
-        const val = `${fmt(m.value)}${m.unit && m.value !== null ? m.unit : ""}`;
+        const cleanLabel = sanitizeReadableLabel(m.label);
+        const val = formatReadableValue(m.label, m.value, m.unit);
         const delta = m.value !== null ? splitMetricChanges(m) : {};
         const deltaText = [delta.top, delta.bottom].filter(Boolean).join("，");
-        out.push(`- ${m.label}：${val}${deltaText ? `（${deltaText}）` : ""}`);
+        out.push(`- ${cleanLabel}：${val}${deltaText ? `（${deltaText}）` : ""}`);
       }
       out.push("");
     }
     if (parsed.chart) {
       const c = parsed.chart;
       const unit = c.unit ? `（${c.unit}）` : "";
-      const first = c.dimension ?? (c.series?.length ? "日期" : "项目");
+      const first = sanitizeReadableLabel(c.dimension ?? (c.series?.length ? "日期" : "项目"));
       const hasPrev = c.points.some(p => p.previous !== undefined) || c.total?.previous !== undefined;
       out.push(`**${c.title}**${c.unit && !c.series?.length ? `（单位：${c.unit}）` : ""}`);
       const all = c.total ? [...c.points, c.total] : c.points;
       if (c.series?.length) {
-        out.push(`| ${first} | ${c.series.map(s => `${s.label}${s.unit ? `（${s.unit}）` : ""}`).join(" | ")} |`);
+        out.push(`| ${first} | ${c.series.map(s => appendUnitIfMissing(sanitizeReadableLabel(s.label), s.unit)).join(" | ")} |`);
         out.push(`| ${["---", ...c.series.map(() => "---")].join(" | ")} |`);
         c.points.forEach((p, idx) => {
-          out.push(`| ${p.label} | ${c.series!.map(s => fmt(s.values[idx] ?? null)).join(" | ")} |`);
+          out.push(`| ${p.label} | ${c.series!.map(s => formatReadableValue(s.key || s.label, s.values[idx] ?? null, s.unit)).join(" | ")} |`);
         });
       } else if (hasPrev) {
-        out.push(`| ${first} | ${(c.previousLabel ?? "上期") + unit} | ${(c.currentLabel ?? "本期") + unit} | ${c.changeLabel ?? "变动"} |`);
+        out.push(`| ${first} | ${appendUnitIfMissing(sanitizeReadableLabel(c.previousLabel ?? "上期"), c.unit)} | ${appendUnitIfMissing(sanitizeReadableLabel(c.currentLabel ?? "本期"), c.unit)} | ${c.changeLabel ?? "变动"} |`);
         out.push("| --- | --- | --- | --- |");
         for (const p of all) {
-          out.push(`| ${p.label} | ${fmt(p.previous ?? null)} | ${fmt(p.value)} | ${changeOf(p) ?? "—"} |`);
+          out.push(`| ${p.label} | ${formatReadableValue("", p.previous ?? null)} | ${formatReadableValue("", p.value)} | ${changeOf(p) ?? "—"} |`);
         }
       } else {
-        out.push(`| ${first} | ${(c.currentLabel ?? c.title) + unit} |`);
+        out.push(`| ${first} | ${appendUnitIfMissing(sanitizeReadableLabel(c.currentLabel ?? c.title), c.unit)} |`);
         out.push("| --- | --- |");
         for (const p of all) {
-          out.push(`| ${p.label} | ${fmt(p.value)} |`);
+          out.push(`| ${p.label} | ${formatReadableValue("", p.value)} |`);
         }
       }
       out.push("");

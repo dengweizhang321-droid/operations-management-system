@@ -167,6 +167,116 @@ export interface AiStagedAttachmentSummary {
   expiresAt: string;
 }
 
+export type AiRewriteMode = "concise" | "expand" | "to_table" | "for_store_manager";
+
+export type AiRewriteSpec = {
+  sourceMessageId: string;
+  mode: AiRewriteMode;
+  selectedText?: string;
+  replaceAsVersion?: boolean;
+};
+
+export type AiSelectionQuote = {
+  sourceMessageId: string;
+  kind: "paragraph" | "table_row";
+  text: string;
+  rowHeaders?: string[];
+  rowCells?: string[];
+};
+
+export type AiCanvasEditSpec = {
+  targetBlockId: string;
+  blockKind: "title" | "heading" | "paragraph" | "table" | "chart" | "list" | "quote" | "code";
+  blockTitle?: string;
+  targetMarkdown: string;
+  surroundingOutline?: string;
+  instruction: string;
+};
+
+export type AiMessageVersionItem = {
+  messageId: string;
+  branchId: string;
+  versionLabel: string;
+  createdAt: string;
+  preview: string;
+  isActive: boolean;
+};
+
+export type AiMessageVersionGroup = {
+  groupId: string;
+  currentIndex: number;
+  totalVersions: number;
+  versions: AiMessageVersionItem[];
+};
+
+export type AiSentenceErrorReason =
+  | "off_topic"
+  | "wrong_number"
+  | "too_long"
+  | "forgot_override"
+  | "attachment_incomplete"
+  | "too_slow";
+
+export type AiSentenceEffectScope =
+  | "this_turn"
+  | "this_project"
+  | "personal_preference";
+
+export type AiSentenceFeedbackItem = {
+  id: string;
+  messageId: string;
+  selectedSentence: string;
+  errorReason: AiSentenceErrorReason;
+  effectScope: AiSentenceEffectScope;
+  correctionNote?: string;
+  status: "confirmed" | "active" | "withdrawn";
+  createdAt: string;
+  version?: number;
+  linkedProjectNoteId?: string | null;
+  linkedMemoryId?: string | null;
+};
+
+export type AiResearchPlan = {
+  topicScope: string;
+  allowedDomains: string[];
+  blockedDomains?: string[];
+  officialOnly: boolean;
+  preferOfficialPrimary: boolean;
+  markSnippetOnly: boolean;
+  maxSearchCalls: number;
+};
+
+export type AiReportVerificationSummary = {
+  checked?: boolean;
+  deterministicPassed?: boolean;
+  issueCount?: number;
+  deterministicIssues?: string[];
+  subagentTriggered?: boolean;
+  subagentReviewed?: boolean;
+  subagentRevised?: boolean;
+  postRevisionPassed?: boolean;
+  subagentVerdict?: string;
+  subagentReadOnly?: boolean;
+  costRedacted?: boolean;
+  costFallbackRedacted?: boolean;
+  summary?: string;
+};
+
+export type AiBranchMeta = {
+  groupId: string;
+  anchorMessageId: string;
+  branchId: string;
+  versionLabel: string;
+  createdOrder: number;
+};
+
+export type AiRewriteMeta = {
+  sourceMessageId: string;
+  mode: AiRewriteMode;
+  toolCallsExecuted: number;
+  externalWritesTriggered: number;
+};
+
 export type AiExecutionInfo = {
   attachments?: AiMessageAttachmentInfo[];
   toolSteps?: AiToolStepInfo[];
@@ -179,6 +289,10 @@ export type AiExecutionInfo = {
   ephemeral?: AiEphemeralInfo;
   projectScopeSummary?: AiProjectScopeSummary | null;
   stagedAttachments?: AiStagedAttachmentSummary[];
+  rewriteMeta?: AiRewriteMeta;
+  branchMeta?: AiBranchMeta;
+  sentenceFeedbacks?: AiSentenceFeedbackItem[];
+  reportVerification?: AiReportVerificationSummary;
   inputTokens?: number | null; outputTokens?: number | null; reasoningTokens?: number | null;
   cachedInputTokens?: number | null; cacheWriteTokens?: number | null;
   durationMs?: number; providerCalls?: number; usageReportedCalls?: number; toolCalls?: number;

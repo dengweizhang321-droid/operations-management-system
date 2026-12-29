@@ -127,7 +127,7 @@ class SafePublicFetcher:
         self.timeout = min(30, max(.1, timeout))
         self.maximum = min(MAX_BUNDLE, max(1, maximum))
 
-    def get(self, url, *, maximum=None, allowed_hosts=None, _dns_json=False):
+    def get(self, url, *, maximum=None, allowed_hosts=None, host_validator=None, _dns_json=False):
         deadline = time.monotonic() + self.timeout
         limit = min(self.maximum, maximum or self.maximum)
         current = public_url(url)
@@ -135,6 +135,8 @@ class SafePublicFetcher:
             parts = urlsplit(current)
             if allowed_hosts is not None and (parts.hostname not in allowed_hosts or parts.scheme != "https"):
                 raise ResearchError("research_origin_forbidden")
+            if callable(host_validator) and not host_validator(current):
+                raise ResearchError("research_domain_not_allowed")
             budget = deadline - time.monotonic()
             if budget <= 0:
                 raise ResearchError("research_timeout")
@@ -282,7 +284,7 @@ def _text(value):
     return " ".join(value.split())
 
 
-def execute_public_research(action, arguments, *, explicit_query, fetcher=None):
+def execute_public_research(action, arguments, *, explicit_query, fetcher=None, host_validator=None):
     if not isinstance(arguments, dict) or action not in {"search", "read"}:
         raise ResearchError("research_arguments_invalid")
     key = "query" if action == "search" else "url"
@@ -293,7 +295,7 @@ def execute_public_research(action, arguments, *, explicit_query, fetcher=None):
         raise ResearchError("research_arguments_invalid")
     fetcher = fetcher or SafePublicFetcher()
     if action == "read":
-        page = fetcher.get(query)
+        page = fetcher.get(query, host_validator=host_validator) if host_validator is not None else fetcher.get(query)
         media = page["contentType"].split(";", 1)[0].lower().strip()
         if media not in {"text/html", "application/xhtml+xml", "text/plain", "text/markdown", "application/json"}:
             raise ResearchError("research_content_unsupported")

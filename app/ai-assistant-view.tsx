@@ -17,9 +17,16 @@ import AiModelGenerationFields from "./ai-model-generation-fields";
 import {
   DEFAULT_AI_GENERATION,
   MAX_AI_REPLY_CHARACTERS,
+  type AiCanvasEditSpec,
   type AiGenerationOptions,
   type AiExecutionInfo,
+  type AiMessageVersionGroup,
   type AiProjectScopeSummary,
+  type AiRewriteSpec,
+  type AiSelectionQuote,
+  type AiSentenceEffectScope,
+  type AiSentenceErrorReason,
+  type AiSentenceFeedbackItem,
   type AiStagedAttachmentSummary,
   type AiToolStepInfo,
 } from "@/lib/ai/model-generation";
@@ -56,7 +63,7 @@ type AiModelReasoningMode = "auto" | "disabled";
 type AiChannelKind = "dingtalk_group_bot" | "dingtalk_app" | "wechat_work_group_bot" | "wechat_work_app";
 type AiArtifactCell = string | number | boolean | null;
 type AiTableArtifact = { id: string; kind: "table"; title: string; sourceTool: string; columns: string[]; rows: AiArtifactCell[][]; rowCount: number; truncated: boolean; fileName: string; mimeType: "text/csv; charset=utf-8"; contentDigest: string; downloadUrl: string; createdAt: string };
-type AiConversationMessage = { execution?: AiExecutionInfo; id: string; conversationId: string; role: "user" | "assistant"; content: string; messageKind: "message" | "context_reset" | "help"; createdAt: string; artifacts: AiTableArtifact[]; contentBytes: number; contentTruncated: boolean };
+type AiConversationMessage = { execution?: AiExecutionInfo; versionGroup?: AiMessageVersionGroup; id: string; conversationId: string; role: "user" | "assistant"; content: string; messageKind: "message" | "context_reset" | "help"; createdAt: string; artifacts: AiTableArtifact[]; contentBytes: number; contentTruncated: boolean };
 type AiAvailableChatModel = { id: string; name: string; protocol: AiModelProtocol; modelType: AiModelType; modelName: string; isDefault: boolean; supportedThinkingLevels?: string[] };
 type AiConversationPagination = { page: number; pageSize: number; total: number; returned: number; truncated: boolean; hasMore: boolean };
 type AiMessagePagination = { pageSize: number; total: number; returned: number; truncated: boolean; hasMore: boolean; nextBefore: number | null };
@@ -214,6 +221,11 @@ export type AiChatPostPayload = {
   projectId?: string | null;
   ephemeral?: boolean;
   handoffContext?: AiStructuredHandoffPayload | null;
+  selectionQuote?: AiSelectionQuote | null;
+  rewriteSpec?: AiRewriteSpec | null;
+  canvasEditSpec?: AiCanvasEditSpec | null;
+  replaceMessageId?: string | null;
+  activeVersionMessageId?: string | null;
 };
 
 export type PendingAiChatRequest = {
@@ -234,6 +246,20 @@ function documentIntentSignature(documents?: ChatDocumentPayload[]): string {
   return documents.map((item) => `${item.name}:${item.mimeType}:${item.base64.length}:${item.base64.slice(0, 24)}:${item.base64.slice(-24)}`).join("|");
 }
 
+export function resolveLatestActiveVersionMessageId(
+  messages: ReadonlyArray<{ id: string; conversationId: string; messageKind: string }>,
+  conversationId: string,
+): string | null {
+  if (!conversationId) return null;
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const m = messages[i]!;
+    if (m.conversationId === conversationId && m.messageKind === "message" && !m.id.startsWith("pending-")) {
+      return m.id;
+    }
+  }
+  return null;
+}
+
 export function resolvePendingAiChatRequest(
   current: PendingAiChatRequest | null,
   candidate: AiChatPostPayload,
@@ -252,11 +278,23 @@ export function resolvePendingAiChatRequest(
     docsKey,
     Boolean(candidate.ephemeral),
     candidate.projectId ?? null,
+    candidate.selectionQuote ?? null,
+    candidate.rewriteSpec ?? null,
+    candidate.canvasEditSpec ?? null,
+    candidate.replaceMessageId ?? null,
+    candidate.activeVersionMessageId ?? null,
   ]);
   if (current && !current.response) {
     const sameOrNewlyCreatedConv = !current.requestPayload.conversationId
       || current.requestPayload.conversationId === (candidate.conversationId ?? "");
-    if (sameOrNewlyCreatedConv && candidate.workspaceModule && current.requestPayload.workspaceModule === candidate.workspaceModule
+    const sameB3Scope = Boolean(current.requestPayload.ephemeral) === Boolean(candidate.ephemeral)
+      && (current.requestPayload.projectId ?? null) === (candidate.projectId ?? null)
+      && JSON.stringify(current.requestPayload.selectionQuote ?? null) === JSON.stringify(candidate.selectionQuote ?? null)
+      && JSON.stringify(current.requestPayload.rewriteSpec ?? null) === JSON.stringify(candidate.rewriteSpec ?? null)
+      && JSON.stringify(current.requestPayload.canvasEditSpec ?? null) === JSON.stringify(candidate.canvasEditSpec ?? null)
+      && (current.requestPayload.replaceMessageId ?? null) === (candidate.replaceMessageId ?? null)
+      && (current.requestPayload.activeVersionMessageId ?? null) === (candidate.activeVersionMessageId ?? null);
+    if (sameOrNewlyCreatedConv && sameB3Scope && candidate.workspaceModule && current.requestPayload.workspaceModule === candidate.workspaceModule
       && current.requestPayload.message === candidate.message
       && imageIntentSignature(current.requestPayload.images) === imagesKey
       && documentIntentSignature(current.requestPayload.documents) === docsKey) return current;
@@ -671,6 +709,8 @@ function AiAssistantView({
   const [stagedAttachments, setStagedAttachments] = useState<AiStagedAttachmentSummary[]>([]);
   const [activeProjectScope, setActiveProjectScope] = useState<AiProjectScopeSummary | null>(null);
   const [ephemeralMode, setEphemeralMode] = useState(false);
+  const [selectionQuote, setSelectionQuote] = useState<AiSelectionQuote | null>(null);
+  const [sentenceFeedbacks, setSentenceFeedbacks] = useState<AiSentenceFeedbackItem[]>([]);
   const pendingHandoffContextRef = useRef<AiStructuredHandoffPayload | null>(null);
   const explicitBlankConversationRef = useRef(false);
   const [preparingImages, setPreparingImages] = useState(false);
@@ -1003,6 +1043,15 @@ function AiAssistantView({
         pendingChatRequestRef.current = synchronized;
         if (!synchronized) { rememberPending(null); setRecoveryBlocked(false); setNotice("消息已发送并完成服务端同步。"); }
       }
+      void fetch(`/api/ai/chat-feedback?conversationId=${encodeURIComponent(conversationId)}`, { cache: "no-store" })
+        .then(async (fbRes) => {
+          if (!fbRes.ok || !mountedRef.current || generation !== messageGenerationRef.current) return;
+          const fbPayload = await fbRes.json().catch(() => null) as { items?: AiSentenceFeedbackItem[] } | null;
+          if (Array.isArray(fbPayload?.items) && mountedRef.current && generation === messageGenerationRef.current) {
+            setSentenceFeedbacks(fbPayload.items);
+          }
+        })
+        .catch(() => undefined);
     } catch (reason) {
       if (controller.signal.aborted || generation !== messageGenerationRef.current) return;
       throw reason;
@@ -1535,14 +1584,29 @@ function AiAssistantView({
     setAttachedDocuments((current) => current.filter((item) => item.id !== id));
   };
 
-  const sendMessage = async (overrideMessage?: string) => {
+  const sendMessage = async (
+    overrideMessage?: string,
+    turnOptions?: {
+      selectionQuote?: AiSelectionQuote | null;
+      rewriteSpec?: AiRewriteSpec | null;
+      replaceMessageId?: string | null;
+      activeVersionMessageId?: string | null;
+    },
+  ) => {
     const text = (overrideMessage !== undefined ? overrideMessage : messageDraft).trim();
     const sentDraft = overrideMessage === undefined ? messageDraft : "";
     const sentImages = overrideMessage === undefined ? attachedImages : [];
     const sentDocuments = overrideMessage === undefined ? attachedDocuments : [];
+    const activeRewrite = turnOptions?.rewriteSpec ?? null;
+    const activeReplaceId = turnOptions?.replaceMessageId ?? null;
+    const consumedDraftQuote = turnOptions?.selectionQuote === undefined && overrideMessage === undefined && !activeReplaceId && !activeRewrite;
+    const activeQuote = turnOptions?.selectionQuote !== undefined
+      ? turnOptions.selectionQuote
+      : (consumedDraftQuote ? selectionQuote : null);
+    const activeVersionId = turnOptions?.activeVersionMessageId ?? resolveLatestActiveVersionMessageId(messages, activeConversationId);
     const hasImages = sentImages.length > 0;
     const hasDocuments = sentDocuments.length > 0;
-    if ((!text && !hasImages && !hasDocuments) || conversationBusy || preparingImages || conversationMutationRef.current || sendControllerRef.current || stopRequestRef.current?.active
+    if ((!text && !hasImages && !hasDocuments && !activeRewrite) || conversationBusy || preparingImages || conversationMutationRef.current || sendControllerRef.current || stopRequestRef.current?.active
       || recoveryBlocked || recoveryBlockedRef.current || (contextError && pageContext) || !canChat) return;
     const startedConversationId = activeConversationId;
     const thisTurnGeneration = ++turnGenerationRef.current;
@@ -1558,7 +1622,11 @@ function AiAssistantView({
       setAttachedImages([]);
       setAttachedDocuments([]);
     }
-    const displayPrompt = text || (hasDocuments && !hasImages ? "请阅读并分析附带的文档" : "请查看并分析附带的图片");
+    // Only clear composer selectionQuote when THIS send actually consumed it.
+    if (consumedDraftQuote && activeQuote) {
+      setSelectionQuote(null);
+    }
+    const displayPrompt = text || (activeRewrite ? "按指定方式轻量重写" : (hasDocuments && !hasImages ? "请阅读并分析附带的文档" : "请查看并分析附带的图片"));
     const imagePayloads: ChatImagePayload[] | undefined = hasImages
       ? sentImages.map(({ name, mimeType, base64 }) => ({ name, mimeType, base64 }))
       : undefined;
@@ -1583,6 +1651,10 @@ function AiAssistantView({
       ...(documentPayloads ? { documents: documentPayloads } : {}),
       ...(ephemeralMode ? { ephemeral: true } : activeProjectScope ? { projectId: activeProjectScope.projectId } : {}),
       ...(sentHandoffContext ? { handoffContext: sentHandoffContext } : {}),
+      ...(activeQuote && !activeRewrite ? { selectionQuote: activeQuote } : {}),
+      ...(activeRewrite ? { rewriteSpec: activeRewrite } : {}),
+      ...(activeReplaceId ? { replaceMessageId: activeReplaceId } : {}),
+      ...(activeVersionId && startedConversationId && !activeReplaceId && !activeRewrite ? { activeVersionMessageId: activeVersionId } : {}),
     } satisfies AiChatPostPayload;
     pendingHandoffContextRef.current = null;
     const pendingRequest = resolvePendingAiChatRequest(pendingChatRequestRef.current, requestPayload);
@@ -1731,12 +1803,17 @@ function AiAssistantView({
         contentBytes: new TextEncoder().encode(payload.reply).byteLength,
         contentTruncated: false,
       };
-      const optimisticUserMessage: AiConversationMessage | null = pendingRequest.requestPayload.message
+      const reqPayload = pendingRequest.requestPayload;
+      const isReplacingAssistant = Boolean(
+        reqPayload.rewriteSpec?.replaceAsVersion
+        || (reqPayload.replaceMessageId && messages.some((m) => m.id === reqPayload.replaceMessageId && m.role === "assistant")),
+      );
+      const optimisticUserMessage: AiConversationMessage | null = reqPayload.message && !isReplacingAssistant
         ? {
             id: `pending-user-${clientRequestId}`,
             conversationId,
             role: "user",
-            content: pendingRequest.requestPayload.message,
+            content: reqPayload.message,
             messageKind: "message",
             createdAt: new Date().toISOString(),
             artifacts: [],
@@ -1824,7 +1901,7 @@ function AiAssistantView({
       if (!shouldRelease && !restoredQueued) {
         setNotice("原请求结果尚未确认。刷新可核对原请求，也可新建对话。");
       }
-      if (shouldRelease && overrideMessage === undefined && (sentDraft || sentImages.length || sentDocuments.length)) {
+      if (shouldRelease && overrideMessage === undefined && (sentDraft || sentImages.length || sentDocuments.length || (consumedDraftQuote && activeQuote))) {
         if (sentDraft && !restoredQueued) {
           setMessageDraft((current) => current.trim() ? current : sentDraft);
         }
@@ -1833,6 +1910,9 @@ function AiAssistantView({
         }
         if (sentDocuments.length) {
           setAttachedDocuments((current) => current.length ? current : sentDocuments);
+        }
+        if (consumedDraftQuote && activeQuote) {
+          setSelectionQuote((prev) => prev ?? activeQuote);
         }
       }
       if (!controller.signal.aborted && !(reason instanceof AiChatStreamError && reason.code === "ai_chat_result_unknown")) {
@@ -1903,6 +1983,8 @@ function AiAssistantView({
     setAttachedImages([]);
     setAttachedDocuments([]);
     setStagedAttachments([]);
+    setSelectionQuote(null);
+    setSentenceFeedbacks([]);
     if (!opts?.keepProjectScope) setActiveProjectScope(null);
     if (!opts?.keepEphemeral) setEphemeralMode(false);
     dismissedContextKeyRef.current = "";
@@ -2027,6 +2109,8 @@ function AiAssistantView({
       setAttachedImages([]);
       setAttachedDocuments([]);
       setStagedAttachments([]);
+    setSelectionQuote(null);
+    setSentenceFeedbacks([]);
       const targetConv = conversationItems.find((c) => c.id === conversationId);
       const targetIsEph = Boolean(targetConv?.ephemeral || targetConv?.ephemeralExpiresAt);
       setEphemeralMode(targetIsEph);
@@ -2151,6 +2235,8 @@ function AiAssistantView({
         setEphemeralMode(false);
         setActiveProjectScope(null);
         setStagedAttachments([]);
+    setSelectionQuote(null);
+    setSentenceFeedbacks([]);
         setAttachedImages([]);
         setAttachedDocuments([]);
         pendingHandoffContextRef.current = null;
@@ -2193,12 +2279,212 @@ function AiAssistantView({
 
   const editAndResendMessage = async (messageId: string, nextContent: string) => {
     const trimmed = nextContent.trim();
-    if (!trimmed) return;
-    const rewound = await rewindToMessage(messageId, true);
-    if (!rewound || !mountedRef.current) return;
+    if (!trimmed || !activeConversationId || conversationBusy || preparingImages || conversationMutationRef.current
+      || sendControllerRef.current || stopRequestRef.current?.active
+      || recoveryBlocked || recoveryBlockedRef.current || Boolean(contextError && pageContext) || !canChat) return;
     pendingChatRequestRef.current = null;
     rememberPending(null);
-    await sendMessage(trimmed);
+    await sendMessage(trimmed, { replaceMessageId: messageId, selectionQuote: null });
+  };
+
+  const regenerateMessage = async (messageId: string) => {
+    if (!activeConversationId || conversationBusy || preparingImages || conversationMutationRef.current
+      || sendControllerRef.current || stopRequestRef.current?.active
+      || recoveryBlocked || recoveryBlockedRef.current || Boolean(contextError && pageContext) || !canChat) return;
+    const idx = messages.findIndex((m) => m.id === messageId && m.conversationId === activeConversationId);
+    const pairedUser = idx >= 0
+      ? messages.slice(0, idx).reverse().find((m) => m.role === "user")
+      : undefined;
+    pendingChatRequestRef.current = null;
+    rememberPending(null);
+    await sendMessage(pairedUser?.content || "请重新回答上一个问题", { replaceMessageId: messageId, selectionQuote: null });
+  };
+
+  const rewriteMessage = async (spec: AiRewriteSpec) => {
+    if (!activeConversationId || conversationBusy || preparingImages || conversationMutationRef.current
+      || sendControllerRef.current || stopRequestRef.current?.active
+      || recoveryBlocked || recoveryBlockedRef.current || Boolean(contextError && pageContext) || !canChat) return;
+    const modeLabel = {
+      concise: "精简",
+      expand: "展开",
+      to_table: "转表格",
+      for_store_manager: "改给店长看",
+    }[spec.mode];
+    pendingChatRequestRef.current = null;
+    rememberPending(null);
+    await sendMessage(
+      spec.selectedText ? `请将所选段落按「${modeLabel}」重写` : `请将上一条回复按「${modeLabel}」重写`,
+      { rewriteSpec: spec, selectionQuote: null },
+    );
+  };
+
+  const switchVersion = async (targetMessageId: string) => {
+    if (!activeConversationId || conversationBusy || conversationMutationRef.current
+      || sendControllerRef.current || stopRequestRef.current?.active
+      || recoveryBlocked || recoveryBlockedRef.current || !canChat) return;
+    const convId = activeConversationId;
+    const navGen = navigationGenerationRef.current;
+    let fallbackLabel = "";
+    for (const msg of messages) {
+      const hit = msg.versionGroup?.versions.find((v) => v.messageId === targetMessageId);
+      if (hit?.versionLabel) { fallbackLabel = hit.versionLabel; break; }
+    }
+    conversationMutationRef.current = true;
+    setBusyConversationId(convId); setError(""); setNotice("");
+    try {
+      const response = await fetch("/api/ai/conversations", {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ action: "switch_version", conversationId: convId, messageId: targetMessageId }),
+      });
+      const payload = await response.json().catch(() => null) as { error?: string; versionLabel?: string } | null;
+      if (!mountedRef.current || navGen !== navigationGenerationRef.current) return;
+      if (!response.ok) throw new Error(payload?.error || "切换回答版本失败");
+      clearQueuedFollowUp(true);
+      setSelectionQuote(null);
+      await loadMessages(convId);
+      if (!mountedRef.current || navGen !== navigationGenerationRef.current) return;
+      setNotice(`已切换至「${payload?.versionLabel || fallbackLabel || "目标版本"}」，后续追问将绑定当前所看版本。`);
+    } catch (reason) {
+      if (mountedRef.current && navGen === navigationGenerationRef.current) {
+        setError(reason instanceof Error ? reason.message : "切换回答版本失败");
+      }
+    } finally {
+      conversationMutationRef.current = false;
+      if (mountedRef.current) setBusyConversationId("");
+    }
+  };
+
+  const requestCanvasPartialEdit = async (spec: AiCanvasEditSpec): Promise<string | null> => {
+    if (!activeConversationId || !canChat || conversationBusy || conversationMutationRef.current
+      || sendControllerRef.current || stopRequestRef.current?.active
+      || recoveryBlocked || recoveryBlockedRef.current) {
+      throw new Error("当前会话正在处理或存在待核实请求，请稍后再发起局部续改。");
+    }
+    const convId = activeConversationId;
+    const navGen = navigationGenerationRef.current;
+    conversationMutationRef.current = true;
+    setBusyConversationId(convId);
+    try {
+      const clientRequestId = `web-canvas-edit-${Date.now()}-${crypto.randomUUID()}`;
+      const response = await fetch("/api/ai/chat", {
+        method: "POST",
+        headers: { "content-type": "application/json", accept: "application/json" },
+        body: JSON.stringify({
+          clientRequestId,
+          conversationId: convId,
+          modelId: selectedModelId || undefined,
+          message: spec.instruction,
+          title: (conversationItems.find((c) => c.id === convId)?.title || "报告局部续改").slice(0, 40),
+          workspaceModule,
+          canvasEditSpec: spec,
+          ...(ephemeralMode ? { ephemeral: true } : activeProjectScope ? { projectId: activeProjectScope.projectId } : {}),
+        }),
+      });
+      const payload = await response.json().catch(() => null) as { reply?: string; error?: string } | null;
+      if (!mountedRef.current || navGen !== navigationGenerationRef.current) return null;
+      if (!response.ok) {
+        throw new Error(payload?.error || "局部续改失败，已保留原内容。");
+      }
+      return typeof payload?.reply === "string" ? payload.reply : null;
+    } finally {
+      conversationMutationRef.current = false;
+      if (mountedRef.current) setBusyConversationId("");
+    }
+  };
+
+  const submitSentenceFeedback = async (input: {
+    messageId: string;
+    selectedSentence: string;
+    errorReason: AiSentenceErrorReason;
+    effectScope: AiSentenceEffectScope;
+    correctionNote?: string;
+  }): Promise<{ ok: boolean; error?: string }> => {
+    if (!activeConversationId) return { ok: false, error: "当前无活跃会话" };
+    if (ephemeralMode && input.effectScope !== "this_turn") {
+      return { ok: false, error: "临时对话不落跨会话偏好或项目规则，仅支持「仅本次」。" };
+    }
+    if (!activeProjectScope && input.effectScope === "this_project") {
+      return { ok: false, error: "当前对话未绑定专题项目，无法设为「本项目」生效。" };
+    }
+    const convId = activeConversationId;
+    const navGen = navigationGenerationRef.current;
+    try {
+      const response = await fetch("/api/ai/chat-feedback", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          action: "submit",
+          conversationId: convId,
+          messageId: input.messageId,
+          selectedSentence: input.selectedSentence,
+          errorReason: input.errorReason,
+          effectScope: input.effectScope,
+          ...(input.correctionNote ? { correctionNote: input.correctionNote } : {}),
+        }),
+      });
+      const payload = await response.json().catch(() => null) as { item?: AiSentenceFeedbackItem; error?: string; code?: string } | null;
+      if (!mountedRef.current || navGen !== navigationGenerationRef.current) {
+        return { ok: false, error: "会话已切换，已忽略过期响应。" };
+      }
+      if (!response.ok) {
+        return {
+          ok: false,
+          error: payload?.error || (response.status === 422 ? "公司统一业务口径受最高层保护，不会被个人反馈篡改。" : "提交句级纠偏失败"),
+        };
+      }
+      if (payload?.item) {
+        setSentenceFeedbacks((cur) => [payload.item!, ...cur.filter((x) => x.id !== payload.item!.id)]);
+        setNotice("已记录句级错因反馈，可随时撤回。");
+      }
+      return { ok: true };
+    } catch (reason) {
+      return { ok: false, error: reason instanceof Error ? reason.message : "提交失败" };
+    }
+  };
+
+  const withdrawSentenceFeedback = async (feedbackId: string): Promise<{ ok: boolean; error?: string }> => {
+    if (!activeConversationId) return { ok: false, error: "当前无活跃会话" };
+    const convId = activeConversationId;
+    const navGen = navigationGenerationRef.current;
+    try {
+      const response = await fetch("/api/ai/chat-feedback", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        // Backend strictly allows only { action, conversationId, feedbackId } for withdraw.
+        body: JSON.stringify({
+          action: "withdraw",
+          conversationId: convId,
+          feedbackId,
+        }),
+      });
+      const payload = await response.json().catch(() => null) as { item?: AiSentenceFeedbackItem; error?: string } | null;
+      if (!mountedRef.current || navGen !== navigationGenerationRef.current) {
+        return { ok: false, error: "会话已切换，已忽略过期响应。" };
+      }
+      if (!response.ok) {
+        const msg = payload?.error || "撤回反馈失败";
+        setError(msg);
+        return { ok: false, error: msg };
+      }
+      if (payload?.item) {
+        setSentenceFeedbacks((cur) => [payload.item!, ...cur.filter((x) => x.id !== payload.item!.id)]);
+      } else {
+        setSentenceFeedbacks((cur) => {
+          const exists = cur.some((x) => x.id === feedbackId);
+          if (exists) return cur.map((x) => (x.id === feedbackId ? { ...x, status: "withdrawn" } : x));
+          for (const msg of messages) {
+            const hit = msg.execution?.sentenceFeedbacks?.find((x) => x.id === feedbackId);
+            if (hit) return [{ ...hit, messageId: hit.messageId || msg.id, status: "withdrawn" }, ...cur];
+          }
+          return cur;
+        });
+      }
+      setNotice("已撤回该条句级纠偏反馈。");
+      return { ok: true };
+    } catch (reason) {
+      return { ok: false, error: reason instanceof Error ? reason.message : "撤回失败" };
+    }
   };
 
   const forkFromMessage = async (messageId: string) => {
@@ -2221,6 +2507,8 @@ function AiAssistantView({
       }
       clearQueuedFollowUp(true);
       setActiveConversationId(newConv.id);
+      setSentenceFeedbacks([]);
+      setSelectionQuote(null);
       setNotice(`已从此处创建分支会话「${newConv.title}」（继承 ${payload.copiedMessages ?? 0} 条消息）。`);
       await Promise.allSettled([loadConversations({ page: 1, archived: false }), loadMessages(newConv.id)]);
     } catch (reason) {
@@ -2345,6 +2633,8 @@ function AiAssistantView({
         setEphemeralMode(nextConv ? nextIsEph : false);
         setActiveProjectScope(nextConv && !nextIsEph ? (nextConv.projectScopeSummary ?? null) : null);
         setStagedAttachments([]);
+    setSelectionQuote(null);
+    setSentenceFeedbacks([]);
         setAttachedImages([]);
         setAttachedDocuments([]);
         pendingHandoffContextRef.current = null;
@@ -2505,6 +2795,15 @@ function AiAssistantView({
       onArchive={(id, archive) => archiveConversation(id, archive)}
       onRewind={(messageId) => void rewindToMessage(messageId, false)}
       onEditAndResend={(messageId, nextContent) => void editAndResendMessage(messageId, nextContent)}
+      onRewriteMessage={(spec) => void rewriteMessage(spec)}
+      onRegenerateMessage={(messageId) => void regenerateMessage(messageId)}
+      onSwitchVersion={(messageId) => void switchVersion(messageId)}
+      onRequestCanvasPartialEdit={requestCanvasPartialEdit}
+      selectionQuote={selectionQuote}
+      onSelectionQuote={setSelectionQuote}
+      sentenceFeedbacks={sentenceFeedbacks}
+      onSubmitSentenceFeedback={submitSentenceFeedback}
+      onWithdrawSentenceFeedback={withdrawSentenceFeedback}
       onFork={(messageId) => void forkFromMessage(messageId)}
       onCompressContext={() => void compressConversationContext()}
       error={error} notice={notice} context={pageContext} contextError={contextError} liveAnswer={liveAnswer}

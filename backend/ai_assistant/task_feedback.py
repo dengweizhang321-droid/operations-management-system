@@ -107,7 +107,7 @@ def listing(operation_id, principal):
 
 def save(operation_id, body, principal):
     fields(body, {"targetKind", "targetRef", "oldValue", "newValue", "appliesTo",
-                  "source", "confirmed", "expectedVersion"},
+                  "source", "confirmed", "expectedVersion", "sentenceFeedback"},
            {"targetKind", "targetRef", "newValue", "confirmed"})
     if body["confirmed"] is not True:
         raise AiError("修正必须由用户明确确认")
@@ -131,6 +131,59 @@ def save(operation_id, body, principal):
         raise AiError("模型建议不能作为已确认修正写入", "forbidden", 403)
     if applies_to in CROSS_SHOP_SCOPES and principal.scope is not None:
         raise AiError("跨店适用范围仅限无数据范围限制的管理员", "forbidden", 403)
+
+    # B3-3: When caller explicitly submits structured sentence-level feedback
+    # (either via `sentenceFeedback` or structured keys inside `newValue`),
+    # validate errorReason & effectScope, enforce company-caliber tamper
+    # protection, and persist normalized metadata into new_value_json while
+    # preserving full backward compatibility with legacy string corrections.
+    raw_new_val = body["newValue"]
+    sf_payload = body.get("sentenceFeedback")
+    structured_fb = None
+    effective_new_val = raw_new_val
+    if sf_payload is not None:
+        if not isinstance(sf_payload, dict):
+            raise AiError("sentenceFeedback 必须是 JSON 对象", "invalid_request", 400)
+        structured_fb = sf_payload
+    elif isinstance(raw_new_val, dict) and (
+        {"errorReason", "selectedSentence", "correctionNote"} & set(raw_new_val.keys())
+    ):
+        structured_fb = raw_new_val
+    if structured_fb is not None:
+        from . import sentence_feedback as sf_mod
+
+        err_reason = structured_fb.get("errorReason")
+        if err_reason is not None and err_reason != "":
+            if not isinstance(err_reason, str) or err_reason not in sf_mod.ERROR_REASONS:
+                raise AiError("句级错因类型无效", "invalid_request", 400)
+        raw_effect_scope = structured_fb.get("effectScope")
+        if raw_effect_scope is not None and raw_effect_scope != "":
+            if not isinstance(raw_effect_scope, str) or raw_effect_scope not in sf_mod.EFFECT_SCOPES:
+                raise AiError("句级反馈生效范围无效", "invalid_request", 400)
+            eff_scope = raw_effect_scope
+        else:
+            eff_scope = "this_turn" if sf_payload is not None else applies_to
+        sel_text = structured_fb.get("selectedSentence")
+        corr_note = structured_fb.get("correctionNote")
+        if not isinstance(corr_note, str) and isinstance(raw_new_val, str):
+            corr_note = raw_new_val
+        sf_mod.check_company_caliber_tamper(
+            sel_text if isinstance(sel_text, str) else "",
+            corr_note if isinstance(corr_note, str) else "",
+            error_reason=err_reason if isinstance(err_reason, str) else "",
+            effect_scope=eff_scope,
+        )
+        if sf_payload is not None:
+            normalized_sf = {
+                "selectedSentence": sel_text if isinstance(sel_text, str) else "",
+                "errorReason": err_reason if isinstance(err_reason, str) else "",
+                "effectScope": eff_scope,
+                "correctionNote": corr_note if isinstance(corr_note, str) else "",
+            }
+            if isinstance(raw_new_val, dict):
+                effective_new_val = {**raw_new_val, "sentenceFeedback": normalized_sf}
+            else:
+                effective_new_val = {"value": raw_new_val, "sentenceFeedback": normalized_sf}
 
     with mutation(principal):
         with transaction.atomic():
@@ -172,7 +225,7 @@ def save(operation_id, body, principal):
                 old_value_json=(_value(body["oldValue"], "oldValue")
                                 if "oldValue" in body
                                 else (live.new_value_json if live else "null")),
-                new_value_json=_value(body["newValue"], "newValue"),
+                new_value_json=_value(effective_new_val, "newValue"),
                 applies_to=applies_to, source=source,
                 confirmed_by=principal.email.lower(),
             )
