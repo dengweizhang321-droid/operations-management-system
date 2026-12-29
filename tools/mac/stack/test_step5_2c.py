@@ -32,7 +32,7 @@ class ListenAuditTests(unittest.TestCase):
     def test_clean_loopback_sockets_pass_for_all_protected_ports(self):
         lines = []
         pid = 1000
-        for port in (3000, 3100, 5791, 5792, 5793, 8001, 8051, 8102, 8111, 8112, 55432, 9229):
+        for port in (3000, 3100, 5791, 5792, 5793, 5794, 8001, 8051, 8102, 8111, 8112, 55432, 9229):
             pid += 1
             host = "127.0.0.1" if port % 2 else "[::1]"
             lines.extend([f"p{pid}", f"csvc-{port}", f"n{host}:{port}"])
@@ -41,7 +41,7 @@ class ListenAuditTests(unittest.TestCase):
 
         report = listen_audit.audit_lsof_output("\n".join(lines) + "\n")
         self.assertTrue(report.ok, report.format_lines())
-        self.assertEqual(report.checked_sockets, 14)
+        self.assertEqual(report.checked_sockets, 15)
         self.assertEqual(report.violations, ())
         self.assertIn("ok", report.format_lines()[0])
 

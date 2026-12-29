@@ -14,7 +14,7 @@ Security guarantees:
 from __future__ import annotations
 
 import base64
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait as futures_wait
 from datetime import datetime, timezone, timedelta
 import hashlib
 import hmac
@@ -26,6 +26,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -77,6 +78,19 @@ def _clean_str(val: Any, max_len: int = 2000) -> str:
 
 
 _SAFE_NODE_ID_RE = re.compile(r"^[A-Za-z0-9._:=+-]{1,240}$")
+_ALIDOCS_NODE_URL_RE = re.compile(
+    r"^https?://alidocs\.dingtalk\.com/i/nodes/([A-Za-z0-9._:=+-]{1,240})(?:[/?#].*)?$",
+    re.IGNORECASE,
+)
+_DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _extract_alidocs_node_id(raw_value: Any) -> str:
+    text = _clean_str(raw_value, 500)
+    match = _ALIDOCS_NODE_URL_RE.fullmatch(text)
+    if match:
+        return match.group(1)
+    return text
 
 
 def _validate_node_id(raw_value: Any) -> str:
@@ -91,6 +105,61 @@ def _validate_node_id(raw_value: Any) -> str:
     ):
         raise ValueError("invalid_node_id")
     return node_id
+
+
+def _resolve_group_param(p: dict[str, Any]) -> str:
+    return _clean_str(p.get("group") or p.get("conversationId") or p.get("cid") or p.get("groupName"), 256)
+
+
+def _parse_shanghai_datetime(raw: str, *, end_of_day: bool = False) -> datetime | None:
+    text = _clean_str(raw, 64)
+    if not text:
+        return None
+    if _DATE_ONLY_RE.fullmatch(text):
+        try:
+            d = datetime.strptime(text, "%Y-%m-%d")
+        except ValueError:
+            return None
+        if end_of_day:
+            return datetime(d.year, d.month, d.day, 23, 59, 59, tzinfo=SHANGHAI_TZ)
+        return datetime(d.year, d.month, d.day, 0, 0, 0, tzinfo=SHANGHAI_TZ)
+    iso = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
+    try:
+        dt = datetime.fromisoformat(iso)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=SHANGHAI_TZ)
+    return dt.astimezone(SHANGHAI_TZ)
+
+
+def _normalize_oa_epoch_ms(raw: str, *, default_dt: datetime, end_of_day: bool = False) -> str:
+    text = _clean_str(raw, 64)
+    if not text:
+        return str(int(default_dt.timestamp() * 1000))
+    if text.isdigit():
+        num = int(text)
+        return str(num if num > 10**11 else num * 1000)
+    dt = _parse_shanghai_datetime(text, end_of_day=end_of_day)
+    if dt is not None:
+        return str(int(dt.timestamp() * 1000))
+    return str(int(default_dt.timestamp() * 1000))
+
+
+def _normalize_oa_date(raw: str) -> str:
+    text = _clean_str(raw, 64)
+    if not text:
+        return ""
+    if _DATE_ONLY_RE.fullmatch(text):
+        return text
+    if text.isdigit():
+        iso = _ms_to_iso(text)
+        if iso:
+            return iso[:10]
+    dt = _parse_shanghai_datetime(text, end_of_day=False)
+    if dt is not None:
+        return dt.strftime("%Y-%m-%d")
+    return text
 
 
 def _ms_to_iso(ts_ms: Any) -> str | None:
@@ -437,7 +506,8 @@ def _read_drive_file_node(node_id: str, meta: dict[str, Any], ext: str) -> tuple
 
 
 def _handle_smart_doc_read(p: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-    node = _clean_str(p.get("nodeId") or p.get("node"), 500)
+    raw_node = _clean_str(p.get("nodeId") or p.get("node") or p.get("docId") or p.get("url"), 500)
+    node = _extract_alidocs_node_id(raw_node) if raw_node else ""
     query = _clean_str(p.get("query"), 200)
     scope = _clean_str(p.get("scope"), 20)
     kw = _clean_str(p.get("keyword"), 120)
@@ -586,8 +656,9 @@ def build_command_invocation(command: str, p: dict[str, Any]) -> tuple[list[str]
     if command == "drive.list":
         limit = _clamp_int(p.get("limit"), 20, 1, 50)
         args = ["drive", "+list", "--limit", str(limit)]
-        folder = _clean_str(p.get("folder"), 200)
-        if folder:
+        folder_raw = _clean_str(p.get("folderId") or p.get("folder") or p.get("nodeId"), 200)
+        if folder_raw:
+            folder = _validate_node_id(folder_raw)
             args += ["--folder", folder]
         cursor = _clean_str(p.get("cursor"), 400)
         if cursor:
@@ -613,7 +684,7 @@ def build_command_invocation(command: str, p: dict[str, Any]) -> tuple[list[str]
         return args, None
 
     if command == "chat.messages":
-        group = _clean_str(p.get("group") or p.get("conversationId"), 256)
+        group = _resolve_group_param(p)
         chat_query = _clean_str(p.get("chatQuery") or p.get("query"), 200)
         if not group and not chat_query:
             raise ValueError("chat.messages requires group (conversationId/name) or chatQuery")
@@ -638,9 +709,9 @@ def build_command_invocation(command: str, p: dict[str, Any]) -> tuple[list[str]
         args = ["chat", "+search-msg", "--limit", str(limit)]
         if query:
             args += ["--query", query]
-        group = _clean_str(p.get("group"), 256)
+        group = _resolve_group_param(p)
         if group:
-            args += ["--chat-query", group]
+            args += ["--group", group]
         start = _clean_str(p.get("start"), 64)
         end = _clean_str(p.get("end"), 64)
         if start:
@@ -654,7 +725,7 @@ def build_command_invocation(command: str, p: dict[str, Any]) -> tuple[list[str]
         days = _clamp_int(p.get("days"), 7, 1, 30)
         limit = _clamp_int(p.get("limit"), 20, 1, 50)
         args = ["chat", "+at-me", "--days", str(days), "--limit", str(limit), "--no-reactions"]
-        group = _clean_str(p.get("group"), 256)
+        group = _resolve_group_param(p)
         if group:
             args += ["--group", group]
         args += ["--format", "json"]
@@ -683,7 +754,16 @@ def build_command_invocation(command: str, p: dict[str, Any]) -> tuple[list[str]
         return args, None
 
     if command == "calendar.free_slots":
-        in_days = _clamp_int(p.get("inDays"), 0, 0, 30)
+        if p.get("inDays") is not None and str(p.get("inDays")).strip() != "":
+            in_days = _clamp_int(p.get("inDays"), 0, 0, 30)
+        else:
+            date_raw = _clean_str(p.get("date"), 32)
+            target_dt = _parse_shanghai_datetime(date_raw, end_of_day=False) if date_raw else None
+            if target_dt is not None:
+                delta_days = (target_dt.date() - datetime.now(SHANGHAI_TZ).date()).days
+                in_days = max(0, min(30, delta_days))
+            else:
+                in_days = 0
         args = ["calendar", "+free-slots", "--in-days", str(in_days)]
         fr = _clean_str(p.get("fromHour"), 10)
         to = _clean_str(p.get("toHour"), 10)
@@ -747,7 +827,7 @@ def build_command_invocation(command: str, p: dict[str, Any]) -> tuple[list[str]
 
     # --- OA Approvals & Work Reports ---
     if command == "oa.list":
-        scope = _clean_str(p.get("oaScope") or "pending", 20).lower()
+        scope = _clean_str(p.get("oaScope") or p.get("box") or "pending", 20).lower()
         sub = {
             "pending": "+list-pending",
             "submitted": "+list-submitted",
@@ -760,14 +840,23 @@ def build_command_invocation(command: str, p: dict[str, Any]) -> tuple[list[str]
         end = _clean_str(p.get("end"), 64)
         args = ["oa", sub, "--limit", str(limit)]
         if sub == "+list-pending":
-            start_ms = start if start.isdigit() else str(int((now - timedelta(days=90)).timestamp() * 1000))
-            end_ms = end if end.isdigit() else str(int(now.timestamp() * 1000))
+            start_ms = _normalize_oa_epoch_ms(start, default_dt=now - timedelta(days=90), end_of_day=False)
+            end_ms = _normalize_oa_epoch_ms(end, default_dt=now, end_of_day=True)
             args += ["--start", start_ms, "--end", end_ms]
         else:
-            if start:
-                args += ["--create-time-from", start]
-            if end:
-                args += ["--create-time-to", end]
+            start_date = _normalize_oa_date(start)
+            end_date = _normalize_oa_date(end)
+            use_finish = scope == "executed" and (
+                p.get("finishTime") is True
+                or str(p.get("finishTime") or "").lower() in ("true", "1")
+                or _clean_str(p.get("dateField"), 20).lower() == "finish"
+            )
+            from_flag = "--finish-time-from" if use_finish else "--create-time-from"
+            to_flag = "--finish-time-to" if use_finish else "--create-time-to"
+            if start_date:
+                args += [from_flag, start_date]
+            if end_date:
+                args += [to_flag, end_date]
         args += ["--format", "json"]
         return args, None
 
@@ -780,11 +869,27 @@ def build_command_invocation(command: str, p: dict[str, Any]) -> tuple[list[str]
     if command == "report.list":
         box = _clean_str(p.get("box") or "inbox", 20).lower()
         sub = "+outbox-list" if box == "outbox" else "+inbox-list"
-        size = _clamp_int(p.get("limit") or p.get("size"), 20, 1, 50)
+        size = _clamp_int(p.get("limit") or p.get("size"), 20, 1, 20)
         now = datetime.now(SHANGHAI_TZ)
-        start = _clean_str(p.get("start"), 64) or (now - timedelta(days=30)).strftime("%Y-%m-%dT00:00:00+08:00")
-        end = _clean_str(p.get("end"), 64) or now.strftime("%Y-%m-%dT23:59:59+08:00")
-        args = ["report", sub, "--size", str(size), "--start", start, "--end", end, "--format", "json"]
+        raw_start = _clean_str(p.get("start"), 64)
+        raw_end = _clean_str(p.get("end"), 64)
+        end_dt = _parse_shanghai_datetime(raw_end, end_of_day=True) if raw_end else now.replace(
+            hour=23, minute=59, second=59, microsecond=0,
+        )
+        if end_dt is None:
+            end_dt = now.replace(hour=23, minute=59, second=59, microsecond=0)
+        start_dt = _parse_shanghai_datetime(raw_start, end_of_day=False) if raw_start else (
+            end_dt - timedelta(days=14)
+        ).replace(hour=0, minute=0, second=0, microsecond=0)
+        if start_dt is None:
+            start_dt = (end_dt - timedelta(days=14)).replace(hour=0, minute=0, second=0, microsecond=0)
+        if start_dt >= end_dt:
+            start_dt = (end_dt - timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+        if (end_dt - start_dt) > timedelta(days=19):
+            start_dt = end_dt - timedelta(days=19)
+        start_iso = start_dt.strftime("%Y-%m-%dT%H:%M:%S+08:00")
+        end_iso = end_dt.strftime("%Y-%m-%dT%H:%M:%S+08:00")
+        args = ["report", sub, "--size", str(size), "--start", start_iso, "--end", end_iso, "--format", "json"]
         return args, None
 
     if command == "report.latest":
@@ -797,7 +902,12 @@ def build_command_invocation(command: str, p: dict[str, Any]) -> tuple[list[str]
 
     # --- Mail & Contacts ---
     if command == "mail.list":
-        unread_only = str(p.get("unreadOnly") or "").lower() in ("true", "1")
+        box = _clean_str(p.get("box"), 20).lower()
+        unread_only = (
+            p.get("unreadOnly") is True
+            or str(p.get("unreadOnly") or "").lower() in ("true", "1")
+            or box == "unread"
+        )
         limit = _clamp_int(p.get("limit"), 15, 1, 30)
         if unread_only:
             return ["mail", "+unread-mail", "--size", str(limit), "--format", "json"], None
@@ -828,9 +938,11 @@ def build_command_invocation(command: str, p: dict[str, Any]) -> tuple[list[str]
         return ["aisearch", "+search-person", "--query", query, "--format", "json"], None
 
     if command == "contact.dept_members":
-        dept = _clean_str(p.get("dept") or p.get("query"), 120)
+        dept = _clean_str(p.get("dept") or p.get("deptId") or p.get("query"), 120)
         if not dept:
             raise ValueError("contact.dept_members requires dept")
+        if dept.isascii() and dept.isdigit() and int(dept) > 0:
+            return ["contact", "+list-dept-members", "--depts", dept, "--format", "json"], None
         return ["contact", "+dept-members", "--dept", dept, "--format", "json"], None
 
     if command == "contact.by_mobile":
@@ -981,17 +1093,19 @@ def build_command_invocation(command: str, p: dict[str, Any]) -> tuple[list[str]
         return args, None
 
     if command == "doc.read":
-        node_id = _clean_str(p.get("nodeId") or p.get("docId") or p.get("url"), 500)
-        title = _clean_str(p.get("title") or p.get("query"), 200)
+        raw_node = _clean_str(p.get("nodeId") or p.get("node") or p.get("docId") or p.get("url"), 500)
+        node_id = _extract_alidocs_node_id(raw_node) if raw_node else ""
+        query = _clean_str(p.get("query") or p.get("title"), 200)
         scope = _clean_str(p.get("scope") or "full", 20).lower()
         if scope not in ("full", "outline", "keyword"):
             scope = "full"
         if node_id:
-            args = ["doc", "+fetch", "--node", node_id, "--scope", scope]
-        elif title:
-            args = ["doc", "+fetch", "--title", title, "--scope", scope]
+            validated_node = _validate_node_id(node_id)
+            args = ["doc", "+fetch", "--node", validated_node, "--scope", scope]
+        elif query:
+            args = ["doc", "+fetch", "--query", query, "--scope", scope]
         else:
-            raise ValueError("doc.read requires nodeId/url or title")
+            raise ValueError("doc.read requires nodeId/url or query")
         if scope == "keyword":
             kw = _clean_str(p.get("keyword") or p.get("query"), 120)
             if kw:
@@ -1049,8 +1163,695 @@ def follow_up(command: str, params: dict[str, Any], parsed: Any) -> tuple[list[s
     return args, note
 
 
+_DEFAULT_TRACE_EXCLUDE_GROUPS = ("志高项目报数群",)
+_DEFAULT_TRACE_PROJECT_GROUPS = ("志高项目组", "志高项目价格问题处理群")
+_TRACE_BOT_MARKER = "志高助手"
+
+
+def _extract_list_from_dws(payload: Any, candidate_keys: tuple[str, ...]) -> list[dict[str, Any]]:
+    if isinstance(payload, list):
+        return [x for x in payload if isinstance(x, dict)]
+    if not isinstance(payload, dict):
+        return []
+    containers: list[dict[str, Any]] = [payload]
+    for k in ("result", "data"):
+        v = payload.get(k)
+        if isinstance(v, dict):
+            containers.append(v)
+            for k2 in ("result", "data"):
+                v2 = v.get(k2)
+                if isinstance(v2, dict):
+                    containers.append(v2)
+        elif isinstance(v, list):
+            return [x for x in v if isinstance(x, dict)]
+    for container in containers:
+        for key in candidate_keys:
+            val = container.get(key)
+            if isinstance(val, list):
+                return [x for x in val if isinstance(x, dict)]
+    return []
+
+
+def _parse_any_timestamp_seconds(val: Any) -> float | None:
+    if val is None or val == "":
+        return None
+    if isinstance(val, (int, float)):
+        n = float(val)
+        if n <= 0:
+            return None
+        return n / 1000.0 if n > 10**11 else n
+    s = str(val).strip()
+    if not s:
+        return None
+    if s.isdigit():
+        n = float(int(s))
+        return n / 1000.0 if n > 10**11 else n
+    dt = _parse_shanghai_datetime(s, end_of_day=False)
+    return dt.timestamp() if dt is not None else None
+
+
+def _ts_to_shanghai_iso(val: Any) -> str | None:
+    ts = _parse_any_timestamp_seconds(val)
+    if ts is None:
+        return None
+    try:
+        return datetime.fromtimestamp(ts, tz=SHANGHAI_TZ).isoformat(timespec="seconds")
+    except (OSError, ValueError, OverflowError):
+        return None
+
+
+def _extract_self_identity(payload: Any) -> tuple[str, str]:
+    """Extract (self_id, self_name) in memory only; never returned directly to callers."""
+    if not isinstance(payload, dict):
+        return "", ""
+    containers: list[dict[str, Any]] = [payload]
+    for k in ("result", "data", "user"):
+        v = payload.get(k)
+        if isinstance(v, dict):
+            containers.append(v)
+            for k2 in ("data", "user", "result"):
+                v2 = v.get(k2)
+                if isinstance(v2, dict):
+                    containers.append(v2)
+    self_id = ""
+    self_name = ""
+    for c in containers:
+        if not self_id:
+            for id_key in ("userId", "userid", "openDingTalkId", "staffId", "id"):
+                cand = _clean_str(c.get(id_key), 128)
+                if cand:
+                    self_id = cand
+                    break
+        if not self_name:
+            for name_key in ("name", "nick", "displayName", "userName"):
+                cand = _clean_str(c.get(name_key), 128)
+                if cand:
+                    self_name = cand
+                    break
+    return self_id, self_name
+
+
+def _msg_group_name(msg: dict[str, Any]) -> str:
+    for key in ("groupName", "chatName", "conversationTitle", "chatTitle", "title", "group"):
+        val = _clean_str(msg.get(key), 200)
+        if val:
+            return val
+    chat_obj = msg.get("chat") or msg.get("conversation")
+    if isinstance(chat_obj, dict):
+        for key in ("title", "name", "groupName"):
+            val = _clean_str(chat_obj.get(key), 200)
+            if val:
+                return val
+    return ""
+
+
+def _msg_sender_name(msg: dict[str, Any]) -> str:
+    for key in ("senderName", "senderNick", "fromName", "authorName"):
+        val = _clean_str(msg.get(key), 120)
+        if val:
+            return val
+    sender = msg.get("sender") or msg.get("from")
+    if isinstance(sender, dict):
+        for key in ("name", "nick", "displayName"):
+            val = _clean_str(sender.get(key), 120)
+            if val:
+                return val
+    elif isinstance(sender, str):
+        return _clean_str(sender, 120)
+    return ""
+
+
+def _msg_text_body(msg: dict[str, Any], max_len: int = 240) -> str:
+    for key in ("text", "content", "summary", "body", "message", "msgText"):
+        val = msg.get(key)
+        if isinstance(val, str) and val.strip():
+            return " ".join(val.split())[:max_len]
+        if isinstance(val, dict):
+            inner = val.get("text") or val.get("content") or val.get("title") or val.get("fileName")
+            if isinstance(inner, str) and inner.strip():
+                return " ".join(inner.split())[:max_len]
+    return ""
+
+
+def _msg_file_name(msg: dict[str, Any]) -> str:
+    for key in ("fileName", "filename", "name", "title"):
+        val = msg.get(key)
+        if isinstance(val, str) and val.strip():
+            return _sanitize_file_name(val, "")
+    for nested_key in ("file", "content", "attachment"):
+        nested = msg.get(nested_key)
+        if isinstance(nested, dict):
+            for key in ("fileName", "filename", "name", "title"):
+                val = nested.get(key)
+                if isinstance(val, str) and val.strip():
+                    return _sanitize_file_name(val, "")
+    body = _msg_text_body(msg, max_len=180)
+    return _sanitize_file_name(body, "") if body else ""
+
+
+def _is_excluded_group(name: str, exclude_set: set[str]) -> bool:
+    if not name or not exclude_set:
+        return False
+    return name in exclude_set or any(ex in name for ex in exclude_set if ex)
+
+
+_PII_MOBILE_RE = re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)")
+_PII_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+_PII_SECRET_RE = re.compile(
+    r"(?:\bBearer\s+[A-Za-z0-9._~+/-]{12,}=*|\b(?:sk|ghp|gho|AIza)[-_A-Za-z0-9]{12,}\b|"
+    r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b)",
+    re.IGNORECASE,
+)
+
+
+def _scrub_trace_text(val: Any, max_len: int = 240) -> str:
+    text = " ".join(str(val if val is not None else "").split()).strip()
+    if not text:
+        return ""
+    text = _PII_SECRET_RE.sub("[REDACTED]", text)
+    text = _PII_EMAIL_RE.sub("[EMAIL]", text)
+    text = _PII_MOBILE_RE.sub("[PHONE]", text)
+    return text[:max_len]
+
+
+def _is_bot_sender(sender_name: str, msg: dict[str, Any] | None = None) -> bool:
+    if sender_name and _TRACE_BOT_MARKER in sender_name:
+        return True
+    if isinstance(msg, dict):
+        if msg.get("isRobot") is True or msg.get("isBot") is True:
+            return True
+        st = str(msg.get("senderType") or msg.get("userType") or msg.get("senderRole") or "").strip().lower()
+        if st in ("bot", "robot", "app", "system"):
+            return True
+        sender_obj = msg.get("sender")
+        if isinstance(sender_obj, dict):
+            if sender_obj.get("isRobot") is True or sender_obj.get("isBot") is True:
+                return True
+            sub_t = str(sender_obj.get("type") or sender_obj.get("senderType") or "").strip().lower()
+            if sub_t in ("bot", "robot", "app", "system"):
+                return True
+    return False
+
+
+def _in_time_window(raw_ts: Any, start_ts: float, end_ts: float) -> bool:
+    ts = _parse_any_timestamp_seconds(raw_ts)
+    if ts is None:
+        return True
+    return start_ts <= ts < end_ts
+
+
+def _project_oa_item(item: dict[str, Any]) -> dict[str, Any]:
+    originator = item.get("originator")
+    orig_name = _clean_str(
+        item.get("originatorName")
+        or (originator.get("name") if isinstance(originator, dict) else ""),
+        60,
+    )
+    return {
+        "instanceId": _clean_str(item.get("instanceId") or item.get("processInstanceId") or item.get("id"), 120),
+        "title": _scrub_trace_text(item.get("title") or item.get("subject") or item.get("processName"), 160),
+        "processName": _scrub_trace_text(item.get("processName") or item.get("bizType"), 100),
+        "status": _clean_str(item.get("status") or item.get("state"), 40),
+        "result": _clean_str(item.get("result") or item.get("approvalResult"), 40),
+        "createTimeIso": _ts_to_shanghai_iso(item.get("createTime") or item.get("createdAt")),
+        "finishTimeIso": _ts_to_shanghai_iso(item.get("finishTime") or item.get("completedAt") or item.get("updateTime")),
+        "originatorName": orig_name,
+    }
+
+
+def _project_calendar_item(item: dict[str, Any]) -> dict[str, Any]:
+    start_obj = item.get("start")
+    end_obj = item.get("end")
+    start_raw = (
+        start_obj.get("dateTime") or start_obj.get("date")
+        if isinstance(start_obj, dict)
+        else (item.get("startTime") or start_obj)
+    )
+    end_raw = (
+        end_obj.get("dateTime") or end_obj.get("date")
+        if isinstance(end_obj, dict)
+        else (item.get("endTime") or end_obj)
+    )
+    attendees = item.get("attendees")
+    loc = item.get("location")
+    loc_str = loc.get("displayName") if isinstance(loc, dict) else loc
+    return {
+        "eventId": _clean_str(item.get("id") or item.get("eventId"), 120),
+        "summary": _scrub_trace_text(item.get("summary") or item.get("title") or item.get("subject"), 160),
+        "startIso": _ts_to_shanghai_iso(start_raw),
+        "endIso": _ts_to_shanghai_iso(end_raw),
+        "location": _scrub_trace_text(loc_str, 100),
+        "status": _clean_str(item.get("status"), 32),
+        "attendeeCount": len(attendees) if isinstance(attendees, list) else None,
+    }
+
+
+def _project_todo_item(item: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "taskId": _clean_str(item.get("id") or item.get("taskId"), 120),
+        "subject": _scrub_trace_text(item.get("subject") or item.get("title") or item.get("description"), 180),
+        "done": bool(item.get("done") is True or str(item.get("status") or "").lower() in ("true", "done", "completed")),
+        "dueTimeIso": _ts_to_shanghai_iso(item.get("dueTime") or item.get("dueAt")),
+        "createdTimeIso": _ts_to_shanghai_iso(item.get("createdTime") or item.get("createTime")),
+        "priority": item.get("priority") if isinstance(item.get("priority"), (int, str)) else None,
+    }
+
+
+def _project_report_item(item: dict[str, Any]) -> dict[str, Any]:
+    summary_raw = item.get("summary") or item.get("title") or item.get("remark")
+    if not summary_raw and isinstance(item.get("contents"), list):
+        parts = []
+        for c in item["contents"][:4]:
+            if isinstance(c, dict):
+                k = str(c.get("key") or "").strip()
+                v = str(c.get("value") or "").strip()
+                if v:
+                    parts.append(f"{k}:{v}" if k else v)
+        summary_raw = " | ".join(parts)
+    return {
+        "reportId": _clean_str(item.get("reportId") or item.get("id"), 120),
+        "templateName": _scrub_trace_text(item.get("templateName") or item.get("title"), 80),
+        "createTimeIso": _ts_to_shanghai_iso(item.get("createTime") or item.get("create_time") or item.get("createdAt")),
+        "summary": _scrub_trace_text(summary_raw, 240),
+    }
+
+
+def _handle_trace_dingtalk_daily(p: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    now = datetime.now(SHANGHAI_TZ)
+    default_date = (now - timedelta(days=1)).strftime("%Y-%m-%d")
+    start_date = _clean_str(p.get("startDate"), 32) or default_date
+    end_date = _clean_str(p.get("endDate"), 32) or start_date
+    if not _DATE_ONLY_RE.fullmatch(start_date) or not _DATE_ONLY_RE.fullmatch(end_date):
+        return 422, {
+            "ok": False,
+            "nonRetryable": True,
+            "error": "invalid_date",
+            "message": "startDate 与 endDate 必须为 YYYY-MM-DD 格式",
+        }
+    try:
+        start_d = datetime.strptime(start_date, "%Y-%m-%d").date()
+        end_d = datetime.strptime(end_date, "%Y-%m-%d").date()
+    except ValueError:
+        return 422, {
+            "ok": False,
+            "nonRetryable": True,
+            "error": "invalid_date",
+            "message": "startDate 或 endDate 不是合法日历日期",
+        }
+    span_days = (end_d - start_d).days + 1
+    if span_days < 1 or span_days > 7:
+        return 422, {
+            "ok": False,
+            "nonRetryable": True,
+            "error": "invalid_date_range",
+            "message": "trace.dingtalk_daily 日期跨度必须在 1~7 天内且 endDate >= startDate",
+        }
+
+    budget_seconds = _clamp_int(p.get("budgetSeconds"), 18, 6, 40)
+    raw_exclude = p.get("excludeGroups")
+    exclude_groups = (
+        [_clean_str(x, 120) for x in raw_exclude if _clean_str(x, 120)]
+        if isinstance(raw_exclude, list)
+        else list(_DEFAULT_TRACE_EXCLUDE_GROUPS)
+    )
+    exclude_set = set(exclude_groups)
+    raw_project = p.get("projectGroups")
+    project_groups = (
+        [_clean_str(x, 120) for x in raw_project if _clean_str(x, 120)]
+        if isinstance(raw_project, list)
+        else list(_DEFAULT_TRACE_PROJECT_GROUPS)
+    )
+
+    next_day = (end_d + timedelta(days=1)).strftime("%Y-%m-%d")
+    start_iso = f"{start_date}T00:00:00+08:00"
+    end_iso = f"{next_day}T00:00:00+08:00"
+    start_ts = datetime(start_d.year, start_d.month, start_d.day, tzinfo=SHANGHAI_TZ).timestamp()
+    end_ts = datetime(end_d.year, end_d.month, end_d.day, tzinfo=SHANGHAI_TZ).timestamp() + 86400.0
+
+    started_at = time.monotonic()
+    deadline = started_at + float(budget_seconds)
+    warnings: list[str] = []
+    warnings_lock = threading.Lock()
+    section_status: dict[str, str] = {}
+
+    def _add_warning(msg: str) -> None:
+        with warnings_lock:
+            warnings.append(msg)
+
+    def _remaining_timeout(cap: int = 12) -> int:
+        rem = deadline - time.monotonic()
+        if rem < 0.8:
+            return 0
+        return max(1, min(cap, int(rem)))
+
+    def _run_bounded(label: str, args: list[str], cap: int = 12) -> tuple[str, Any]:
+        t = _remaining_timeout(cap)
+        if t <= 0:
+            _add_warning(f"{label}: budget_exhausted")
+            return "timeout", None
+        try:
+            rc, parsed, err = _run_dws(args, timeout=t)
+        except subprocess.TimeoutExpired:
+            _add_warning(f"{label}: timeout({t}s)")
+            return "timeout", None
+        except Exception as exc:
+            _add_warning(f"{label}: {type(exc).__name__}")
+            return "error", None
+        if rc != 0:
+            _add_warning(f"{label}: dws_rc_{rc} ({err[:120]})")
+            return "error", None
+        return "ok", parsed
+
+    def task_sent_messages() -> tuple[str, dict[str, Any]]:
+        # Resolve self identity inside this task so other 7 tasks start immediately in parallel.
+        self_st, self_payload = _run_bounded("self", ["contact", "user", "get-self", "--format", "json"], cap=8)
+        self_id, _ = _extract_self_identity(self_payload) if self_st == "ok" else ("", "")
+        if not self_id:
+            _add_warning("self: unable_to_resolve_self_id")
+            return "skipped", {"selfResolved": False, "items": []}
+        st, data = _run_bounded(
+            "sentMessages",
+            [
+                "chat", "+search-msg",
+                "--sender", self_id,
+                "--start", start_iso,
+                "--end", end_iso,
+                "--no-reactions",
+                "--page-all",
+                "--page-limit", "4",
+                "--format", "json",
+            ],
+        )
+        if st != "ok":
+            return st, {"selfResolved": True, "items": []}
+        items = _extract_list_from_dws(data, ("messages", "items", "list", "records"))
+        cleaned: list[dict[str, Any]] = []
+        for m in items:
+            gname = _msg_group_name(m)
+            sname = _msg_sender_name(m)
+            raw_t = m.get("createAt") or m.get("sendTime") or m.get("timestamp") or m.get("time")
+            if _is_excluded_group(gname, exclude_set) or _is_bot_sender(sname, m):
+                continue
+            if not _in_time_window(raw_t, start_ts, end_ts):
+                continue
+            cleaned.append({
+                "sentAt": _ts_to_shanghai_iso(raw_t),
+                "groupName": gname,
+                "messageType": _clean_str(m.get("msgType") or m.get("messageType") or m.get("type") or "text", 32),
+                "text": _scrub_trace_text(_msg_text_body(m, 240), 240),
+            })
+        return "ok", {"selfResolved": True, "items": cleaned[:80]}
+
+    def task_chat_files() -> tuple[str, list[dict[str, Any]]]:
+        st, data = _run_bounded(
+            "chatFiles",
+            [
+                "chat", "+search-msg",
+                "--message-type", "file",
+                "--start", start_iso,
+                "--end", end_iso,
+                "--no-reactions",
+                "--page-all",
+                "--page-limit", "3",
+                "--format", "json",
+            ],
+        )
+        if st != "ok":
+            return st, []
+        items = _extract_list_from_dws(data, ("messages", "items", "list", "files"))
+        cleaned: list[dict[str, Any]] = []
+        for m in items:
+            gname = _msg_group_name(m)
+            sname = _msg_sender_name(m)
+            raw_t = m.get("createAt") or m.get("sendTime") or m.get("timestamp") or m.get("time")
+            if _is_excluded_group(gname, exclude_set) or _is_bot_sender(sname, m):
+                continue
+            if not _in_time_window(raw_t, start_ts, end_ts):
+                continue
+            fname = _msg_file_name(m)
+            if not fname:
+                continue
+            cleaned.append({
+                "fileName": fname,
+                "sentAt": _ts_to_shanghai_iso(raw_t),
+                "groupName": gname,
+                "senderName": sname,
+            })
+        return "ok", cleaned[:60]
+
+    def task_conversations() -> tuple[str, list[dict[str, Any]]]:
+        st, data = _run_bounded(
+            "conversations",
+            [
+                "chat", "+recent-conversations",
+                "--start", start_iso,
+                "--end", end_iso,
+                "--limit", "50",
+                "--page-limit", "2",
+                "--format", "json",
+            ],
+        )
+        if st != "ok":
+            return st, []
+        raw_convs = _extract_list_from_dws(data, ("conversations", "chats", "items", "list"))
+        convs: list[dict[str, Any]] = []
+        for c in raw_convs:
+            title = _clean_str(c.get("title") or c.get("name") or c.get("groupName") or "", 200)
+            if _is_excluded_group(title, exclude_set):
+                continue
+            convs.append({
+                "title": title,
+                "type": _clean_str(c.get("type") or c.get("chatType") or "", 32),
+                "lastActiveAt": _ts_to_shanghai_iso(
+                    c.get("lastMessageTime") or c.get("lastActiveTime") or c.get("updateTime") or c.get("modifyTime")
+                ),
+                "messageCount": c.get("messageCount") if isinstance(c.get("messageCount"), int) else None,
+            })
+        return "ok", convs[:50]
+
+    def task_project_groups() -> tuple[str, list[dict[str, Any]]]:
+        # Query configured projectGroups directly so noisy groups never crowd them out.
+        target_groups = [g for g in project_groups if g and not _is_excluded_group(g, exclude_set)]
+        if not target_groups:
+            return "ok", []
+        proj_results: list[dict[str, Any]] = []
+        statuses: list[str] = []
+        for gname in target_groups[:6]:
+            if _remaining_timeout(12) <= 0:
+                _add_warning(f"projectGroup:{gname}: budget_exhausted")
+                statuses.append("timeout")
+                proj_results.append({"groupName": gname, "status": "timeout", "messages": []})
+                break
+            gst, gdata = _run_bounded(
+                f"projectGroup:{gname}",
+                [
+                    "chat", "+chat-messages",
+                    "--group", gname,
+                    "--start", start_iso,
+                    "--end", end_iso,
+                    "--no-reactions",
+                    "--limit", "40",
+                    "--format", "json",
+                ],
+            )
+            statuses.append(gst)
+            if gst != "ok":
+                proj_results.append({"groupName": gname, "status": gst, "messages": []})
+                continue
+            raw_msgs = _extract_list_from_dws(gdata, ("messages", "items", "list"))
+            msgs: list[dict[str, Any]] = []
+            for m in raw_msgs:
+                sname = _msg_sender_name(m)
+                raw_t = m.get("createAt") or m.get("sendTime") or m.get("timestamp") or m.get("time")
+                if _is_bot_sender(sname, m):
+                    continue
+                if not _in_time_window(raw_t, start_ts, end_ts):
+                    continue
+                body = _scrub_trace_text(_msg_text_body(m, 240), 240)
+                if not body:
+                    continue
+                msgs.append({
+                    "sentAt": _ts_to_shanghai_iso(raw_t),
+                    "senderName": sname,
+                    "text": body,
+                })
+            proj_results.append({"groupName": gname, "status": "ok", "messages": msgs[:40]})
+        overall = "ok" if all(s == "ok" for s in statuses) else ("degraded" if any(s == "ok" for s in statuses) else statuses[0])
+        return overall, proj_results
+
+    def task_drive_recent() -> tuple[str, dict[str, Any]]:
+        edited: list[dict[str, Any]] = []
+        viewed: list[dict[str, Any]] = []
+        statuses: list[str] = []
+        for op_type, label, target_list in (("1", "driveEdited", edited), ("0", "driveViewed", viewed)):
+            st, data = _run_bounded(label, ["drive", "+recent", "--operate-type", op_type, "--limit", "20", "--format", "json"])
+            statuses.append(st)
+            if st != "ok":
+                continue
+            items = _extract_drive_items(data)
+            for it in items:
+                raw_t = (
+                    it.get("modifyTime") or it.get("updateTime") or it.get("operateTime")
+                    if op_type == "1"
+                    else it.get("accessTime") or it.get("lastAccessTime") or it.get("operateTime") or it.get("modifyTime")
+                )
+                ts = _parse_any_timestamp_seconds(raw_t)
+                if ts is None or not (start_ts <= ts < end_ts):
+                    continue
+                target_list.append({
+                    "nodeId": _clean_str(it.get("nodeId") or it.get("fileId") or "", 120),
+                    "name": _scrub_trace_text(it.get("name") or "", 200),
+                    "extension": _clean_str(it.get("extension") or "", 24),
+                    "timeIso": _ts_to_shanghai_iso(raw_t),
+                })
+        overall = "ok" if all(s == "ok" for s in statuses) else ("degraded" if any(s == "ok" for s in statuses) else statuses[0])
+        return overall, {"edited": edited, "viewed": viewed}
+
+    def task_oa_submitted() -> tuple[str, list[dict[str, Any]]]:
+        st, data = _run_bounded(
+            "oaSubmitted",
+            [
+                "oa", "+list-submitted",
+                "--create-time-from", start_date,
+                "--create-time-to", end_date,
+                "--limit", "30",
+                "--format", "json",
+            ],
+        )
+        if st != "ok":
+            return st, []
+        items = _extract_list_from_dws(data, ("items", "list", "records", "instances"))[:30]
+        return "ok", [_project_oa_item(it) for it in items]
+
+    def task_oa_executed() -> tuple[str, list[dict[str, Any]]]:
+        st, data = _run_bounded(
+            "oaExecuted",
+            [
+                "oa", "+list-executed",
+                "--finish-time-from", start_date,
+                "--finish-time-to", end_date,
+                "--limit", "30",
+                "--format", "json",
+            ],
+        )
+        if st != "ok":
+            return st, []
+        items = _extract_list_from_dws(data, ("items", "list", "records", "instances"))[:30]
+        return "ok", [_project_oa_item(it) for it in items]
+
+    def task_calendar() -> tuple[str, list[dict[str, Any]]]:
+        st, data = _run_bounded(
+            "calendar",
+            ["calendar", "+agenda", "--start", start_iso, "--end", end_iso, "--limit", "30", "--format", "json"],
+        )
+        if st != "ok":
+            return st, []
+        items = _extract_list_from_dws(data, ("events", "items", "list"))[:30]
+        return "ok", [_project_calendar_item(it) for it in items]
+
+    def task_todos() -> tuple[str, list[dict[str, Any]]]:
+        st, data = _run_bounded("todos", ["todo", "+get-my-tasks", "--size", "20", "--format", "json"])
+        if st != "ok":
+            return st, []
+        items = _extract_list_from_dws(data, ("tasks", "todoCards", "items", "list"))[:20]
+        return "ok", [_project_todo_item(it) for it in items]
+
+    def task_recent_reports() -> tuple[str, list[dict[str, Any]]]:
+        rep_start_d = start_d - timedelta(days=3)
+        if (end_d - rep_start_d).days > 19:
+            rep_start_d = end_d - timedelta(days=19)
+        st, data = _run_bounded(
+            "recentReports",
+            [
+                "report", "+outbox-list",
+                "--size", "10",
+                "--start", f"{rep_start_d.strftime('%Y-%m-%d')}T00:00:00+08:00",
+                "--end", f"{end_date}T23:59:59+08:00",
+                "--format", "json",
+            ],
+        )
+        if st != "ok":
+            return st, []
+        items = _extract_list_from_dws(data, ("reports", "dataList", "items", "list"))[:10]
+        return "ok", [_project_report_item(it) for it in items]
+
+    pool = ThreadPoolExecutor(max_workers=8)
+    try:
+        future_map = {
+            "sentMessages": pool.submit(task_sent_messages),
+            "chatFiles": pool.submit(task_chat_files),
+            "conversations": pool.submit(task_conversations),
+            "projectGroupMessages": pool.submit(task_project_groups),
+            "driveRecent": pool.submit(task_drive_recent),
+            "oaSubmitted": pool.submit(task_oa_submitted),
+            "oaExecuted": pool.submit(task_oa_executed),
+            "calendar": pool.submit(task_calendar),
+            "todos": pool.submit(task_todos),
+            "recentReports": pool.submit(task_recent_reports),
+        }
+        wait_timeout = max(0.2, deadline - time.monotonic())
+        done, _not_done = futures_wait(list(future_map.values()), timeout=wait_timeout)
+        results: dict[str, Any] = {}
+        for key, fut in future_map.items():
+            if fut in done:
+                try:
+                    st, val = fut.result(timeout=0)
+                    section_status[key] = st
+                    results[key] = val
+                except Exception as exc:
+                    section_status[key] = "error"
+                    _add_warning(f"{key}: {type(exc).__name__}")
+            else:
+                fut.cancel()
+                section_status[key] = "timeout"
+                _add_warning(f"{key}: budget_timeout")
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+    sent_block = results.get("sentMessages") if isinstance(results.get("sentMessages"), dict) else {}
+    drive_block = results.get("driveRecent") if isinstance(results.get("driveRecent"), dict) else {}
+    with warnings_lock:
+        warnings_snapshot = list(warnings)
+
+    elapsed_ms = int((time.monotonic() - started_at) * 1000)
+    return 200, {
+        "ok": True,
+        "command": "trace.dingtalk_daily",
+        "result": {
+            "startDate": start_date,
+            "endDate": end_date,
+            "selfResolved": bool(sent_block.get("selfResolved")),
+            "budgetSeconds": budget_seconds,
+            "elapsedMs": elapsed_ms,
+            "sectionStatus": section_status,
+            "warnings": warnings_snapshot,
+            "sentMessages": sent_block.get("items") or [],
+            "chatFiles": results.get("chatFiles") or [],
+            "conversations": results.get("conversations") or [],
+            "projectGroupMessages": results.get("projectGroupMessages") or [],
+            "driveRecent": {
+                "edited": drive_block.get("edited") or [],
+                "viewed": drive_block.get("viewed") or [],
+            },
+            "oa": {
+                "submitted": results.get("oaSubmitted") or [],
+                "executed": results.get("oaExecuted") or [],
+            },
+            "calendar": results.get("calendar") or [],
+            "todos": results.get("todos") or [],
+            "recentReports": results.get("recentReports") or [],
+        },
+    }
+
+
 def execute_command(command: str, params: dict[str, Any]) -> tuple[int, dict[str, Any]]:
     """Run one allowlisted command and return (HTTP status, response body)."""
+    if command == "trace.dingtalk_daily":
+        return _handle_trace_dingtalk_daily(params)
+    if command == "doc.read":
+        return _handle_smart_doc_read(params)
+    if command == "drive.archive_file":
+        return _handle_drive_archive_file(params)
     try:
         cli_args, stdin_text = build_command_invocation(command, params)
     except ValueError as err:
@@ -1093,6 +1894,7 @@ ALLOWLISTED_COMMANDS = frozenset({
     "oa.list", "oa.detail", "report.list", "report.latest",
     "mail.list", "mail.search", "mail.read",
     "contact.search_person", "contact.dept_members", "contact.by_mobile",
+    "trace.dingtalk_daily",
     "calendar.create", "calendar.reschedule", "calendar.cancel",
     "todo.create", "todo.complete",
     "doc.draft", "sheet.create", "aitable.upsert", "drive.archive_file",
@@ -1151,7 +1953,9 @@ def _extract_drive_items(payload: Any) -> list[dict[str, Any]]:
 
 def _handle_drive_list_endpoint(p: dict[str, Any]) -> tuple[int, dict[str, Any]]:
     limit = _clamp_int(p.get("limit"), 20, 1, 50)
-    folder_raw = p.get("folder") if p.get("folder") is not None else p.get("folderId")
+    folder_raw = p.get("folderId") if p.get("folderId") is not None else (
+        p.get("folder") if p.get("folder") is not None else p.get("nodeId")
+    )
     folder = ""
     if folder_raw is not None and str(folder_raw).strip():
         try:
@@ -1453,6 +2257,10 @@ class BridgeHandler(BaseHTTPRequestHandler):
             return
         if command == "drive.archive_file":
             status, payload = _handle_drive_archive_file(params)
+            self._send(status, payload)
+            return
+        if command == "trace.dingtalk_daily":
+            status, payload = _handle_trace_dingtalk_daily(params)
             self._send(status, payload)
             return
 

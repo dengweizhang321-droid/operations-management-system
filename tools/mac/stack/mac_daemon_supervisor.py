@@ -50,6 +50,11 @@ DINGTALK_SERVICE_SCRIPT = LAYOUT.script("mac_dingtalk_service.py")
 
 FRONTEND_PORT = 3000
 HELPER_PORT = 5791
+DWS_BRIDGE_PORT = 5792
+AI_BROWSER_PORT = 5793
+WORK_TRACE_BRIDGE_PORT = 5794
+WORK_TRACE_LABEL = "com.teruisi.work-trace-bridge"
+WORK_TRACE_PLIST = LAYOUT.home / f"Library/LaunchAgents/{WORK_TRACE_LABEL}.plist"
 PG_PORT = 55432
 DJANGO_PORTS = (
     8001, 8002, 8011, 8012, 8021, 8022, 8031, 8032,
@@ -305,6 +310,125 @@ def ensure_staff_entry(previous_ok: bool | None) -> bool:
         return False
 
 
+BRIDGE_HEAL_BACKOFF_SECONDS = 300.0
+_last_bridges_heal_fail_at = 0.0
+_last_wt_heal_fail_at = 0.0
+
+
+def _probe_bridge_health(port: int) -> bool:
+    if not is_port_listening(port):
+        return False
+    req = Request(f"http://127.0.0.1:{port}/health", headers={"Accept": "application/json"})
+    try:
+        with OPENER.open(req, timeout=2.5) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        return resp.status == 200 and data.get("ok") is True
+    except Exception:
+        return False
+
+
+def _wait_bridge_ready(port: int, timeout: float = 5.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if _probe_bridge_health(port):
+            return True
+        time.sleep(0.25)
+    return _probe_bridge_health(port)
+
+
+def ensure_host_bridges() -> dict[str, bool]:
+    """Silently check and self-heal host loopback bridges (5792, 5793, 5794).
+
+    Acquires DESKTOP_LOCK non-blocking and re-checks is_paused() before mutating
+    services.pids.json or calling launchctl; applies 5-minute backoff after failures
+    and never double-kickstarts 5794.
+    """
+    global _last_bridges_heal_fail_at, _last_wt_heal_fail_at
+    if is_paused():
+        return {}
+    dws_ok = _probe_bridge_health(DWS_BRIDGE_PORT)
+    browser_ok = _probe_bridge_health(AI_BROWSER_PORT)
+    wt_installed = WORK_TRACE_PLIST.is_file()
+    wt_ok = _probe_bridge_health(WORK_TRACE_BRIDGE_PORT) if wt_installed else False
+
+    now = time.monotonic()
+    need_5792_5793 = (not dws_ok or not browser_ok) and (
+        _last_bridges_heal_fail_at == 0.0 or (now - _last_bridges_heal_fail_at) >= BRIDGE_HEAL_BACKOFF_SECONDS
+    )
+    need_5794 = wt_installed and (not wt_ok) and (
+        _last_wt_heal_fail_at == 0.0 or (now - _last_wt_heal_fail_at) >= BRIDGE_HEAL_BACKOFF_SECONDS
+    )
+    if not need_5792_5793 and not need_5794:
+        return {"dws": dws_ok, "aiBrowser": browser_ok, "workTrace": wt_ok}
+
+    RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+    with DESKTOP_LOCK.open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            log_event("host_bridges_heal_yielded", reason="desktop_lock_busy")
+            return {"dws": dws_ok, "aiBrowser": browser_ok, "workTrace": wt_ok}
+        if is_paused():
+            log_event("host_bridges_heal_yielded", reason="paused")
+            return {"dws": dws_ok, "aiBrowser": browser_ok, "workTrace": wt_ok}
+
+        if need_5792_5793:
+            try:
+                res = subprocess.run(
+                    [str(VENV_PYTHON), str(VERIFY_STACK_SCRIPT), "bridges-ensure"],
+                    cwd=str(BASE),
+                    capture_output=True,
+                    text=True,
+                    timeout=35,
+                    check=False,
+                )
+                dws_ok = _probe_bridge_health(DWS_BRIDGE_PORT)
+                browser_ok = _probe_bridge_health(AI_BROWSER_PORT)
+                if res.returncode != 0 or not dws_ok or not browser_ok:
+                    _last_bridges_heal_fail_at = time.monotonic()
+                else:
+                    _last_bridges_heal_fail_at = 0.0
+                log_event(
+                    "host_bridges_healed",
+                    dwsOk=dws_ok,
+                    aiBrowserOk=browser_ok,
+                    returncode=res.returncode,
+                )
+            except Exception as exc:
+                _last_bridges_heal_fail_at = time.monotonic()
+                log_event("host_bridges_heal_failed", error=type(exc).__name__)
+
+        if need_5794 and not is_paused():
+            domain = f"gui/{os.getuid()}"
+            target = f"{domain}/{WORK_TRACE_LABEL}"
+            try:
+                ks = subprocess.run(
+                    ["/bin/launchctl", "kickstart", "-k", target],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    check=False,
+                )
+                if ks.returncode != 0:
+                    subprocess.run(
+                        ["/bin/launchctl", "bootstrap", domain, str(WORK_TRACE_PLIST)],
+                        capture_output=True,
+                        text=True,
+                        timeout=15,
+                        check=False,
+                    )
+                wt_ok = _wait_bridge_ready(WORK_TRACE_BRIDGE_PORT, timeout=5.0)
+                if not wt_ok:
+                    _last_wt_heal_fail_at = time.monotonic()
+                else:
+                    _last_wt_heal_fail_at = 0.0
+                log_event("work_trace_bridge_healed", ok=wt_ok, returncode=ks.returncode)
+            except Exception as exc:
+                _last_wt_heal_fail_at = time.monotonic()
+                log_event("work_trace_bridge_heal_failed", error=type(exc).__name__)
+    return {"dws": dws_ok, "aiBrowser": browser_ok, "workTrace": wt_ok}
+
+
 def main() -> None:
     LAYOUT.require_running_copy()
     log_event("supervisor_started", pid=os.getpid(), appRoot=str(REPO))
@@ -335,6 +459,7 @@ def main() -> None:
                 if now - last_ai_check_at >= AI_ENSURE_INTERVAL_SECONDS:
                     last_ai_check_at = now
                     ai_ok = ensure_ai_runtime(ai_ok)
+                    ensure_host_bridges()
                     staff_ok = ensure_staff_entry(staff_ok)
         except KeyboardInterrupt:
             log_event("supervisor_stopped", reason="KeyboardInterrupt")

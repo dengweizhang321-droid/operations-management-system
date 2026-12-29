@@ -53,8 +53,15 @@ MAC_CHROME_BIN = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 
 ROLES_SECRET_PATH = PG_ROOT / "service_roles.secret.json"
 DJANGO_SECRET_KEY_PATH = PG_ROOT / "django_secret_key.secret"
+WORK_TRACE_BRIDGE_SECRET_PATH = PG_ROOT / "work_trace_bridge.secret"
+WORK_TRACE_BRIDGE_PORT = 5794
 NODE_BIN_DIR = LAYOUT.node_bin_dir
 LOCAL_BIN_DIR = LAYOUT.local_bin_dir
+
+
+def ensure_work_trace_bridge_secret() -> str:
+    """Idempotently create or read PG_ROOT/work_trace_bridge.secret via shared race-free helper."""
+    return stack_layout.ensure_work_trace_bridge_secret(PG_ROOT)
 
 
 def parse_dev_vars() -> dict[str, str]:
@@ -162,6 +169,10 @@ def build_django_env(process_role: str) -> dict[str, str]:
         if dws_secret_path.is_file():
             env["TERUISI_DWS_BRIDGE_URL"] = "http://127.0.0.1:5792"
             env["TERUISI_DWS_BRIDGE_SECRET"] = dws_secret_path.read_text(encoding="utf-8").strip()
+        wt_secret = ensure_work_trace_bridge_secret()
+        env["TERUISI_WORK_TRACE_BRIDGE_URL"] = f"http://127.0.0.1:{WORK_TRACE_BRIDGE_PORT}"
+        env["TERUISI_WORK_TRACE_BRIDGE_SECRET"] = wt_secret
+        env["TERUISI_WORK_TRACE_BRIDGE_SECRET_FILE"] = str(WORK_TRACE_BRIDGE_SECRET_PATH)
         try:
             mac_tools = str(REPO / "tools/mac")
             if mac_tools not in sys.path:

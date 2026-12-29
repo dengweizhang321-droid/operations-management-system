@@ -58,6 +58,8 @@ READONLY_COMMANDS = frozenset({
     "contact.search_person",
     "contact.dept_members",
     "contact.by_mobile",
+    # Daily work trace aggregation (read-only)
+    "trace.dingtalk_daily",
 })
 
 WRITE_CONFIRM_COMMANDS = frozenset({

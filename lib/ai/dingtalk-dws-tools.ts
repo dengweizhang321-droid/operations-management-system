@@ -104,6 +104,12 @@ export const queryDingtalkWorkspaceInputSchema = {
       maxLength: 120,
       description: "chat.messages 可选按群名查询。",
     },
+    days: {
+      type: "integer",
+      minimum: 1,
+      maximum: 30,
+      description: "chat.at_me 回溯天数（1~30 天，默认 7）。",
+    },
     preset: {
       type: "string",
       enum: ["today", "week", "custom"],
@@ -407,7 +413,7 @@ export async function queryDingtalkWorkspaceForAi(
   const params: Record<string, unknown> = {};
   for (const key of [
     "query", "nodeId", "folderId", "scope", "keyword", "operateType",
-    "cid", "groupName", "preset", "date", "duration", "users",
+    "cid", "groupName", "days", "preset", "date", "duration", "users",
     "start", "end", "status", "minuteId", "box", "instanceId",
     "messageId", "deptId", "mobile", "limit",
   ] as const) {
