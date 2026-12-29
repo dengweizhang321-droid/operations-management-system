@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import DingTalkAiSettings from "./dingtalk-ai-settings";
+import DingTalkReplenishmentApprovalSettings from "./dingtalk-replenishment-approval-settings";
 
 import { requestJson } from "@/lib/http/api-client";
 
@@ -39,7 +40,13 @@ function formatDateTime(value: string | null) {
   return date.toLocaleString("zh-CN");
 }
 
-export default function DingTalkRobotSettings({ canWrite }: { canWrite: boolean }) {
+export default function DingTalkRobotSettings({
+  canWrite,
+  canManageApproval = false,
+}: {
+  canWrite: boolean;
+  canManageApproval?: boolean;
+}) {
   const [config, setConfig] = useState<ReportConfig | null>(null);
   const [draft, setDraft] = useState<ReportConfig | null>(null);
   const [loading, setLoading] = useState(true);
@@ -96,11 +103,12 @@ export default function DingTalkRobotSettings({ canWrite }: { canWrite: boolean 
     return <section className="panel data-state" role="status"><span className="state-spinner" /><strong>正在读取钉钉机器人配置</strong><p>正在连接运营事务周报配置…</p></section>;
   }
   if (!draft) {
-    return <><DingTalkAiSettings /><section className="panel data-state data-state-error" role="alert"><span className="state-symbol">!</span><strong>钉钉周报配置读取失败</strong><p>{error || "暂时无法读取配置"}</p><button type="button" className="secondary-button" onClick={() => void load()}>重新加载</button></section></>;
+    return <div className="dingtalk-settings-workspace"><DingTalkAiSettings /><DingTalkReplenishmentApprovalSettings canManage={canManageApproval} /><section className="panel data-state data-state-error" role="alert"><span className="state-symbol">!</span><strong>钉钉周报配置读取失败</strong><p>{error || "暂时无法读取配置"}</p><button type="button" className="secondary-button" onClick={() => void load()}>重新加载</button></section></div>;
   }
 
   return <div className="dingtalk-settings-workspace data-refresh-region" aria-busy={loading || saving}>
     <DingTalkAiSettings />
+    <DingTalkReplenishmentApprovalSettings canManage={canManageApproval} />
     {(error || notice) && <section className={`inventory-feedback ${error ? "inventory-feedback-error" : "inventory-feedback-success"}`} role={error ? "alert" : "status"}><span>{error ? "!" : "✓"}</span><div><strong>{error ? "处理失败" : "保存成功"}</strong><p>{error || notice}</p></div></section>}
 
     <section className="panel dingtalk-settings-intro">

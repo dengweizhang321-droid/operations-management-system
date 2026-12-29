@@ -1228,7 +1228,8 @@ class PublishTests(DjangoStackCase):
 
     def test_protected_paths_are_never_synced(self):
         for rel in (".dev.vars", ".env", ".env.local", ".runtime/x", ".wrangler/r2", "node_modules/a",
-                    "本机文件/a", "dist/x", "./.dev.vars"):
+                    "本机文件/a", "dist/x", "./.dev.vars",
+                    "config/dingtalk-replenishment.local.json", "./config/dingtalk-replenishment.local.json"):
             self.assertTrue(self.pub.is_protected(rel), rel)
         for rel in ("backend/x.py", "tools/mac/stack/mac_publish.py", ".github/x"):
             self.assertFalse(self.pub.is_protected(rel), rel)

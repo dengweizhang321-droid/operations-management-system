@@ -100,6 +100,7 @@ PROTECTED_EXACT = frozenset({
     ".dev.vars",
     ".env",
     ".env.local",
+    "config/dingtalk-replenishment.local.json",
 })
 
 

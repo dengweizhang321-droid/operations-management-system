@@ -10,6 +10,7 @@ import re
 from collections.abc import Callable
 from datetime import date
 
+from django.conf import settings
 from django.http import HttpRequest, HttpResponse, JsonResponse
 from django.views.decorators.http import require_GET, require_POST, require_http_methods
 
@@ -17,6 +18,7 @@ from sales.auth import Principal, PrincipalEnvelopeError, verify_principal
 
 from . import bulk_hold, replenishment_reply, replenishment_run
 from .replenishment_review import with_submitted
+from .replenishment_table import read_approval_settings, save_approval_settings
 from .consumers import execute_consumer_query, validate_consumer_request
 from .dingtalk_sync import sync_replenishment_plan
 from .dingtalk_group_message import preview_group_message, send_group_message
@@ -793,6 +795,34 @@ def settings_view(request: HttpRequest) -> JsonResponse:
         return _replay_write(request, principal, lambda: (update_settings(payload, principal.email), 200))
     except Exception as error:
         return _error(error, "系统设置处理失败")
+
+
+@require_http_methods(["GET", "PATCH"])
+def replenishment_approval_settings(request: HttpRequest) -> JsonResponse:
+    try:
+        if settings.DJANGO_PROCESS_ROLE == "inventory_reader" and request.method != "GET":
+            response = _json({"error": "当前库存读取进程不允许修改备货审批开关", "code": "method_not_allowed"}, 405)
+            response["Allow"] = "GET"
+            return response
+        if settings.DJANGO_PROCESS_ROLE == "inventory_writer" and request.method != "PATCH":
+            response = _json({"error": "当前库存写入进程不允许读取备货审批开关", "code": "method_not_allowed"}, 405)
+            response["Allow"] = "PATCH"
+            return response
+        if request.method == "GET":
+            _principal(request, {"admin"}, require_unrestricted=True)
+            _unknown(request, set(), "备货审批开关查询")
+            payload, revision = _consistent_read(read_approval_settings)
+            return _json(payload, revision=revision)
+        principal = _principal(request, {"admin"}, require_unrestricted=True)
+        _unknown(request, set(), "备货审批开关保存")
+        body = _body(request)
+        return _replay_write(
+            request,
+            principal,
+            lambda: (save_approval_settings(body, principal.email), 200),
+        )
+    except Exception as error:
+        return _error(error, "备货审批开关处理失败")
 
 
 @require_http_methods(["GET", "PUT"])

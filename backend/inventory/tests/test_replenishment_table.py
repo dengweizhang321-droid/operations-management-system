@@ -1,6 +1,9 @@
 """备货表读写：读回整行、附图、两列标记、审批链接、主行备注。全部用假表。"""
 from __future__ import annotations
 
+from pathlib import Path
+import tempfile
+from unittest.mock import patch
 import uuid
 
 from django.test import TestCase
@@ -74,7 +77,11 @@ class ReadRowsTests(TableCase):
             {key: (field["id"], field["type"]) for key, field in config.fields.items()},
             {"recordNo": ("lC9pI5f", "autoNumber"), "approvalStatus": ("djVrd93", "text"),
              "approvalUrl": ("NQQwPJx", "url"), "attachments": ("dhF1JtD", "attachment")})
-        self.assertEqual(table_module.switches(), {"enabled": True, "systemLaunch": False})
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(
+            "os.environ",
+            {"TERUISI_DINGTALK_REPLENISHMENT_SWITCHES_PATH": str(Path(tmp) / "missing.local.json")},
+        ):
+            self.assertEqual(table_module.switches(), {"enabled": True, "systemLaunch": False})
         self.assertEqual(table_module.switches({}), {"enabled": False, "systemLaunch": False})
 
     def test_a_number_written_any_other_way_stops(self):

@@ -10,13 +10,22 @@ from dataclasses import dataclass
 import json
 import logging
 import math
+import os
+from pathlib import Path
 import re
+import stat
+import tempfile
 import urllib.error
 import urllib.request
+
+from django.db import transaction
+from django.utils import timezone
 
 from .dingtalk_sync import DingTalkReplenishmentGateway, _configuration_path, _data
 from .errors import InventoryApiError
 from .models import ReplenishmentPlanItem
+from .revisions import bump_revision, revision_value
+from .write_requests import lock_active_authority
 
 
 APPROVAL_FIELDS = ("recordNo", "approvalStatus", "approvalUrl", "attachments")
@@ -80,17 +89,242 @@ def approval_config(raw: object | None = None) -> ApprovalConfig:
     return ApprovalConfig(workflow_id, fields, tuple(rejected))
 
 
+SWITCHES_CORRUPT_MESSAGE = "备货审批本地开关文件已损坏，已自动保持关闭，请联系维护人员检查"
+SWITCHES_MAX_BYTES = 65_536
+SWITCHES_REQUIRED_KEYS = frozenset({"version", "enabled", "systemLaunch"})
+SWITCHES_ALLOWED_KEYS = frozenset({"version", "enabled", "systemLaunch", "updatedAt", "updatedBy"})
+
+
+def _switches_override_path() -> Path:
+    override = os.getenv("TERUISI_DINGTALK_REPLENISHMENT_SWITCHES_PATH", "").strip()
+    if override:
+        path = Path(override)
+        if not path.is_absolute():
+            raise _unavailable("钉钉备货审批开关路径必须是绝对路径")
+        return path
+    base = _configuration_path()
+    return base.with_name(f"{base.stem}.local{base.suffix}")
+
+
+def _read_switches_override(path: Path) -> dict[str, object] | None:
+    try:
+        st = path.lstat()
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        raise _unavailable(SWITCHES_CORRUPT_MESSAGE) from error
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_size > SWITCHES_MAX_BYTES:
+        raise _unavailable(SWITCHES_CORRUPT_MESSAGE)
+
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        raise _unavailable(SWITCHES_CORRUPT_MESSAGE) from error
+    try:
+        fd_stat = os.fstat(fd)
+        if not stat.S_ISREG(fd_stat.st_mode) or fd_stat.st_size > SWITCHES_MAX_BYTES:
+            raise _unavailable(SWITCHES_CORRUPT_MESSAGE)
+        chunks: list[bytes] = []
+        remaining = SWITCHES_MAX_BYTES + 1
+        while remaining > 0:
+            chunk = os.read(fd, remaining)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        raw_bytes = b"".join(chunks)
+    except OSError as error:
+        raise _unavailable(SWITCHES_CORRUPT_MESSAGE) from error
+    finally:
+        os.close(fd)
+
+    if len(raw_bytes) > SWITCHES_MAX_BYTES:
+        raise _unavailable(SWITCHES_CORRUPT_MESSAGE)
+    try:
+        data = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise _unavailable(SWITCHES_CORRUPT_MESSAGE) from error
+    if not isinstance(data, dict):
+        raise _unavailable(SWITCHES_CORRUPT_MESSAGE)
+    keys = set(data)
+    if not (SWITCHES_REQUIRED_KEYS <= keys <= SWITCHES_ALLOWED_KEYS):
+        raise _unavailable(SWITCHES_CORRUPT_MESSAGE)
+    enabled = data["enabled"]
+    system_launch = data["systemLaunch"]
+    version = data["version"]
+    updated_at = data.get("updatedAt")
+    updated_by = data.get("updatedBy")
+    if (
+        type(enabled) is not bool
+        or type(system_launch) is not bool
+        or (enabled is False and system_launch is True)
+        or type(version) is not int
+        or version < 1
+        or (updated_at is not None and not isinstance(updated_at, str))
+        or (updated_by is not None and not isinstance(updated_by, str))
+    ):
+        raise _unavailable(SWITCHES_CORRUPT_MESSAGE)
+    return data
+
+
+def _write_switches_override(target: Path, data: dict[str, object]) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    serialized = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(target.parent),
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            os.chmod(tmp_path, 0o600)
+            handle.write(serialized)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, target)
+        tmp_path = None
+    except OSError as error:
+        raise _unavailable("写入备货审批本地开关文件失败") from error
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
+def _read_base_approval_metadata() -> tuple[dict[str, object], ApprovalConfig, str, str]:
+    try:
+        raw_base = json.loads(_configuration_path().read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise _unavailable("钉钉备货计划同步配置不可用") from error
+    config = approval_config(raw_base)
+    base_section = raw_base.get("base") if isinstance(raw_base, dict) else None
+    table_section = raw_base.get("table") if isinstance(raw_base, dict) else None
+    base_name = base_section.get("name") if isinstance(base_section, dict) and isinstance(base_section.get("name"), str) else ""
+    table_name = table_section.get("name") if isinstance(table_section, dict) and isinstance(table_section.get("name"), str) else ""
+    return raw_base, config, base_name, table_name
+
+
 def switches(raw: object | None = None) -> dict[str, bool]:
     """两个开关：整个功能、系统代为发起。配置里没写就是关着。"""
     if raw is None:
         try:
+            override = _read_switches_override(_switches_override_path())
+        except InventoryApiError:
+            logger.warning("replenishment_approval_switches_override_unavailable")
+            return {"enabled": False, "systemLaunch": False}
+        if override is not None:
+            enabled = bool(override["enabled"])
+            return {"enabled": enabled, "systemLaunch": enabled and bool(override["systemLaunch"])}
+        try:
             raw = json.loads(_configuration_path().read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            raw = {}
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, InventoryApiError):
+            logger.warning("replenishment_approval_base_config_unavailable")
+            return {"enabled": False, "systemLaunch": False}
     section = raw.get("approval") if isinstance(raw, dict) else None
     section = section if isinstance(section, dict) else {}
     enabled = section.get("enabled") is True
     return {"enabled": enabled, "systemLaunch": enabled and section.get("systemLaunch") is True}
+
+
+def read_approval_settings() -> dict[str, object]:
+    """读取备货自动提交审批开关状态及基础配置摘要。"""
+    raw_base, config, base_name, table_name = _read_base_approval_metadata()
+    override = _read_switches_override(_switches_override_path())
+    if override is None:
+        base_switches = switches(raw_base)
+        enabled = base_switches["enabled"]
+        system_launch = enabled and base_switches["systemLaunch"]
+        version = 0
+        updated_at: str | None = None
+        updated_by: str | None = None
+        source = "default"
+    else:
+        enabled = bool(override["enabled"])
+        system_launch = enabled and bool(override["systemLaunch"])
+        version = int(override["version"])
+        updated_at = override.get("updatedAt") or None
+        updated_by = override.get("updatedBy") or None
+        source = "override"
+
+    return {
+        "config": {
+            "enabled": enabled,
+            "systemLaunch": system_launch,
+            "version": version,
+            "updatedAt": updated_at,
+            "updatedBy": updated_by,
+            "source": source,
+            "workflowId": config.workflow_id,
+            "baseName": base_name,
+            "tableName": table_name,
+            "canWrite": True,
+        }
+    }
+
+
+def save_approval_settings(payload: object, actor_email: str) -> dict[str, object]:
+    """校验并原子写入备货审批开关覆盖文件，通过乐观锁与库存修订号保证一致性。"""
+    if not isinstance(payload, dict) or set(payload) != {"enabled", "systemLaunch", "expectedVersion"}:
+        raise InventoryApiError("备货审批开关请求参数无效")
+    enabled = payload["enabled"]
+    system_launch = payload["systemLaunch"]
+    expected_version = payload["expectedVersion"]
+    if type(enabled) is not bool or type(system_launch) is not bool:
+        raise InventoryApiError("开关值必须是布尔值")
+    if type(expected_version) is not int or expected_version < 0:
+        raise InventoryApiError("版本号必须是非负整数")
+    if enabled is False and system_launch is True:
+        raise InventoryApiError("请先开启「备货自动提交审批」总开关，再开启「系统自动发起」", status=400)
+
+    target = _switches_override_path()
+
+    with transaction.atomic():
+        lock_active_authority()
+        revision_value(for_update=True)
+        _raw_base, config, base_name, table_name = _read_base_approval_metadata()
+        current = _read_switches_override(target)
+        current_version = 0 if current is None else int(current["version"])
+        if current_version != expected_version:
+            raise InventoryApiError("备货审批开关已被修改，请重新加载后保存", code="version_conflict", status=409)
+        next_version = current_version + 1
+        updated_at = timezone.now().isoformat()
+        updated_by = actor_email.strip().lower()[:320]
+        next_override: dict[str, object] = {
+            "version": next_version,
+            "enabled": enabled,
+            "systemLaunch": system_launch,
+            "updatedAt": updated_at,
+            "updatedBy": updated_by,
+        }
+        bump_revision({
+            "kind": "replenishment_approval_settings",
+            "enabled": enabled,
+            "systemLaunch": system_launch,
+        })
+        _write_switches_override(target, next_override)
+        return {
+            "config": {
+                "enabled": enabled,
+                "systemLaunch": enabled and system_launch,
+                "version": next_version,
+                "updatedAt": updated_at,
+                "updatedBy": updated_by or None,
+                "source": "override",
+                "workflowId": config.workflow_id,
+                "baseName": base_name,
+                "tableName": table_name,
+                "canWrite": True,
+            }
+        }
 
 
 def _put(url: str, headers: dict[str, str], content: bytes) -> None:

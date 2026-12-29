@@ -26,7 +26,7 @@ const { Component: LazyMarketWorkflowPanel } = createReloadableLazy<MarketWorkfl
 const { Component: LazyMarketAnnotationView } = createReloadableLazy("settings", () => import("./market-annotation-view"));
 const { Component: LazyWarehouseMappingSettings } = createReloadableLazy("settings", () => import("./warehouse-mapping-settings"));
 const { Component: LazyProductSubdivisionSettings } = createReloadableLazy("settings", () => import("./product-subdivision-settings"));
-const { Component: LazyDingTalkRobotSettings } = createReloadableLazy<{ canWrite: boolean }>("settings", () => import("./dingtalk-robot-settings"));
+const { Component: LazyDingTalkRobotSettings } = createReloadableLazy<{ canWrite: boolean; canManageApproval: boolean }>("settings", () => import("./dingtalk-robot-settings"));
 const { Component: LazyAccessControlManagement } = createReloadableLazy<{ canManage: boolean }>("settings", () => import("./access-control-management"));
 
 const { Component: LazyDatabaseBackups } = createReloadableLazy<{ canManage: boolean }>("settings", () => import("./database-backups"));
@@ -622,7 +622,10 @@ export default function SettingsView({
       tabIndex={0}
     >
       <Suspense fallback={<LoadingState>正在加载钉钉机器人设置</LoadingState>}>
-        <LazyDingTalkRobotSettings canWrite={canEditDingTalk} />
+        <LazyDingTalkRobotSettings
+          canWrite={canEditDingTalk}
+          canManageApproval={currentUser?.role === "admin" && !currentUser.scopeRestricted}
+        />
       </Suspense>
     </section>}
 

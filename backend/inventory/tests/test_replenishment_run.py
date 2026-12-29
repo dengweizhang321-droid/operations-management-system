@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from datetime import timedelta
+from pathlib import Path
+import tempfile
 from unittest.mock import patch
 import uuid
 
@@ -559,19 +561,23 @@ class TickTests(RunCase):
 
     @patch.dict("os.environ", {"TERUISI_DJANGO_INTERNAL_SECRET": "s" * 40})
     def test_the_endpoint_takes_a_signed_operator_only(self):
-        url = "/api/inventory/replenishment/submissions"
-        response = self.client.post(url, {"action": "tick"}, content_type="application/json")
-        self.assertIn(response.status_code, (400, 401, 403))
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(
+            "os.environ",
+            {"TERUISI_DINGTALK_REPLENISHMENT_SWITCHES_PATH": str(Path(tmp) / "missing.local.json")},
+        ):
+            url = "/api/inventory/replenishment/submissions"
+            response = self.client.post(url, {"action": "tick"}, content_type="application/json")
+            self.assertIn(response.status_code, (400, 401, 403))
 
-        def signed(role, payload):
-            body = canonical(payload).encode("utf-8")
-            headers = _signed_internal_headers("POST", url, "", body, Principal("a@b.c", "a", role, None))
-            return self.client.generic("POST", url, body, **{
-                "CONTENT_TYPE" if key == "Content-Type" else "HTTP_" + key.upper().replace("-", "_"): value
-                for key, value in headers.items()
-            })
+            def signed(role, payload):
+                body = canonical(payload).encode("utf-8")
+                headers = _signed_internal_headers("POST", url, "", body, Principal("a@b.c", "a", role, None))
+                return self.client.generic("POST", url, body, **{
+                    "CONTENT_TYPE" if key == "Content-Type" else "HTTP_" + key.upper().replace("-", "_"): value
+                    for key, value in headers.items()
+                })
 
-        self.assertEqual(signed("viewer", {"action": "tick"}).status_code, 403)
-        response = signed("operator", {"action": "tick"})
-        self.assertEqual((response.status_code, response.json()["enabled"]), (200, True))
-        self.assertEqual(signed("operator", {"action": "resume"}).status_code, 400)
+            self.assertEqual(signed("viewer", {"action": "tick"}).status_code, 403)
+            response = signed("operator", {"action": "tick"})
+            self.assertEqual((response.status_code, response.json()["enabled"]), (200, True))
+            self.assertEqual(signed("operator", {"action": "resume"}).status_code, 400)
