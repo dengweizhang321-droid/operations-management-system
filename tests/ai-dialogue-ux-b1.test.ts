@@ -16,6 +16,21 @@ import AiChatWorkbench, {
 } from "../app/ai-chat-workbench";
 import AiMarkdown from "../app/ai-markdown";
 import { piFailureLabel } from "../app/ai-pi-agent-view";
+import AiArtifactCanvas, { formatCanvasTableCell } from "../app/ai-artifact-canvas";
+import { AiMessageArtifacts, shouldReleasePendingAiChatRequest } from "../app/ai-assistant-view";
+import {
+  formatArtifactColumnHeader,
+  formatArtifactDisplayCell,
+  formatArtifactRowSummary,
+  formatArtifactToolTitle,
+  isCentsColumn,
+  isIdentifierColumn,
+  isPctColumn,
+  isRateColumn,
+  isRateOrPctColumn,
+  normalizeArtifactNumericCell,
+  presentArtifactForCanvas,
+} from "../lib/ai/artifact-format";
 import type { AiExecutionInfo, AiToolStepInfo } from "../lib/ai/model-generation";
 
 function makeProps(overrides: Partial<AiWorkbenchProps> = {}): AiWorkbenchProps {
@@ -956,4 +971,500 @@ test("ExecutionPopover flips dynamically with max-height fallback, streaming cla
     piFailureLabel("pi_runner_unknown"),
     "执行器响应校验异常，结果待核实。请保留原任务并联系管理员核查。",
   );
+});
+
+test("artifact-format maps tool names, Chinese headers, cents-to-yuan/rates safely, row summaries, and canvas payload", () => {
+  assert.equal(formatArtifactToolTitle("get_sales_summary", "get_sales_summary"), "销售经营汇总");
+  assert.equal(formatArtifactToolTitle("get_sales_summary", ""), "销售经营汇总");
+  assert.equal(formatArtifactToolTitle("get_sales_summary", "昨日销售汇总"), "昨日销售汇总");
+  assert.equal(formatArtifactToolTitle("get_inventory_age", "get_inventory_age"), "库龄明细");
+  assert.equal(formatArtifactToolTitle("get_inventory_health", "get_inventory_health"), "库存健康诊断");
+  assert.equal(formatArtifactToolTitle("get_inventory_page_data", "get_inventory_page_data"), "库存明细");
+  assert.equal(formatArtifactToolTitle("list_replenishment_plans", "list_replenishment_plans"), "备货计划列表");
+  assert.equal(formatArtifactToolTitle("get_netshop_performance", "get_netshop_performance"), "网店经营表现");
+  assert.equal(formatArtifactToolTitle("get_netshop_page_data", "get_netshop_page_data"), "网店数据明细");
+  assert.equal(formatArtifactToolTitle("get_netshop_product_insights", "get_netshop_product_insights"), "网店商品洞察");
+  assert.equal(formatArtifactToolTitle("get_netshop_promotion_insights", "get_netshop_promotion_insights"), "网店推广洞察");
+  assert.equal(formatArtifactToolTitle("get_netshop_erp_comparison", "get_netshop_erp_comparison"), "网店与 ERP 对账");
+  assert.equal(formatArtifactToolTitle("get_finance_page_data", "get_finance_page_data"), "财务数据明细");
+  assert.equal(formatArtifactToolTitle("get_sales_subdivision_analysis", "get_sales_subdivision_analysis"), "品类细分销售分析");
+  assert.equal(formatArtifactToolTitle("get_market_top_ranking_items", "get_market_top_ranking_items"), "市场热销榜单");
+  assert.equal(formatArtifactToolTitle("get_market_brand_analysis", "get_market_brand_analysis"), "市场品牌分析");
+  assert.equal(formatArtifactToolTitle("get_market_price_band_analysis", "get_market_price_band_analysis"), "市场价格带分析");
+  assert.equal(formatArtifactToolTitle("run_analysis_plan", "run_analysis_plan"), "分析计划结果");
+  assert.equal(formatArtifactToolTitle("run_pandas_analysis", "run_pandas_analysis"), "数据分析结果");
+  assert.equal(formatArtifactToolTitle("回复表格", "回复表格"), "回复表格");
+  assert.equal(formatArtifactToolTitle("get_sales_summary", "get_sales_shop_detail"), "店铺销售明细");
+
+  assert.equal(formatArtifactColumnHeader("date"), "日期");
+  assert.equal(formatArtifactColumnHeader("grossSalesCents"), "正向销售额（元）");
+  assert.equal(formatArtifactColumnHeader("netSalesCents"), "净销售额（元）");
+  assert.equal(formatArtifactColumnHeader("netSalesExcludingAccessoriesCents"), "剔除配件净销售额（元）");
+  assert.equal(formatArtifactColumnHeader("costAmountCents"), "成本额（元）");
+  assert.equal(formatArtifactColumnHeader("grossProfitCents"), "毛利额（元）");
+  assert.equal(formatArtifactColumnHeader("bigGrossProfitCents"), "大毛利额（元）");
+  assert.equal(formatArtifactColumnHeader("averageOrderValueCents"), "客单价（元）");
+  assert.equal(formatArtifactColumnHeader("lineCount"), "明细行数");
+  assert.equal(formatArtifactColumnHeader("positiveQuantity"), "正向销量");
+  assert.equal(formatArtifactColumnHeader("returnQuantity"), "退货数");
+  assert.equal(formatArtifactColumnHeader("productCount"), "货品数");
+  assert.equal(formatArtifactColumnHeader("grossMarginRate"), "大毛利率（%）");
+  assert.equal(formatArtifactColumnHeader("refundRate"), "退货率（%）");
+  assert.equal(formatArtifactColumnHeader("cvr"), "转化率（%）");
+  assert.equal(formatArtifactColumnHeader("shareRate"), "占比（%）");
+  assert.equal(formatArtifactColumnHeader("itemRate"), "款数占比（%）");
+  assert.equal(formatArtifactColumnHeader("quantityRate"), "数量占比（%）");
+  assert.equal(formatArtifactColumnHeader("valueRate"), "货值占比（%）");
+  assert.equal(formatArtifactColumnHeader("customRate"), "customRate（%）");
+  assert.equal(formatArtifactColumnHeader("毛利率_rate"), "毛利率（%）");
+  assert.equal(formatArtifactColumnHeader("毛利率Rate"), "毛利率（%）");
+  assert.equal(formatArtifactColumnHeader("discountPct"), "discount（%）");
+  assert.equal(formatArtifactColumnHeader("discount_pct"), "discount（%）");
+  assert.equal(formatArtifactColumnHeader("毛利率（%）_rate"), "毛利率（%）");
+  assert.equal(formatArtifactColumnHeader("yearOverYearRate"), "同比（%）");
+  assert.equal(formatArtifactColumnHeader("salesYearOverYearRate"), "同比（%）");
+  assert.equal(formatArtifactColumnHeader("weekOverWeekRate"), "环比（%）");
+  assert.equal(formatArtifactColumnHeader("monthOverMonthRate"), "环比（%）");
+  assert.equal(formatArtifactColumnHeader("customFeeCents"), "customFee（元）");
+  assert.equal(formatArtifactColumnHeader("express_fee_cents"), "express_fee（元）");
+  assert.equal(formatArtifactColumnHeader("净销售额_cents"), "净销售额（元）");
+  assert.equal(formatArtifactColumnHeader("净销售额（元）_cents"), "净销售额（元）");
+  assert.equal(formatArtifactColumnHeader("净销售额（元）"), "净销售额（元）");
+  assert.equal(formatArtifactColumnHeader("percent"), "percent");
+
+  assert.equal(isCentsColumn("grossSalesCents"), true);
+  assert.equal(isCentsColumn("net_sales_cents"), true);
+  assert.equal(isCentsColumn("net_sales_CENTS"), true);
+  assert.equal(isCentsColumn("净销售额_cents"), true);
+  assert.equal(isCentsColumn("percent"), false);
+  assert.equal(isCentsColumn("grossMarginPercent"), false);
+  assert.equal(isCentsColumn("recents"), false);
+  assert.equal(isCentsColumn("cents"), false);
+  assert.equal(isCentsColumn(null as unknown as string), false);
+
+  assert.equal(isRateColumn("cvr"), true);
+  assert.equal(isRateColumn("CVR"), true);
+  assert.equal(isRateColumn("grossMarginRate"), true);
+  assert.equal(isRateColumn("share_rate"), true);
+  assert.equal(isRateColumn("accurate"), false);
+  assert.equal(isRateColumn("corporate"), false);
+  assert.equal(isRateColumn("separate"), false);
+  assert.equal(isRateColumn("grossMarginPct"), false);
+  assert.equal(isPctColumn("grossMarginPct"), true);
+  assert.equal(isPctColumn("discount_pct"), true);
+  assert.equal(isPctColumn("cvr"), false);
+  assert.equal(isRateOrPctColumn("cvr"), true);
+  assert.equal(isRateOrPctColumn(undefined as unknown as string), false);
+
+  assert.equal(isIdentifierColumn("skuId"), true);
+  assert.equal(isIdentifierColumn("specCode"), true);
+  assert.equal(isIdentifierColumn("sku_id"), true);
+  assert.equal(isIdentifierColumn("id"), true);
+  assert.equal(isIdentifierColumn("SKU"), true);
+  assert.equal(isIdentifierColumn("amountPaid"), false);
+  assert.equal(isIdentifierColumn("cpcBid"), false);
+  assert.equal(isIdentifierColumn(123 as unknown as string), false);
+
+  assert.equal(normalizeArtifactNumericCell("netSalesCents", 32632398), 326323.98);
+  assert.equal(normalizeArtifactNumericCell("净销售额_cents", 32632398), 326323.98);
+  assert.equal(normalizeArtifactNumericCell("grossMarginRate", 0.466), 46.6);
+  assert.equal(normalizeArtifactNumericCell("shareRate", 0.0042), 0.42);
+  assert.equal(normalizeArtifactNumericCell("cvr", 0.05), 5);
+  assert.equal(normalizeArtifactNumericCell("yearOverYearRate", 1.8), 180);
+  assert.equal(normalizeArtifactNumericCell("grossMarginPct", 12.345), 12.35);
+  assert.equal(normalizeArtifactNumericCell("percent", 42.5), 42.5);
+
+  assert.equal(formatArtifactDisplayCell("netSalesCents", 32632398), "326,323.98");
+  assert.equal(formatArtifactDisplayCell("grossSalesCents", 41348268), "413,482.68");
+  assert.equal(formatArtifactDisplayCell("percent", 42.5), "42.5");
+  assert.equal(formatArtifactDisplayCell("grossMarginRate", 0.3512), "35.12%");
+  assert.equal(formatArtifactDisplayCell("grossMarginRate", 0.466), "46.60%");
+  assert.equal(formatArtifactDisplayCell("shareRate", 0.0042), "0.42%");
+  assert.equal(formatArtifactDisplayCell("cvr", 0.05), "5.00%");
+  assert.equal(formatArtifactDisplayCell("yearOverYearRate", 1.8), "180.00%");
+  assert.equal(formatArtifactDisplayCell("grossMarginPct", 12.3), "12.30%");
+  assert.equal(formatArtifactDisplayCell("skuId", 100012345), "100012345");
+  assert.equal(formatArtifactDisplayCell("amountPaid", 1234), "1,234");
+  assert.equal(formatArtifactDisplayCell("cpcBid", 1234), "1,234");
+  assert.equal(formatArtifactDisplayCell("orderCount", 1234), "1,234");
+  assert.equal(formatArtifactDisplayCell("netSalesCents", Number.NaN), "—");
+  assert.equal(formatArtifactDisplayCell("orderCount", Number.POSITIVE_INFINITY), "—");
+  assert.equal(formatArtifactDisplayCell("date", null), "—");
+  assert.equal(formatArtifactDisplayCell("date", ""), "—");
+  assert.equal(formatArtifactDisplayCell("flag", true), "是");
+  assert.equal(formatArtifactDisplayCell("flag", false), "否");
+
+  assert.equal(
+    formatArtifactRowSummary({ rows: [{}], rowCount: 1, truncated: true }),
+    "展示 1 行 · 部分字段或后续结果已截断",
+  );
+  assert.equal(
+    formatArtifactRowSummary({ rows: Array.from({ length: 10 }, () => ({})), rowCount: 10, truncated: true }),
+    "展示 10 行 · 部分字段或后续结果已截断",
+  );
+  assert.equal(
+    formatArtifactRowSummary({ rows: [], rowCount: 0, truncated: true }),
+    "共 0 行 · 结果已截断",
+  );
+  assert.equal(
+    formatArtifactRowSummary({ rows: [], rowCount: 5, truncated: true }),
+    "展示 0/5 行 · 已截断",
+  );
+  assert.equal(
+    formatArtifactRowSummary({ rows: [{}], rowCount: 10, truncated: true }),
+    "展示 1/10 行 · 已截断",
+  );
+  assert.equal(
+    formatArtifactRowSummary({ rows: [{}, {}], rowCount: 2, truncated: false }),
+    "共 2 行",
+  );
+
+  const rawArtifact = {
+    id: "art-1",
+    kind: "table" as const,
+    title: "get_sales_summary",
+    sourceTool: "get_sales_summary",
+    columns: ["date", "grossSalesCents", "netSalesCents", "净销售额_cents", "grossMarginRate", "cvr", "percent", "skuId"],
+    rows: [["2026-12-28", 41348268, 32632398, 32632398, 0.466, 0.05, 78.9, 100012345]],
+    rowCount: 1,
+    truncated: true,
+    fileName: "sales.csv",
+    mimeType: "text/csv; charset=utf-8" as const,
+    contentDigest: "sha256:abc",
+    downloadUrl: "/api/ai/artifacts/art-1?sig=keep-me",
+    createdAt: "2026-12-29T00:00:00Z",
+  };
+  const presented = presentArtifactForCanvas(rawArtifact);
+  assert.equal(presented.title, "销售经营汇总");
+  assert.deepEqual(presented.columns, ["日期", "正向销售额（元）", "净销售额（元）", "净销售额（元）", "大毛利率（%）", "转化率（%）", "percent", "SKU"]);
+  assert.deepEqual(presented.rows, [["2026-12-28", 413482.68, 326323.98, 326323.98, 46.6, 5, 78.9, 100012345]]);
+  assert.equal(presented.downloadUrl, rawArtifact.downloadUrl);
+  assert.equal(presented.fileName, rawArtifact.fileName);
+  assert.equal(presented.id, rawArtifact.id);
+  assert.equal(presented.contentDigest, rawArtifact.contentDigest);
+});
+
+test("AiMessageArtifacts defaults to collapsed details with Chinese headers/yuan values and AiArtifactCanvas uses friendly summary and pct formatting", () => {
+  const artifact = {
+    id: "art-sales-1",
+    kind: "table" as const,
+    title: "get_sales_summary",
+    sourceTool: "get_sales_summary",
+    columns: ["date", "grossSalesCents", "netSalesCents", "netSalesExcludingAccessoriesCents", "costAmountCents", "grossProfitCents", "bigGrossProfitCents", "cvr"],
+    rows: [["2026-12-28", 41348268, 32632398, 32632350, 18000000, 14632398, 15000000, 0.05]],
+    rowCount: 1,
+    truncated: true,
+    fileName: "sales-summary.csv",
+    mimeType: "text/csv; charset=utf-8" as const,
+    contentDigest: "sha256:xyz",
+    downloadUrl: "/api/ai/artifacts/art-sales-1?sig=1",
+    createdAt: "2026-12-29T00:00:00Z",
+  };
+  const html = renderToStaticMarkup(
+    createElement(AiMessageArtifacts, {
+      artifacts: [artifact],
+      onOpenCanvas: () => {},
+    }),
+  );
+  const detailsTag = html.match(/<details[^>]*class="ai-artifact-card ai-artifact-fold"[^>]*>/);
+  assert.ok(detailsTag, "should render a collapsed <details> card");
+  assert.doesNotMatch(detailsTag[0], /\bopen(?:=|(?:\s|>))/i, "artifact <details> must be collapsed by default");
+  assert.match(html, /class="ai-artifact-fold-title-text">附带原始数据表 · 销售经营汇总 · 展示 1 行 · 部分字段或后续结果已截断<\/span>/);
+  assert.match(html, />图表\/画布</);
+  assert.match(html, /href="\/api\/ai\/artifacts\/art-sales-1\?sig=1"/);
+  assert.match(html, />下载 CSV</);
+  assert.doesNotMatch(html, /get_sales_summary/);
+  assert.doesNotMatch(html, /grossSalesCents|netSalesCents|costAmountCents|grossProfitCents|bigGrossProfitCents/);
+  assert.doesNotMatch(html, /41348268|32632398/);
+  assert.match(html, /正向销售额（元）/);
+  assert.match(html, />毛利额（元）</);
+  assert.match(html, />大毛利额（元）</);
+  assert.match(html, />转化率（%）</);
+  assert.match(html, /413,482\.68/);
+  assert.match(html, /326,323\.98/);
+  assert.match(html, /326,323\.50/);
+  assert.match(html, /5\.00%/);
+
+  // Guard against double-division on Chinese *_cents columns and double-x100 on normalized （%） columns
+  const chineseCentsPresented = presentArtifactForCanvas({
+    id: "art-zh-cents",
+    title: "get_sales_summary",
+    sourceTool: "get_sales_summary",
+    columns: ["date", "净销售额_cents", "grossMarginRate", "cvr"],
+    rows: [["2026-12-28", 32632398, 0.466, 0.05]],
+    rowCount: 1,
+    truncated: false,
+  });
+  assert.equal(chineseCentsPresented.columns[1], "净销售额（元）");
+  assert.equal(
+    formatCanvasTableCell(chineseCentsPresented.columns[1], chineseCentsPresented.columns[1], chineseCentsPresented.rows[0][1]),
+    "326,323.98",
+  );
+  assert.equal(
+    formatCanvasTableCell(chineseCentsPresented.columns[2], chineseCentsPresented.columns[2], chineseCentsPresented.rows[0][2]),
+    "46.60%",
+  );
+  assert.equal(
+    formatCanvasTableCell(chineseCentsPresented.columns[3], chineseCentsPresented.columns[3], chineseCentsPresented.rows[0][3]),
+    "5.00%",
+  );
+
+  // Guard against double-x100 on unmapped *Rate and Chinese *_rate columns, and ensure donut is disabled
+  const unmappedRatePresented = presentArtifactForCanvas({
+    id: "art-unmapped-rate",
+    title: "get_sales_summary",
+    sourceTool: "get_sales_summary",
+    columns: ["date", "customRate", "毛利率_rate"],
+    rows: [["2026-12-28", 0.25, 0.25]],
+    rowCount: 1,
+    truncated: false,
+    fileName: "rates.csv",
+    downloadUrl: "/api/ai/artifacts/art-unmapped-rate?sig=1",
+  });
+  assert.deepEqual(unmappedRatePresented.columns, ["日期", "customRate（%）", "毛利率（%）"]);
+  assert.equal(
+    formatCanvasTableCell(unmappedRatePresented.columns[1], unmappedRatePresented.columns[1], unmappedRatePresented.rows[0][1]),
+    "25.00%",
+  );
+  assert.equal(
+    formatCanvasTableCell(unmappedRatePresented.columns[2], unmappedRatePresented.columns[2], unmappedRatePresented.rows[0][2]),
+    "25.00%",
+  );
+  const unmappedRateChartHtml = renderToStaticMarkup(
+    createElement(AiArtifactCanvas, {
+      payload: { kind: "table", artifact: unmappedRatePresented },
+      onClose: () => {},
+    }),
+  );
+  assert.match(unmappedRateChartHtml, /customRate（%）/);
+  assert.match(unmappedRateChartHtml, /25\.00%/);
+  assert.doesNotMatch(unmappedRateChartHtml, /2,500\.00%|2500\.00%/);
+  assert.match(unmappedRateChartHtml, /<button[^>]*role="tab"[^>]*disabled=""[^>]*>占比分布<\/button>/);
+
+  // Bar chart axis also displays % when the selected metric column is （%）
+  const rateChartHtml = renderToStaticMarkup(
+    createElement(AiArtifactCanvas, {
+      payload: {
+        kind: "table",
+        artifact: presentArtifactForCanvas({
+          id: "art-rate-chart",
+          title: "get_sales_summary",
+          sourceTool: "get_sales_summary",
+          columns: ["date", "cvr"],
+          rows: [["2026-12-28", 0.05]],
+          rowCount: 1,
+          truncated: false,
+          fileName: "cvr.csv",
+          downloadUrl: "/api/ai/artifacts/art-rate-chart?sig=1",
+        }),
+      },
+      onClose: () => {},
+    }),
+  );
+  assert.match(rateChartHtml, /5\.00%/);
+  assert.doesNotMatch(rateChartHtml, />0\.05</);
+
+  const canvasArtifact = presentArtifactForCanvas(artifact);
+  const canvasHtml = renderToStaticMarkup(
+    createElement(AiArtifactCanvas, {
+      payload: { kind: "table", artifact: canvasArtifact },
+      onClose: () => {},
+    }),
+  );
+  assert.doesNotMatch(canvasHtml, /get_sales_summary/);
+  assert.doesNotMatch(canvasHtml, /展示 1\/1 行 · 已截断/);
+  assert.doesNotMatch(canvasHtml, /已展示全部 1 行/);
+  assert.match(canvasHtml, /销售经营汇总/);
+  assert.match(canvasHtml, /展示 1 行 · 部分字段或后续结果已截断/);
+  assert.match(canvasHtml, /41\.35万/);
+
+  // Non-chartable artifact renders detail table directly with friendly tool title and row summary
+  const textOnlyCanvasHtml = renderToStaticMarkup(
+    createElement(AiArtifactCanvas, {
+      payload: {
+        kind: "table",
+        artifact: presentArtifactForCanvas({
+          id: "art-text-1",
+          title: "get_sales_summary",
+          sourceTool: "get_sales_summary",
+          columns: ["date", "shopName"],
+          rows: [["2026-12-28", "官方旗舰店"]],
+          rowCount: 1,
+          truncated: true,
+          fileName: "shops.csv",
+          downloadUrl: "/api/ai/artifacts/art-text-1?sig=1",
+        }),
+      },
+      onClose: () => {},
+    }),
+  );
+  assert.doesNotMatch(textOnlyCanvasHtml, /get_sales_summary/);
+  assert.doesNotMatch(textOnlyCanvasHtml, /展示 1\/1 行 · 已截断/);
+  assert.match(textOnlyCanvasHtml, /来源工具：销售经营汇总 · 展示 1 行 · 部分字段或后续结果已截断/);
+  assert.match(textOnlyCanvasHtml, /官方旗舰店/);
+});
+
+test("shouldReleasePendingAiChatRequest releases pre-connect DNS errors only, and real hook restores draft without locking", async t => {
+  assert.equal(shouldReleasePendingAiChatRequest("provider_dns_unavailable"), true);
+  assert.equal(shouldReleasePendingAiChatRequest("provider_dns_timeout"), true);
+  assert.equal(shouldReleasePendingAiChatRequest("provider_timeout"), false);
+  assert.equal(shouldReleasePendingAiChatRequest("provider_unavailable"), false);
+  assert.equal(shouldReleasePendingAiChatRequest("ai_chat_result_unknown"), false);
+
+  type HookNode = { type: unknown; props: { children?: unknown[] } };
+  type Ref = { current: unknown };
+  type HookState = {
+    values: unknown[];
+    refs: Ref[];
+    callbacks: Array<{ fn: unknown; deps?: unknown[] }>;
+    effectDeps: Array<unknown[] | undefined>;
+    stateIndex: number;
+    refIndex: number;
+    callbackIndex: number;
+    effectIndex: number;
+    effects: Array<() => unknown>;
+  };
+  let active: HookState;
+  const depsEqual = (prev?: unknown[], next?: unknown[]) =>
+    Boolean(prev && next && prev.length === next.length && prev.every((v, i) => Object.is(v, next[i])));
+  const hooks = {
+    useState(initial: unknown) {
+      const current = active;
+      const index = current.stateIndex++;
+      if (!(index in current.values)) current.values[index] = typeof initial === "function" ? initial() : initial;
+      return [current.values[index], (value: unknown) => {
+        current.values[index] = typeof value === "function" ? value(current.values[index]) : value;
+      }];
+    },
+    useRef(initial: unknown) { return active.refs[active.refIndex++] ??= { current: initial }; },
+    useEffect(effect: () => unknown, deps?: unknown[]) {
+      const current = active;
+      const index = current.effectIndex++;
+      const hasPrev = index in current.effectDeps;
+      const prev = current.effectDeps[index];
+      if (!hasPrev || !deps || !depsEqual(prev, deps)) {
+        current.effectDeps[index] = deps;
+        current.effects.push(effect);
+      }
+    },
+    useCallback(fn: unknown, deps?: unknown[]) {
+      const current = active;
+      const index = current.callbackIndex++;
+      const prev = current.callbacks[index];
+      if (!prev || !deps || !depsEqual(prev.deps, deps)) {
+        current.callbacks[index] = { fn, deps };
+        return fn;
+      }
+      return prev.fn;
+    },
+  };
+  const globals = globalThis as unknown as Record<string, unknown>;
+  const saved = Object.fromEntries(["__dnsReleaseHooks", "window", "sessionStorage", "localStorage", "fetch"].map(
+    key => [key, Object.getOwnPropertyDescriptor(globalThis, key)],
+  ));
+  globals.__dnsReleaseHooks = hooks;
+  globals.window = { setTimeout, clearTimeout };
+  t.after(() => {
+    for (const [key, descriptor] of Object.entries(saved)) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else delete globals[key];
+    }
+  });
+
+  const compiled = await build({
+    entryPoints: ["app/ai-assistant-view.tsx"], bundle: true, write: false,
+    platform: "node", format: "esm", jsx: "automatic", jsxImportSource: "fixture-dns",
+    plugins: [{ name: "dns-leaves", setup(builder) {
+      builder.onResolve({ filter: /^(react|fixture-dns\/jsx-runtime)$/ },
+        args => ({ path: args.path, namespace: "fixture" }));
+      builder.onResolve({ filter: /^\.\/(ui\/searchable-select|ai-chat-workbench|ai-model-generation-fields)$/ },
+        args => ({ path: args.path, namespace: "fixture" }));
+      builder.onLoad({ filter: /.*/, namespace: "fixture" }, args => ({
+        loader: "js",
+        contents: args.path === "react" ? "export const {useState,useRef,useEffect,useCallback}=globalThis.__dnsReleaseHooks;"
+          : args.path === "fixture-dns/jsx-runtime" ? "export const jsx=(type,props)=>({type,props}); export const jsxs=jsx; export const Fragment=Symbol.for('fragment');"
+          : args.path.includes("searchable-select") ? 'export const SearchableSelect="Select";'
+          : args.path.includes("workbench") ? 'export default "Workbench";' : 'export default "Generation";',
+      }));
+    } }],
+  });
+  const { default: View } = await import(
+    `data:text/javascript;base64,${Buffer.from(compiled.outputFiles[0].text).toString("base64")}`
+  ) as { default: (props: object) => HookNode };
+  const workbenchOf = (tree: HookNode) => tree.props.children?.find(
+    (node): node is { type: "Workbench"; props: AiWorkbenchProps } =>
+      Boolean(node && typeof node === "object" && "type" in node && node.type === "Workbench"),
+  )?.props;
+
+  const email = "dns-check@example.invalid";
+  const recoveryKey = `teruisi.ai.pending.v1:${email}:sales`;
+
+  async function runDnsScenario(code: "provider_dns_unavailable" | "provider_dns_timeout", withPartialDelta = false) {
+    active = { values: [], refs: [], callbacks: [], effectDeps: [], stateIndex: 0, refIndex: 0, callbackIndex: 0, effectIndex: 0, effects: [] };
+    const storage = new Map<string, string>();
+    const localMap = new Map<string, string>();
+    globals.sessionStorage = {
+      setItem: (k: string, v: string) => storage.set(k, v),
+      getItem: (k: string) => storage.get(k) ?? null,
+      removeItem: (k: string) => storage.delete(k),
+    };
+    globals.localStorage = {
+      setItem: (k: string, v: string) => localMap.set(k, v),
+      getItem: (k: string) => localMap.get(k) ?? null,
+      removeItem: (k: string) => localMap.delete(k),
+    };
+    globalThis.fetch = async (input, fetchOpts) => {
+      const url = new URL(String(input), "https://fixture.invalid");
+      if (url.pathname === "/api/ai/chat" && fetchOpts?.method === "POST") {
+        const events = withPartialDelta
+          ? [
+              `id: 1\nevent: delta\ndata: ${JSON.stringify({ content: "已收到片段" })}\n\n`,
+              `id: 2\nevent: failure\ndata: ${JSON.stringify({ code, error: "DNS 解析暂时不可用，请重试" })}\n\n`,
+            ].join("")
+          : `id: 1\nevent: failure\ndata: ${JSON.stringify({ code, error: "DNS 解析暂时不可用，请重试" })}\n\n`;
+        return new Response(events, { headers: { "content-type": "text/event-stream" } });
+      }
+      if (url.pathname === "/api/ai/conversations") {
+        return Response.json({ items: [], models: [] });
+      }
+      throw new Error(`Unexpected route ${url.pathname}`);
+    };
+    const currentUser = { email, displayName: "t", role: "analyst" as const, roleLabel: "analyst" };
+    const render = () => {
+      active.stateIndex = active.refIndex = active.callbackIndex = active.effectIndex = 0;
+      active.effects = [];
+      const ui = workbenchOf(View({ currentUser, workspaceModule: "sales" }));
+      for (const eff of active.effects) eff();
+      return ui;
+    };
+    const until = async (pred: (ui: AiWorkbenchProps) => boolean) => {
+      let last: AiWorkbenchProps | undefined;
+      for (let i = 0; i < 150; i++) {
+        const ui = render();
+        last = ui;
+        if (ui && pred(ui)) return ui;
+        await wait(2);
+      }
+      throw new Error(`DNS fixture timed out for ${code} (sending=${last?.sending}, busy=${last?.busy}, blocked=${last?.recoveryBlocked}, error=${last?.error}, notice=${last?.notice}, draft=${last?.draft})`);
+    };
+    const ready = await until(ui => !ui.busy);
+    ready.onDraft("昨天卖了多少");
+    render()!.onSend();
+    const after = await until(ui => !ui.sending && ui.error.includes("DNS"));
+    return { after, storage };
+  }
+
+  for (const code of ["provider_dns_unavailable", "provider_dns_timeout"] as const) {
+    const { after, storage } = await runDnsScenario(code);
+    assert.equal(after.recoveryBlocked, false, `${code} must NOT lock composer`);
+    assert.equal(after.liveAnswer, null, `${code} with empty content must clear liveAnswer`);
+    assert.equal(after.draft, "昨天卖了多少", `${code} must restore original draft to input`);
+    assert.equal(storage.has(recoveryKey), false, `${code} must clear pending recovery key`);
+  }
+
+  const partial = await runDnsScenario("provider_dns_unavailable", true);
+  assert.equal(partial.after.recoveryBlocked, false);
+  assert.equal(partial.after.liveAnswer?.incomplete, false);
+  assert.equal(partial.after.liveAnswer?.stage, "本次回复未保存，可直接重试");
+  assert.equal(partial.after.draft, "昨天卖了多少");
 });

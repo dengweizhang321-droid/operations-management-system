@@ -8,6 +8,16 @@ import AiMarkdown from "./ai-markdown";
 import type { AnalysisOptions } from "./ai-codex-analysis";
 import { renderAnalysisFencesToReadableMarkdown } from "@/lib/ai/codex-analysis";
 import { buildCsvContent, buildExcelWorkbookBytes, isSummaryTableRow, pickChartLabelColumn } from "@/lib/ai/ux-helpers";
+import {
+  formatArtifactColumnHeader,
+  formatArtifactDisplayCell,
+  formatArtifactRowSummary,
+  formatArtifactToolTitle,
+  isCentsColumn,
+  isIdentifierColumn,
+  isPctColumn,
+  isRateColumn,
+} from "@/lib/ai/artifact-format";
 
 const REPORT_CANVAS_ANALYSIS: AnalysisOptions = { allowLocalExport: true };
 
@@ -30,6 +40,31 @@ export type CanvasPayload =
 
 const NON_METRIC_COL_RE = /^(?:排名|序号|名次|rank|no\.?|#|id|sku|spu|商品id|商品编码|货品编号|编码|代码|货号|条码|计划id|年份|月份|日期|周次|周期)$/i;
 const NON_ADDITIVE_METRIC_RE = /(?:率|占比|份额|roi|roas|均价|客单|单价|天数|周转|指数|排名|同比|环比|增幅|变动|变化)/i;
+const YUAN_HEADER_RE = /[（(]元[）)]$/;
+const PCT_HEADER_RE = /[（(]%[）)]$/;
+
+function formatCanvasPct(value: number): string {
+  return `${value.toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}%`;
+}
+
+export function formatCanvasTableCell(
+  rawColumn: string,
+  displayHeader: string,
+  value: CanvasArtifactCell | undefined,
+): string {
+  if (isCentsColumn(rawColumn) || isRateColumn(rawColumn) || isPctColumn(rawColumn)) {
+    return formatArtifactDisplayCell(rawColumn, value);
+  }
+  if (typeof value === "number" && Number.isFinite(value)) {
+    if (YUAN_HEADER_RE.test(displayHeader.trim())) {
+      return value.toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    }
+    if (PCT_HEADER_RE.test(displayHeader.trim())) {
+      return formatCanvasPct(value);
+    }
+  }
+  return formatArtifactDisplayCell(rawColumn, value);
+}
 
 export function parseCanvasNumber(cell: CanvasArtifactCell | undefined): number | null {
   if (typeof cell === "number" && Number.isFinite(cell)) return cell;
@@ -210,6 +245,9 @@ export default function AiArtifactCanvas({
       : (numericCols[0] ?? -1);
     const barItems: BarTrendItem[] = [];
     const donutSlices: DonutSlice[] = [];
+    const metricHeader = metricCol >= 0 ? String(columns[metricCol] ?? "").trim() : "";
+    const isPctMetric = PCT_HEADER_RE.test(metricHeader);
+    const formatChartValue = (value: number) => (isPctMetric ? formatCanvasPct(value) : formatNum(value));
     if (metricCol >= 0) {
       const sample = effectiveRows.slice(0, 24);
       sample.forEach((row, index) => {
@@ -221,11 +259,10 @@ export default function AiArtifactCanvas({
           label,
           value: num,
           tooltipTitle: label,
-          tooltipValue: formatNum(num),
+          tooltipValue: formatChartValue(num),
         });
       });
-      const metricHeader = String(columns[metricCol] ?? "").trim();
-      const allowDonut = !payload.artifact.truncated && !NON_ADDITIVE_METRIC_RE.test(metricHeader);
+      const allowDonut = !payload.artifact.truncated && !isPctMetric && !NON_ADDITIVE_METRIC_RE.test(metricHeader);
       const positiveRows = allowDonut
         ? effectiveRows.filter((row) => {
             const n = toNumber(row[metricCol]);
@@ -243,10 +280,10 @@ export default function AiArtifactCanvas({
           label,
           value: num,
           color: chartColorAt(index),
-          centerValue: formatNum(num),
+          centerValue: formatChartValue(num),
           centerSublabel: label,
           centerBadge: pct,
-          tooltip: `${label}：${formatNum(num)}（${pct}）`,
+          tooltip: `${label}：${formatChartValue(num)}（${pct}）`,
         });
       });
       if (positiveRows.length > 10) {
@@ -260,15 +297,15 @@ export default function AiArtifactCanvas({
             label: restLabel,
             value: restSum,
             color: chartColorAt(10),
-            centerValue: formatNum(restSum),
+            centerValue: formatChartValue(restSum),
             centerSublabel: restLabel,
             centerBadge: pct,
-            tooltip: `${restLabel}：${formatNum(restSum)}（${pct}）`,
+            tooltip: `${restLabel}：${formatChartValue(restSum)}（${pct}）`,
           });
         }
       }
     }
-    return { numericCols, labelCol, metricCol, barItems, donutSlices, excludedSummaryCount };
+    return { numericCols, labelCol, metricCol, barItems, donutSlices, excludedSummaryCount, isPctMetric };
   }, [payload, selectedMetricIndex]);
 
   const effectiveMode = payload.kind === "table" && tableAnalysis && tableAnalysis.barItems.length > 0
@@ -318,7 +355,7 @@ export default function AiArtifactCanvas({
       <header className="ai-canvas-header">
         <div className="ai-canvas-title-wrap">
           <span className="ai-canvas-badge">{payload.kind === "table" ? "数据产物" : "报告画布"}</span>
-          <strong>{payload.kind === "table" ? payload.artifact.title : payload.title}</strong>
+          <strong>{payload.kind === "table" ? formatArtifactToolTitle(payload.artifact.sourceTool, payload.artifact.title) : payload.title}</strong>
         </div>
         <div className="ai-canvas-actions">
           {payload.kind === "report" ? (
@@ -372,14 +409,14 @@ export default function AiArtifactCanvas({
         ) : effectiveMode === "bar" && tableAnalysis && tableAnalysis.barItems.length > 0 ? (
           <div className="ai-canvas-chart-card">
             <p className="ai-canvas-meta">
-              指标：{payload.artifact.columns[tableAnalysis.metricCol]} · 维度：{payload.artifact.columns[tableAnalysis.labelCol]} · 展示前 {tableAnalysis.barItems.length} 项（共 {payload.artifact.rowCount} 行{payload.artifact.truncated ? "，已截断" : ""}）{tableAnalysis.excludedSummaryCount > 0 ? " · 已自动排除合计行" : ""}
+              指标：{payload.artifact.columns[tableAnalysis.metricCol]} · 维度：{payload.artifact.columns[tableAnalysis.labelCol]} · 展示前 {tableAnalysis.barItems.length} 项（{formatArtifactRowSummary(payload.artifact)}）{tableAnalysis.excludedSummaryCount > 0 ? " · 已自动排除合计行" : ""}
             </p>
             <AnimatedBarTrendChart
               items={tableAnalysis.barItems}
               ariaLabel={`${payload.artifact.title} 柱状趋势图`}
               seriesLabel={payload.artifact.columns[tableAnalysis.metricCol] ?? "数值"}
               height={240}
-              formatAxisValue={formatNum}
+              formatAxisValue={tableAnalysis.isPctMetric ? formatCanvasPct : formatNum}
             />
           </div>
         ) : effectiveMode === "donut" && tableAnalysis && tableAnalysis.donutSlices.length > 0 ? (
@@ -391,7 +428,7 @@ export default function AiArtifactCanvas({
               slices={tableAnalysis.donutSlices}
               size={208}
               strokeWidth={28}
-              defaultCenterValue={formatNum(tableAnalysis.donutSlices.reduce((sum, s) => sum + s.value, 0))}
+              defaultCenterValue={(tableAnalysis.isPctMetric ? formatCanvasPct : formatNum)(tableAnalysis.donutSlices.reduce((sum, s) => sum + s.value, 0))}
               defaultCenterLabel={payload.artifact.columns[tableAnalysis.metricCol] ?? "合计"}
               ariaLabel={`${payload.artifact.title} 占比环形图`}
             />
@@ -408,15 +445,41 @@ export default function AiArtifactCanvas({
           </div>
         ) : (
           <div className="ai-canvas-table-wrap">
-            <p className="ai-canvas-meta">来源工具：{payload.artifact.sourceTool} · 展示 {payload.artifact.rows.length}/{payload.artifact.rowCount} 行{payload.artifact.truncated ? " · 已截断" : ""}</p>
+            <p className="ai-canvas-meta">来源工具：{formatArtifactToolTitle(payload.artifact.sourceTool, "")} · {formatArtifactRowSummary(payload.artifact)}</p>
             <div className="ai-artifact-table-wrap">
               <table>
                 <thead>
-                  <tr>{payload.artifact.columns.map((col, colIdx) => <th key={`${col}-${colIdx}`} scope="col">{col}</th>)}</tr>
+                  <tr>
+                    {payload.artifact.columns.map((col, colIdx) => {
+                      const header = formatArtifactColumnHeader(col);
+                      const isNumeric = !isIdentifierColumn(col) && !NON_METRIC_COL_RE.test(header.trim()) && (
+                        isCentsColumn(col)
+                        || isRateColumn(col)
+                        || isPctColumn(col)
+                        || YUAN_HEADER_RE.test(header.trim())
+                        || PCT_HEADER_RE.test(header.trim())
+                        || payload.artifact.rows.some((r) => typeof r[colIdx] === "number" && Number.isFinite(r[colIdx] as number))
+                      );
+                      return <th key={`${col}-${colIdx}`} scope="col" className={isNumeric ? "is-numeric" : undefined}>{header}</th>;
+                    })}
+                  </tr>
                 </thead>
                 <tbody>
                   {payload.artifact.rows.map((row, rIdx) => (
-                    <tr key={rIdx}>{payload.artifact.columns.map((_, cIdx) => <td key={cIdx}>{row[cIdx] == null ? "—" : String(row[cIdx])}</td>)}</tr>
+                    <tr key={rIdx}>
+                      {payload.artifact.columns.map((col, cIdx) => {
+                        const header = formatArtifactColumnHeader(col);
+                        const isNumeric = !isIdentifierColumn(col) && !NON_METRIC_COL_RE.test(header.trim()) && (
+                          isCentsColumn(col)
+                          || isRateColumn(col)
+                          || isPctColumn(col)
+                          || YUAN_HEADER_RE.test(header.trim())
+                          || PCT_HEADER_RE.test(header.trim())
+                          || payload.artifact.rows.some((r) => typeof r[cIdx] === "number" && Number.isFinite(r[cIdx] as number))
+                        );
+                        return <td key={cIdx} className={isNumeric ? "is-numeric" : undefined}>{formatCanvasTableCell(col, header, row[cIdx])}</td>;
+                      })}
+                    </tr>
                   ))}
                 </tbody>
               </table>

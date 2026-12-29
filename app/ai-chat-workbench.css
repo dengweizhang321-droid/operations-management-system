@@ -1535,3 +1535,94 @@
   line-height: 1.45;
   color: var(--color-text-muted, #6f7f75);
 }
+
+/* 原始工具数据表默认折叠单行卡片 */
+.ai-artifact-fold {
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  border: 1px solid #d7e4dc;
+  border-radius: 8px;
+  background: #fbfdfb;
+}
+.ai-artifact-fold-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+  padding: 6px 10px;
+  cursor: pointer;
+  list-style: none;
+  background: #f7faf8;
+  color: var(--color-brand, #2c5b43);
+  font-size: 12px;
+  line-height: 1.4;
+}
+.ai-artifact-fold-summary::-webkit-details-marker {
+  display: none;
+}
+.ai-artifact-fold-summary::marker {
+  content: "";
+}
+.ai-artifact-fold[open] > .ai-artifact-fold-summary {
+  border-bottom: 1px solid #d7e4dc;
+}
+.ai-artifact-fold-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  font-weight: 600;
+}
+.ai-artifact-fold-title-text {
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ai-artifact-fold-title::before {
+  content: "▸";
+  font-size: 11px;
+  line-height: 1;
+  color: #5b7968;
+  transition: transform 0.15s ease;
+  flex-shrink: 0;
+}
+.ai-artifact-fold[open] .ai-artifact-fold-title::before {
+  transform: rotate(90deg);
+}
+.ai-artifact-fold-summary .ai-artifact-card-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.ai-artifact-fold-summary .ai-artifact-card-actions .ai-workbench-text {
+  padding: 3px 7px;
+  white-space: nowrap;
+}
+.ai-artifact-fold-summary .ai-artifact-card-actions a {
+  flex: 0 0 auto;
+  padding: 3px 7px;
+  border: 1px solid var(--color-brand-border, #c8dbcf);
+  border-radius: 5px;
+  color: var(--color-brand, #2c5b43);
+  background: #fff;
+  font-size: 12px;
+  font-weight: 600;
+  text-decoration: none;
+  white-space: nowrap;
+}
+.ai-artifact-card th.is-numeric,
+.ai-artifact-card td.is-numeric,
+.ai-canvas-table-wrap th.is-numeric,
+.ai-canvas-table-wrap td.is-numeric {
+  text-align: right;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: normal;
+}

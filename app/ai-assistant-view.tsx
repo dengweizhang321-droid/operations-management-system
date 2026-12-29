@@ -17,6 +17,16 @@ import AiModelGenerationFields from "./ai-model-generation-fields";
 import { DEFAULT_AI_GENERATION, MAX_AI_REPLY_CHARACTERS, type AiGenerationOptions, type AiExecutionInfo, type AiToolStepInfo } from "@/lib/ai/model-generation";
 import { probeAttempt } from "@/lib/ai/model-probe-request";
 import type { CanvasPayload } from "./ai-artifact-canvas";
+import {
+  formatArtifactColumnHeader,
+  formatArtifactDisplayCell,
+  formatArtifactRowSummary,
+  formatArtifactToolTitle,
+  isCentsColumn,
+  isIdentifierColumn,
+  isRateOrPctColumn,
+  presentArtifactForCanvas,
+} from "@/lib/ai/artifact-format";
 
 type CurrentUser = AppCurrentUser;
 type AiModelProtocol = "openai_compatible" | "anthropic";
@@ -250,7 +260,13 @@ export function markPendingAiChatSynchronized(
 }
 
 export function shouldReleasePendingAiChatRequest(errorCode: string | undefined): boolean {
-  return errorCode === "ai_chat_not_dispatched" || errorCode === "ai_request_cancelled" || errorCode === "ai_chat_stopped_after_dispatch";
+  return (
+    errorCode === "ai_chat_not_dispatched"
+    || errorCode === "ai_request_cancelled"
+    || errorCode === "ai_chat_stopped_after_dispatch"
+    || errorCode === "provider_dns_unavailable"
+    || errorCode === "provider_dns_timeout"
+  );
 }
 
 export async function requestAiConversationPage(
@@ -434,21 +450,56 @@ function channelKindLabel(kind: AiChannelKind): string {
   return ({ dingtalk_group_bot: "钉钉群机器人", wechat_work_group_bot: "企业微信群机器人", dingtalk_app: "钉钉应用（暂未启用）", wechat_work_app: "企业微信应用回调" })[kind];
 }
 
-function AiMessageArtifacts({ artifacts, onOpenCanvas }: { artifacts: AiTableArtifact[]; onOpenCanvas?: (payload: CanvasPayload) => void }) {
+export function AiMessageArtifacts({ artifacts, onOpenCanvas }: { artifacts: AiTableArtifact[]; onOpenCanvas?: (payload: CanvasPayload) => void }) {
   if (artifacts.length === 0) return null;
   return <div className="ai-artifact-list" aria-label="本条回复的数据产物">
-    {artifacts.map((artifact) => <section key={artifact.id} className="ai-artifact-card">
-      <header>
-        <div><strong>{artifact.title}</strong><small>来源工具：{artifact.sourceTool} · 展示 {artifact.rows.length}/{artifact.rowCount} 行{artifact.truncated ? " · 已截断" : ""}</small></div>
-        <span className="ai-artifact-card-actions">
-          {onOpenCanvas && <button type="button" className="ai-workbench-text" onClick={() => onOpenCanvas({ kind: "table", artifact })}>图表/画布</button>}
-          <a href={artifact.downloadUrl} download={artifact.fileName}>下载 CSV</a>
-        </span>
-      </header>
-      <div className="ai-artifact-table-wrap">
-        <table data-column-filter-scope={artifact.truncated ? "none" : "full"} data-column-filter-total={artifact.rowCount}><thead><tr>{artifact.columns.map((column, columnIndex) => <th key={`${column}-${columnIndex}`} scope="col">{column}</th>)}</tr></thead><tbody>{artifact.rows.map((row, rowIndex) => <tr key={`${artifact.id}-${rowIndex}`}>{artifact.columns.map((column, columnIndex) => <td key={`${column}-${columnIndex}`}>{formatAiArtifactCell(row[columnIndex])}</td>)}</tr>)}</tbody></table>
-      </div>
-    </section>)}
+    {artifacts.map((artifact) => {
+      const displayTitle = formatArtifactToolTitle(artifact.sourceTool, artifact.title);
+      const rowSummary = formatArtifactRowSummary(artifact);
+      const displayHeaders = artifact.columns.map((column) => formatArtifactColumnHeader(column));
+      const numericColumns = artifact.columns.map((column, columnIndex) =>
+        !isIdentifierColumn(column) && (
+          isCentsColumn(column)
+          || isRateOrPctColumn(column)
+          || artifact.rows.some((row) => typeof row[columnIndex] === "number" && Number.isFinite(row[columnIndex] as number))
+        ),
+      );
+      const stopSummaryToggle = (event: { stopPropagation: () => void }) => {
+        event.stopPropagation();
+      };
+      const stopSummaryKey = (event: { key: string; stopPropagation: () => void }) => {
+        if (event.key === "Enter" || event.key === " ") event.stopPropagation();
+      };
+      return <details key={artifact.id} className="ai-artifact-card ai-artifact-fold">
+        <summary className="ai-artifact-fold-summary">
+          <span className="ai-artifact-fold-title">
+            <span className="ai-artifact-fold-title-text">附带原始数据表 · {displayTitle} · {rowSummary}</span>
+          </span>
+          <span className="ai-artifact-card-actions" onClick={stopSummaryToggle} onKeyDown={stopSummaryKey}>
+            {onOpenCanvas && <button type="button" className="ai-workbench-text" onClick={(event) => { event.stopPropagation(); onOpenCanvas({ kind: "table", artifact: presentArtifactForCanvas(artifact) }); }}>图表/画布</button>}
+            <a href={artifact.downloadUrl} download={artifact.fileName} onClick={stopSummaryToggle}>下载 CSV</a>
+          </span>
+        </summary>
+        <div className="ai-artifact-table-wrap">
+          <table data-column-filter-scope={artifact.truncated ? "none" : "full"} data-column-filter-total={artifact.rowCount}>
+            <thead>
+              <tr>{displayHeaders.map((header, columnIndex) => <th key={`${artifact.columns[columnIndex]}-${columnIndex}`} scope="col" className={numericColumns[columnIndex] ? "is-numeric" : undefined}>{header}</th>)}</tr>
+            </thead>
+            <tbody>
+              {artifact.rows.map((row, rowIndex) => (
+                <tr key={`${artifact.id}-${rowIndex}`}>
+                  {artifact.columns.map((column, columnIndex) => (
+                    <td key={`${column}-${columnIndex}`} className={numericColumns[columnIndex] ? "is-numeric" : undefined}>
+                      {formatArtifactDisplayCell(column, row[columnIndex] ?? null)}
+                    </td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </details>;
+    })}
   </div>;
 }
 
@@ -1695,12 +1746,15 @@ function AiAssistantView({
         setLiveAnswer(current => current ? { ...current, stage: "正在保存停止请求…" } : null);
         return;
       }
-      setLiveAnswer(current => current ? { ...current, incomplete: true, stage: "连接已结束" } : null);
       const shouldRelease = reason instanceof AiChatStreamError && shouldReleasePendingAiChatRequest(reason.code);
       if (shouldRelease) {
+        setLiveAnswer(current => current && current.content.trim()
+          ? { ...current, incomplete: false, stage: "本次回复未保存，可直接重试" }
+          : null);
         pendingChatRequestRef.current = null;
         rememberPending(null);
       } else {
+        setLiveAnswer(current => current ? { ...current, incomplete: true, stage: "连接已结束" } : null);
         // The browser cannot infer a durable outcome from a transport or
         // stream error. Keep this request fenced until recovery or New.
         setRecoveryBlocked(true);
