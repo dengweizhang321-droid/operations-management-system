@@ -721,17 +721,29 @@ def hybrid_search(
     raw_q = text(query, "query", MAX_QUERY_SCAN_CHARS)
     q, extracted_codes, q_codes = _build_retrieval_query_with_codes(raw_q, max_chars=200)
     limit = integer(limit, "limit", 1, 12)
+    category_val = text(category, "category", 100, empty=True) if category != "" else ""
+    brand_val = text(brand, "brand", 100, empty=True) if brand != "" else ""
+    product_code_val = text(product_code, "product_code", 120, empty=True) if product_code != "" else ""
+    sku_id_val = text(sku_id, "sku_id", 120, empty=True) if sku_id != "" else ""
+    doc_kind_clean = text(doc_kind, "doc_kind", 40, empty=True) if doc_kind != "" else ""
+    doc_kind_val = choice(doc_kind_clean, list(DOC_KINDS), "doc_kind") if doc_kind_clean else ""
+    filters_applied: dict[str, str] = {}
     qs = AiKnowledgeChunk.objects.select_related("document").filter(document__status="active")
-    if category:
-        qs = qs.filter(category__icontains=category.strip())
-    if brand:
-        qs = qs.filter(brand__icontains=brand.strip())
-    if product_code:
-        qs = qs.filter(product_code__icontains=product_code.strip())
-    if sku_id:
-        qs = qs.filter(sku_id__icontains=sku_id.strip())
-    if doc_kind:
-        qs = qs.filter(document__doc_kind=doc_kind.strip())
+    if category_val:
+        qs = qs.filter(category__icontains=category_val)
+        filters_applied["category"] = category_val
+    if brand_val:
+        qs = qs.filter(brand__icontains=brand_val)
+        filters_applied["brand"] = brand_val
+    if product_code_val:
+        qs = qs.filter(product_code__icontains=product_code_val)
+        filters_applied["product_code"] = product_code_val
+    if sku_id_val:
+        qs = qs.filter(sku_id__icontains=sku_id_val)
+        filters_applied["sku_id"] = sku_id_val
+    if doc_kind_val:
+        qs = qs.filter(document__doc_kind=doc_kind_val)
+        filters_applied["doc_kind"] = doc_kind_val
 
     candidates = list(qs.order_by("-updated_at")[:HYBRID_SCAN_LIMIT])
     if not candidates:
@@ -740,7 +752,9 @@ def hybrid_search(
             "matchMode": "hybrid_rrf",
             "degradedToLexical": False,
             "reranked": False,
+            "filtersApplied": filters_applied,
             "totalScanned": 0,
+            "returned": 0,
             "items": [],
         }
 
@@ -857,6 +871,7 @@ def hybrid_search(
         "matchMode": "hybrid_rrf" if vec_scored else "lexical_fallback",
         "degradedToLexical": degraded_to_lexical,
         "reranked": reranked,
+        "filtersApplied": filters_applied,
         "totalScanned": len(candidates),
         "returned": len(items),
         "items": items,

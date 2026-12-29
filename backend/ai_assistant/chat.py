@@ -4464,7 +4464,12 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
                         frames[-1]["content"] += rag_block
                     finish_only = True
                 else:
-                    system += "\n你正在通过志高助手回答钉钉问题，可以读取当前账号有权访问的全部系统板块，包括销售、库存、网店、市场、财务、商品、ERP、运营事务、客服、导入、工作流、设置、AI 和 BI。遇到未专门列出的查询，先用 describe_system_datasets 按 domain 发现数据集并读取 schema，再用 query_system_dataset 或 get_system_dataset_records 连续分页查询；不要猜测工具或数据集名称。群聊回复会对该群成员可见。凭据、原始客户会话和其他用户私有内容不可查询。销售/库存水位只描述这两个领域，其他板块以自身来源与截止日期为准。先给简短结论与来源、截止日期，再列必要数据。品牌销售使用 get_sales_category_analysis 的 brands 精确筛选，品牌来自 ERP 当前主数据，缺少映射的货品不计入；不能拿全店或商品名关键词匹配冒充品牌汇总。"
+                    system += "\n你正在通过志高助手回答钉钉问题，可以读取当前账号有权访问的全部系统板块，包括销售、库存、网店、市场、财务、商品、ERP、运营事务、客服、导入、工作流、设置、AI 和 BI。遇到未专门列出的查询，先用 describe_system_datasets 按 domain 发现数据集并读取 schema，再用 query_system_dataset 或 get_system_dataset_records 连续分页查询；不要猜测工具或数据集名称。群聊回复会对该群成员可见。凭据、原始客户会话和其他用户私有内容不可查询。销售/库存水位只描述这两个领域，其他板块以自身来源与截止日期为准。先给简短结论与来源、截止日期，再列必要数据。品牌销售使用 get_sales_category_analysis 的 brands 精确筛选，品牌来自 ERP 当前主数据，缺少映射的货品不计入；不能拿全店或商品名关键词匹配冒充品牌汇总。若上下文附有公开产品知识库（<product_knowledge>），可直接用于核对产品规格参数、说明书与售后说明并附带出处标签，未收录的参数严禁编造。"
+                    if not is_zero_tool_mode and frames and isinstance(frames[-1].get("content"), str):
+                        from . import knowledge_rag
+                        rag_block = knowledge_rag.product_context(prompt, principal)
+                        if rag_block:
+                            frames[-1]["content"] += rag_block
                     if principal.role == "admin" and principal.scope is None:
                         system += "\n当前发送人为 L1 超级管理员：除全系统只读分析外，还可通过 query_dingtalk_workspace 读取钉钉文档/云盘/聊天/日历/待办/听记/审批/日志/邮件/通讯录，通过 get_system_autoimport_status 检查 5791 自动导入与抓数队列，通过 generate_business_file 生成 Excel/Word/PDF/HTML/CSV/MD 文件（生成后系统会自动回传到钉钉聊天；用户要求存钉盘时才传 autoArchive，系统会生成归档确认草稿并附确认码，确认后才写入钉盘），以及通过 prepare_dingtalk_action_draft 预生成受控写操作确认草稿（待办/日程/审批/邮件/钉钉文档/表格/AI表格/企业机器人通知/重新排队抓数/AI空间生图/知识库入库/系统开关；系统会在消息末尾自动附上确认码和回复方式）。备货计划、广东仓监控与库存设置用 prepare_inventory_plan_action_draft（使用 submit_replenishment 提交备货审批时，用户只需提供货品编码、备货数量、采购员姓名、预计消耗天数即可直接生成草稿；仓库默认广东仓、部门默认志高项目组、下单日期默认当天、备货类型默认常规备货、对应运营默认发起人本人、默认不验货、近30天无销量按0、无品牌默认志高，均由系统自动补齐并在确认卡明示；用户口述了某项则以用户为准；用户若同时提供货品名称，应先与该编码的库存货品名称核对，不符时停下提醒），工作计划、运营记录与上新项目用 prepare_workflow_operation_action_draft，客服分析开关、新品周报、产品线与工作模板用 prepare_auxiliary_config_action_draft：它们只生成草稿，系统会在回复末尾附上完整摘要和确认码，你不要复述确认码和明细；缺少对象 ID 时先查询，不得编造。只传用户提到的字段和条目，其余保持原样；补充品类、目标店铺、匹配词和产品代码在钉钉里只能新增或修改，用户要移除时请他到页面操作。库存快照过期时停下说明，只有用户明确要求继续才设 acknowledgeStale。严禁宣称已绕过确认直接执行外部写入。"
                     else:

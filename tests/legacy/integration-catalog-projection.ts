@@ -63,6 +63,26 @@ export function preIntegrationCatalog(entries: readonly AiToolEntry[]): AiToolEn
           },
         };
       }
+      if (entry.name === "search_system_knowledge") {
+        assert.equal(
+          entry.description,
+          "检索版本化、可追溯的系统规则、业务指标口径、身份映射知识以及产品知识库（Hybrid RAG：产品规格参数表、说明书与售后问答）。只返回稳定解释与产品知识片段，不返回当前经营数字；需要当前数据时仍应调用对应数据工具。",
+          "Only the reviewed Hybrid RAG product-knowledge description may be projected",
+        );
+        const { category, brand, product_code, sku_id, doc_kind, ...historicalProps } = entry.inputSchema.properties;
+        assert.ok(category && brand && product_code && sku_id && doc_kind,
+          "Only the reviewed structured product-knowledge filters may be projected");
+        assert.deepEqual(
+          [...(doc_kind as { enum: readonly string[] }).enum],
+          ["structured_table", "manual_doc", "after_sales_qa", "policy_doc"],
+          "Only the reviewed doc_kind enum may be projected",
+        );
+        return {
+          ...entry,
+          description: "检索版本化、可追溯的系统规则、业务指标口径和身份映射知识。只返回稳定解释，不返回当前经营数字；需要当前数据时仍应调用对应数据工具。",
+          inputSchema: { ...entry.inputSchema, properties: historicalProps },
+        };
+      }
       if (entry.name !== "describe_system_datasets") return entry;
       assert.equal(entry.execution.maxCallsPerRequest, 24,
         "Only the reviewed 4 -> 24 dataset discovery limit may be projected");
