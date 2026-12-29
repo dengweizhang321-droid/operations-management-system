@@ -249,8 +249,9 @@ test("inspect_chat_attachment and read_skill_reference are registered as read-on
   assert.match(skillChunk, /risk:\s*"read_only"/);
   assert.match(skillChunk, /mode:\s*"direct"/);
   assert.match(skillChunk, /"ai_chat"/);
+  assert.match(skillChunk, /"dingtalk_chat"/);
   assert.match(skillChunk, /"codex_mcp"/);
-  assert.doesNotMatch(skillChunk, /"pi_agent"/);
+  assert.match(skillChunk, /"pi_agent"/);
   assert.match(skillChunk, /"skill-reference-read"/);
   assert.match(skillChunk, /requestId:\s*context\.invocationId\s*\?\?\s*context\.requestId/);
 

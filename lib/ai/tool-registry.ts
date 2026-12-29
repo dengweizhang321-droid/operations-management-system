@@ -1141,7 +1141,7 @@ export const aiToolRegistry = [
     execution: {
       environment: "worker_inline",
       mode: "direct",
-      allowedSurfaces: ["ai_chat", "codex_mcp", "test"],
+      allowedSurfaces: ["ai_chat", "dingtalk_chat", "codex_mcp", "pi_agent", "test"],
       timeoutMs: 12_000,
       maxResultCharacters: 40_000,
       maxCallsPerRequest: 6,
@@ -2298,7 +2298,7 @@ export const aiToolRegistry = [
     risk: "read_only",
     allowedRoles: allRoles,
     scopePolicy: "principal_scope",
-    execution: { ...synchronousReadOnlyExecution, timeoutMs: JD_BATCH3_AI_TIMEOUT_MS, maxResultCharacters: JD_BATCH3_AI_MAX_CHARACTERS, maxCallsPerRequest: 4 },
+    execution: piReadOnly({ ...dingTalkReadOnlyExecution, timeoutMs: JD_BATCH3_AI_TIMEOUT_MS, maxResultCharacters: JD_BATCH3_AI_MAX_CHARACTERS, maxCallsPerRequest: 4 }),
     handler: getJdCsManagerForAi,
   },
   {
@@ -2311,7 +2311,7 @@ export const aiToolRegistry = [
     risk: "read_only",
     allowedRoles: allRoles,
     scopePolicy: "principal_scope",
-    execution: { ...synchronousReadOnlyExecution, timeoutMs: JD_BATCH3_AI_TIMEOUT_MS, maxResultCharacters: JD_BATCH3_AI_MAX_CHARACTERS, maxCallsPerRequest: 4 },
+    execution: piReadOnly({ ...dingTalkReadOnlyExecution, timeoutMs: JD_BATCH3_AI_TIMEOUT_MS, maxResultCharacters: JD_BATCH3_AI_MAX_CHARACTERS, maxCallsPerRequest: 4 }),
     handler: getJdHotKeywordsForAi,
   },
   {
@@ -2324,7 +2324,7 @@ export const aiToolRegistry = [
     risk: "read_only",
     allowedRoles: allRoles,
     scopePolicy: "principal_scope",
-    execution: { ...synchronousReadOnlyExecution, timeoutMs: JD_BATCH3_AI_TIMEOUT_MS, maxResultCharacters: JD_BATCH3_AI_MAX_CHARACTERS, maxCallsPerRequest: 4 },
+    execution: piReadOnly({ ...dingTalkReadOnlyExecution, timeoutMs: JD_BATCH3_AI_TIMEOUT_MS, maxResultCharacters: JD_BATCH3_AI_MAX_CHARACTERS, maxCallsPerRequest: 4 }),
     handler: getJdSkuKeywordRanksForAi,
   },
   {

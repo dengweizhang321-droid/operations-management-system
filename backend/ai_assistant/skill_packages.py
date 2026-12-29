@@ -2,11 +2,16 @@
 from __future__ import annotations
 
 import base64
+import binascii
 import hashlib
 import io
 import json
+import logging
 import mimetypes
+import os
 import re
+import shutil
+import tempfile
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -416,33 +421,226 @@ def sync_local_skills(
     }
 
 
-def materialize_enabled_packages(target_dir: Path) -> dict[str, Any]:
-    """Write all enabled AiSkillPackage rows into target_dir with a deterministic SHA-256 manifest."""
+_MACOS_ROOT_SYMLINKS = frozenset({"/var", "/tmp", "/etc"})
+logger = logging.getLogger(__name__)
+
+
+def _system_temp_ancestors() -> set[Path]:
+    sys_tmp = Path(tempfile.gettempdir())
+    return {sys_tmp, *sys_tmp.parents}
+
+
+def _assert_safe_materialization_dir(
+    target_dir: Path,
+    *,
+    error_message: str = "技能物化目标路径包含非法符号链接",
+    error_code: str = "invalid_skill_package",
+) -> Path:
     target = Path(target_dir)
+    if target.is_symlink():
+        raise AiError(error_message, error_code, 400)
+    allowed_ancestors = _system_temp_ancestors()
+    for anc in target.parents:
+        if str(anc) in _MACOS_ROOT_SYMLINKS or anc in allowed_ancestors:
+            continue
+        if anc.is_symlink():
+            raise AiError(error_message, error_code, 400)
+    if target.exists():
+        if not target.is_dir():
+            raise AiError(error_message, error_code, 400)
+        for cur_root, dirs, files in os.walk(target, followlinks=False):
+            root_path = Path(cur_root)
+            for name in (*dirs, *files):
+                if (root_path / name).is_symlink():
+                    raise AiError(error_message, error_code, 400)
     target.mkdir(parents=True, exist_ok=True)
-    manifest_skills = []
-    for pkg in AiSkillPackage.objects.filter(enabled=True).prefetch_related("files").order_by("slug"):
-        pkg_dir = target / pkg.slug
-        pkg_dir.mkdir(parents=True, exist_ok=True)
-        resources = []
-        for f in pkg.files.order_by("relative_path"):
-            out_file = (pkg_dir / f.relative_path).resolve()
-            if not out_file.is_relative_to(pkg_dir.resolve()):
+    if target.is_symlink() or not target.is_dir():
+        raise AiError(error_message, error_code, 400)
+    return target.resolve()
+
+
+def _ensure_safe_output_file(
+    base_dir: Path,
+    base_root: Path,
+    rel_parts: tuple[str, ...],
+    *,
+    error_message: str = "技能物化目标路径包含非法符号链接",
+    error_code: str = "invalid_skill_package",
+) -> Path:
+    if not rel_parts:
+        raise AiError("技能包文件路径为空", error_code, 400)
+    cur = base_dir
+    for part in rel_parts[:-1]:
+        cur = cur / part
+        if cur.is_symlink():
+            raise AiError(error_message, error_code, 400)
+        if cur.exists() and not cur.is_dir():
+            raise AiError(error_message, error_code, 400)
+        cur.mkdir(exist_ok=True)
+        if cur.is_symlink() or not cur.resolve().is_relative_to(base_root):
+            raise AiError(error_message, error_code, 400)
+    dest = cur / rel_parts[-1]
+    if dest.is_symlink() or (dest.exists() and dest.is_dir()):
+        raise AiError(error_message, error_code, 400)
+    if not dest.resolve().is_relative_to(base_root):
+        raise AiError("技能包输出路径越界", error_code, 400)
+    return dest
+
+
+def build_deterministic_zip(root_dir: Path) -> bytes:
+    """Pack a verified local directory into a deterministic ZIP_DEFLATED archive."""
+    root = Path(root_dir).resolve()
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for path in sorted(root.rglob("*"), key=lambda p: p.relative_to(root).as_posix()):
+            if path.is_symlink() or path.is_dir():
                 continue
-            out_file.parent.mkdir(parents=True, exist_ok=True)
-            raw = base64.b64decode(f.content_bytes_b64) if f.content_bytes_b64 else f.content_text.encode("utf-8")
-            out_file.write_bytes(raw)
-            resources.append({"path": f.relative_path, "type": f.file_role, "sha256": f.sha256, "sizeBytes": f.size_bytes})
-        manifest_skills.append({
-            "id": pkg.slug,
-            "name": pkg.name,
-            "version": pkg.version,
-            "sourceKind": pkg.source_kind,
-            "sha256": pkg.content_sha256,
-            "resources": resources,
-        })
-    manifest = {"schemaVersion": 2, "packageCount": len(manifest_skills), "skills": manifest_skills}
-    (target / "manifest.json").write_text(canonical(manifest), encoding="utf-8")
+            resolved = path.resolve()
+            if not resolved.is_relative_to(root):
+                continue
+            rel = path.relative_to(root).as_posix()
+            info = zipfile.ZipInfo(filename=rel, date_time=(2026, 1, 1, 0, 0, 0))
+            info.compress_type = zipfile.ZIP_DEFLATED
+            info.external_attr = 0o644 << 16
+            zf.writestr(info, path.read_bytes())
+    return buf.getvalue()
+
+
+def materialize_enabled_packages(
+    target_dir: Path,
+    *,
+    allowed_domains: set[str] | frozenset[str] | list[str] | tuple[str, ...] | None = None,
+    max_total_bytes: int = 6 * 1024 * 1024,
+) -> dict[str, Any]:
+    """Write enabled AiSkillPackage rows into target_dir with domain filtering, symlink/path guards and byte budget."""
+    target = Path(target_dir)
+    target_root = _assert_safe_materialization_dir(
+        target,
+        error_message="技能物化目标路径包含非法符号链接",
+        error_code="invalid_skill_package",
+    )
+    allowed_set = set(allowed_domains) if allowed_domains is not None else None
+    budget = max(0, int(max_total_bytes))
+    total_written = 0
+    truncated = False
+    manifest_skills: list[dict[str, Any]] = []
+
+    for pkg in AiSkillPackage.objects.filter(enabled=True).prefetch_related("files").order_by("slug"):
+        if allowed_set is not None and not _is_domain_permitted(infer_skill_domain(pkg), allowed_set):
+            continue
+        pkg_dir: Path | None = None
+        pkg_root: Path | None = None
+        pkg_created_dir = False
+        pkg_written_bytes = 0
+        pkg_truncated = False
+        pkg_written_files: list[Path] = []
+        pkg_created_subdirs: list[Path] = []
+        try:
+            if not isinstance(pkg.slug, str) or not SLUG_RE.fullmatch(pkg.slug):
+                raise AiError(f"技能包标识不合法：{pkg.slug}", "invalid_skill_package", 400)
+            pkg_dir = target / pkg.slug
+            if pkg_dir.is_symlink():
+                raise AiError("技能物化目标路径包含非法符号链接", "invalid_skill_package", 400)
+            if pkg_dir.exists() and not pkg_dir.is_dir():
+                raise AiError("技能物化目标路径包含非法文件", "invalid_skill_package", 400)
+
+            resources: list[dict[str, Any]] = []
+            for f in pkg.files.order_by("relative_path"):
+                norm_rel, _, _ = _validate_rel_path(f.relative_path)
+                raw = (
+                    base64.b64decode(f.content_bytes_b64, validate=True)
+                    if f.content_bytes_b64
+                    else f.content_text.encode("utf-8")
+                )
+                if total_written + pkg_written_bytes + len(raw) > budget:
+                    pkg_truncated = True
+                    continue
+                if pkg_root is None:
+                    existed_before = pkg_dir.exists()
+                    pkg_dir.mkdir(parents=True, exist_ok=True)
+                    if pkg_dir.is_symlink() or not pkg_dir.resolve().is_relative_to(target_root):
+                        raise AiError("技能物化目标路径包含非法符号链接", "invalid_skill_package", 400)
+                    pkg_root = pkg_dir.resolve()
+                    pkg_created_dir = not existed_before
+                rel_parts = Path(norm_rel).parts
+                cur_sub = pkg_dir
+                for part in rel_parts[:-1]:
+                    cur_sub = cur_sub / part
+                    if not cur_sub.exists():
+                        pkg_created_subdirs.append(cur_sub)
+                out_file = _ensure_safe_output_file(
+                    pkg_dir,
+                    pkg_root,
+                    rel_parts,
+                    error_message="技能物化目标路径包含非法符号链接",
+                    error_code="invalid_skill_package",
+                )
+                out_file.write_bytes(raw)
+                pkg_written_files.append(out_file)
+                pkg_written_bytes += len(raw)
+                resources.append({
+                    "path": norm_rel,
+                    "type": f.file_role,
+                    "sha256": f.sha256,
+                    "sizeBytes": len(raw),
+                })
+        except (AiError, ValueError, binascii.Error) as exc:
+            logger.warning(
+                "materialize_enabled_packages skipping invalid or corrupted package %r: %s",
+                getattr(pkg, "slug", ""),
+                exc,
+            )
+            if (
+                pkg_created_dir
+                and pkg_dir is not None
+                and not pkg_dir.is_symlink()
+                and pkg_dir.exists()
+                and pkg_dir.resolve().is_relative_to(target_root)
+            ):
+                shutil.rmtree(pkg_dir, ignore_errors=True)
+            else:
+                for written_file in reversed(pkg_written_files):
+                    try:
+                        if not written_file.is_symlink() and written_file.resolve().is_relative_to(target_root):
+                            written_file.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                for created_sub in sorted(set(pkg_created_subdirs), key=lambda p: len(p.parts), reverse=True):
+                    try:
+                        if created_sub.exists() and not created_sub.is_symlink() and created_sub.resolve().is_relative_to(target_root):
+                            created_sub.rmdir()
+                    except OSError:
+                        pass
+            continue
+
+        total_written += pkg_written_bytes
+        if pkg_truncated:
+            truncated = True
+        if resources:
+            manifest_skills.append({
+                "id": pkg.slug,
+                "name": pkg.name,
+                "version": pkg.version,
+                "sourceKind": pkg.source_kind,
+                "sha256": pkg.content_sha256,
+                "resources": resources,
+            })
+
+    manifest = {
+        "schemaVersion": 2,
+        "packageCount": len(manifest_skills),
+        "totalBytes": total_written,
+        "truncated": truncated,
+        "skills": manifest_skills,
+    }
+    manifest_file = _ensure_safe_output_file(
+        target,
+        target_root,
+        ("manifest.json",),
+        error_message="技能物化目标路径包含非法符号链接",
+        error_code="invalid_skill_package",
+    )
+    manifest_file.write_text(canonical(manifest), encoding="utf-8")
     return manifest
 
 

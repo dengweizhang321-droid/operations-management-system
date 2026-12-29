@@ -18,6 +18,24 @@ LOCAL_TOOLS = {"bash", "read", "write", "edit", "grep", "find", "ls", "questionn
 READONLY_REVIEW_LOCAL_TOOLS = {"read", "grep", "find", "ls"}
 LOCAL_ARGUMENT_BYTES = 256 * 1024  # Per-call code budget; aggregate Runner byte limits still apply.
 LOCAL_CODE_TOOLS = {"bash", "write", "edit"}
+EPHEMERAL_EXCLUDED_TOOLS = frozenset({
+    "search_personal_memory",
+    "save_personal_memory",
+    "delete_personal_memory",
+    "archive_personal_memory",
+})
+
+
+def is_operation_ephemeral(operation) -> bool:
+    if operation is None:
+        return False
+    try:
+        payload = json.loads(operation.payload_json or "{}")
+    except (ValueError, TypeError):
+        payload = {}
+    if isinstance(payload, dict) and payload.get("ephemeral") is True:
+        return True
+    return service.is_session_ephemeral(operation.session)
 
 # Batch 2 item 2 (user decision): main Codex thread (1) plus up to 4
 # collaborator threads (agents.max_concurrent_threads_per_session=4,
@@ -183,6 +201,8 @@ def catalog(principal, operation=None):
         # Pi native dispatch must not advertise the Codex-only tools. Keep the
         # original catalog intact for the central registry policy digest.
         readonly = [entry for entry in readonly if entry["name"] not in pi_selection.CODEX_DATASET_TOOLS]
+        if is_operation_ephemeral(operation):
+            readonly = [entry for entry in readonly if entry.get("name") not in EPHEMERAL_EXCLUDED_TOOLS]
         if pi_native.is_readonly_reviewer(operation):
             readonly = [entry for entry in readonly if not pi_native.is_forbidden_readonly_tool(entry.get("name", ""))]
             return entries, readonly
@@ -327,6 +347,12 @@ def _model(payload, op, principal):
     else:
         system += pi_network.authorization_hint(op, plan_mode=state.mode == "plan")
         system += pi_full_auto.authorization_hint(op, principal, plan_mode=state.mode == "plan")
+        from . import projects as projects_module
+        system += projects_module.build_agent_context_appendix(
+            op,
+            principal,
+            is_subagent_or_reviewer=(is_ro_reviewer or state.root_session_id != op.session_id),
+        )
     if op.kind == "prompt" and state.root_session_id == op.session_id:
         system += CHAT_VISUAL_ANALYSIS_SYSTEM
     op_payload = json.loads(op.payload_json or "{}")

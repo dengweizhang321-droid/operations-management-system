@@ -400,6 +400,22 @@ def _new_run(target, message, *, parent=None, message_cursor=None):
         "thinkingLevel": level, "shopSelection": json.loads(session.selection_json)}
     if settings.get("readOnlyReviewer") is True:
         op_payload["readOnlyReviewer"] = True
+    inherited_ephemeral = (
+        service.is_session_ephemeral(target.session_id)
+        or service.is_session_ephemeral(target.root_session_id)
+        or (target.parent_session_id is not None and service.is_session_ephemeral(target.parent_session_id))
+    )
+    if not inherited_ephemeral and parent is not None:
+        try:
+            parent_payload = json.loads(parent.payload_json or "{}")
+            if isinstance(parent_payload, dict) and parent_payload.get("ephemeral") is True:
+                inherited_ephemeral = True
+        except (ValueError, TypeError):
+            pass
+        if not inherited_ephemeral and service.is_session_ephemeral(parent.session_id):
+            inherited_ephemeral = True
+    if inherited_ephemeral:
+        op_payload["ephemeral"] = True
     op = PiOperation.objects.create(id=uid("pi-op"), session=session, client_request_id=uid("pi-child-run"),
         request_digest=digest({"message": message, "settings": settings}), epoch=session.epoch,
         generation=session.generation, seq=session.operation_seq, actor_role=session.actor_role,

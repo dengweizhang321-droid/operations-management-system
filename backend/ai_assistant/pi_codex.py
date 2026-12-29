@@ -290,6 +290,8 @@ def mcp_catalog(principal, op):
     _, admitted_network = pi_gateway.network_admission(principal, op)
     _, admitted_gov = pi_gateway.governed_action_admission(principal, op)
     selected = pi_selection.filter_catalog([*readonly, *admitted_network, *admitted_gov], pi_selection.for_operation(op))
+    if pi_gateway.is_operation_ephemeral(op):
+        selected = [item for item in selected if item.get("name") not in pi_gateway.EPHEMERAL_EXCLUDED_TOOLS]
     if not pi_selection.codex_datasets_enabled():
         selected = [item for item in selected if item["name"] not in pi_selection.CODEX_DATASET_TOOLS]
     return [entry for entry in selected if entry["name"] not in CODEX_MCP_EXCLUDED]
@@ -595,6 +597,7 @@ def model_relay(payload, op, principal):
     network_hint = "" if is_subagent else pi_network.authorization_hint(op)
     full_auto_hint = "" if is_subagent else pi_full_auto.authorization_hint(op, principal)
     library_skill_hint = ""
+    workspace_context_hint = ""
     if not is_subagent:
         op_payload = json.loads(op.payload_json or "{}")
         library_skill_ids = op_payload.get("librarySkillIds") or []
@@ -609,9 +612,13 @@ def model_relay(payload, op, principal):
                 selected_ids=library_skill_ids,
                 library=lib_snapshot,
             )
+        from . import projects as projects_module
+        workspace_context_hint = projects_module.build_agent_context_appendix(
+            op, principal, is_subagent_or_reviewer=False
+        )
     relayed = {key: value for key, value in body.items() if key not in ("metadata", "user")}
     relayed.update(model=model.model_name, stream=True, store=False,
-                   instructions=(instructions + "\n" if instructions else "") + pi_gateway.PI_REPORTING_RULES + analysis_hint + network_hint + full_auto_hint + library_skill_hint)
+                   instructions=(instructions + "\n" if instructions else "") + pi_gateway.PI_REPORTING_RULES + analysis_hint + network_hint + full_auto_hint + library_skill_hint + workspace_context_hint)
     if "tools" in relayed:
         relayed["tools"] = _strip_unused_mcp_resource_tools(relayed["tools"])
     if is_subagent:
