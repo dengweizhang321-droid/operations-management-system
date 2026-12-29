@@ -39,6 +39,8 @@ export type PublicApiErrorCode =
   | "processing_lease_expired"
   | "model_version_changed"
   | "tool_limit_exceeded"
+  | "provider_dns_unavailable"
+  | "provider_dns_timeout"
   | "blocked_by_emergency_stop"
   | "blocked_by_quota"
   | "service_unavailable";
@@ -60,6 +62,8 @@ export const PUBLIC_AI_ERROR_CODES = new Set<string>([
   "processing_lease_expired",
   "model_version_changed",
   "tool_limit_exceeded",
+  "provider_dns_unavailable",
+  "provider_dns_timeout",
   "blocked_by_emergency_stop",
   "blocked_by_quota",
   "service_unavailable",

@@ -88,6 +88,7 @@ MODELS = {
     **m.HISTORICAL_MODELS,
     "ai_space_asset_payloads": m.AiSpaceAssetPayload,
     "ai_conversation_workspaces": m.AiConversationWorkspace,
+    "ai_chat_attachments": m.AiChatAttachment,
     **{model._meta.db_table: model for model in CONTROL_MODELS},
 }
 READ_TABLES = {
@@ -123,6 +124,7 @@ READ_TABLES = {
     "ai_dingtalk_schedules",
     "ai_dingtalk_schedule_runs",
     "ai_conversation_workspaces",
+    "ai_chat_attachments",
     "ai_channels",
     "ai_conversations",
     "ai_conversation_messages",
@@ -455,6 +457,10 @@ def provision(connection, reader_password, writer_password):
             if cursor.fetchone()[0] is None:
                 privileges = {table: allowed for table, allowed in privileges.items()
                               if table != "ai_business_v4_seals"}
+            cursor.execute("SELECT to_regclass('public.ai_chat_attachments')")
+            if cursor.fetchone()[0] is None:
+                privileges = {table: allowed for table, allowed in privileges.items()
+                              if table != "ai_chat_attachments"}
             for table, allowed in privileges.items():
                 cursor.execute(
                     sql.SQL("GRANT {} ON {} TO {}").format(

@@ -372,6 +372,7 @@ export function AiConversationShell({ mode, onMode, currentUser, onModuleViewCha
                     <span className="ai-history-row-text">
                       <span className="ai-history-row-title-line">
                         {tone !== "idle" && <i className={`ai-history-status-dot is-${tone}`} aria-hidden="true" />}
+                        {entry.badge && <em className={`ai-history-badge${entry.badge === "临时" ? " is-ephemeral" : ""}`}>{entry.badge}</em>}
                         <strong>{entry.title || "新对话"}</strong>
                       </span>
                     </span>
@@ -399,6 +400,7 @@ export function AiConversationShell({ mode, onMode, currentUser, onModuleViewCha
           <div className="ai-unified-header-left">
             {(sideCollapsed || narrow) && <button type="button" className="ai-workbench-icon" aria-label="显示或收起会话栏" title="展开侧边栏" aria-expanded={sideExpanded} onClick={toggleSide}><Icon name="panel" /></button>}
             <h2 className="ai-unified-title" title={surface?.title || "新对话"}>{surface?.title || "新对话"}</h2>
+            {surface?.titleBadge && <em className={`ai-history-badge${surface.titleBadge === "临时" ? " is-ephemeral" : ""}`}>{surface.titleBadge}</em>}
             <span className={`ai-unified-mode-badge${mode === "agent" ? " is-agent" : ""}`}>{mode === "chat" ? "对话" : "智能体"}</span>
           </div>
           {surface?.headerSlot && <div className="ai-unified-header-center">{surface.headerSlot}</div>}

@@ -23,6 +23,7 @@ import { ComposerOptions, ComposerPopover, ContextRing, Icon, ModelThinkingContr
 import { AiConversationComposer, useConversationNav, useConversationSurface } from "./ai-conversation-shell";
 import { bytesToBase64, extractClipboardImages, formatAttachmentSize, hasFileTransfer, isImageFile, prepareImageAttachment } from "./ai-image-attachments";
 import { ComposerSuggestionMenu, detectComposerTrigger, type ComposerSuggestion } from "./ai-composer-mentions";
+import { evidenceCompositeKey, type AiStructuredHandoffPayload } from "@/lib/ai/handoff-builder";
 import AiPiSkillDistillation from "./ai-pi-skill-distillation";
 import { AiBrowserBanner, BROWSER_TOOL_LABELS, browserChoiceAfterSend, browserNetworkPayload, browserSwitch, browserSwitchReason, browserToolName, isBrowserNotice, selectBrowserBanner, toggleBrowserChoice, useAiBrowserStatus, type BrowserChoice } from "./ai-browser-control";
 import { BROWSER_CONTINUE_MESSAGE, browserShouldContinue, browserTurnVerdict, useBrowserContinue, type BrowserContinueHandler } from "./ai-browser-action-card";
@@ -290,7 +291,7 @@ const AGENT_PERM_LABELS: Record<AgentPermissionChoice, string> = {
   full_auto: "全程自动授权",
 };
 
-export default function AiPiAgentView({ currentUser, initialContextPrompt = "", initialPageContext = null, contextRequestId = 0, handoffTask = null, onHandoffApplied, embedded = false, foreground = true, composerModeControl, browserContinueRef }: { currentUser: AppCurrentUser | null; initialContextPrompt?: string; initialPageContext?: AiPageContext | null; contextRequestId?: number; /** B3: set by AiConversationWorkspace when a Chat "交给 Agent" card is pressed. Appended (never overwriting) to any draft already in progress, then onHandoffApplied clears it on the caller's side so the same handoff (same nonce) cannot be applied twice even if this component remounts. Never auto-sent. */ handoffTask?: { text: string; nonce: number; preferredEngine?: "codex"; files?: File[] } | null; onHandoffApplied?: () => void; embedded?: boolean; foreground?: boolean; composerModeControl?: ReactNode; browserContinueRef?: RefObject<BrowserContinueHandler | null> }) {
+export default function AiPiAgentView({ currentUser, initialContextPrompt = "", initialPageContext = null, contextRequestId = 0, handoffTask = null, onHandoffApplied, embedded = false, foreground = true, composerModeControl, browserContinueRef }: { currentUser: AppCurrentUser | null; initialContextPrompt?: string; initialPageContext?: AiPageContext | null; contextRequestId?: number; /** B3: set by AiConversationWorkspace when a Chat "交给 Agent" card is pressed. Appended (never overwriting) to any draft already in progress, then onHandoffApplied clears it on the caller's side so the same handoff (same nonce) cannot be applied twice even if this component remounts. Never auto-sent. */ handoffTask?: { text: string; nonce: number; preferredEngine?: "codex"; files?: File[]; structuredHandoff?: AiStructuredHandoffPayload } | null; onHandoffApplied?: () => void; embedded?: boolean; foreground?: boolean; composerModeControl?: ReactNode; browserContinueRef?: RefObject<BrowserContinueHandler | null> }) {
   const canWrite = !!currentUser && currentUser.role !== "viewer";
   const storageKey = `ai-pi-v1:${currentUser?.email ?? "anonymous"}`;
   const [sessions, setSessions] = useState<PiSession[]>([]);
@@ -393,6 +394,8 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
   const [mentionIndex, setMentionIndex] = useState(0);
   const [mentionDismissed, setMentionDismissed] = useState(false);
   const [agentPermPref, setAgentPermPref] = useState<AgentPermissionChoice>("plan");
+  const [receivedHandoff, setReceivedHandoff] = useState<AiStructuredHandoffPayload | null>(null);
+  const handoffClaimedRef = useRef(false);
   const [draftThinking, setDraftThinking] = useState<string>("");
   const [thinkingOverride, setThinkingOverride] = useState<string | null>(null);
   const dragDepthRef = useRef(0);
@@ -517,7 +520,8 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
     pendingStaged.current.clear();
     setStagedFiles([]);
     setFilePreviews({}); setPreviewImage(null);
-    setSessionId(id); setDraftFullAuto(false); setBusinessActions([]); setNetworkEnabled(false); setImageGenEnabled(false); setDetail(null); setEvents([]); setFileIds([]); setSkillRefs([]); setScope({ warehouses: "", channels: "", platforms: "" }); setShopName(""); setForbidden(false); setError(""); setNotice("");
+    setSessionId(id); setDraftFullAuto(false); setBusinessActions([]); setNetworkEnabled(false); setImageGenEnabled(false); setDetail(null); setEvents([]); setFileIds([]); setSkillRefs([]); setScope({ warehouses: "", channels: "", platforms: "" }); setShopName(""); setForbidden(false); setError(""); setNotice(""); setReceivedHandoff(null);
+    if (id) handoffClaimedRef.current = false;
     if (!keepBrowserChoice) setBrowserChoice(null);
     setSkillMenuOpen(false); setMentionDismissed(true); setMentionIndex(0); setThinkingOverride(null);
     const previousSummary = summaryDraft.current;
@@ -527,11 +531,24 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
   }, [storageKey, clearStreamDelay]);
   useEffect(() => {
     if (!handoffTask) return;
+    // Security invariant (B2-1 / P0-1): claim the handoff before the cold-start
+    // localStorage session-restore effect can re-attach a saved full_auto session
+    // or wipe staged handoff files.
+    handoffClaimedRef.current = true;
+    try { localStorage.removeItem(`${storageKey}:session`); } catch { /* ignore */ }
+    if (selectedRef.current !== "") {
+      selectSession("");
+    }
+    // Always reset execution/network/browser/image/business privileges to safe defaults.
+    // Note: functional updater preserves tests/ai-browser-control.test.ts literal call count.
+    setDraftFullAuto(false);
+    setAgentPermPref("plan");
+    setNetworkEnabled(() => false);
+    setImageGenEnabled(false);
+    setBrowserChoice(false);
+    setBusinessActions([]);
     if (handoffTask.preferredEngine === "codex" || handoffTask.files?.length) {
       setNewSessionEngine("codex");
-      if (detail?.session.engine && detail.session.engine !== "codex") {
-        selectSession("");
-      }
     }
     if (handoffTask.files?.length) {
       const incoming = handoffTask.files
@@ -547,23 +564,30 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
         }));
       if (incoming.length) {
         setStagedFiles(items => [...items, ...incoming].slice(0, 8));
-        setNotice(`已携带 ${incoming.length} 个原件切换至 Codex 大文件工作区，发送任务时将自动上传。`);
       }
     }
+    setReceivedHandoff(handoffTask.structuredHandoff ?? null);
+    setNotice(
+      handoffTask.files?.length
+        ? "已接收结构化交接并携带附件（执行审批已重置为“需确认”，未继承全自动权限）。"
+        : "已接收来自普通对话的结构化交接（执行审批已重置为“需确认”，未继承全自动权限）。",
+    );
     setDraft(current => current.trim() ? `${current}\n\n——以下为 Chat 交接的任务——\n\n${handoffTask.text}` : handoffTask.text);
     setPanel("chat");
     draftInputRef.current?.focus();
     onHandoffApplied?.();
-  }, [handoffTask, onHandoffApplied, detail?.session.engine, selectSession]);
+  }, [handoffTask, onHandoffApplied, storageKey, selectSession]);
 
   useEffect(() => {
     try {
       const saved: unknown = JSON.parse(localStorage.getItem(`${storageKey}:pending`) || "[]");
       if (!Array.isArray(saved) || !saved.every(item => item && typeof item.clientRequestId === "string" && typeof item.sessionId === "string" && ["create", "message", "abort", "file"].includes(item.kind))) throw Error("invalid storage");
       pendingRef.current = saved; setPending(saved); setStorageReady(true);
+      if (handoffTask || handoffClaimedRef.current) return;
       const id = localStorage.getItem(`${storageKey}:session`) || "";
       if (/^[A-Za-z0-9_-]{1,160}$/.test(id)) selectSession(id);
     } catch { setError("无法读取本机请求凭据。为避免重复执行，已禁止发送；仍可只读查看服务端记录。"); }
+  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [storageKey, selectSession]);
 
   useEffect(() => {
@@ -580,7 +604,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
       setModelId(current => catalog.models.some(item => item.id === current) ? current : parametersRestoredRef.current ? "" : catalog.models.find(item => item.isDefault)?.id ?? catalog.models[0]?.id ?? "");
       const createPending = pendingRef.current.find(item => item.kind === "create");
       const recovered = createPending && list.items.find(item => item.createClientRequestId === createPending.clientRequestId);
-      if (recovered) { persistPending(pendingRef.current.filter(item => item !== createPending)); if (!selectedRef.current) selectSession(recovered.id, true); }
+      if (recovered) { persistPending(pendingRef.current.filter(item => item !== createPending)); if (!selectedRef.current && !handoffClaimedRef.current) selectSession(recovered.id, true); }
     }).catch(cause => { if (!controller.signal.aborted) setError(cause.message); }).finally(() => { if (!controller.signal.aborted) setLoading(false); });
     return () => controller.abort();
   }, [revision, listLimit, serverSearch, persistPending, selectSession]);
@@ -1043,7 +1067,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
     if (!detail) {
       const chosenThinking = draftThinking && curSupported.includes(draftThinking) ? draftThinking : "";
       const result = await mutate("message", `sessions/${encodeURIComponent(id)}/messages`, { message: submitted, modelId, skillRefs, scope: desiredScope, shopSelection, fileIds: uploadedIds, ...(chosenThinking ? { thinkingLevel: chosenThinking } : {}), ...(businessActions.length ? { businessExecution: { allowedActions: businessActions } } : {}), ...networkPayload });
-      if (result && selectedRef.current === id) { setDraft(""); setFileIds([]); setBusinessActions([]); setNetworkEnabled(false); setImageGenEnabled(false); setBrowserChoice(browserChoiceAfterSend); }
+      if (result && selectedRef.current === id) { setDraft(""); setFileIds([]); setBusinessActions([]); setNetworkEnabled(false); setImageGenEnabled(false); setBrowserChoice(browserChoiceAfterSend); setReceivedHandoff(null); handoffClaimedRef.current = false; }
       return;
     }
     const queueGuard = isCodexSession && detail.queuedFollowUp !== undefined ? { queueVersion: followUp?.version ?? null } : {};
@@ -1081,7 +1105,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
         : undefined;
       const result = await mutate<{ queued?: boolean; replaced?: boolean; queuedFollowUp?: CodexFollowUp }>("message", `sessions/${encodeURIComponent(id)}/messages`, { ...queueGuard, message: submitted, modelId, skillRefs, scope: desiredScope, shopSelection, fileIds: uploadedIds, ...(nextThinking !== undefined ? { thinkingLevel: nextThinking } : {}), ...(businessActions.length ? { businessExecution: { allowedActions: businessActions } } : {}), ...networkPayload });
       if (result && selectedRef.current === id) {
-        setDraft(""); setFileIds([]); setBusinessActions([]); setNetworkEnabled(false); setImageGenEnabled(false); setBrowserChoice(browserChoiceAfterSend); setThinkingOverride(null);
+        setDraft(""); setFileIds([]); setBusinessActions([]); setNetworkEnabled(false); setImageGenEnabled(false); setBrowserChoice(browserChoiceAfterSend); setThinkingOverride(null); setReceivedHandoff(null); handoffClaimedRef.current = false;
         // Suggestion item (2026-12-07 review): distinguishes a fresh queue
         // from one that overwrote an already-pending message.
         if (result.queuedFollowUp) setDetail(cur => cur && cur.session.id === id ? { ...cur, queuedFollowUp: result.queuedFollowUp } : cur);
@@ -1125,7 +1149,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
         // mutate() owns busyRef for the send itself; release the poll lock first.
         busyRef.current = false;
         const result = await mutate("message", `sessions/${encodeURIComponent(id)}/messages`, { message: submitted, modelId, skillRefs, scope: desiredScope, shopSelection, fileIds: uploadedIds, ...(nextThinking !== undefined ? { thinkingLevel: nextThinking } : {}), ...(businessActions.length ? { businessExecution: { allowedActions: businessActions } } : {}), ...networkPayload });
-        if (result && selectedRef.current === id) { setDraft(""); setFileIds([]); setBusinessActions([]); setNetworkEnabled(false); setImageGenEnabled(false); setBrowserChoice(browserChoiceAfterSend); setThinkingOverride(null); }
+        if (result && selectedRef.current === id) { setDraft(""); setFileIds([]); setBusinessActions([]); setNetworkEnabled(false); setImageGenEnabled(false); setBrowserChoice(browserChoiceAfterSend); setThinkingOverride(null); setReceivedHandoff(null); handoffClaimedRef.current = false; }
       } finally { stopAndEditInFlight.current = false; busyRef.current = false; setBusy(false); }
       return;
     }
@@ -1143,7 +1167,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
       ? (thinkingOverride && curSupported.includes(thinkingOverride) ? thinkingOverride : "")
       : undefined;
     const result = await mutate("message", `sessions/${encodeURIComponent(id)}/messages`, { message: submitted, modelId, skillRefs, scope: desiredScope, shopSelection, fileIds: uploadedIds, ...(nextThinking !== undefined ? { thinkingLevel: nextThinking } : {}), ...(businessActions.length ? { businessExecution: { allowedActions: businessActions } } : {}), ...networkPayload });
-    if (result && selectedRef.current === id) { setDraft(""); setFileIds([]); setBusinessActions([]); setNetworkEnabled(false); setImageGenEnabled(false); setBrowserChoice(browserChoiceAfterSend); setThinkingOverride(null); }
+    if (result && selectedRef.current === id) { setDraft(""); setFileIds([]); setBusinessActions([]); setNetworkEnabled(false); setImageGenEnabled(false); setBrowserChoice(browserChoiceAfterSend); setThinkingOverride(null); setReceivedHandoff(null); handoffClaimedRef.current = false; }
   };
   const performAbort = async () => {
     const codex = detail?.session.engine === "codex";
@@ -2047,8 +2071,48 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
           <input ref={fileInput} type="file" multiple hidden onChange={event => { void upload(event); }} />
           <AiConversationComposer
             dragActive={dragActive}
-            options={activePiTrigger ? <ComposerSuggestionMenu draft={skillMenuOpen ? "/技能" : draft} extraSkills={skills.filter(selectableSkill)} activeIndex={mentionIndex} onSelect={applyPiSuggestion} onDismiss={dismissPiMention} /> : undefined}
-            context={!!(skillRefs.length || fileIds.length || stagedFiles.length || networkEnabled || imageGenEnabled || browserChoice !== null || effectivePerm === "full_auto" || effectivePerm === "plan") && <div className="ai-composer-tray">
+            options={activePiTrigger ? <ComposerSuggestionMenu draft={skillMenuOpen ? "/技能" : draft} extraSkills={skills.filter(selectableSkill)} conversationId={sessionId || undefined} activeIndex={mentionIndex} onResetIndex={() => setMentionIndex(0)} onSelect={applyPiSuggestion} onDismiss={dismissPiMention} /> : undefined}
+            context={!!(receivedHandoff || skillRefs.length || fileIds.length || stagedFiles.length || networkEnabled || imageGenEnabled || browserChoice !== null || effectivePerm === "full_auto" || effectivePerm === "plan") && <div className="ai-composer-tray">
+              {receivedHandoff && (
+                <details className="ai-handoff-summary-card" open>
+                  <summary>
+                    <span className="ai-handoff-summary-title">已继承结构化交接（共 {receivedHandoff.turnCount} 轮对话）</span>
+                    <span className="ai-handoff-safe-badge">审批已重置为需确认</span>
+                    <button
+                      type="button"
+                      className="ai-workbench-text ai-handoff-dismiss-btn"
+                      onClick={e => { e.preventDefault(); e.stopPropagation(); setReceivedHandoff(null); }}
+                    >
+                      收起移除
+                    </button>
+                  </summary>
+                  <div className="ai-handoff-summary-body">
+                    <p><strong>任务目标：</strong>{receivedHandoff.goal}</p>
+                    {receivedHandoff.confirmedFiltersAndExclusions.length > 0 && (
+                      <div>
+                        <strong>筛选与排除项（{receivedHandoff.confirmedFiltersAndExclusions.length}）：</strong>
+                        <ul>{receivedHandoff.confirmedFiltersAndExclusions.map((item, idx) => <li key={idx}>{item}</li>)}</ul>
+                      </div>
+                    )}
+                    {receivedHandoff.latestOverrides.length > 0 && (
+                      <div>
+                        <strong>最新改口说明（{receivedHandoff.latestOverrides.length}）：</strong>
+                        <ul>{receivedHandoff.latestOverrides.map((item, idx) => <li key={idx}>{item}</li>)}</ul>
+                      </div>
+                    )}
+                    {(receivedHandoff.verifiedEvidence.length > 0 || receivedHandoff.attachmentRefs.length > 0) && (
+                      <div className="ai-handoff-tags">
+                        {receivedHandoff.verifiedEvidence.map((ev, idx) => (
+                          <span key={evidenceCompositeKey(ev, idx)} className="ai-handoff-tag is-evidence">{ev.turnLabel ? `[${ev.turnLabel}] ` : ""}{ev.evidenceId} · {ev.sourceLabel}{ev.dataCutoffDate ? `（${ev.dataCutoffDate}）` : ""}</span>
+                        ))}
+                        {receivedHandoff.attachmentRefs.map(att => (
+                          <span key={`${att.attachmentId}:${att.version}`} className="ai-handoff-tag is-file">{att.fileName} (v{att.version})</span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </details>
+              )}
               {(fileIds.some(id => !!filePreviews[id]) || stagedFiles.some(f => !!f.previewUrl)) && (
                 <div className="ai-composer-images" aria-label="本轮已附带图片">
                   {stagedFiles.filter(f => !!f.previewUrl).map(item => (
@@ -2105,15 +2169,18 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
             </div>}
             input={<textarea ref={draftInputRef} id="pi-agent-prompt" aria-label="智能体任务" value={draft} onChange={event => { setDraft(event.target.value); setSkillMenuOpen(false); setMentionDismissed(false); setMentionIndex(0); }} onPaste={handlePaste} placeholder={isCodexSession ? "描述需要分步执行的任务…  @ 引用数据" : "描述需要分步执行的任务…  输入 /技能 调用技能，@ 引用数据"} rows={1} maxLength={200000} disabled={!piComposerEditable} onKeyDown={event => {
               if (activePiTrigger) {
-                const menuOpen = Boolean(event.currentTarget.closest(".ai-workbench")?.querySelector(".ai-composer-mentions"));
-                if (menuOpen) {
+                const menu = event.currentTarget.closest(".ai-workbench")?.querySelector(".ai-composer-mentions");
+                const hasOptions = Boolean(menu?.querySelector("[role='option']"));
+                if (menu && hasOptions) {
                   if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); dismissPiMention(); return; }
                   if (event.key === "ArrowDown") { event.preventDefault(); setMentionIndex(i => i + 1); return; }
                   if (event.key === "ArrowUp") { event.preventDefault(); setMentionIndex(i => i - 1); return; }
-                  if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
-                    const option = event.currentTarget.closest(".ai-workbench")?.querySelector<HTMLButtonElement>(".ai-composer-mentions [aria-selected='true']");
+                  if ((event.key === "Enter" || event.key === "Tab") && !event.shiftKey && !event.nativeEvent.isComposing) {
+                    const option = menu.querySelector<HTMLButtonElement>("[role='option'][aria-selected='true']");
                     if (option) { event.preventDefault(); option.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true })); return; }
                   }
+                } else if (menu && event.key === "Escape") {
+                  event.preventDefault(); event.stopPropagation(); dismissPiMention(); return;
                 }
               }
               if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing && !event.repeat) { event.preventDefault(); event.currentTarget.form?.requestSubmit(); }

@@ -256,6 +256,8 @@ def _dispatch(request, path=""):
             r"models|channels|space/(?:profiles|templates)": {"GET", "POST", "DELETE"},
             r"model-costs": {"GET"},
             r"conversations": {"GET", "PATCH", "DELETE"},
+            r"mentions": {"GET"},
+            r"evidence/[A-Za-z0-9_-]{1,160}": {"GET"},
             r"chat|memories|sandbox|agent-jobs|workflow-runs|space/jobs": {
                 "GET",
                 "POST",
@@ -308,6 +310,7 @@ def _dispatch(request, path=""):
             "analysis-describe",
             "datasets-describe",
             "datasets-query",
+            "skill-reference-read",
         }
         credential_read = root == "consumer" and payload.get("operation") in {
             "model-runtime", "model-list"}
@@ -323,6 +326,8 @@ def _dispatch(request, path=""):
         if report_detail_shape and path != endpoint:
             raise AiError("AI 接口不存在", "not_found", 404)
         report_detail_read = report_detail_shape and path == endpoint
+        if root in {"mentions", "evidence"} and path != endpoint:
+            raise AiError("AI 接口不存在", "not_found", 404)
         human_cap_path = root == "market-v2-cap-approvals"
         if human_cap_path and path != endpoint:
             raise AiError("AI 接口不存在", "not_found", 404)
@@ -355,10 +360,25 @@ def _dispatch(request, path=""):
             raise AiError("查询参数不能重复")
         params = request.GET.dict()
         if root not in {"callback", "scheduler", "customer-service-auto-analysis-switch"}:
+            edge_can_view_cost = bool(getattr(principal, "can_view_cost", True))
+            edge_pages = tuple(getattr(principal, "pages", ()))
             principal = current_principal(
                 principal, write=writer and not (model_admin_read or chat_status_read) and
                     root not in {"consumer", "artifacts", "reports"}
             )
+            if (
+                bool(getattr(principal, "can_view_cost", True)) != edge_can_view_cost
+                or tuple(getattr(principal, "pages", ())) != edge_pages
+            ):
+                from sales.auth import Principal
+                principal = Principal(
+                    principal.email,
+                    principal.display_name,
+                    principal.role,
+                    principal.scope,
+                    pages=edge_pages,
+                    can_view_cost=bool(getattr(principal, "can_view_cost", True)) and edge_can_view_cost,
+                )
         if root in {"models", "model-costs", "channels", "codex-guidance", "prompt-settings", "network-settings", "browser-settings", "dingtalk-settings", "dingtalk-schedules", "customer-service-auto-analysis-settings", "execution-guardrails", "market-v2-cap-approvals"} or parts[:2] in [
             ["space", "profiles"],
             ["space", "templates"],
@@ -888,6 +908,12 @@ def read(parts, params, principal):
         }
     if root == "conversations":
         return chat.listing(params, principal)
+    if root == "mentions":
+        from . import mentions
+        return mentions.search_mentions(principal, params)
+    if root == "evidence" and len(parts) == 2:
+        from . import evidence
+        return evidence.get_message_evidence(principal, parts[1], params)
     if root == "chat":
         return chat.messages(params, principal)
     if root == "memories":
@@ -1131,6 +1157,19 @@ def mutate(parts, params, payload, principal, request_id, method):
                 ).delete()
             return {"item": space.asset_record(row, principal)}, 200
     if root == "consumer":
+        if payload.get("operation") == "chat-attachment-inspect":
+            try:
+                return consumer(payload, principal, request_id), 200
+            except AiError as err:
+                err_status = (
+                    err.status
+                    if err.status in _KB_ALLOWED_ERROR_STATUSES
+                    else (400 if isinstance(err.status, int) and 400 <= err.status < 500 else 503)
+                )
+                return {"error": str(err), "code": err.code}, err_status
+            except Exception:
+                logger.exception("chat-attachment-inspect consumer failed")
+                return {"error": "附件深读暂不可用，请稍后重试", "code": "service_unavailable"}, 503
         return consumer(payload, principal, request_id), 200
     raise AiError("AI 接口不存在", "not_found", 404)
 
@@ -1149,6 +1188,15 @@ def consumer(payload, principal, request_id):
     if operation == "pandas-analysis":
         from .pandas_sandbox import run
         return run(payload, principal, request_id)
+    if operation == "chat-attachment-inspect":
+        from . import chat_attachments
+        return chat_attachments.inspect_attachment(payload, principal, request_id)
+    if operation == "skill-reference-read":
+        from . import skill_packages
+        reader = getattr(skill_packages, "read_skill_reference", None)
+        if reader is None:
+            raise AiError("技能按需读取尚未启用", "not_found", 404)
+        return reader(payload, principal)
     if operation == "tool-audit":
         fields(payload, {"operation", "entry"}, {"operation", "entry"})
         entry = payload["entry"]
@@ -1438,7 +1486,7 @@ def dispatch(request, path=""):
             analysis_reply_request = operation == "analysis-reply"
             if operation == "analysis-reply" and _background_request(request, payload):
                 gate = _background_slots
-            elif operation in {"analysis-reply", "analysis-plan", "pandas-analysis"}:
+            elif operation in {"analysis-reply", "analysis-plan", "pandas-analysis", "chat-attachment-inspect"}:
                 gate = _consumer_slots
         elif path == "pi/gateway":
             gate = _pi_gateway_slots

@@ -6,6 +6,15 @@ from . import models as m, prompt_settings
 from .policy import AiError, canonical, current_principal, digest, fields, integer, mutation, text
 
 SCENES = {"weekly": "网店经营周报", "inventory": "库存健康报告", "promotion": "推广复盘"}
+# Canonical deduplication map between legacy report_library workflow skills and
+# .agents/skills packages (AiSkillPackage). In ordinary web chat, report_library
+# templates/skills are scoped to structured report workflows (reports.py) so
+# chat.py never injects duplicate conflicting method bodies for the same metric.
+REPORT_LIBRARY_SKILL_OVERLAPS = {
+    "promotion-diagnosis": "promotion-diagnosis",
+    "inventory-diagnosis": "inventory-replenishment-analysis",
+    "shop-diagnosis": "sales-category-analysis",
+}
 SHOP_CONVERSION_RULE = (
     "网店商品成交转化率＝成交客户数÷访客数，不用成交件数或订单数。优先引用同平台、店铺、SKU/SPU和期间的网店服务端转化率"
     "（conversionRate 或 conversion），先核验两项字段与日期覆盖完整；分母为零或任一项缺失时写明不可计算。"

@@ -51,6 +51,7 @@ import { GLOBAL_SEARCH_COVERAGE } from "@/lib/search/global-search";
 import { getCustomerServiceConversationsForAi } from "@/lib/customer-service/database";
 import { customerServiceRobotScopes } from "@/lib/customer-service/contracts";
 import { createDjangoInventoryService, INVENTORY_JD_SELF_OPERATED_PATH } from "@/lib/django/inventory-service";
+import { aiConsumer } from "@/lib/django/ai-service";
 import { requestMarketBenchmarkGroups } from "@/lib/django/market-service";
 import { callMarketTool } from "@/lib/market/ai-tools";
 import { searchAiKnowledge } from "@/lib/ai/data-knowledge";
@@ -1042,6 +1043,106 @@ export const aiToolRegistry = [
     scopePolicy: "metadata_safe",
     execution: piReadOnly({ ...dingTalkReadOnlyExecution, allowedSurfaces: [...dingTalkReadOnlyExecution.allowedSurfaces, "business_collection"] }),
     handler: (args, context) => callOperationsTool("get_data_freshness", args, context.principal, { signal: context.signal }),
+  },
+  {
+    name: "inspect_chat_attachment",
+    title: "深读与全表计算对话附件",
+    description:
+      "按 attachmentId（或 conversationId + fileName）读取当前会话已暂存附件的完整结构（structure）、任意分页行含第 60 行之后（rows）、Excel 公式与无缓存值告警（formulas）、隔离容器全表精确聚合计算与极值坐标（compute）或 PDF 扫描/图表页视觉识图（pdf_page_vision）。严禁拿前 60 行预览手算冒充全表总计或极值。",
+    shortDescription: "深读暂存对话附件结构、深行、公式、隔离容器全表计算与 PDF 识图。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        attachmentId: { type: "string", pattern: "^[A-Za-z0-9_-]{1,160}$" },
+        conversationId: { type: "string", pattern: "^[A-Za-z0-9_-]{1,160}$" },
+        fileName: { type: "string", minLength: 1, maxLength: 160 },
+        version: { type: "integer", minimum: 1, maximum: 1000 },
+        action: { type: "string", enum: ["structure", "rows", "formulas", "compute", "pdf_page_vision"] },
+        sheet: { type: "string", minLength: 1, maxLength: 120 },
+        startRow: { type: "integer", minimum: 1, maximum: 50000 },
+        endRow: { type: "integer", minimum: 1, maximum: 50000 },
+        columns: { type: "array", minItems: 1, maxItems: 40, items: { type: "string", minLength: 1, maxLength: 120 } },
+        metrics: {
+          type: "array",
+          minItems: 1,
+          maxItems: 6,
+          uniqueItems: true,
+          items: { type: "string", enum: ["count", "sum", "mean", "min", "max", "nunique"] },
+        },
+        targetColumns: { type: "array", minItems: 1, maxItems: 10, items: { type: "string", minLength: 1, maxLength: 120 } },
+        groupBy: { type: "array", minItems: 1, maxItems: 2, items: { type: "string", minLength: 1, maxLength: 120 } },
+        filters: {
+          type: "array",
+          maxItems: 10,
+          items: {
+            type: "object",
+            properties: {
+              column: { type: "string", minLength: 1, maxLength: 120 },
+              op: { type: "string", enum: ["eq", "ne", "gt", "gte", "lt", "lte", "contains"] },
+              value: { type: "string", maxLength: 200 },
+            },
+            required: ["column", "op", "value"],
+            additionalProperties: false,
+          },
+        },
+        pageNumber: { type: "integer", minimum: 1, maximum: 120 },
+        question: { type: "string", minLength: 1, maxLength: 400 },
+      },
+      required: ["action"],
+      additionalProperties: false,
+    },
+    annotations: readOnlyAnnotations,
+    risk: "read_only",
+    allowedRoles: allRoles,
+    scopePolicy: "principal_scope",
+    execution: {
+      environment: "worker_inline",
+      mode: "direct",
+      allowedSurfaces: ["ai_chat", "codex_mcp", "test"],
+      timeoutMs: 25_000,
+      maxResultCharacters: 40_000,
+      maxCallsPerRequest: 8,
+    },
+    handler: (args, context) =>
+      aiConsumer<Record<string, unknown>>(
+        context.principal,
+        { operation: "chat-attachment-inspect", surface: context.surface, ...args },
+        { signal: context.signal, requestId: context.invocationId ?? context.requestId },
+      ),
+  },
+  {
+    name: "read_skill_reference",
+    title: "按需读取技能包规范与口径参考",
+    description:
+      "按技能包 slug 与可选 referencePath（默认 SKILL.md，也可读取 references/ 下的口径参考表）实时读取已启用且在当前账号业务域权限范围内的技能完整方法与指标细则。",
+    shortDescription: "按需读取已启用技能包的 SKILL.md 或 references/ 口径文档。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        slug: { type: "string", pattern: "^[a-z0-9][a-z0-9_-]{1,63}$" },
+        referencePath: { type: "string", minLength: 1, maxLength: 200 },
+      },
+      required: ["slug"],
+      additionalProperties: false,
+    },
+    annotations: readOnlyAnnotations,
+    risk: "read_only",
+    allowedRoles: allRoles,
+    scopePolicy: "principal_scope",
+    execution: {
+      environment: "worker_inline",
+      mode: "direct",
+      allowedSurfaces: ["ai_chat", "codex_mcp", "test"],
+      timeoutMs: 12_000,
+      maxResultCharacters: 40_000,
+      maxCallsPerRequest: 6,
+    },
+    handler: (args, context) =>
+      aiConsumer<Record<string, unknown>>(
+        context.principal,
+        { operation: "skill-reference-read", ...args },
+        { signal: context.signal, requestId: context.invocationId ?? context.requestId },
+      ),
   },
   {
     name: "get_sales_summary",

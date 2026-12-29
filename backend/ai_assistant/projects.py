@@ -129,12 +129,35 @@ def project_record(project: AiProject, *, include_detail: bool = False) -> dict[
     return out
 
 
+def project_scope_summary(project_id: str | None, principal) -> dict[str, Any] | None:
+    """Return bounded transparency summary of what a bound project injects into chat context."""
+    if not project_id or principal is None:
+        return None
+    project = AiProject.objects.filter(id=project_id, status="active").first()
+    if not project or project.owner_email.lower() != principal.email.lower():
+        return None
+    instructions = (project.instructions or "").replace("\x00", "").strip()
+    files_qs = project.files.order_by("-created_at")
+    file_count = files_qs.count()
+    file_names = [f.file_name.replace("\x00", "")[:60] for f in files_qs[:8]]
+    note_count = project.notes.count()
+    return {
+        "projectId": project.id,
+        "projectName": project.name.replace("\x00", "")[:120],
+        "hasInstructions": bool(instructions),
+        "instructionsChars": len(instructions),
+        "fileCount": file_count,
+        "fileNames": file_names,
+        "noteCount": note_count,
+    }
+
+
 def build_project_context(project_id: str, principal) -> str:
     """Build bounded <project_context> prompt block for a Chat conversation bound to a project."""
     if not project_id:
         return ""
     project = AiProject.objects.filter(id=project_id, status="active").first()
-    if not project or project.owner_email != principal.email.lower():
+    if not project or project.owner_email.lower() != principal.email.lower():
         return ""
     parts = [f"项目名称：{project.name}"]
     if project.description:
@@ -264,9 +287,17 @@ def handle_post(payload: dict[str, Any], principal) -> dict[str, Any]:
         thread_kind = choice(payload["threadKind"], ["chat", "agent"], "threadKind")
         thread_id = identifier(payload["threadId"], "threadId")
         if thread_kind == "chat":
-            conv = AiConversations.objects.filter(id=thread_id, created_by=principal.email.lower()).first()
+            from .models import AiConversationScopes
+            from .policy import scope_covers
+            conv = AiConversations.objects.filter(id=thread_id, created_by__iexact=principal.email).first()
             if not conv:
                 raise AiError("关联的聊天对话不存在或无权访问", "not_found", 404)
+            conv_scope = AiConversationScopes.objects.filter(conversation_id=conv.id).first()
+            stored_scope = conv_scope.scope_json if conv_scope is not None else "null"
+            if not scope_covers(principal.scope, stored_scope):
+                raise AiError("当前账号数据范围无权关联该对话", "access_denied", 403)
+            if getattr(conv, "ephemeral_expires_at", None) is not None:
+                raise AiError("临时对话不支持关联至专题项目", "conflict", 409)
             conv.project_id = project.id
             conv.save(update_fields=["project_id"])
         else:

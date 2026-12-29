@@ -574,6 +574,365 @@ _SKILL_PROMPT_STOPWORDS = frozenset({
     "需要", "可以", "多少", "哪些", "为什么", "报告", "总结", "汇总", "明细",
 })
 
+# Canonical deduplication map with report_library.py (structured report workflows).
+REPORT_LIBRARY_SKILL_OVERLAPS: dict[str, str] = {
+    "promotion-diagnosis": "promotion-diagnosis",
+    "inventory-diagnosis": "inventory-replenishment-analysis",
+    "shop-diagnosis": "sales-category-analysis",
+}
+_OVERLAP_WORKFLOW_BY_PKG_SLUG: dict[str, str] = {
+    pkg_slug: lib_id for lib_id, pkg_slug in REPORT_LIBRARY_SKILL_OVERLAPS.items()
+}
+
+# Business domain ownership for skill packages; "general" skills are available to all domains,
+# while "admin_ops" is strictly restricted to unrestricted admin principals.
+SKILL_DOMAIN_MAP: dict[str, str] = {
+    "sales-category-analysis": "sales",
+    "weekly-report-table-fill": "sales",
+    "inventory-replenishment-analysis": "inventory",
+    "jd-selfop-restock": "inventory",
+    "promotion-diagnosis": "netshop",
+    "jd-sku-search-adviser": "netshop",
+    "sku-compare-report": "netshop",
+    "spu-color-naming": "netshop",
+    "jd-negative-review-collection": "netshop",
+    "jd-batch-publish": "admin_ops",
+    "jd-shop-sku-export": "admin_ops",
+    "jdsz-product-detail-sku-daily": "admin_ops",
+    "jdsz-product-detail-spu-daily-import": "admin_ops",
+    "jd-multi-store-pipeline-review": "admin_ops",
+    "jd-multi-store-switch": "admin_ops",
+    "tmall-n8n-daily-operations": "admin_ops",
+    "market-industry-competitor-analysis": "market",
+    "douyin-competitor-analysis": "market",
+    "finance-expense-analysis": "finance",
+    "cs-inquiry-conversion": "customer_service",
+    "deep-research": "general",
+    "deliverable-spec": "general",
+    "planning-report": "general",
+    "docx": "general",
+    "pdf": "general",
+    "pptx": "general",
+    "xlsx": "general",
+}
+
+_ALL_BUSINESS_DOMAINS = frozenset({
+    "sales", "inventory", "netshop", "market", "finance", "customer_service", "general",
+})
+_ADMIN_OPS_DOMAIN = "admin_ops"
+
+_PAGE_TO_DOMAINS: dict[str, set[str]] = {
+    "store-panorama": {"sales", "netshop", "inventory"},
+    "sales-category": {"sales"},
+    "product-performance": {"netshop"},
+    "promotion": {"netshop"},
+    "cs-manager": {"customer_service"},
+    "inventory": {"inventory"},
+    "market": {"market"},
+    "finance": {"finance"},
+}
+
+MAX_READ_SKILL_REFERENCE_CHARS = 16_000
+STATIC_CATALOG_DEFAULT_MAX_CHARS = 2_600
+
+
+def infer_skill_domain(pkg: AiSkillPackage) -> str:
+    """Resolve deterministic business domain for an AiSkillPackage."""
+    slug_low = (pkg.slug or "").lower()
+    # Hardcoded admin_ops classification cannot be downgraded by untrusted frontmatter.
+    if SKILL_DOMAIN_MAP.get(slug_low) == _ADMIN_OPS_DOMAIN:
+        return _ADMIN_OPS_DOMAIN
+    try:
+        fm = json.loads(pkg.frontmatter_json or "{}")
+    except (ValueError, TypeError):
+        fm = {}
+    if isinstance(fm, dict):
+        raw_domain = fm.get("domain")
+        if isinstance(raw_domain, str) and raw_domain.strip().lower() in (
+            _ALL_BUSINESS_DOMAINS | {_ADMIN_OPS_DOMAIN}
+        ):
+            return raw_domain.strip().lower()
+    if slug_low in SKILL_DOMAIN_MAP:
+        return SKILL_DOMAIN_MAP[slug_low]
+    if any(k in slug_low for k in ("finance", "expense", "profit")):
+        return "finance"
+    if any(k in slug_low for k in ("inventory", "restock", "stock", "warehouse")):
+        return "inventory"
+    if any(k in slug_low for k in ("market", "competitor", "douyin")):
+        return "market"
+    if any(k in slug_low for k in ("cs-", "customer-service", "inquiry")):
+        return "customer_service"
+    if any(k in slug_low for k in ("promotion", "sku", "spu", "jd-", "jdsz", "tmall", "netshop")):
+        return "netshop"
+    if any(k in slug_low for k in ("sales", "category")):
+        return "sales"
+    return "general"
+
+
+def allowed_skill_domains_for_principal(principal) -> set[str] | None:
+    """Return allowed skill domains for principal, or None only for unrestricted admins."""
+    if principal is None:
+        return {"general"}
+    role = getattr(principal, "role", "viewer")
+    scope = getattr(principal, "scope", None)
+    if role == "admin" and scope is None:
+        return None
+    if scope is None:
+        if role in {"operator", "analyst"}:
+            # Unrestricted analyst/operator can read business domains, never admin_ops.
+            return set(_ALL_BUSINESS_DOMAINS)
+        # Low-privilege viewer gets only general + explicitly granted pages (never finance/admin_ops by default).
+        allowed: set[str] = {"general"}
+        pages = getattr(principal, "pages", None) or ()
+        for p in pages:
+            allowed |= _PAGE_TO_DOMAINS.get(str(p), set())
+        return allowed
+    allowed = {"general"}
+    pages = getattr(principal, "pages", None) or ()
+    for p in pages:
+        allowed |= _PAGE_TO_DOMAINS.get(str(p), set())
+    if isinstance(scope, dict):
+        if scope.get("warehouses"):
+            allowed.add("inventory")
+        if scope.get("channels") or scope.get("platforms"):
+            allowed |= {"sales", "netshop"}
+    allowed.discard(_ADMIN_OPS_DOMAIN)
+    return allowed
+
+
+def _is_domain_permitted(domain: str, allowed_domains: set[str] | frozenset[str] | None) -> bool:
+    if allowed_domains is None:
+        return True
+    if domain == _ADMIN_OPS_DOMAIN:
+        return _ADMIN_OPS_DOMAIN in allowed_domains
+    return domain == "general" or domain in allowed_domains
+
+
+def _strip_null(value: str) -> str:
+    return (value or "").replace("\x00", "")
+
+
+def static_skill_catalog_prompt(
+    *,
+    allowed_domains: set[str] | frozenset[str] | list[str] | tuple[str, ...] | None = None,
+    max_total_chars: int = STATIC_CATALOG_DEFAULT_MAX_CHARS,
+) -> tuple[str, dict[str, Any]]:
+    """Build a deterministic, question-independent thin skill catalog for Prefix Cache stability.
+
+    Sorted strictly by slug so consecutive turns in the same conversation produce
+    byte-identical system prompts regardless of what the user asks.
+    """
+    enabled_pkgs = list(
+        AiSkillPackage.objects.filter(enabled=True)
+        .only("id", "slug", "name", "description", "version", "frontmatter_json")
+        .order_by("slug")[:100]
+    )
+    if not enabled_pkgs:
+        return "", {"enabledCount": 0, "catalogCount": 0, "slugs": []}
+
+    allowed_set = set(allowed_domains) if allowed_domains is not None else None
+    visible_pkgs: list[tuple[AiSkillPackage, str]] = []
+    for pkg in enabled_pkgs:
+        domain = infer_skill_domain(pkg)
+        if _is_domain_permitted(domain, allowed_set):
+            visible_pkgs.append((pkg, domain))
+
+    if not visible_pkgs:
+        return "", {"enabledCount": len(enabled_pkgs), "catalogCount": 0, "slugs": []}
+
+    header = (
+        "\n已启用技能包静态索引（只读分析方法与口径统一入口，不授予任何额外工具、脚本执行或写操作权限；"
+        "普通对话统一以本目录与系统权威业务口径为准，不重复叠加结构化报告工作流模板；"
+        "需要某技能完整步骤、口径细则或 references/ 参考表时，请调用只读工具 read_skill_reference 按需读取）：\n"
+    )
+    budget = max(800, int(max_total_chars))
+
+    def _render_lines(desc_limit: int) -> str:
+        lines: list[str] = []
+        for pkg, domain in visible_pkgs:
+            clean_name = _strip_null(pkg.name).replace("\n", " ").strip()[:48]
+            raw_desc = re.sub(r"\s+", " ", _strip_null(pkg.description)).strip()
+            overlap_wf = _OVERLAP_WORKFLOW_BY_PKG_SLUG.get(pkg.slug)
+            if desc_limit <= 0:
+                line = f"- {pkg.slug} [{domain}] {clean_name}"
+            else:
+                short_desc = raw_desc[:desc_limit] + ("…" if len(raw_desc) > desc_limit else "")
+                suffix = f"（统一口径入口，报告流对应 {overlap_wf}）" if (overlap_wf and desc_limit >= 28) else ""
+                line = f"- {pkg.slug} [{domain}] {clean_name}：{short_desc}{suffix}"
+            lines.append(line)
+        return "\n".join(lines).replace("<", "\\u003c")
+
+    body = ""
+    for limit in (44, 28, 16, 0):
+        candidate = _render_lines(limit)
+        if len(candidate) <= budget:
+            body = candidate
+            break
+    if not body:
+        body = _render_lines(0)[:budget]
+
+    prompt_block = f"{header}<enabled_skill_packages>\n{body}\n</enabled_skill_packages>"
+    meta = {
+        "enabledCount": len(enabled_pkgs),
+        "catalogCount": len(visible_pkgs),
+        "slugs": [pkg.slug for pkg, _ in visible_pkgs],
+    }
+    return prompt_block, meta
+
+
+def match_enabled_skill_packages(
+    question: str,
+    context: dict[str, Any] | None = None,
+    *,
+    allowed_domains: set[str] | frozenset[str] | list[str] | tuple[str, ...] | None = None,
+    max_packages: int = 2,
+) -> dict[str, Any]:
+    """Compute per-turn matched skill metadata for execution audit without mutating system prompt."""
+    enabled_pkgs = list(
+        AiSkillPackage.objects.filter(enabled=True)
+        .only("id", "slug", "name", "description", "version", "frontmatter_json")
+        .order_by("slug")[:100]
+    )
+    if not enabled_pkgs:
+        return {}
+
+    allowed_set = set(allowed_domains) if allowed_domains is not None else None
+    visible_pkgs = [p for p in enabled_pkgs if _is_domain_permitted(infer_skill_domain(p), allowed_set)]
+
+    ctx_parts = []
+    if isinstance(context, dict):
+        for key in ("module", "view"):
+            val = context.get(key)
+            if isinstance(val, str) and val.strip():
+                ctx_parts.append(val.strip())
+    query_text = f"{question or ''} {' '.join(ctx_parts)}".strip()
+    query_lower = query_text.lower()
+    ascii_tokens = {
+        tok
+        for tok in re.findall(r"[a-z0-9]{2,}", query_lower)
+        if tok not in {"the", "and", "for", "with", "from"}
+    }
+    cjk_runs = re.findall(r"[\u4e00-\u9fff]{2,}", query_text)
+
+    scored: list[tuple[int, AiSkillPackage]] = []
+    for pkg in visible_pkgs:
+        sc = _score_skill_package_for_query(pkg, query_lower, ascii_tokens, cjk_runs)
+        if sc >= 4:
+            scored.append((sc, pkg))
+    scored.sort(key=lambda item: (-item[0], item[1].slug))
+    matched_pkgs = [pkg for _, pkg in scored[: max(0, int(max_packages))]]
+    return {
+        "enabledCount": len(enabled_pkgs),
+        "matched": [{"slug": p.slug, "name": p.name} for p in matched_pkgs],
+    }
+
+
+def _validate_reference_path(raw_path: Any) -> str:
+    if raw_path is None or raw_path == "":
+        return "SKILL.md"
+    if not isinstance(raw_path, str):
+        raise AiError("referencePath 必须是字符串", "invalid_request", 400)
+    # Fail closed BEFORE any normalization: reject NUL, control chars, backslashes, double slashes.
+    if (
+        "\x00" in raw_path
+        or "\\" in raw_path
+        or "//" in raw_path
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_path)
+    ):
+        raise AiError("技能参考路径包含非法字符", "invalid_request", 400)
+    cleaned = raw_path.strip()
+    if not cleaned or len(cleaned) > 200 or cleaned.startswith("/") or cleaned.endswith("/"):
+        raise AiError("技能参考路径格式无效", "invalid_request", 400)
+    parts = cleaned.split("/")
+    if not parts or any(
+        not p
+        or p in {".", ".."}
+        or p.lower() in FORBIDDEN_PATH_PARTS
+        or p.startswith(".")
+        for p in parts
+    ):
+        raise AiError("技能参考路径包含非法目录段", "invalid_request", 400)
+    return "/".join(parts)
+
+
+def _is_allowed_reference_file(f: AiSkillPackageFile) -> bool:
+    """Only SKILL.md and references/* reference docs may be read via read_skill_reference."""
+    if not (f.content_text or not f.content_bytes_b64):
+        return False
+    if f.relative_path == "SKILL.md":
+        return True
+    return f.relative_path.startswith("references/") and f.file_role in {"instructions", "reference"}
+
+
+def read_skill_reference(payload: dict[str, Any], principal) -> dict[str, Any]:
+    """On-demand read of an enabled skill package's SKILL.md or references/* file with domain auth."""
+    edge_pages = tuple(getattr(principal, "pages", ()) or ())
+    principal = current_principal(principal)
+    if edge_pages and not getattr(principal, "pages", ()):
+        from sales.auth import Principal as SalesPrincipal
+        principal = SalesPrincipal(
+            principal.email,
+            principal.display_name,
+            principal.role,
+            principal.scope,
+            pages=edge_pages,
+            can_view_cost=bool(getattr(principal, "can_view_cost", True)),
+        )
+    fields(payload, {"operation", "slug", "referencePath"}, {"slug"})
+    raw_slug = payload.get("slug")
+    if not isinstance(raw_slug, str) or not SLUG_RE.fullmatch(raw_slug.strip().lower()):
+        raise AiError("技能标识 slug 格式无效", "invalid_request", 400)
+    slug = raw_slug.strip().lower()
+    ref_path = _validate_reference_path(payload.get("referencePath"))
+
+    pkg = (
+        AiSkillPackage.objects.prefetch_related("files")
+        .filter(slug=slug, enabled=True)
+        .first()
+    )
+    if pkg is None:
+        raise AiError(f"技能包不存在或未启用：{slug}", "not_found", 404)
+
+    domain = infer_skill_domain(pkg)
+    allowed = allowed_skill_domains_for_principal(principal)
+    if not _is_domain_permitted(domain, allowed):
+        raise AiError("当前账号无权读取该业务域的技能说明", "access_denied", 403)
+
+    all_files = sorted(pkg.files.all(), key=lambda f: f.relative_path)
+    allowed_ref_files = [f for f in all_files if _is_allowed_reference_file(f)]
+    available_refs = [f.relative_path for f in allowed_ref_files][:40]
+
+    target = next((f for f in allowed_ref_files if f.relative_path == ref_path), None)
+    if target is None:
+        exists_non_ref = any(f.relative_path == ref_path for f in all_files)
+        if exists_non_ref or ref_path != "SKILL.md" and not ref_path.startswith("references/"):
+            raise AiError(
+                f"仅允许读取 SKILL.md 与 references/ 目录下的参考文档，禁止读取：{ref_path}",
+                "access_denied",
+                403,
+            )
+        raise AiError(
+            f"技能包 {slug} 中不存在参考文件：{ref_path}",
+            "not_found",
+            404,
+        )
+
+    clean_text = _strip_null(target.content_text)
+    truncated = len(clean_text) > MAX_READ_SKILL_REFERENCE_CHARS
+    if truncated:
+        clean_text = clean_text[:MAX_READ_SKILL_REFERENCE_CHARS].rstrip() + "\n...[已按单次读取上限截断]"
+
+    return {
+        "slug": pkg.slug,
+        "name": _strip_null(pkg.name),
+        "domain": domain,
+        "version": pkg.version,
+        "referencePath": target.relative_path,
+        "truncated": truncated,
+        "content": clean_text,
+        "availableReferences": available_refs,
+    }
+
 
 def _score_skill_package_for_query(pkg: AiSkillPackage, query_lower: str, ascii_tokens: set[str], cjk_runs: list[str]) -> int:
     score = 0

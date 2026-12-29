@@ -1663,7 +1663,9 @@
           "unit": null
         }
       },
-      "excludedFields": {},
+      "excludedFields": {
+        "ephemeral_expires_at": "临时会话自动过期控制字段，不作为通用分析字段暴露"
+      },
       "keys": [
         "id"
       ],
@@ -19562,6 +19564,11 @@
       "model": "workflow.ShopFollowupIssue",
       "coveredBy": null,
       "reason": "单店异常跟进的问题与证据记录，仅经专用接口读取"
+    },
+    {
+      "model": "ai_assistant.AiChatAttachment",
+      "coveredBy": null,
+      "reason": "本人会话受控附件原始字节与作用域快照，仅经已鉴权对话附件工具访问，7天或随会话删除清理"
     }
   ]
 }

@@ -32,10 +32,27 @@ import { useProgressiveStreamText } from "@/lib/ai/stream-reveal";
 const MarkdownContent = lazy(() => import("./ai-markdown"));
 const ArtifactCanvas = lazy(() => import("./ai-artifact-canvas"));
 
-import type { AiClarification, AiExecutionInfo, AiToolStepInfo } from "@/lib/ai/model-generation";
+import type {
+  AiClarification,
+  AiDataFreshnessPreflight,
+  AiExecutionInfo,
+  AiMessageEvidenceResponse,
+  AiProjectScopeSummary,
+  AiStagedAttachmentSummary,
+  AiToolStepInfo,
+} from "@/lib/ai/model-generation";
+import {
+  buildEvidenceTsv,
+  buildStructuredHandoff,
+  evidenceCompositeKey,
+  formatStructuredHandoffCanvasMarkdown,
+  isCostSensitiveColumnName,
+  type AiHandoffTargetMode,
+  type AiStructuredHandoffPayload,
+} from "@/lib/ai/handoff-builder";
 
 type Message = { execution?: AiExecutionInfo; id: string; conversationId: string; role: "user" | "assistant"; content: string; messageKind: string; createdAt: string; contentTruncated: boolean };
-type Conversation = { id: string; title: string; updatedAt: string; archivedAt?: string | null };
+type Conversation = { id: string; title: string; updatedAt: string; archivedAt?: string | null; ephemeral?: boolean; ephemeralExpiresAt?: string | null; projectId?: string | null };
 type ChatModel = { id: string; name: string; modelType: string; isDefault: boolean; supportedThinkingLevels?: string[] };
 type ChatSkill = { id: string; name: string; description?: string };
 export type LiveAiAnswer = { prompt: string; images?: { name: string; previewUrl: string; sizeBytes: number }[]; content: string; stage: string; thinking?: boolean; tools: string[]; toolSteps?: AiToolStepInfo[]; progressNotes?: string[]; incomplete?: boolean };
@@ -71,6 +88,13 @@ export type AiWorkbenchProps = {
   onFork?: (messageId: string) => void;
   onCompressContext?: () => void;
   onSwitchToAgentLargeFile?: (fileName: string, files?: File[]) => void;
+  onStructuredHandoff?: (payload: AiStructuredHandoffPayload, extraFiles?: File[]) => void;
+  hasHandoffTarget?: boolean;
+  ephemeralMode?: boolean;
+  onToggleEphemeral?: () => void;
+  activeProjectScope?: AiProjectScopeSummary | null;
+  onClearProjectScope?: () => void;
+  stagedAttachments?: AiStagedAttachmentSummary[];
   onExpand: (id: string) => void; onMore: () => void; onOlder: () => void; onRefresh: () => void; onRemoveContext: () => void;
   renderArtifacts: (messageId: string, onOpenCanvas?: (payload: CanvasPayload) => void) => ReactNode;
 };
@@ -108,8 +132,511 @@ function Symbol({ name }: { name: "spark" | "plus" | "chat" | "arrow" | "stop" |
   return <svg width="16" height="16" viewBox="0 0 24 24" fill={name === "stop" ? "currentColor" : "none"} stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={paths[name]} /></svg>;
 }
 
-export function AiMarkdown({ content, partial = false, analysis, onOpenTableCanvas }: { content: string; partial?: boolean; analysis?: AnalysisOptions; onOpenTableCanvas?: (payload: CanvasPayload) => void }) {
-  return <Suspense fallback={<span className="ai-workbench-stage" role="status">正在排版…</span>}><MarkdownContent content={content} partial={partial} analysis={analysis} onOpenTableCanvas={onOpenTableCanvas} /></Suspense>;
+export function AiMarkdown({ content, partial = false, analysis, onOpenTableCanvas, onSelectEvidence }: { content: string; partial?: boolean; analysis?: AnalysisOptions; onOpenTableCanvas?: (payload: CanvasPayload) => void; onSelectEvidence?: (evidenceId: string) => void }) {
+  return <Suspense fallback={<span className="ai-workbench-stage" role="status">正在排版…</span>}><MarkdownContent content={content} partial={partial} analysis={analysis} onOpenTableCanvas={onOpenTableCanvas} onSelectEvidence={onSelectEvidence} /></Suspense>;
+}
+
+function DataFreshnessPreflightNote({ preflight }: { preflight?: AiDataFreshnessPreflight }) {
+  if (!preflight?.executed) return null;
+  const parts: string[] = [];
+  if (preflight.salesCutoffDate) parts.push(`销售截至 ${preflight.salesCutoffDate}`);
+  if (preflight.inventoryCutoffDate) parts.push(`库存截至 ${preflight.inventoryCutoffDate}`);
+  return (
+    <div className="ai-freshness-preflight" role="status" aria-label="分域数据水位提示">
+      <span className="ai-freshness-badge">水位预检</span>
+      <span className="ai-freshness-text">
+        {parts.length ? `${parts.join(" · ")} · ` : ""}
+        {preflight.boundaryNote || "仅代表销售与库存数据水位，不代表网店商智、市场榜单或财务同步至同日"}
+      </span>
+    </div>
+  );
+}
+
+function AiHandoffPreviewModal({
+  initialPayload,
+  extraFiles,
+  onClose,
+  onConfirm,
+}: {
+  initialPayload: AiStructuredHandoffPayload;
+  extraFiles?: File[];
+  onClose: () => void;
+  onConfirm: (payload: AiStructuredHandoffPayload, extraFiles?: File[]) => void;
+}) {
+  const [goal, setGoal] = useState(initialPayload.goal);
+  const [filters, setFilters] = useState<string[]>(initialPayload.confirmedFiltersAndExclusions);
+  const [newFilter, setNewFilter] = useState("");
+  const [overrides, setOverrides] = useState<string[]>(initialPayload.latestOverrides);
+  const [newOverride, setNewOverride] = useState("");
+  const [selectedEvidenceKeys, setSelectedEvidenceKeys] = useState<Record<string, boolean>>(() =>
+    Object.fromEntries(initialPayload.verifiedEvidence.map((item, idx) => [evidenceCompositeKey(item, idx), true])),
+  );
+  const [selectedAttachmentKeys, setSelectedAttachmentKeys] = useState<Record<string, boolean>>(() =>
+    Object.fromEntries(initialPayload.attachmentRefs.map((item) => [`${item.attachmentId}:${item.version}`, true])),
+  );
+  const [userNote, setUserNote] = useState(initialPayload.userNote);
+
+  const modeTitle =
+    initialPayload.targetMode === "research"
+      ? "转深度研究 · 交接确认"
+      : initialPayload.targetMode === "canvas"
+        ? "整理到右侧画布 · 交接确认"
+        : "转复杂任务处理 · 交接确认";
+
+  const addFilterRow = () => {
+    const trimmed = newFilter.trim();
+    if (!trimmed) return;
+    setFilters((cur) => (cur.includes(trimmed) ? cur : [...cur, trimmed]));
+    setNewFilter("");
+  };
+  const addOverrideRow = () => {
+    const trimmed = newOverride.trim();
+    if (!trimmed) return;
+    setOverrides((cur) => [...cur, trimmed]);
+    setNewOverride("");
+  };
+
+  const confirm = () => {
+    const keptAttachments = initialPayload.attachmentRefs.filter(
+      (item) => selectedAttachmentKeys[`${item.attachmentId}:${item.version}`] !== false,
+    );
+    const keptPendingNames = new Set(
+      keptAttachments
+        .filter((item) => item.attachmentId.startsWith("pending-"))
+        .map((item) => item.fileName),
+    );
+    const nextExtraFiles = extraFiles?.filter((file) => keptPendingNames.has(file.name || "附件"));
+    const nextPayload: AiStructuredHandoffPayload = {
+      targetMode: initialPayload.targetMode,
+      goal: goal.trim() || initialPayload.goal,
+      confirmedFiltersAndExclusions: filters.map((item) => item.trim()).filter(Boolean),
+      latestOverrides: overrides.map((item) => item.trim()).filter(Boolean),
+      verifiedEvidence: initialPayload.verifiedEvidence.filter((item, idx) => selectedEvidenceKeys[evidenceCompositeKey(item, idx)] !== false),
+      attachmentRefs: keptAttachments,
+      mentionRefs: initialPayload.mentionRefs,
+      userNote: userNote.trim(),
+      turnCount: initialPayload.turnCount,
+      createdAt: initialPayload.createdAt,
+    };
+    onConfirm(nextPayload, nextExtraFiles);
+  };
+
+  return (
+    <div className="ai-image-lightbox" role="dialog" aria-modal="true" aria-label={modeTitle} onClick={onClose}>
+      <div className="ai-handoff-modal" onClick={(e) => e.stopPropagation()}>
+        <header className="ai-handoff-modal-head">
+          <div>
+            <strong>{modeTitle}</strong>
+            <small>已扫描全部 {initialPayload.turnCount} 轮对话，无损保留首轮排除项与后轮改口</small>
+          </div>
+          <button type="button" className="ai-workbench-icon" aria-label="关闭交接确认弹窗" onClick={onClose}><Symbol name="close" /></button>
+        </header>
+
+        <div className="ai-handoff-modal-body">
+          <label className="ai-handoff-field">
+            <span>1. 任务目标</span>
+            <textarea rows={2} maxLength={1200} value={goal} onChange={(e) => setGoal(e.target.value)} />
+          </label>
+
+          <div className="ai-handoff-field">
+            <span>2. 已确认筛选与排除项（{filters.length}）</span>
+            <ul className="ai-handoff-list">
+              {filters.map((item, idx) => (
+                <li key={`${idx}-${item.slice(0, 16)}`}>
+                  <input
+                    value={item}
+                    aria-label={`筛选排除项 ${idx + 1}`}
+                    onChange={(e) => setFilters((cur) => cur.map((v, i) => (i === idx ? e.target.value : v)))}
+                  />
+                  <button type="button" className="ai-workbench-text" onClick={() => setFilters((cur) => cur.filter((_, i) => i !== idx))}>移除</button>
+                </li>
+              ))}
+              {!filters.length && <li className="ai-handoff-empty-row">暂未检测到显式排除条件，可在下方补充</li>}
+            </ul>
+            <div className="ai-handoff-add-row">
+              <input
+                value={newFilter}
+                placeholder="新增筛选或排除项（如：排除刷单与赠品单、只看京东自营）"
+                onChange={(e) => setNewFilter(e.target.value)}
+                onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); addFilterRow(); } }}
+              />
+              <button type="button" className="ai-workbench-text" onClick={addFilterRow}>+ 添加</button>
+            </div>
+          </div>
+
+          <div className="ai-handoff-field">
+            <span>3. 最新改口说明（{overrides.length}）</span>
+            <ul className="ai-handoff-list">
+              {overrides.map((item, idx) => (
+                <li key={`${idx}-${item.slice(0, 16)}`}>
+                  <input
+                    value={item}
+                    aria-label={`改口说明 ${idx + 1}`}
+                    onChange={(e) => setOverrides((cur) => cur.map((v, i) => (i === idx ? e.target.value : v)))}
+                  />
+                  <button type="button" className="ai-workbench-text" onClick={() => setOverrides((cur) => cur.filter((_, i) => i !== idx))}>移除</button>
+                </li>
+              ))}
+              {!overrides.length && <li className="ai-handoff-empty-row">暂无后轮改口记录</li>}
+            </ul>
+            <div className="ai-handoff-add-row">
+              <input
+                value={newOverride}
+                placeholder="补充改口条件（如：[第 6 轮改口] 时间窗改为近 14 天）"
+                onChange={(e) => setNewOverride(e.target.value)}
+                onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); addOverrideRow(); } }}
+              />
+              <button type="button" className="ai-workbench-text" onClick={addOverrideRow}>+ 添加</button>
+            </div>
+          </div>
+
+          <div className="ai-handoff-field">
+            <span>4. 携带的证据编号与附件引用（可勾选移除）</span>
+            <div className="ai-handoff-check-tags">
+              {initialPayload.verifiedEvidence.map((ev, idx) => {
+                const evKey = evidenceCompositeKey(ev, idx);
+                const checked = selectedEvidenceKeys[evKey] !== false;
+                return (
+                  <label key={evKey} className={`ai-handoff-check-tag${checked ? " is-checked" : ""}`}>
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={(e) => setSelectedEvidenceKeys((cur) => ({ ...cur, [evKey]: e.target.checked }))}
+                    />
+                    <strong>{ev.turnLabel ? `[${ev.turnLabel}] ` : ""}{ev.evidenceId}</strong>
+                    <span>{ev.sourceLabel}{ev.dataCutoffDate ? `（${ev.dataCutoffDate}）` : ""}</span>
+                  </label>
+                );
+              })}
+              {initialPayload.attachmentRefs.map((att) => {
+                const key = `${att.attachmentId}:${att.version}`;
+                const checked = selectedAttachmentKeys[key] !== false;
+                return (
+                  <label key={key} className={`ai-handoff-check-tag is-file${checked ? " is-checked" : ""}`}>
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={(e) => setSelectedAttachmentKeys((cur) => ({ ...cur, [key]: e.target.checked }))}
+                    />
+                    <strong>{att.fileName}</strong>
+                    <span>{att.detail}</span>
+                  </label>
+                );
+              })}
+              {!initialPayload.verifiedEvidence.length && !initialPayload.attachmentRefs.length && (
+                <small className="ai-handoff-empty-note">当前会话无额外证据编号或暂存附件引用</small>
+              )}
+            </div>
+          </div>
+
+          <label className="ai-handoff-field">
+            <span>5. 补充交接备注</span>
+            <textarea
+              rows={2}
+              maxLength={800}
+              value={userNote}
+              placeholder="可选：交代输出格式或需要重点核查的异常点…"
+              onChange={(e) => setUserNote(e.target.value)}
+            />
+          </label>
+
+          <div className="ai-handoff-security-banner" role="note">
+            <strong>安全权限提示：</strong>接手模式将重新校验您当前的店铺与成本权限，执行审批默认重置为“需确认”（不会继承全自动、联网或浏览器特权）。
+          </div>
+        </div>
+
+        <footer className="ai-handoff-modal-foot">
+          <button type="button" className="ai-clarify-dismiss" onClick={onClose}>取消</button>
+          <button type="button" className="ai-clarify-confirm" onClick={confirm}>确认交接并继续</button>
+        </footer>
+      </div>
+    </div>
+  );
+}
+
+function AiEvidenceSidebar({
+  messageId,
+  initialEvidenceId,
+  overlay,
+  onSelectEvidenceId,
+  onClose,
+}: {
+  messageId: string;
+  initialEvidenceId: string;
+  overlay: boolean;
+  onSelectEvidenceId: (evidenceId: string) => void;
+  onClose: () => void;
+}) {
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+  const [statusCode, setStatusCode] = useState<number | null>(null);
+  const [data, setData] = useState<AiMessageEvidenceResponse | null>(null);
+  const [copyState, setCopyState] = useState<"" | "ok" | "blocked" | "fail">("");
+  const abortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    setCopyState("");
+  }, [initialEvidenceId]);
+
+  useEffect(() => {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    setLoading(true);
+    setError("");
+    setStatusCode(null);
+    setCopyState("");
+    // Always re-fetch ALL evidence items live with no-store (no ?evidenceId= filter)
+    // so multi-evidence tabs (#E1/#E2/...) always remain visible and cost/scope revocations take effect immediately.
+    setData(null);
+
+    void fetch(`/api/ai/evidence/${encodeURIComponent(messageId)}`, {
+      cache: "no-store",
+      signal: controller.signal,
+    })
+      .then(async (res) => {
+        setStatusCode(res.status);
+        const payload = (await res.json().catch(() => null)) as (AiMessageEvidenceResponse & { error?: string }) | null;
+        if (controller.signal.aborted) return;
+        if (!res.ok || !payload) {
+          setData(null);
+          setError(
+            res.status === 403
+              ? payload?.error || "当前账号权限已变更，无权查看该条原始依据明细，已拦截展示与导出。"
+              : payload?.error || "读取原始依据失败，请稍后重试。",
+          );
+          return;
+        }
+        setData(payload);
+        setError("");
+      })
+      .catch((reason: unknown) => {
+        if (controller.signal.aborted) return;
+        setData(null);
+        setError(reason instanceof Error ? reason.message : "网络请求失败，无法核验原始依据。");
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setLoading(false);
+      });
+
+    return () => controller.abort();
+  }, [messageId]);
+
+  const activeItem = data?.items?.find((item) => item.evidenceId === initialEvidenceId) ?? data?.items?.[0] ?? null;
+  const isRedacted = Boolean(data && (data.costRedacted || !data.canViewCost || activeItem?.costRedacted));
+  const forbidden = statusCode === 403;
+  // Defensive client-side alignment with backend evidence.py cost filter (never render leaked cost fields)
+  // and guard against _fit_execution Tier-5 trimmed items omitting columns/sampleRows/metrics.
+  const rawMetrics = activeItem && Array.isArray(activeItem.metrics) ? activeItem.metrics : [];
+  const rawColumns = activeItem && Array.isArray(activeItem.columns) ? activeItem.columns : [];
+  const rawSampleRows = activeItem && Array.isArray(activeItem.sampleRows) ? activeItem.sampleRows : [];
+  const safeMetrics = rawMetrics.filter((m) => !(isRedacted && (
+    m.isCostSensitive
+    || isCostSensitiveColumnName(m.label)
+    || (m.numeratorLabel ? isCostSensitiveColumnName(m.numeratorLabel) : false)
+    || (m.denominatorLabel ? isCostSensitiveColumnName(m.denominatorLabel) : false)
+  )));
+  const safeColumns = rawColumns.filter((col) => !(isRedacted && isCostSensitiveColumnName(col)));
+  const canCopyTsv = !forbidden && Boolean(activeItem) && safeColumns.length > 0 && rawSampleRows.length > 0;
+
+  const copyTsv = async () => {
+    if (!canCopyTsv || !activeItem) {
+      setCopyState("blocked");
+      return;
+    }
+    // Always re-authorize live right before copying so revoked permissions are enforced
+    // even if the sidebar remained open across a role/permission change.
+    let freshData: AiMessageEvidenceResponse | null = null;
+    try {
+      const res = await fetch(`/api/ai/evidence/${encodeURIComponent(messageId)}`, { cache: "no-store" });
+      if (res.status === 403) {
+        setStatusCode(403);
+        setData(null);
+        setError("当前账号权限已变更，无权导出该条原始依据明细，已拦截复制。");
+        setCopyState("blocked");
+        return;
+      }
+      const payload = (await res.json().catch(() => null)) as (AiMessageEvidenceResponse & { error?: string }) | null;
+      if (!res.ok || !payload) {
+        setCopyState("fail");
+        return;
+      }
+      freshData = payload;
+      setData(payload);
+      setStatusCode(res.status);
+    } catch {
+      setCopyState("fail");
+      return;
+    }
+    const built = buildEvidenceTsv(freshData, activeItem.evidenceId);
+    if (built.blocked || !built.tsv) {
+      setCopyState("blocked");
+      return;
+    }
+    const freshRedacted = Boolean(freshData.costRedacted || !freshData.canViewCost);
+    try {
+      await navigator.clipboard.writeText(built.tsv);
+      setCopyState("ok");
+      if (freshRedacted !== isRedacted) {
+        window.setTimeout(() => setCopyState(""), 2000);
+      } else {
+        window.setTimeout(() => setCopyState(""), 2000);
+      }
+    } catch {
+      setCopyState("fail");
+    }
+  };
+
+  return (
+    <aside className={`ai-evidence-sidebar${overlay ? " is-overlay" : ""}`} role="dialog" aria-label="结论原始依据核对">
+      <header className="ai-evidence-sidebar-head">
+        <div>
+          <strong>原始依据核对</strong>
+          <small>实时二次验权 · 数据不读取本地旧缓存</small>
+        </div>
+        <button type="button" className="ai-workbench-icon" aria-label="关闭原始依据侧栏" onClick={onClose}><Symbol name="close" /></button>
+      </header>
+
+      {loading && <div className="ai-evidence-state" role="status"><span className="ai-workbench-spinner" /><span>正在向服务端实时核权并拉取原始依据…</span></div>}
+
+      {!loading && error && (
+        <div className="ai-evidence-error" role="alert">
+          <strong>{forbidden ? "权限校验未通过（已拦截导出）" : "加载失败"}</strong>
+          <p>{error}</p>
+        </div>
+      )}
+
+      {!loading && !error && data && (
+        <div className="ai-evidence-body">
+          {isRedacted && (
+            <div className="ai-evidence-redaction-banner" role="alert">
+              <strong>成本敏感字段已实时脱敏</strong>
+              <p>{data.redactionNotice || "当前账号无成本查看权限，已剥离成本、毛利额、毛利率与采购单价等列（复制 TSV 同步脱敏）。"}</p>
+            </div>
+          )}
+
+          {data.items.length > 1 && (
+            <div className="ai-evidence-tabs" role="tablist" aria-label="切换证据项">
+              {data.items.map((item) => (
+                <button
+                  key={item.evidenceId}
+                  type="button"
+                  role="tab"
+                  aria-selected={activeItem?.evidenceId === item.evidenceId}
+                  className={`ai-evidence-tab${activeItem?.evidenceId === item.evidenceId ? " is-active" : ""}`}
+                  onClick={() => onSelectEvidenceId(item.evidenceId)}
+                >
+                  {item.evidenceId} · {item.sourceLabel}
+                </button>
+              ))}
+            </div>
+          )}
+
+          {activeItem ? (
+            <>
+              <section className="ai-evidence-section">
+                <h5>来源与版本水位</h5>
+                <dl className="ai-evidence-meta-grid">
+                  <div><dt>证据编号</dt><dd><span className="ai-evidence-inline-pill is-static">{activeItem.evidenceId}</span></dd></div>
+                  <div><dt>数据源</dt><dd>{activeItem.sourceLabel}</dd></div>
+                  <div><dt>所属域</dt><dd>{activeItem.sourceDomain || "—"}</dd></div>
+                  <div><dt>调用工具</dt><dd><code>{activeItem.toolName}</code></dd></div>
+                  {activeItem.sourceRevision && <div><dt>批次 / 版本</dt><dd><code>{activeItem.sourceRevision}</code></dd></div>}
+                  <div><dt>数据截至日</dt><dd>{activeItem.dataCutoffDate || "以来源返回为准"}</dd></div>
+                  {activeItem.period && (activeItem.period.startDate || activeItem.period.endDate) && (
+                    <div>
+                      <dt>统计周期</dt>
+                      <dd>{activeItem.period.startDate || "—"} 至 {activeItem.period.endDate || "—"}{activeItem.period.days ? `（共 ${activeItem.period.days} 天）` : ""}</dd>
+                    </div>
+                  )}
+                </dl>
+                {Object.keys(activeItem.filtersApplied || {}).length > 0 && (
+                  <div className="ai-evidence-filters">
+                    {Object.entries(activeItem.filtersApplied).map(([k, v]) => (
+                      <span key={k} className="ai-evidence-filter-chip">{k}：{v}</span>
+                    ))}
+                  </div>
+                )}
+              </section>
+
+              {safeMetrics.length > 0 && (
+                <section className="ai-evidence-section">
+                  <h5>分子 / 分母与口径拆解</h5>
+                  <div className="ai-evidence-metrics">
+                    {safeMetrics.map((metric, idx) => (
+                      <article key={`${metric.label}-${idx}`} className="ai-evidence-metric-card">
+                        <span className="ai-evidence-metric-label">{metric.label}</span>
+                        <strong className="ai-evidence-metric-val">
+                          {metric.value}{metric.unit ? ` ${metric.unit}` : ""}
+                        </strong>
+                        {metric.numeratorValue !== undefined && metric.denominatorValue !== undefined && (
+                          <div className="ai-evidence-ratio-formula">
+                            {metric.numeratorLabel || "总分子"}（{metric.numeratorValue}） ÷ {metric.denominatorLabel || "总分母"}（{metric.denominatorValue}）
+                          </div>
+                        )}
+                        {metric.formulaNote && <small>{metric.formulaNote}</small>}
+                      </article>
+                    ))}
+                  </div>
+                </section>
+              )}
+
+              <section className="ai-evidence-section">
+                <div className="ai-evidence-section-head">
+                  <h5>原始样本明细（{rawSampleRows.length} 行）</h5>
+                  <button
+                    type="button"
+                    className="ai-table-copy-btn"
+                    disabled={!canCopyTsv}
+                    onClick={() => void copyTsv()}
+                  >
+                    {copyState === "ok"
+                      ? (isRedacted ? "已复制脱敏 TSV" : "已复制明细 TSV")
+                      : copyState === "blocked"
+                        ? "权限受限已拦截"
+                        : copyState === "fail"
+                          ? "复制失败"
+                          : "复制 TSV 明细"}
+                  </button>
+                </div>
+                {safeColumns.length > 0 && rawSampleRows.length > 0 ? (
+                  <div className="ai-workbench-table ai-evidence-table-wrap">
+                    <table data-column-filter-scope="none">
+                      <thead>
+                        <tr>
+                          {safeColumns.map((col) => (
+                            <th key={col} scope="col">{col}</th>
+                          ))}
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {rawSampleRows.map((row, rIdx) => (
+                          <tr key={rIdx}>
+                            {safeColumns.map((col) => {
+                              const cellVal = row[col];
+                              return (
+                                <td key={col}>
+                                  {cellVal == null ? "—" : typeof cellVal === "number" ? cellVal.toLocaleString("zh-CN") : String(cellVal)}
+                                </td>
+                              );
+                            })}
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                ) : (
+                  <p className="ai-evidence-empty">当前证据项暂无可展示的样本明细行。</p>
+                )}
+              </section>
+            </>
+          ) : (
+            <p className="ai-evidence-empty">未找到该消息对应的原始依据记录。</p>
+          )}
+        </div>
+      )}
+    </aside>
+  );
 }
 
 export function ToolStepsTimeline({ steps, progressNotes, live = false }: { steps?: AiToolStepInfo[]; progressNotes?: string[]; live?: boolean }) {
@@ -419,6 +946,9 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
   const [dragActive, setDragActive] = useState(false);
   const [previewImage, setPreviewImage] = useState<{ name: string; url: string } | null>(null);
   const [canvasPayload, setCanvasPayload] = useState<CanvasPayload | null>(null);
+  const [evidencePanel, setEvidencePanel] = useState<{ messageId: string; evidenceId: string } | null>(null);
+  const [handoffModal, setHandoffModal] = useState<{ payload: AiStructuredHandoffPayload; extraFiles?: File[] } | null>(null);
+  const [projectScopeOpen, setProjectScopeOpen] = useState(false);
   const [skillMenuOpen, setSkillMenuOpen] = useState(false);
   const [mentionIndex, setMentionIndex] = useState(0);
   const [mentionDismissed, setMentionDismissed] = useState(false);
@@ -465,6 +995,9 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
     setOpenExecBelow(false);
     setOpenExecMaxHeight(undefined);
     setCanvasPayload(null);
+    setEvidencePanel(null);
+    setHandoffModal(null);
+    setProjectScopeOpen(false);
     setSkillMenuOpen(false); setMentionDismissed(true);
     setMentionIndex(0);
     setDismissedClarifyIds({});
@@ -473,7 +1006,7 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [props.activeConversationId]);
   useEffect(() => {
-    if (!previewImage && !memoryDialog && !openExecId && !canvasPayload && !detailsOpen && !findOpen && !chipModalOpen) return;
+    if (!previewImage && !memoryDialog && !openExecId && !canvasPayload && !evidencePanel && !handoffModal && !detailsOpen && !findOpen && !chipModalOpen) return;
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || event.defaultPrevented) return;
       if (document.querySelector("dialog[open]")) return;
@@ -481,6 +1014,10 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
         event.preventDefault();
         event.stopPropagation();
         setPreviewImage(null);
+      } else if (handoffModal) {
+        event.preventDefault();
+        event.stopPropagation();
+        setHandoffModal(null);
       } else if (chipModalOpen) {
         event.preventDefault();
         event.stopPropagation();
@@ -497,6 +1034,10 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
         event.preventDefault();
         event.stopPropagation();
         setOpenExecId("");
+      } else if (evidencePanel) {
+        event.preventDefault();
+        event.stopPropagation();
+        setEvidencePanel(null);
       } else if (canvasPayload) {
         event.preventDefault();
         event.stopPropagation();
@@ -509,7 +1050,7 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [previewImage, memoryDialog, openExecId, canvasPayload, detailsOpen, findOpen, chipModalOpen]);
+  }, [previewImage, memoryDialog, openExecId, canvasPayload, evidencePanel, handoffModal, detailsOpen, findOpen, chipModalOpen]);
   useEffect(() => {
     const onFindShortcut = (event: KeyboardEvent) => {
       if (!(event.metaKey || event.ctrlKey) || event.key.toLowerCase() !== "f") return;
@@ -638,26 +1179,97 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
     props.onAddImages?.(pastedImages);
   }
 
-  const shared = useConversationSurface("chat", { title: props.currentTitle || "新对话", selectedId: props.activeConversationId,
-    entries: props.conversations, canNew: !props.busy, canDelete: props.canChat, busy: props.busy,
+  const openHandoffModal = (targetMode: AiHandoffTargetMode, opts?: { initialGoal?: string; extraFiles?: File[] }) => {
+    const payload = buildStructuredHandoff({
+      messages: visible.map((m) => ({
+        id: m.id,
+        role: m.role,
+        content: m.content,
+        messageKind: m.messageKind,
+        evidenceItems: m.execution?.evidenceItems,
+      })),
+      draftInput: props.draft,
+      stagedAttachments: props.stagedAttachments,
+      extraFiles: opts?.extraFiles?.map((f) => ({ name: f.name || "附件", sizeBytes: f.size })),
+      projectScopeSummary: props.activeProjectScope,
+      targetMode,
+      initialGoal: opts?.initialGoal,
+    });
+    setHandoffModal({ payload, extraFiles: opts?.extraFiles });
+  };
+
+  const confirmHandoffModal = (payload: AiStructuredHandoffPayload, extraFiles?: File[]) => {
+    setHandoffModal(null);
+    if (payload.targetMode === "canvas") {
+      openCanvas({
+        kind: "report",
+        title: payload.goal.slice(0, 48) || props.currentTitle || "结构化分析草稿",
+        content: formatStructuredHandoffCanvasMarkdown(payload),
+        createdAt: payload.createdAt,
+      });
+      return;
+    }
+    props.onStructuredHandoff?.(payload, extraFiles);
+  };
+
+  const shared = useConversationSurface("chat", { title: props.currentTitle || "新对话",
+    titleBadge: props.ephemeralMode ? "临时" : undefined,
+    selectedId: props.activeConversationId,
+    entries: props.conversations.map((c) => ({ ...c, badge: c.ephemeral ? "临时" : undefined })),
+    canNew: !props.busy, canDelete: props.canChat, busy: props.busy,
     loading: props.loading || props.loadingMoreConversations, hasMore: props.hasMoreConversations,
     archivedCount: props.archivedCount, showingArchived: props.showingArchived,
     onToggleArchived: props.onToggleArchived, onArchive: props.onArchive,
+    headerKey: `${Boolean(props.ephemeralMode)}:${props.activeProjectScope?.projectId ?? ""}:${props.busy}:${activeSend}`,
+    headerSlot: (props.onToggleEphemeral || props.activeProjectScope) ? (
+      <div className="ai-header-b2-controls">
+        {props.activeProjectScope && !props.ephemeralMode && (
+          <span className="ai-header-project-badge" title={`所属专题项目：${props.activeProjectScope.projectName}`}>
+            项目：{props.activeProjectScope.projectName}
+          </span>
+        )}
+        {props.onToggleEphemeral && (
+          <button
+            type="button"
+            className={`ai-ephemeral-toggle${props.ephemeralMode ? " is-on" : ""}`}
+            aria-pressed={Boolean(props.ephemeralMode)}
+            disabled={props.busy || activeSend}
+            title="开启临时对话：不读取个人记忆与项目资料，不沉淀长期记忆，24小时后自动清理"
+            onClick={props.onToggleEphemeral}
+          >
+            {props.ephemeralMode ? "临时对话 · 已开启" : "临时对话"}
+          </button>
+        )}
+      </div>
+    ) : undefined,
     headerMenuKey: `${isBlank}:${visible.length}`,
     headerMenu: (close) => (!isBlank ? (
-      <button
-        type="button"
-        role="menuitem"
-        className="ai-header-menu-item"
-        onClick={() => { close(); setFindOpen(open => !open); window.setTimeout(() => findInputRef.current?.focus(), 0); }}
-      >
-        <Icon name="search" />
-        <span>对话内查找 (⌘F)</span>
-      </button>
+      <>
+        <button
+          type="button"
+          role="menuitem"
+          className="ai-header-menu-item"
+          onClick={() => { close(); setFindOpen(open => !open); window.setTimeout(() => findInputRef.current?.focus(), 0); }}
+        >
+          <Icon name="search" />
+          <span>对话内查找 (⌘F)</span>
+        </button>
+        {props.ephemeralMode && props.activeConversationId && props.canChat && (
+          <button
+            type="button"
+            role="menuitem"
+            className="ai-header-menu-item is-danger"
+            onClick={() => { close(); props.onDelete(props.activeConversationId); }}
+          >
+            <Icon name="trash" />
+            <span>立即销毁此临时对话</span>
+          </button>
+        )}
+      </>
     ) : null),
     onNew: newChat, onOpen: props.onOpen, onDelete: props.onDelete, onRename: props.onRename, onSearch: props.onSearch,
     onMore: props.onMore, onRefresh: props.onRefresh,
-    onDetails: () => setDetailsOpen(value => { const next = !value; if (next) setCanvasPayload(null); return next; }) });
+    onDetails: () => setDetailsOpen(value => { const next = !value; if (next) { setCanvasPayload(null); setEvidencePanel(null); } return next; }) });
 
   const nav = useConversationNav();
   const selectedModel = props.models.find(model => model.id === props.selectedModelId);
@@ -675,7 +1287,12 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
     setMentionIndex(0);
     if (/^\/(技能)?\s*$/.test(props.draft)) props.onDraft("");
   };
-  const openCanvas = useCallback((payload: CanvasPayload) => { setDetailsOpen(false); setCanvasPayload(payload); }, []);
+  const openCanvas = useCallback((payload: CanvasPayload) => { setDetailsOpen(false); setEvidencePanel(null); setCanvasPayload(payload); }, []);
+  const openEvidence = useCallback((messageId: string, evidenceId: string) => {
+    setDetailsOpen(false);
+    setCanvasPayload(null);
+    setEvidencePanel({ messageId, evidenceId });
+  }, []);
   const draftRef = useRef(props.draft);
   draftRef.current = props.draft;
   const onDraftRef = useRef(props.onDraft);
@@ -755,13 +1372,19 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
             <strong>{doc.name}</strong>
             <small>{formatAttachmentSize(doc.sizeBytes)} · 对话直读</small>
           </span>
-          {props.onSwitchToAgentLargeFile && (
+          {(props.onSwitchToAgentLargeFile || props.onStructuredHandoff) && (
             <button
               type="button"
               className="ai-workbench-text"
               title="携带原件切换至智能体执行深度脚本计算"
               disabled={props.sending}
-              onClick={() => props.onSwitchToAgentLargeFile?.(doc.name, [doc.rawFile])}
+              onClick={() => {
+                if (props.onStructuredHandoff) {
+                  openHandoffModal("agent", { initialGoal: `深度分析文件「${doc.name}」`, extraFiles: [doc.rawFile] });
+                } else {
+                  props.onSwitchToAgentLargeFile?.(doc.name, [doc.rawFile]);
+                }
+              }}
             >
               转智能体
             </button>
@@ -779,8 +1402,67 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
   const queuedFollowUpText = props.queuedFollowUp?.trim() ?? "";
   const pendingStoppedAskText = props.pendingStoppedAsk?.trim() ?? "";
   const canQueueNextTurn = props.sending && !props.stopping && !props.recoveryBlocked;
-  const contextStrip = (pendingStoppedAskText || queuedFollowUpText || props.context || hasExtra || hasCustomPreset || images.length > 0 || documents.length > 0) ? (
+  const stagedAttachments = props.stagedAttachments ?? [];
+  const hasProjectScope = Boolean(props.activeProjectScope && !props.ephemeralMode);
+  const hasEphemeralBar = Boolean(props.ephemeralMode);
+  const contextStrip = (hasEphemeralBar || hasProjectScope || stagedAttachments.length > 0 || pendingStoppedAskText || queuedFollowUpText || props.context || hasExtra || hasCustomPreset || images.length > 0 || documents.length > 0) ? (
     <div className="ai-composer-tray">
+      {hasEphemeralBar && (
+        <div className="ai-ephemeral-banner" role="status" aria-live="polite">
+          <span className="ai-ephemeral-banner-text">
+            <strong>临时对话已开启：</strong>不读取个人记忆与项目资料，不沉淀长期记忆，24 小时后自动清理（安全与计费审计照常）
+          </span>
+          {props.activeConversationId && props.canChat && (
+            <button
+              type="button"
+              className="ai-ephemeral-destroy-btn"
+              disabled={props.busy || activeSend}
+              onClick={() => props.onDelete(props.activeConversationId)}
+            >
+              立即销毁
+            </button>
+          )}
+        </div>
+      )}
+      {hasProjectScope && props.activeProjectScope && (
+        <div className="ai-project-context-bar" role="status">
+          <span className="ai-project-context-text">
+            所属专题项目：<strong>《{props.activeProjectScope.projectName}》</strong>
+            {" · "}已纳入{props.activeProjectScope.hasInstructions ? "指令/" : ""}{props.activeProjectScope.fileCount}份文件/{props.activeProjectScope.noteCount}条笔记
+          </span>
+          <span className="ai-project-context-actions">
+            <button type="button" className="ai-workbench-text" onClick={() => setProjectScopeOpen((v) => !v)}>
+              {projectScopeOpen ? "收起范围" : "查看引用范围"}
+            </button>
+            {props.onClearProjectScope && (
+              <button type="button" className="ai-workbench-text" onClick={props.onClearProjectScope}>
+                退出项目上下文
+              </button>
+            )}
+          </span>
+          {projectScopeOpen && (
+            <div className="ai-project-context-popover">
+              <div>自定义指令：{props.activeProjectScope.hasInstructions ? `已配置 ${props.activeProjectScope.instructionsChars} 字` : "未配置"}</div>
+              <div>项目资料（{props.activeProjectScope.fileCount} 份）：{props.activeProjectScope.fileNames.length ? props.activeProjectScope.fileNames.join("、") : "暂无文件"}</div>
+              <div>置顶笔记：{props.activeProjectScope.noteCount} 条</div>
+            </div>
+          )}
+        </div>
+      )}
+      {stagedAttachments.length > 0 && (
+        <div className="ai-staged-attachments-bar" aria-label="本会话已暂存原件">
+          <span className="ai-staged-attachments-label">本会话已暂存原件（跨轮免重传，7天自动清理）：</span>
+          <div className="ai-staged-attachments-scroll">
+            {stagedAttachments.map((att) => (
+              <span key={`${att.attachmentId}:${att.version}`} className="ai-staged-attachment-pill" title={`${att.fileName} (v${att.version})`}>
+                <strong>{att.fileName}</strong>
+                <small>v{att.version}{att.totalRows != null ? ` · ${att.totalRows}行` : att.pageCount != null ? ` · ${att.pageCount}页` : ""}</small>
+                {att.uncachedFormulaCount ? <em className="ai-staged-warn-dot" title={`含 ${att.uncachedFormulaCount} 个无缓存公式单元格`}>公式!</em> : null}
+              </span>
+            ))}
+          </div>
+        </div>
+      )}
       {pendingStoppedAskText && (
         <div className="ai-pending-stopped-ask-bar" role="status" aria-live="polite">
           <span className="ai-pending-stopped-ask-text" title={pendingStoppedAskText}>
@@ -872,15 +1554,18 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
       onPaste={handlePaste}
       onKeyDown={e => {
         if (activeTrigger) {
-          const menuOpen = Boolean(e.currentTarget.closest(".ai-workbench")?.querySelector(".ai-composer-mentions"));
-          if (menuOpen) {
+          const menu = e.currentTarget.closest(".ai-workbench")?.querySelector(".ai-composer-mentions");
+          const hasOptions = Boolean(menu?.querySelector("[role='option']"));
+          if (menu && hasOptions) {
             if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); dismissMention(); return; }
             if (e.key === "ArrowDown") { e.preventDefault(); setMentionIndex(i => i + 1); return; }
             if (e.key === "ArrowUp") { e.preventDefault(); setMentionIndex(i => i - 1); return; }
-            if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
-              const option = e.currentTarget.closest(".ai-workbench")?.querySelector<HTMLButtonElement>(".ai-composer-mentions [aria-selected='true']");
+            if ((e.key === "Enter" || e.key === "Tab") && !e.shiftKey && !e.nativeEvent.isComposing) {
+              const option = menu.querySelector<HTMLButtonElement>("[role='option'][aria-selected='true']");
               if (option) { e.preventDefault(); option.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true })); return; }
             }
+          } else if (menu && e.key === "Escape") {
+            e.preventDefault(); e.stopPropagation(); dismissMention(); return;
           }
         }
         if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && !e.repeat) {
@@ -1021,13 +1706,20 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
   const feedbackIsError = Boolean(props.error);
 
   return <article ref={workbenchRef} className={`ai-workbench ${props.compact ? "ai-workbench-compact" : ""} ${shared ? "ai-conversation-controller" : ""}`} aria-label="AI 对话工作台">
-    {!shared && <header className="ai-workbench-top"><div><button type="button" className="ai-workbench-icon ai-workbench-history-toggle" aria-label="显示或收起对话记录" aria-expanded={props.compact || narrow ? historyOpen : !historyCollapsed} onClick={() => { if (props.compact || narrow) setHistoryOpen(!historyOpen); else setHistoryCollapsed(!historyCollapsed); }}><Symbol name="panel" /></button><span className="ai-workbench-brand"><Symbol name="spark" /></span><strong>AI 助理</strong><span className="ai-workbench-subtitle">{props.currentTitle || "新对话"}</span></div><div>{!props.compact && <div className="ai-workbench-top-model"><SearchableSelect value={props.selectedModelId} onChange={props.onModel} ariaLabel="本对话模型" searchPlaceholder="搜索对话模型" disabled={props.busy || props.recoveryBlocked || !props.models.length} options={props.models.map(model => ({ value: model.id, label: `${model.name}${model.isDefault ? " · 默认" : ""}` }))} /></div>}<button type="button" className="ai-workbench-text" disabled={props.loading || activeSend} onClick={props.onRefresh}><Symbol name="refresh" />{props.loading ? "刷新中" : "刷新"}</button><button type="button" className="ai-workbench-text" aria-expanded={detailsOpen} onClick={() => setDetailsOpen(!detailsOpen)}><Symbol name="panel" />对话详情</button></div></header>}
+    {!shared && <header className="ai-workbench-top"><div><button type="button" className="ai-workbench-icon ai-workbench-history-toggle" aria-label="显示或收起对话记录" aria-expanded={props.compact || narrow ? historyOpen : !historyCollapsed} onClick={() => { if (props.compact || narrow) setHistoryOpen(!historyOpen); else setHistoryCollapsed(!historyCollapsed); }}><Symbol name="panel" /></button><span className="ai-workbench-brand"><Symbol name="spark" /></span><strong>AI 助理</strong><span className="ai-workbench-subtitle">{props.currentTitle || "新对话"}</span></div><div>{props.onToggleEphemeral && <button type="button" className={`ai-ephemeral-toggle${props.ephemeralMode ? " is-on" : ""}`} aria-pressed={Boolean(props.ephemeralMode)} disabled={props.busy || activeSend} onClick={props.onToggleEphemeral}>{props.ephemeralMode ? "临时对话 · 已开启" : "临时对话"}</button>}{!props.compact && <div className="ai-workbench-top-model"><SearchableSelect value={props.selectedModelId} onChange={props.onModel} ariaLabel="本对话模型" searchPlaceholder="搜索对话模型" disabled={props.busy || props.recoveryBlocked || !props.models.length} options={props.models.map(model => ({ value: model.id, label: `${model.name}${model.isDefault ? " · 默认" : ""}` }))} /></div>}<button type="button" className="ai-workbench-text" disabled={props.loading || activeSend} onClick={props.onRefresh}><Symbol name="refresh" />{props.loading ? "刷新中" : "刷新"}</button><button type="button" className="ai-workbench-text" aria-expanded={detailsOpen} onClick={() => setDetailsOpen(!detailsOpen)}><Symbol name="panel" />对话详情</button></div></header>}
     <div className="ai-workbench-layout">
       <aside className={`ai-workbench-history ${historyOpen ? "is-open" : ""} ${historyCollapsed ? "is-collapsed" : ""}`} aria-label="个人会话">
-        <button type="button" className="ai-workbench-new" onClick={newChat} disabled={props.busy}><Symbol name="plus" />新建对话</button>
+        <div className="ai-workbench-new-row">
+          <button type="button" className="ai-workbench-new" onClick={newChat} disabled={props.busy}><Symbol name="plus" />新建对话</button>
+          {props.onToggleEphemeral && (
+            <button type="button" className={`ai-ephemeral-toggle is-compact${props.ephemeralMode ? " is-on" : ""}`} aria-pressed={Boolean(props.ephemeralMode)} disabled={props.busy || activeSend} title="临时对话（24小时自动清理）" onClick={props.onToggleEphemeral}>
+              临时
+            </button>
+          )}
+        </div>
         <div className="ai-workbench-history-title"><span>历史对话</span><small>{props.conversations.length} / {props.conversationTotal}</small></div>
         <label className="ai-workbench-search"><Symbol name="search" /><input aria-label="搜索历史对话" placeholder="搜索历史对话" value={query} onChange={e => setQuery(e.target.value)} /></label>
-        <div className="ai-workbench-history-list">{props.conversations.filter(c => c.title.toLowerCase().includes(query.toLowerCase())).map(c => <div key={c.id} className={`ai-workbench-history-row ${c.id === props.activeConversationId ? "is-selected" : ""}`}><button type="button" disabled={props.busy} onClick={() => { props.onOpen(c.id); setHistoryOpen(false); }}><Symbol name="chat" /><span><strong>{c.title}</strong><small>{date(c.updatedAt)}</small></span></button>{props.canChat && <button type="button" className="ai-workbench-delete" aria-label={`删除对话 ${c.title}`} disabled={props.busy} onClick={() => props.onDelete(c.id)}><Symbol name="close" /></button>}</div>)}
+        <div className="ai-workbench-history-list">{props.conversations.filter(c => c.title.toLowerCase().includes(query.toLowerCase())).map(c => <div key={c.id} className={`ai-workbench-history-row ${c.id === props.activeConversationId ? "is-selected" : ""}`}><button type="button" disabled={props.busy} onClick={() => { props.onOpen(c.id); setHistoryOpen(false); }}><Symbol name="chat" /><span><strong>{c.ephemeral && <em className="ai-history-ephemeral-tag">临时</em>}{c.title}</strong><small>{date(c.updatedAt)}</small></span></button>{props.canChat && <button type="button" className="ai-workbench-delete" title={c.ephemeral ? "立即销毁此临时对话" : "删除对话"} aria-label={`${c.ephemeral ? "立即销毁临时对话" : "删除对话"} ${c.title}`} disabled={props.busy} onClick={() => props.onDelete(c.id)}><Symbol name="close" /></button>}</div>)}
           {!props.conversations.length && <p>发送第一条消息后，会自动保存到这里。</p>}{query && !props.conversations.some(c => c.title.toLowerCase().includes(query.toLowerCase())) && <p>已加载记录中没有匹配结果。</p>}
         </div>{props.hasMoreConversations && <button type="button" className="ai-workbench-text" disabled={props.loadingMoreConversations || props.busy} onClick={props.onMore}>{props.loadingMoreConversations ? "加载中…" : "加载更多对话"}</button>}
         <div className="ai-workbench-history-foot">个人会话 · 按账号权限查询</div>
@@ -1081,14 +1773,18 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
               文件「{largeFileGuide.fileName}」（{formatAttachmentSize(largeFileGuide.sizeBytes)}）超过对话 2 MiB 直读上限或需要 Python 全量计算。可一键携带原件切换至支持 ≤ 20 MiB 文件的 Codex 智能体工作区。
             </span>
             <span className="ai-large-file-guide-actions">
-              {props.onSwitchToAgentLargeFile && (
+              {(props.onSwitchToAgentLargeFile || props.onStructuredHandoff) && (
                 <button
                   type="button"
                   className="ai-vision-switch-btn"
                   onClick={() => {
                     const { fileName, files } = largeFileGuide;
                     setLargeFileGuide(null);
-                    props.onSwitchToAgentLargeFile?.(fileName, files);
+                    if (props.onStructuredHandoff) {
+                      openHandoffModal("agent", { initialGoal: `深度分析大文件「${fileName}」`, extraFiles: files });
+                    } else {
+                      props.onSwitchToAgentLargeFile?.(fileName, files);
+                    }
                   }}
                 >
                   带原件转入 Codex 工作区（≤ 20 MiB）
@@ -1150,7 +1846,12 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
                       ))}
                     </div>
                   )}
-                  {message.role === "assistant" && <ToolStepsTimeline steps={message.execution?.toolSteps} progressNotes={message.execution?.progressNotes} />}
+                  {message.role === "assistant" && (
+                    <>
+                      <ToolStepsTimeline steps={message.execution?.toolSteps} progressNotes={message.execution?.progressNotes} />
+                      <DataFreshnessPreflightNote preflight={message.execution?.dataFreshnessPreflight} />
+                    </>
+                  )}
                   {isEditingThis ? (
                     <div className="ai-message-edit-box">
                       <textarea
@@ -1176,7 +1877,7 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
                       </div>
                     </div>
                   ) : (
-                    message.role === "assistant" ? <AiMarkdown content={message.content} analysis={message.contentTruncated ? { ...chatAnalysis, truncated: true } : chatAnalysis} onOpenTableCanvas={openCanvas} /> : <p>{message.content}</p>
+                    message.role === "assistant" ? <AiMarkdown content={message.content} analysis={message.contentTruncated ? { ...chatAnalysis, truncated: true } : chatAnalysis} onOpenTableCanvas={openCanvas} onSelectEvidence={(evidenceId) => openEvidence(message.id, evidenceId)} /> : <p>{message.content}</p>
                   )}
                   {message.contentTruncated && <small role="status">历史消息较长。<button type="button" className="ai-workbench-text" onClick={() => props.onExpand(message.id)}>展开完整回复</button></small>}
                   {message.role === "assistant" && message.execution?.incompleteConclusion === true && (
@@ -1207,12 +1908,34 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
                     {props.canChat && message.messageKind === "message" && props.onRewind && !activeSend && !props.busy && messageIdx < visible.length - 1 && (
                       <button type="button" className="ai-workbench-text" onClick={() => { if (window.confirm("回退到此处将隐藏该消息之后的回复（历史计费与审计账本保留），确认继续？")) props.onRewind?.(message.id); }}><span>回退至此</span></button>
                     )}
-                    {props.canChat && message.messageKind === "message" && props.onFork && !activeSend && !props.busy && (
+                    {props.canChat && !props.ephemeralMode && message.messageKind === "message" && props.onFork && !activeSend && !props.busy && (
                       <button type="button" className="ai-workbench-text" onClick={() => props.onFork?.(message.id)}><span>分叉新对话</span></button>
                     )}
                     {message.role === "assistant" && <button type="button" className="ai-workbench-text" onClick={() => void copy(message)}><Icon name={copied === message.id ? "check" : "copy"} /><span>{copied === message.id ? "已复制" : "复制"}</span></button>}
+                    {message.role === "assistant" && (() => {
+                      const evCount = message.execution?.evidenceItems?.length ?? 0;
+                      const succeededTools = (message.execution?.toolSteps ?? []).filter((s) => s.status === "succeeded" || s.ok).length;
+                      if (!evCount && !succeededTools) return null;
+                      return (
+                        <button
+                          type="button"
+                          className="ai-workbench-text ai-evidence-action-btn"
+                          title="打开原始依据核对侧栏（实时二次验权）"
+                          onClick={() => openEvidence(message.id, message.execution?.evidenceItems?.[0]?.evidenceId || "#E1")}
+                        >
+                          <span>原始依据{evCount > 0 ? ` (${evCount})` : ""}</span>
+                        </button>
+                      );
+                    })()}
                     {message.role === "assistant" && message.content.length >= 120 && <button type="button" className="ai-workbench-text" onClick={() => openCanvas({ kind: "report", title: props.currentTitle || "AI 分析报告", content: message.content, createdAt: message.createdAt })}><Icon name="panel-right" /><span>右侧展开</span></button>}
-                    {props.canChat && props.onSaveMemory && message.messageKind === "message" && <button type="button" className="ai-workbench-text" onClick={() => setMemoryDialog({ kind: "preference", key: (props.currentTitle || "表达偏好").slice(0, 40), content: renderAnalysisFencesToReadableMarkdown(message.content).replace(/\s+/g, " ").trim().slice(0, 240) })}><Icon name="bookmark" /><span>记住这条</span></button>}
+                    {message.role === "assistant" && message.messageKind === "message" && (props.onStructuredHandoff || props.hasHandoffTarget) && (
+                      <>
+                        <button type="button" className="ai-workbench-text" title="预览并微调结构化交接，转入深度研究" onClick={() => openHandoffModal("research")}><span>转深度研究</span></button>
+                        <button type="button" className="ai-workbench-text" title="预览并微调结构化交接，转入复杂任务智能体" onClick={() => openHandoffModal("agent")}><span>转复杂任务处理</span></button>
+                        <button type="button" className="ai-workbench-text" title="预览并微调结构化交接，整理到右侧画布" onClick={() => openHandoffModal("canvas")}><span>整理到右侧画布</span></button>
+                      </>
+                    )}
+                    {props.canChat && !props.ephemeralMode && props.onSaveMemory && message.messageKind === "message" && <button type="button" className="ai-workbench-text" onClick={() => setMemoryDialog({ kind: "preference", key: (props.currentTitle || "表达偏好").slice(0, 40), content: renderAnalysisFencesToReadableMarkdown(message.content).replace(/\s+/g, " ").trim().slice(0, 240) })}><Icon name="bookmark" /><span>记住这条</span></button>}
                     {message.role === "assistant" && message.messageKind === "message" && nav.canManage && nav.openView && pairedUserPrompt.trim() && (
                       <button
                         type="button"
@@ -1263,7 +1986,7 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
         {shared ? (
           <AiConversationComposer
             dragActive={dragActive}
-            options={activeTrigger ? <ComposerSuggestionMenu draft={skillMenuOpen ? "/技能" : props.draft} extraSkills={props.skills} activeIndex={mentionIndex} onSelect={applySuggestion} onDismiss={dismissMention} /> : undefined}
+            options={activeTrigger ? <ComposerSuggestionMenu draft={skillMenuOpen ? "/技能" : props.draft} extraSkills={props.skills} conversationId={props.activeConversationId || undefined} activeIndex={mentionIndex} onResetIndex={() => setMentionIndex(0)} onSelect={applySuggestion} onDismiss={dismissMention} /> : undefined}
             context={contextStrip}
             input={textareaElement}
             tools={<>
@@ -1365,6 +2088,16 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
           />
         )}
       </section>
+      {evidencePanel && (
+        <AiEvidenceSidebar
+          key={evidencePanel.messageId}
+          messageId={evidencePanel.messageId}
+          initialEvidenceId={evidencePanel.evidenceId}
+          overlay={props.compact || narrow}
+          onSelectEvidenceId={(evidenceId) => setEvidencePanel((cur) => cur ? { ...cur, evidenceId } : null)}
+          onClose={() => setEvidencePanel(null)}
+        />
+      )}
       {canvasPayload && (
         <Suspense fallback={<aside className="ai-artifact-canvas"><p role="status">正在加载画布…</p></aside>}>
           <ArtifactCanvas
@@ -1445,6 +2178,14 @@ export default function AiChatWorkbench(props: AiWorkbenchProps) {
           </div>
         </div>
       </div>
+    )}
+    {handoffModal && (
+      <AiHandoffPreviewModal
+        initialPayload={handoffModal.payload}
+        extraFiles={handoffModal.extraFiles}
+        onClose={() => setHandoffModal(null)}
+        onConfirm={confirmHandoffModal}
+      />
     )}
     {previewImage && (
       <div className="ai-image-lightbox" role="dialog" aria-modal="true" aria-label={`图片预览 ${previewImage.name}`} onClick={() => setPreviewImage(null)}>

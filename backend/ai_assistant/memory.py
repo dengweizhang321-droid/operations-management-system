@@ -36,9 +36,35 @@ TIME = re.compile(
     re.I,
 )
 METRIC = re.compile(
-    r"gmv|销售额|销售量|销量|订单量|订单数|库存|金额|收入|利润|毛利率|转化率|访客数|成交量|\d+(?:\.\d+)?\s*(?:%|元|万元|件|单)",
+    r"gmv|销售额|销售量|销量|订单量|订单数|库存|金额|收入|利润|毛利率|转化率|访客数|成交量|roi|退货率|客单价|\d+(?:\.\d+)?\s*(?:%|元|万元|件|单)",
     re.I,
 )
+# Intercept concrete dynamic business snapshot figures (even without explicit date words)
+# and unconfirmed causal speculation from polluting personal long-term memory.
+# Bounded patterns without nested quantifiers (ReDoS-safe).
+SNAPSHOT_METRIC_VALUE = re.compile(
+    r"(?:gmv|净销售额|销售额|净销量|销售量|销量|订单量|订单数|库存量|库存|在途库存|毛利额|大毛利|成交额|成交量|推广费|花费|退款额|退货量|退货率|毛利率|大毛利率|转化率|客单价)\s*(?:为|是|约|达|达到|[:：=])?\s*\d[\d,]{0,14}(?:\.\d{1,4})?\s*(?:%|％|元|万元|亿元|件|台|套|单|笔)?|"
+    r"\broi\s*(?:为|是|约|达|[:：=])?\s*\d{1,5}(?:\.\d{1,4})?",
+    re.I,
+)
+POLICY_THRESHOLD_CUE = re.compile(
+    r"阈值|警戒线|红线|预警线|不低于|不超过|上限|下限|标准线"
+)
+UNCONFIRMED_INFERENCE = re.compile(
+    r"(?:猜测|推测|估计|应该|大概|怀疑)(?:是)?(?:因为|由于)[^。；\n]{1,40}(?:导致|造成|引起)"
+)
+
+
+def is_volatile_business_snapshot(candidate: str) -> bool:
+    """Return True if candidate looks like a point-in-time metric snapshot or unconfirmed inference."""
+    bounded = (candidate or "").replace("\x00", "")[:2200]
+    if TIME.search(bounded) and METRIC.search(bounded):
+        return True
+    if UNCONFIRMED_INFERENCE.search(bounded):
+        return True
+    if SNAPSHOT_METRIC_VALUE.search(bounded) and not POLICY_THRESHOLD_CUE.search(bounded):
+        return True
+    return False
 
 
 def visible(principal):
@@ -142,10 +168,9 @@ def save(body, principal, request_id, memory_id=None):
         SECRET.search(candidate)
         or RAW.search(candidate)
         or OVERRIDE.search(candidate)
-        or TIME.search(candidate)
-        and METRIC.search(candidate)
+        or is_volatile_business_snapshot(candidate)
     ):
-        raise AiError("记忆不得包含凭证、客户敏感信息、安全覆盖指令或时效指标")
+        raise AiError("记忆不得包含凭证、客户敏感信息、安全覆盖指令或动态业务快照指标")
     scope = (
         row.scope_json
         if row

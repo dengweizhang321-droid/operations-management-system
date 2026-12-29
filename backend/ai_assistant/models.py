@@ -749,6 +749,7 @@ class AiConversations(models.Model):
     created_by = models.TextField()
     project_id = models.TextField(null=True, blank=True, db_index=True)
     archived_at = models.DateTimeField(null=True, blank=True)
+    ephemeral_expires_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(default=timezone.now)
     updated_at = models.DateTimeField(default=timezone.now)
 
@@ -782,6 +783,55 @@ class AiConversationWorkspace(models.Model):
             condition=models.Q(module_key__in=["n8n_workflows", "dashboard", "shop", "market", "customer_service", "sales", "inventory", "product", "workflow", "import", "settings", "ai"]),
             name="ai_workspace_module",
         )]
+
+
+class AiChatAttachment(models.Model):
+    id = models.TextField(primary_key=True)
+    conversation = models.ForeignKey(
+        "AiConversations",
+        on_delete=models.CASCADE,
+        db_column="conversation_id",
+        related_name="staged_attachments",
+    )
+    owner_email = models.TextField()
+    scope_json = models.TextField(default="null")
+    version = models.PositiveIntegerField(default=1)
+    file_name = models.TextField()
+    mime_type = models.TextField(default="application/octet-stream")
+    doc_kind = models.TextField(default="text")
+    byte_size = models.PositiveIntegerField(default=0)
+    sha256 = models.TextField()
+    summary_json = models.TextField(default="{}")
+    payload = models.BinaryField()
+    created_at = models.DateTimeField(default=timezone.now)
+    expires_at = models.DateTimeField()
+
+    class Meta:
+        db_table = "ai_chat_attachments"
+        indexes = [
+            models.Index(
+                fields=["conversation", "version", "created_at"],
+                name="ai_chat_att_conv_idx",
+            ),
+            models.Index(
+                fields=["expires_at"],
+                name="ai_chat_att_exp_idx",
+            ),
+            models.Index(
+                fields=["owner_email", "created_at"],
+                name="ai_chat_att_owner_idx",
+            ),
+        ]
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(doc_kind__in=("spreadsheet", "pdf", "docx", "text")),
+                name="ai_chat_att_kind_ck",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(byte_size__lte=2097152),
+                name="ai_chat_att_size_ck",
+            ),
+        ]
 
 
 class AiKnowledgeEntries(models.Model):

@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { fetchBoundedJson } from "@/lib/ai/bounded-fetch";
 import { ACTION_CONFIRM_TIMEOUT_MS, confirmFailureText, confirmPartialText } from "@/lib/ai/draft-confirm";
+import type { AiProjectScopeSummary } from "@/lib/ai/model-generation";
 import { AiDraftSummary } from "./ai-draft-summary";
 
 type ProjectFile = {
@@ -132,9 +133,11 @@ function fileToBase64(file: File): Promise<string> {
 export default function AiProjectsPanel({
   section = "all",
   onPendingDraftCountChange,
+  onStartProjectChat,
 }: {
   section?: "all" | "projects" | "drafts";
   onPendingDraftCountChange?: (count: number) => void;
+  onStartProjectChat?: (scope: AiProjectScopeSummary) => void;
 } = {}) {
   const [projects, setProjects] = useState<ProjectItem[]>([]);
   const [selected, setSelected] = useState<ProjectItem | null>(null);
@@ -413,6 +416,28 @@ export default function AiProjectsPanel({
                   <p className="report-muted">{selected.description || "无描述"}</p>
                 </div>
                 <div className="report-actions">
+                  {onStartProjectChat && (
+                    <button
+                      type="button"
+                      className="primary-button"
+                      disabled={busy}
+                      onClick={() => {
+                        const fileNames = (selected.files ?? []).map((f) => f.fileName);
+                        const trimmedInstructions = (selected.instructions || "").trim();
+                        onStartProjectChat({
+                          projectId: selected.id,
+                          projectName: selected.name,
+                          hasInstructions: trimmedInstructions.length > 0,
+                          instructionsChars: trimmedInstructions.length,
+                          fileCount: selected.files?.length ?? selected.fileCount ?? 0,
+                          fileNames,
+                          noteCount: selected.notes?.length ?? selected.noteCount ?? 0,
+                        });
+                      }}
+                    >
+                      在项目内开启对话
+                    </button>
+                  )}
                   <label className="report-import">
                     ＋ 上传项目资料（PDF/DOCX/XLSX/MD）
                     <input type="file" accept=".pdf,.docx,.xlsx,.csv,.md,.txt,.json" disabled={busy} onChange={(e) => { void uploadProjectFile(e.target.files?.[0]); e.target.value = ""; }} />
@@ -420,6 +445,31 @@ export default function AiProjectsPanel({
                   <button type="button" className="secondary-button" onClick={() => setSelected(null)}>收起详情</button>
                 </div>
               </div>
+              <section className="ai-project-scope-card" aria-label="对话将自动引用的项目范围">
+                <div className="ai-project-scope-card-head">
+                  <strong>对话将自动引用的项目范围</strong>
+                  <span>仅绑定本项目的常规对话生效；开启「临时对话」时不会读取</span>
+                </div>
+                <div className="ai-project-scope-card-grid">
+                  <div>
+                    <small>自定义指令</small>
+                    <strong>{(selected.instructions || "").trim() ? `已配置 ${(selected.instructions || "").trim().length} 字` : "未配置"}</strong>
+                  </div>
+                  <div>
+                    <small>参考资料</small>
+                    <strong>{selected.files?.length ?? selected.fileCount ?? 0} 份文件</strong>
+                  </div>
+                  <div>
+                    <small>项目笔记</small>
+                    <strong>{selected.notes?.length ?? selected.noteCount ?? 0} 条笔记</strong>
+                  </div>
+                </div>
+                {(selected.files ?? []).length > 0 && (
+                  <p className="ai-project-scope-card-files">
+                    文件清单：{(selected.files ?? []).map((f) => f.fileName).join("、")}
+                  </p>
+                )}
+              </section>
               {selected.instructions && (
                 <p className="report-note">
                   <strong>专属指令：</strong>{selected.instructions}

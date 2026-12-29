@@ -109,9 +109,30 @@ export type AnthropicToolDefinition = {
   input_schema: JsonSchema;
 };
 
+export type AiToolSelfHealHint = {
+  field?: string;
+  expectedType?: string;
+  allowedValues?: unknown[];
+  validProperties?: string[];
+  dateFormatExample?: string;
+  actualChars?: number;
+  maxChars?: number;
+  narrowingSuggestions?: string[];
+};
+
 export type AiToolExecutionResult =
   | { ok: true; toolName: string; data: Record<string, unknown> }
-  | { ok: false; toolName: string; error: { code: string; message: string }; auditStatus?: "unavailable" };
+  | {
+      ok: false;
+      toolName: string;
+      error: {
+        code: string;
+        message: string;
+        details?: AiToolSelfHealHint;
+        selfHealHint?: AiToolSelfHealHint;
+      };
+      auditStatus?: "unavailable";
+    };
 
 export type RegistryAuditInput = {
   requestId: string;
@@ -341,9 +362,9 @@ export async function executeToolCallWithRegistry(
     });
     if (!preflightAudited) throw new RegistryToolError("audit_unavailable", "审计不可用，工具未执行");
     throwIfAborted(context.signal);
-    const data = await entry.handler(parsedArguments, context);
+    const data = await entry.handler(parsedArguments, { ...context, invocationId });
     throwIfAborted(context.signal);
-    validateToolResult(name, data, entry.execution.maxResultCharacters);
+    validateToolResult(name, data, entry.execution.maxResultCharacters, entry.inputSchema);
     options.completeExecution?.();
     throwIfAborted(context.signal);
     const audited = await tryAudit(options.audit, {
@@ -391,8 +412,15 @@ export async function executeToolCallWithRegistry(
       : structuredClientError
         ? (structuredClientError.message || "工具参数或数据范围无效")
         : error instanceof Error
-          ? error.message.slice(0, 240)
+          ? error.message.slice(0, 480)
           : "工具调用失败";
+    // Security invariant: forbidden / access_denied / unknown_tool errors MUST NEVER
+    // attach self-heal details, schema hints, store enumerations or data samples.
+    const selfHealHint = error instanceof RegistryToolError
+      && error.details
+      && (code === "invalid_arguments" || code === "tool_result_too_large")
+      ? error.details
+      : undefined;
     const audited = await tryAudit(options.audit, {
       requestId: context.requestId,
       invocationId,
@@ -414,14 +442,25 @@ export async function executeToolCallWithRegistry(
         auditStatus: "unavailable",
       };
     }
-    return { ok: false, toolName: name, error: { code, message } };
+    return {
+      ok: false,
+      toolName: name,
+      error: selfHealHint
+        ? { code, message, details: selfHealHint, selfHealHint }
+        : { code, message },
+    };
   }
 }
 
 export class RegistryToolError extends Error {
-  constructor(readonly code: string, message: string) {
+  readonly code: string;
+  readonly details?: AiToolSelfHealHint;
+
+  constructor(code: string, message: string, details?: AiToolSelfHealHint) {
     super(message);
     this.name = "RegistryToolError";
+    this.code = code;
+    this.details = details;
   }
 }
 
@@ -441,18 +480,63 @@ async function tryAudit(
   }
 }
 
+function isIsoDateFieldSchema(path: string, schema: Record<string, unknown>): boolean {
+  const pattern = typeof schema.pattern === "string" ? schema.pattern : "";
+  if (pattern.includes("\\d{4}") && pattern.includes("\\d{2}")) return true;
+  const fieldName = path.split(".").at(-1) ?? "";
+  return /(?:^|_|-)?date$/i.test(fieldName) || /^(?:start|end|from|to)Date$/i.test(fieldName);
+}
+
 function validateSchemaNode(value: unknown, schema: Record<string, unknown>, path: string, root = false): void {
-  const fail = (message: string): never => { throw new RegistryToolError("invalid_arguments", `${path} ${message}`); };
-  if (Array.isArray(schema.enum) && !schema.enum.some((candidate) => Object.is(candidate, value))) fail("不在允许值中");
+  const fail = (message: string, details?: AiToolSelfHealHint): never => {
+    throw new RegistryToolError("invalid_arguments", `${path} ${message}`, details);
+  };
+  const expectedType = typeof schema.type === "string" ? schema.type : undefined;
+  if (Array.isArray(schema.enum) && !schema.enum.some((candidate) => Object.is(candidate, value))) {
+    const allowedValues = schema.enum.slice(0, 20);
+    fail(
+      `不在允许值中（允许值：${allowedValues.map((item) => JSON.stringify(item)).join(", ")}）`,
+      { field: path, ...(expectedType ? { expectedType } : {}), allowedValues },
+    );
+  }
   const type = schema.type;
   if (type === "object") {
-    if (!isRecord(value)) return fail("必须是对象");
     const properties = isRecord(schema.properties) ? schema.properties : {};
+    const validProperties = Object.keys(properties);
+    if (!isRecord(value)) {
+      return fail("必须是对象", { field: path, expectedType: "object", validProperties });
+    }
     const required = Array.isArray(schema.required) ? schema.required.filter((item): item is string => typeof item === "string") : [];
-    for (const key of required) if (!Object.hasOwn(value, key)) fail(`缺少必填字段 ${key}`);
+    for (const key of required) {
+      if (!Object.hasOwn(value, key)) {
+        const child = isRecord(properties[key]) ? (properties[key] as Record<string, unknown>) : {};
+        const childType = typeof child.type === "string" ? child.type : undefined;
+        const childEnum = Array.isArray(child.enum) ? child.enum.slice(0, 20) : undefined;
+        const dateExample = isIsoDateFieldSchema(`${path}.${key}`, child) ? "YYYY-MM-DD" : undefined;
+        const hints: string[] = [];
+        if (childType) hints.push(`期望类型：${childType}`);
+        if (childEnum) hints.push(`允许值：${childEnum.map((item) => JSON.stringify(item)).join(", ")}`);
+        if (dateExample) hints.push(`日期格式示例：${dateExample}`);
+        fail(
+          `缺少必填字段 ${key}${hints.length ? `（${hints.join("；")}）` : ""}`,
+          {
+            field: `${path}.${key}`,
+            ...(childType ? { expectedType: childType } : {}),
+            ...(childEnum ? { allowedValues: childEnum } : {}),
+            ...(dateExample ? { dateFormatExample: dateExample } : {}),
+            validProperties,
+          },
+        );
+      }
+    }
     if (schema.additionalProperties === false) {
       const unexpected = Object.keys(value).filter((key) => !Object.hasOwn(properties, key));
-      if (unexpected.length > 0) fail(`包含未声明字段 ${unexpected.join(", ")}`);
+      if (unexpected.length > 0) {
+        fail(
+          `包含未声明字段 ${unexpected.join(", ")}（合法参数：${validProperties.join(", ") || "无"}）`,
+          { field: `${path}.${unexpected[0]}`, expectedType: "object", validProperties },
+        );
+      }
     }
     for (const [key, item] of Object.entries(value)) {
       const child = properties[key];
@@ -461,29 +545,58 @@ function validateSchemaNode(value: unknown, schema: Record<string, unknown>, pat
     return;
   }
   if (type === "string") {
-    if (typeof value !== "string") return fail("必须是字符串");
+    const dateExample = isIsoDateFieldSchema(path, schema) ? "YYYY-MM-DD" : undefined;
+    if (typeof value !== "string") {
+      return fail(
+        `必须是字符串${dateExample ? `（日期格式示例：${dateExample}）` : ""}`,
+        { field: path, expectedType: "string", ...(dateExample ? { dateFormatExample: dateExample } : {}) },
+      );
+    }
     const length = Array.from(value).length;
-    if (typeof schema.minLength === "number" && length < schema.minLength) fail(`长度不能小于 ${schema.minLength}`);
-    if (typeof schema.maxLength === "number" && length > schema.maxLength) fail(`长度不能大于 ${schema.maxLength}`);
-    if (typeof schema.pattern === "string" && !new RegExp(schema.pattern).test(value)) fail("格式无效");
+    if (typeof schema.minLength === "number" && length < schema.minLength) {
+      fail(`长度不能小于 ${schema.minLength}`, { field: path, expectedType: "string" });
+    }
+    if (typeof schema.maxLength === "number" && length > schema.maxLength) {
+      fail(`长度不能大于 ${schema.maxLength}`, { field: path, expectedType: "string" });
+    }
+    if (typeof schema.pattern === "string" && !new RegExp(schema.pattern).test(value)) {
+      fail(
+        dateExample ? `格式无效，日期请使用 ${dateExample} 格式（如 2026-12-01）` : "格式无效",
+        { field: path, expectedType: "string", ...(dateExample ? { dateFormatExample: dateExample } : {}) },
+      );
+    }
     return;
   }
   if (type === "integer" || type === "number") {
-    if (typeof value !== "number" || !Number.isFinite(value) || (type === "integer" && !Number.isSafeInteger(value))) return fail(`必须是${type === "integer" ? "整数" : "数字"}`);
-    if (typeof schema.minimum === "number" && value < schema.minimum) fail(`不能小于 ${schema.minimum}`);
-    if (typeof schema.maximum === "number" && value > schema.maximum) fail(`不能大于 ${schema.maximum}`);
+    if (typeof value !== "number" || !Number.isFinite(value) || (type === "integer" && !Number.isSafeInteger(value))) {
+      return fail(`必须是${type === "integer" ? "整数" : "数字"}`, { field: path, expectedType: type });
+    }
+    if (typeof schema.minimum === "number" && value < schema.minimum) {
+      fail(`不能小于 ${schema.minimum}`, { field: path, expectedType: type });
+    }
+    if (typeof schema.maximum === "number" && value > schema.maximum) {
+      fail(`不能大于 ${schema.maximum}`, { field: path, expectedType: type });
+    }
     return;
   }
-  if (type === "boolean" && typeof value !== "boolean") fail("必须是布尔值");
+  if (type === "boolean" && typeof value !== "boolean") {
+    fail("必须是布尔值", { field: path, expectedType: "boolean" });
+  }
   if (type === "array") {
-    if (!Array.isArray(value)) return fail("必须是数组");
-    if (typeof schema.minItems === "number" && value.length < schema.minItems) fail(`元素不能少于 ${schema.minItems}`);
-    if (typeof schema.maxItems === "number" && value.length > schema.maxItems) fail(`元素不能多于 ${schema.maxItems}`);
-    if (schema.uniqueItems === true && hasDuplicateItem(value)) fail("元素不能重复");
+    if (!Array.isArray(value)) return fail("必须是数组", { field: path, expectedType: "array" });
+    if (typeof schema.minItems === "number" && value.length < schema.minItems) {
+      fail(`元素不能少于 ${schema.minItems}`, { field: path, expectedType: "array" });
+    }
+    if (typeof schema.maxItems === "number" && value.length > schema.maxItems) {
+      fail(`元素不能多于 ${schema.maxItems}`, { field: path, expectedType: "array" });
+    }
+    if (schema.uniqueItems === true && hasDuplicateItem(value)) {
+      fail("元素不能重复", { field: path, expectedType: "array" });
+    }
     if (isRecord(schema.items)) value.forEach((item, index) => validateSchemaNode(item, schema.items as Record<string, unknown>, `${path}[${index}]`));
     return;
   }
-  if (!root && typeof type !== "string") fail("schema 缺少类型声明");
+  if (!root && typeof type !== "string") fail("schema 缺少类型声明", { field: path });
 }
 
 /**
@@ -535,7 +648,36 @@ function validatePolicyInteger(
   }
 }
 
-function validateToolResult(toolName: string, value: unknown, maxCharacters: number): asserts value is Record<string, unknown> {
+function buildNarrowingSuggestions(inputSchema?: JsonSchema): string[] {
+  const props = inputSchema && isRecord(inputSchema.properties) ? Object.keys(inputSchema.properties) : [];
+  const propSet = new Set(props);
+  const suggestions: string[] = [];
+  if (propSet.has("startDate") || propSet.has("endDate") || propSet.has("fromDate") || propSet.has("toDate") || propSet.has("days")) {
+    suggestions.push("缩短日期区间（调整 startDate/endDate 为更短自然日范围）");
+  }
+  if (propSet.has("limit") || propSet.has("pageSize") || propSet.has("endRow") || propSet.has("maxRows")) {
+    suggestions.push("调小单次返回行数（降低 limit/pageSize 或缩小 startRow~endRow）");
+  }
+  if (propSet.has("columns") || propSet.has("targetColumns") || propSet.has("fields")) {
+    suggestions.push("使用 columns 仅选择分析必需的标量列");
+  }
+  const filterProps = ["shopName", "shop", "platform", "storeKey", "sku", "skuId", "spuId", "productCode", "category", "warehouse", "sheet"]
+    .filter((key) => propSet.has(key));
+  if (filterProps.length > 0) {
+    suggestions.push(`按单店、SKU 或维度过滤（如指定 ${filterProps.slice(0, 4).join("/")}）`);
+  }
+  if (suggestions.length === 0) {
+    suggestions.push("缩小查询范围或分页读取");
+  }
+  return suggestions;
+}
+
+function validateToolResult(
+  toolName: string,
+  value: unknown,
+  maxCharacters: number,
+  inputSchema?: JsonSchema,
+): asserts value is Record<string, unknown> {
   if (!isRecord(value)) throw new RegistryToolError("invalid_tool_result", "工具结果必须是 JSON 对象");
   let serialized: string | undefined;
   try {
@@ -545,6 +687,15 @@ function validateToolResult(toolName: string, value: unknown, maxCharacters: num
   }
   if (typeof serialized !== "string") throw new RegistryToolError("invalid_tool_result", "工具结果无法序列化为 JSON");
   if (serialized.length > maxCharacters) {
-    throw new RegistryToolError("tool_result_too_large", `工具结果信封超过 ${maxCharacters} 字符上限，请缩小查询范围或 limit`);
+    const narrowingSuggestions = buildNarrowingSuggestions(inputSchema);
+    throw new RegistryToolError(
+      "tool_result_too_large",
+      `工具结果信封共 ${serialized.length} 字符，超过 ${maxCharacters} 字符上限。建议缩窄参数：${narrowingSuggestions.join("；")}`,
+      {
+        actualChars: serialized.length,
+        maxChars: maxCharacters,
+        narrowingSuggestions,
+      },
+    );
   }
 }

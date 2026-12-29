@@ -4,6 +4,8 @@ import { lazy, Suspense, type KeyboardEvent } from "react";
 import { useMemo, useState } from "react";
 
 import type { AiPageContext } from "@/lib/ai/page-context";
+import type { AiProjectScopeSummary } from "@/lib/ai/model-generation";
+import { PROJECT_CHAT_EVENT, projectChatStorageKey, type ProjectChatIntentPayload } from "@/lib/ai/handoff-builder";
 import type { ModuleViewKey } from "./shell/navigation-catalog";
 import type { AppCurrentUser } from "./shell/view-contract";
 
@@ -263,6 +265,19 @@ export default function AiModuleView({
         <AiProjectsPanel
           section={agentsTab === "drafts" ? "drafts" : "projects"}
           onPendingDraftCountChange={setPendingDraftCount}
+          onStartProjectChat={(scope: AiProjectScopeSummary) => {
+            const intent: ProjectChatIntentPayload = {
+              ...scope,
+              nonce: Date.now(),
+            };
+            try {
+              sessionStorage.setItem(projectChatStorageKey(currentUser?.email), JSON.stringify(intent));
+            } catch { /* Event dispatch still handles mounted workspace. */ }
+            if (typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
+              window.dispatchEvent(new CustomEvent<ProjectChatIntentPayload>(PROJECT_CHAT_EVENT, { detail: intent }));
+            }
+            onModuleViewChange("assistant");
+          }}
         />
       </Suspense>
     </div>}

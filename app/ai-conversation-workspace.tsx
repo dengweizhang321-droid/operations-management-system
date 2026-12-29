@@ -4,6 +4,7 @@ import { Component, lazy, Suspense, useCallback, useEffect, useRef, useState, ty
 import { AiConversationShell } from "./ai-conversation-shell";
 import { AiPendingDraftsBar } from "./ai-pending-drafts-bar";
 import type { BrowserContinueHandler } from "./ai-browser-action-card";
+import { PROJECT_CHAT_EVENT, projectChatStorageKey, type AiStructuredHandoffPayload } from "@/lib/ai/handoff-builder";
 import type { ModuleViewKey } from "./shell/navigation-catalog";
 
 const Chat = lazy(() => import("./ai-assistant-view"));
@@ -29,14 +30,19 @@ export default function AiConversationWorkspace({ onModuleViewChange, requestedM
   // handoffApplied below, which clears this back to null -- that clearing,
   // not a nonce comparison inside Agent, is what prevents the same handoff
   // from being applied twice. Never sent automatically.
-  const [handoffTask, setHandoffTask] = useState<{ text: string; nonce: number; owner: string; preferredEngine?: "codex"; files?: File[] } | null>(null);
+  const [handoffTask, setHandoffTask] = useState<{ text: string; nonce: number; owner: string; preferredEngine?: "codex"; files?: File[]; structuredHandoff?: AiStructuredHandoffPayload } | null>(null);
   const storageKey = `ai-conversation-mode:${props.currentUser?.email ?? "anonymous"}`;
   const agentKey = JSON.stringify([storageKey, props.currentUser?.role, !!props.currentUser?.scopeRestricted]);
   useEffect(() => {
     try {
+      const pendingProjectIntent = sessionStorage.getItem(projectChatStorageKey(props.currentUser?.email));
+      if (pendingProjectIntent) {
+        setMode("chat");
+        return;
+      }
       if (localStorage.getItem(storageKey) === "agent") { setMode("agent"); setAgentVisited(true); }
     } catch { /* Switching remains available without local preferences. */ }
-  }, [storageKey]);
+  }, [storageKey, props.currentUser?.email]);
   const changeMode = useCallback((next: Mode) => {
     setMode(next);
     if (next === "agent") setAgentVisited(true);
@@ -48,8 +54,14 @@ export default function AiConversationWorkspace({ onModuleViewChange, requestedM
     lastRequestedModeNonce.current = requestedMode.nonce;
     changeMode(requestedMode.mode);
   }, [requestedMode, changeMode]);
-  const handoffToAgent = (payload: { task: string; reason: string; preferredEngine?: "codex"; files?: File[] }) => {
-    setHandoffTask({ text: payload.task, nonce: Date.now(), owner: agentKey, preferredEngine: payload.preferredEngine, files: payload.files });
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.addEventListener !== "function") return;
+    const onOpenProjectChat = () => changeMode("chat");
+    window.addEventListener(PROJECT_CHAT_EVENT, onOpenProjectChat);
+    return () => window.removeEventListener?.(PROJECT_CHAT_EVENT, onOpenProjectChat);
+  }, [changeMode]);
+  const handoffToAgent = (payload: { task: string; reason: string; preferredEngine?: "codex"; files?: File[]; structuredHandoff?: AiStructuredHandoffPayload }) => {
+    setHandoffTask({ text: payload.task, nonce: Date.now(), owner: agentKey, preferredEngine: payload.preferredEngine, files: payload.files, structuredHandoff: payload.structuredHandoff });
     changeMode("agent");
   };
   // Tracking "applied" here (not in a ref inside Agent) survives Agent

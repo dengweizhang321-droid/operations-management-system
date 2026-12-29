@@ -87,13 +87,77 @@ function renderHighlightedCell(children: ReactNode, inChangeContext: boolean): R
   return children;
 }
 
+const EVIDENCE_TAG_RE = /\[#E([1-9]\d?)\]/g;
+
+const EvidenceHandlerContext = createContext<((evidenceId: string) => void) | undefined>(undefined);
+const CodexMapContext = createContext<CodexLinks | undefined>(undefined);
+
+function MarkdownAnchor({
+  href,
+  children,
+}: {
+  href?: string;
+  children?: ReactNode;
+  node?: unknown;
+}) {
+  const codex = useContext(CodexMapContext);
+  return codex ? codexLink(codex, href ?? "", children) : <a href={href} target="_blank" rel="noopener noreferrer">{children}</a>;
+}
+
+function renderEvidenceInlineNodes(children: ReactNode, onSelectEvidence?: (evidenceId: string) => void): ReactNode {
+  if (!onSelectEvidence) return children;
+  if (typeof children === "string") {
+    if (!children.includes("[#E")) return children;
+    const parts: ReactNode[] = [];
+    let lastIndex = 0;
+    let match: RegExpExecArray | null;
+    EVIDENCE_TAG_RE.lastIndex = 0;
+    while ((match = EVIDENCE_TAG_RE.exec(children)) !== null) {
+      if (match.index > lastIndex) parts.push(children.slice(lastIndex, match.index));
+      const evidenceId = `#E${match[1]}`;
+      parts.push(
+        <button
+          key={`ev-${match.index}-${evidenceId}`}
+          type="button"
+          className="ai-evidence-inline-pill"
+          data-evidence-id={evidenceId}
+          title={`核对原始依据 ${evidenceId}`}
+          onClick={() => onSelectEvidence(evidenceId)}
+        >
+          {evidenceId}
+        </button>,
+      );
+      lastIndex = match.index + match[0].length;
+    }
+    if (parts.length === 0) return children;
+    if (lastIndex < children.length) parts.push(children.slice(lastIndex));
+    return parts;
+  }
+  if (Array.isArray(children)) {
+    return children.map((child, idx) => {
+      const rendered = renderEvidenceInlineNodes(child, onSelectEvidence);
+      return isValidElement(rendered) ? cloneElement(rendered, { key: rendered.key ?? idx }) : rendered;
+    });
+  }
+  if (isValidElement<{ children?: ReactNode; node?: { tagName?: string } }>(children) && children.props.children !== undefined) {
+    if (children.type === MarkdownAnchor || children.props.node?.tagName === "a") return children;
+    const tag = typeof children.type === "string" ? children.type : "";
+    if (tag === "code" || tag === "pre" || tag === "a" || tag === "button") return children;
+    const next = renderEvidenceInlineNodes(children.props.children, onSelectEvidence);
+    return next === children.props.children ? children : cloneElement(children, undefined, next);
+  }
+  return children;
+}
+
 function HighlightedTd({ children, node, ...rest }: { children?: ReactNode; node?: unknown } & Record<string, unknown>) {
   const { headers } = useContext(TableMetaContext);
   const { rowLabel, cellIndexes } = useContext(RowMetaContext);
+  const onSelectEvidence = useContext(EvidenceHandlerContext);
   const colIdx = node && typeof node === "object" ? cellIndexes.get(node) : undefined;
   const header = colIdx !== undefined ? headers[colIdx] ?? "" : "";
   const inChangeContext = isChangeLabel(header) || (colIdx !== undefined && colIdx > 0 && isChangeLabel(rowLabel));
-  return <td {...rest}>{renderHighlightedCell(children, inChangeContext)}</td>;
+  const highlighted = renderHighlightedCell(children, inChangeContext);
+  return <td {...rest}>{renderEvidenceInlineNodes(highlighted, onSelectEvidence)}</td>;
 }
 
 function extractText(node: ReactNode): string {
@@ -244,8 +308,8 @@ function codexLink(links: CodexLinks, url: string, children: ReactNode, image = 
     : <span>{children}</span>;
 }
 
-function AiMarkdownInner({ content, partial = false, expandTables = false, codex, analysis, onOpenTableCanvas }: {
-  content: string; partial?: boolean; expandTables?: boolean; codex?: CodexLinks; analysis?: AnalysisOptions; onOpenTableCanvas?: (payload: CanvasPayload) => void;
+function AiMarkdownInner({ content, partial = false, expandTables = false, codex, analysis, onOpenTableCanvas, onSelectEvidence }: {
+  content: string; partial?: boolean; expandTables?: boolean; codex?: CodexLinks; analysis?: AnalysisOptions; onOpenTableCanvas?: (payload: CanvasPayload) => void; onSelectEvidence?: (evidenceId: string) => void;
 }) {
   // Inspect real Markdown nodes so an example inside another code block
   // cannot suppress a chart. Positions still point to the unmodified reply.
@@ -285,12 +349,17 @@ function AiMarkdownInner({ content, partial = false, expandTables = false, codex
     }
   };
   return (
+    <CodexMapContext.Provider value={codex}>
+    <EvidenceHandlerContext.Provider value={partial ? undefined : onSelectEvidence}>
     <div className="ai-workbench-markdown">
       <Markdown
         remarkPlugins={[remarkGfm, remarkCjkFriendly, remarkCjkFriendlyGfmStrikethrough, inspectAnalysis]}
         urlTransform={url => codex && url.startsWith("sandbox:/") ? url : defaultUrlTransform(url)}
         skipHtml
         components={{
+          p: ({ children, node: _node, ...rest }) => { void _node; return <p {...rest}>{renderEvidenceInlineNodes(children, partial ? undefined : onSelectEvidence)}</p>; },
+          li: ({ children, node: _node, ...rest }) => { void _node; return <li {...rest}>{renderEvidenceInlineNodes(children, partial ? undefined : onSelectEvidence)}</li>; },
+          blockquote: ({ children, node: _node, ...rest }) => { void _node; return <blockquote {...rest}>{renderEvidenceInlineNodes(children, partial ? undefined : onSelectEvidence)}</blockquote>; },
           aside: ({ children }) => ready ? <aside className="cx-analysis">
             <AnalysisQuestion question={extractText(children)} followUp={analysis?.followUp}/>
           </aside> : <aside>{children}</aside>,
@@ -339,13 +408,15 @@ function AiMarkdownInner({ content, partial = false, expandTables = false, codex
             }
             return <pre>{children}</pre>;
           },
-          a: ({ href, children }) => codex ? codexLink(codex, href ?? "", children) : <a href={href} target="_blank" rel="noopener noreferrer">{children}</a>,
+          a: MarkdownAnchor,
           img: ({ alt, src }) => codex ? codexLink(codex, typeof src === "string" ? src : "", alt || "查看图片", true) : <span className="ai-workbench-image-note">[图片：{alt || "请查看关联产物"}]</span>,
         }}
       >
         {visibleAiMarkdown(content, partial)}
       </Markdown>
     </div>
+    </EvidenceHandlerContext.Provider>
+    </CodexMapContext.Provider>
   );
 }
 

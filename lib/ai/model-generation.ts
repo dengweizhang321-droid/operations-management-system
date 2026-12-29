@@ -71,6 +71,102 @@ export type AiClarification = {
   options: AiClarificationOption[];
   allowFreeform?: boolean;
 };
+
+export interface AiComposerMentionItem {
+  id: string;
+  kind: "shop" | "product" | "project" | "file";
+  label: string;
+  insertText: string;
+  subtitle: string;
+  platform?: string;
+  storeId?: string;
+  version?: string;
+  refId?: string;
+}
+
+export interface AiMentionSearchResponse {
+  items: AiComposerMentionItem[];
+  scoped: boolean;
+}
+
+export interface AiEvidenceMetric {
+  label: string;
+  value: string;
+  unit?: string;
+  numeratorLabel?: string;
+  numeratorValue?: string;
+  denominatorLabel?: string;
+  denominatorValue?: string;
+  formulaNote?: string;
+  isCostSensitive?: boolean;
+}
+
+export interface AiEvidenceItemSummary {
+  evidenceId: string;
+  toolName: string;
+  sourceLabel: string;
+  sourceDomain: string;
+  dataCutoffDate?: string;
+  period?: { startDate?: string; endDate?: string; days?: number };
+}
+
+export interface AiEvidenceItem extends AiEvidenceItemSummary {
+  sourceRevision?: string;
+  filtersApplied: Record<string, string>;
+  metrics: AiEvidenceMetric[];
+  columns: string[];
+  sampleRows: Array<Record<string, string | number | null>>;
+  costRedacted?: boolean;
+}
+
+export interface AiMessageEvidenceResponse {
+  messageId: string;
+  conversationId: string;
+  canViewCost: boolean;
+  costRedacted: boolean;
+  redactionNotice?: string;
+  items: AiEvidenceItem[];
+}
+
+export interface AiDataFreshnessPreflight {
+  executed: boolean;
+  domains: string[];
+  salesCutoffDate?: string | null;
+  inventoryCutoffDate?: string | null;
+  boundaryNote: string;
+}
+
+export interface AiEphemeralInfo {
+  enabled: boolean;
+  expiresAt?: string | null;
+}
+
+export interface AiProjectScopeSummary {
+  projectId: string;
+  projectName: string;
+  hasInstructions: boolean;
+  instructionsChars: number;
+  fileCount: number;
+  fileNames: string[];
+  noteCount: number;
+}
+
+export interface AiStagedAttachmentSummary {
+  attachmentId: string;
+  fileName: string;
+  version: number;
+  docKind: string;
+  totalSheets?: number;
+  totalRows?: number;
+  totalCols?: number;
+  truncatedRows?: number;
+  formulaCellCount?: number;
+  uncachedFormulaCount?: number;
+  pageCount?: number;
+  scannedOrChartPages?: number[];
+  expiresAt: string;
+}
+
 export type AiExecutionInfo = {
   attachments?: AiMessageAttachmentInfo[];
   toolSteps?: AiToolStepInfo[];
@@ -78,6 +174,11 @@ export type AiExecutionInfo = {
   incompleteConclusion?: boolean;
   stageTimings?: AiStageTimings;
   clarification?: AiClarification;
+  evidenceItems?: AiEvidenceItemSummary[];
+  dataFreshnessPreflight?: AiDataFreshnessPreflight;
+  ephemeral?: AiEphemeralInfo;
+  projectScopeSummary?: AiProjectScopeSummary | null;
+  stagedAttachments?: AiStagedAttachmentSummary[];
   inputTokens?: number | null; outputTokens?: number | null; reasoningTokens?: number | null;
   cachedInputTokens?: number | null; cacheWriteTokens?: number | null;
   durationMs?: number; providerCalls?: number; usageReportedCalls?: number; toolCalls?: number;
@@ -119,3 +220,5 @@ export type AiExecutionInfo = {
   // request was Auto.
   conversationSettings?: { thinkingLevel: string | null; effectiveThinkingLevel: string | null; promptPreset: string; extraInstructions: boolean; autoThinkingSelected?: boolean };
 };
+
+export type ModelGenerationMeta = AiExecutionInfo;
