@@ -1652,7 +1652,7 @@ def generate_selfop_rebate_reconciliation_workbook(
         covered_month_range = [min_m, max_m]
         coverage_period_text = f"单据覆盖期间：{min_m} 至 {max_m}（跨月全期间滚动核销）"
         if unattributed_count > 0:
-            coverage_period_text += f"；另含未归属月份单据 {unattributed_count} 笔"
+            coverage_period_text += f"；其中未归属扣款月单据 {unattributed_count} 笔"
     elif not normalized_docs and included_bill_count == 0:
         covered_month_range = []
         coverage_period_text = "单据覆盖期间：暂无已入库自营对账或物流账单单据（跨月全期间滚动核销）"

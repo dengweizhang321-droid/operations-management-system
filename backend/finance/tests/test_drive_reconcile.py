@@ -1715,6 +1715,32 @@ class FinanceDriveIngestAndReconcileTests(TestCase):
             "单据覆盖期间：未归属月份单据共 1 笔（跨月全期间滚动核销）",
         )
 
+        # Real-world VC rows with bizDate months but no separate deductionMonth
+        biz_only_wb = generate_selfop_rebate_reconciliation_workbook(
+            selfop_recon_rows=[
+                {
+                    "docCode": "BIZ-ONLY-1",
+                    "shopName": "马思图自营",
+                    "rootType": "返利",
+                    "bizDate": "2026-02-15",
+                    "amountCents": -300,
+                },
+                {
+                    "docCode": "BIZ-ONLY-2",
+                    "shopName": "马思图自营",
+                    "rootType": "返利",
+                    "bizDate": "2026-12-20",
+                    "amountCents": -200,
+                },
+            ],
+            logistics_bill_rows=[],
+        )
+        self.assertEqual(biz_only_wb["coveredMonthRange"], ["2026-02", "2026-12"])
+        self.assertEqual(
+            biz_only_wb["coveragePeriodText"],
+            "单据覆盖期间：2026-02 至 2026-12（跨月全期间滚动核销）；其中未归属扣款月单据 2 笔",
+        )
+
     def test_s2_3_loopback_http_bypasses_proxy_env_and_unique_req_id(self) -> None:
         from http.server import BaseHTTPRequestHandler
         from finance import drive_ingest, reconcile_service
