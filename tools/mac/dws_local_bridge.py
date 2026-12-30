@@ -834,11 +834,16 @@ def build_command_invocation(command: str, p: dict[str, Any]) -> tuple[list[str]
             "cc": "+list-cc",
             "executed": "+list-executed",
         }.get(scope, "+list-pending")
-        limit = _clamp_int(p.get("limit"), 20, 1, 50)
+        max_limit = 50 if sub == "+list-pending" else 20
+        limit = _clamp_int(p.get("limit"), 20, 1, max_limit)
         now = datetime.now(SHANGHAI_TZ)
         start = _clean_str(p.get("start"), 64)
         end = _clean_str(p.get("end"), 64)
-        args = ["oa", sub, "--limit", str(limit)]
+        args = ["oa", sub]
+        if sub != "+list-pending":
+            page = _clamp_int(p.get("page"), 1, 1, 50)
+            args += ["--page", str(page)]
+        args += ["--limit", str(limit)]
         if sub == "+list-pending":
             start_ms = _normalize_oa_epoch_ms(start, default_dt=now - timedelta(days=90), end_of_day=False)
             end_ms = _normalize_oa_epoch_ms(end, default_dt=now, end_of_day=True)
@@ -1222,28 +1227,37 @@ def _ts_to_shanghai_iso(val: Any) -> str | None:
 
 def _extract_self_identity(payload: Any) -> tuple[str, str]:
     """Extract (self_id, self_name) in memory only; never returned directly to callers."""
-    if not isinstance(payload, dict):
+    if not isinstance(payload, (dict, list)):
         return "", ""
-    containers: list[dict[str, Any]] = [payload]
-    for k in ("result", "data", "user"):
-        v = payload.get(k)
-        if isinstance(v, dict):
-            containers.append(v)
-            for k2 in ("data", "user", "result"):
-                v2 = v.get(k2)
-                if isinstance(v2, dict):
-                    containers.append(v2)
+    containers: list[dict[str, Any]] = []
+    queue: list[tuple[Any, int]] = [(payload, 0)]
+    while queue:
+        node, depth = queue.pop(0)
+        if depth > 4:
+            continue
+        if isinstance(node, list):
+            for elem in node[:5]:
+                if isinstance(elem, (dict, list)):
+                    queue.append((elem, depth + 1))
+            continue
+        if not isinstance(node, dict):
+            continue
+        containers.append(node)
+        for k in ("result", "data", "user", "orgEmployeeModel", "employee", "profile"):
+            v = node.get(k)
+            if isinstance(v, (dict, list)):
+                queue.append((v, depth + 1))
     self_id = ""
     self_name = ""
     for c in containers:
         if not self_id:
-            for id_key in ("userId", "userid", "openDingTalkId", "staffId", "id"):
+            for id_key in ("userId", "userid", "orgUserId", "openDingTalkId", "staffId", "id"):
                 cand = _clean_str(c.get(id_key), 128)
                 if cand:
                     self_id = cand
                     break
         if not self_name:
-            for name_key in ("name", "nick", "displayName", "userName"):
+            for name_key in ("orgUserName", "name", "nick", "displayName", "userName"):
                 cand = _clean_str(c.get(name_key), 128)
                 if cand:
                     self_name = cand
@@ -1512,23 +1526,34 @@ def _handle_trace_dingtalk_daily(p: dict[str, Any]) -> tuple[int, dict[str, Any]
             return 0
         return max(1, min(cap, int(rem)))
 
-    def _run_bounded(label: str, args: list[str], cap: int = 12) -> tuple[str, Any]:
-        t = _remaining_timeout(cap)
-        if t <= 0:
-            _add_warning(f"{label}: budget_exhausted")
-            return "timeout", None
-        try:
-            rc, parsed, err = _run_dws(args, timeout=t)
-        except subprocess.TimeoutExpired:
-            _add_warning(f"{label}: timeout({t}s)")
-            return "timeout", None
-        except Exception as exc:
-            _add_warning(f"{label}: {type(exc).__name__}")
-            return "error", None
-        if rc != 0:
+    def _run_bounded(label: str, args: list[str], cap: int = 12, *, retry_transient: bool = False) -> tuple[str, Any]:
+        attempts = 2 if retry_transient else 1
+        for attempt in range(attempts):
+            t = _remaining_timeout(cap)
+            if t <= 0:
+                _add_warning(f"{label}: budget_exhausted")
+                return "timeout", None
+            try:
+                rc, parsed, err = _run_dws(args, timeout=t)
+            except subprocess.TimeoutExpired:
+                _add_warning(f"{label}: timeout({t}s)")
+                return "timeout", None
+            except Exception as exc:
+                _add_warning(f"{label}: {type(exc).__name__}")
+                return "error", None
+            if rc == 0:
+                return "ok", parsed
+            err_low = (err or "").lower()
+            is_transient = any(
+                marker in err_low
+                for marker in ("retryable", "internal server error", "page_read_failed", "too many requests")
+            )
+            if attempt + 1 < attempts and is_transient and _remaining_timeout(cap) >= 3:
+                time.sleep(0.3)
+                continue
             _add_warning(f"{label}: dws_rc_{rc} ({err[:120]})")
             return "error", None
-        return "ok", parsed
+        return "error", None
 
     def task_sent_messages() -> tuple[str, dict[str, Any]]:
         # Resolve self identity inside this task so other 7 tasks start immediately in parallel.
@@ -1557,7 +1582,7 @@ def _handle_trace_dingtalk_daily(p: dict[str, Any]) -> tuple[int, dict[str, Any]
         for m in items:
             gname = _msg_group_name(m)
             sname = _msg_sender_name(m)
-            raw_t = m.get("createAt") or m.get("sendTime") or m.get("timestamp") or m.get("time")
+            raw_t = m.get("createAt") or m.get("createTime") or m.get("sendTime") or m.get("timestamp") or m.get("time")
             if _is_excluded_group(gname, exclude_set) or _is_bot_sender(sname, m):
                 continue
             if not _in_time_window(raw_t, start_ts, end_ts):
@@ -1567,8 +1592,9 @@ def _handle_trace_dingtalk_daily(p: dict[str, Any]) -> tuple[int, dict[str, Any]
                 "groupName": gname,
                 "messageType": _clean_str(m.get("msgType") or m.get("messageType") or m.get("type") or "text", 32),
                 "text": _scrub_trace_text(_msg_text_body(m, 240), 240),
+                "_cid": _clean_str(m.get("conversationId") or m.get("cid"), 200),
             })
-        return "ok", {"selfResolved": True, "items": cleaned[:80]}
+        return "ok", {"selfResolved": True, "items": cleaned[:100]}
 
     def task_chat_files() -> tuple[str, list[dict[str, Any]]]:
         st, data = _run_bounded(
@@ -1591,7 +1617,7 @@ def _handle_trace_dingtalk_daily(p: dict[str, Any]) -> tuple[int, dict[str, Any]
         for m in items:
             gname = _msg_group_name(m)
             sname = _msg_sender_name(m)
-            raw_t = m.get("createAt") or m.get("sendTime") or m.get("timestamp") or m.get("time")
+            raw_t = m.get("createAt") or m.get("createTime") or m.get("sendTime") or m.get("timestamp") or m.get("time")
             if _is_excluded_group(gname, exclude_set) or _is_bot_sender(sname, m):
                 continue
             if not _in_time_window(raw_t, start_ts, end_ts):
@@ -1604,10 +1630,11 @@ def _handle_trace_dingtalk_daily(p: dict[str, Any]) -> tuple[int, dict[str, Any]
                 "sentAt": _ts_to_shanghai_iso(raw_t),
                 "groupName": gname,
                 "senderName": sname,
+                "_cid": _clean_str(m.get("conversationId") or m.get("cid"), 200),
             })
-        return "ok", cleaned[:60]
+        return "ok", cleaned[:80]
 
-    def task_conversations() -> tuple[str, list[dict[str, Any]]]:
+    def task_conversations() -> tuple[str, dict[str, Any]]:
         st, data = _run_bounded(
             "conversations",
             [
@@ -1620,22 +1647,30 @@ def _handle_trace_dingtalk_daily(p: dict[str, Any]) -> tuple[int, dict[str, Any]
             ],
         )
         if st != "ok":
-            return st, []
+            return st, {"items": [], "cidMap": {}}
         raw_convs = _extract_list_from_dws(data, ("conversations", "chats", "items", "list"))
         convs: list[dict[str, Any]] = []
+        cid_map: dict[str, str] = {}
         for c in raw_convs:
             title = _clean_str(c.get("title") or c.get("name") or c.get("groupName") or "", 200)
+            cid = _clean_str(c.get("conversationId") or c.get("cid") or "", 200)
+            if cid and title:
+                cid_map[cid] = title
             if _is_excluded_group(title, exclude_set):
                 continue
             convs.append({
                 "title": title,
                 "type": _clean_str(c.get("type") or c.get("chatType") or "", 32),
                 "lastActiveAt": _ts_to_shanghai_iso(
-                    c.get("lastMessageTime") or c.get("lastActiveTime") or c.get("updateTime") or c.get("modifyTime")
+                    c.get("latestMessageTime")
+                    or c.get("lastMessageTime")
+                    or c.get("lastActiveTime")
+                    or c.get("updateTime")
+                    or c.get("modifyTime")
                 ),
                 "messageCount": c.get("messageCount") if isinstance(c.get("messageCount"), int) else None,
             })
-        return "ok", convs[:50]
+        return "ok", {"items": convs[:50], "cidMap": cid_map}
 
     def task_project_groups() -> tuple[str, list[dict[str, Any]]]:
         # Query configured projectGroups directly so noisy groups never crowd them out.
@@ -1692,16 +1727,27 @@ def _handle_trace_dingtalk_daily(p: dict[str, Any]) -> tuple[int, dict[str, Any]
         viewed: list[dict[str, Any]] = []
         statuses: list[str] = []
         for op_type, label, target_list in (("1", "driveEdited", edited), ("0", "driveViewed", viewed)):
-            st, data = _run_bounded(label, ["drive", "+recent", "--operate-type", op_type, "--limit", "20", "--format", "json"])
+            st, data = _run_bounded(
+                label,
+                ["drive", "+recent", "--operate-type", op_type, "--limit", "20", "--format", "json"],
+                retry_transient=True,
+            )
             statuses.append(st)
             if st != "ok":
                 continue
             items = _extract_drive_items(data)
             for it in items:
                 raw_t = (
-                    it.get("modifyTime") or it.get("updateTime") or it.get("operateTime")
+                    it.get("modifyTime")
+                    or it.get("updateTime")
+                    or it.get("operateTime")
+                    or it.get("accessTime")
+                    or it.get("lastAccessTime")
                     if op_type == "1"
-                    else it.get("accessTime") or it.get("lastAccessTime") or it.get("operateTime") or it.get("modifyTime")
+                    else it.get("accessTime")
+                    or it.get("lastAccessTime")
+                    or it.get("operateTime")
+                    or it.get("modifyTime")
                 )
                 ts = _parse_any_timestamp_seconds(raw_t)
                 if ts is None or not (start_ts <= ts < end_ts):
@@ -1722,13 +1768,15 @@ def _handle_trace_dingtalk_daily(p: dict[str, Any]) -> tuple[int, dict[str, Any]
                 "oa", "+list-submitted",
                 "--create-time-from", start_date,
                 "--create-time-to", end_date,
-                "--limit", "30",
+                "--page", "1",
+                "--limit", "20",
                 "--format", "json",
             ],
+            retry_transient=True,
         )
         if st != "ok":
             return st, []
-        items = _extract_list_from_dws(data, ("items", "list", "records", "instances"))[:30]
+        items = _extract_list_from_dws(data, ("items", "list", "records", "instances"))[:20]
         return "ok", [_project_oa_item(it) for it in items]
 
     def task_oa_executed() -> tuple[str, list[dict[str, Any]]]:
@@ -1738,13 +1786,15 @@ def _handle_trace_dingtalk_daily(p: dict[str, Any]) -> tuple[int, dict[str, Any]
                 "oa", "+list-executed",
                 "--finish-time-from", start_date,
                 "--finish-time-to", end_date,
-                "--limit", "30",
+                "--page", "1",
+                "--limit", "20",
                 "--format", "json",
             ],
+            retry_transient=True,
         )
         if st != "ok":
             return st, []
-        items = _extract_list_from_dws(data, ("items", "list", "records", "instances"))[:30]
+        items = _extract_list_from_dws(data, ("items", "list", "records", "instances"))[:20]
         return "ok", [_project_oa_item(it) for it in items]
 
     def task_calendar() -> tuple[str, list[dict[str, Any]]]:
@@ -1817,7 +1867,28 @@ def _handle_trace_dingtalk_daily(p: dict[str, Any]) -> tuple[int, dict[str, Any]
         pool.shutdown(wait=False, cancel_futures=True)
 
     sent_block = results.get("sentMessages") if isinstance(results.get("sentMessages"), dict) else {}
+    conv_block = results.get("conversations") if isinstance(results.get("conversations"), dict) else {}
+    cid_map = conv_block.get("cidMap") if isinstance(conv_block.get("cidMap"), dict) else {}
     drive_block = results.get("driveRecent") if isinstance(results.get("driveRecent"), dict) else {}
+
+    def _enrich_and_filter_group(raw_items: list[dict[str, Any]], cap_n: int) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for item in raw_items:
+            cid = item.pop("_cid", "")
+            gname = item.get("groupName") or ""
+            if not gname and cid and cid in cid_map:
+                gname = cid_map[cid]
+                item["groupName"] = gname
+            if _is_excluded_group(gname, exclude_set):
+                continue
+            out.append(item)
+            if len(out) >= cap_n:
+                break
+        return out
+
+    sent_items = _enrich_and_filter_group(list(sent_block.get("items") or []), 80)
+    chat_file_items = _enrich_and_filter_group(list(results.get("chatFiles") or []), 60)
+
     with warnings_lock:
         warnings_snapshot = list(warnings)
 
@@ -1833,9 +1904,9 @@ def _handle_trace_dingtalk_daily(p: dict[str, Any]) -> tuple[int, dict[str, Any]
             "elapsedMs": elapsed_ms,
             "sectionStatus": section_status,
             "warnings": warnings_snapshot,
-            "sentMessages": sent_block.get("items") or [],
-            "chatFiles": results.get("chatFiles") or [],
-            "conversations": results.get("conversations") or [],
+            "sentMessages": sent_items,
+            "chatFiles": chat_file_items,
+            "conversations": conv_block.get("items") or [],
             "projectGroupMessages": results.get("projectGroupMessages") or [],
             "driveRecent": {
                 "edited": drive_block.get("edited") or [],
