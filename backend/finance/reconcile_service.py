@@ -22,7 +22,8 @@ import time
 import unicodedata
 from typing import Any
 import urllib.request
-from urllib.parse import urlparse
+from urllib.parse import urlencode, urlparse
+import uuid
 import zipfile
 from xml.sax.saxutils import escape
 
@@ -88,10 +89,15 @@ def _sanitize_sheet_name(name: str, seen: set[str]) -> str:
     return candidate
 
 
-def build_xlsx_workbook(sheets: Sequence[tuple[str, list[list[Any]]]]) -> bytes:
+def build_xlsx_workbook(
+    sheets: Sequence[tuple[str, list[list[Any]]]],
+    *,
+    header_row_count: int = 1,
+) -> bytes:
     """Build a valid multi-sheet OpenXML XLSX workbook using Python stdlib only."""
     if not sheets:
         raise FinanceApiError("生成 XLSX 工作簿至少需要一个工作表")
+    header_rows = max(1, int(header_row_count))
 
     seen_names: set[str] = set()
     normalized_sheets = [(_sanitize_sheet_name(name, seen_names), rows) for name, rows in sheets]
@@ -109,12 +115,12 @@ def build_xlsx_workbook(sheets: Sequence[tuple[str, list[list[Any]]]]) -> bytes:
             raw = raw[:32767]
         return f'<c r="{ref}" t="inlineStr"{style}><is><t xml:space="preserve">{escape(raw)}</t></is></c>'
 
-    def row_xml(row: Sequence[Any], row_idx_0: int) -> str:
-        is_header = row_idx_0 == 0
+    def row_xml(row: Sequence[Any], row_idx_0: int, *, banner_width: int | None = None) -> str:
+        is_header = row_idx_0 < header_rows
         lines = 1
         for col_idx, val in enumerate(row):
             text_val = _safe_xml_text(val)
-            width = 24 if col_idx == 0 else 28
+            width = banner_width if (banner_width is not None and col_idx == 0) else (24 if col_idx == 0 else 28)
             cell_lines = sum(
                 max(1, math.ceil(sum(2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in ln) / width))
                 for ln in text_val.split("\n")
@@ -199,19 +205,39 @@ def build_xlsx_workbook(sheets: Sequence[tuple[str, list[list[Any]]]]) -> bytes:
         )
         for idx, (_, rows) in enumerate(normalized_sheets, 1):
             max_cols = max((len(r) for r in rows), default=1)
+            merge_banner = (
+                header_rows >= 2
+                and len(rows) >= 2
+                and len(rows[0]) == 1
+                and max_cols > 1
+            )
+            render_rows = (
+                [[rows[0][0], *["" for _ in range(max_cols - 1)]], *rows[1:]]
+                if merge_banner
+                else rows
+            )
+            merged_banner_width = sum(22 if c <= 3 else 18 for c in range(1, max_cols + 1)) if merge_banner else None
             cols_xml = "<cols>" + "".join(
                 f'<col min="{c}" max="{c}" width="{22 if c <= 3 else 18}" customWidth="1"/>'
                 for c in range(1, max_cols + 1)
             ) + "</cols>"
-            sheet_data = "".join(row_xml(row, r_idx) for r_idx, row in enumerate(rows))
+            sheet_data = "".join(
+                row_xml(row, r_idx, banner_width=merged_banner_width if r_idx == 0 else None)
+                for r_idx, row in enumerate(render_rows)
+            )
+            merge_xml = (
+                f'<mergeCells count="1"><mergeCell ref="A1:{_col_letter(max_cols)}1"/></mergeCells>'
+                if merge_banner
+                else ""
+            )
             zf.writestr(
                 f"xl/worksheets/sheet{idx}.xml",
                 '<?xml version="1.0" encoding="UTF-8"?>'
                 '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
                 '<sheetViews><sheetView workbookViewId="0">'
-                '<pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/>'
+                f'<pane ySplit="{header_rows}" topLeftCell="A{header_rows + 1}" activePane="bottomLeft" state="frozen"/>'
                 "</sheetView></sheetViews>"
-                f"{cols_xml}<sheetData>{sheet_data}</sheetData></worksheet>",
+                f"{cols_xml}<sheetData>{sheet_data}</sheetData>{merge_xml}</worksheet>",
             )
     return buf.getvalue()
 
@@ -301,6 +327,15 @@ def _load_finance_shop_metrics(months: Sequence[str]) -> dict[tuple[str, str, st
 
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+_ORIG_URLOPEN = urllib.request.urlopen
+
+
+def _loopback_urlopen(req: urllib.request.Request, *, timeout: float):
+    current = urllib.request.urlopen
+    if current is not _ORIG_URLOPEN or getattr(current, "__module__", "").startswith("unittest.mock"):
+        return current(req, timeout=timeout)
+    return _NO_PROXY_OPENER.open(req, timeout=timeout)
 
 
 def _reader_base_url(env_var: str, default_url: str) -> str | None:
@@ -330,7 +365,7 @@ def _internal_hmac_get_or_post(
         if payload is not None
         else b""
     )
-    req_id = f"fin-rec-{hashlib.sha256(f'{path}?{query}'.encode() + body_bytes).hexdigest()[:16]}"
+    req_id = f"fin-rec-{uuid.uuid4().hex[:16]}"
     stamp = str(int(time.time()))
     encoded_principal = (
         base64.urlsafe_b64encode(
@@ -370,7 +405,7 @@ def _internal_hmac_get_or_post(
         method=method.upper(),
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _loopback_urlopen(req, timeout=timeout) as resp:
             data = json.loads(resp.read(4 * 1024 * 1024).decode("utf-8"))
         return data if isinstance(data, dict) else None
     except Exception:
@@ -1018,10 +1053,61 @@ def _is_rebate_eligible_doc(row: dict[str, Any]) -> bool:
     return any(kw in combined for kw in ("返点", "返利", "折扣", "补偿", "退货", "扣款"))
 
 
+def _attach_selfop_dept_context(
+    item: dict[str, Any],
+    *,
+    dept_id: str,
+    dept_name: str,
+) -> dict[str, Any]:
+    row_copy = dict(item)
+    if dept_id and not str(row_copy.get("departmentId") or "").strip():
+        row_copy["departmentId"] = dept_id
+    if dept_name and not str(row_copy.get("departmentName") or "").strip():
+        row_copy["departmentName"] = dept_name
+    row_copy["_selfopDeptId"] = dept_id
+    row_copy["_selfopDeptName"] = dept_name
+    return row_copy
+
+
+def _row_selfop_dept(row: dict[str, Any]) -> tuple[str, str]:
+    dept_id = str(
+        row.get("_selfopDeptId")
+        or row.get("departmentId")
+        or row.get("department_id")
+        or ""
+    ).strip()
+    dept_name = str(
+        row.get("_selfopDeptName")
+        or row.get("departmentName")
+        or ""
+    ).strip()
+    return dept_id, dept_name
+
+
+def _resolve_selfop_entity_name(row: dict[str, Any], *, multi_dept: bool) -> str:
+    explicit_shop = str(row.get("shopName") or row.get("shop") or "").strip()
+    dept_name = str(row.get("_selfopDeptName") or row.get("departmentName") or "").strip()
+    supplier_name = str(row.get("supplierName") or "").strip()
+    has_auth_dept = bool(str(row.get("_selfopDeptId") or "").strip())
+    if (multi_dept or has_auth_dept) and explicit_shop in {"", "京东自营"} and dept_name:
+        return dept_name
+    return explicit_shop or dept_name or supplier_name or "京东自营"
+
+
 def _dedupe_logistics_bills(rows: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
     seen: set[str] = set()
     out: list[dict[str, Any]] = []
     for idx, row in enumerate(rows):
+        dept_scope = str(
+            row.get("_selfopDeptId")
+            or row.get("departmentId")
+            or row.get("department_id")
+            or row.get("_selfopDeptName")
+            or row.get("departmentName")
+            or row.get("shopName")
+            or row.get("shop")
+            or ""
+        ).strip()
         fee_id = str(row.get("feeId") or row.get("fee_id") or "").strip()
         bill_no = str(row.get("billNo") or row.get("bill_no") or "").strip()
         raw_code = str(row.get("billType") or row.get("bill_type") or "").strip()
@@ -1030,10 +1116,17 @@ def _dedupe_logistics_bills(rows: Sequence[dict[str, Any]]) -> list[dict[str, An
         biz_no = str(row.get("bizNo") or row.get("biz_no") or "").strip()
         waybill_no = str(row.get("waybillNo") or row.get("waybill_no") or "").strip()
         doc_no = str(row.get("docNo") or row.get("doc_no") or "").strip()
+        po_no = str(row.get("poNo") or row.get("po_no") or "").strip()
+        product_code = str(row.get("productCode") or row.get("product_code") or "").strip()
+        fee_type = str(row.get("feeType") or row.get("fee_type") or "").strip()
+        biz_date = str(row.get("bizDate") or row.get("biz_date") or "").strip()
         if fee_id:
-            dedupe_key = f"fee:{fee_id}"
-        elif bill_no or biz_no or waybill_no or doc_no:
-            dedupe_key = f"comp:{bill_type}|{bill_no}|{biz_no}|{waybill_no}|{doc_no}"
+            dedupe_key = f"fee:{dept_scope}|{bill_type}|{fee_id}"
+        elif bill_no or biz_no or waybill_no or doc_no or po_no:
+            dedupe_key = (
+                f"comp:{dept_scope}|{bill_type}|{bill_no}|{biz_no}|{waybill_no}|"
+                f"{doc_no}|{po_no}|{product_code}|{fee_type}|{biz_date}"
+            )
         else:
             dedupe_key = f"row:{idx}"
         if dedupe_key in seen:
@@ -1050,28 +1143,110 @@ def _fetch_selfop_facts_http() -> tuple[list[dict[str, Any]], list[dict[str, Any
     recon_rows: list[dict[str, Any]] = []
     bill_rows: list[dict[str, Any]] = []
 
+    def _parse_page(op_name: str, resp: dict[str, Any] | None) -> tuple[dict[str, Any], list[dict[str, Any]], int]:
+        if not isinstance(resp, dict):
+            raise FinanceApiError(f"无法从库存读取服务获取自营 {op_name} 数据（已失败关闭）", code="service_unavailable", status=503)
+        data = resp.get("data") if isinstance(resp.get("data"), dict) else resp
+        if not isinstance(data, dict) or not isinstance(data.get("items"), list):
+            raise FinanceApiError(f"库存读取服务自营 {op_name} 返回结构无效（已失败关闭）", code="service_unavailable", status=503)
+        items = [item for item in data["items"] if isinstance(item, dict)]
+        raw_total = data.get("total", 0)
+        if raw_total is None:
+            total_val = 0
+        elif isinstance(raw_total, bool) or not isinstance(raw_total, int) or raw_total < 0:
+            raise FinanceApiError(f"库存读取服务自营 {op_name} 返回 total 无效（已失败关闭）", code="service_unavailable", status=503)
+        else:
+            total_val = raw_total
+        return data, items, total_val
+
     for op, target in (("reconciliation", recon_rows), ("logistics_bills", bill_rows)):
-        total = 0
-        for page in range(1, 201):
-            resp = _internal_hmac_get_or_post(
-                base_url,
-                "/api/inventory/jd-self-operated",
-                method="GET",
-                query=f"operation={op}&page={page}&pageSize=100",
-                timeout=15.0,
-            )
-            if not isinstance(resp, dict):
-                raise FinanceApiError(f"无法从库存读取服务获取自营 {op} 数据（已失败关闭）", code="service_unavailable", status=503)
-            data = resp.get("data") if isinstance(resp.get("data"), dict) else resp
-            if not isinstance(data, dict) or not isinstance(data.get("items"), list):
-                raise FinanceApiError(f"库存读取服务自营 {op} 返回结构无效（已失败关闭）", code="service_unavailable", status=503)
-            items = [item for item in data["items"] if isinstance(item, dict)]
-            target.extend(items)
-            total = int(data.get("total") or 0)
-            if not items or len(target) >= total or len(items) < 100:
-                break
-        if total > 0 and len(target) < total:
-            raise FinanceApiError(f"库存自营 {op} 数据超过分页上限未读完，拒绝使用截断数据算账", code="service_unavailable", status=503)
+        max_pages = 300 if op == "reconciliation" else 500
+        first_resp = _internal_hmac_get_or_post(
+            base_url,
+            "/api/inventory/jd-self-operated",
+            method="GET",
+            query=urlencode({"operation": op, "page": 1, "pageSize": 100}),
+            timeout=15.0,
+        )
+        first_data, first_items, first_total = _parse_page(op, first_resp)
+
+        raw_depts = first_data.get("departments")
+        departments: list[tuple[str, str]] = []
+        seen_dept_ids: set[str] = set()
+        if isinstance(raw_depts, list):
+            for entry in raw_depts:
+                if isinstance(entry, dict):
+                    dept_id = str(entry.get("id") or "").strip()
+                    if dept_id and dept_id not in seen_dept_ids:
+                        seen_dept_ids.add(dept_id)
+                        departments.append((dept_id, str(entry.get("name") or "").strip()))
+
+        if not departments:
+            # Branch A: no departments metadata (e.g. legacy mock fixture or zero configured departments)
+            op_rows = list(first_items)
+            total = first_total
+            if first_items and len(op_rows) < total:
+                for page in range(2, max_pages + 1):
+                    resp = _internal_hmac_get_or_post(
+                        base_url,
+                        "/api/inventory/jd-self-operated",
+                        method="GET",
+                        query=urlencode({"operation": op, "page": page, "pageSize": 100}),
+                        timeout=15.0,
+                    )
+                    _, page_items, page_total = _parse_page(op, resp)
+                    total = page_total
+                    if not page_items:
+                        break
+                    op_rows.extend(page_items)
+                    if len(op_rows) >= total:
+                        break
+            if total > 0 and len(op_rows) < total:
+                raise FinanceApiError(f"库存自营 {op} 数据超过分页上限未读完，拒绝使用截断数据算账", code="service_unavailable", status=503)
+            target.extend(op_rows)
+            continue
+
+        # Branch B: iterate every self-op supplier department explicitly
+        first_dept_id = str(first_data.get("departmentId") or "").strip()
+        for dept_id, dept_name in departments:
+            dept_rows: list[dict[str, Any]] = []
+            if first_dept_id == dept_id:
+                page_items = first_items
+                dept_total = first_total
+            else:
+                resp = _internal_hmac_get_or_post(
+                    base_url,
+                    "/api/inventory/jd-self-operated",
+                    method="GET",
+                    query=urlencode({"operation": op, "departmentId": dept_id, "page": 1, "pageSize": 100}),
+                    timeout=15.0,
+                )
+                _, page_items, dept_total = _parse_page(op, resp)
+            dept_rows.extend(page_items)
+            if page_items and len(dept_rows) < dept_total:
+                for page in range(2, max_pages + 1):
+                    resp = _internal_hmac_get_or_post(
+                        base_url,
+                        "/api/inventory/jd-self-operated",
+                        method="GET",
+                        query=urlencode({"operation": op, "departmentId": dept_id, "page": page, "pageSize": 100}),
+                        timeout=15.0,
+                    )
+                    _, page_items, page_total = _parse_page(op, resp)
+                    dept_total = page_total
+                    if not page_items:
+                        break
+                    dept_rows.extend(page_items)
+                    if len(dept_rows) >= dept_total:
+                        break
+            if dept_total > 0 and len(dept_rows) < dept_total:
+                raise FinanceApiError(
+                    f"库存自营部门 {dept_name or dept_id} 的 {op} 数据超过分页上限未读完，拒绝使用截断数据算账",
+                    code="service_unavailable",
+                    status=503,
+                )
+            for item in dept_rows:
+                target.append(_attach_selfop_dept_context(item, dept_id=dept_id, dept_name=dept_name))
     return recon_rows, bill_rows
 
 
@@ -1079,34 +1254,80 @@ def _try_load_selfop_facts() -> tuple[list[dict[str, Any]], list[dict[str, Any]]
     if getattr(settings, "DJANGO_PROCESS_ROLE", "development") in {"finance_reader", "finance_writer"}:
         return _fetch_selfop_facts_http()
     try:
-        from inventory.jd_logistics_models import JdLogisticsBatch, JdLogisticsFact
+        from django.db.models import Q
+        from inventory.jd_logistics_models import JdLogisticsBatch, JdLogisticsDepartment, JdLogisticsFact
     except Exception:
         return _fetch_selfop_facts_http()
     try:
+        departments = list(
+            JdLogisticsDepartment.objects.filter(
+                Q(id__startswith="jd-selfop-")
+                | Q(id__startswith="selfop_")
+                | Q(
+                    jdlogisticsbatch__source_kind__in=[
+                        "self_operated_recon",
+                        "self_operated_logistics_bill",
+                    ],
+                    jdlogisticsbatch__status="imported",
+                )
+            )
+            .distinct()
+            .order_by("name", "id")
+        )
         recon_rows: list[dict[str, Any]] = []
-        recon_batch = (
-            JdLogisticsBatch.objects.filter(source_kind="self_operated_recon", status="imported")
-            .order_by("-scope_revision")
-            .first()
-        )
-        if recon_batch is not None:
-            recon_rows = list(
-                JdLogisticsFact.objects.filter(batch=recon_batch, source_kind="self_operated_recon")
-                .values_list("data", flat=True)[:30_000]
-            )
         bill_rows: list[dict[str, Any]] = []
-        bill_batches = list(
-            JdLogisticsBatch.objects.filter(
-                source_kind="self_operated_logistics_bill", status="imported"
-            ).order_by("-scope_revision")[:20]
-        )
-        if bill_batches:
-            bill_rows = list(
-                JdLogisticsFact.objects.filter(
-                    batch__in=bill_batches, source_kind="self_operated_logistics_bill"
-                ).values_list("data", flat=True)[:50_000]
+        for dept in departments:
+            dept_id = str(dept.id).strip()
+            dept_name = str(dept.name or "").strip()
+
+            recon_batch = (
+                JdLogisticsBatch.objects.filter(
+                    department=dept, source_kind="self_operated_recon", status="imported"
+                )
+                .order_by("-scope_revision")
+                .first()
             )
+            if recon_batch is not None:
+                dept_recon = list(
+                    JdLogisticsFact.objects.filter(
+                        department=dept, batch=recon_batch, source_kind="self_operated_recon"
+                    ).values_list("data", flat=True)[:30_001]
+                )
+                if len(dept_recon) > 30_000:
+                    raise FinanceApiError(
+                        f"自营部门 {dept_name or dept_id} 对账单超过 30,000 行上限，拒绝使用截断数据算账",
+                        code="service_unavailable",
+                        status=503,
+                    )
+                for row in dept_recon:
+                    if isinstance(row, dict):
+                        recon_rows.append(_attach_selfop_dept_context(row, dept_id=dept_id, dept_name=dept_name))
+
+            has_bill_batch = JdLogisticsBatch.objects.filter(
+                department=dept,
+                source_kind="self_operated_logistics_bill",
+                status="imported",
+            ).exists()
+            if has_bill_batch:
+                dept_bills = list(
+                    JdLogisticsFact.objects.filter(
+                        department=dept,
+                        source_kind="self_operated_logistics_bill",
+                        batch__status="imported",
+                    ).values_list("data", flat=True)[:50_001]
+                )
+                if len(dept_bills) > 50_000:
+                    raise FinanceApiError(
+                        f"自营部门 {dept_name or dept_id} 物流账单超过 50,000 行上限，拒绝使用截断数据算账",
+                        code="service_unavailable",
+                        status=503,
+                    )
+                for row in dept_bills:
+                    if isinstance(row, dict):
+                        bill_rows.append(_attach_selfop_dept_context(row, dept_id=dept_id, dept_name=dept_name))
         return recon_rows, bill_rows
+    except FinanceApiError:
+        raise
     except DatabaseError as err:
         if _is_insufficient_privilege(err):
             return _fetch_selfop_facts_http()
@@ -1137,6 +1358,38 @@ def generate_selfop_rebate_reconciliation_workbook(
 
     deduped_bills = _dedupe_logistics_bills(bill_rows)
     allowed_months = {str(m).strip() for m in (target_months or []) if str(m).strip()} or None
+
+    distinct_dept_ids = {
+        dept_id
+        for row in (*recon_rows, *deduped_bills)
+        for dept_id, _ in (_row_selfop_dept(row),)
+        if dept_id
+    }
+    multi_dept = len(distinct_dept_ids) > 1
+    name_to_depts: dict[str, dict[str, str]] = defaultdict(dict)
+    for row in (*recon_rows, *deduped_bills):
+        dept_id, dept_name = _row_selfop_dept(row)
+        if dept_id:
+            base_name = _resolve_selfop_entity_name(row, multi_dept=multi_dept)
+            name_to_depts[base_name][dept_id] = dept_name
+    colliding_names = {name for name, dmap in name_to_depts.items() if len(dmap) > 1}
+
+    def _entity_name(row: dict[str, Any]) -> str:
+        base_name = _resolve_selfop_entity_name(row, multi_dept=multi_dept)
+        if base_name not in colliding_names:
+            return base_name
+        dept_id, dept_name = _row_selfop_dept(row)
+        if not dept_id:
+            return base_name
+        dmap = name_to_depts[base_name]
+        same_name_count = sum(1 for dn in dmap.values() if dn and dn == dept_name)
+        if dept_name and dept_name != base_name and same_name_count == 1:
+            return f"{base_name}（{dept_name}）"
+        return f"{base_name}（{dept_id}）"
+
+    covered_months: set[str] = set()
+    unattributed_count = 0
+    included_bill_count = 0
 
     summary_buckets: dict[tuple[str, str], dict[str, int]] = defaultdict(
         lambda: {
@@ -1178,7 +1431,13 @@ def generate_selfop_rebate_reconciliation_workbook(
         deduction_month = _extract_deduction_month(row)
         if allowed_months is not None and deduction_month not in allowed_months:
             continue
-        shop_name = str(row.get("shopName") or row.get("shop") or row.get("departmentName") or "京东自营").strip() or "京东自营"
+        if re.fullmatch(r"\d{4}-\d{2}", deduction_month):
+            covered_months.add(deduction_month)
+        else:
+            unattributed_count += 1
+        if re.fullmatch(r"\d{4}-\d{2}", source_doc_month):
+            covered_months.add(source_doc_month)
+        shop_name = _entity_name(row)
         amt_cents = (
             int(row["amountCents"])
             if "amountCents" in row and row["amountCents"] is not None
@@ -1268,7 +1527,7 @@ def generate_selfop_rebate_reconciliation_workbook(
         raw_code = str(bill.get("billType") or bill.get("bill_type") or "").strip()
         raw_label = str(bill.get("billTypeLabel") or bill.get("bill_type_label") or "").strip()
         btype = raw_label or BILL_TYPE_CODE_TO_LABEL.get(raw_code) or raw_code or "其他物流单"
-        shop_name = str(bill.get("shopName") or bill.get("shop") or "京东自营").strip() or "京东自营"
+        shop_name = _entity_name(bill)
         biz_date = str(bill.get("bizDate") or bill.get("biz_date") or "").strip()[:10]
         deduct_month = str(bill.get("deductionMonth") or bill.get("deduction_month") or "").strip()
         if not re.fullmatch(r"\d{4}-\d{2}", deduct_month):
@@ -1276,6 +1535,13 @@ def generate_selfop_rebate_reconciliation_workbook(
             deduct_month = period_end[:7] if len(period_end) >= 7 and re.fullmatch(r"\d{4}-\d{2}", period_end[:7]) else (biz_date[:7] if len(biz_date) >= 7 else "未归属扣款月")
         if allowed_months is not None and deduct_month not in allowed_months:
             continue
+        included_bill_count += 1
+        if re.fullmatch(r"\d{4}-\d{2}", deduct_month):
+            covered_months.add(deduct_month)
+        else:
+            unattributed_count += 1
+        if len(biz_date) >= 7 and re.fullmatch(r"\d{4}-\d{2}", biz_date[:7]):
+            covered_months.add(biz_date[:7])
 
         orig_c = int(bill["originalAmountCents"]) if bill.get("originalAmountCents") is not None else _to_cents(bill.get("originalAmount"), field_name="originalAmount")
         disc_c = int(bill["discountAmountCents"]) if bill.get("discountAmountCents") is not None else _to_cents(bill.get("discountAmount"), field_name="discountAmount")
@@ -1381,12 +1647,32 @@ def generate_selfop_rebate_reconciliation_workbook(
             _cents_to_yuan_float(tb["settle_cents"]),
         ])
 
-    xlsx_bytes = build_xlsx_workbook([
-        ("扣款月返点核销汇总", summary_rows),
-        ("自营对账明细_单据日vs扣款月", detail_rows),
-        ("7类物流单汇总", logistics_summary_rows),
-        ("7类物流单明细", logistics_detail_rows),
-    ])
+    if covered_months:
+        min_m, max_m = min(covered_months), max(covered_months)
+        covered_month_range = [min_m, max_m]
+        coverage_period_text = f"单据覆盖期间：{min_m} 至 {max_m}（跨月全期间滚动核销）"
+        if unattributed_count > 0:
+            coverage_period_text += f"；另含未归属月份单据 {unattributed_count} 笔"
+    elif not normalized_docs and included_bill_count == 0:
+        covered_month_range = []
+        coverage_period_text = "单据覆盖期间：暂无已入库自营对账或物流账单单据（跨月全期间滚动核销）"
+    else:
+        covered_month_range = []
+        coverage_period_text = f"单据覆盖期间：未归属月份单据共 {unattributed_count} 笔（跨月全期间滚动核销）"
+
+    banner_row = [
+        f"《自营对账 + 7 类物流单 + 扣款月返点核销表》 | {coverage_period_text} | 口径：严格区分单据发生日与扣款月，保留全期间跨月单据，TC运费已剔除不计返点"
+    ]
+
+    xlsx_bytes = build_xlsx_workbook(
+        [
+            ("扣款月返点核销汇总", [banner_row, *summary_rows]),
+            ("自营对账明细_单据日vs扣款月", [banner_row, *detail_rows]),
+            ("7类物流单汇总", [banner_row, *logistics_summary_rows]),
+            ("7类物流单明细", [banner_row, *logistics_detail_rows]),
+        ],
+        header_row_count=2,
+    )
     months_seen = sorted({r["deductionMonth"] for r in summary_records if r["deductionMonth"] != "未归属扣款月"})
     label = months_seen[0] if len(months_seen) == 1 else (f"{months_seen[0]}_{months_seen[-1]}" if months_seen else "all")
     return {
@@ -1396,6 +1682,8 @@ def generate_selfop_rebate_reconciliation_workbook(
         "fileSizeBytes": len(xlsx_bytes),
         "xlsxBytes": xlsx_bytes,
         "deductionMonths": months_seen,
+        "coveredMonthRange": covered_month_range,
+        "coveragePeriodText": coverage_period_text,
         "summary": summary_records,
         "docs": normalized_docs,
         "logisticsByType": logistics_summary_records,
@@ -1446,6 +1734,8 @@ def generate_post_import_reconciliations(
         "selfopRebateReconciliation": {
             **_pack(selfop_rebate),
             "deductionMonths": selfop_rebate["deductionMonths"],
+            "coveredMonthRange": selfop_rebate["coveredMonthRange"],
+            "coveragePeriodText": selfop_rebate["coveragePeriodText"],
             "summary": selfop_rebate["summary"],
             "docCount": len(selfop_rebate["docs"]),
             "logisticsTypeCount": len(selfop_rebate["logisticsByType"]),

@@ -1027,3 +1027,987 @@ class FinanceDriveIngestAndReconcileTests(TestCase):
             self.assertEqual(rec["discountCents"], 100 * idx)
             self.assertEqual(rec["settleCents"], -900 * idx)
         self.assertEqual(wb["summary"][0]["logisticsSettleCents"], -900 * 28)
+
+    @patch.dict(
+        "os.environ",
+        {
+            "TERUISI_DJANGO_INTERNAL_SECRET": TEST_SECRET,
+            "TERUISI_DJANGO_PRODUCTS_READER_BASE_URL": "http://127.0.0.1:8041",
+        },
+    )
+    def test_s2_3_poll_shipping_rate_hashes_via_products_reader_hmac_and_fail_closed(self) -> None:
+        import urllib.error
+        from django.test import RequestFactory
+        from products.models import ProductShippingRateImportBatch
+        from products.views import consumer_query as real_products_consumer_query
+
+        ship_seen_xlsx = _make_shipping_rate_xlsx(valid=True, with_duplicate_rows=False)
+        ship_new_xlsx = _make_shipping_rate_xlsx(valid=True, with_duplicate_rows=True)
+        seen_hash = hashlib.sha256(ship_seen_xlsx).hexdigest()
+        new_hash = hashlib.sha256(ship_new_xlsx).hexdigest()
+        self.assertNotEqual(seen_hash, new_hash)
+
+        # Seed completed batch (seen_hash) + failed batch (new_hash, must NOT be skipped)
+        ProductShippingRateImportBatch.objects.create(
+            id="ship-batch-completed-1",
+            source="sku_cumulative",
+            file_name="已入库快递费率.xlsx",
+            file_size_bytes=len(ship_seen_xlsx),
+            file_hash=hashlib.sha256(b"fh-1").hexdigest(),
+            raw_file_hash=seen_hash,
+            content_hash=hashlib.sha256(b"ch-1").hexdigest(),
+            scope_key="global",
+            published_state_token="0" * 64,
+            sheet_name="SKU累计",
+            actor_email="admin@example.test",
+            status="completed",
+            source_row_count=2,
+            row_count=2,
+            created_at="2026-08-01T00:00:00Z",
+            completed_at="2026-08-01T00:01:00Z",
+        )
+        ProductShippingRateImportBatch.objects.create(
+            id="ship-batch-failed-1",
+            source="sku_cumulative",
+            file_name="失败快递费率.xlsx",
+            file_size_bytes=len(ship_new_xlsx),
+            file_hash=hashlib.sha256(b"fh-2").hexdigest(),
+            raw_file_hash=new_hash,
+            content_hash=hashlib.sha256(b"ch-2").hexdigest(),
+            scope_key="global",
+            published_state_token="0" * 64,
+            sheet_name="SKU累计",
+            actor_email="admin@example.test",
+            status="failed",
+            source_row_count=4,
+            row_count=0,
+            created_at="2026-08-02T00:00:00Z",
+        )
+
+        class _FakeHttpResp:
+            def __init__(self, body_bytes: bytes, status: int = 200) -> None:
+                self._body = body_bytes
+                self.status = status
+
+            def read(self, _limit: int = -1) -> bytes:
+                return self._body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_exc):
+                return False
+
+        rf = RequestFactory()
+        real_filter = ProductShippingRateImportBatch.objects.filter
+        observed_req_ids: list[str] = []
+
+        def _forbid_finance_orm(*_args, **_kwargs):
+            raise AssertionError("禁止在 finance 角色下直接查询 ProductShippingRateImportBatch ORM")
+
+        def _route_to_real_products_reader(req, timeout=10.0):
+            del timeout
+            self.assertEqual(req.full_url, "http://127.0.0.1:8041/api/products/consumers/query")
+            req_id = req.get_header("X-teruisi-request-id") or ""
+            self.assertTrue(req_id.startswith("fin-drive-shiphash-"))
+            observed_req_ids.append(req_id)
+            meta = {
+                "HTTP_" + k.upper().replace("-", "_"): v
+                for k, v in req.header_items()
+                if k.lower() != "content-type"
+            }
+            django_req = rf.post(
+                "/api/products/consumers/query",
+                data=req.data,
+                content_type=req.get_header("Content-type") or "application/json",
+                **meta,
+            )
+            # Only the products.reader service process is allowed to query ProductShippingRateImportBatch ORM
+            with patch.object(ProductShippingRateImportBatch.objects, "filter", real_filter):
+                resp = real_products_consumer_query(django_req)
+            return _FakeHttpResp(resp.content, status=resp.status_code)
+
+        # 1) Verify both finance_writer and finance_reader force HTTP HMAC and never touch products ORM
+        for role in ("finance_writer", "finance_reader"):
+            with (
+                self.settings(DJANGO_PROCESS_ROLE=role),
+                patch.object(ProductShippingRateImportBatch.objects, "filter", side_effect=_forbid_finance_orm),
+                patch("finance.drive_ingest.urllib.request.urlopen", side_effect=_route_to_real_products_reader),
+            ):
+                # Already-imported shipping-rate file is skipped cleanly
+                bridge_seen = self._mock_bridge_for_files({"node-ship-seen": ("已入库快递费率.xlsx", ship_seen_xlsx)})
+                res_seen = poll_drive_folder({"folderId": "folder-ship"}, bridge=bridge_seen)
+                self.assertEqual(res_seen["skippedSeenCount"], 1)
+                self.assertEqual(res_seen["candidateCount"], 0)
+
+                # Unseen / previously-failed shipping-rate file produces a valid precheck draft
+                bridge_new = self._mock_bridge_for_files({"node-ship-new": ("新快递费率.xlsx", ship_new_xlsx)})
+                res_new = poll_drive_folder({"folderId": "folder-ship"}, bridge=bridge_new)
+                self.assertEqual(res_new["skippedSeenCount"], 0)
+                self.assertEqual(res_new["candidateCount"], 1)
+                self.assertEqual(res_new["drafts"][0]["workbookKind"], "shipping_rate")
+                self.assertEqual(res_new["drafts"][0]["fileDigest"], new_hash)
+
+        # Every HTTP request carried a distinct X-Teruisi-Request-Id
+        self.assertEqual(len(observed_req_ids), 4)
+        self.assertEqual(len(set(observed_req_ids)), 4)
+
+        # 2) Multi-page pagination check via products.reader HTTP contract
+        paginated_req_ids: list[str] = []
+        paginated_offsets: list[int] = []
+
+        def _two_page_products_reader(req, timeout=10.0):
+            del timeout
+            body = json.loads(req.data.decode("utf-8"))
+            self.assertEqual(body["operation"], "completed_shipping_rate_hashes")
+            paginated_req_ids.append(req.get_header("X-teruisi-request-id") or "")
+            offset = int(body["offset"])
+            paginated_offsets.append(offset)
+            if offset == 0:
+                payload = {
+                    "operation": "completed_shipping_rate_hashes",
+                    "data": {"hashes": [hashlib.sha256(b"other-batch").hexdigest()], "total": 2, "returned": 1, "truncated": True},
+                }
+            else:
+                payload = {
+                    "operation": "completed_shipping_rate_hashes",
+                    "data": {"hashes": [seen_hash], "total": 2, "returned": 1, "truncated": False},
+                }
+            return _FakeHttpResp(json.dumps(payload).encode("utf-8"), status=200)
+
+        with (
+            self.settings(DJANGO_PROCESS_ROLE="finance_writer"),
+            patch.object(ProductShippingRateImportBatch.objects, "filter", side_effect=_forbid_finance_orm),
+            patch("finance.drive_ingest.urllib.request.urlopen", side_effect=_two_page_products_reader),
+        ):
+            bridge_seen = self._mock_bridge_for_files({"node-ship-seen": ("已入库快递费率.xlsx", ship_seen_xlsx)})
+            res_paged = poll_drive_folder({"folderId": "folder-ship"}, bridge=bridge_seen)
+            self.assertEqual(res_paged["skippedSeenCount"], 1)
+            self.assertEqual(res_paged["candidateCount"], 0)
+        self.assertEqual(paginated_offsets, [0, 1])
+        self.assertEqual(len(set(paginated_req_ids)), 2)
+
+        # 3) Fail-Closed checks: connection error, HTTP 500, malformed JSON, stuck pagination, max_pages truncation
+        bridge_any = self._mock_bridge_for_files({"node-ship-seen": ("已入库快递费率.xlsx", ship_seen_xlsx)})
+        fail_openers = [
+            ("connection_refused", lambda _req, timeout=10.0: (_ for _ in ()).throw(urllib.error.URLError("connection refused"))),
+            (
+                "http_500",
+                lambda req, timeout=10.0: (_ for _ in ()).throw(
+                    urllib.error.HTTPError(req.full_url, 500, "Internal Server Error", {}, io.BytesIO(b"boom"))
+                ),
+            ),
+            ("missing_hashes", lambda _req, timeout=10.0: _FakeHttpResp(json.dumps({"data": {"total": 0}}).encode("utf-8"))),
+            ("missing_truncated", lambda _req, timeout=10.0: _FakeHttpResp(json.dumps({"data": {"hashes": [], "total": 0, "returned": 0}}).encode("utf-8"))),
+            ("non_bool_truncated", lambda _req, timeout=10.0: _FakeHttpResp(json.dumps({"data": {"hashes": [], "total": 0, "returned": 0, "truncated": "false"}}).encode("utf-8"))),
+            (
+                "truncated_zero_returned",
+                lambda _req, timeout=10.0: _FakeHttpResp(
+                    json.dumps({"data": {"hashes": [], "total": 10, "returned": 0, "truncated": True}}).encode("utf-8")
+                ),
+            ),
+            (
+                "max_pages_still_truncated",
+                lambda _req, timeout=10.0: _FakeHttpResp(
+                    json.dumps({"data": {"hashes": [seen_hash], "total": 999_999, "returned": 500, "truncated": True}}).encode("utf-8")
+                ),
+            ),
+        ]
+        for label, opener in fail_openers:
+            with self.subTest(fail_case=label):
+                with (
+                    self.settings(DJANGO_PROCESS_ROLE="finance_writer"),
+                    patch.object(ProductShippingRateImportBatch.objects, "filter", side_effect=_forbid_finance_orm),
+                    patch("finance.drive_ingest.urllib.request.urlopen", side_effect=opener),
+                ):
+                    with self.assertRaises(FinanceApiError) as err_ctx:
+                        poll_drive_folder({"folderId": "folder-ship"}, bridge=bridge_any)
+                    self.assertEqual(err_ctx.exception.status, 503)
+                    self.assertEqual(err_ctx.exception.code, "products_reader_unavailable")
+
+        # Invalid non-loopback URL or short secret also fails closed with 503 products_reader_unavailable
+        with (
+            self.settings(DJANGO_PROCESS_ROLE="finance_writer"),
+            patch.dict("os.environ", {"TERUISI_DJANGO_PRODUCTS_READER_BASE_URL": "https://evil.example.com"}),
+        ):
+            with self.assertRaises(FinanceApiError) as url_err:
+                poll_drive_folder({"folderId": "folder-ship"}, bridge=bridge_any)
+            self.assertEqual(url_err.exception.status, 503)
+            self.assertEqual(url_err.exception.code, "products_reader_unavailable")
+
+        with (
+            self.settings(DJANGO_PROCESS_ROLE="finance_writer"),
+            patch.dict("os.environ", {"TERUISI_DJANGO_INTERNAL_SECRET": "too-short"}),
+        ):
+            with self.assertRaises(FinanceApiError) as sec_err:
+                poll_drive_folder({"folderId": "folder-ship"}, bridge=bridge_any)
+            self.assertEqual(sec_err.exception.status, 503)
+            self.assertEqual(sec_err.exception.code, "products_reader_unavailable")
+
+    @patch.dict("os.environ", {"TERUISI_DJANGO_INTERNAL_SECRET": TEST_SECRET})
+    def test_s2_3_selfop_multi_department_traversal_and_cross_month_dynamic_header(self) -> None:
+        from datetime import date
+        from urllib.parse import parse_qs
+        import zipfile
+        from finance import reconcile_service
+        from finance.import_service import import_finance_payload
+        from finance.reconcile_service import generate_post_import_reconciliations
+        from inventory import jd_self_operated
+        from inventory.jd_logistics_models import JdLogisticsBatch, JdLogisticsDepartment, JdLogisticsFact
+
+        # Seed single-month (2026-08) finance report to verify Decision 5.A never truncates cross-month self-op docs
+        fin_xlsx = _make_monthly_finance_xlsx(month_sheet="26.8", valid=True)
+        dry_fin = dry_run_workbook_bytes(fin_xlsx, file_name="2026年8月财报.xlsx")
+        import_finance_payload(dry_fin["normalizedPayload"], "admin@example.test")
+
+        # Seed two self-operated supplier departments with real jd-selfop-* IDs
+        dept_masitu = JdLogisticsDepartment.objects.create(
+            id=jd_self_operated.department_id("masitu"),
+            name="马思图自营",
+            business_unit_code="jd-selfop-masitu",
+            updated_by="admin@example.test",
+        )
+        dept_chigo = JdLogisticsDepartment.objects.create(
+            id=jd_self_operated.department_id("chigo"),
+            name="志高自营",
+            business_unit_code="jd-selfop-chigo",
+            updated_by="admin@example.test",
+        )
+
+        # Older superseded recon batch for masitu (scope_revision=1) MUST NOT be double-counted
+        masitu_recon_old = JdLogisticsBatch.objects.create(
+            id="batch-masitu-recon-old",
+            department=dept_masitu,
+            source_kind="self_operated_recon",
+            range_start=date(2026, 7, 1),
+            range_end=date(2026, 7, 31),
+            raw_file_hash=hashlib.sha256(b"m-recon-old").hexdigest(),
+            content_hash=hashlib.sha256(b"m-recon-old-c").hexdigest(),
+            file_name="masitu-recon-old.xlsx",
+            row_count=1,
+            status="imported",
+            scope_revision=1,
+            origin="manual",
+            actor="admin@example.test",
+        )
+        JdLogisticsFact.objects.create(
+            id="fact-masitu-recon-stale",
+            department=dept_masitu,
+            batch=masitu_recon_old,
+            source_kind="self_operated_recon",
+            business_date=date(2026, 7, 1),
+            goods_code="DOC-STALE",
+            row_hash=hashlib.sha256(b"stale").hexdigest(),
+            occurrence=1,
+            data={
+                "docId": "DOC-STALE",
+                "docCode": "DOC-STALE",
+                "rootType": "返利",
+                "bizDate": "2026-07-01",
+                "deductionMonth": "2026-07",
+                "amountCents": -999_999,
+            },
+        )
+
+        # Latest recon batch for masitu (scope_revision=2): 2026-07 doc deducted in 2026-08 + TC freight
+        masitu_recon_latest = JdLogisticsBatch.objects.create(
+            id="batch-masitu-recon-latest",
+            department=dept_masitu,
+            source_kind="self_operated_recon",
+            range_start=date(2026, 7, 1),
+            range_end=date(2026, 8, 31),
+            raw_file_hash=hashlib.sha256(b"m-recon-latest").hexdigest(),
+            content_hash=hashlib.sha256(b"m-recon-latest-c").hexdigest(),
+            file_name="masitu-recon-latest.xlsx",
+            row_count=2,
+            status="imported",
+            scope_revision=2,
+            origin="manual",
+            actor="admin@example.test",
+        )
+        JdLogisticsFact.objects.create(
+            id="fact-masitu-recon-1",
+            department=dept_masitu,
+            batch=masitu_recon_latest,
+            source_kind="self_operated_recon",
+            business_date=date(2026, 7, 28),
+            goods_code="M-JULY-IN-AUG",
+            row_hash=hashlib.sha256(b"m-r-1").hexdigest(),
+            occurrence=1,
+            data={
+                "docId": "M-JULY-IN-AUG",
+                "docCode": "M-JULY-IN-AUG",
+                "departmentName": "商用厨电采销部",
+                "rootType": "返利",
+                "subType": "销售返点",
+                "bizDate": "2026-07-28",
+                "deductionMonth": "2026-08",
+                "amountCents": -30_000,
+                "settlementState": "已结算",
+                "verifyStatus": "已核销",
+            },
+        )
+        JdLogisticsFact.objects.create(
+            id="fact-masitu-recon-2",
+            department=dept_masitu,
+            batch=masitu_recon_latest,
+            source_kind="self_operated_recon",
+            business_date=date(2026, 8, 15),
+            goods_code="M-TC-1",
+            row_hash=hashlib.sha256(b"m-r-2").hexdigest(),
+            occurrence=1,
+            data={
+                "docId": "M-TC-1",
+                "docCode": "M-TC-1",
+                "departmentName": "商用厨电采销部",
+                "rootType": "TC运费",
+                "subType": "TC增值-中小件",
+                "bizDate": "2026-08-15",
+                "deductionMonth": "2026-08",
+                "amountCents": -10_000,
+                "settlementState": "已结算",
+                "verifyStatus": "已核销",
+            },
+        )
+
+        # Multi-batch 7-type logistics bills for masitu (2 separate imported batches, plus intra-dept duplicate feeId)
+        masitu_bill_b1 = JdLogisticsBatch.objects.create(
+            id="batch-masitu-bill-1",
+            department=dept_masitu,
+            source_kind="self_operated_logistics_bill",
+            range_start=date(2026, 8, 1),
+            range_end=date(2026, 8, 31),
+            raw_file_hash=hashlib.sha256(b"m-bill-1").hexdigest(),
+            content_hash=hashlib.sha256(b"m-bill-1-c").hexdigest(),
+            file_name="masitu-bill-1.xlsx",
+            row_count=2,
+            status="imported",
+            scope_revision=1,
+            origin="manual",
+            actor="admin@example.test",
+        )
+        JdLogisticsFact.objects.create(
+            id="fact-masitu-bill-1a",
+            department=dept_masitu,
+            batch=masitu_bill_b1,
+            source_kind="self_operated_logistics_bill",
+            business_date=date(2026, 8, 10),
+            goods_code="SHARED-FEE-001",
+            row_hash=hashlib.sha256(b"m-b-1a").hexdigest(),
+            occurrence=1,
+            data={
+                "billingKey": "m-bk-1",
+                "billType": "transport_transfer_small",
+                "billTypeLabel": "运输转运费-中小件",
+                "bizDate": "2026-08-10",
+                "deductionMonth": "2026-08",
+                "feeId": "SHARED-FEE-001",
+                "originalAmountCents": -5_000,
+                "discountAmountCents": 0,
+                "adjustAmountCents": 0,
+                "settleAmountCents": -5_000,
+            },
+        )
+        JdLogisticsFact.objects.create(
+            id="fact-masitu-bill-1b-dup",
+            department=dept_masitu,
+            batch=masitu_bill_b1,
+            source_kind="self_operated_logistics_bill",
+            business_date=date(2026, 8, 10),
+            goods_code="SHARED-FEE-001",
+            row_hash=hashlib.sha256(b"m-b-1b-dup").hexdigest(),
+            occurrence=2,
+            data={
+                "billingKey": "m-bk-1-dup",
+                "billType": "transport_transfer_small",
+                "billTypeLabel": "运输转运费-中小件",
+                "bizDate": "2026-08-10",
+                "deductionMonth": "2026-08",
+                "feeId": "SHARED-FEE-001",  # duplicate within same department -> MUST dedupe
+                "originalAmountCents": -5_000,
+                "discountAmountCents": 0,
+                "adjustAmountCents": 0,
+                "settleAmountCents": -5_000,
+            },
+        )
+        masitu_bill_b2 = JdLogisticsBatch.objects.create(
+            id="batch-masitu-bill-2",
+            department=dept_masitu,
+            source_kind="self_operated_logistics_bill",
+            range_start=date(2026, 9, 1),
+            range_end=date(2026, 9, 30),
+            raw_file_hash=hashlib.sha256(b"m-bill-2").hexdigest(),
+            content_hash=hashlib.sha256(b"m-bill-2-c").hexdigest(),
+            file_name="masitu-bill-2.xlsx",
+            row_count=1,
+            status="imported",
+            scope_revision=2,
+            origin="manual",
+            actor="admin@example.test",
+        )
+        JdLogisticsFact.objects.create(
+            id="fact-masitu-bill-2",
+            department=dept_masitu,
+            batch=masitu_bill_b2,
+            source_kind="self_operated_logistics_bill",
+            business_date=date(2026, 9, 3),
+            goods_code="MASITU-SEP-001",
+            row_hash=hashlib.sha256(b"m-b-2").hexdigest(),
+            occurrence=1,
+            data={
+                "billingKey": "m-bk-2",
+                "billType": "pickup_delivery",
+                "billTypeLabel": "收派服务费",
+                "bizDate": "2026-09-03",
+                "deductionMonth": "2026-09",
+                "feeId": "MASITU-SEP-001",
+                "originalAmountCents": -7_000,
+                "discountAmountCents": 0,
+                "adjustAmountCents": 0,
+                "settleAmountCents": -7_000,
+            },
+        )
+
+        # Second department (志高自营): 2026-09 recon doc + logistics bill with SAME feeId SHARED-FEE-001
+        chigo_recon = JdLogisticsBatch.objects.create(
+            id="batch-chigo-recon-1",
+            department=dept_chigo,
+            source_kind="self_operated_recon",
+            range_start=date(2026, 9, 1),
+            range_end=date(2026, 9, 30),
+            raw_file_hash=hashlib.sha256(b"c-recon-1").hexdigest(),
+            content_hash=hashlib.sha256(b"c-recon-1-c").hexdigest(),
+            file_name="chigo-recon-1.xlsx",
+            row_count=1,
+            status="imported",
+            scope_revision=1,
+            origin="manual",
+            actor="admin@example.test",
+        )
+        JdLogisticsFact.objects.create(
+            id="fact-chigo-recon-1",
+            department=dept_chigo,
+            batch=chigo_recon,
+            source_kind="self_operated_recon",
+            business_date=date(2026, 9, 5),
+            goods_code="C-SEP-IN-SEP",
+            row_hash=hashlib.sha256(b"c-r-1").hexdigest(),
+            occurrence=1,
+            data={
+                "docId": "C-SEP-IN-SEP",
+                "docCode": "C-SEP-IN-SEP",
+                "departmentName": "商用厨电采销部",
+                "rootType": "返利",
+                "subType": "月度返利",
+                "bizDate": "2026-09-05",
+                "deductionMonth": "2026-09",
+                "amountCents": -45_000,
+                "settlementState": "已结算",
+                "verifyStatus": "已核销",
+            },
+        )
+        chigo_bill = JdLogisticsBatch.objects.create(
+            id="batch-chigo-bill-1",
+            department=dept_chigo,
+            source_kind="self_operated_logistics_bill",
+            range_start=date(2026, 8, 1),
+            range_end=date(2026, 8, 31),
+            raw_file_hash=hashlib.sha256(b"c-bill-1").hexdigest(),
+            content_hash=hashlib.sha256(b"c-bill-1-c").hexdigest(),
+            file_name="chigo-bill-1.xlsx",
+            row_count=1,
+            status="imported",
+            scope_revision=1,
+            origin="manual",
+            actor="admin@example.test",
+        )
+        JdLogisticsFact.objects.create(
+            id="fact-chigo-bill-1",
+            department=dept_chigo,
+            batch=chigo_bill,
+            source_kind="self_operated_logistics_bill",
+            business_date=date(2026, 8, 12),
+            goods_code="SHARED-FEE-001",
+            row_hash=hashlib.sha256(b"c-b-1").hexdigest(),
+            occurrence=1,
+            data={
+                "billingKey": "c-bk-1",
+                "billType": "transport_transfer_large",
+                "billTypeLabel": "运输转运费-大件",
+                "bizDate": "2026-08-12",
+                "deductionMonth": "2026-08",
+                "feeId": "SHARED-FEE-001",  # SAME feeId as masitu -> MUST NOT be swallowed across departments
+                "originalAmountCents": -8_000,
+                "discountAmountCents": 0,
+                "adjustAmountCents": 0,
+                "settleAmountCents": -8_000,
+            },
+        )
+
+        expected_period_text = "单据覆盖期间：2026-07 至 2026-09（跨月全期间滚动核销）"
+
+        def _assert_reconcile_result(result: dict, *, mode: str) -> None:
+            selfop = result["selfopRebateReconciliation"]
+            self.assertEqual(selfop["coveredMonthRange"], ["2026-07", "2026-09"], mode)
+            self.assertEqual(selfop["coveragePeriodText"], expected_period_text, mode)
+            # All 3 active recon docs (2 masitu + 1 chigo), stale batch excluded
+            self.assertEqual(selfop["docCount"], 3, mode)
+            self.assertEqual(selfop["deductionMonths"], ["2026-08", "2026-09"], mode)
+
+            by_key = {(r["deductionMonth"], r["shopName"]): r for r in selfop["summary"]}
+            self.assertEqual(
+                set(by_key.keys()),
+                {
+                    ("2026-08", "马思图自营"),
+                    ("2026-09", "马思图自营"),
+                    ("2026-08", "志高自营"),
+                    ("2026-09", "志高自营"),
+                },
+                (mode, by_key),
+            )
+            # 马思图 2026-08: recon rebate -30,000 + TC -10,000 (excluded), bill -5,000 (dup deduped)
+            m_aug = by_key[("2026-08", "马思图自营")]
+            self.assertEqual(m_aug["rebateEligibleCents"], -30_000, mode)
+            self.assertEqual(m_aug["crossMonthRebateCents"], -30_000, mode)
+            self.assertEqual(m_aug["tcFreightCents"], -10_000, mode)
+            self.assertEqual(m_aug["logisticsSettleCents"], -5_000, mode)
+            # 马思图 2026-09: bill from second batch -7,000
+            m_sep = by_key[("2026-09", "马思图自营")]
+            self.assertEqual(m_sep["docCount"], 0, mode)
+            self.assertEqual(m_sep["logisticsSettleCents"], -7_000, mode)
+            # 志高 2026-08: bill -8,000 with same feeId preserved across departments!
+            c_aug = by_key[("2026-08", "志高自营")]
+            self.assertEqual(c_aug["logisticsSettleCents"], -8_000, mode)
+            # 志高 2026-09: recon rebate -45,000
+            c_sep = by_key[("2026-09", "志高自营")]
+            self.assertEqual(c_sep["rebateEligibleCents"], -45_000, mode)
+            self.assertEqual(c_sep["sameMonthRebateCents"], -45_000, mode)
+
+            # Parse generated XLSX bytes & verify all 4 sheets' banner row + frozen pane ySplit=2 + merged A1 banner
+            raw_xlsx = base64.b64decode(selfop["contentBase64"])
+            parsed_sheets = _read_xlsx_sheets(raw_xlsx)
+            self.assertEqual(len(parsed_sheets), 4, mode)
+            for sheet in parsed_sheets:
+                self.assertIn(expected_period_text, str(sheet["rows"][0][0]), (mode, sheet["name"]))
+                self.assertEqual(len(sheet["rows"][0]), len(sheet["rows"][1]), (mode, sheet["name"]))
+            with zipfile.ZipFile(io.BytesIO(raw_xlsx)) as zf:
+                for idx in range(1, 5):
+                    xml_text = zf.read(f"xl/worksheets/sheet{idx}.xml").decode("utf-8")
+                    self.assertIn('ySplit="2" topLeftCell="A3"', xml_text, (mode, idx))
+                    self.assertIn('<mergeCells count="1"><mergeCell ref="A1:', xml_text, (mode, idx))
+
+        # Mode A: ORM mode (development)
+        with self.settings(DJANGO_PROCESS_ROLE="development"):
+            orm_res = generate_post_import_reconciliations(["2026-08"], erp_shop_rows=[])
+        _assert_reconcile_result(orm_res, mode="orm")
+
+        # Mode B: HTTP mode (finance_writer) wired directly to REAL inventory.jd_self_operated functions
+        http_queries: list[str] = []
+
+        def _real_inventory_http(_base_url, path, *, method="GET", query="", payload=None, timeout=10.0):
+            del payload, timeout
+            self.assertEqual(method, "GET")
+            self.assertEqual(path, "/api/inventory/jd-self-operated")
+            http_queries.append(query)
+            qs = parse_qs(query)
+            op = qs["operation"][0]
+            filters: dict[str, object] = {
+                "page": int(qs.get("page", ["1"])[0]),
+                "pageSize": int(qs.get("pageSize", ["100"])[0]),
+            }
+            if "departmentId" in qs:
+                filters["departmentId"] = qs["departmentId"][0]
+            if op == "reconciliation":
+                return {"success": True, "data": jd_self_operated.reconciliation(filters)}
+            if op == "logistics_bills":
+                return {"success": True, "data": jd_self_operated.logistics_bills(filters)}
+            raise AssertionError(f"Unexpected op: {op}")
+
+        with (
+            self.settings(DJANGO_PROCESS_ROLE="finance_writer"),
+            patch.object(reconcile_service, "_internal_hmac_get_or_post", side_effect=_real_inventory_http),
+        ):
+            http_res = generate_post_import_reconciliations(["2026-08"], erp_shop_rows=[])
+        _assert_reconcile_result(http_res, mode="http")
+        # First department reused page 1; second department queried explicitly with departmentId
+        self.assertTrue(any("departmentId=" in q for q in http_queries), http_queries)
+
+        # Collision disambiguation when two departments both carry placeholder "京东自营" or identical shopName
+        collision_wb = generate_selfop_rebate_reconciliation_workbook(
+            selfop_recon_rows=[
+                {
+                    "docCode": "COL-1",
+                    "shopName": "京东自营",
+                    "departmentId": "jd-selfop-masitu",
+                    "departmentName": "马思图自营",
+                    "rootType": "返利",
+                    "bizDate": "2026-08-01",
+                    "deductionMonth": "2026-08",
+                    "amountCents": -1_000,
+                },
+                {
+                    "docCode": "COL-2",
+                    "shopName": "京东自营",
+                    "departmentId": "jd-selfop-chigo",
+                    "departmentName": "志高自营",
+                    "rootType": "返利",
+                    "bizDate": "2026-08-02",
+                    "deductionMonth": "2026-08",
+                    "amountCents": -2_000,
+                },
+                {
+                    "docCode": "COL-3",
+                    "shopName": "自营旗舰店",
+                    "departmentId": "jd-selfop-masitu",
+                    "departmentName": "马思图自营",
+                    "rootType": "返利",
+                    "bizDate": "2026-08-03",
+                    "deductionMonth": "2026-08",
+                    "amountCents": -3_000,
+                },
+                {
+                    "docCode": "COL-4",
+                    "shopName": "自营旗舰店",
+                    "departmentId": "jd-selfop-chigo",
+                    "departmentName": "志高自营",
+                    "rootType": "返利",
+                    "bizDate": "2026-08-04",
+                    "deductionMonth": "2026-08",
+                    "amountCents": -4_000,
+                },
+            ],
+            logistics_bill_rows=[],
+        )
+        col_shops = {r["shopName"] for r in collision_wb["summary"]}
+        self.assertEqual(
+            col_shops,
+            {"马思图自营", "志高自营", "自营旗舰店（马思图自营）", "自营旗舰店（志高自营）"},
+        )
+
+        # Empty dataset dynamic banner check across all 4 sheets
+        empty_wb = generate_selfop_rebate_reconciliation_workbook(
+            selfop_recon_rows=[],
+            logistics_bill_rows=[],
+        )
+        empty_text = "单据覆盖期间：暂无已入库自营对账或物流账单单据（跨月全期间滚动核销）"
+        self.assertEqual(empty_wb["coveredMonthRange"], [])
+        self.assertEqual(empty_wb["coveragePeriodText"], empty_text)
+        empty_sheets = _read_xlsx_sheets(empty_wb["xlsxBytes"])
+        self.assertEqual(len(empty_sheets), 4)
+        for sh in empty_sheets:
+            self.assertIn(empty_text, str(sh["rows"][0][0]), sh["name"])
+
+        # Unattributed-only dataset dynamic banner check
+        unattr_wb = generate_selfop_rebate_reconciliation_workbook(
+            selfop_recon_rows=[
+                {
+                    "docCode": "NO-MONTH-1",
+                    "shopName": "马思图自营",
+                    "rootType": "返利",
+                    "amountCents": -500,
+                }
+            ],
+            logistics_bill_rows=[],
+        )
+        self.assertEqual(unattr_wb["coveredMonthRange"], [])
+        self.assertEqual(
+            unattr_wb["coveragePeriodText"],
+            "单据覆盖期间：未归属月份单据共 1 笔（跨月全期间滚动核销）",
+        )
+
+    def test_s2_3_loopback_http_bypasses_proxy_env_and_unique_req_id(self) -> None:
+        from http.server import BaseHTTPRequestHandler
+        from finance import drive_ingest, reconcile_service
+
+        sample_hash = hashlib.sha256(b"proxy-bypass-ok").hexdigest()
+        received: list[tuple[str, str, str]] = []
+
+        class _LoopbackHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args) -> None:  # noqa: A002
+                del format, args
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length") or "0")
+                _ = self.rfile.read(length)
+                received.append(("POST", self.path, self.headers.get("X-Teruisi-Request-Id", "")))
+                payload = {
+                    "operation": "completed_shipping_rate_hashes",
+                    "data": {"hashes": [sample_hash], "total": 1, "returned": 1, "truncated": False},
+                }
+                body = json.dumps(payload).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self) -> None:
+                received.append(("GET", self.path, self.headers.get("X-Teruisi-Request-Id", "")))
+                payload = {"success": True, "data": {"items": [], "total": 0}}
+                body = json.dumps(payload).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _LoopbackHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with patch.dict(
+                "os.environ",
+                {
+                    "HTTP_PROXY": "http://127.0.0.1:1",
+                    "HTTPS_PROXY": "http://127.0.0.1:1",
+                    "ALL_PROXY": "http://127.0.0.1:1",
+                    "TERUISI_DJANGO_INTERNAL_SECRET": TEST_SECRET,
+                    "TERUISI_DJANGO_PRODUCTS_READER_BASE_URL": f"http://127.0.0.1:{port}",
+                },
+            ):
+                # Real socket connect to 127.0.0.1:{port} with NO urlopen mock, bypassing poisoned proxy env
+                hashes = drive_ingest._fetch_completed_shipping_rate_hashes_http()
+                self.assertEqual(hashes, {sample_hash})
+
+                r1 = reconcile_service._internal_hmac_get_or_post(
+                    f"http://127.0.0.1:{port}",
+                    "/api/inventory/jd-self-operated",
+                    method="GET",
+                    query="operation=reconciliation&page=1&pageSize=100",
+                    timeout=5.0,
+                )
+                r2 = reconcile_service._internal_hmac_get_or_post(
+                    f"http://127.0.0.1:{port}",
+                    "/api/inventory/jd-self-operated",
+                    method="GET",
+                    query="operation=reconciliation&page=1&pageSize=100",
+                    timeout=5.0,
+                )
+                self.assertEqual(r1, {"success": True, "data": {"items": [], "total": 0}})
+                self.assertEqual(r2, {"success": True, "data": {"items": [], "total": 0}})
+        finally:
+            server.shutdown()
+            server.server_close()
+
+        get_req_ids = [rid for method, _path, rid in received if method == "GET"]
+        self.assertEqual(len(get_req_ids), 2)
+        self.assertTrue(all(rid.startswith("fin-rec-") for rid in get_req_ids))
+        self.assertEqual(len(set(get_req_ids)), 2)
+
+    @patch.dict("os.environ", {"TERUISI_DJANGO_INTERNAL_SECRET": TEST_SECRET})
+    def test_s2_3_http_multi_dept_pagination_via_real_view_and_no_fee_id_dedupe(self) -> None:
+        from datetime import date
+        from urllib.parse import urlparse
+        from django.test import RequestFactory
+        from finance import reconcile_service
+        from inventory import jd_self_operated, jd_self_operated_views
+        from inventory.jd_logistics_models import JdLogisticsBatch, JdLogisticsDepartment, JdLogisticsFact
+
+        # Dept 1 (sorts first by name): 0 recon rows & 0 logistics bills
+        JdLogisticsDepartment.objects.create(
+            id=jd_self_operated.department_id("aaa_empty"),
+            name="A空对账自营",
+            business_unit_code="jd-selfop-aaa_empty",
+            updated_by="admin@example.test",
+        )
+        # Dept 2: 125 recon rows (>100 across 2 pages) + 3 no-feeId monthly bill rows (2 distinct + 1 exact dup)
+        dept_big = JdLogisticsDepartment.objects.create(
+            id=jd_self_operated.department_id("zzz_big"),
+            name="Z大批量自营",
+            business_unit_code="jd-selfop-zzz_big",
+            updated_by="admin@example.test",
+        )
+        big_recon_batch = JdLogisticsBatch.objects.create(
+            id="batch-big-recon-1",
+            department=dept_big,
+            source_kind="self_operated_recon",
+            range_start=date(2026, 8, 1),
+            range_end=date(2026, 8, 31),
+            raw_file_hash=hashlib.sha256(b"big-recon").hexdigest(),
+            content_hash=hashlib.sha256(b"big-recon-c").hexdigest(),
+            file_name="big-recon.xlsx",
+            row_count=125,
+            status="imported",
+            scope_revision=1,
+            origin="manual",
+            actor="admin@example.test",
+        )
+        JdLogisticsFact.objects.bulk_create(
+            [
+                JdLogisticsFact(
+                    id=f"fact-big-recon-{i:03d}",
+                    department=dept_big,
+                    batch=big_recon_batch,
+                    source_kind="self_operated_recon",
+                    business_date=date(2026, 8, 1),
+                    goods_code=f"BIG-DOC-{i:03d}",
+                    row_hash=hashlib.sha256(f"big-r-{i}".encode("utf-8")).hexdigest(),
+                    occurrence=1,
+                    data={
+                        "docId": f"BIG-DOC-{i:03d}",
+                        "docCode": f"BIG-DOC-{i:03d}",
+                        "departmentName": "商用厨电采销部",
+                        "rootType": "返利",
+                        "subType": "月度返利",
+                        "bizDate": "2026-08-05",
+                        "deductionMonth": "2026-08",
+                        "amountCents": -100,
+                    },
+                )
+                for i in range(1, 126)
+            ]
+        )
+
+        big_bill_batch = JdLogisticsBatch.objects.create(
+            id="batch-big-bill-1",
+            department=dept_big,
+            source_kind="self_operated_logistics_bill",
+            range_start=date(2026, 8, 1),
+            range_end=date(2026, 8, 31),
+            raw_file_hash=hashlib.sha256(b"big-bill").hexdigest(),
+            content_hash=hashlib.sha256(b"big-bill-c").hexdigest(),
+            file_name="big-bill.xlsx",
+            row_count=3,
+            status="imported",
+            scope_revision=1,
+            origin="manual",
+            actor="admin@example.test",
+        )
+        # Same monthly billNo with NO feeId: 2 distinct productCode/feeType lines + 1 exact duplicate
+        no_fee_bills = [
+            {
+                "billingKey": "nf-1",
+                "billType": "storage_spare",
+                "billTypeLabel": "仓储服务费-备件",
+                "billNo": "MONTH-BILL-202608",
+                "productCode": "SKU-X1",
+                "feeType": "常规仓储费",
+                "bizDate": "2026-08-20",
+                "deductionMonth": "2026-08",
+                "settleAmountCents": -1_200,
+            },
+            {
+                "billingKey": "nf-2",
+                "billType": "storage_spare",
+                "billTypeLabel": "仓储服务费-备件",
+                "billNo": "MONTH-BILL-202608",
+                "productCode": "SKU-X2",
+                "feeType": "超期仓储费",
+                "bizDate": "2026-08-20",
+                "deductionMonth": "2026-08",
+                "settleAmountCents": -2_300,
+            },
+            {
+                "billingKey": "nf-3-dup",
+                "billType": "storage_spare",
+                "billTypeLabel": "仓储服务费-备件",
+                "billNo": "MONTH-BILL-202608",
+                "productCode": "SKU-X1",
+                "feeType": "常规仓储费",
+                "bizDate": "2026-08-20",
+                "deductionMonth": "2026-08",
+                "settleAmountCents": -1_200,  # exact dup of nf-1 -> MUST dedupe
+            },
+        ]
+        for idx, bdata in enumerate(no_fee_bills, 1):
+            JdLogisticsFact.objects.create(
+                id=f"fact-big-bill-{idx}",
+                department=dept_big,
+                batch=big_bill_batch,
+                source_kind="self_operated_logistics_bill",
+                business_date=date(2026, 8, 20),
+                goods_code=bdata["productCode"],
+                row_hash=hashlib.sha256(f"nf-bill-{idx}".encode("utf-8")).hexdigest(),
+                occurrence=idx,
+                data=bdata,
+            )
+
+        class _FakeResp:
+            def __init__(self, body_bytes: bytes, status: int = 200) -> None:
+                self._body = body_bytes
+                self.status = status
+
+            def read(self, _limit: int = -1) -> bytes:
+                return self._body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_exc):
+                return False
+
+        rf = RequestFactory()
+        seen_urls: list[str] = []
+
+        def _route_to_real_inventory_view(req, *, timeout: float = 15.0):
+            del timeout
+            parsed = urlparse(req.full_url)
+            seen_urls.append(f"{parsed.path}?{parsed.query}")
+            meta = {
+                "HTTP_" + k.upper().replace("-", "_"): v
+                for k, v in req.header_items()
+                if k.lower() != "content-type"
+            }
+            django_req = rf.get(f"{parsed.path}?{parsed.query}", **meta)
+            with self.settings(DJANGO_PROCESS_ROLE="inventory_reader"):
+                resp = jd_self_operated_views.endpoint(django_req)
+            self.assertEqual(resp.status_code, 200, resp.content)
+            return _FakeResp(resp.content, status=resp.status_code)
+
+        with (
+            self.settings(DJANGO_PROCESS_ROLE="finance_writer"),
+            patch.object(reconcile_service, "_loopback_urlopen", side_effect=_route_to_real_inventory_view),
+        ):
+            recon_rows, bill_rows = reconcile_service._try_load_selfop_facts()
+
+        self.assertEqual(len(recon_rows), 125)
+        self.assertEqual(len(bill_rows), 3)
+        self.assertTrue(
+            any("departmentId=jd-selfop-zzz_big" in u and "page=2" in u for u in seen_urls),
+            seen_urls,
+        )
+
+        wb = generate_selfop_rebate_reconciliation_workbook(
+            selfop_recon_rows=recon_rows,
+            logistics_bill_rows=bill_rows,
+        )
+        self.assertEqual(len(wb["docs"]), 125)
+        self.assertEqual(len(wb["summary"]), 1)
+        summary_entry = wb["summary"][0]
+        self.assertEqual(summary_entry["shopName"], "Z大批量自营")
+        self.assertEqual(summary_entry["rebateEligibleCents"], -12_500)
+        # 2 distinct no-feeId monthly bill lines preserved (-1,200 + -2,300 = -3,500), 1 exact duplicate deduped!
+        self.assertEqual(summary_entry["logisticsSettleCents"], -3_500)
+
+        # Exceeding max_pages (300 pages for reconciliation) fails closed with 503 FinanceApiError
+        page_calls: list[int] = []
+
+        def _over_limit_recon(_base_url, _path, *, method="GET", query="", payload=None, timeout=15.0):
+            del method, payload, timeout
+            from urllib.parse import parse_qs
+
+            qs = parse_qs(query)
+            if qs["operation"][0] == "reconciliation":
+                page_calls.append(int(qs["page"][0]))
+                return {
+                    "data": {
+                        "departments": [{"id": "jd-selfop-zzz_big", "name": "Z大批量自营"}],
+                        "departmentId": "jd-selfop-zzz_big",
+                        "items": [{"docId": f"D-{qs['page'][0]}-{i}"} for i in range(100)],
+                        "total": 30_100,
+                    }
+                }
+            return {"data": {"departments": [], "items": [], "total": 0}}
+
+        with (
+            self.settings(DJANGO_PROCESS_ROLE="finance_writer"),
+            patch.object(reconcile_service, "_internal_hmac_get_or_post", side_effect=_over_limit_recon),
+        ):
+            with self.assertRaises(FinanceApiError) as over_err:
+                reconcile_service._fetch_selfop_facts_http()
+            self.assertEqual(over_err.exception.status, 503)
+            self.assertEqual(over_err.exception.code, "service_unavailable")
+        self.assertEqual(len(page_calls), 300)
+
+

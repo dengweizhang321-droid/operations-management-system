@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import date
+import re
 
 from django.db.models import Q
 
@@ -11,7 +12,8 @@ from .models import ProductShippingRateImportBatch
 from .query import product_summary
 
 
-OPERATIONS = frozenset({"product_performance", "import_batch_search"})
+OPERATIONS = frozenset({"product_performance", "import_batch_search", "completed_shipping_rate_hashes"})
+HEX_64_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 def _error(message: str, *, code: str = "invalid_request", status: int = 400) -> ProductsApiError:
@@ -45,6 +47,14 @@ def validate_consumer_request(payload: object) -> dict[str, object]:
             "query": _text(payload["query"], "query", 120),
             "offset": _integer(payload["offset"], "offset", 0, 100_000),
             "limit": _integer(payload["limit"], "limit", 1, 100),
+        }
+    if operation == "completed_shipping_rate_hashes":
+        if set(payload) != {"operation", "offset", "limit"}:
+            raise _error("快递费率已完成批次哈希查询字段集合无效")
+        return {
+            "operation": operation,
+            "offset": _integer(payload["offset"], "offset", 0, 100_000),
+            "limit": _integer(payload["limit"], "limit", 1, 1000),
         }
     required = {"operation", "days", "category", "query", "sortBy", "direction", "limit"}
     optional = {"startDate", "endDate", "page"}
@@ -169,7 +179,37 @@ def _product_performance(principal: Principal, request: dict[str, object]) -> di
     }
 
 
+def _completed_shipping_rate_hashes(principal: Principal, request: dict[str, object]) -> dict[str, object]:
+    if principal.role not in {"operator", "admin"} or principal.scope is not None:
+        raise _error("当前账号无权读取 SKU 快递费率导入批次哈希", code="access_denied", status=403)
+    qs = (
+        ProductShippingRateImportBatch.objects.filter(status="completed")
+        .exclude(raw_file_hash="")
+        .order_by("created_at", "id")
+    )
+    total = qs.count()
+    offset = int(request["offset"])
+    limit = int(request["limit"])
+    raw_slice = list(qs.values_list("raw_file_hash", flat=True)[offset : offset + limit])
+    truncated = offset + len(raw_slice) < total
+    hashes = [
+        normalized
+        for value in raw_slice
+        if isinstance(value, str)
+        for normalized in (value.strip().lower(),)
+        if HEX_64_RE.fullmatch(normalized)
+    ]
+    return {
+        "hashes": hashes,
+        "total": total,
+        "returned": len(raw_slice),
+        "truncated": truncated,
+    }
+
+
 def execute_consumer_query(principal: Principal, request: dict[str, object]) -> dict[str, object]:
     if request["operation"] == "import_batch_search":
         return _import_batch_search(principal, request)
+    if request["operation"] == "completed_shipping_rate_hashes":
+        return _completed_shipping_rate_hashes(principal, request)
     return _product_performance(principal, request)

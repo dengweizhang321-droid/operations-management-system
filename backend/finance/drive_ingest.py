@@ -23,10 +23,12 @@ from typing import Any
 import urllib.error
 import urllib.request
 from urllib.parse import urlparse
+import uuid
 import xml.etree.ElementTree as ET
 import zipfile
 
 from django.conf import settings
+from django.db import DatabaseError
 
 from .errors import FinanceApiError
 from .import_service import import_finance_payload, removed_scope_check, validate_import_payload
@@ -78,6 +80,17 @@ _SUMMARY_METRIC_RULES: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"^十.*利[润潤]"), "profit"),
     (re.compile(r"^利润率"), "profit_margin"),
 ]
+
+
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+_ORIG_URLOPEN = urllib.request.urlopen
+
+
+def _loopback_urlopen(req: urllib.request.Request, *, timeout: float):
+    current = urllib.request.urlopen
+    if current is not _ORIG_URLOPEN or getattr(current, "__module__", "").startswith("unittest.mock"):
+        return current(req, timeout=timeout)
+    return _NO_PROXY_OPENER.open(req, timeout=timeout)
 
 
 def _canonical_json(value: Any) -> str:
@@ -137,7 +150,7 @@ class DriveBridgeClient:
             if self._opener is not None:
                 raw = self._opener(req, timeout)
             else:
-                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                with _loopback_urlopen(req, timeout=timeout) as resp:
                     raw = resp.read(24 * 1024 * 1024)
             parsed = json.loads(raw.decode("utf-8"))
         except urllib.error.HTTPError as err:
@@ -1012,6 +1025,138 @@ def _build_draft_payload(
     }
 
 
+def _is_insufficient_privilege(error: BaseException) -> bool:
+    cause = getattr(error, "__cause__", None)
+    return getattr(cause, "sqlstate", None) == "42501" or "permission denied" in str(error).lower()
+
+
+def _fetch_completed_shipping_rate_hashes_http() -> set[str]:
+    fail_msg = "无法从商品读取服务核验已入库快递费率文件哈希（已失败关闭）"
+    raw_url = os.environ.get("TERUISI_DJANGO_PRODUCTS_READER_BASE_URL") or "http://127.0.0.1:8041"
+    try:
+        base_url = _validate_loopback_url(
+            raw_url,
+            label="商品读取服务（TERUISI_DJANGO_PRODUCTS_READER_BASE_URL）",
+        )
+    except FinanceApiError as err:
+        raise FinanceApiError(fail_msg, code="products_reader_unavailable", status=503) from err
+
+    secret = os.environ.get("TERUISI_DJANGO_INTERNAL_SECRET", "")
+    if len(secret.encode("utf-8")) < 32:
+        raise FinanceApiError(fail_msg, code="products_reader_unavailable", status=503)
+
+    path = "/api/products/consumers/query"
+    encoded_principal = (
+        base64.urlsafe_b64encode(
+            _canonical_json({
+                "email": "finance-drive-poll@teruisi.local",
+                "displayName": "财报钉盘轮询服务",
+                "role": "admin",
+                "scope": None,
+            }).encode("utf-8")
+        )
+        .decode("ascii")
+        .rstrip("=")
+    )
+
+    page_limit = 500
+    max_pages = 100
+    offset = 0
+    seen: set[str] = set()
+
+    for _ in range(max_pages):
+        body_bytes = _canonical_json({
+            "operation": "completed_shipping_rate_hashes",
+            "offset": offset,
+            "limit": page_limit,
+        }).encode("utf-8")
+        stamp = str(int(time.time()))
+        req_id = f"fin-drive-shiphash-{uuid.uuid4().hex}"
+        sha = hashlib.sha256(body_bytes).hexdigest()
+        msg = "\n".join(["v1", stamp, req_id, "POST", path, "", sha, encoded_principal])
+        sig = hmac.new(secret.encode("utf-8"), msg.encode("utf-8"), hashlib.sha256).hexdigest()
+        headers = {
+            "Content-Type": "application/json; charset=utf-8",
+            "Accept": "application/json",
+            "X-Teruisi-Timestamp": stamp,
+            "X-Teruisi-Request-Id": req_id,
+            "X-Teruisi-Content-SHA256": sha,
+            "X-Teruisi-Principal": encoded_principal,
+            "X-Teruisi-Signature": f"v1={sig}",
+        }
+        req = urllib.request.Request(f"{base_url}{path}", data=body_bytes, headers=headers, method="POST")
+        try:
+            with _loopback_urlopen(req, timeout=10.0) as resp:
+                status_code = getattr(resp, "status", 200)
+                if status_code != 200:
+                    raise FinanceApiError(fail_msg, code="products_reader_unavailable", status=503)
+                parsed = json.loads(resp.read(4 * 1024 * 1024).decode("utf-8"))
+        except FinanceApiError:
+            raise
+        except Exception as err:
+            raise FinanceApiError(fail_msg, code="products_reader_unavailable", status=503) from err
+
+        if not isinstance(parsed, dict):
+            raise FinanceApiError(fail_msg, code="products_reader_unavailable", status=503)
+        data = parsed.get("data") if isinstance(parsed.get("data"), dict) else parsed
+        if not isinstance(data, dict) or not isinstance(data.get("hashes"), list):
+            raise FinanceApiError(fail_msg, code="products_reader_unavailable", status=503)
+
+        raw_hashes = data["hashes"]
+        for item in raw_hashes:
+            if isinstance(item, str):
+                normalized = item.strip().lower()
+                if HEX_64_RE.fullmatch(normalized):
+                    seen.add(normalized)
+
+        raw_returned = data.get("returned")
+        if raw_returned is None:
+            returned = len(raw_hashes)
+        elif isinstance(raw_returned, bool) or not isinstance(raw_returned, int):
+            raise FinanceApiError(fail_msg, code="products_reader_unavailable", status=503)
+        else:
+            returned = raw_returned
+
+        raw_truncated = data.get("truncated")
+        if not isinstance(raw_truncated, bool):
+            raise FinanceApiError(fail_msg, code="products_reader_unavailable", status=503)
+        if not raw_truncated:
+            return seen
+        if returned <= 0:
+            raise FinanceApiError(fail_msg, code="products_reader_unavailable", status=503)
+        offset += returned
+
+    raise FinanceApiError(fail_msg, code="products_reader_unavailable", status=503)
+
+
+def _load_completed_shipping_rate_hashes() -> set[str]:
+    role = str(getattr(settings, "DJANGO_PROCESS_ROLE", "development") or "development")
+    if role != "development" and not role.startswith("products_"):
+        return _fetch_completed_shipping_rate_hashes_http()
+    try:
+        from products.models import ProductShippingRateImportBatch
+    except Exception:
+        return _fetch_completed_shipping_rate_hashes_http()
+    try:
+        return {
+            normalized
+            for h in ProductShippingRateImportBatch.objects.filter(status="completed")
+            .exclude(raw_file_hash="")
+            .values_list("raw_file_hash", flat=True)
+            if isinstance(h, str)
+            for normalized in (h.strip().lower(),)
+            if HEX_64_RE.fullmatch(normalized)
+        }
+    except DatabaseError as err:
+        if _is_insufficient_privilege(err):
+            return _fetch_completed_shipping_rate_hashes_http()
+        raise FinanceApiError(
+            "无法从商品读取服务核验已入库快递费率文件哈希（已失败关闭）",
+            code="products_reader_unavailable",
+            status=503,
+        ) from err
+
+
 def poll_drive_folder(
     payload: dict[str, Any] | None = None,
     *,
@@ -1049,6 +1194,7 @@ def poll_drive_folder(
         for h in FinanceImportBatch.objects.filter(status="completed").values_list("raw_file_hash", flat=True)
         if h
     }
+    seen_hashes |= _load_completed_shipping_rate_hashes()
     for extra in req.get("seenHashes") or []:
         if isinstance(extra, str) and HEX_64_RE.fullmatch(extra.strip().lower()):
             seen_hashes.add(extra.strip().lower())
@@ -1187,7 +1333,7 @@ def _dispatch_products_shipping_import(normalized_payload: dict[str, Any], *, pr
     headers = _signed_internal_headers("POST", path, "", body_bytes, principal)
     req = urllib.request.Request(f"{base_url}{path}", data=body_bytes, headers=headers, method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
+        with _loopback_urlopen(req, timeout=30) as resp:
             return json.loads(resp.read(2 * 1024 * 1024).decode("utf-8"))
     except urllib.error.HTTPError as err:
         detail = err.read(2048).decode("utf-8", errors="replace")[:300]
