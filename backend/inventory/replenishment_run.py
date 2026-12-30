@@ -34,7 +34,9 @@ from .models import (
 )
 from .plan_evidence import record_event
 from .plans import import_plans, plan_payload
-from .replenishment_submit import MAX_ROWS, DingTalkDirectory, check_rows, group_rows, names
+from .replenishment_submit import (
+    MAX_ROWS, DingTalkDirectory, check_rows, format_suppliers, group_rows, names, unique_suppliers,
+)
 from .replenishment_table import ApprovalConfig, ApprovalTable, FlowRejected, RowChanged, switches
 from .revisions import bump_revision
 from .write_requests import lock_active_authority
@@ -162,43 +164,105 @@ def _require_enabled() -> None:
         raise InventoryApiError("备货自动提交审批还没有开启", code="conflict", status=409)
 
 
-def _earlier_submissions(rows: list[dict], source_key: str) -> list[tuple]:
-    """同一个仓库的同一个货品：上一次还没走完，或 7 天内提交过。计划取消了的不算。"""
+def _preload_history(rows: list[dict], source_key: str) -> dict[str, object]:
+    """批量预加载同仓库同货品的在途/历史计划与审批记录，避免大批量 examine 产生 N+1 SQL。"""
+    if not rows:
+        return {"earlier": [], "confirmed_by_key": {}, "submitted_plan_ids": set()}
     since = timezone.now() - REPEAT_WINDOW
-    found = []
+    warehouses = {str(row.get("warehouse") or "") for row in rows}
+    codes = {str(row.get("productCode") or "") for row in rows}
+    row_ids = {str(row.get("id") or "") for row in rows}
+
+    all_plans = list(
+        ReplenishmentPlanItem.objects.filter(
+            warehouse__in=warehouses, product_code__in=codes,
+        ).exclude(status="cancelled")
+    )
+    plans_by_id = {plan.id: plan for plan in all_plans}
+    confirmed_by_key: dict[tuple[str, str], list[ReplenishmentPlanItem]] = {}
+    for plan in all_plans:
+        if plan.status == "confirmed" and plan.id not in row_ids:
+            confirmed_by_key.setdefault((plan.warehouse, plan.product_code), []).append(plan)
+
+    if not plans_by_id:
+        return {"earlier": [], "confirmed_by_key": confirmed_by_key, "submitted_plan_ids": set()}
+
+    all_items = list(
+        ReplenishmentApprovalItem.objects.filter(plan_id__in=plans_by_id, active=True).order_by("-id")
+    )
+    submitted_plan_ids = {item.plan_id for item in all_items}
+    if not all_items:
+        return {
+            "earlier": [],
+            "confirmed_by_key": confirmed_by_key,
+            "submitted_plan_ids": submitted_plan_ids,
+        }
+
+    approval_ids = {item.approval_id for item in all_items}
+    approvals_by_id = {
+        approval.id: approval
+        for approval in ReplenishmentApproval.objects.filter(id__in=approval_ids).exclude(status="voided")
+    }
+    submission_ids = {approval.submission_id for approval in approvals_by_id.values()}
+    submissions_by_id = (
+        {
+            submission.id: submission
+            for submission in ReplenishmentSubmission.objects.filter(id__in=submission_ids).exclude(status="cancelled")
+        }
+        if submission_ids else {}
+    )
+
+    items_by_key: dict[tuple[str, str], list[ReplenishmentApprovalItem]] = {}
+    for item in all_items:
+        plan = plans_by_id[item.plan_id]
+        items_by_key.setdefault((plan.warehouse, plan.product_code), []).append(item)
+
+    matched: list[tuple[str, str, ReplenishmentPlanItem, ReplenishmentApproval, ReplenishmentSubmission]] = []
+    matched_approval_ids: set[int] = set()
     for row in rows:
         warehouse, code = str(row.get("warehouse") or ""), str(row.get("productCode") or "")
-        plans = {plan.id: plan for plan in ReplenishmentPlanItem.objects.filter(
-            warehouse=warehouse, product_code=code).exclude(status="cancelled")}
-        items = ReplenishmentApprovalItem.objects.filter(plan_id__in=plans, active=True).order_by("-id")
-        for item in items:
-            approval = ReplenishmentApproval.objects.filter(id=item.approval_id).exclude(status="voided").first()
-            submission = approval and ReplenishmentSubmission.objects.filter(
-                id=approval.submission_id).exclude(status="cancelled").first()
+        for item in items_by_key.get((warehouse, code), ()):
+            approval = approvals_by_id.get(item.approval_id)
+            submission = submissions_by_id.get(approval.submission_id) if approval else None
             if not submission or (source_key and submission.source_key == source_key):
                 continue
             if submission.status == "completed" and submission.created_at < since:
                 continue
-            found.append((code, warehouse, plans[item.plan_id], approval, submission, items_of(approval)))
+            matched.append((code, warehouse, plans_by_id[item.plan_id], approval, submission))
+            matched_approval_ids.add(approval.id)
             break
-    return found
+
+    items_by_approval: dict[int, list[ReplenishmentApprovalItem]] = {}
+    if matched_approval_ids:
+        for item in ReplenishmentApprovalItem.objects.filter(
+            approval_id__in=matched_approval_ids, active=True,
+        ).order_by("approval_id", "position", "id"):
+            items_by_approval.setdefault(item.approval_id, []).append(item)
+
+    earlier = [
+        (code, warehouse, plan, approval, submission, items_by_approval.get(approval.id, []))
+        for code, warehouse, plan, approval, submission in matched
+    ]
+    return {
+        "earlier": earlier,
+        "confirmed_by_key": confirmed_by_key,
+        "submitted_plan_ids": submitted_plan_ids,
+    }
 
 
-def _unfinished_plans(row: dict, rows: list[dict]):
-    """同仓库同货品还没完成的确认计划，不管从哪里建的；这次自己的不算。只读，旧计划一个字段都不动。"""
-    return ReplenishmentPlanItem.objects.filter(
-        warehouse=str(row.get("warehouse") or ""), product_code=str(row.get("productCode") or ""),
-        status="confirmed",
-    ).exclude(id__in=[str(each.get("id") or "") for each in rows])
-
-
-def reminders(rows: list[dict], source_key: str = "") -> list[str]:
+def reminders(rows: list[dict], source_key: str = "", *, _history: dict[str, object] | None = None) -> list[str]:
     """超过 7 天还没完成的计划只在摘要里提一行，不拦。"""
     since = timezone.now() - REPEAT_WINDOW
-    listed = [plan.id for _code, _warehouse, plan, *_ in _earlier_submissions(rows, source_key)]
+    history = _history if _history is not None else _preload_history(rows, source_key)
+    listed = {plan.id for _code, _warehouse, plan, *_ in history["earlier"]}
+    confirmed_by_key: dict[tuple[str, str], list[ReplenishmentPlanItem]] = history["confirmed_by_key"]
     found = []
     for row in rows:
-        older = _unfinished_plans(row, rows).filter(created_at__lt=since).exclude(id__in=listed)
+        key = (str(row.get("warehouse") or ""), str(row.get("productCode") or ""))
+        older = [
+            plan for plan in confirmed_by_key.get(key, ())
+            if plan.created_at < since and plan.id not in listed
+        ]
         if quantity := sum(plan.planned_quantity for plan in older):
             found.append(f"{row.get('productCode')}（{row.get('warehouse')}）：另有未完成的计划 {quantity} 件")
     return found
@@ -215,12 +279,16 @@ def _how_to_go_on(submission) -> str:
 
 def _repeats(
     rows: list[dict], source_key: str, rejected, read: Callable[[list[str]], dict] | None = None,
+    *, _history: dict[str, object] | None = None,
 ) -> list[tuple[str, bool]]:
     """每一条重复要怎么说；第二个值为真表示那张审批已经驳回或撤销，出路是重新提交。"""
-    earlier = _earlier_submissions(rows, source_key)
+    history = _history if _history is not None else _preload_history(rows, source_key)
+    earlier = history["earlier"]
     live: dict = {}
-    records = [items[0].record_id for *_, approval, _submission, items in earlier
-               if approval.status == "launched" and items and items[0].record_id]
+    records = list(dict.fromkeys(
+        items[0].record_id for *_, approval, _submission, items in earlier
+        if approval.status == "launched" and items and items[0].record_id
+    ))
     if read and records:  # 半小时读一次，下指令这会儿可能还没记下
         try:
             live = read(records)
@@ -244,9 +312,14 @@ def _repeats(
             found.append((f"{head}{sent}，还没走完。{_how_to_go_on(submission)}", False))
     # 没经过这里提交的计划（网页或钉钉老办法建的）一样算备过了。
     since = timezone.now() - REPEAT_WINDOW
-    submitted = ReplenishmentApprovalItem.objects.filter(active=True).values("plan_id")
+    submitted = history["submitted_plan_ids"]
+    confirmed_by_key: dict[tuple[str, str], list[ReplenishmentPlanItem]] = history["confirmed_by_key"]
     for row in rows:
-        plans = list(_unfinished_plans(row, rows).filter(created_at__gte=since).exclude(id__in=submitted))
+        key = (str(row.get("warehouse") or ""), str(row.get("productCode") or ""))
+        plans = [
+            plan for plan in confirmed_by_key.get(key, ())
+            if plan.created_at >= since and plan.id not in submitted
+        ]
         if plans:
             when = max(plan.created_at for plan in plans).astimezone(SHANGHAI).strftime("%m-%d")
             quantity = sum(plan.planned_quantity for plan in plans)
@@ -289,7 +362,10 @@ def examine(
         rows.append(row)
     problems = check_rows(rows, directory)
     digest = content_digest(rows)
-    found = [] if problems else _repeats(rows, source_key, table.config.rejected, table.approval_states)
+    history = None if problems else _preload_history(rows, source_key)
+    found = [] if problems else _repeats(
+        rows, source_key, table.config.rejected, table.approval_states, _history=history,
+    )
     repeats = [text for text, _rejected in found]
     if repeats and not allow_repeat:
         # 驳回或撤销的另有出路（重新提交），不引人去“再备一次”。
@@ -304,7 +380,7 @@ def examine(
         "ok": not problems,
         "problems": problems,
         "repeats": repeats,
-        "reminders": [] if problems else reminders(rows, source_key),
+        "reminders": [] if problems else reminders(rows, source_key, _history=history),
         "autoFilled": auto_filled,
         "contentSha256": digest,
         "totalQuantity": sum(int(row["plannedQuantity"]) for row in rows),
@@ -318,7 +394,8 @@ def examine(
         "approvals": [
             {
                 "buyer": group.buyer, "operator": group.operator, "warehouse": group.warehouse,
-                "supplier": group.supplier, "department": group.department,
+                "supplier": group.supplier, "suppliers": list(group.suppliers),
+                "department": group.department,
                 "requiresInspection": group.requires_inspection, "count": len(group.rows),
                 "quantity": sum(int(row["plannedQuantity"]) for row in group.rows),
                 "mode": "system" if group.operator in system_operators else "click",
@@ -368,7 +445,7 @@ def submit(
         with _write():
             existing = _existing(source_key)
             if existing is None:
-                plans = import_plans(resolved_payloads, actor_email, content_sha256, source_batch_id)
+                plans = import_plans(resolved_payloads, actor_email, content_sha256, source_batch_id, max_rows=MAX_ROWS)
                 # 导入计划时会锁库存范围头：同一时刻的另一次走到这里时，先到的那次已经提交了。
                 if _existing(source_key) is not None:
                     raise _AlreadyRegistered()
@@ -543,14 +620,17 @@ def _not_as_submitted(approval) -> str:
             f"3. 再回复“重新提交 {number}”。要换数量，请取消后重新下指令")
 
 
-def _comparable(rows: list[dict]) -> dict[str, dict]:
-    return {
-        row["planId"]: {
+def _comparable(rows: list[dict], default_supplier: str = "") -> dict[str, dict]:
+    result = {}
+    for row in rows:
+        cleaned = {
             **{key: value for key, value in row.items() if key not in {"approvalStatus", "approvalUrl"}},
             "notes": image.clean_notes(row.get("notes")),
         }
-        for row in rows
-    }
+        if "supplier" not in cleaned:
+            cleaned["supplier"] = default_supplier
+        result[row["planId"]] = cleaned
+    return result
 
 
 def _with_notice(detail: dict, kind: str, text: str) -> dict:
@@ -568,7 +648,11 @@ def _completed_text(submission, approvals) -> str:
     group = ("群消息已发" if submission.group_status == "sent"
              else "这些计划之前单独发过备货群，这次没有再发群消息")
     unmarked = [code for approval in approvals for code in approval.progress.get("unmarked", [])]
-    tail = f"。这几行没有标上审批链接：{'、'.join(unmarked)}" if unmarked else ""
+    if len(unmarked) > 15:
+        shown = f"{'、'.join(unmarked[:12])} 等 {len(unmarked)} 行"
+    else:
+        shown = "、".join(unmarked)
+    tail = f"。这几行没有标上审批链接：{shown}" if unmarked else ""
     return f"{numbers} 的审批已发起，{group}{tail}"
 
 
@@ -709,7 +793,7 @@ class Engine:
             self._group = DingTalkGroupGateway()
         return self._group
 
-    def drive(self, submission_id: str, *, seconds: float | None = None, limit: int = 200) -> str:
+    def drive(self, submission_id: str, *, seconds: float | None = None, limit: int = 1000) -> str:
         """连着走，直到要等、停下或做完；给了秒数时超过就先返回，下次接着。"""
         started = timezone.now()
         result = MORE
@@ -1016,10 +1100,13 @@ class Engine:
                 ) from error
             raise
         main = next(plan for plan in plans if plan.id == rows[0]["planId"])
+        row_suppliers = unique_suppliers(rows) or unique_suppliers([{"supplier": plan.supplier} for plan in plans])
         snapshot = {
             "mainNo": rows[0]["no"],
             "common": {
-                "buyer": main.buyer, "operator": main.operator_name, "supplier": main.supplier,
+                "buyer": main.buyer, "operator": main.operator_name,
+                "supplier": format_suppliers(row_suppliers),
+                "suppliers": list(row_suppliers),
                 "warehouse": main.warehouse, "department": main.department,
                 "inspection": "是" if main.requires_inspection else "否",
             },
@@ -1191,13 +1278,14 @@ class Engine:
         try:
             rows = self.table.read_rows(plans)
         except RowChanged:
-            for plan in plans:
-                try:
-                    self.table.read_rows([plan])
-                except RowChanged:
-                    return f"{stored[plan.id]['no']}（{plan.product_code}）在备货表和系统里的数对不上"
+            mismatched = self.table.mismatched_plans(plans)
+            if mismatched:
+                plan = mismatched[0][0]
+                return f"{stored[plan.id]['no']}（{plan.product_code}）在备货表和系统里的数对不上"
             return "备货表和系统里的数对不上"
-        before, after = _comparable(approval.snapshot["rows"]), _comparable(rows)
+        default_supplier = str(((approval.snapshot or {}).get("common") or {}).get("supplier") or "").strip()
+        before = _comparable(approval.snapshot["rows"], default_supplier=default_supplier)
+        after = _comparable(rows, default_supplier=default_supplier)
         changed = []
         for key, row in before.items():
             now = after.get(key)
@@ -1241,7 +1329,9 @@ class Engine:
             raise DataChanged(
                 f"{fact}，没有发起审批。{hint}，再回复“继续”；要换数量，请取消后重新下指令",
                 approval, restore=hint) from error
-        before, after = _comparable(approval.snapshot["rows"]), _comparable(rows)
+        default_supplier = str(((approval.snapshot or {}).get("common") or {}).get("supplier") or "").strip()
+        before = _comparable(approval.snapshot["rows"], default_supplier=default_supplier)
+        after = _comparable(rows, default_supplier=default_supplier)
         if asked and approval.main_plan_id in after:
             main_qty = after[approval.main_plan_id]["quantity"]
             expected = _expected_main_quantity(approval)
@@ -1258,18 +1348,12 @@ class Engine:
     def restore_hint(self, plans) -> str:
         """有人直接改了备货表时，要改回什么。系统里的计划也改过的不算：重新写一遍就对了。"""
         changes = []
-        for plan in plans:
-            if not plan.dingtalk_record_id:
+        for plan, quantity in self.table.mismatched_plans(plans):
+            # 系统自己还没写成、或系统里的计划改过的，重新写一遍就对了，不叫人改表。
+            if plan.dingtalk_sync_status != "synced" or plan.dingtalk_payload_sha256 != _plan_digest(plan):
                 continue
-            try:
-                self.table.read_rows([plan])
-            except RowChanged:
-                # 系统自己还没写成、或系统里的计划改过的，重新写一遍就对了，不叫人改表。
-                if plan.dingtalk_sync_status != "synced" or plan.dingtalk_payload_sha256 != _plan_digest(plan):
-                    continue
-                quantity = self.table.approval_state(plan.dingtalk_record_id).quantity
-                changes.append(f"{plan.product_code} 的数改回 {plan.planned_quantity}"
-                               if quantity != plan.planned_quantity else f"{plan.product_code} 改过的内容改回去")
+            changes.append(f"{plan.product_code} 的数改回 {plan.planned_quantity}"
+                           if quantity != plan.planned_quantity else f"{plan.product_code} 改过的内容改回去")
         return "请把表里 " + "、".join(changes) if changes else ""
 
     def _clicked_early(self, approval, state) -> None:
@@ -1385,19 +1469,26 @@ class Engine:
         codes = {row["planId"]: row["productCode"] for row in approval.snapshot["rows"]}
         entries = [(item.record_id, _followed_mark(number), approval.approval_url, (_follower_mark(number),))
                    for item in items[1:]]
-        failed = []
+        failed: list[str] = []
         try:
             if entries:
                 self._assert_lease()
                 failed = self.table.mark_many(entries)
-        except InventoryApiError:  # 整批没成：一行行写，能标几行标几行
-            for record_id, status, url, previous in entries:
+        except InventoryApiError:  # 整批没成：先按 25 行子分片写，仅失败分片逐行写
+            for start in range(0, len(entries), 25):
+                chunk = entries[start:start + 25]
                 try:
                     self._assert_lease()
-                    self.table.mark(record_id, status, url=url, previous=previous)
+                    failed.extend(self.table.mark_many(chunk))
                 except InventoryApiError:
-                    failed.append(record_id)
-        unmarked = [codes.get(item.plan_id, item.plan_id) for item in items[1:] if item.record_id in failed]
+                    for record_id, status, url, previous in chunk:
+                        try:
+                            self._assert_lease()
+                            self.table.mark(record_id, status, url=url, previous=previous)
+                        except InventoryApiError:
+                            failed.append(record_id)
+        failed_set = set(failed)
+        unmarked = [codes.get(item.plan_id, item.plan_id) for item in items[1:] if item.record_id in failed_set]
         self._progress(approval, followers=True, unmarked=unmarked)
 
     def _send_group(self, submission, approvals, items) -> str:
@@ -1484,8 +1575,10 @@ class Engine:
                 return MORE
             codes = {row["planId"]: row["productCode"]
                      for approval in approvals for row in approval.snapshot["rows"]}
-            sent = "、".join(codes[plan_id] for plan_id in plan_ids if plan_id in sent_before)
-            rest = "、".join(codes[plan_id] for plan_id in plan_ids if plan_id not in sent_before)
+            sent_list = [codes[plan_id] for plan_id in plan_ids if plan_id in sent_before]
+            rest_list = [codes[plan_id] for plan_id in plan_ids if plan_id not in sent_before]
+            sent = f"{'、'.join(sent_list[:12])} 等 {len(sent_list)} 款" if len(sent_list) > 15 else "、".join(sent_list)
+            rest = f"{'、'.join(rest_list[:12])} 等 {len(rest_list)} 款" if len(rest_list) > 15 else "、".join(rest_list)
             return self._stop(submission, (
                 f"审批已发起。{sent} 之前单独发过备货群，{rest} 没有发过，系统没有发群消息。"
                 "请在备货计划页面把没发的发到群里，发完回复“继续”"))
@@ -1495,7 +1588,7 @@ class Engine:
         try:
             preview = build_group_preview(
                 plan_ids, APPROVED_GROUP_NAME, APPROVED_ROBOT_NAME, gateway=self.group, footer=footer,
-                header=resubmit_header(replaces, self) if replaces else "")
+                header=resubmit_header(replaces, self) if replaces else "", max_plan_count=MAX_ROWS)
             preview["previewToken"] = key
             delivered = _deliver_preview(preview, submission.confirmed_by, self.group, guard=refuse_if_sent)
         except _SentElsewhere:
@@ -1565,12 +1658,17 @@ def resubmit_header(replaces: dict, engine: Engine) -> str:
         elif ReplenishmentSubmission.objects.filter(id=approval.submission_id).exclude(
                 group_status__in=["sent", "skipped"]).exists():  # 重报了，它那条新消息还没发
             coming.append(main_no(item))
+    def _fold_numbers(nums: list[str]) -> str:
+        if len(nums) > 10:
+            return f"{'、'.join(nums[:8])} 等 {len(nums)} 张"
+        return "、".join(nums)
+
     where = f"{sent_at} 那条" if sent_at else "之前那条"
-    notes = [f"{'、'.join(standing)} 不变"] if standing else []
+    notes = [f"{_fold_numbers(standing)} 不变"] if standing else []
     if coming:
-        notes.append(f"{'、'.join(coming)} 也在重新提交，等新消息")
+        notes.append(f"{_fold_numbers(coming)} 也在重新提交，等新消息")
     if dropped:  # 不点名的话，采购会当成照旧
-        notes.append(f"{'、'.join(dropped)} 没通过或不要了，先不要下单")
+        notes.append(f"{_fold_numbers(dropped)} 没通过或不要了，先不要下单")
     head = f"{number} 重新提交，以这条为准"
     return f"{head}。{where}里的 {'；'.join(notes)}" if notes else f"{head}（{where}里只换掉 {number}）"
 
@@ -1805,12 +1903,16 @@ def rebuild(approval_id: int, actor_email: str, *, engine: Engine) -> None:
             detail["clear"] = [*detail.get("clear", []), *clear]
         submission.status, submission.error, submission.detail = "running", "", detail
         submission.save(update_fields=["status", "error", "detail", "updated_at"])
-    for item in removed:  # 退出去的那几行别留着“不用点”“待发起”
-        if not item.record_id:
-            continue
+    removed_ids = list(dict.fromkeys(item.record_id for item in removed if item.record_id))
+    if removed_ids:  # 退出去的那几行别留着“不用点”“待发起”
         try:
-            status, url = engine.table.approval_state(item.record_id)
-            if status and not url and status != HOLD_MARK:
-                engine.table.mark(item.record_id, HOLD_MARK, previous=(status,))
+            states = engine.table.approval_states(removed_ids)
+            entries = [
+                (record_id, HOLD_MARK, "", (status,))
+                for record_id in removed_ids
+                if (status := states[record_id][0]) and not states[record_id][1] and status != HOLD_MARK
+            ]
+            if entries:
+                engine.table.mark_many(entries)
         except InventoryApiError:
             logger.warning("replenishment_hold_mark_failed", exc_info=True)

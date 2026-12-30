@@ -5,6 +5,8 @@
 from __future__ import annotations
 
 from datetime import time, timedelta
+import hashlib
+import json
 import logging
 import re
 
@@ -18,7 +20,7 @@ from .dingtalk_group_message import (
 from .errors import InventoryApiError
 from .models import (
     ReplenishmentApproval, ReplenishmentApprovalItem, ReplenishmentGroupDelivery, ReplenishmentSubmission)
-from .replenishment_submit import names
+from .replenishment_submit import compact_plan_lines, format_suppliers, names
 
 
 PENDING = "审批中"
@@ -74,7 +76,10 @@ def _sent_at(submission) -> str:
 
 def _facts(approval) -> tuple[list, str, int]:
     plans = run._plans_of(run.items_of(approval))
-    supplier = str(((approval.snapshot or {}).get("common") or {}).get("supplier") or plans[0].supplier)
+    supplier = (
+        str(((approval.snapshot or {}).get("common") or {}).get("supplier") or "").strip()
+        or format_suppliers([plan.supplier for plan in plans])
+    )
     return plans, supplier, sum(plan.planned_quantity for plan in plans)
 
 
@@ -382,26 +387,49 @@ def preview(step: str, approval_id: int, actor_email: str, *, engine) -> dict[st
             f"内容：{mentions} {_notice_body(number)}",
         ]
     elif step == "resubmit":
-        lines = [
+        fixed_head = [
             f"影响：重新走一遍{number}（{len(waiting)} 个货品，{total} 件）：清掉备货表里原来的审批状态和链接，"
             "重新出图、发起审批、发群消息。审批和群消息发出后系统收不回。",
             "注意：原来那次作废留底。要改的内容请先改好。",
-            *(f"  {plan.product_code}｜{plan.planned_quantity} 件" for plan in waiting),
+        ]
+        fixed_tail = [
             "发群消息：1 条，第一行写“" + run.resubmit_header({
                 "submissionId": submission.id, "approvalId": approval.id, "groupAt": _sent_at(submission),
             }, engine) + "”"
             if submission.group_status in {"sent", "skipped"} else "发群消息：1 条（原来那次群里还没发过）",
         ]
+        entries = [(plan.product_code, plan.planned_quantity, "") for plan in waiting]
+        digest_hex = hashlib.sha256(
+            json.dumps(
+                [(plan.id, plan.product_code, int(plan.planned_quantity), None) for plan in waiting],
+                ensure_ascii=False, separators=(",", ":"),
+            ).encode("utf-8")
+        ).hexdigest()
+        budget = max(200, 1720 - sum(len(line) + 1 for line in (*fixed_head, *fixed_tail)))
+        rows = compact_plan_lines(entries, budget=budget, digest_hex=digest_hex)
+        lines = [*fixed_head, *rows, *fixed_tail]
     else:
         from .arrivals import describe, is_tracked
 
-        rows = []
+        fixed_head = [
+            f"影响：取消 {len(waiting)} 条备货计划（{number}，{total} 件），不再算在途。"
+            "审批单和发过的群消息不会变。",
+        ]
+        tracked_waiting = [plan for plan in waiting if is_tracked(plan.warehouse)]
+        described = describe(tracked_waiting) if tracked_waiting else {}
+        entries = []
+        digest_rows = []
         for plan in waiting:
-            received = describe([plan])[plan.id]["receivedQuantity"] if is_tracked(plan.warehouse) else None
+            received = described[plan.id]["receivedQuantity"] if plan.id in described else None
             tail = f"｜已到 {received} 件" if received else ""
-            rows.append(f"  {plan.product_code}｜{plan.planned_quantity} 件{tail}")
-        lines = [f"影响：取消 {len(waiting)} 条备货计划（{number}，{total} 件），不再算在途。"
-                 "审批单和发过的群消息不会变。", *rows]
+            entries.append((plan.product_code, plan.planned_quantity, tail))
+            digest_rows.append((plan.id, plan.product_code, int(plan.planned_quantity), received))
+        digest_hex = hashlib.sha256(
+            json.dumps(digest_rows, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        budget = max(200, 1720 - sum(len(line) + 1 for line in fixed_head))
+        rows = compact_plan_lines(entries, budget=budget, digest_hex=digest_hex)
+        lines = [*fixed_head, *rows]
     return {"lines": lines}
 
 
@@ -500,12 +528,11 @@ def _close_if_empty(submission) -> list[ReplenishmentApproval]:
 
 def _cancel(approval, principal: Principal) -> str:
     """走平常的取消：已经到了一部分的，照到货核销的规则记下。"""
-    from .arrivals import refresh_before_closing
+    from .arrivals import refresh_many_before_closing
     from .plans import update_plan
 
     waiting = [plan for plan in _facts(approval)[0] if plan.status == "confirmed"]
-    for plan in waiting:  # 到货重算要在改状态的事务之外
-        refresh_before_closing(principal, plan.id)
+    refresh_many_before_closing(principal, waiting)
     with run._write():
         for plan in waiting:
             update_plan(plan.id, "cancelled", None, actor_email=principal.email)

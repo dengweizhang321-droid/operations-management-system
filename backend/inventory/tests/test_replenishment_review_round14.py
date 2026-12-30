@@ -299,7 +299,8 @@ class TwoApprovalCase(Case):
     """两个供应商两张审批：P1 一张，Q1 一张。"""
 
     def two(self):
-        submission = self.drive(self.submit(self.plans("P1") + self.plans("Q1", supplier="供应商乙")))
+        submission = self.drive(self.submit(
+            self.plans("P1") + self.plans("Q1", requires_inspection=False, supplier="供应商乙")))
         first, second = self.approvals(submission)
         return submission, first, second
 
@@ -432,7 +433,7 @@ class SuggestionTests(Case):
             seen.append(source_key)
             return None if len(seen) <= 2 else real(source_key)
 
-        def imported(*_args):
+        def imported(*_args, **_kwargs):
             return self.plans("P1")
 
         facts = {"contentSha256": "a" * 64, "problems": [], "approvals": []}

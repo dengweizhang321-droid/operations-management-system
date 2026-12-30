@@ -93,3 +93,60 @@ test("execute_inventory_plan_action validates batch_create_plans arguments stric
     ),
   );
 });
+
+test("submit_replenishment shares schema with DingTalk draft, allows 300 items, rejects 301, and documents cross-supplier merge", () => {
+  const executeEntry = aiToolRegistry.find(item => item.name === "execute_inventory_plan_action")!;
+  const draftEntry = aiToolRegistry.find(item => item.name === "prepare_inventory_plan_action_draft")!;
+  assert.ok(executeEntry && draftEntry);
+  assert.equal(draftEntry.inputSchema, executeEntry.inputSchema);
+
+  const schema = executeEntry.inputSchema as {
+    properties: {
+      subAction: { description: string };
+      items: { maxItems: number; description: string };
+    };
+  };
+  assert.equal(schema.properties.items.maxItems, 300);
+  assert.match(schema.properties.subAction.description, /一次1-300条/);
+  assert.match(schema.properties.subAction.description, /跨多家供应商也自动合并/);
+  assert.doesNotMatch(schema.properties.subAction.description, /一次1-20条/);
+  assert.match(schema.properties.items.description, /batch_create_plans 为 1–200 条/);
+  assert.match(schema.properties.items.description, /submit_replenishment 为 1–300 条/);
+  assert.match(draftEntry.description, /submit_replenishment 一张草稿支持 1–300 个品项/);
+  assert.match(draftEntry.description, /跨供应商自动合并/);
+  assert.match(draftEntry.description, /其余备货动作.*维持一张草稿最多 20 个品项或计划、30 行清单/);
+
+  const makeItems = (count: number) =>
+    Array.from({ length: count }, (_, idx) => ({
+      productCode: `ZG-TEST-${idx + 1}`,
+      plannedQuantity: 10,
+      buyer: "梁家明",
+      expectedConsumptionDays: 30,
+    }));
+
+  validateToolArguments(
+    {
+      subAction: "submit_replenishment",
+      title: "300项备货合单审批",
+      buyer: "梁家明",
+      expectedConsumptionDays: 30,
+      items: makeItems(300),
+    },
+    draftEntry.inputSchema,
+  );
+
+  assert.throws(
+    () =>
+      validateToolArguments(
+        {
+          subAction: "submit_replenishment",
+          title: "301项超限测试",
+          buyer: "梁家明",
+          expectedConsumptionDays: 30,
+          items: makeItems(301),
+        },
+        draftEntry.inputSchema,
+      ),
+    /元素不能多于 300/,
+  );
+});

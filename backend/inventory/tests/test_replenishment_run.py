@@ -123,9 +123,11 @@ class CreateTests(RunCase):
             self.submit(self.plans("P2", status="draft"))
         self.assertEqual(ReplenishmentSubmission.objects.count(), 1)
 
-    def test_different_suppliers_make_separate_approvals(self):
-        submission = self.submit(self.plans("P1", "P2") + self.plans("P3", supplier="供应商乙"))
-        self.assertEqual([approval.sequence for approval in self.approvals(submission)], [1, 2])
+    def test_different_suppliers_merge_and_different_inspection_splits(self):
+        merged = self.submit(self.plans("P1", "P2") + self.plans("P3", supplier="供应商乙"))
+        self.assertEqual([approval.sequence for approval in self.approvals(merged)], [1])
+        split = self.submit(self.plans("P4") + self.plans("P5", requires_inspection=False, supplier="供应商乙"))
+        self.assertEqual([approval.sequence for approval in self.approvals(split)], [1, 2])
 
 
 class ClickTests(RunCase):
@@ -164,7 +166,8 @@ class ClickTests(RunCase):
         self.assertEqual(self.rendered, [])
 
     def test_the_group_waits_for_every_approval_and_is_sent_once(self):
-        submission = self.drive(self.submit(self.plans("P1", "P2") + self.plans("P3", supplier="供应商乙")))
+        submission = self.drive(self.submit(
+            self.plans("P1", "P2") + self.plans("P3", requires_inspection=False, supplier="供应商乙")))
         first, second = self.approvals(submission)
         self.fake.click(self.main_record(first))
         submission = self.drive(submission)

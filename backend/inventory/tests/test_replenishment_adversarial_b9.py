@@ -32,7 +32,7 @@ class RejectedThenCompletedTests(Case):
 
     def test_the_other_factory_still_goes_out(self):
         first = self.plans("P1")
-        other = self.plans("Q1", supplier="供应商乙")
+        other = self.plans("Q1", requires_inspection=False, supplier="供应商乙")
         submission = self.drive(self.submit(first + other))
         one, two = self.approvals(submission)
         self.fake.click(self.main_record(one))

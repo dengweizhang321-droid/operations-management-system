@@ -18,7 +18,7 @@ class OthersNotStandingTests(TwoApprovalCase):
     def sent(self, *products):
         plans = []
         for index, code in enumerate(products):
-            plans += self.plans(code, supplier=f"供应商{index}")
+            plans += self.plans(code, department=f"运营组{index}", supplier=f"供应商{index}")
         submission = self.drive(self.submit(plans))
         approvals = self.approvals(submission)
         for approval in approvals:

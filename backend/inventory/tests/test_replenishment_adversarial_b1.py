@@ -65,7 +65,7 @@ class TwoFactoriesTests(Case):
     """C16：两家工厂，第一家改大后点了，第二家还没点时改回去，再点第二家。"""
 
     def two(self):
-        plans = self.plans("P1") + self.plans("P2", supplier="供应商乙")
+        plans = self.plans("P1") + self.plans("P2", requires_inspection=False, supplier="供应商乙")
         submission = self.drive(self.submit(plans))
         first, second = self.approvals(submission)
         return submission, self.records(first)[0], self.records(second)[0]

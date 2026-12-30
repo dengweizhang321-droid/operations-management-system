@@ -353,9 +353,11 @@ def import_plans(
     actor_email: str,
     file_sha256: str,
     source_batch_id: str,
+    *,
+    max_rows: int = 200,
 ) -> list[ReplenishmentPlanItem]:
-    if not 1 <= len(rows) <= 200:
-        raise InventoryApiError("单次必须导入1到200行备货计划")
+    if not 1 <= len(rows) <= max_rows:
+        raise InventoryApiError(f"单次必须导入1到{max_rows}行备货计划")
     if not source_batch_id or any(str(row.get("sourceBatchId") or "") != source_batch_id for row in rows):
         raise InventoryApiError("备货计划导入来源批次不一致", code="version_conflict", status=409)
     with transaction.atomic():

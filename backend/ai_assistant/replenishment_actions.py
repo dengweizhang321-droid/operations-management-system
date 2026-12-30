@@ -8,12 +8,13 @@ from __future__ import annotations
 from datetime import timedelta
 import json
 import logging
-import math
 import re
 from zoneinfo import ZoneInfo
 
 from django.utils import timezone
 
+from inventory.replenishment_image import page_count
+from inventory.replenishment_submit import MAX_ROWS as MAX_SUBMIT_ITEMS
 from inventory.replenishment_table import switches
 
 from . import models as m
@@ -47,7 +48,6 @@ _COMMANDS = (
     (re.compile(r"取消(备货\d{1,12})的计划"), "cancel_plans"),
 )
 _SENTENCE_END = "。．.！!～~"
-ROWS_PER_IMAGE = 15
 _NOTICE_MARK = {"click": "👉 ", "completed": "📦 ", "stopped": "⚠️ ", "uncertain": "⚠️ ", "review": "⚠️ "}
 # 每一项在全部行里都一样时只写一次。
 _FIELDS = (
@@ -119,9 +119,9 @@ def prepare_submit_rows(
     items = payload.get("items")
     if not isinstance(items, list) or not items:
         raise business_actions._bad("请提供备货明细 items")
-    if len(items) > business_actions._limits.get()["items"]:
+    if len(items) > MAX_SUBMIT_ITEMS:
         raise business_actions._bad(
-            f"一张草稿最多 {business_actions._limits.get()['items']} 个品项，请分批下达或到页面操作"
+            f"一次提交审批最多 {MAX_SUBMIT_ITEMS} 个品项，请分批下达或到页面操作"
         )
     for index, item in enumerate(items, start=1):
         if not isinstance(item, dict) or set(item) - business_actions._ITEM_KEYS:
@@ -181,7 +181,7 @@ def prepare_submit_rows(
         if not top_operator_supplied:
             missing_operator_indices.append(index)
 
-    rows = system_actions.batch_plan_rows(payload)
+    rows = system_actions.batch_plan_rows(payload, max_items=MAX_SUBMIT_ITEMS)
     return rows, auto_filled, missing_operator_indices
 
 
@@ -217,7 +217,10 @@ def submit_lines(payload: dict, principal, pins: dict | None) -> list[str]:
     clean = business_actions._clean
     if not preview.get("ok"):
         problems = preview.get("problems") or ["库存服务没有说明原因"]
-        raise business_actions._bad("不能提交审批：\n" + "\n".join(clean(str(item)) for item in problems))
+        shown = [clean(str(item)) for item in problems[:30]]
+        if len(problems) > 30:
+            shown.append(f"…（另有 {len(problems) - 30} 条问题，请修正后重试）")
+        raise business_actions._bad("不能提交审批：\n" + "\n".join(shown))
     if pins is not None:
         pins["submission"] = {"contentSha256": preview["contentSha256"], "confirmerUserId": confirmer}
 
@@ -278,66 +281,368 @@ def submit_lines(payload: dict, principal, pins: dict | None) -> list[str]:
               if values[0].get(key) not in (None, "") and len({str(row.get(key)) for row in values}) == 1]
     shared = {key for key, _label in common}
 
-    def line(row: dict) -> str:
-        extra = "".join(
-            f"｜{label} {_value(key, row.get(key))}" for key, label in _FIELDS
-            if key not in shared and key != "supplier" and row.get(key) not in (None, ""))
+    _ROW_BUSINESS_FIELDS = ("planType", "orderDate", "expectedArrivalDate", "expectedConsumptionDays")
+
+    def _norm_field(val: object) -> str:
+        return "" if val is None else str(val).strip()
+
+    field_modes: dict[str, str] = {}
+    for field in _ROW_BUSINESS_FIELDS:
+        counts: dict[str, int] = {}
+        for row in values:
+            norm = _norm_field(row.get(field))
+            counts[norm] = counts.get(norm, 0) + 1
+        if counts:
+            field_modes[field] = max(counts.items(), key=lambda item: (item[1], item[0] == ""))[0]
+
+    def _is_anomalous_row(row: dict) -> bool:
+        if "notes" not in shared and bool(str(row.get("notes") or "").strip()):
+            return True
+        for field in _ROW_BUSINESS_FIELDS:
+            if field not in shared and _norm_field(row.get(field)) != field_modes.get(field, ""):
+                return True
+        return False
+
+    def _extra_parts(row: dict, *, skip_fields: set[str] | None = None) -> list[str]:
+        skip = shared if skip_fields is None else skip_fields
+        parts: list[str] = []
+        for key, label in _FIELDS:
+            if key in skip or key == "supplier":
+                continue
+            val = row.get(key)
+            if val not in (None, ""):
+                parts.append(f"{label} {_value(key, val)}")
+            elif key in _ROW_BUSINESS_FIELDS and _norm_field(val) != field_modes.get(key, ""):
+                parts.append(f"{label} （空）")
         row_auto_fields = row.get("_previewAuto", {}).get("fields") or set()
         if "brand" in row_auto_fields:
             brand_shown = clean(str(row.get("brand") or "志高"))
-            extra += f"｜品牌 {brand_shown}（默认）"
+            parts.append(f"品牌 {brand_shown}（默认）")
         if "sales30dQuantity" in row_auto_fields:
-            extra += "｜近30天销量 0（无记录按0）"
+            parts.append("近30天销量 0（无记录按0）")
+        return parts
+
+    def line(row: dict) -> str:
+        parts = _extra_parts(row)
+        extra = "".join(f"｜{part}" for part in parts)
         return (f"  {clean(row['productCode'])} {clean(row['productName'])}｜{row['plannedQuantity']} 件{extra}")
+
+    def _compact_extra(row: dict, *, extra_shared: set[str] | None = None) -> str:
+        parts = _extra_parts(row, skip_fields=extra_shared)
+        return ("（" + "；".join(parts) + "）") if parts else ""
+
+    def _fold_code_list(codes: list[str], *, max_items: int = 6, max_chars: int = 100) -> str:
+        cleaned = [clean(str(item)) for item in codes]
+        if not cleaned:
+            return ""
+        joined = "、".join(cleaned)
+        if len(cleaned) <= 8 and len(joined) <= max_chars:
+            return joined
+        kept: list[str] = []
+        for item in cleaned[:max_items]:
+            candidate = "、".join([*kept, item])
+            if kept and len(candidate) > max_chars:
+                break
+            if not kept and len(item) > max_chars:
+                kept.append(item[:max_chars - 1] + "…")
+                break
+            kept.append(item)
+        if len(kept) < len(cleaned):
+            return f"{'、'.join(kept)} 等 {len(cleaned)} 款"
+        return "、".join(kept)
+
+    def _fold_notices(items_list: list, *, max_items: int = 6, max_chars: int = 260) -> str:
+        cleaned = [clean(str(item)) for item in items_list]
+        if not cleaned:
+            return ""
+        if len(cleaned) <= max_items and len("；".join(cleaned)) <= max_chars:
+            return "；".join(cleaned)
+        kept: list[str] = []
+        for item in cleaned[:max_items]:
+            candidate = "；".join([*kept, item])
+            if kept and len(candidate) > max_chars:
+                break
+            if not kept and len(item) > max_chars:
+                kept.append(item[:max_chars - 1] + "…")
+                break
+            kept.append(item)
+        if len(kept) < len(cleaned):
+            return f"{'；'.join(kept)} 等共 {len(cleaned)} 项"
+        return "；".join(kept)
 
     auto_parts = [clean(_auto_fill_label(key, val)) for key, val in auto_filled]
     if sales_zero_codes:
         if len(sales_zero_codes) == len(values):
             auto_parts.append("近30天销量无记录→按0填入")
         else:
-            auto_parts.append(f"{clean('、'.join(sales_zero_codes))} 近30天销量无记录→按0填入")
+            auto_parts.append(f"{_fold_code_list(sales_zero_codes)} 近30天销量无记录→按0填入")
     if brand_default_entries:
         default_brand = clean(brand_default_entries[0][1])
         brand_codes = [code for code, _ in brand_default_entries]
         if len(brand_codes) == len(values):
             auto_parts.append(f"ERP品牌为空→默认填{default_brand}")
         else:
-            auto_parts.append(f"{clean('、'.join(brand_codes))} ERP品牌为空→默认填{default_brand}")
+            auto_parts.append(f"{_fold_code_list(brand_codes)} ERP品牌为空→默认填{default_brand}")
 
     approvals, total = preview["approvals"], preview["totalQuantity"]
-    lines = [
+    head_lines = [
         f"影响：新建 {len(values)} 条计划 → 写进备货表 → 发起 {len(approvals)} 张审批 → 发 1 条群消息。"
         "审批和群消息发出后，系统收不回。",
         "注意：发群时审批还没通过。之后被驳回，群消息也收不回。",
         f"数量：{len(values)} 个货品，共 {total} 件",
     ]
     if auto_parts:
-        lines.append("自动补齐：" + "；".join(auto_parts))
+        head_lines.append("自动补齐：" + "；".join(auto_parts))
     if preview.get("repeats"):
-        lines.append("⚠️ 这些货品已经备过（提交过审批或已有确认的计划），确认后会再备一次，数量加在一起："
-                     + "；".join(clean(str(item)) for item in preview["repeats"]))
+        head_lines.append(
+            "⚠️ 这些货品已经备过（提交过审批或已有确认的计划），确认后会再备一次，数量加在一起："
+            + _fold_notices(preview["repeats"])
+        )
     if preview.get("reminders"):
-        lines.append("提醒：" + "；".join(clean(str(item)) for item in preview["reminders"]))
+        head_lines.append("提醒：" + _fold_notices(preview["reminders"]))
+
+    def _approval_split_dims(approval: dict) -> str:
+        first_code = (approval.get("productCodes") or [""])[0]
+        first_row = detail.get((first_code, approval["warehouse"])) or {}
+        dims: list[str] = []
+        buyer_val = approval.get("buyer") or first_row.get("buyer")
+        if "buyer" not in shared and buyer_val:
+            dims.append(f"采购 {clean(str(buyer_val))}")
+        wh_val = approval.get("warehouse") or first_row.get("warehouse")
+        if "warehouse" not in shared and wh_val:
+            dims.append(clean(str(wh_val)))
+        dept_val = approval.get("department") or first_row.get("department")
+        if "department" not in shared and dept_val:
+            dims.append(clean(str(dept_val)))
+        if "requiresInspection" not in shared:
+            insp_val = (
+                approval["requiresInspection"] if "requiresInspection" in approval
+                else first_row.get("requiresInspection")
+            )
+            if insp_val is not None:
+                dims.append("需验货" if insp_val else "不验货")
+        return f"（{'、'.join(dims)}）" if dims else ""
+
+    def _build_tail_lines(*, compact: bool = False) -> list[str]:
+        out: list[str] = []
+        if common:
+            out.append("每条相同：" + "；".join(f"{label} {_value(key, values[0][key])}" for key, label in common))
+        out.append(f"发起审批：{len(approvals)} 张")
+        for index, approval in enumerate(approvals, start=1):
+            count, operator = approval["count"], clean(approval["operator"])
+            pics = page_count(count)
+            supplier_label = clean(str(approval.get("supplier") or ""))
+            split_dims = _approval_split_dims(approval)
+            if compact:
+                pic_short = f"{pics}图" if pics else "不附图"
+                who_short = f"系统({operator})" if approval["mode"] == "system" else f"自点({operator})"
+                out.append(
+                    f"  第{index}张：{supplier_label}{split_dims}，{count}款{approval['quantity']}件，"
+                    f"{pic_short}，{who_short}"
+                )
+            else:
+                pictures = (f"全部明细做成 {pics} 张图附上" if pics else "只有一个货品，不附图")
+                who = (f"发起人 {operator}（就是你本人），由系统发起" if approval["mode"] == "system"
+                       else f"发起人 {operator}，要本人在备货表点“备货流程发起”")
+                out.append(
+                    f"  第 {index} 张：{supplier_label}{split_dims}，{count} 个货品，{approval['quantity']} 件。"
+                    f"用 {clean(approval['mainProductCode'])} 这一行发起，{pictures}。{who}"
+                )
+        group = preview["group"]
+        raw_mentions = ["@" + clean(name) for name in group["mentions"]]
+        if compact and len(raw_mentions) > 8:
+            mentions = f"{'、'.join(raw_mentions[:6])} 等 {len(raw_mentions)} 人"
+        else:
+            mentions = "、".join(raw_mentions)
+        if compact:
+            out.append(f"发群消息：1 条（发到「{group['name']}」，{mentions}，审批发起后马上发）")
+        else:
+            out.append(
+                f"发群消息：1 条，审批发起后马上发，不等通过。由「{group['robot']}」发到「{group['name']}」，{mentions}。"
+                "内容是上面的清单，按采购和工厂分段，末尾写“审批中，通过后再下单”"
+            )
+        return out
+
+    tail_lines = _build_tail_lines(compact=False)
+    compact_tail_lines = _build_tail_lines(compact=True)
+
+    def _supplier_buckets(approval: dict) -> list[tuple[str, list[dict]]]:
+        buckets: dict[str, list[dict]] = {}
+        for code in approval["productCodes"]:
+            row = detail[code, approval["warehouse"]]
+            sup = str(row.get("supplier") or approval.get("supplier") or "")
+            buckets.setdefault(sup, []).append(row)
+        return list(buckets.items())
+
+    summary_limit = business_actions._limits.get()["summary"]
+    facts_digest = digest({"contentSha256": preview["contentSha256"], "rows": preview["rows"]})[:12]
+
+    # 档 1（默认）：逐行明细；跨供应商或多审批按供应商分组标题输出
+    tier1_body: list[str] = []
+    show_supplier_heading = ("supplier" not in shared) or len(approvals) > 1
     for approval in approvals:
-        if len(approvals) > 1:
-            lines.append(f"{clean(approval['supplier'])}：")
-        lines.extend(line(detail[code, approval["warehouse"]]) for code in approval["productCodes"])
-    if common:
-        lines.append("每条相同：" + "；".join(f"{label} {_value(key, values[0][key])}" for key, label in common))
-    lines.append(f"发起审批：{len(approvals)} 张")
-    for index, approval in enumerate(approvals, start=1):
-        count, operator = approval["count"], clean(approval["operator"])
-        pictures = (f"全部明细做成 {math.ceil(count / ROWS_PER_IMAGE)} 张图附上"
-                    if count > 1 else "只有一个货品，不附图")
-        who = (f"发起人 {operator}（就是你本人），由系统发起" if approval["mode"] == "system"
-               else f"发起人 {operator}，要本人在备货表点“备货流程发起”")
-        lines.append(f"  第 {index} 张：{clean(approval['supplier'])}，{count} 个货品，{approval['quantity']} 件。"
-                     f"用 {clean(approval['mainProductCode'])} 这一行发起，{pictures}。{who}")
-    group = preview["group"]
-    mentions = "、".join("@" + clean(name) for name in group["mentions"])
-    lines.append(f"发群消息：1 条，审批发起后马上发，不等通过。由「{group['robot']}」发到「{group['name']}」，{mentions}。"
-                 "内容是上面的清单，按采购和工厂分段，末尾写“审批中，通过后再下单”")
-    return lines
+        if show_supplier_heading:
+            for sup, sup_rows in _supplier_buckets(approval):
+                tier1_body.append(f"{clean(sup)}：")
+                tier1_body.extend(line(row) for row in sup_rows)
+        else:
+            tier1_body.extend(line(detail[code, approval["warehouse"]]) for code in approval["productCodes"])
+    tier1_lines = [*head_lines, *tier1_body, *tail_lines]
+    if len("\n".join(tier1_lines)) <= summary_limit:
+        return tier1_lines
+
+    # 档 2（全量紧凑）：按供应商分段全量列出全部货品，异动字段与备注原样保留
+    def _wrap_supplier_tokens(prefix: str, tokens: list[str], *, width: int = 72) -> list[str]:
+        out: list[str] = []
+        current = ""
+        for idx, token in enumerate(tokens):
+            if idx == 0:
+                current = f"{prefix}{token}"
+            elif len(current) + 1 + len(token) <= width:
+                current = f"{current}、{token}"
+            else:
+                out.append(current)
+                current = f"    {token}"
+        if current:
+            out.append(current)
+        return out
+
+    tier2_body: list[str] = []
+    for approval in approvals:
+        for sup, sup_rows in _supplier_buckets(approval):
+            qty_sum = sum(int(row["plannedQuantity"]) for row in sup_rows)
+            prefix = f"  ▸ {clean(sup)}（{len(sup_rows)} 款，{qty_sum} 件）："
+            tokens = [
+                f"{clean(row['productCode'])}×{row['plannedQuantity']}{_compact_extra(row)}"
+                for row in sup_rows
+            ]
+            tier2_body.extend(_wrap_supplier_tokens(prefix, tokens))
+    tier2_body.append(f"明细核验：全部 {len(values)} 款已锁定（核验码 {facts_digest}）")
+    tier2_lines = [*head_lines, *tier2_body, *tail_lines]
+    if len("\n".join(tier2_lines)) <= summary_limit:
+        return tier2_lines
+
+    # 档 3（超大规模摘要）：所有异动行（含非共享人工 notes 及偏离众数的业务字段行）禁止折叠；
+    # 其余普通行按供应商收敛（先二分可见款数 K，再二分可见供应商数，再紧凑尾注），确保无异动 300 款恒 <= summary_limit。
+    anomalous_lines: list[str] = []
+    plain_buckets: list[tuple[str, list[dict]]] = []
+    for approval in approvals:
+        for sup, sup_rows in _supplier_buckets(approval):
+            plain_here: list[dict] = []
+            for row in sup_rows:
+                if _is_anomalous_row(row):
+                    anomalous_lines.append(line(row))
+                else:
+                    plain_here.append(row)
+            if plain_here:
+                plain_buckets.append((sup, plain_here))
+
+    plain_mode_keys: set[str] = set()
+    plain_mode_lines: list[str] = []
+    if plain_buckets:
+        sample_plain = plain_buckets[0][1][0]
+        mode_parts: list[str] = []
+        for key, label in _FIELDS:
+            if key in _ROW_BUSINESS_FIELDS and key not in shared and field_modes.get(key, "") != "":
+                plain_mode_keys.add(key)
+                mode_parts.append(f"{label} {_value(key, sample_plain.get(key))}")
+        if mode_parts:
+            plain_mode_lines.append("其余普通货品相同：" + "；".join(mode_parts))
+    plain_skip = shared | plain_mode_keys
+
+    verify_line = (
+        f"明细核验：共 {len(values)} 款 {total} 件已全量校验锁定（核验码 {facts_digest}），"
+        "确认后全部写入备货表并生成审批附图"
+    )
+    plain_sup_total = len({sup for sup, _ in plain_buckets})
+    plain_row_total = sum(len(rows_) for _, rows_ in plain_buckets)
+    plain_qty_total = sum(int(r["plannedQuantity"]) for _, rows_ in plain_buckets for r in rows_)
+
+    def _build_tier3(
+        k: int, *, supplier_cap: int, active_tail: list[str], show_first_code: bool = True,
+    ) -> list[str]:
+        body = [*anomalous_lines, *plain_mode_lines]
+        if plain_buckets:
+            if supplier_cap <= 0:
+                body.append(f"  ▸ 共 {plain_sup_total} 家供应商，{plain_row_total} 个货品，{plain_qty_total} 件")
+            else:
+                shown = plain_buckets[:supplier_cap]
+                hidden = plain_buckets[supplier_cap:]
+                for sup, sup_rows in shown:
+                    qty_sum = sum(int(r["plannedQuantity"]) for r in sup_rows)
+                    header = f"  ▸ {clean(sup)}（{len(sup_rows)} 款，{qty_sum} 件）"
+                    if k > 0 and len(sup_rows) <= k + 1:
+                        tokens = [
+                            f"{clean(r['productCode'])}×{r['plannedQuantity']}{_compact_extra(r, extra_shared=plain_skip)}"
+                            for r in sup_rows
+                        ]
+                        body.append(f"{header}：{'、'.join(tokens)}")
+                    elif k >= 1:
+                        head_tokens = "、".join(
+                            f"{clean(r['productCode'])}×{r['plannedQuantity']}{_compact_extra(r, extra_shared=plain_skip)}"
+                            for r in sup_rows[:k]
+                        )
+                        last = sup_rows[-1]
+                        last_token = (
+                            f"{clean(last['productCode'])}×{last['plannedQuantity']}"
+                            f"{_compact_extra(last, extra_shared=plain_skip)}"
+                        )
+                        body.append(f"{header}：{head_tokens} … {last_token}（本厂共 {len(sup_rows)} 款）")
+                    elif show_first_code:
+                        first = sup_rows[0]
+                        body.append(f"{header}：{clean(first['productCode'])} 等 {len(sup_rows)} 款")
+                    else:
+                        body.append(header)
+                if hidden:
+                    body.append(
+                        f"  ▸ 另有 {len(hidden)} 家供应商（共 {sum(len(rows_) for _, rows_ in hidden)} 款，"
+                        f"{sum(int(r['plannedQuantity']) for _, rows_ in hidden for r in rows_)} 件）"
+                    )
+        body.append(verify_line)
+        return [*head_lines, *body, *active_tail]
+
+    def _fit_tier3(active_tail: list[str]) -> list[str] | None:
+        if not plain_buckets:
+            cand = _build_tier3(0, supplier_cap=0, active_tail=active_tail)
+            return cand if len("\n".join(cand)) <= summary_limit else None
+        initial_cap = len(plain_buckets) if len(plain_buckets) <= 12 else 10
+        max_len = max(len(rows_) for _, rows_ in plain_buckets[:initial_cap])
+        # 1) 优先在默认供应商数下二分最大可见款数 K
+        lo, hi = 1, max(1, max_len - 1)
+        best: list[str] | None = None
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            cand = _build_tier3(mid, supplier_cap=initial_cap, active_tail=active_tail)
+            if len("\n".join(cand)) <= summary_limit:
+                best = cand
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        if best is not None:
+            return best
+        # 2) k=0 且二分收敛展示的供应商桶数（先带首款编码，再省首款编码）
+        for show_code in (True, False):
+            lo_s, hi_s = 1, initial_cap
+            best_s: list[str] | None = None
+            while lo_s <= hi_s:
+                mid_s = (lo_s + hi_s) // 2
+                cand = _build_tier3(0, supplier_cap=mid_s, active_tail=active_tail, show_first_code=show_code)
+                if len("\n".join(cand)) <= summary_limit:
+                    best_s = cand
+                    lo_s = mid_s + 1
+                else:
+                    hi_s = mid_s - 1
+            if best_s is not None:
+                return best_s
+        # 3) 仅保留一行普通供应商总汇
+        cand_zero = _build_tier3(0, supplier_cap=0, active_tail=active_tail)
+        return cand_zero if len("\n".join(cand_zero)) <= summary_limit else None
+
+    for active_tail in (tail_lines, compact_tail_lines):
+        if fitted := _fit_tier3(active_tail):
+            return fitted
+    # 若因异动行（如大量长人工 notes）撑爆 1800 字，原样返回交由 _describe 400 拒单；绝不截断异动行
+    return _build_tier3(0, supplier_cap=0, active_tail=compact_tail_lines)
 
 
 def _followup(payload: dict, principal) -> dict:
@@ -380,7 +685,7 @@ def execute(payload: dict, principal, *, request_id: str | None, pins: dict | No
     if not approved or not request_id:
         raise AiError("这张草稿没有经过内容核对，本次没有执行", "conflict", 409)
     result = _post(principal, {
-        "action": "submit", "rows": system_actions.batch_plan_rows(payload),
+        "action": "submit", "rows": system_actions.batch_plan_rows(payload, max_items=MAX_SUBMIT_ITEMS),
         "acknowledgeStale": payload.get("acknowledgeStale") is True,
         "allowRepeat": payload.get("allowRepeat") is True,
         "confirmerUserId": approved["confirmerUserId"], "confirmerName": "",
@@ -414,6 +719,9 @@ def confirmed_reply(item: dict, code: str, result: dict, principal) -> str:
         except AiError:
             return f"这次备货已经确认过了（确认码 {code}），没有再做一遍。"
         return str(found.get("text") or "这次备货已经确认过了，没有再做一遍。")
+    plan_ids = done.get("planIds") or []
+    if isinstance(plan_ids, list) and len(plan_ids) > 40:
+        return f"已开始（共 {len(plan_ids)} 个货品，同步备货表与出图需要较长时间，完成后在这里告诉你）。（确认码 {code}）"
     return f"已开始，做完在这里告诉你，大约几分钟。（确认码 {code}）"
 
 

@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+import hashlib
+import json
 
 from django.utils import timezone
 
@@ -16,7 +18,7 @@ from . import replenishment_run as run
 from .dingtalk_group_message import APPROVED_GROUP_NAME, APPROVED_ROBOT_NAME
 from .errors import InventoryApiError
 from .models import ReplenishmentApproval, ReplenishmentGroupDelivery, ReplenishmentSubmission
-from .replenishment_submit import names
+from .replenishment_submit import compact_plan_lines, names
 
 
 GROUP_WORDS = ("group_sent", "group_missing")
@@ -403,12 +405,40 @@ def followup_preview(step: str, approval_id: int, actor_email: str, *, engine: r
                 raise
             return {"lines": [_SETTLED], "closed": _SETTLED}  # 旧确认码不会再有用了
         delivery = ReplenishmentGroupDelivery.objects.filter(idempotency_key=run.group_key(submission)).first()
-        return {"lines": [
+        header_lines = [
             f"影响：由「{APPROVED_ROBOT_NAME}」在「{APPROVED_GROUP_NAME}」补发备货群消息，"
             "只补发这一次，发出后系统收不回。",
             "注意：请先确认群里确实没有上次那条。",
-            *(["内容：", *delivery.message_text.split("\n")] if delivery else []),
-        ]}
+        ]
+        if not delivery:
+            return {"lines": header_lines}
+        msg_lines = delivery.message_text.split("\n")
+        full_lines = [*header_lines, "内容：", *msg_lines]
+        if len("\n".join(full_lines)) <= 1500:
+            return {"lines": full_lines}
+        non_empty = [line for line in msg_lines if line.strip()]
+        tail_line = non_empty[-1] if non_empty else ""
+        omit_line = f"  …（中间省略，共 {len(delivery.plan_ids)} 条计划，全文核验码 {delivery.message_sha256[:12]}）"
+        fixed_len = len("\n".join([*header_lines, "内容：", omit_line, *([tail_line] if tail_line else [])]))
+        head_budget = min(900, max(100, 1780 - fixed_len))
+        kept_head: list[str] = []
+        used = 0
+        body_source = msg_lines[:-1] if tail_line else msg_lines
+        for line in body_source:
+            add = len(line) + (1 if kept_head else 0)
+            if used + add > head_budget:
+                if not kept_head and head_budget > 20:
+                    kept_head.append(line[:head_budget - 1] + "…")
+                break
+            kept_head.append(line)
+            used += add
+        result_lines = [*header_lines, "内容：", *kept_head, omit_line]
+        if tail_line and (not kept_head or kept_head[-1] != tail_line):
+            result_lines.append(tail_line)
+        if len("\n".join(result_lines)) > 1800 and tail_line:
+            excess = len("\n".join(result_lines)) - 1800
+            result_lines[-1] = tail_line[:max(0, len(tail_line) - excess - 1)] + "…"
+        return {"lines": result_lines}
     approval, items = _target(step, approval_id, actor_email)
     number = run.main_no(approval)
     if step == "rebuild" and run.maybe_clicked(approval):
@@ -428,18 +458,33 @@ def followup_preview(step: str, approval_id: int, actor_email: str, *, engine: r
     buyers = list(dict.fromkeys(name for plan in plans for name in names(plan.buyer)))
     group = (f"发群消息：1 条，由「{APPROVED_ROBOT_NAME}」发到「{APPROVED_GROUP_NAME}」，"
              f"{'、'.join('@' + name for name in buyers)}")
-    rows = [f"  {plan.product_code}｜{plan.planned_quantity} 件" for plan in plans]
+    entries = [(plan.product_code, plan.planned_quantity, "") for plan in plans]
+    digest_hex = hashlib.sha256(
+        json.dumps(
+            [(plan.id, plan.product_code, int(plan.planned_quantity)) for plan in plans],
+            ensure_ascii=False, separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
     if step == "declare_launched":
         lines = [f"影响：按“已发起”处理{number}，只补发群消息，不会再发起审批。群消息发出后系统收不回。",
                  f"{number}：{size}", group]
     elif step == "relaunch":
-        lines = [f"影响：重新发起{number} 的审批（{size}），发起后系统收不回。",
-                 "注意：如果其实已经点过，会多出一张审批，请先到钉钉“审批 → 我发起的”里确认没有这张单。", *rows, group]
+        fixed_head = [
+            f"影响：重新发起{number} 的审批（{size}），发起后系统收不回。",
+            "注意：如果其实已经点过，会多出一张审批，请先到钉钉“审批 → 我发起的”里确认没有这张单。",
+        ]
+        budget = max(200, 1720 - sum(len(line) + 1 for line in (*fixed_head, group)))
+        rows = compact_plan_lines(entries, budget=budget, digest_hex=digest_hex)
+        lines = [*fixed_head, *rows, group]
     else:
-        lines = [f"影响：按现在的数量重新出图、重新走一遍{number}（{size}）。审批和群消息发出后系统收不回。",
-                 "注意：如果其实已经点过，会多出一张审批，请先到钉钉“我发起的”确认。",
-                 *([f"注意：已经取消或完成的 {dropped} 条不再提交。"] if dropped else []),
-                 *rows, group]
+        fixed_head = [
+            f"影响：按现在的数量重新出图、重新走一遍{number}（{size}）。审批和群消息发出后系统收不回。",
+            "注意：如果其实已经点过，会多出一张审批，请先到钉钉“我发起的”确认。",
+            *([f"注意：已经取消或完成的 {dropped} 条不再提交。"] if dropped else []),
+        ]
+        budget = max(200, 1720 - sum(len(line) + 1 for line in (*fixed_head, group)))
+        rows = compact_plan_lines(entries, budget=budget, digest_hex=digest_hex)
+        lines = [*fixed_head, *rows, group]
     return {"lines": lines}
 
 
