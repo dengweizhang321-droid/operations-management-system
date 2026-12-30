@@ -3,7 +3,9 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { scheduleErrorLabel } from "@/lib/ai/schedule-presentation";
 import { consumeSchedulePrefillDraft, formatScheduleWeekday } from "@/lib/ai/ux-helpers";
+import { isCurrentChainDay, validateTodayStatus, type ChainTodayResponse } from "@/lib/imports/chain-status";
 import { ThinkingControl } from "./ai-composer-controls";
+import AiDingTalkScheduleTimeline from "./ai-dingtalk-schedule-timeline";
 
 type DeterministicExecutionMode =
   | "ops_jackyun_link_check"
@@ -515,6 +517,8 @@ export default function AiDingTalkSchedulesView() {
   const [groups, setGroups] = useState<Group[]>([]);
   const [reports, setReports] = useState<Report[]>([]);
   const [models, setModels] = useState<Model[]>([]);
+  const [chainStatus, setChainStatus] = useState<ChainTodayResponse | null>(null);
+  const [chainStatusError, setChainStatusError] = useState("");
   const [draft, setDraft] = useState<Draft>(empty);
   const [editing, setEditing] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -522,10 +526,58 @@ export default function AiDingTalkSchedulesView() {
   const [notice, setNotice] = useState("");
   const controller = useRef<AbortController | null>(null);
   const generation = useRef(0);
-  const load = useCallback(async () => {
+  const chainStatusController = useRef<AbortController | null>(null);
+  const chainStatusGeneration = useRef(0);
+  const loadChainStatus = useCallback(async () => {
+    const current = ++chainStatusGeneration.current;
+    chainStatusController.current?.abort();
+    const next = new AbortController();
+    chainStatusController.current = next;
+    try {
+      const response = await fetch("/api/imports/chain-status", { cache: "no-store", signal: next.signal });
+      if (!response.ok) {
+        if (current === chainStatusGeneration.current && !next.signal.aborted) {
+          setChainStatus(null);
+          setChainStatusError(`HTTP ${response.status}`);
+        }
+        return;
+      }
+      let payload: ChainTodayResponse;
+      try {
+        payload = (await response.json()) as ChainTodayResponse;
+      } catch {
+        if (current === chainStatusGeneration.current && !next.signal.aborted) {
+          setChainStatus(null);
+          setChainStatusError("采集状态返回非 JSON 内容");
+        }
+        return;
+      }
+      if (current !== chainStatusGeneration.current || next.signal.aborted) return;
+      if (!validateTodayStatus(payload)) {
+        setChainStatus(null);
+        setChainStatusError("采集状态返回格式异常");
+        return;
+      }
+      if (!isCurrentChainDay(payload)) {
+        setChainStatus(null);
+        setChainStatusError(`采集状态已过期（${payload.date}，非今日数据）`);
+        return;
+      }
+      setChainStatus(payload);
+      setChainStatusError("");
+    } catch (reason) {
+      if (!next.signal.aborted && current === chainStatusGeneration.current) {
+        setChainStatus(null);
+        setChainStatusError(reason instanceof Error ? reason.message : "无法读取实时采集状态");
+      }
+    }
+  }, []);
+  const load = useCallback(async (options?: { refreshChainStatus?: boolean }) => {
+    const shouldRefreshChainStatus = options?.refreshChainStatus !== false;
     const current = ++generation.current;
     controller.current?.abort();
     const next = new AbortController(); controller.current = next;
+    if (shouldRefreshChainStatus) void loadChainStatus();
     try {
       const [schedules, settings, reportList, modelList] = await Promise.all([
         fetch("/api/ai/dingtalk-schedules", { cache: "no-store", signal: next.signal }).then(json<{ items: Schedule[]; runs: Run[]; workTraceBridge?: WorkTraceBridgeStatus }>),
@@ -537,8 +589,14 @@ export default function AiDingTalkSchedulesView() {
       setItems(schedules.items); setRuns(schedules.runs); setWorkTraceBridge(schedules.workTraceBridge ?? null); setGroups(settings.config.groups); setReports(reportList.items.filter(r => r.status === "completed" && !r.dryRun));
       setModels(modelList.items.filter(model => model.status === "enabled" && ["text", "vision"].includes(model.modelType)));
     } catch (reason) { if (!next.signal.aborted && current === generation.current) setError(reason instanceof Error ? reason.message : "读取定时任务失败"); }
-  }, []);
-  useEffect(() => { void load(); return () => { controller.current?.abort(); }; }, [load]);
+  }, [loadChainStatus]);
+  useEffect(() => {
+    void load();
+    return () => {
+      controller.current?.abort();
+      chainStatusController.current?.abort();
+    };
+  }, [load]);
   useEffect(() => {
     const prefill = consumeSchedulePrefillDraft();
     if (!prefill) return;
@@ -585,7 +643,7 @@ export default function AiDingTalkSchedulesView() {
   }, [editing, draft.contentType, draft.executionMode, draft.modelId, draft.thinkingLevel, models]);
   useEffect(() => {
     if (!runs.some(run => ["queued", "running", "ready", "sending"].includes(run.status))) return;
-    const timer = window.setTimeout(() => void load(), 5000);
+    const timer = window.setTimeout(() => void load({ refreshChainStatus: false }), 5000);
     return () => window.clearTimeout(timer);
   }, [runs, load]);
 
@@ -868,6 +926,14 @@ export default function AiDingTalkSchedulesView() {
         </button>
       ))}
     </div>
+    <AiDingTalkScheduleTimeline
+      schedules={items}
+      groups={groups}
+      chainStatus={chainStatus}
+      chainStatusError={chainStatusError}
+      onEditSchedule={edit}
+      disabled={busy}
+    />
     {(error || notice) && <p role={error ? "alert" : "status"} className={error ? "ai-ding-error" : "ai-ding-notice"}>{error || notice}</p>}
     <div className="ai-ding-table-wrap"><table><thead><tr><th>名称</th><th>周期</th><th>执行模式 / 内容</th><th>推送到</th><th>状态</th><th>下次执行</th><th>最近执行</th><th>操作</th></tr></thead><tbody>
       {items.map(item => {
