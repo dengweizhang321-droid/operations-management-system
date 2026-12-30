@@ -37,6 +37,7 @@ read_patterns = [
     path("promotion-performance/overview", views.promotion_overview, name="netshop-promotion-overview"),
     path("promotion-diagnostic", views.promotion_diagnostic, name="netshop-promotion-diagnostic"),
     path("promotion-performance/items", views.promotion_items, name="netshop-promotion-items"),
+    path("product-images/verify-jd-reference", views.verify_jd_product_image_reference, name="netshop-verify-jd-product-image"),
     path("product-images/<str:content_hash>/metadata", views.product_image, name="netshop-product-image"),
     path("consumers/query", require_POST(views.consumers), name="netshop-consumers"),
     path("exclusions", views.exclusions, name="netshop-exclusions"),

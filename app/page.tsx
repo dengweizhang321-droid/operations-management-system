@@ -11,7 +11,13 @@ import {
   type AiPageContext,
 } from "@/lib/ai/page-context";
 import AiWorkspaceHost from "./ai-workspace-host";
-import { AiPageContextProvider, type AiPageRegistration } from "./ai-page-context-provider";
+import {
+  AiPageContextProvider,
+  removeAiPageRegistration,
+  resolveActiveAiPageRegistration,
+  upsertAiPageRegistration,
+  type AiPageRegistration,
+} from "./ai-page-context-provider";
 import StatisticalPeriodPicker from "./statistical-period-picker";
 import AppShell from "./shell/app-shell";
 import GlobalHeader from "./shell/global-header";
@@ -26,6 +32,7 @@ import {
   defaultRouteForPages,
   getDefaultModuleView,
   isModuleKey,
+  isModuleViewKey,
   isModuleViewAllowedForPages,
   navItems,
   pageIdForModuleView,
@@ -233,10 +240,10 @@ export default function Home() {
   const [aiPromptId, setAiPromptId] = useState(0);
   const [requestedAiMode, setRequestedAiMode] = useState<{ mode: "chat" | "agent"; nonce: number; owner: string } | null>(null);
   const [aiHandoffContext, setAiHandoffContext] = useState<AiPageContext | null>(null);
-  const [aiDetails, setAiDetails] = useState<AiPageRegistration | null>(null);
+  const [aiRegistrations, setAiRegistrations] = useState<AiPageRegistration[]>([]);
   const publishAiDetails = useCallback((registration: AiPageRegistration) => {
-    setAiDetails(registration);
-    return () => setAiDetails(current => current?.token === registration.token ? null : current);
+    setAiRegistrations(current => upsertAiPageRegistration(current, registration));
+    return () => setAiRegistrations(current => removeAiPageRegistration(current, registration.token));
   }, []);
   const closeAiPanel = useCallback(() => setAiPanelOpen(false), []);
   const [aiPageContext, setAiPageContext] = useState<AiPageContext | null>(null);
@@ -640,18 +647,25 @@ export default function Home() {
     setShopContext(readBoundShopLocationContext(nextUrl, window.history.state, shopPresentationPrincipal));
   }, [active, currentShopLocation, pushModuleView, shopPresentationPrincipal]);
 
+  const activeAiRegistration = useMemo(
+    () => resolveActiveAiPageRegistration(aiRegistrations, active, activeModuleView),
+    [aiRegistrations, active, activeModuleView],
+  );
   const currentAiContext = useMemo(() => {
-    const details = aiDetails?.module === active && aiDetails.view === activeModuleView ? aiDetails.details : null;
+    const details = activeAiRegistration?.details ?? null;
+    const effectiveView = details?.viewOverride && isModuleViewKey(active, details.viewOverride)
+      ? normalizeModuleView(active, details.viewOverride)
+      : normalizeModuleView(active, activeModuleView);
     const usesPeriod = ["dashboard", "shop", "market", "customer_service", "sales", "product"].includes(active)
-      && !(active === "market" && activeModuleView === "settings")
-      && !(active === "sales" && ["finance", "targets"].includes(activeModuleView));
+      && !(active === "market" && effectiveView === "settings")
+      && !(active === "sales" && ["finance", "targets"].includes(effectiveView));
     const period = details?.period !== undefined ? details.period : usesPeriod ? globalPeriod : null;
-    return createAiPageContext({ module: active, view: normalizeModuleView(active, activeModuleView),
+    return createAiPageContext({ module: active, view: effectiveView,
       startDate: period?.startDate, endDate: period?.endDate,
       importSource: active === "import" ? importSource : null, filters: normalizeAiPageFilters(details?.filters) ?? undefined });
-  }, [active, activeModuleView, aiDetails, globalPeriod, importSource]);
-  const aiContextError = aiDetails?.module === active && aiDetails.view === activeModuleView
-    ? aiDetails.details.blockedReason || (normalizeAiPageFilters(aiDetails.details.filters) === null
+  }, [active, activeModuleView, activeAiRegistration, globalPeriod, importSource]);
+  const aiContextError = activeAiRegistration
+    ? activeAiRegistration.details.blockedReason || (normalizeAiPageFilters(activeAiRegistration.details.filters) === null
       ? "当前筛选项目过多或查询文字过长。请缩小筛选，或移除页面上下文后提问。" : "") : "";
 
   const askAiWithContext = useCallback((prompt: string) => {

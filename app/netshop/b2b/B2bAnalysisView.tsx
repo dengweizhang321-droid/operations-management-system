@@ -1,6 +1,8 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
+import { buildB2bAiPageDetails } from "@/lib/ai/page-context";
+import { useAiPageDetails } from "../../ai-page-context-provider";
 import { requestJson } from "@/lib/http/api-client";
 import { readViewSnapshot, writeViewSnapshot } from "@/lib/http/view-cache";
 import type { PanoramaB2bSummary } from "../panorama/contract";
@@ -143,6 +145,19 @@ type B2bSummaryApiResponse = {
     () => (state.key === readKey ? state.shops : []),
     [state.key, state.shops, readKey],
   );
+  const aiPageDetails = useMemo(
+    () => buildB2bAiPageDetails({
+      startDate,
+      endDate,
+      periodKind,
+      selectedShopKey,
+      shops,
+      leftTab,
+      searchQuery,
+    }),
+    [endDate, leftTab, periodKind, searchQuery, selectedShopKey, shops, startDate],
+  );
+  useAiPageDetails("shop", aiPageDetails);
   const loading = state.key === readKey ? state.loading : true;
   const error = state.key === readKey ? state.error : "";
 

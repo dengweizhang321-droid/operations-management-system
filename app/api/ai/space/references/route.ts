@@ -2,6 +2,7 @@ import { authorizationErrorResponse, requireAppPrincipal } from "@/lib/auth/auth
 import { createDjangoNetshopService, NETSHOP_PRODUCTS_PATH } from "@/lib/django/netshop-service";
 import { MARKET_QUERIES_PATH, requestDjangoMarketService } from "@/lib/django/market-service";
 import { safeApiErrorResponse } from "@/lib/http/api-error";
+import { normalizeAllowedJdProductImageUrl } from "@/lib/netshop/product-image-assets";
 
 type ReferenceItem = {
   id: string;
@@ -48,8 +49,15 @@ export async function GET(request: Request) {
           { signal: request.signal },
         );
         for (const row of netRes.data?.items ?? []) {
-          const url = typeof row.imageUrl === "string" ? row.imageUrl.trim() : "";
-          if (!CACHED_NETSHOP_RE.test(url) || seen.has(url)) continue;
+          const rawUrl = typeof row.imageUrl === "string" ? row.imageUrl.trim() : "";
+          let url = "";
+          if (CACHED_NETSHOP_RE.test(rawUrl)) {
+            url = rawUrl;
+          } else if (row.platform === "京东") {
+            const normalizedJd = normalizeAllowedJdProductImageUrl(rawUrl);
+            if (normalizedJd) url = normalizedJd;
+          }
+          if (!url || seen.has(url)) continue;
           seen.add(url);
           ownItems.push({
             id: `own-${String(row.skuId || row.spuId || ownItems.length)}`,

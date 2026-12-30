@@ -1,6 +1,8 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
+import { buildWeeklyAdviceAiPageDetails } from "@/lib/ai/page-context";
+import { useAiPageDetails } from "../../ai-page-context-provider";
 
 import { ApiError } from "@/lib/http/api-error";
 import { requestJson } from "@/lib/http/api-client";
@@ -140,6 +142,19 @@ export default function WeeklyPromotionAdvice({ platform, shopKeys }: { platform
   const missing = open ? names.filter(name => !loaded.shops[name]) : [];
   const wanted = missing.join("\u001e");
   const request = `${wanted}|${attempt}`;
+  const activeSpan = names
+    .map(name => loaded.shops[name])
+    .find(report => report && report.state !== "missing" && report.window)?.window ?? null;
+  const adviceAiDetails = useMemo(
+    () => buildWeeklyAdviceAiPageDetails({
+      platform,
+      names,
+      span: activeSpan,
+      stockDate: loaded.stockDate,
+    }),
+    [activeSpan, loaded.stockDate, names, platform],
+  );
+  useAiPageDetails("shop", adviceAiDetails, open && names.length > 0, 2);
 
   // 换到没有建议的平台或店铺就收起，回来时不自动重算。
   if (open && access && !names.length) { setOpen(false); setLoaded(NOTHING); }

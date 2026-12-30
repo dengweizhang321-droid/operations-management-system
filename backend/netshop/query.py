@@ -6,8 +6,9 @@ import re
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from datetime import date, timedelta
+from urllib.parse import unquote, urlsplit
 
-from django.db.models import Count, Max, Min, Q, Sum
+from django.db.models import Count, Exists, Max, Min, OuterRef, Q, Sum
 from django.utils import timezone
 
 from sales.auth import Principal
@@ -36,6 +37,13 @@ MAX_PROMOTION_PAGE_SIZE = 500
 MAX_OUTLETS = 50
 OUTLET_SEPARATOR = "\x1f"
 HEX_64_RE = re.compile(r"^[a-f0-9]{64}$")
+PRODUCT_IMAGE_ASSET_SOURCES = ("tmall_product_assets", "jd_yimei_sku", "jd_product_master")
+JD_PRODUCT_IMAGE_SOURCES = ("jd_yimei_sku", "jd_product_master")
+JD_PRODUCT_IMAGE_HOST_RE = re.compile(r"^(?:img[0-9]{1,2}|m)\.360buyimg\.com$", re.IGNORECASE)
+MAX_JD_PRODUCT_IMAGE_URL_LENGTH = 500
+_UNSAFE_URL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f\\#\s]")
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
+_BAD_PERCENT_ESCAPE_RE = re.compile(r"%(?![0-9a-fA-F]{2})")
 
 
 def revision_value() -> str:
@@ -589,23 +597,96 @@ def product_catalog(
     }
 
 
-def product_image_metadata(content_hash: str, platforms: Sequence[str]) -> dict[str, object] | None:
+def _has_unsafe_jd_image_path(pathname: str) -> bool:
+    if len(pathname) < 2 or not pathname.startswith("/") or "\\" in pathname:
+        return True
+    if _CONTROL_CHARS_RE.search(pathname):
+        return True
+    return any(segment in (".", "..") for segment in pathname.split("/"))
+
+
+def normalize_allowed_jd_product_image_url(raw: str) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    trimmed = raw.strip()
+    if not trimmed or len(trimmed) > MAX_JD_PRODUCT_IMAGE_URL_LENGTH:
+        return None
+    if _UNSAFE_URL_CHARS_RE.search(trimmed):
+        return None
+
+    if trimmed.startswith("//"):
+        candidate = f"https:{trimmed}"
+    elif trimmed[:7].lower() == "http://":
+        candidate = f"https://{trimmed[7:]}"
+    elif trimmed[:8].lower() == "https://":
+        candidate = f"https://{trimmed[8:]}"
+    else:
+        return None
+
+    after_scheme = candidate[8:]
+    slash_index = after_scheme.find("/")
+    if slash_index <= 0:
+        return None
+    raw_authority = after_scheme[:slash_index]
+    if ":" in raw_authority or "@" in raw_authority:
+        return None
+
+    parsed = urlsplit(candidate)
+    if (
+        parsed.scheme != "https"
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.port is not None
+        or parsed.fragment != ""
+    ):
+        return None
+
+    hostname = (parsed.hostname or "").lower()
+    if not JD_PRODUCT_IMAGE_HOST_RE.fullmatch(hostname):
+        return None
+
+    path = parsed.path
+    if _has_unsafe_jd_image_path(path):
+        return None
+    if _BAD_PERCENT_ESCAPE_RE.search(path):
+        return None
+    try:
+        decoded_path = unquote(path, errors="strict")
+    except UnicodeDecodeError:
+        return None
+    if _has_unsafe_jd_image_path(decoded_path):
+        return None
+
+    return f"https://{hostname}{path}" + (f"?{parsed.query}" if parsed.query else "")
+
+
+def product_image_metadata(
+    content_hash: str,
+    platforms: Sequence[str],
+    outlets: Sequence[Mapping[str, str]] = (),
+) -> dict[str, object] | None:
     normalized = content_hash.strip().lower()
     if not HEX_64_RE.fullmatch(normalized) or not platforms:
         return None
-    row = (
+    completed_batch = NetshopImportBatch.objects.filter(
+        id=OuterRef("last_import_batch_id"),
+        status="completed",
+    ).exclude(id__startswith="excl-batch:")
+    rows = (
         NetshopRow.objects.filter(
-            source="tmall_product_assets",
-            dataset="spu_assets",
+            source__in=PRODUCT_IMAGE_ASSET_SOURCES,
             platform__in=platforms,
             image_content_sha256=normalized,
-            last_import_batch_id__in=NetshopImportBatch.objects.filter(
-                source="tmall_product_assets", dataset="spu_assets", status="completed"
-            ).values("id"),
+            image_size_bytes__gt=0,
         )
-        .order_by("-snapshot_date", "-id")
-        .first()
+        .exclude(source_row_key__startswith="EXCL|")
+        .exclude(image_object_key="")
+        .exclude(image_mime_type="")
+        .filter(Exists(completed_batch))
     )
+    if outlets:
+        rows = _apply_platform_outlets(rows, platforms, outlets)
+    row = rows.order_by("-snapshot_date", "-id").first()
     if not row:
         return None
     return {
@@ -613,6 +694,57 @@ def product_image_metadata(content_hash: str, platforms: Sequence[str]) -> dict[
         "objectKey": row.image_object_key,
         "mimeType": row.image_mime_type,
         "sizeBytes": row.image_size_bytes,
+    }
+
+
+def verify_jd_product_image_reference(
+    raw_url: str,
+    outlets: Sequence[Mapping[str, str]] = (),
+) -> dict[str, object] | None:
+    normalized = normalize_allowed_jd_product_image_url(raw_url)
+    if not normalized:
+        return None
+    rest = normalized[len("https://") :]
+    candidate_urls = (normalized, f"http://{rest}", f"//{rest}")
+    completed_batch = NetshopImportBatch.objects.filter(
+        id=OuterRef("last_import_batch_id"),
+        status="completed",
+    ).exclude(id__startswith="excl-batch:")
+    base_rows = (
+        NetshopRow.objects.filter(
+            source__in=JD_PRODUCT_IMAGE_SOURCES,
+            platform="京东",
+        )
+        .exclude(source_row_key__startswith="EXCL|")
+        .filter(Exists(completed_batch))
+    )
+    if outlets:
+        base_rows = _apply_platform_outlets(base_rows, ["京东"], outlets)
+    row = (
+        base_rows.filter(image_url__in=candidate_urls)
+        .order_by("-snapshot_date", "-id")
+        .first()
+    )
+    if row is None:
+        slash_index = rest.find("/")
+        path_and_query = rest[slash_index:] if slash_index >= 0 else ""
+        if len(path_and_query) >= 2:
+            candidates = (
+                base_rows.filter(image_url__endswith=path_and_query)
+                .order_by("-snapshot_date", "-id")[:50]
+            )
+            for candidate in candidates:
+                if normalize_allowed_jd_product_image_url(candidate.image_url) == normalized:
+                    row = candidate
+                    break
+    if not row:
+        return None
+    return {
+        "imageUrl": normalized,
+        "platform": "京东",
+        "shopName": row.shop_name,
+        "skuId": row.sku_id,
+        "spuId": row.spu_id,
     }
 
 

@@ -28,6 +28,7 @@ from .query import (
     MAX_PAGE,
     MAX_PAGE_SIZE,
     MAX_PROMOTION_PAGE_SIZE,
+    normalize_allowed_jd_product_image_url,
     normalize_platforms,
     overview as read_overview,
     parse_outlets,
@@ -40,6 +41,7 @@ from .query import (
     promotion_overview as read_promotion_overview,
     promotion_performance as read_promotion_performance,
     revision_value,
+    verify_jd_product_image_reference as read_verify_jd_product_image_reference,
 )
 
 
@@ -940,17 +942,70 @@ def promotion_performance(request: HttpRequest) -> JsonResponse:
 
 @require_GET
 def product_image(request: HttpRequest, content_hash: str) -> JsonResponse:
+    from .insights_common import require_supported_scope
+
     try:
         principal = _principal(request)
-        platforms = _platforms(principal, ["天猫"])
+        require_supported_scope(principal)
+        raw_platforms = _platforms(principal, ())
+        effective_platforms = raw_platforms or list(SUPPORTED_PLATFORMS)
+        outlets = _outlets(request, effective_platforms, principal)
         payload, revision = _consistent_read(
-            lambda: {"item": product_image_metadata(content_hash, platforms)}
+            lambda: {
+                "item": product_image_metadata(
+                    content_hash, effective_platforms, outlets=outlets
+                )
+            }
         )
         if payload["item"] is None:
             return _json({"error": "Not found", "code": "not_found"}, 404)
         return _json(payload, revision=revision)
     except Exception as error:
         return _error(error, "读取网店商品图片元数据失败")
+
+
+@require_GET
+def verify_jd_product_image_reference(request: HttpRequest) -> JsonResponse:
+    from .insights_common import require_supported_scope
+
+    try:
+        principal = _principal(request)
+        require_supported_scope(principal)
+        _platforms(principal, ["京东"])
+        outlets = _outlets(request, ["京东"], principal)
+        allowed_params = {"imageUrl", "outlet"}
+        if set(request.GET) - allowed_params:
+            raise NetshopApiError(
+                "京东商品参考图核验包含未知查询参数",
+                code="invalid_request",
+                status=400,
+            )
+        image_urls = request.GET.getlist("imageUrl")
+        if len(image_urls) != 1:
+            raise NetshopApiError(
+                "京东商品参考图链接无效",
+                code="invalid_request",
+                status=400,
+            )
+        normalized_url = normalize_allowed_jd_product_image_url(image_urls[0].strip())
+        if not normalized_url:
+            raise NetshopApiError(
+                "京东商品参考图链接无效",
+                code="invalid_request",
+                status=400,
+            )
+        payload, revision = _consistent_read(
+            lambda: {
+                "item": read_verify_jd_product_image_reference(
+                    normalized_url, outlets=outlets
+                )
+            }
+        )
+        if payload["item"] is None:
+            return _json({"error": "Not found", "code": "not_found"}, 404)
+        return _json(payload, revision=revision)
+    except Exception as error:
+        return _error(error, "核验京东商品参考图归属失败")
 
 
 @require_GET

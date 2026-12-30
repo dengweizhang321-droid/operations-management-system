@@ -1,6 +1,8 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { buildCsManagerAiPageDetails } from "@/lib/ai/page-context";
+import { useAiPageDetails } from "./ai-page-context-provider";
 import { addIsoDays, shanghaiIsoToday } from "./module-view-shared";
 import { InventoryKpiCard } from "./module-view-business-ui";
 import { SearchableSelect } from "./ui/searchable-select";
@@ -101,6 +103,20 @@ export default function CustomerServiceManagerView({ currentUser }: Props) {
 
   const refresh = useCallback(() => setReload(value => value + 1), []);
   const { data, error, loading } = state;
+  const effectiveShop = currentUser?.scopeStores?.length === 1 && (data?.stores?.length ?? 0) <= 1
+    ? (data?.stores?.[0] ?? "")
+    : shop;
+  const csAiDetails = useMemo(
+    () => buildCsManagerAiPageDetails({
+      startDate,
+      endDate,
+      effectiveShop,
+      orderType,
+      waiterSort,
+    }),
+    [effectiveShop, endDate, orderType, startDate, waiterSort],
+  );
+  useAiPageDetails("customer_service", csAiDetails);
   const waiters = useMemo(() => data ? sortWaiters(data.waiters.items, waiterSort) : [], [data, waiterSort]);
   const hasAny = Boolean(data && (data.coverage.coveredDays > 0 || data.orders.total > 0 || data.waiters.total > 0));
   const k = data?.kpis;

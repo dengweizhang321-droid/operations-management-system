@@ -1,6 +1,8 @@
 "use client";
 
-import { Fragment, useEffect, useRef, useState, type FormEvent } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { buildShopFollowupAiPageDetails } from "@/lib/ai/page-context";
+import { useAiPageDetails } from "./ai-page-context-provider";
 import { ApiError } from "@/lib/http/api-error";
 import { requestJson } from "@/lib/http/api-client";
 import type { CurrentUser } from "./module-view-shared";
@@ -109,6 +111,18 @@ export default function ShopFollowupView({ currentUser }: { currentUser: Current
   // 换了店铺但还没读到时，不把上一家店的数字挂在新店铺名下；下拉框仍用上次的店铺清单。
   const shown = data && (!storeKey || data.storeKey === storeKey) ? data : null;
   const today = shown?.today ?? null;
+  const effectiveStoreKey = storeKey || data?.storeKey || "";
+  const matchedShopName = data?.stores.find((store) => store.storeKey === effectiveStoreKey)?.shopName ?? "";
+  const followupAiDetails = useMemo(
+    () => buildShopFollowupAiPageDetails({
+      view,
+      matchedShopName,
+      expanded,
+      checkDate: today?.checkDate,
+    }),
+    [expanded, matchedShopName, today?.checkDate, view],
+  );
+  useAiPageDetails("n8n_workflows", followupAiDetails);
   const columns = canEdit ? 6 : 5;
   const reload = () => { announceRefresh.current = true; setConflict(false); setRefresh((value) => value + 1); };
 
