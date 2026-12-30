@@ -867,3 +867,301 @@ class WeeklyReportWorkbookTests(TestCase):
         # Top products for Week 3 still sees has_missing=True (5 real days < 7) -> conv stays None!
         top_w3 = wr._load_top_products([("志高商用设备旗舰店", "京东")], self.w3_mon, self.w3_mon + timedelta(days=6))
         self.assertIsNone(top_w3[0]["conv"])
+
+    def test_resolve_report_shops_and_latest_week_exclude_auxiliary_and_fake_shops(self) -> None:
+        # Seed a real Tmall shop on Week 2 so both real platforms are represented.
+        _add_product_row(
+            batch_id="b-tm",
+            source="tmall_product_daily",
+            dataset="spu_daily",
+            platform="天猫",
+            shop="天猫-志高亿玖专卖店",
+            bdate=self.w2_mon,
+            prod_id="SPU-TM-REAL",
+            visitors=80,
+            buyers=4,
+            sales_cents=60_000,
+        )
+
+        # Seed auxiliary / non-storefront sources & fake shop name with a LATER business_date (Sunday 2026-12-27)
+        later_sunday = date(2026, 12, 27)
+        for batch_id, source, shop in (
+            ("b-aux-b2b", "jd_b2b", "京东企业购伪店"),
+            ("b-aux-selfop", "inv_selfop", "自营入仓监控伪店"),
+            ("b-aux-jky", "jackyun_shop_goods", "吉客云网店商品"),
+            ("b-fake-jky-name", "jd_sku_daily", "吉客云网店商品"),
+        ):
+            _make_batch(batch_id, source, "sku_daily", "京东", shop)
+            _add_product_row(
+                batch_id=batch_id,
+                source=source,
+                dataset="sku_daily",
+                platform="京东",
+                shop=shop,
+                bdate=later_sunday,
+                prod_id=f"AUX-{batch_id}",
+                visitors=999,
+                buyers=99,
+                sales_cents=999_999,
+            )
+
+        # Seed a non-daily-dataset shop (product_master only, no sku_daily/spu_daily/trade_overview)
+        _make_batch("b-master-only", "jd_product_master", "product_master", "京东", "仅有主数据伪店")
+        _add_product_row(
+            batch_id="b-master-only",
+            source="jd_product_master",
+            dataset="product_master",
+            platform="京东",
+            shop="仅有主数据伪店",
+            bdate=self.w2_mon,
+            prod_id="SKU-MASTER-ONLY",
+            visitors=0,
+            buyers=0,
+            sales_cents=0,
+        )
+
+        # Seed an earlier jd_b2b row on a REAL shop so earliest_str must NOT be pulled earlier!
+        _make_batch("b-real-shop-b2b", "jd_b2b", "sku_daily", "京东", "志高商用设备旗舰店")
+        _add_product_row(
+            batch_id="b-real-shop-b2b",
+            source="jd_b2b",
+            dataset="sku_daily",
+            platform="京东",
+            shop="志高商用设备旗舰店",
+            bdate=date(2026, 10, 5),
+            prod_id="SKU-B2B-OLD",
+            visitors=10,
+            buyers=1,
+            sales_cents=10_000,
+        )
+
+        resolved = wr.resolve_report_shops()
+        self.assertEqual(
+            resolved,
+            [("志高商用设备旗舰店", "京东"), ("天猫-志高亿玖专卖店", "天猫")],
+        )
+        self.assertEqual(wr.resolve_report_shops(shop="仅有主数据伪店"), [])
+        self.assertEqual(wr.resolve_report_shops(shop="吉客云网店商品"), [])
+        self.assertEqual(wr.resolve_report_shops(shop="京东企业购伪店"), [])
+        self.assertEqual(
+            wr.resolve_report_shops(shops=["志高商用设备旗舰店", "吉客云网店商品", "自营入仓监控伪店"]),
+            [("志高商用设备旗舰店", "京东")],
+        )
+        # Real shops' latest date is 2026-12-18 (Friday of W3) -> latest complete Sunday is 2026-12-13, NOT 2026-12-27!
+        self.assertEqual(wr.latest_full_week_end(), date(2026, 12, 13))
+        # Earlier jd_b2b row on 志高商用设备旗舰店 must NOT pull earliest_str earlier and create leading empty weeks!
+        data = wr.collect_weekly_report_data("志高商用设备旗舰店", end=date(2026, 12, 13))
+        self.assertEqual([row["monday"] for row in data["weeklyRows"]], [self.w1_mon, self.w2_mon])
+
+    def test_extract_safe_drive_archive_info_and_archive_strip_signed_urls_and_local_paths(self) -> None:
+        self.assertIsNone(wr.extract_safe_drive_archive_info(None))
+        self.assertIsNone(wr.extract_safe_drive_archive_info("not-a-dict"))
+
+        clean = wr.extract_safe_drive_archive_info(
+            {
+                "channel": "dws_bridge",
+                "receipt": {
+                    "result": {
+                        "folderPath": "我的钉盘/网店周报",
+                        "folderId": "fld_123",
+                        "nodeId": "node_456",
+                        "spaceId": "sp_789",
+                    }
+                },
+            }
+        )
+        self.assertEqual(
+            clean,
+            {
+                "folderPath": "我的钉盘/网店周报",
+                "folderId": "fld_123",
+                "nodeId": "node_456",
+                "spaceId": "sp_789",
+                "displayText": "我的钉盘/网店周报（目录ID: fld_123 | 节点ID: node_456 | 空间ID: sp_789）",
+            },
+        )
+
+        # Signed URLs, OSSAccessKeyId/Signature/token params, and local temp paths must be stripped completely.
+        dirty = wr.extract_safe_drive_archive_info(
+            {
+                "channel": "dws_bridge",
+                "filePath": "/tmp/teruisi-netshop-weekly-abc/weekly.xlsx",
+                "receipt": {
+                    "folderPath": "/tmp/teruisi-netshop-weekly-abc/weekly.xlsx",
+                    "directoryPath": "https://oss.example.invalid/weekly.xlsx?OSSAccessKeyId=LTAI99&Signature=secretSig&Expires=9999999",
+                    "parentPath": "/Users/zhang/private/weekly.xlsx",
+                    "dirPath": "我的钉盘/周报?token=secretToken",
+                    "folderId": "https://evil.invalid?Signature=abc",
+                    "nodeId": "node-bad?token=xyz",
+                    "dentry": {
+                        "dentryId": "node_safe_456",
+                        "parentId": "-invalid-dash",
+                    },
+                },
+            },
+            requested_folder_id="fld_safe_123",
+        )
+        self.assertEqual(dirty["folderPath"], "")
+        self.assertEqual(dirty["folderId"], "fld_safe_123")
+        self.assertEqual(dirty["nodeId"], "node_safe_456")
+        self.assertEqual(dirty["displayText"], "指定钉盘目录（目录ID: fld_safe_123 | 节点ID: node_safe_456）")
+        for forbidden in ("http://", "https://", "OSSAccessKeyId", "Signature", "token", "/tmp/", "/Users/", "teruisi-netshop-weekly-"):
+            self.assertNotIn(forbidden, str(dirty))
+
+        # dry_run returns driveArchive=None
+        res_dry = wr.archive_monday_weekly_report("志高商用设备旗舰店", end=date(2026, 12, 13), dry_run=True)
+        self.assertIsNone(res_dry["driveArchive"])
+
+        # archive_monday_weekly_report populates clean driveArchive even when uploader returns dirty fields
+        def dirty_uploader(_path: Path, *, file_name: str | None = None, folder_id: str | None = None):
+            return {
+                "fileName": file_name,
+                "downloadUrl": "https://dl.example.invalid/a.xlsx?OSSAccessKeyId=LTAI&Signature=topsecret&token=tok",
+                "receipt": {
+                    "folderPath": "/var/folders/xx/teruisi-dws-up-123/a.xlsx",
+                    "data": {
+                        "folderName": "网店周报归档",
+                        "nodeId": "node_weekly_88",
+                    },
+                },
+            }
+
+        res_arch = wr.archive_monday_weekly_report(
+            "志高商用设备旗舰店",
+            end=date(2026, 12, 13),
+            folder_id="fld_weekly_01",
+            uploader=dirty_uploader,
+        )
+        self.assertEqual(
+            res_arch["driveArchive"],
+            {
+                "folderPath": "网店周报归档",
+                "folderId": "fld_weekly_01",
+                "nodeId": "node_weekly_88",
+                "spaceId": "",
+                "displayText": "网店周报归档（目录ID: fld_weekly_01 | 节点ID: node_weekly_88）",
+            },
+        )
+        for forbidden in ("http://", "https://", "OSSAccessKeyId", "Signature", "token", "/var/", "teruisi-dws-up-"):
+            self.assertNotIn(forbidden, str(res_arch["driveArchive"]))
+
+        # Real dws drive upload nesting (receipt.data.data.file) with Base64 == nodeId & int spaceId
+        nested_file = wr.extract_safe_drive_archive_info(
+            {
+                "channel": "dws_bridge",
+                "receipt": {
+                    "data": {
+                        "data": {
+                            "file": {
+                                "nodeId": "ZGVudHJ5MTIz==",
+                                "parentId": "fld_nested_1",
+                                "spaceId": 987654,
+                            }
+                        }
+                    }
+                },
+            }
+        )
+        self.assertEqual(
+            nested_file,
+            {
+                "folderPath": "",
+                "folderId": "fld_nested_1",
+                "nodeId": "ZGVudHJ5MTIz==",
+                "spaceId": "987654",
+                "displayText": "指定钉盘目录（目录ID: fld_nested_1 | 节点ID: ZGVudHJ5MTIz== | 空间ID: 987654）",
+            },
+        )
+
+        # /v1/dws drive.archive_file nesting (receipt.result.upload.data.file) + folderName
+        nested_v1 = wr.extract_safe_drive_archive_info(
+            {
+                "channel": "dws_bridge",
+                "receipt": {
+                    "result": {
+                        "folderName": "网店周会归档",
+                        "folderId": "fld_v1_9",
+                        "upload": {
+                            "data": {
+                                "file": {
+                                    "fileId": "file_b64_ok==",
+                                    "spaceId": 123456,
+                                }
+                            }
+                        },
+                    }
+                },
+            }
+        )
+        self.assertEqual(
+            nested_v1,
+            {
+                "folderPath": "网店周会归档",
+                "folderId": "fld_v1_9",
+                "nodeId": "file_b64_ok==",
+                "spaceId": "123456",
+                "displayText": "网店周会归档（目录ID: fld_v1_9 | 节点ID: file_b64_ok== | 空间ID: 123456）",
+            },
+        )
+
+        # Reject file://, oss://, //share, #anchor, ~/home, teruisi-dws-upload- paths and bool/non-positive ints
+        for bad_path in (
+            "file:///tmp/weekly.xlsx",
+            "oss://bucket/weekly.xlsx",
+            "//internal-host/share/weekly",
+            "#fragment-path",
+            "~/Documents/weekly",
+            "teruisi-dws-upload-xyz/weekly.xlsx",
+        ):
+            cleaned_bad = wr.extract_safe_drive_archive_info(
+                {"receipt": {"folderPath": bad_path, "spaceId": True, "nodeId": 0}}
+            )
+            self.assertEqual(cleaned_bad["folderPath"], "", bad_path)
+            self.assertEqual(cleaned_bad["spaceId"], "")
+            self.assertEqual(cleaned_bad["nodeId"], "")
+            self.assertEqual(cleaned_bad["displayText"], "钉盘默认归档目录")
+
+    @patch.dict(
+        "os.environ",
+        {
+            "TERUISI_DWS_BRIDGE_URL": "http://127.0.0.1:5792",
+            "TERUISI_DWS_BRIDGE_SECRET": "b" * 32,
+        },
+    )
+    def test_dws_bridge_loopback_uses_no_proxy_opener_when_urlopen_unpatched(self) -> None:
+        import json
+
+        opened_reqs = []
+
+        class FakeResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, _n=None):
+                return json.dumps({"ok": True, "result": {"nodeId": "n-noproxy"}}).encode("utf-8")
+
+        class FakeOpener:
+            def open(self, req, timeout=45):
+                opened_reqs.append((req.full_url, timeout))
+                return FakeResp()
+
+        built_handlers = []
+
+        def fake_build_opener(*handlers):
+            built_handlers.extend(handlers)
+            return FakeOpener()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sample = Path(tmp) / "weekly.xlsx"
+            sample.write_bytes(b"PK\x03\x04test")
+            with patch("urllib.request.build_opener", side_effect=fake_build_opener):
+                receipt = wr._upload_via_dws_bridge(sample, file_name="weekly.xlsx", folder_id="fld_np")
+
+        self.assertEqual(receipt["receipt"]["nodeId"], "n-noproxy")
+        self.assertEqual(len(opened_reqs), 1)
+        self.assertIn("127.0.0.1:5792/drive/upload", opened_reqs[0][0])
+        self.assertEqual(len(built_handlers), 1)
+        self.assertEqual(getattr(built_handlers[0], "proxies", None), {})

@@ -631,6 +631,151 @@ def _finance_import_page_line(names: list[str]) -> str:
     )
 
 
+_SAFE_DRIVE_ID_RE = re.compile(r"^[A-Za-z0-9._:=+-]{1,160}$")
+_WEEKLY_DRIVE_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+_WEEKLY_LOCAL_PATH_PREFIXES = (
+    "/tmp/",
+    "/var/",
+    "/private/",
+    "/users/",
+    "/home/",
+    "/opt/",
+    "/etc/",
+    "/library/",
+    "/volumes/",
+    "/system/",
+)
+_WEEKLY_DRIVE_FORBIDDEN_TOKENS = (
+    "http://",
+    "https://",
+    "http:",
+    "https:",
+    "?",
+    "&",
+    "signature",
+    "token",
+    "accesskey",
+    "expires",
+    "credential",
+    "secret",
+    "x-oss-",
+)
+_WEEKLY_DRIVE_PATH_EXTRA_FORBIDDEN_TOKENS = ("://", "file:")
+_WEEKLY_DRIVE_PATH_FORBIDDEN_PREFIXES = ("//", "#", "~/")
+_WEEKLY_LOCAL_TEMP_MARKERS = ("teruisi-netshop-weekly-", "teruisi-dws-up-", "teruisi-dws-upload-")
+
+
+def _sanitize_weekly_drive_id(value: object) -> str:
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        value = str(value)
+    if not isinstance(value, str):
+        return ""
+    candidate = value.strip()
+    if not candidate or candidate.startswith("-") or ".." in candidate:
+        return ""
+    if not _SAFE_DRIVE_ID_RE.fullmatch(candidate):
+        return ""
+    if re.search(r"=[^=]", candidate):
+        return ""
+    lowered = candidate.lower()
+    if any(tok in lowered for tok in _WEEKLY_DRIVE_FORBIDDEN_TOKENS):
+        return ""
+    return candidate
+
+
+def _sanitize_weekly_drive_folder_path(value: object) -> str:
+    if not isinstance(value, str):
+        return ""
+    candidate = _WEEKLY_DRIVE_CTRL_RE.sub("", value).strip()
+    if not candidate or "\n" in candidate or "\r" in candidate or "\t" in candidate:
+        return ""
+    if candidate.startswith(_WEEKLY_DRIVE_PATH_FORBIDDEN_PREFIXES):
+        return ""
+    if "\\" in candidate or ".." in candidate or re.match(r"^[A-Za-z]:[/\\]", candidate):
+        return ""
+    lowered = candidate.lower()
+    if any(lowered.startswith(prefix) or lowered == prefix.rstrip("/") for prefix in _WEEKLY_LOCAL_PATH_PREFIXES):
+        return ""
+    if any(marker in lowered for marker in _WEEKLY_LOCAL_TEMP_MARKERS):
+        return ""
+    if any(tok in lowered for tok in (*_WEEKLY_DRIVE_FORBIDDEN_TOKENS, *_WEEKLY_DRIVE_PATH_EXTRA_FORBIDDEN_TOKENS)):
+        return ""
+    return candidate[:160]
+
+
+def _extract_safe_weekly_drive_archive(
+    source: object,
+    *,
+    requested_folder_id: str | None = None,
+) -> dict[str, str]:
+    layers: list[dict] = []
+    seen: set[int] = set()
+    if isinstance(source, dict):
+        queue: list[tuple[dict, int]] = [(source, 0)]
+        while queue:
+            current, depth = queue.pop(0)
+            obj_id = id(current)
+            if obj_id in seen:
+                continue
+            seen.add(obj_id)
+            layers.append(current)
+            if depth >= 6:
+                continue
+            for sub_key in ("receipt", "result", "data", "entry", "dentry", "node", "file", "upload", "folder"):
+                sub_val = current.get(sub_key)
+                if isinstance(sub_val, dict) and id(sub_val) not in seen:
+                    queue.append((sub_val, depth + 1))
+
+    def _pick(keys: tuple[str, ...], sanitizer) -> str:
+        for key in keys:
+            for layer in layers:
+                if key in layer:
+                    cleaned = sanitizer(layer.get(key))
+                    if cleaned:
+                        return cleaned
+        return ""
+
+    node_id = _pick(("nodeId", "dentryId", "fileId", "dentryUuid", "id"), _sanitize_weekly_drive_id)
+    folder_id = _pick(("folderId", "parentId", "parentDentryId", "dirId"), _sanitize_weekly_drive_id)
+    if not folder_id and requested_folder_id is not None:
+        folder_id = _sanitize_weekly_drive_id(requested_folder_id)
+    space_id = _pick(("spaceId", "driveSpaceId"), _sanitize_weekly_drive_id)
+    folder_path = _pick(
+        ("folderPath", "directoryPath", "parentPath", "dirPath", "spacePath", "folderName", "parentName"),
+        _sanitize_weekly_drive_folder_path,
+    )
+
+    base_label = folder_path or ("指定钉盘目录" if folder_id else "钉盘默认归档目录")
+    id_parts: list[str] = []
+    if folder_id:
+        id_parts.append(f"目录ID: {folder_id}")
+    if node_id:
+        id_parts.append(f"节点ID: {node_id}")
+    if space_id:
+        id_parts.append(f"空间ID: {space_id}")
+    display_text = f"{base_label}（{' | '.join(id_parts)}）" if id_parts else base_label
+    return {
+        "folderPath": folder_path,
+        "folderId": folder_id,
+        "nodeId": node_id,
+        "spaceId": space_id,
+        "displayText": display_text,
+    }
+
+
+def _extract_netshop_weekly_report_payload(prompt_text: str) -> dict:
+    cleaned = (prompt_text or "").strip()
+    m_folder = re.search(r"(?<![A-Za-z0-9_])folderId\s*[:=：]\s*([^\s,，;；。\)）\]】\"'\n]+)", cleaned, re.I)
+    if m_folder:
+        safe_id = _sanitize_weekly_drive_id(m_folder.group(1))
+        if safe_id:
+            return {"folderId": safe_id}
+    env_folder = _sanitize_weekly_drive_id(os.environ.get("TERUISI_NETSHOP_WEEKLY_DRIVE_FOLDER_ID", ""))
+    if env_folder:
+        return {"folderId": env_folder}
+    return {}
+
+
 def _extract_finance_poll_payload(prompt_text: str) -> dict:
     out: dict = {}
     cleaned = (prompt_text or "").strip()
@@ -875,20 +1020,33 @@ def _run_deterministic_schedule(row, run, principal, channel_guard, session=None
         return None, facts, caption, attachment, {}
 
     if mode == "netshop_weekly_report":
-        res = system_actions.run_netshop_weekly_report({}, principal)
+        weekly_req = _extract_netshop_weekly_report_payload(row.prompt)
+        res = system_actions.run_netshop_weekly_report(weekly_req, principal)
         channel_guard()
         meta = res.get("meta") or {}
+        requested_folder_id = weekly_req.get("folderId")
+        raw_archive = res.get("driveArchive")
+        raw_upload = res.get("driveUpload")
+        if isinstance(raw_archive, dict):
+            safe_archive = _extract_safe_weekly_drive_archive(raw_archive, requested_folder_id=requested_folder_id)
+        elif isinstance(raw_upload, dict):
+            safe_archive = _extract_safe_weekly_drive_archive(raw_upload, requested_folder_id=requested_folder_id)
+        else:
+            safe_archive = _extract_safe_weekly_drive_archive({}, requested_folder_id=requested_folder_id)
+        archive_display = safe_archive.get("displayText") or "钉盘默认归档目录"
         facts = {
             "mode": mode,
             "status": res.get("status"),
             "filename": res.get("filename"),
             "sizeBytes": res.get("sizeBytes"),
             "sha256": res.get("sha256"),
+            "driveArchive": safe_archive,
         }
         lines = [
             f"【网店周会 Excel 归档 · {meta.get('endDate', local_date.isoformat())}】",
             f"范围：{meta.get('scopeLabel', '全店')} | 覆盖周数：{meta.get('weeks', 0)}",
             f"文件：{res.get('filename')}（{res.get('sizeBytes', 0)} 字节）",
+            f"钉盘归档：{archive_display}",
             f"SHA-256：{str(res.get('sha256') or '')[:16]}",
         ]
         return None, facts, dingtalk.plain_reply("\n".join(lines), truncate=True), None, {}

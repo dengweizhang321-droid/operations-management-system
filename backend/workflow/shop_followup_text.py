@@ -236,6 +236,8 @@ def closed_block(issue, age: int) -> list[str]:
         subject += f" {issue.object_key} {short_name(issue.object_name)}"
     if issue.status == "out_of_scope":
         return [f"{subject}：{issue.close_reason}。"]
+    if issue.status == "recovered" and str(issue.close_reason or "").strip() == "已有备货计划":
+        return [f"{subject}已安排备货，结案。已有备货计划（实际到货以库存恢复为准），从发现到结案 {age} 天。"]
     reason = f"{issue.close_reason}，" if issue.close_reason else ""
     return [f"{subject}已恢复，结案。{reason}从发现到结案 {age} 天。"]
 

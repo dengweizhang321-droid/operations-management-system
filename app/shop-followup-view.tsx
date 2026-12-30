@@ -41,6 +41,28 @@ type Loaded = { key: string; data: FollowupOverview };
 
 const PAGE_SIZE = 20;
 
+export function resolveFollowupClosedDisplay(
+  issue: Pick<FollowupIssue, "latest" | "latestDate" | "next">,
+): { latest: string; latestDate: string } {
+  const latestDate = issue.latestDate || "";
+  if (
+    issue.next === "—"
+    && (
+      issue.latest === "已安排备货"
+      || (
+        issue.latest === "已恢复"
+        && (latestDate === "已有备货计划" || latestDate.startsWith("已有备货计划"))
+      )
+    )
+  ) {
+    return {
+      latest: "已安排备货",
+      latestDate: "已有备货计划（实际到货以库存恢复为准）",
+    };
+  }
+  return { latest: issue.latest, latestDate: issue.latestDate };
+}
+
 function Badge({ tone, label }: { tone: Tone; label: string }) {
   return <span className={`import-run-badge is-${tone}`}>{label}</span>;
 }
@@ -239,6 +261,7 @@ export default function ShopFollowupView({ currentUser }: { currentUser: Current
                 : !current.issues.length ? <tr><td colSpan={columns} className="followup-blank">{view === "open" ? "没有还没结案的问题" : "近 14 天没有结案的问题"}</td></tr>
                   : current.issues.map((issue) => {
                     const open = expanded === issue.id;
+                    const display = resolveFollowupClosedDisplay(issue);
                     return (
                       <Fragment key={issue.id}>
                         <tr>
@@ -248,7 +271,7 @@ export default function ShopFollowupView({ currentUser }: { currentUser: Current
                             {issue.ignored && <Badge tone="neutral" label="已忽略" />}
                           </td>
                           <td>第 {issue.age} 天</td>
-                          <td>{issue.latest}<small>{issue.latestDate}</small></td>
+                          <td>{display.latest}<small>{display.latestDate}</small></td>
                           <td>{issue.next}</td>
                           <td><Badge tone={issue.noticeTone} label={issue.noticeLabel} /></td>
                           {canEdit && (

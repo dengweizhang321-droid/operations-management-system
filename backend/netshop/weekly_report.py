@@ -28,6 +28,7 @@ from django.db.models import Exists, Max, Min, OuterRef, Q, Sum
 
 from workflow.weekly_report_image import upload_file_to_drive
 
+from .context_queries import AUXILIARY_NON_STOREFRONT_SOURCES
 from .errors import NetshopApiError
 from .models import (
     NetshopImportBatch,
@@ -40,6 +41,39 @@ BEIJING = ZoneInfo("Asia/Shanghai")
 WEEKDAYS_ZH = ("星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日")
 FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 _ILLEGAL_XML_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+NON_STOREFRONT_SHOP_NAMES = ("吉客云网店商品",)
+_REPORT_DAILY_DATASETS = ("sku_daily", "spu_daily", "trade_overview")
+_SAFE_DRIVE_ID_RE = re.compile(r"^[A-Za-z0-9._:=+-]{1,160}$")
+_LOCAL_HOST_PATH_PREFIXES = (
+    "/tmp/",
+    "/var/",
+    "/private/",
+    "/users/",
+    "/home/",
+    "/opt/",
+    "/etc/",
+    "/library/",
+    "/volumes/",
+    "/system/",
+)
+_DRIVE_FORBIDDEN_TOKENS = (
+    "http://",
+    "https://",
+    "http:",
+    "https:",
+    "?",
+    "&",
+    "signature",
+    "token",
+    "accesskey",
+    "expires",
+    "credential",
+    "secret",
+    "x-oss-",
+)
+_DRIVE_PATH_EXTRA_FORBIDDEN_TOKENS = ("://", "file:")
+_DRIVE_PATH_FORBIDDEN_PREFIXES = ("//", "#", "~/")
+_LOCAL_TEMP_MARKERS = ("teruisi-netshop-weekly-", "teruisi-dws-up-", "teruisi-dws-upload-")
 
 DEFAULT_WEEKS = 12
 CHART_WEEKS = 8
@@ -122,13 +156,22 @@ def resolve_report_shops(
     platform: str | None = None,
 ) -> list[tuple[str, str]]:
     """Resolve list of (shop_name, platform) pairs covered by completed Netshop facts."""
-    requested = [s.strip() for s in (shops or []) if isinstance(s, str) and s.strip()]
+    raw_requested = [s.strip() for s in (shops or []) if isinstance(s, str) and s.strip()]
     if shop and shop.strip():
-        requested = [shop.strip(), *[s for s in requested if s != shop.strip()]]
+        raw_requested = [shop.strip(), *[s for s in raw_requested if s != shop.strip()]]
+    requested = [s for s in raw_requested if s not in NON_STOREFRONT_SHOP_NAMES]
+    if raw_requested and not requested:
+        return []
 
     qs = (
-        NetshopRow.objects.filter(_completed_batch_exists(include_excl=False))
-        .exclude(shop_name="")
+        NetshopRow.objects.filter(
+            _completed_batch_exists(include_excl=False),
+            dataset__in=_REPORT_DAILY_DATASETS,
+            business_date__isnull=False,
+        )
+        .exclude(source__in=AUXILIARY_NON_STOREFRONT_SOURCES)
+        .exclude(shop_name__in=("", *NON_STOREFRONT_SHOP_NAMES))
+        .exclude(platform="")
         .exclude(source_row_key__startswith="EXCL|")
     )
     if platform:
@@ -142,18 +185,21 @@ def resolve_report_shops(
             pairs[s_name] = plat
 
     if requested:
-        ordered = [(s, pairs.get(s, platform or "京东")) for s in requested if s in pairs]
-        if ordered:
-            return ordered
+        return [(s, pairs[s]) for s in requested if s in pairs]
     return sorted(pairs.items(), key=lambda kv: (0 if kv[1] == "京东" else 1, kv[0]))
 
 
 def latest_full_week_end(shop_names: list[str] | None = None) -> date | None:
-    qs = NetshopRow.objects.filter(
-        _completed_batch_exists(include_excl=False),
-        dataset__in=["sku_daily", "spu_daily", "trade_overview"],
-        business_date__isnull=False,
-    ).exclude(source_row_key__startswith="EXCL|")
+    qs = (
+        NetshopRow.objects.filter(
+            _completed_batch_exists(include_excl=False),
+            dataset__in=_REPORT_DAILY_DATASETS,
+            business_date__isnull=False,
+        )
+        .exclude(source__in=AUXILIARY_NON_STOREFRONT_SOURCES)
+        .exclude(shop_name__in=("", *NON_STOREFRONT_SHOP_NAMES))
+        .exclude(source_row_key__startswith="EXCL|")
+    )
     if shop_names:
         qs = qs.filter(shop_name__in=shop_names)
     latest = qs.aggregate(m=Max("business_date"))["m"]
@@ -543,9 +589,12 @@ def collect_weekly_report_data(
     earliest_str = (
         NetshopRow.objects.filter(
             _completed_batch_exists(include_excl=False),
+            dataset__in=_REPORT_DAILY_DATASETS,
             shop_name__in=shop_names,
             business_date__isnull=False,
         )
+        .exclude(source__in=AUXILIARY_NON_STOREFRONT_SOURCES)
+        .exclude(shop_name__in=("", *NON_STOREFRONT_SHOP_NAMES))
         .exclude(source_row_key__startswith="EXCL|")
         .aggregate(m=Min("business_date"))["m"]
     )
@@ -1471,6 +1520,116 @@ def build_bytes(
     return _build_pure_ooxml_bytes(data), meta
 
 
+def _sanitize_drive_id(value: object) -> str:
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        value = str(value)
+    if not isinstance(value, str):
+        return ""
+    candidate = value.strip()
+    if not candidate or candidate.startswith("-") or ".." in candidate:
+        return ""
+    if not _SAFE_DRIVE_ID_RE.fullmatch(candidate):
+        return ""
+    if re.search(r"=[^=]", candidate):
+        return ""
+    lowered = candidate.lower()
+    if any(tok in lowered for tok in _DRIVE_FORBIDDEN_TOKENS):
+        return ""
+    return candidate
+
+
+def _sanitize_drive_folder_path(value: object) -> str:
+    if not isinstance(value, str):
+        return ""
+    candidate = _ILLEGAL_XML_CHARS_RE.sub("", value).strip()
+    if not candidate or "\n" in candidate or "\r" in candidate or "\t" in candidate:
+        return ""
+    if candidate.startswith(_DRIVE_PATH_FORBIDDEN_PREFIXES):
+        return ""
+    if "\\" in candidate or ".." in candidate or re.match(r"^[A-Za-z]:[/\\]", candidate):
+        return ""
+    lowered = candidate.lower()
+    if any(lowered.startswith(prefix) or lowered == prefix.rstrip("/") for prefix in _LOCAL_HOST_PATH_PREFIXES):
+        return ""
+    if any(marker in lowered for marker in _LOCAL_TEMP_MARKERS):
+        return ""
+    if any(tok in lowered for tok in (*_DRIVE_FORBIDDEN_TOKENS, *_DRIVE_PATH_EXTRA_FORBIDDEN_TOKENS)):
+        return ""
+    return candidate[:160]
+
+
+def extract_safe_drive_archive_info(
+    drive_upload: object,
+    *,
+    requested_folder_id: str | None = None,
+) -> dict[str, str] | None:
+    """Extract credential-free DingTalk Drive location/node metadata from an upload receipt."""
+    if not isinstance(drive_upload, dict):
+        return None
+
+    layers: list[dict[str, Any]] = []
+    seen: set[int] = set()
+    queue: list[tuple[dict[str, Any], int]] = [(drive_upload, 0)]
+    while queue:
+        current, depth = queue.pop(0)
+        obj_id = id(current)
+        if obj_id in seen:
+            continue
+        seen.add(obj_id)
+        layers.append(current)
+        if depth >= 6:
+            continue
+        for sub_key in ("receipt", "result", "data", "entry", "dentry", "node", "file", "upload", "folder"):
+            sub_val = current.get(sub_key)
+            if isinstance(sub_val, dict) and id(sub_val) not in seen:
+                queue.append((sub_val, depth + 1))
+
+    def _pick(keys: tuple[str, ...], sanitizer: Callable[[object], str]) -> str:
+        for key in keys:
+            for layer in layers:
+                if key in layer:
+                    cleaned = sanitizer(layer.get(key))
+                    if cleaned:
+                        return cleaned
+        return ""
+
+    node_id = _pick(("nodeId", "dentryId", "fileId", "dentryUuid", "id"), _sanitize_drive_id)
+    folder_id = _pick(("folderId", "parentId", "parentDentryId", "dirId"), _sanitize_drive_id)
+    if not folder_id and requested_folder_id is not None:
+        folder_id = _sanitize_drive_id(requested_folder_id)
+    space_id = _pick(("spaceId", "driveSpaceId"), _sanitize_drive_id)
+    folder_path = _pick(
+        ("folderPath", "directoryPath", "parentPath", "dirPath", "spacePath", "folderName", "parentName"),
+        _sanitize_drive_folder_path,
+    )
+
+    base_label = folder_path or ("指定钉盘目录" if folder_id else "钉盘默认归档目录")
+    id_parts: list[str] = []
+    if folder_id:
+        id_parts.append(f"目录ID: {folder_id}")
+    if node_id:
+        id_parts.append(f"节点ID: {node_id}")
+    if space_id:
+        id_parts.append(f"空间ID: {space_id}")
+    display_text = f"{base_label}（{' | '.join(id_parts)}）" if id_parts else base_label
+
+    return {
+        "folderPath": folder_path,
+        "folderId": folder_id,
+        "nodeId": node_id,
+        "spaceId": space_id,
+        "displayText": display_text,
+    }
+
+
+def _open_loopback_request(req: urllib.request.Request, *, timeout: int = 45):
+    urlopen_fn = urllib.request.urlopen
+    if getattr(urlopen_fn, "__module__", "") != "urllib.request":
+        return urlopen_fn(req, timeout=timeout)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    return opener.open(req, timeout=timeout)
+
+
 def _upload_via_dws_bridge(
     file_path: Path,
     *,
@@ -1505,7 +1664,7 @@ def _upload_via_dws_bridge(
                 "X-Teruisi-Signature": sig,
             },
         )
-        with urllib.request.urlopen(req, timeout=45) as resp:
+        with _open_loopback_request(req, timeout=45) as resp:
             return json.loads(resp.read(8 * 1024 * 1024).decode("utf-8") or "{}")
 
     upload_payload: dict[str, object] = {
@@ -1625,6 +1784,7 @@ def archive_monday_weekly_report(
             "outputPath": saved_path,
             "meta": meta,
             "driveUpload": None,
+            "driveArchive": None,
         }
 
     upload_fn = uploader or _default_drive_uploader
@@ -1645,4 +1805,5 @@ def archive_monday_weekly_report(
         "outputPath": saved_path,
         "meta": meta,
         "driveUpload": drive_receipt,
+        "driveArchive": extract_safe_drive_archive_info(drive_receipt, requested_folder_id=folder_id),
     }

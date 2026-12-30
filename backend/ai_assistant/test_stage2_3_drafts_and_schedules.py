@@ -1193,8 +1193,166 @@ class Stage23DeterministicSchedulesTests(TestCase):
         }), patch("ai_assistant.system_actions.urllib.request.urlopen", side_effect=_route_map(self.rf, routes)) as mock_open:
             schedules.step(reader, sender)
         self.assertEqual(mock_open.call_args.args[0].full_url, "http://127.0.0.1:8022/api/netshop/weekly-report/archive")
+        self.assertEqual(json.loads(mock_open.call_args.args[0].data.decode("utf-8")), {})
         self.assertEqual(m.AiDingTalkScheduleRun.objects.get(pk=q1["id"]).status, "sent")
         self.assertIn("网店周会 Excel 归档", sender.call_args.args[1])
+        self.assertIn("钉盘归档：钉盘默认归档目录", sender.call_args.args[1])
+
+        # Verify folderId prompt extraction, clean driveArchive path/node display, and strict stripping of signed URLs
+        item_dir = schedules.save(
+            {
+                "name": "网店周会指定目录归档",
+                "prompt": "每周一归档网店周报 folderId=fld_weekly_01",
+                "executionMode": "netshop_weekly_report",
+                "cadence": "daily",
+                "hour": 9,
+                "minute": 32,
+                "day": 1,
+                "targetType": "group",
+                "targetId": "group",
+                "senderId": "boss",
+                "enabled": True,
+            },
+            self.l1_admin,
+        )["item"]
+        q_dir = schedules.run_now({"id": item_dir["id"], "expectedVersion": item_dir["version"]}, self.l1_admin)
+        sender.reset_mock()
+        with patch("netshop.weekly_report.archive_monday_weekly_report", return_value={
+            "status": "archived",
+            "filename": "汇总-网店周会数据报表20261221.xlsx",
+            "sizeBytes": 23456,
+            "sha256": "e" * 64,
+            "meta": {"scopeLabel": "汇总(4家店)", "endDate": "2026-12-21", "weeks": 12},
+            "driveArchive": {
+                "folderPath": "我的钉盘/网店周报",
+                "folderId": "fld_weekly_01",
+                "nodeId": "node_456",
+                "spaceId": "",
+                "displayText": "我的钉盘/网店周报（目录ID: fld_weekly_01 | 节点ID: node_456）",
+            },
+        }), patch("ai_assistant.system_actions.urllib.request.urlopen", side_effect=_route_map(self.rf, routes)) as mock_open:
+            schedules.step(reader, sender)
+        self.assertEqual(json.loads(mock_open.call_args.args[0].data.decode("utf-8")), {"folderId": "fld_weekly_01"})
+        sent_dir_text = sender.call_args.args[1]
+        self.assertIn("钉盘归档：我的钉盘/网店周报（目录ID: fld_weekly_01 | 节点ID: node_456）", sent_dir_text)
+        dir_facts = json.loads(m.AiDingTalkScheduleRun.objects.get(pk=q_dir["id"]).facts_json)
+        self.assertEqual(dir_facts["driveArchive"]["folderPath"], "我的钉盘/网店周报")
+        self.assertEqual(dir_facts["driveArchive"]["nodeId"], "node_456")
+
+        # Dirty receipt (signed URL + token + local host temp path) must be stripped from BOTH message and facts_json
+        _, q_dirty = self._create_and_queue("netshop_weekly_report", hour=9, minute=35)
+        sender.reset_mock()
+        with patch("netshop.weekly_report.archive_monday_weekly_report", return_value={
+            "status": "archived",
+            "filename": "汇总-网店周会数据报表20261221.xlsx",
+            "sizeBytes": 34567,
+            "sha256": "f" * 64,
+            "meta": {"scopeLabel": "汇总(4家店)", "endDate": "2026-12-21", "weeks": 12},
+            "driveUpload": {
+                "downloadUrl": "https://alidocs.example.invalid/file.xlsx?Signature=secret&token=abc&OSSAccessKeyId=LTAI",
+                "receipt": {
+                    "folderPath": "https://alidocs.example.invalid/dir?Signature=secret&token=abc",
+                    "parentPath": "/tmp/teruisi-netshop-weekly-999/file.xlsx",
+                    "dentry": {"nodeId": "node_clean_77"},
+                },
+            },
+        }), patch("ai_assistant.system_actions.urllib.request.urlopen", side_effect=_route_map(self.rf, routes)):
+            schedules.step(reader, sender)
+        sent_dirty_text = sender.call_args.args[1]
+        dirty_facts_raw = m.AiDingTalkScheduleRun.objects.get(pk=q_dirty["id"]).facts_json
+        self.assertIn("钉盘归档：钉盘默认归档目录（节点ID: node_clean_77）", sent_dirty_text)
+        for leaked in ("http://", "https://", "Signature", "token", "OSSAccessKeyId", "/tmp/", "teruisi-netshop-weekly-"):
+            self.assertNotIn(leaked, sent_dirty_text)
+            self.assertNotIn(leaked, dirty_facts_raw)
+
+        # Even if upstream driveArchive itself were tampered with signed URL, double sanitization strips it
+        _, q_dirty_arch = self._create_and_queue("netshop_weekly_report", hour=9, minute=36)
+        sender.reset_mock()
+        with patch("netshop.weekly_report.archive_monday_weekly_report", return_value={
+            "status": "archived",
+            "filename": "汇总-网店周会数据报表20261221.xlsx",
+            "sizeBytes": 34567,
+            "sha256": "1" * 64,
+            "meta": {"scopeLabel": "汇总(4家店)", "endDate": "2026-12-21", "weeks": 12},
+            "driveArchive": {
+                "folderPath": "https://evil.example.invalid/x?Signature=secret&token=abc",
+                "folderId": "fld_ok_2",
+                "nodeId": "node_ok_2",
+                "displayText": "https://evil.example.invalid/x?Signature=secret&token=abc",
+            },
+        }), patch("ai_assistant.system_actions.urllib.request.urlopen", side_effect=_route_map(self.rf, routes)):
+            schedules.step(reader, sender)
+        sent_double_text = sender.call_args.args[1]
+        double_facts_raw = m.AiDingTalkScheduleRun.objects.get(pk=q_dirty_arch["id"]).facts_json
+        self.assertIn("钉盘归档：指定钉盘目录（目录ID: fld_ok_2 | 节点ID: node_ok_2）", sent_double_text)
+        for leaked in ("http://", "https://", "Signature", "token"):
+            self.assertNotIn(leaked, sent_double_text)
+            self.assertNotIn(leaked, double_facts_raw)
+
+        # Prompt folderId extraction trims trailing Chinese/ASCII punctuation while still blocking tainted URLs/params
+        self.assertEqual(
+            schedules._extract_netshop_weekly_report_payload("生成网店周报（folderId=fld_weekly_01）。"),
+            {"folderId": "fld_weekly_01"},
+        )
+        self.assertEqual(
+            schedules._extract_netshop_weekly_report_payload("生成网店周报 folderId：fld_weekly_02"),
+            {"folderId": "fld_weekly_02"},
+        )
+        self.assertEqual(
+            schedules._extract_netshop_weekly_report_payload("folderId=https://evil.invalid?token=1"),
+            {},
+        )
+        self.assertEqual(
+            schedules._extract_netshop_weekly_report_payload("folderId=abc?Signature=x"),
+            {},
+        )
+
+        # Real dws bridge nested receipts (receipt.data.data.file & receipt.result.upload.data.file) + int spaceId + P2-1 path guards
+        extracted_dws = schedules._extract_safe_weekly_drive_archive(
+            {
+                "receipt": {
+                    "data": {
+                        "data": {
+                            "file": {
+                                "nodeId": "ZGVudHJ5MTIz==",
+                                "parentId": "fld_nested_2",
+                                "spaceId": 987654,
+                            }
+                        }
+                    }
+                }
+            }
+        )
+        self.assertEqual(
+            extracted_dws["displayText"],
+            "指定钉盘目录（目录ID: fld_nested_2 | 节点ID: ZGVudHJ5MTIz== | 空间ID: 987654）",
+        )
+        extracted_v1 = schedules._extract_safe_weekly_drive_archive(
+            {
+                "receipt": {
+                    "result": {
+                        "folderName": "网店周会归档",
+                        "folderId": "fld_v1_8",
+                        "upload": {
+                            "data": {
+                                "file": {
+                                    "fileId": "file_b64_ok==",
+                                    "spaceId": 987654,
+                                }
+                            }
+                        },
+                    }
+                }
+            }
+        )
+        self.assertEqual(
+            extracted_v1["displayText"],
+            "网店周会归档（目录ID: fld_v1_8 | 节点ID: file_b64_ok== | 空间ID: 987654）",
+        )
+        for bad_path in ("file:///tmp/a.xlsx", "oss://bucket/a.xlsx", "~/weekly", "teruisi-dws-upload-123/a.xlsx"):
+            sanitized = schedules._extract_safe_weekly_drive_archive({"receipt": {"folderPath": bad_path}})
+            self.assertEqual(sanitized["folderPath"], "", bad_path)
+            self.assertEqual(sanitized["displayText"], "钉盘默认归档目录")
 
         _, q2 = self._create_and_queue("cs_weekly_insights", hour=9, minute=40)
         sender.reset_mock()

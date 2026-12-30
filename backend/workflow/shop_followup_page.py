@@ -198,7 +198,10 @@ def _history(issue, first: str) -> list[str]:
         elif action == "ignored":
             note = f"忽略：{note}"
         elif action == "closed":
-            note = f"结案：{note}"
+            if str(note).strip() == "已有备货计划":
+                note = "结案：已安排备货，已有备货计划（实际到货以库存恢复为准）"
+            else:
+                note = f"结案：{note}"
         lines.append(f"{_local(entry['at']):%m-%d %H:%M} {note}")
     return lines
 
@@ -225,10 +228,17 @@ def issue_view(issue, notice_status: str | None, today: date) -> dict:
     mark_note = ""
     if issue.feedback and issue.feedback_at:
         mark_note = f"{issue.feedback_by} {_local(issue.feedback_at):%m-%d %H:%M} 标的"
+    planned_closed = (
+        not active
+        and issue.status == "recovered"
+        and str(issue.close_reason or "").strip() == "已有备货计划"
+    )
+    closed_latest = "已安排备货" if planned_closed else CLOSED_LABELS.get(issue.status, "已结案")
+    closed_latest_date = "已有备货计划（实际到货以库存恢复为准）" if planned_closed else issue.close_reason
     return {
         "title": title, "sub": sub, "age": max(1, (end - issue.first_found_date).days + 1),
-        "latest": latest if active else CLOSED_LABELS.get(issue.status, "已结案"),
-        "latestDate": latest_date if active else issue.close_reason,
+        "latest": latest if active else closed_latest,
+        "latestDate": latest_date if active else closed_latest_date,
         "latestValue": latest, "latestValueDate": latest_date, "first": first, "firstDate": first_date,
         "next": text.day(issue.next_check_date) if active and issue.next_check_date else "—",
         "notice": notice, "noticeLabel": label, "noticeTone": tone,

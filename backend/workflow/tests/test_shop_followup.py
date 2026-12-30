@@ -505,8 +505,62 @@ class FlowTests(TestCase):
         self.assertEqual(list(ShopFollowupIssue.objects.values_list("object_key", flat=True)), ["A"])
         self.run_check(start + timedelta(days=1), available=40)
         self.assertEqual(ShopFollowupIssue.objects.get().status, "open")
+        _run, closed = self.run_check(start + timedelta(days=2), available=40)
+        issue = ShopFollowupIssue.objects.get()
+        self.assertEqual((issue.status, issue.close_reason), ("recovered", "库存恢复"))
+        self.assertIn("缺货问题 A 切片机 A已恢复，结案。库存恢复，从发现到结案 3 天。", closed["text"])
+        closed_page = service.overview(STORE, "closed", 1, 20)["issues"][0]
+        self.assertEqual((closed_page["latest"], closed_page["latestDate"]), ("已恢复", "库存恢复"))
+        self.assertTrue(
+            any(line.endswith("结案：库存恢复") for line in closed_page["history"]),
+            closed_page["history"],
+        )
+
+    def test_stock_closed_by_replenishment_plan_shows_planned_wording_not_recovered(self):
+        start = date(2026, 8, 20)
+        _run, first = self.run_check(start, available=0)
+        self.assertIn("无库存可用", first["text"])
+        planned_item = {
+            "availableQuantity": 5,
+            "autoRisk": "urgent",
+            "replenishmentPlanStatus": "confirmed",
+            "replenishmentQuantity": 120,
+        }
+        self.stock_check(start + timedelta(days=1), **planned_item)
+        self.assertEqual(ShopFollowupIssue.objects.get().status, "open")
+        closed = self.stock_check(start + timedelta(days=2), **planned_item)
+        issue = ShopFollowupIssue.objects.get()
+        self.assertEqual((issue.status, issue.close_reason), ("recovered", "已有备货计划"))
+        self.assertIn(
+            "缺货问题 A 切片机 A已安排备货，结案。已有备货计划（实际到货以库存恢复为准），从发现到结案 3 天。",
+            closed["text"],
+        )
+        self.assertNotIn("已恢复，结案", closed["text"])
+        closed_page = service.overview(STORE, "closed", 1, 20)["issues"][0]
+        self.assertEqual(
+            (closed_page["latest"], closed_page["latestDate"]),
+            ("已安排备货", "已有备货计划（实际到货以库存恢复为准）"),
+        )
+        self.assertTrue(
+            any(
+                line.endswith("结案：已安排备货，已有备货计划（实际到货以库存恢复为准）")
+                for line in closed_page["history"]
+            ),
+            closed_page["history"],
+        )
+
+    def test_ignored_issue_with_planned_reason_stays_ignored_not_planned(self):
+        start = date(2026, 8, 20)
+        self.run_check(start, available=0)
+        issue = ShopFollowupIssue.objects.get()
+        service.ignore(issue.id, issue.version, "已有备货计划", "ops@example.test")
+        self.run_check(start + timedelta(days=1), available=40)
         self.run_check(start + timedelta(days=2), available=40)
-        self.assertEqual(ShopFollowupIssue.objects.get().status, "recovered")
+        issue.refresh_from_db()
+        self.assertEqual((issue.status, issue.close_reason), ("ignored", "已有备货计划"))
+        closed_page = service.overview(STORE, "closed", 1, 20)["issues"][0]
+        self.assertEqual((closed_page["latest"], closed_page["latestDate"]), ("已忽略", "已有备货计划"))
+        self.assertNotIn("已安排备货", text.closed_block(issue, 3)[0])
 
     def stock_check(self, day, hour=13, **item):
         source = make_facts(day)
