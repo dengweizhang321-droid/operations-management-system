@@ -24,6 +24,7 @@ export type ErpReferenceImportExecution = {
   errors?: Array<Record<string, unknown>>;
   errorCount?: number;
   verification?: Record<string, unknown>;
+  costHistoryRecordedCount?: number;
 };
 
 const CONTRACT_VERSION = "erp-reference-normalized-v1";

@@ -32,6 +32,7 @@ export type ProductMasterRow = {
   category: string;
   supplier: string;
   productStatus: string;
+  unitCostCents?: number;
 };
 
 export type InventoryAgeImportRow = {
@@ -79,6 +80,24 @@ const PRODUCT_ALIASES = {
   category: ["分类", "货品分类", "商品分类", "末级分类", "类目"],
   supplier: ["供应商", "供应商名称", "默认供应商", "首选供应商", "货品默认供应商"],
   productStatus: ["状态", "货品状态", "商品状态", "启用状态"],
+  unitCost: [
+    "固定成本价",
+    "固定成本价(元)",
+    "成本价",
+    "成本价(元)",
+    "单位成本",
+    "单位成本(元)",
+    "含税成本价",
+    "含税成本价(元)",
+    "参考成本",
+    "参考成本(元)",
+    "采购价",
+    "采购价(元)",
+    "固定成本",
+    "固定成本(元)",
+    "标准成本",
+    "标准成本(元)",
+  ],
 } as const satisfies AliasMap;
 
 const AGE_ALIASES = {
@@ -224,9 +243,37 @@ function optionalInteger(value: string) {
   return parsed === null ? null : Math.trunc(parsed);
 }
 
+const MAX_UNIT_COST_CENTS = 10 ** 12;
+const STRICT_DECIMAL_RE = /^[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$/;
+
 function moneyCents(value: string) {
   const parsed = parseNumber(value);
   return parsed === null ? 0 : Math.round(parsed * 100);
+}
+
+function optionalPositiveMoneyCents(value: string): number | undefined {
+  const trimmed = value.trim();
+  if (!trimmed || /[()（）]/.test(trimmed)) return undefined;
+  const stripped = trimmed
+    .replace(/^[￥¥]\s*/, "")
+    .replace(/\s*元$/, "")
+    .replace(/[,，\s]/g, "");
+  if (!stripped || !STRICT_DECIMAL_RE.test(stripped)) return undefined;
+  const parsed = Number(stripped);
+  if (!Number.isFinite(parsed) || parsed <= 0) return undefined;
+  const cents = Math.round(parsed * 100);
+  if (!Number.isSafeInteger(cents) || cents <= 0 || cents > MAX_UNIT_COST_CENTS) return undefined;
+  return cents;
+}
+
+function findPreferredColumnIndex(row: XlsxRow, aliases: readonly string[]): number | undefined {
+  const normalizedCells = row.cells.map((cell) => normalizeHeader(cell));
+  for (const alias of aliases) {
+    const target = normalizeHeader(alias);
+    const idx = normalizedCells.indexOf(target);
+    if (idx !== -1) return idx;
+  }
+  return undefined;
 }
 
 function requiredText(value: string, field: string, label: string, row: XlsxRow, errors: ErpReferenceIssue[]) {
@@ -247,6 +294,8 @@ function pushDuplicateWarnings(
 
 function parseProducts(rows: XlsxRow[]) {
   const { rowIndex, fields } = findHeader(rows, PRODUCT_ALIASES, ["productCode"]);
+  const preferredUnitCostIndex = findPreferredColumnIndex(rows[rowIndex], PRODUCT_ALIASES.unitCost);
+  if (preferredUnitCostIndex !== undefined) fields.set("unitCost", preferredUnitCostIndex);
   const errors: ErpReferenceIssue[] = [];
   const warnings: ErpReferenceIssue[] = [];
   const parsed: ProductMasterRow[] = [];
@@ -257,6 +306,7 @@ function parseProducts(rows: XlsxRow[]) {
       if (errors.length >= MAX_ISSUES) break;
       continue;
     }
+    const unitCostCents = optionalPositiveMoneyCents(read(row, fields, "unitCost"));
     parsed.push({
       sourceRowNumber: row.rowNumber,
       productCode,
@@ -267,11 +317,18 @@ function parseProducts(rows: XlsxRow[]) {
       category: read(row, fields, "category"),
       supplier: read(row, fields, "supplier"),
       productStatus: read(row, fields, "productStatus"),
+      ...(unitCostCents !== undefined ? { unitCostCents } : {}),
     });
   }
   pushDuplicateWarnings(parsed.map((row) => row.productCode), "货品编号", warnings);
   const deduplicated = [...new Map(parsed.map((row) => [row.productCode, row])).values()];
-  return { rows: deduplicated, errors, warnings, totals: { sourceRowCount: parsed.length, productCount: deduplicated.length } };
+  const costRowCount = deduplicated.filter((row) => row.unitCostCents !== undefined).length;
+  return {
+    rows: deduplicated,
+    errors,
+    warnings,
+    totals: { sourceRowCount: parsed.length, productCount: deduplicated.length, costRowCount },
+  };
 }
 
 function parseInventoryAge(rows: XlsxRow[]) {

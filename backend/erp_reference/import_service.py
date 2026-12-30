@@ -14,7 +14,7 @@ from django.utils import timezone
 
 from sales.models import SalesDataRevision, SalesOrderLine
 
-from .cost_history import get_effective_cost, upsert_cost_version
+from .cost_history import get_effective_cost, get_effective_costs_bulk, upsert_cost_version
 from .errors import ErpReferenceApiError
 from .locking import lock_erp_reference_for_replace
 from .models import (
@@ -204,13 +204,30 @@ def _sync_imported_product_costs(
     batch_id: str,
     actor_email: str,
 ) -> int:
+    if not entries:
+        return 0
+    codes_by_day: dict[date, list[str]] = {}
+    for code, eff_day, _cost_cents, _currency in entries:
+        codes_by_day.setdefault(eff_day, []).append(code)
+    existing_by_day: dict[date, dict[str, object]] = {}
+    for eff_day, day_codes in codes_by_day.items():
+        day_map: dict[str, object] = {}
+        for offset in range(0, len(day_codes), 1_000):
+            day_map.update(get_effective_costs_bulk(day_codes[offset : offset + 1_000], eff_day))
+        existing_by_day[eff_day] = day_map
+
+    mutated_codes: set[str] = set()
     recorded = 0
     for code, eff_day, cost_cents, currency in entries:
-        active = get_effective_cost(code, eff_day)
+        active = (
+            get_effective_cost(code, eff_day)
+            if code in mutated_codes
+            else existing_by_day[eff_day].get(code)
+        )
         if (
             active is not None
-            and int(active.unit_cost_cents) == cost_cents
-            and active.cost_currency == currency
+            and int(active.unit_cost_cents) == cost_cents  # type: ignore[attr-defined]
+            and active.cost_currency == currency  # type: ignore[attr-defined]
         ):
             continue
         upsert_cost_version(
@@ -222,6 +239,7 @@ def _sync_imported_product_costs(
             source_ref=batch_id,
             created_by=actor_email,
         )
+        mutated_codes.add(code)
         recorded += 1
     return recorded
 
@@ -500,9 +518,14 @@ def import_payload(payload: dict[str, object], actor_email: str) -> dict[str, ob
                     import_hash=current_batch.file_hash, warnings=warnings,
                     **trace,
                 )
+                duplicate_message = (
+                    f"货品主数据与当前数据一致，已同步更新 {cost_recorded} 条货品成本历史"
+                    if cost_recorded > 0
+                    else "全部标准化 ERP 业务资料与当前数据一致，无需重复导入"
+                )
                 return {
                     "ok": True, "status": "duplicate",
-                    "message": "全部标准化 ERP 业务资料与当前数据一致，无需重复导入",
+                    "message": duplicate_message,
                     "batch": _batch_payload(current_batch), "warnings": warnings,
                     "costHistoryRecordedCount": cost_recorded,
                 }

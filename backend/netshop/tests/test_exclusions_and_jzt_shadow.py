@@ -19,7 +19,7 @@ from django.utils import timezone
 
 from access_control.models import AppUser
 from customer_service.models import CustomerServiceConversation
-from erp_reference.models import ErpProductCostHistory
+from erp_reference.models import ErpComboItem, ErpProductCostHistory
 from netshop import exclusions, jzt_autopilot, jzt_economics, jzt_maturity, jzt_negatives
 from netshop.errors import NetshopApiError
 from netshop.import_service import import_netshop_payload
@@ -705,6 +705,229 @@ class JztShadowMaturityEconomicsNegativesTests(TestCase):
             econ = jzt_economics.sku_economics(self.shop, ["SKU-F"], as_of=date(2026, 9, 25))["SKU-F"]
         self.assertEqual((econ.economics_source, econ.missing, econ.be_roi_marginal),
                          ("unknown", ["cost_lookup_failed"], None))
+
+    def test_sku_economics_combo_bom_dev_fallback_and_split_http(self) -> None:
+        as_of = date(2026, 9, 25)
+        for idx, (sku_id, pcode, price_cents) in enumerate(
+            [
+                ("SKU-COMBO-OK", "COMBO-OK", 30_000),
+                ("SKU-COMBO-MISS", "COMBO-MISS", 30_000),
+            ],
+            1,
+        ):
+            NetshopRow.objects.create(
+                source_row_key=f"master-combo-{idx}",
+                source_row_hash=f"{idx:064x}",
+                first_import_batch_id="b-master-combo",
+                last_import_batch_id="b-master-combo",
+                source_row_number=idx,
+                source="jd_product_master",
+                dataset="product_master",
+                platform="京东",
+                shop_name=self.shop,
+                snapshot_date="2026-09-20",
+                sku_id=sku_id,
+                product_code=pcode,
+                price_cents=price_cents,
+                raw_json={"SKU商家编码": pcode},
+                created_at="2026-09-20",
+                updated_at="2026-09-20",
+            )
+        _bump_netshop_revision("master-combo")
+
+        ErpProductCostHistory.objects.create(
+            product_code="COMBO-C1",
+            effective_from=date(2026, 9, 1),
+            unit_cost_cents=6_000,
+            source_kind="erp_import",
+        )
+        ErpProductCostHistory.objects.create(
+            product_code="COMBO-C2",
+            effective_from=date(2026, 9, 10),
+            unit_cost_cents=3_000,
+            source_kind="erp_import",
+        )
+        # Complete combo: 6000 * 1 + 3000 * 2 = 12000
+        ErpComboItem.objects.create(
+            parent_code="COMBO-OK",
+            child_code="COMBO-C1",
+            child_quantity_milli=1_000,
+            source_row_number=1,
+            last_import_batch_id="cb-1",
+        )
+        ErpComboItem.objects.create(
+            parent_code="COMBO-OK",
+            child_code="COMBO-C2",
+            child_quantity_milli=2_000,
+            source_row_number=2,
+            last_import_batch_id="cb-1",
+        )
+        # Incomplete combo: missing COMBO-C3 cost -> must fail closed
+        ErpComboItem.objects.create(
+            parent_code="COMBO-MISS",
+            child_code="COMBO-C1",
+            child_quantity_milli=1_000,
+            source_row_number=3,
+            last_import_batch_id="cb-1",
+        )
+        ErpComboItem.objects.create(
+            parent_code="COMBO-MISS",
+            child_code="COMBO-C3",
+            child_quantity_milli=1_000,
+            source_row_number=4,
+            last_import_batch_id="cb-1",
+        )
+
+        # 1) Single-DB development fallback resolves combo BOM identically
+        dev_map = jzt_economics.sku_economics(
+            self.shop,
+            ["SKU-COMBO-OK", "SKU-COMBO-MISS"],
+            as_of=as_of,
+            variable_fee_rate=Decimal("0.10"),
+            fixed_fee_rate=Decimal("0.05"),
+        )
+        ok_dev = dev_map["SKU-COMBO-OK"]
+        self.assertEqual(ok_dev.cost_cents, 12_000)
+        self.assertEqual(ok_dev.economics_source, "erp_cost_history")
+        # pi_var = 30000*0.9 - 12000 = 15000 -> be_var = 30000/15000 = 2.0000
+        self.assertEqual(ok_dev.be_roi_marginal, Decimal("2.0000"))
+        self.assertIsNotNone(ok_dev.be_roi_full)
+
+        miss_dev = dev_map["SKU-COMBO-MISS"]
+        self.assertIsNone(miss_dev.cost_cents)
+        self.assertIsNone(miss_dev.be_roi_marginal)
+        self.assertIsNone(miss_dev.be_roi_full)
+        self.assertEqual(miss_dev.missing, ["no_cost"])
+
+        # 2) Split-role netshop_reader HTTP :8091 mode (zero cross-domain SQL to erp tables)
+        class FakeLookupResp:
+            def __init__(self, body_obj: dict):
+                self._raw = json.dumps(body_obj, ensure_ascii=False).encode("utf-8")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, _n=None):
+                return self._raw
+
+        def fake_urlopen(req, timeout=6):
+            self.assertIn(":8091/api/erp-reference/cost-history/lookup", req.full_url)
+            return FakeLookupResp(
+                {
+                    "ok": True,
+                    "targetDate": as_of.isoformat(),
+                    "costs": {
+                        "COMBO-OK": {
+                            "productCode": "COMBO-OK",
+                            "unitCostCents": 12_000,
+                            "costCurrency": "CNY",
+                            "effectiveFrom": "2026-09-10",
+                            "effectiveTo": None,
+                            "sourceKind": "combo_bom",
+                            "sourceRef": "combo_bom:COMBO-OK",
+                            "resolvedVia": "combo_bom",
+                            "bomComponents": [
+                                {"childCode": "COMBO-C1", "childQuantityMilli": 1000, "unitCostCents": 6000},
+                                {"childCode": "COMBO-C2", "childQuantityMilli": 2000, "unitCostCents": 3000},
+                            ],
+                        },
+                        "COMBO-MISS": None,
+                    },
+                    "matchedCount": 1,
+                }
+            )
+
+        forbidden_sql_hits: list[str] = []
+
+        def guard_erp_sql(execute, sql, params, many, context):
+            lowered = sql.lower()
+            if "erp_product_cost_history" in lowered or "erp_combo_items" in lowered:
+                forbidden_sql_hits.append(sql)
+            return execute(sql, params, many, context)
+
+        with (
+            override_settings(DJANGO_PROCESS_ROLE="netshop_reader"),
+            patch.dict("os.environ", {"TERUISI_DJANGO_INTERNAL_SECRET": TEST_SECRET}),
+            patch("urllib.request.urlopen", side_effect=fake_urlopen),
+            connection.execute_wrapper(guard_erp_sql),
+        ):
+            http_map = jzt_economics.sku_economics(
+                self.shop,
+                ["SKU-COMBO-OK", "SKU-COMBO-MISS"],
+                as_of=as_of,
+                variable_fee_rate=Decimal("0.10"),
+                fixed_fee_rate=Decimal("0.05"),
+            )
+
+        self.assertEqual(forbidden_sql_hits, [])
+        self.assertEqual(http_map["SKU-COMBO-OK"].cost_cents, 12_000)
+        self.assertEqual(http_map["SKU-COMBO-OK"].be_roi_marginal, Decimal("2.0000"))
+        self.assertEqual(http_map["SKU-COMBO-OK"].economics_source, "erp_cost_history")
+        self.assertIsNone(http_map["SKU-COMBO-MISS"].cost_cents)
+        self.assertIsNone(http_map["SKU-COMBO-MISS"].be_roi_marginal)
+        self.assertEqual(http_map["SKU-COMBO-MISS"].missing, ["no_cost"])
+
+        # 3) Any non-development role (not only netshop_reader/writer) must stay HTTP-only and never query ERP ORM
+        with (
+            override_settings(DJANGO_PROCESS_ROLE="bi_reader"),
+            patch.dict("os.environ", {"TERUISI_DJANGO_INTERNAL_SECRET": TEST_SECRET}),
+            patch("urllib.request.urlopen", side_effect=fake_urlopen),
+            connection.execute_wrapper(guard_erp_sql),
+        ):
+            bi_costs, bi_failed = jzt_economics._lookup_erp_unit_cost_cents(["COMBO-OK"], as_of)
+        self.assertEqual(forbidden_sql_hits, [])
+        self.assertEqual(bi_costs, {"COMBO-OK": 12_000})
+        self.assertEqual(bi_failed, set())
+
+        # 4) Malformed lookup dict missing unitCostCents fails closed (returns None -> batch marked failed)
+        self.assertIsNone(jzt_economics._costs_from_lookup({"costs": {"COMBO-OK": {}}}))
+        self.assertIsNone(jzt_economics._costs_from_lookup({"costs": {"COMBO-OK": {"unitCostCents": None}}}))
+        self.assertIsNone(jzt_economics._costs_from_lookup({"costs": {"COMBO-OK": {"unitCostCents": True}}}))
+        self.assertIsNone(jzt_economics._costs_from_lookup({"costs": {"COMBO-OK": {"unitCostCents": -100}}}))
+
+        def malformed_lookup(req, timeout=6):
+            return FakeLookupResp({"costs": {"COMBO-OK": {}}})
+
+        with (
+            patch.dict("os.environ", {"TERUISI_DJANGO_INTERNAL_SECRET": TEST_SECRET}),
+            patch("urllib.request.urlopen", side_effect=malformed_lookup),
+            self.assertLogs("netshop.jzt_economics", "WARNING"),
+        ):
+            bad_costs, bad_reached, bad_failed = jzt_economics._lookup_erp_unit_cost_cents_http(["COMBO-OK"], as_of)
+        self.assertTrue(bad_reached)
+        self.assertEqual(bad_costs, {})
+        self.assertEqual(bad_failed, {"COMBO-OK"})
+
+        # 5) Dataset-records fallback validates unit_cost_cents and marks malformed chunks as failed
+        def malformed_dataset(req, timeout=6):
+            return FakeLookupResp(
+                {
+                    "rows": [
+                        {
+                            "product_code": "COMBO-OK",
+                            "effective_from": "2026-09-01",
+                            "effective_to": None,
+                            "unit_cost_cents": "not-an-int",
+                        }
+                    ],
+                    "hasMore": False,
+                }
+            )
+
+        with (
+            patch.dict("os.environ", {"TERUISI_DJANGO_INTERNAL_SECRET": TEST_SECRET}),
+            patch("urllib.request.urlopen", side_effect=malformed_dataset),
+            self.assertLogs("netshop.jzt_economics", "WARNING"),
+        ):
+            ds_costs, ds_reached, ds_failed = jzt_economics._lookup_erp_cost_dataset_records(
+                "http://127.0.0.1:8091", ["COMBO-OK"], as_of
+            )
+        self.assertTrue(ds_reached)
+        self.assertEqual(ds_costs, {})
+        self.assertEqual(ds_failed, {"COMBO-OK"})
 
     def test_natural_and_cs_keyword_protection(self) -> None:
         as_of = date(2026, 9, 25)

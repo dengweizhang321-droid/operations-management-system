@@ -20,9 +20,8 @@ from django.views.decorators.http import require_GET, require_POST, require_http
 from sales.auth import Principal, PrincipalEnvelopeError, verify_principal
 
 from .cost_history import (
-    get_effective_cost,
-    get_effective_costs_bulk,
     list_cost_history,
+    resolve_effective_costs_with_combo_bom,
     serialize_cost_version,
     upsert_cost_version,
 )
@@ -307,9 +306,9 @@ def cost_history_lookup(request: HttpRequest) -> JsonResponse:
                 raise ErpReferenceApiError("productCode/productCodes 必须提供 1 到 1000 个货品编码")
 
             def _load_get() -> dict[str, object]:
-                resolved = get_effective_costs_bulk(codes, target_date_str)
+                resolved = resolve_effective_costs_with_combo_bom(codes, target_date_str)
                 costs = {
-                    code: serialize_cost_version(resolved[code]) if code in resolved else None
+                    code: resolved.get(code)
                     for code in codes
                 }
                 out: dict[str, object] = {
@@ -355,18 +354,18 @@ def cost_history_lookup(request: HttpRequest) -> JsonResponse:
                 for pcode, tdate in parsed_queries:
                     by_date.setdefault(tdate, []).append(pcode)
                 resolved_by_date = {
-                    tdate: get_effective_costs_bulk(pcodes, tdate)
+                    tdate: resolve_effective_costs_with_combo_bom(pcodes, tdate)
                     for tdate, pcodes in by_date.items()
                 }
                 results = []
                 for pcode, tdate in parsed_queries:
-                    row = resolved_by_date[tdate].get(pcode)
+                    item = resolved_by_date[tdate].get(pcode)
                     results.append(
                         {
                             "productCode": pcode,
                             "targetDate": tdate,
-                            "effectiveCost": serialize_cost_version(row) if row is not None else None,
-                            "unitCostCents": int(row.unit_cost_cents) if row is not None else None,
+                            "effectiveCost": item,
+                            "unitCostCents": int(item["unitCostCents"]) if item is not None else None,
                         }
                     )
                 return {
@@ -398,9 +397,9 @@ def cost_history_lookup(request: HttpRequest) -> JsonResponse:
             raise ErpReferenceApiError("单次查询须提供 1 到 1000 个货品编码")
 
         def _load_post_bulk() -> dict[str, object]:
-            resolved = get_effective_costs_bulk(codes_list, target_date_str)
+            resolved = resolve_effective_costs_with_combo_bom(codes_list, target_date_str)
             costs = {
-                code: serialize_cost_version(resolved[code]) if code in resolved else None
+                code: resolved.get(code)
                 for code in codes_list
             }
             out: dict[str, object] = {

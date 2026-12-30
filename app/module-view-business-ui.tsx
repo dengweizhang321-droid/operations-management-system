@@ -117,7 +117,7 @@ function drawRoundedBar(
   context.fill();
 }
 
-function aggregateProductTrend(daily: Array<{ date: string } & SalesStats>, granularity: TrendGranularity): ProductTrendPoint[] {
+function aggregateProductTrend(daily: Array<{ date: string } & SalesStats>, granularity: TrendGranularity, hideCost = false): ProductTrendPoint[] {
   const buckets = new Map<string, Omit<ProductTrendPoint, "grossMarginRate">>();
   for (const item of daily) {
     let key = item.date;
@@ -135,34 +135,50 @@ function aggregateProductTrend(daily: Array<{ date: string } & SalesStats>, gran
     const current = buckets.get(key) ?? { key, label, netSalesCents: 0, netQuantity: 0, costAmountCents: 0, grossProfitCents: 0 };
     current.netSalesCents += item.netSalesCents;
     current.netQuantity += item.netQuantity;
-    current.costAmountCents += item.costAmountCents;
-    current.grossProfitCents += item.grossProfitCents;
+    if (!hideCost) {
+      current.costAmountCents += item.costAmountCents;
+      current.grossProfitCents += item.grossProfitCents;
+    }
     buckets.set(key, current);
   }
   return [...buckets.values()].sort((left, right) => left.key.localeCompare(right.key)).map((item) => ({
     ...item,
-    grossMarginRate: item.netSalesCents === 0 ? 0 : (item.netSalesCents - item.costAmountCents) / item.netSalesCents,
+    grossMarginRate: hideCost || item.netSalesCents === 0 ? 0 : (item.netSalesCents - item.costAmountCents) / item.netSalesCents,
   }));
 }
 
-export function ProductSalesTrend({ daily, selectedProductCount }: { daily: Array<{ date: string } & SalesStats>; selectedProductCount: number }) {
+export function ProductSalesTrend({ daily, selectedProductCount, hideCost = false }: { daily: Array<{ date: string } & SalesStats>; selectedProductCount: number; hideCost?: boolean }) {
   const [granularity, setGranularity] = useState<TrendGranularity>("day");
   const [chartMode, setChartMode] = useState<TrendChartMode>("combo");
-  const [selectedMetrics, setSelectedMetrics] = useState<TrendMetric[]>(["netSales", "netQuantity", "grossMargin"]);
+  const availableMetrics = useMemo<TrendMetric[]>(
+    () => (hideCost ? ["netSales", "netQuantity"] : (Object.keys(trendMetricMeta) as TrendMetric[])),
+    [hideCost],
+  );
+  const [selectedMetrics, setSelectedMetrics] = useState<TrendMetric[]>(
+    () => (hideCost ? ["netSales", "netQuantity"] : ["netSales", "netQuantity", "grossMargin"]),
+  );
+  const effectiveSelectedMetrics = useMemo(() => {
+    const allowed = selectedMetrics.filter((metric) => availableMetrics.includes(metric));
+    return allowed.length > 0 ? allowed : availableMetrics;
+  }, [availableMetrics, selectedMetrics]);
   const [hoveredPointIndex, setHoveredPointIndex] = useState<number | null>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const animProgressRef = useRef(1);
   const lastAnimKeyRef = useRef("");
-  const points = useMemo(() => aggregateProductTrend(daily, granularity), [daily, granularity]);
+  const points = useMemo(() => aggregateProductTrend(daily, granularity, hideCost), [daily, granularity, hideCost]);
   const activePointIndex = points.length === 0 ? null : Math.min(hoveredPointIndex ?? points.length - 1, points.length - 1);
   const activePoint = activePointIndex === null ? null : points[activePointIndex];
   const hoveredPoint = hoveredPointIndex !== null && hoveredPointIndex < points.length ? points[hoveredPointIndex] : null;
   const totals = useMemo(() => {
     const netSalesCents = points.reduce((sum, item) => sum + item.netSalesCents, 0);
     const netQuantity = points.reduce((sum, item) => sum + item.netQuantity, 0);
-    const costAmountCents = points.reduce((sum, item) => sum + item.costAmountCents, 0);
-    return { netSalesCents, netQuantity, grossMarginRate: netSalesCents === 0 ? 0 : (netSalesCents - costAmountCents) / netSalesCents };
-  }, [points]);
+    const costAmountCents = hideCost ? 0 : points.reduce((sum, item) => sum + item.costAmountCents, 0);
+    return {
+      netSalesCents,
+      netQuantity,
+      grossMarginRate: hideCost ? null : netSalesCents === 0 ? 0 : (netSalesCents - costAmountCents) / netSalesCents,
+    };
+  }, [hideCost, points]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -170,7 +186,7 @@ export function ProductSalesTrend({ daily, selectedProductCount }: { daily: Arra
     const container = canvas.parentElement;
     if (!container) return;
 
-    const animKey = `${granularity}|${chartMode}|${selectedMetrics.join(",")}|${points.length}|${points[0]?.key ?? ""}|${points.at(-1)?.key ?? ""}`;
+    const animKey = `${hideCost ? "masked" : "full"}|${granularity}|${chartMode}|${effectiveSelectedMetrics.join(",")}|${points.length}|${points[0]?.key ?? ""}|${points.at(-1)?.key ?? ""}`;
     const shouldAnimate = lastAnimKeyRef.current !== animKey && !prefersReducedMotion();
     lastAnimKeyRef.current = animKey;
     if (shouldAnimate) animProgressRef.current = 0;
@@ -213,13 +229,13 @@ export function ProductSalesTrend({ daily, selectedProductCount }: { daily: Arra
       }
       context.restore();
 
-      if (points.length === 0 || selectedMetrics.length === 0) return;
+      if (points.length === 0 || effectiveSelectedMetrics.length === 0) return;
 
       const slotW = plotW / Math.max(1, points.length);
       const xFor = (index: number) =>
         points.length === 1
           ? (plot.left + plot.right) / 2
-          : chartMode === "combo" && selectedMetrics.includes("netSales")
+          : chartMode === "combo" && effectiveSelectedMetrics.includes("netSales")
             ? plot.left + slotW * (index + 0.5)
             : plot.left + (plotW * index) / (points.length - 1);
 
@@ -248,7 +264,7 @@ export function ProductSalesTrend({ daily, selectedProductCount }: { daily: Arra
       }
 
       const showPointLabels = points.length <= 10;
-      const useComboBars = chartMode === "combo" && selectedMetrics.includes("netSales");
+      const useComboBars = chartMode === "combo" && effectiveSelectedMetrics.includes("netSales");
 
       // Draw netSales bars first in combo mode
       if (useComboBars) {
@@ -297,7 +313,7 @@ export function ProductSalesTrend({ daily, selectedProductCount }: { daily: Arra
       }
 
       // Draw smooth curve series
-      const lineMetrics = useComboBars ? selectedMetrics.filter((m) => m !== "netSales") : selectedMetrics;
+      const lineMetrics = useComboBars ? effectiveSelectedMetrics.filter((m) => m !== "netSales") : effectiveSelectedMetrics;
       const revealRightX = plot.left + plotW * progress;
 
       for (const [metricIndex, metric] of lineMetrics.entries()) {
@@ -422,7 +438,7 @@ export function ProductSalesTrend({ daily, selectedProductCount }: { daily: Arra
       window.cancelAnimationFrame(rafId);
       observer.disconnect();
     };
-  }, [activePointIndex, chartMode, granularity, hoveredPointIndex, points, selectedMetrics]);
+  }, [activePointIndex, chartMode, effectiveSelectedMetrics, granularity, hideCost, hoveredPointIndex, points]);
 
   const handleTrendPointerMove = (event: ReactPointerEvent<HTMLCanvasElement>) => {
     if (points.length === 0) return;
@@ -433,9 +449,16 @@ export function ProductSalesTrend({ daily, selectedProductCount }: { daily: Arra
     setHoveredPointIndex(Math.round(progress * (points.length - 1)));
   };
 
-  const toggleMetric = (metric: TrendMetric) => setSelectedMetrics((current) => current.includes(metric)
-    ? current.length === 1 ? current : current.filter((item) => item !== metric)
-    : [...current, metric]);
+  const toggleMetric = (metric: TrendMetric) => {
+    if (!availableMetrics.includes(metric)) return;
+    setSelectedMetrics((current) => {
+      const allowed = current.filter((item) => availableMetrics.includes(item));
+      const base = allowed.length > 0 ? allowed : availableMetrics;
+      return base.includes(metric)
+        ? base.length === 1 ? base : base.filter((item) => item !== metric)
+        : [...base, metric];
+    });
+  };
   const activePointMetricValue = (metric: TrendMetric) => {
     if (!activePoint) return "—";
     if (metric === "netSales") return formatCurrencyFromCents(activePoint.netSalesCents);
@@ -449,11 +472,11 @@ export function ProductSalesTrend({ daily, selectedProductCount }: { daily: Arra
   const flipTipLeft = hoverXPercent > 62;
 
   return <section className="panel product-sales-trend-panel">
-    <div className="product-trend-toolbar"><div><span className="eyebrow">PRODUCT SITUATION</span><h2>货品情况</h2><p>{selectedProductCount > 0 ? `已按 ${formatCount(selectedProductCount)} 个货品汇总` : "当前统计周期内全部货品的经营趋势"} · 净销售额、净销量与大毛利率可单独或组合查看。</p></div><div className="product-trend-controls"><div className="trend-metric-toggle" role="group" aria-label="趋势指标选择">{(Object.keys(trendMetricMeta) as TrendMetric[]).map((metric) => <button type="button" key={metric} className={selectedMetrics.includes(metric) ? "active" : ""} aria-pressed={selectedMetrics.includes(metric)} onClick={() => toggleMetric(metric)}><i style={{ background: trendMetricMeta[metric].color }} />{trendMetricMeta[metric].label}</button>)}</div><div className="trend-mode-toggle" role="group" aria-label="图表样式切换"><button type="button" className={chartMode === "combo" ? "active" : ""} aria-pressed={chartMode === "combo"} onClick={() => setChartMode("combo")}>柱折组合</button><button type="button" className={chartMode === "smooth" ? "active" : ""} aria-pressed={chartMode === "smooth"} onClick={() => setChartMode("smooth")}>平滑曲线</button></div><div className="segmented trend-granularity" role="group" aria-label="趋势时间维度"><button type="button" className={granularity === "day" ? "active" : ""} onClick={() => setGranularity("day")}>日维度</button><button type="button" className={granularity === "week" ? "active" : ""} onClick={() => setGranularity("week")}>周维度</button><button type="button" className={granularity === "month" ? "active" : ""} onClick={() => setGranularity("month")}>月维度</button></div></div></div>
-    <div className="product-trend-summary"><div className={selectedMetrics.includes("netSales") ? "active" : ""}><span>净销售额</span><strong>{formatCurrencyFromCents(totals.netSalesCents)}</strong></div><div className={selectedMetrics.includes("netQuantity") ? "active" : ""}><span>净销量</span><strong>{formatCount(totals.netQuantity)} 件</strong></div><div className={selectedMetrics.includes("grossMargin") ? "active" : ""}><span>大毛利率</span><strong>{formatRate(totals.grossMarginRate)}</strong></div><small>{granularity === "day" ? "按日" : granularity === "week" ? "按自然周" : "按自然月"}汇总 · {formatCount(points.length)} 个数据点</small></div>
-    <div className="product-trend-canvas ui-chart-stage"><canvas ref={canvasRef} role="img" aria-label={`货品销售趋势，当前显示${selectedMetrics.map((metric) => trendMetricMeta[metric].label).join("、")}`} onPointerMove={handleTrendPointerMove} onPointerLeave={() => setHoveredPointIndex(null)} />{hoveredPoint && <div className="ui-chart-tip" style={flipTipLeft ? { left: `calc(${hoverXPercent.toFixed(2)}% - 14px)`, transform: "translateX(-100%)", top: 14 } : { left: `calc(${hoverXPercent.toFixed(2)}% + 14px)`, top: 14 }}><span className="ui-chart-tip-title">{hoveredPoint.label}</span>{(["netSales", "netQuantity", "grossMargin"] as TrendMetric[]).map((metric) => <div className="ui-chart-tip-row" key={metric}><span className="ui-chart-tip-label"><i className="ui-chart-tip-dot" style={{ background: trendMetricMeta[metric].color }} />{trendMetricMeta[metric].label}</span><span className="ui-chart-tip-value">{metric === "netSales" ? formatCurrencyFromCents(hoveredPoint.netSalesCents) : metric === "netQuantity" ? `${formatCount(hoveredPoint.netQuantity)} 件` : formatRate(hoveredPoint.grossMarginRate)}</span></div>)}</div>}{points.length === 0 && <div className="trend-empty">当前统计周期没有可绘制的货品销售数据。</div>}</div>
-    {activePoint && <div className="product-trend-detail-area"><div className="product-trend-data-card" aria-live="polite"><small>{activePoint.label} 对应数据</small><div>{(["netSales", "netQuantity", "grossMargin"] as TrendMetric[]).map((metric) => <span key={metric}><i className="trend-data-dot" style={{ background: trendMetricMeta[metric].color }} />{trendMetricMeta[metric].label}<strong>{activePointMetricValue(metric)}</strong></span>)}</div></div></div>}
-    {points.length > 0 && <p className="trend-data-hint">移动至每个趋势节点，可查看当前日期的净销售额、净销量和大毛利率。</p>}
+    <div className="product-trend-toolbar"><div><span className="eyebrow">PRODUCT SITUATION</span><h2>货品情况</h2><p>{selectedProductCount > 0 ? `已按 ${formatCount(selectedProductCount)} 个货品汇总` : "当前统计周期内全部货品的经营趋势"} · {hideCost ? "净销售额与净销量可单独或组合查看（当前账号无成本查看权限，已隐藏相关成本与毛利指标）。" : "净销售额、净销量与大毛利率可单独或组合查看。"}</p></div><div className="product-trend-controls"><div className="trend-metric-toggle" role="group" aria-label="趋势指标选择">{availableMetrics.map((metric) => <button type="button" key={metric} className={effectiveSelectedMetrics.includes(metric) ? "active" : ""} aria-pressed={effectiveSelectedMetrics.includes(metric)} onClick={() => toggleMetric(metric)}><i style={{ background: trendMetricMeta[metric].color }} />{trendMetricMeta[metric].label}</button>)}</div><div className="trend-mode-toggle" role="group" aria-label="图表样式切换"><button type="button" className={chartMode === "combo" ? "active" : ""} aria-pressed={chartMode === "combo"} onClick={() => setChartMode("combo")}>柱折组合</button><button type="button" className={chartMode === "smooth" ? "active" : ""} aria-pressed={chartMode === "smooth"} onClick={() => setChartMode("smooth")}>平滑曲线</button></div><div className="segmented trend-granularity" role="group" aria-label="趋势时间维度"><button type="button" className={granularity === "day" ? "active" : ""} onClick={() => setGranularity("day")}>日维度</button><button type="button" className={granularity === "week" ? "active" : ""} onClick={() => setGranularity("week")}>周维度</button><button type="button" className={granularity === "month" ? "active" : ""} onClick={() => setGranularity("month")}>月维度</button></div></div></div>
+    <div className="product-trend-summary"><div className={effectiveSelectedMetrics.includes("netSales") ? "active" : ""}><span>净销售额</span><strong>{formatCurrencyFromCents(totals.netSalesCents)}</strong></div><div className={effectiveSelectedMetrics.includes("netQuantity") ? "active" : ""}><span>净销量</span><strong>{formatCount(totals.netQuantity)} 件</strong></div>{!hideCost && <div className={effectiveSelectedMetrics.includes("grossMargin") ? "active" : ""}><span>大毛利率</span><strong>{formatRate(totals.grossMarginRate ?? 0)}</strong></div>}<small>{granularity === "day" ? "按日" : granularity === "week" ? "按自然周" : "按自然月"}汇总 · {formatCount(points.length)} 个数据点</small></div>
+    <div className="product-trend-canvas ui-chart-stage"><canvas ref={canvasRef} role="img" aria-label={`货品销售趋势，当前显示${effectiveSelectedMetrics.map((metric) => trendMetricMeta[metric].label).join("、")}`} onPointerMove={handleTrendPointerMove} onPointerLeave={() => setHoveredPointIndex(null)} />{hoveredPoint && <div className="ui-chart-tip" style={flipTipLeft ? { left: `calc(${hoverXPercent.toFixed(2)}% - 14px)`, transform: "translateX(-100%)", top: 14 } : { left: `calc(${hoverXPercent.toFixed(2)}% + 14px)`, top: 14 }}><span className="ui-chart-tip-title">{hoveredPoint.label}</span>{availableMetrics.map((metric) => <div className="ui-chart-tip-row" key={metric}><span className="ui-chart-tip-label"><i className="ui-chart-tip-dot" style={{ background: trendMetricMeta[metric].color }} />{trendMetricMeta[metric].label}</span><span className="ui-chart-tip-value">{metric === "netSales" ? formatCurrencyFromCents(hoveredPoint.netSalesCents) : metric === "netQuantity" ? `${formatCount(hoveredPoint.netQuantity)} 件` : formatRate(hoveredPoint.grossMarginRate)}</span></div>)}</div>}{points.length === 0 && <div className="trend-empty">当前统计周期没有可绘制的货品销售数据。</div>}</div>
+    {activePoint && <div className="product-trend-detail-area"><div className="product-trend-data-card" aria-live="polite"><small>{activePoint.label} 对应数据</small><div>{availableMetrics.map((metric) => <span key={metric}><i className="trend-data-dot" style={{ background: trendMetricMeta[metric].color }} />{trendMetricMeta[metric].label}<strong>{activePointMetricValue(metric)}</strong></span>)}</div></div></div>}
+    {points.length > 0 && <p className="trend-data-hint">{hideCost ? "移动至每个趋势节点，可查看当前日期的净销售额和净销量。" : "移动至每个趋势节点，可查看当前日期的净销售额、净销量和大毛利率。"}</p>}
   </section>;
 }
 

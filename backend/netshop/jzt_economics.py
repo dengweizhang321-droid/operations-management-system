@@ -18,7 +18,6 @@ import uuid
 
 from django.conf import settings
 from django.db import transaction
-from django.db.models import Q
 from django.utils import timezone
 
 from .models import NetshopRow
@@ -249,22 +248,48 @@ def _lookup_erp_unit_cost_cents_http(product_codes: list[str], as_of: date) -> t
     return costs, reached, failed
 
 
+def _parse_non_negative_cents(value: object) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    if isinstance(value, str) and value.strip().isdigit():
+        return int(value.strip())
+    return None
+
+
 def _costs_from_lookup(parsed: object) -> dict[str, int] | None:
     if not isinstance(parsed, dict):
         return None
     costs_raw = parsed.get("costs") if isinstance(parsed.get("costs"), dict) else parsed.get("items")
     if isinstance(costs_raw, dict):
-        return {
-            str(k): int(v["unitCostCents"] if isinstance(v, dict) else v)
-            for k, v in costs_raw.items()
-            if v is not None and (not isinstance(v, dict) or v.get("unitCostCents") is not None)
-        }
+        out: dict[str, int] = {}
+        for k, v in costs_raw.items():
+            if v is None:
+                continue
+            if isinstance(v, dict):
+                if "unitCostCents" not in v:
+                    return None
+                cents = _parse_non_negative_cents(v["unitCostCents"])
+            else:
+                cents = _parse_non_negative_cents(v)
+            if cents is None:
+                return None
+            out[str(k)] = cents
+        return out
     if isinstance(costs_raw, list):
-        return {
-            str(row["productCode"]): int(row["unitCostCents"])
-            for row in costs_raw
-            if isinstance(row, dict) and row.get("productCode") and row.get("unitCostCents") is not None
-        }
+        out = {}
+        for row in costs_raw:
+            if not isinstance(row, dict):
+                return None
+            pcode = row.get("productCode")
+            if not isinstance(pcode, str) or not pcode.strip() or "unitCostCents" not in row:
+                return None
+            cents = _parse_non_negative_cents(row["unitCostCents"])
+            if cents is None:
+                return None
+            out[pcode.strip()] = cents
+        return out
     return None
 
 
@@ -312,9 +337,11 @@ def _lookup_erp_cost_dataset_records(
             if not isinstance(rows, list):
                 failed.update(chunk)
                 break
+            chunk_malformed = False
             for row in rows:
                 if not isinstance(row, dict):
-                    continue
+                    chunk_malformed = True
+                    break
                 code = str(row.get("product_code") or "").strip()
                 eff_from = str(row.get("effective_from") or "")[:10]
                 eff_to = row.get("effective_to")
@@ -325,9 +352,17 @@ def _lookup_erp_cost_dataset_records(
                 unit_cost = row.get("unit_cost_cents")
                 if unit_cost is None:
                     continue
+                parsed_cents = _parse_non_negative_cents(unit_cost)
+                if parsed_cents is None:
+                    logger.warning("ERP cost dataset returned invalid unit_cost_cents for %s", code)
+                    chunk_malformed = True
+                    break
                 prev = best_by_code.get(code)
                 if prev is None or eff_from > prev[0]:
-                    best_by_code[code] = (eff_from, int(unit_cost))
+                    best_by_code[code] = (eff_from, parsed_cents)
+            if chunk_malformed:
+                failed.update(chunk)
+                break
             if not parsed.get("hasMore"):
                 break
             cursor = parsed.get("nextCursor") if isinstance(parsed.get("nextCursor"), str) else None
@@ -344,7 +379,7 @@ def _lookup_erp_unit_cost_cents(product_codes: list[str], as_of: date) -> tuple[
     if not product_codes:
         return {}, set()
     role = getattr(settings, "DJANGO_PROCESS_ROLE", "development")
-    if role in {"netshop_reader", "netshop_writer"}:
+    if role != "development":
         costs, _reached, failed = _lookup_erp_unit_cost_cents_http(product_codes, as_of)
         return costs, failed
 
@@ -355,22 +390,16 @@ def _lookup_erp_unit_cost_cents(product_codes: list[str], as_of: date) -> tuple[
 
     # Single-DB development fallback wrapped in a savepoint so failed SQL never poisons outer atomic()!
     try:
-        from erp_reference.models import ErpProductCostHistory
+        from erp_reference.cost_history import resolve_effective_costs_with_combo_bom
 
         with transaction.atomic():
-            rows = list(
-                ErpProductCostHistory.objects.filter(
-                    product_code__in=product_codes,
-                    effective_from__lte=as_of,
-                )
-                .filter(Q(effective_to__isnull=True) | Q(effective_to__gte=as_of))
-                .order_by("product_code", "-effective_from")
-                .values_list("product_code", "unit_cost_cents")
-            )
+            resolved = resolve_effective_costs_with_combo_bom(product_codes, as_of)
         costs: dict[str, int] = {}
-        for code, unit_cost_cents in rows:
-            if code not in costs:
-                costs[code] = int(unit_cost_cents)
+        for code, item in resolved.items():
+            raw_cents = item.get("unitCostCents") if isinstance(item, dict) else None
+            cents = _parse_non_negative_cents(raw_cents)
+            if cents is not None:
+                costs[code] = cents
         return costs, set()
     except Exception:
         logger.warning("ERP cost history read failed", exc_info=True)

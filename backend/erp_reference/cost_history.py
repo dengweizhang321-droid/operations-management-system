@@ -3,13 +3,14 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from datetime import date, timedelta
+from decimal import Decimal, ROUND_HALF_UP
 from typing import Any
 
 from django.db import transaction
 from django.db.models import Q
 
 from .errors import ErpReferenceApiError
-from .models import ErpProductCostHistory
+from .models import ErpComboItem, ErpProductCostHistory
 
 
 VALID_SOURCE_KINDS = frozenset(ErpProductCostHistory.SOURCE_KINDS)
@@ -90,6 +91,158 @@ def get_effective_costs_bulk(
     for row in rows:
         if row.product_code not in resolved:
             resolved[row.product_code] = row
+    return resolved
+
+
+def resolve_effective_costs_with_combo_bom(
+    product_codes: Iterable[str],
+    target_date: date | str,
+) -> dict[str, dict[str, Any]]:
+    """Resolve effective unit costs via direct ledger lookup with single-level fail-closed combo BOM penetration.
+
+    Direct hits in ``ErpProductCostHistory`` take precedence and are serialized with
+    ``serialize_cost_version``. Missing codes fall back to single-level ``ErpComboItem`` BOM lookup:
+    a combo parent resolves ONLY when it has >= 1 child, every child has a positive
+    ``child_quantity_milli``, no self-reference exists, EVERY child has a direct effective
+    cost record on ``target_date`` (nested combo-of-combo children without direct cost records
+    fail closed safely), and all children share the same currency.
+    Otherwise the combo fails closed and is omitted from the result.
+    """
+    day = _normalize_date(target_date, "目标日期")
+    codes = sorted({_normalize_code(code) for code in product_codes if str(code or "").strip()})
+    if not codes:
+        return {}
+
+    direct_rows = get_effective_costs_bulk(codes, day)
+    resolved: dict[str, dict[str, Any]] = {
+        code: serialize_cost_version(row)
+        for code, row in direct_rows.items()
+    }
+    missing = [code for code in codes if code not in resolved]
+    if not missing:
+        return resolved
+
+    combo_items = list(
+        ErpComboItem.objects.filter(parent_code__in=missing).order_by("parent_code", "child_code")
+    )
+    if not combo_items:
+        return resolved
+
+    children_by_parent: dict[str, list[ErpComboItem]] = {}
+    for item in combo_items:
+        children_by_parent.setdefault(item.parent_code, []).append(item)
+
+    valid_parents: list[tuple[str, list[tuple[ErpComboItem, str, int]]]] = []
+    all_child_codes: set[str] = set()
+    for parent_code in sorted(children_by_parent):
+        children = children_by_parent[parent_code]
+        if not children:
+            continue
+        parsed_children: list[tuple[ErpComboItem, str, int]] = []
+        valid_structure = True
+        for child in children:
+            child_code = (child.child_code or "").strip()
+            qty_raw = child.child_quantity_milli
+            if (
+                not child_code
+                or len(child_code) > 512
+                or child_code == parent_code
+                or isinstance(qty_raw, bool)
+                or not isinstance(qty_raw, int)
+                or qty_raw <= 0
+            ):
+                valid_structure = False
+                break
+            parsed_children.append((child, child_code, qty_raw))
+        if not valid_structure or not parsed_children:
+            continue
+        valid_parents.append((parent_code, parsed_children))
+        for _child, child_code, _qty in parsed_children:
+            all_child_codes.add(child_code)
+
+    if not valid_parents or not all_child_codes:
+        return resolved
+
+    child_costs = get_effective_costs_bulk(all_child_codes, day)
+
+    for parent_code, parsed_children in valid_parents:
+        total_cents_decimal = Decimal("0")
+        currencies: set[str] = set()
+        effective_from_dates: list[date] = []
+        effective_to_dates: list[date] = []
+        bom_components: list[dict[str, Any]] = []
+        complete = True
+
+        for child, child_code, qty_milli in parsed_children:
+            child_cost = child_costs.get(child_code)
+            if child_cost is None:
+                complete = False
+                break
+            child_currency = (child_cost.cost_currency or "").strip().upper()
+            if not child_currency:
+                complete = False
+                break
+            currencies.add(child_currency)
+            if len(currencies) > 1:
+                complete = False
+                break
+            child_unit_cents = int(child_cost.unit_cost_cents)
+            if child_unit_cents < 0:
+                complete = False
+                break
+            component_exact = (
+                Decimal(child_unit_cents) * Decimal(qty_milli) / Decimal(1000)
+            )
+            total_cents_decimal += component_exact
+            effective_from_dates.append(child_cost.effective_from)
+            if child_cost.effective_to is not None:
+                effective_to_dates.append(child_cost.effective_to)
+            bom_components.append(
+                {
+                    "childCode": child_code,
+                    "childName": child.child_name,
+                    "childQuantityMilli": qty_milli,
+                    "unitCostCents": child_unit_cents,
+                    "costCurrency": child_currency,
+                    "extendedCostCents": int(
+                        component_exact.quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+                    ),
+                    "effectiveFrom": child_cost.effective_from.isoformat(),
+                    "effectiveTo": (
+                        child_cost.effective_to.isoformat()
+                        if child_cost.effective_to
+                        else None
+                    ),
+                }
+            )
+
+        if not complete or len(currencies) != 1 or not effective_from_dates:
+            continue
+
+        total_cents = int(
+            total_cents_decimal.quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+        )
+        if total_cents < 0:
+            continue
+
+        currency = next(iter(currencies))
+        effective_from = max(effective_from_dates)
+        effective_to = min(effective_to_dates) if effective_to_dates else None
+        resolved[parent_code] = {
+            "id": None,
+            "productCode": parent_code,
+            "effectiveFrom": effective_from.isoformat(),
+            "effectiveTo": effective_to.isoformat() if effective_to else None,
+            "unitCostCents": total_cents,
+            "costCurrency": currency,
+            "sourceKind": "combo_bom",
+            "sourceRef": f"combo_bom:{parent_code}",
+            "createdBy": "",
+            "createdAt": None,
+            "resolvedVia": "combo_bom",
+            "bomComponents": bom_components,
+        }
+
     return resolved
 
 
