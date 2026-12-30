@@ -250,9 +250,70 @@ def _create_prewarm_operation(session, engine, selection):
     return op
 
 
+def is_subagent_session(session) -> bool:
+    """Return True if this PiSession is a non-root spawned Pi subagent session."""
+    if session is None:
+        return False
+    from django.db.models import F, Q
+    from .pi_models import PiAgent
+    session_id = session.id if hasattr(session, "id") else str(session)
+    return (
+        PiAgent.objects.filter(session_id=session_id)
+        .filter(Q(parent_session__isnull=False) | ~Q(root_session_id=F("session_id")))
+        .exists()
+    )
+
+
+def is_session_ephemeral(session, *, _visited: set[str] | None = None) -> bool:
+    """Return True if this PiSession (or its root/parent PiAgent session) is ephemeral (0 migrations)."""
+    if session is None:
+        return False
+    session_id = session.id if hasattr(session, "id") else str(session)
+    visited = set() if _visited is None else _visited
+    if session_id in visited:
+        return False
+    visited.add(session_id)
+    created = PiEvent.objects.filter(session_id=session_id, event_type="session_created").values_list(
+        "data_json", flat=True
+    ).first()
+    if created:
+        try:
+            if json.loads(created).get("ephemeral") is True:
+                return True
+        except (ValueError, TypeError):
+            pass
+    first_op = (
+        PiOperation.objects.filter(session_id=session_id)
+        .exclude(kind="environment:prewarm")
+        .order_by("seq")
+        .values_list("payload_json", flat=True)
+        .first()
+    )
+    if first_op:
+        try:
+            if json.loads(first_op).get("ephemeral") is True:
+                return True
+        except (ValueError, TypeError):
+            pass
+    from .pi_models import PiAgent
+    lineage = PiAgent.objects.filter(session_id=session_id).values_list("root_session_id", "parent_session_id").first()
+    if lineage:
+        root_id, parent_id = lineage
+        for anc_id in (root_id, parent_id):
+            if anc_id and anc_id not in visited:
+                if is_session_ephemeral(anc_id, _visited=visited):
+                    return True
+    return False
+
+
 def create_session(payload, principal):
-    from . import pi_full_auto, pi_selection
-    fields(payload, {"clientRequestId", "title", "scope", "shopSelection", "engine", "prewarm", "executionAuthorization"}, {"clientRequestId"})
+    from . import pi_full_auto, pi_selection, projects
+    from .project_models import AiProjectThread
+    fields(
+        payload,
+        {"clientRequestId", "title", "scope", "shopSelection", "engine", "prewarm", "executionAuthorization", "projectId", "ephemeral"},
+        {"clientRequestId"},
+    )
     key = identifier(payload["clientRequestId"], "clientRequestId")
     title = text(payload.get("title", "新对话"), "标题", 160)
     scope = payload.get("scope", principal.scope)
@@ -280,6 +341,24 @@ def create_session(payload, principal):
     prewarm = payload.get("prewarm", False)
     if not isinstance(prewarm, bool):
         raise AiError("Pi 预热标记无效")
+    raw_ephemeral = payload.get("ephemeral", False)
+    if raw_ephemeral is None:
+        raw_ephemeral = False
+    if type(raw_ephemeral) is not bool:
+        raise AiError("ephemeral 必须是布尔值", "invalid_request", 400)
+    ephemeral = raw_ephemeral
+    raw_project_id = payload.get("projectId")
+    if raw_project_id is not None and not isinstance(raw_project_id, str):
+        raise AiError("projectId 无效", "invalid_request", 400)
+    project_id_requested = (
+        identifier(raw_project_id.strip(), "projectId")
+        if isinstance(raw_project_id, str) and raw_project_id.strip()
+        else None
+    )
+    if ephemeral and project_id_requested is not None:
+        raise AiError("临时对话不支持绑定专题项目", "conflict", 409)
+    if selection is not None and project_id_requested is not None:
+        raise AiError("单店受限环境不支持绑定跨店专题项目", "access_denied", 403)
     binding = digest({"payload": payload, "scope": scope, "role": principal.role, "shopSelection": selection})
     with mutation(principal):
         existing = PiSession.objects.filter(owner_email=principal.email.lower(), client_request_id=key).first()
@@ -291,6 +370,11 @@ def create_session(payload, principal):
             # created `existing` with this same effective engine -- no need
             # to re-derive it with another query.
             return {"session": session_record(existing, engine=engine), "replayed": True}
+        bound_project = None
+        if project_id_requested is not None:
+            bound_project = projects._get_project(project_id_requested, principal)
+            if bound_project.status != "active":
+                raise AiError("已归档项目不支持绑定对话", "conflict", 409)
         row = PiSession.objects.create(id=uid("pi-session"), owner_email=principal.email.lower(),
             actor_role=principal.role, client_request_id=key, request_digest=binding, title=title,
             scope_json=canonical(scope), selection_json=canonical(selection))
@@ -302,7 +386,17 @@ def create_session(payload, principal):
         # recorded until prompt() creates seq=1's PiOperation and mirrors it
         # into that operation's own payload_json (engine_for()'s first,
         # preferred source).
-        event(row, "session_created", {"engine": engine})
+        event(row, "session_created", {"engine": engine, **({"ephemeral": True} if ephemeral else {})})
+        if bound_project is not None:
+            now = timezone.now()
+            AiProjectThread.objects.update_or_create(
+                project=bound_project,
+                thread_kind="agent",
+                thread_id=row.id,
+                defaults={"id": uid("ai-proj-thread"), "role_label": "", "status_summary": "", "updated_at": now},
+            )
+            bound_project.updated_at = now
+            bound_project.save(update_fields=["updated_at"])
         if exec_auth == "full_auto":
             pi_full_auto.set_session_authorization(row, "full_auto", principal)
         if prewarm and _prewarm_eligible(principal):
@@ -731,12 +825,30 @@ def prompt(session_id, payload, principal, *, resume_after=None):
     from . import pi_selection
     from . import pi_business
     from . import pi_network
+    from . import projects
+    from .project_models import AiProjectThread
     fields(payload, {"clientRequestId", "message", "modelId", "skillIds", "skillRefs", "scope", "fileIds",
-        "shopSelection", "businessExecution", "network", "thinkingLevel", "engine", "queueVersion"}, {"clientRequestId", "message"})
+        "shopSelection", "businessExecution", "network", "thinkingLevel", "engine", "queueVersion",
+        "projectId", "ephemeral"}, {"clientRequestId", "message"})
     payload = dict(payload)
     expected = payload.pop("queueVersion", None)
     if expected is not None:
         identifier(expected, "queueVersion")
+    ephemeral_param = None
+    if "ephemeral" in payload and payload["ephemeral"] is not None:
+        if type(payload["ephemeral"]) is not bool:
+            raise AiError("ephemeral 必须是布尔值", "invalid_request", 400)
+        ephemeral_param = payload["ephemeral"]
+    raw_project_id = payload.get("projectId")
+    if raw_project_id is not None and not isinstance(raw_project_id, str):
+        raise AiError("projectId 无效", "invalid_request", 400)
+    project_id_requested = (
+        identifier(raw_project_id.strip(), "projectId")
+        if isinstance(raw_project_id, str) and raw_project_id.strip()
+        else None
+    )
+    if ephemeral_param is True and project_id_requested is not None:
+        raise AiError("临时对话不支持绑定专题项目", "conflict", 409)
     business_grants = pi_business.grants(payload.get("businessExecution"))
     raw_thinking = payload.get("thinkingLevel")
     if raw_thinking is not None and (not isinstance(raw_thinking, str) or raw_thinking not in {"", "off", "minimal", "low", "medium", "high", "xhigh", "max"}):
@@ -756,6 +868,8 @@ def prompt(session_id, payload, principal, *, resume_after=None):
     if not valid_scope(scope) or not scope_covers(principal.scope, scope):
         raise AiError("本轮数据范围超出当前授权", "access_denied", 403)
     selection = pi_selection.normalize(payload.get("shopSelection", json.loads(existing_session.selection_json)), principal)
+    if selection is not None and project_id_requested is not None:
+        raise AiError("单店受限环境不支持绑定跨店专题项目", "access_denied", 403)
     # Admin-only, per-round authorization for the external-network tools
     # (web_search/web_fetch/image_generate). Validated once here, before the
     # operation is created, then frozen into that operation's own
@@ -828,6 +942,52 @@ def prompt(session_id, payload, principal, *, resume_after=None):
             if prior.generation != session.generation or session.status == "frozen":
                 raise AiError("旧环境已隔离", "access_denied", 403)
             return {"session": session_record(session), "operation": operation_record(prior), "replayed": True}
+        session_is_ephemeral = is_session_ephemeral(session)
+        if session_is_ephemeral and ephemeral_param is False:
+            raise AiError("临时对话不可中途转为普通对话", "conflict", 409)
+        if not session_is_ephemeral and ephemeral_param is True:
+            if (
+                PiOperation.objects.filter(session=session).exclude(kind="environment:prewarm").exists()
+                or AiProjectThread.objects.filter(thread_kind="agent", thread_id=session.id).exists()
+            ):
+                raise AiError("已存在的普通对话不可中途切换为临时对话", "conflict", 409)
+        effective_ephemeral = session_is_ephemeral or (ephemeral_param is True)
+        if effective_ephemeral and project_id_requested is not None:
+            raise AiError("临时对话不支持绑定专题项目", "conflict", 409)
+        if selection is not None and project_id_requested is not None:
+            raise AiError("单店受限环境不支持绑定跨店专题项目", "access_denied", 403)
+        subagent_sess = is_subagent_session(session)
+        if subagent_sess and project_id_requested is not None:
+            raise AiError("子代理会话不支持直接绑定项目", "subagent_session_cannot_bind_project", 400)
+        bound_project = None
+        bound_project_id = None
+        if not effective_ephemeral and selection is None and not subagent_sess:
+            existing_link = (
+                AiProjectThread.objects.select_related("project")
+                .filter(thread_kind="agent", thread_id=session.id)
+                .order_by("-updated_at")
+                .first()
+            )
+            if project_id_requested is not None:
+                bound_project = projects._get_project(project_id_requested, principal)
+                if bound_project.status != "active":
+                    raise AiError("已归档项目不支持绑定对话", "conflict", 409)
+                if existing_link is not None and existing_link.project_id != bound_project.id:
+                    raise AiError("已绑定项目的对话不可中途更换为其他项目", "conflict", 409)
+                bound_project_id = bound_project.id
+            else:
+                active_link = (
+                    AiProjectThread.objects.select_related("project")
+                    .filter(
+                        thread_kind="agent",
+                        thread_id=session.id,
+                        project__owner_email=principal.email.lower(),
+                        project__status="active",
+                    )
+                    .order_by("-updated_at")
+                    .first()
+                )
+                bound_project_id = active_link.project_id if active_link else None
         from . import codex_artifacts
         protocol_v2 = engine == "codex" and codex_artifacts.enabled()
         active_operation = PiOperation.objects.filter(session=session, status__in=ACTIVE).first()
@@ -903,6 +1063,16 @@ def prompt(session_id, payload, principal, *, resume_after=None):
             and selection is None
             and native_state.mode == "execute"
         )
+        if bound_project is not None:
+            now_proj = timezone.now()
+            AiProjectThread.objects.update_or_create(
+                project=bound_project,
+                thread_kind="agent",
+                thread_id=session.id,
+                defaults={"id": uid("ai-proj-thread"), "updated_at": now_proj},
+            )
+            bound_project.updated_at = now_proj
+            bound_project.save(update_fields=["updated_at"])
         op = PiOperation.objects.create(id=uid("pi-op"), session=session, client_request_id=key, request_digest=binding,
             epoch=session.epoch, generation=session.generation, seq=session.operation_seq, actor_role=principal.role,
             scope_json=canonical(scope), model_id=model.id, model_version=model.version,
@@ -911,6 +1081,8 @@ def prompt(session_id, payload, principal, *, resume_after=None):
                 "nativeBranchBinding": branch_binding(session, workspace) if workspace and workspace.generation == session.generation else None,
                 "businessExecution": {"allowedActions": business_grants},
                 "engine": engine,
+                **({"ephemeral": True} if effective_ephemeral else {}),
+                **({"projectId": bound_project_id} if bound_project_id else {}),
                 **({"fullAuto": True} if session_full_auto else {}),
                 **({"artifactProtocol": 2} if protocol_v2 else {}),
                 **({"thinkingLevel": effective_thinking} if effective_thinking else {}),

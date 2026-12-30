@@ -4,7 +4,9 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { requestJson } from "@/lib/http/api-client";
 import { formatSnapshotAge, readViewSnapshot, writeViewSnapshot } from "@/lib/http/view-cache";
 import { decodeBiCockpit, decodeBiFlowReply, decodeBiInventoryReply, flowData, inventoryData, operationsData, type BiCockpit, type BiMetric, type BiSource, type BiFlowMetric } from "@/lib/bi/cockpit-contract";
-import { salesRangeMap, type SalesRangeLabel, type CurrentUser } from "./module-view-shared";
+import { salesRangeMap, skuSalesPeriod, type SalesRangeLabel, type CurrentUser } from "./module-view-shared";
+import { buildBiCockpitAiPageDetails } from "@/lib/ai/page-context";
+import { useAiPageDetails } from "./ai-page-context-provider";
 import styles from "./bi-cockpit-view.module.css";
 import type { ModuleViewKey } from "./shell/navigation-catalog";
 import type { ShopDrillScope } from "./shell/shop-context";
@@ -215,6 +217,23 @@ export default function BiCockpitView({ range, customStartDate, customEndDate, c
 
   const data = result?.key === requestKey ? result.data : (cachedEntry?.value ?? null);
   const showingCached = result?.key !== requestKey && Boolean(cachedEntry);
+  const biAiDetails = useMemo(
+    () => buildBiCockpitAiPageDetails({
+      window: data?.erp.periods.current ?? null,
+      fallbackPeriod: skuSalesPeriod(range, customStartDate, customEndDate),
+      periodKind: apiRange,
+      platform,
+      shop,
+      mine,
+      flowPlatform,
+      flowShop,
+      dimension,
+      gdFilter,
+      gdFilterLabel: GD_RISK_FILTER_OPTIONS.find(([key]) => key === gdFilter)?.[1],
+    }),
+    [apiRange, customEndDate, customStartDate, data?.erp.periods.current, dimension, flowPlatform, flowShop, gdFilter, mine, platform, range, shop],
+  );
+  useAiPageDetails("dashboard", biAiDetails);
 
   const flowQuery = useMemo(() => {
     const params = new URLSearchParams(query);

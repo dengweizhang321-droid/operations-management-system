@@ -163,7 +163,270 @@ export function buildAiPageContextPrompt(context: AiPageContext): string {
   const period = context.period
     ? `${context.period.startDate} 至 ${context.period.endDate}`
     : "当前页面不使用统一统计周期";
-  return `请结合当前页面“${context.moduleLabel} / ${context.view}”分析。统计周期：${period}。请先核对数据新鲜度，再按我的问题调用有界只读工具。`;
+  const dataset = context.filters?.dataset;
+  const isJdB2b = context.module === "shop" && (dataset === "jd_b2b" || (Array.isArray(dataset) && dataset.includes("jd_b2b")));
+  const pageTitle = isJdB2b ? `${context.moduleLabel} / 企业购（jd_b2b）` : `${context.moduleLabel} / ${context.view}`;
+  const filterSummary = aiPageFilterSummary(context.filters);
+  const filterText = filterSummary.length > 0 ? `当前筛选：${filterSummary.join("；")}。` : "";
+  return `请结合当前页面“${pageTitle}”分析。统计周期：${period}。${filterText}请先核对数据新鲜度，再按我的问题调用有界只读工具。`;
+}
+
+/**
+ * 解析转入 Agent/Codex 时的草稿内容：
+ * - 当前草稿为空，或仅等于尚未拼接页面上下文的原始 initialContextPrompt 时，返回完整 combined；
+ * - 若用户已手写自定义草稿，则原样保留，绝不覆盖。
+ */
+export function resolveAgentContextHandoffDraft(
+  currentDraft: string,
+  initialContextPrompt: string,
+  initialPageContext: AiPageContext | null | undefined,
+): string {
+  const trimmedPrompt = initialContextPrompt.trim();
+  const ctxPrompt = initialPageContext && initialPageContext.module !== "ai"
+    ? buildAiPageContextPrompt(initialPageContext)
+    : "";
+  const combined = [trimmedPrompt, ctxPrompt].filter(Boolean).join("\n");
+  if (!combined) return currentDraft;
+  const trimmedCurrent = currentDraft.trim();
+  if (!trimmedCurrent || trimmedCurrent === trimmedPrompt) return combined;
+  return currentDraft;
+}
+
+export type AiPageDetailsPayload = {
+  period?: { startDate: string; endDate: string } | null;
+  filters?: AiPageFilters;
+  blockedReason?: string;
+  viewOverride?: string;
+};
+
+const clipText = (value: string, max = 120) => value.trim().slice(0, max);
+const clipList = (values: readonly string[], limit = 20, max = 120) =>
+  values.map(v => clipText(v, max)).filter(Boolean).slice(0, limit);
+const uniqueClipped = (values: readonly string[], limit = 20, max = 120) =>
+  [...new Set(clipList(values, values.length, max))].slice(0, limit);
+
+function fitArrayFilter(base: AiPageFilters, key: keyof AiPageFilters, items: readonly string[], maxBytes = 2800): string[] {
+  const next: string[] = [];
+  const encoder = new TextEncoder();
+  for (const item of items.slice(0, 20)) {
+    const candidate = [...next, item];
+    if (encoder.encode(JSON.stringify({ ...base, [key]: candidate })).byteLength > maxBytes) break;
+    next.push(item);
+  }
+  return next;
+}
+
+function parseJsonShopPair(raw?: string): { platform?: string; shopName?: string } {
+  const trimmed = raw?.trim() ?? "";
+  if (!trimmed) return {};
+  if (trimmed.startsWith("[")) {
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      if (Array.isArray(parsed) && parsed.length >= 2 && typeof parsed[0] === "string" && typeof parsed[1] === "string") {
+        const platform = clipText(parsed[0]);
+        const shopName = clipText(parsed[1]);
+        return { ...(platform ? { platform } : {}), ...(shopName ? { shopName } : {}) };
+      }
+    } catch {
+      // Fall back to trimmed raw text if the option value is not a JSON pair.
+    }
+  }
+  return { shopName: clipText(trimmed) };
+}
+
+function resolveBuilderPeriod(startDate?: string, endDate?: string): {
+  period: AiPageContext["period"];
+  blockedReason?: string;
+} {
+  const normalized = normalizePeriod(startDate && endDate ? { startDate, endDate } : null);
+  if (normalized) return { period: normalized };
+  if (startDate && endDate && startDate > endDate) {
+    return { period: null, blockedReason: "开始日期不能晚于结束日期" };
+  }
+  return { period: null };
+}
+
+export function buildB2bAiPageDetails(input: {
+  startDate: string;
+  endDate: string;
+  periodKind?: string;
+  selectedShopKey?: string;
+  shops?: ReadonlyArray<{ shopKey: string; shopName: string }>;
+  leftTab: "bu" | "province";
+  searchQuery?: string;
+}): AiPageDetailsPayload {
+  const { period, blockedReason } = resolveBuilderPeriod(input.startDate, input.endDate);
+  const selectedKey = input.selectedShopKey?.trim() ?? "";
+  const matchedShop = selectedKey
+    ? input.shops?.find(s => s.shopKey === selectedKey)?.shopName
+      ?? (selectedKey.includes("\u001f") ? selectedKey.slice(selectedKey.indexOf("\u001f") + 1) : "")
+    : "";
+  const periodKind = input.periodKind?.trim() ? clipText(input.periodKind) : "";
+  const query = input.searchQuery?.trim() ? clipText(input.searchQuery) : "";
+  const filters: AiPageFilters = {
+    dataset: "jd_b2b",
+    platforms: ["京东"],
+    ...(periodKind ? { periodKind } : {}),
+    ...(selectedKey ? { outletKeys: [clipText(selectedKey)] } : {}),
+    ...(selectedKey && matchedShop.trim() ? { shops: [clipText(matchedShop)] } : {}),
+    scope: [
+      input.leftTab === "bu"
+        ? "京东企业购：按行业事业部视角（店铺成交子集）"
+        : "京东企业购：按收货省份视角（店铺成交子集）",
+    ],
+    ...(query ? { query } : {}),
+  };
+  return {
+    viewOverride: "outlets",
+    period,
+    ...(blockedReason ? { blockedReason } : {}),
+    filters,
+  };
+}
+
+export function buildBiCockpitAiPageDetails(input: {
+  window?: { startDate: string; endDate: string } | null;
+  fallbackPeriod: { startDate: string; endDate: string };
+  periodKind: string;
+  platform?: string;
+  shop?: string;
+  mine?: boolean;
+  flowPlatform?: string;
+  flowShop?: string;
+  dimension: "platform" | "shop";
+  gdFilter: string;
+  gdFilterLabel?: string;
+}): AiPageDetailsPayload {
+  const normalizedWindow = input.window ? normalizePeriod({ startDate: input.window.startDate, endDate: input.window.endDate }) : null;
+  const fallback = normalizedWindow ? null : resolveBuilderPeriod(input.fallbackPeriod.startDate, input.fallbackPeriod.endDate);
+  const period = normalizedWindow ?? fallback!.period;
+  const blockedReason = fallback?.blockedReason;
+
+  const shopPair = parseJsonShopPair(input.shop);
+  const effectivePlatform = input.platform?.trim() ? clipText(input.platform) : "";
+  const platforms = uniqueClipped([effectivePlatform, shopPair.platform ?? ""]);
+  const shops = uniqueClipped([shopPair.shopName ?? ""]);
+  const outletPlatform = shopPair.platform || effectivePlatform;
+  const outletKeys = outletPlatform && shopPair.shopName ? [clipText(`${outletPlatform}\u001f${shopPair.shopName}`)] : [];
+
+  const scopeParts: string[] = [input.dimension === "platform" ? "渠道视角：按平台" : "渠道视角：按店铺"];
+  if (input.mine) scopeParts.push("仅看我负责");
+  const flowPair = parseJsonShopPair(input.flowShop);
+  const flowPlat = input.flowPlatform?.trim() ? clipText(input.flowPlatform) : flowPair.platform ?? "";
+  if (flowPlat || flowPair.shopName) {
+    scopeParts.push(clipText(`流量筛选：${[flowPlat, flowPair.shopName].filter(Boolean).join(" · ")}`));
+  }
+
+  const gdLabel = input.gdFilter !== "all" ? input.gdFilterLabel?.trim() ?? "" : "";
+  const periodKind = input.periodKind.trim() ? clipText(input.periodKind) : "";
+  const filters: AiPageFilters = {
+    dataset: "bi_cockpit",
+    ...(periodKind ? { periodKind } : {}),
+    ...(platforms.length ? { platforms } : {}),
+    ...(shops.length ? { shops } : {}),
+    ...(outletKeys.length ? { outletKeys } : {}),
+    ...(gdLabel ? { healthStatuses: [clipText(gdLabel)] } : {}),
+    scope: uniqueClipped(scopeParts),
+  };
+
+  return {
+    period,
+    ...(blockedReason ? { blockedReason } : {}),
+    filters,
+  };
+}
+
+export function buildCsManagerAiPageDetails(input: {
+  startDate: string;
+  endDate: string;
+  effectiveShop?: string;
+  orderType: "promoted" | "recommended";
+  waiterSort: "promotedAmountCents" | "receptionCount" | "satisfiedRate";
+}): AiPageDetailsPayload {
+  const { period, blockedReason } = resolveBuilderPeriod(input.startDate, input.endDate);
+  const shop = input.effectiveShop?.trim() ? clipText(input.effectiveShop) : "";
+  // 隐私红线：customer_service 模块严禁携带 filters.query（不得写入订单搜索词或顾客输入）。
+  const filters: AiPageFilters = {
+    dataset: "jd_cs_manager",
+    platforms: ["京东"],
+    ...(shop ? { shops: [shop] } : {}),
+    sources: [input.orderType === "promoted" ? "促成订单明细" : "推荐订单明细"],
+    metricKey: input.waiterSort,
+  };
+  return {
+    period,
+    ...(blockedReason ? { blockedReason } : {}),
+    filters,
+  };
+}
+
+export function buildShopFollowupAiPageDetails(input: {
+  view: "open" | "closed";
+  matchedShopName?: string;
+  expanded?: string;
+  checkDate?: string;
+}): AiPageDetailsPayload {
+  const shop = input.matchedShopName?.trim() ? clipText(input.matchedShopName) : "";
+  const expandedId = input.expanded?.trim() ? clipText(input.expanded) : "";
+  const checkDate = input.checkDate?.trim() ? clipText(`最近检查日 ${input.checkDate.trim()}`) : "";
+  const filters: AiPageFilters = {
+    dataset: "workflow_shop_followup",
+    status: input.view === "open" ? "未结案跟进中" : "近14天已结案",
+    ...(shop ? { shops: [shop] } : {}),
+    ...(expandedId ? { selectedIds: [expandedId] } : {}),
+    ...(checkDate ? { scope: [checkDate] } : {}),
+  };
+  return { period: null, filters };
+}
+
+export function buildWeeklyAdviceAiPageDetails(input: {
+  platform: string;
+  names: readonly string[];
+  span?: { start: string; end: string } | null;
+  stockDate?: string | null;
+}): AiPageDetailsPayload {
+  const normalizedSpan = input.span ? normalizePeriod({ startDate: input.span.start, endDate: input.span.end }) : null;
+  const platform = input.platform.trim() ? clipText(input.platform) : "";
+  const stockNote = input.stockDate?.trim()
+    ? `每周推广建议（京准通30天SPU+财报保本线+广东仓库存截至${input.stockDate.trim()}）`
+    : "每周推广建议（京准通30天SPU+财报保本线+广东仓库存）";
+  const baseFilters: AiPageFilters = {
+    dataset: "workflow_jzt_weekly_advice",
+    ...(platform ? { platforms: [platform] } : {}),
+    scope: [clipText(stockNote)],
+  };
+  const shops = fitArrayFilter(baseFilters, "shops", uniqueClipped(input.names, 20));
+  const filters: AiPageFilters = {
+    ...baseFilters,
+    ...(shops.length ? { shops } : {}),
+  };
+  return {
+    ...(normalizedSpan ? { period: normalizedSpan } : {}),
+    filters,
+  };
+}
+
+export function buildFinanceAnnualProgressAiPageDetails(input: {
+  year: string;
+  cutoffMonth?: string | null;
+  items?: ReadonlyArray<{ platform: string; shopName: string }>;
+  page: number;
+}): AiPageDetailsPayload {
+  const year = clipText(input.year);
+  const cutoff = input.cutoffMonth?.trim() ? clipText(`财报截至${input.cutoffMonth.trim()}`) : "";
+  const months = clipList([year, cutoff], 2);
+  const baseFilters: AiPageFilters = {
+    dataset: "finance_annual_targets",
+    ...(months.length ? { months } : {}),
+    scope: [clipText(`${year}年店铺年度目标进度（第${input.page}页）`)],
+  };
+  const rawShops = (input.items ?? []).map(row => `${row.platform}·${row.shopName}`);
+  const shops = fitArrayFilter(baseFilters, "shops", clipList(rawShops, 20));
+  const filters: AiPageFilters = {
+    ...baseFilters,
+    ...(shops.length ? { shops } : {}),
+  };
+  return { period: null, filters };
 }
 
 export function serializeAiPageContextForSystemPrompt(context: AiPageContext): string {

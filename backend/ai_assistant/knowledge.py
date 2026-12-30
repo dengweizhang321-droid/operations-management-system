@@ -3,7 +3,7 @@
 import json
 import re
 from . import models as m
-from .policy import AiError, canonical, integer, record, text
+from .policy import AiError, canonical, choice, integer, record, text
 
 # Safety valve on how many active rows a single rank() call will stream and
 # score, not an everyday operating limit. The table has no bulk-seeding path
@@ -161,6 +161,14 @@ def search(query, principal, limit=4, *, category="", brand="", product_code="",
     if len(query) < 2:
         raise AiError("知识 query 至少 2 个字符")
     limit = integer(limit, "limit", 1, 8)
+    from .knowledge_rag_models import AiKnowledgeDocument, DOC_KINDS
+
+    category = text(category, "category", 100, empty=True) if category != "" else ""
+    brand = text(brand, "brand", 100, empty=True) if brand != "" else ""
+    product_code = text(product_code, "product_code", 120, empty=True) if product_code != "" else ""
+    sku_id = text(sku_id, "sku_id", 120, empty=True) if sku_id != "" else ""
+    doc_kind_clean = text(doc_kind, "doc_kind", 40, empty=True) if doc_kind != "" else ""
+    doc_kind = choice(doc_kind_clean, list(DOC_KINDS), "doc_kind") if doc_kind_clean else ""
     ranked, admission_truncated = rank(query, principal)
     items = []
     for row, score in ranked[:limit]:
@@ -211,7 +219,6 @@ def search(query, principal, limit=4, *, category="", brand="", product_code="",
         "items": items,
     }
     from . import knowledge_rag
-    from .knowledge_rag_models import AiKnowledgeDocument
     if AiKnowledgeDocument.objects.filter(status="active").exists():
         rag_res = knowledge_rag.hybrid_search(
             query,
@@ -223,8 +230,7 @@ def search(query, principal, limit=4, *, category="", brand="", product_code="",
             sku_id=sku_id,
             doc_kind=doc_kind,
         )
-        if rag_res.get("items"):
-            out["productKnowledge"] = rag_res
+        out["productKnowledge"] = rag_res
     return out
 
 

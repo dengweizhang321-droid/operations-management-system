@@ -17,7 +17,7 @@ import { AiMarkdown, SENTENCE_ERROR_REASON_OPTIONS } from "./ai-chat-workbench";
 import type { AiResearchPlan, AiSentenceErrorReason } from "@/lib/ai/model-generation";
 import type { AnalysisOptions } from "./ai-codex-analysis";
 import { renderAnalysisFencesToReadableMarkdown } from "@/lib/ai/codex-analysis";
-import { buildAiPageContextPrompt, type AiPageContext } from "@/lib/ai/page-context";
+import { buildAiPageContextPrompt, resolveAgentContextHandoffDraft, type AiPageContext } from "@/lib/ai/page-context";
 import AiPiBusinessActions from "./ai-pi-business-actions";
 import AiPiWorkspace, { commandFromDraft, type PiComposerStatus, type WorkspaceHandle, type WorkspacePanel } from "./ai-pi-workspace";
 import { ComposerOptions, ComposerPopover, ContextRing, Icon, ModelThinkingControl, thinkingLabel, type AiIconName } from "./ai-composer-controls";
@@ -406,7 +406,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
   const imageSizeOptions = ["1024x1024", "1024x1536", "1536x1024"] as const;
   const imageCapableProfiles = spaceProfiles.filter(profile => profile.imageAdmissions?.length);
   const imageGenReady = imageGenEnabled && !!imageProfileId;
-  const [draft, setDraft] = useState(initialContextPrompt);
+  const [draft, setDraft] = useState(() => resolveAgentContextHandoffDraft("", initialContextPrompt, initialPageContext));
   const summaryDraft = useRef("");
   const [scope, setScope] = useState({ warehouses: "", channels: "", platforms: "" });
   const [allowedScope, setAllowedScope] = useState<PiScope>(null);
@@ -503,7 +503,7 @@ export default function AiPiAgentView({ currentUser, initialContextPrompt = "", 
     const key = `${contextRequestId}:${combined}`;
     if (key === appliedPageContextKeyRef.current) return;
     appliedPageContextKeyRef.current = key;
-    setDraft(current => current.trim() ? current : combined);
+    setDraft(current => resolveAgentContextHandoffDraft(current, initialContextPrompt, initialPageContext));
   }, [initialContextPrompt, initialPageContext, contextRequestId]);
   useEffect(() => {
     const body = messageBody.current;

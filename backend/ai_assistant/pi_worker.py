@@ -1867,6 +1867,162 @@ def _create_with_reclaim_retry(op, payload):
         raise
 
 
+MAX_CONTAINER_INPUT_FILES = 20
+MAX_V1_INPUT_BYTES = 7 * 1024 * 1024
+SKILL_BUNDLE_ID = "sys-skill-packages"
+SKILL_BUNDLE_FILENAME = "enabled_skill_packages.zip"
+PROJECT_BUNDLE_ID = "sys-project-files"
+PROJECT_BUNDLE_FILENAME = "project_files.zip"
+
+
+def _append_system_materialized_files(op, principal, payload, files, *, v2: bool, quota_checked: bool = False):
+    """Materialize domain-permitted enabled skill packages & active owner project files into bounded input zips.
+
+    Runs strictly outside policy.mutation() locks and respects both v1 (<=7 MiB inline import) and
+    Codex v2 (quota + 512 KiB write_part + exact 4-key INPUT_FIELDS summary) container contracts.
+    """
+    import tempfile
+    from . import codex_artifacts, pi_service as service, projects, skill_packages
+    from .policy import AiError, canonical
+    from .skill_package_models import AiSkillPackage
+
+    if len(files) >= MAX_CONTAINER_INPUT_FILES:
+        return files
+
+    bundles: list[tuple[str, str, bytes]] = []
+    with tempfile.TemporaryDirectory(prefix="teruisi-sys-mount-") as tmp_root:
+        tmp_base = Path(tmp_root).resolve()
+        if AiSkillPackage.objects.filter(enabled=True).exists():
+            try:
+                allowed_domains = skill_packages.allowed_skill_domains_for_principal(principal)
+                tmp_skills_dir = tmp_base / "skills"
+                manifest = skill_packages.materialize_enabled_packages(
+                    tmp_skills_dir,
+                    allowed_domains=allowed_domains,
+                    max_total_bytes=4 * 1024 * 1024,
+                )
+                if manifest.get("packageCount", 0) > 0:
+                    zip_bytes = skill_packages.build_deterministic_zip(tmp_skills_dir)
+                    if zip_bytes:
+                        bundles.append((SKILL_BUNDLE_ID, SKILL_BUNDLE_FILENAME, zip_bytes))
+            except (AiError, ValueError, OSError) as exc:
+                logging.getLogger(__name__).warning(
+                    "pi_worker skipping skill package mount for session %s op %s: %s",
+                    op.session_id,
+                    op.id,
+                    exc,
+                )
+
+        is_ephemeral = bool(payload.get("ephemeral")) or service.is_session_ephemeral(op.session)
+        selection = payload.get("shopSelection")
+        if not is_ephemeral and selection is None:
+            explicit_pid = payload.get("projectId") if isinstance(payload.get("projectId"), str) else None
+            bound_project_id = projects.resolve_agent_bound_project_id(
+                op.session_id,
+                principal,
+                explicit_project_id=explicit_pid,
+                is_ephemeral=False,
+                selection=None,
+            )
+            if bound_project_id:
+                try:
+                    project = projects._get_project(bound_project_id, principal)
+                    if project.status == "active":
+                        tmp_proj_dir = tmp_base / "project_files"
+                        written = projects.materialize_project_files(
+                            bound_project_id,
+                            tmp_proj_dir,
+                            principal,
+                            max_total_bytes=2 * 1024 * 1024,
+                        )
+                        if written:
+                            proj_manifest = {
+                                "schemaVersion": 1,
+                                "projectId": project.id,
+                                "projectName": project.name,
+                                "fileCount": len(written),
+                                "files": [
+                                    {
+                                        "id": item["id"],
+                                        "fileName": item["fileName"],
+                                        "materializedName": item["materializedName"],
+                                        "sizeBytes": item["sizeBytes"],
+                                        "sha256": item["sha256"],
+                                        "truncated": item["truncated"],
+                                    }
+                                    for item in written
+                                ],
+                            }
+                            (tmp_proj_dir / "manifest.json").write_text(
+                                canonical(proj_manifest), encoding="utf-8"
+                            )
+                            zip_bytes = skill_packages.build_deterministic_zip(tmp_proj_dir)
+                            if zip_bytes:
+                                bundles.append((PROJECT_BUNDLE_ID, PROJECT_BUNDLE_FILENAME, zip_bytes))
+                except (AiError, ValueError, OSError) as exc:
+                    logging.getLogger(__name__).warning(
+                        "pi_worker skipping project file mount for session %s project %s: %s",
+                        op.session_id,
+                        bound_project_id,
+                        exc,
+                    )
+
+    if not bundles:
+        return files
+
+    v2_quota_ok = bool(quota_checked)
+    for sys_id, zip_name, zip_bytes in bundles:
+        if len(files) >= MAX_CONTAINER_INPUT_FILES:
+            break
+        size = len(zip_bytes)
+        if size <= 0:
+            continue
+        sha = hashlib.sha256(zip_bytes).hexdigest()
+        bundle_id = f"{sys_id}-{sha[:24]}"
+        current_bytes = sum(int(item.get("sizeBytes") or 0) for item in files)
+        if not v2:
+            if current_bytes + size > MAX_V1_INPUT_BYTES:
+                continue
+            files.append({
+                "id": bundle_id,
+                "fileName": zip_name,
+                "mimeType": "application/zip",
+                "sizeBytes": size,
+                "sha256": sha,
+                "base64": base64.b64encode(zip_bytes).decode("ascii"),
+            })
+        else:
+            if size > codex_artifacts.MAX_FILE or current_bytes + size > codex_artifacts.MAX_ROUND:
+                continue
+            if not v2_quota_ok:
+                service.principal_for_work(op)
+                capacity = codex_artifacts._command(op, {"action": "quota"}).get("capacity")
+                if capacity is not True:
+                    logging.getLogger(__name__).info(
+                        "pi_worker skipping v2 system bundle mount due to workspace capacity for op %s",
+                        op.id,
+                    )
+                    break
+                v2_quota_ok = True
+            summary = {"id": bundle_id, "fileName": zip_name, "sizeBytes": size, "sha256": sha}
+            for offset in range(0, size, codex_artifacts.PART):
+                chunk = zip_bytes[offset : offset + codex_artifacts.PART]
+                part_idx = offset // codex_artifacts.PART
+                service.principal_for_work(op)
+                reply = codex_artifacts._command(
+                    op,
+                    {
+                        **summary,
+                        "action": "write_part",
+                        "part": part_idx,
+                        "base64": base64.b64encode(chunk).decode("ascii"),
+                    },
+                )
+                codex_artifacts._check_part(reply, part_idx, sha)
+            files.append(summary)
+    return files
+
+
 def perform(op, stopped=None):
     from .pi_models import PiOperation, PiFile, PiSession, PiDispatch
     from .pi_gateway import freeze
@@ -1984,6 +2140,18 @@ def perform(op, stopped=None):
         from .pi_native import handoff_file
         for handoff_id in payload.get("handoffIds", []):
             files.append(handoff_file(handoff_id, op, principal))
+        if op.kind != "workspace:compact":
+            try:
+                _append_system_materialized_files(
+                    op,
+                    principal,
+                    payload,
+                    files,
+                    v2=v2,
+                    quota_checked=v2,
+                )
+            except service.PiWorkCanceled as error:
+                raise AiError("已在派发前取消", "pi_canceled_before_prompt", 409) from error
         from .pi_gateway import remaining_seconds
         remaining_ms = max(1, int(remaining_seconds(op)*1000))
         if op.kind == "workspace:compact":

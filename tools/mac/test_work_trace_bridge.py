@@ -88,12 +88,14 @@ class DwsBridgeFixesTests(unittest.TestCase):
         self.assertEqual(s_ms, expected_s)
         self.assertEqual(e_ms, expected_e)
 
-        # submitted with ISO -> yyyy-MM-dd
+        # submitted with ISO -> yyyy-MM-dd, --page 1, and --limit clamped to 20
         args_s, _ = dws_bridge.build_command_invocation(
             "oa.list",
-            {"box": "submitted", "start": "2026-12-28T10:00:00+08:00", "end": "2026-12-29T18:00:00+08:00"},
+            {"box": "submitted", "limit": 50, "start": "2026-12-28T10:00:00+08:00", "end": "2026-12-29T18:00:00+08:00"},
         )
         self.assertEqual(args_s[:2], ["oa", "+list-submitted"])
+        self.assertEqual(args_s[args_s.index("--page") + 1], "1")
+        self.assertEqual(args_s[args_s.index("--limit") + 1], "20")
         self.assertEqual(args_s[args_s.index("--create-time-from") + 1], "2026-12-28")
         self.assertEqual(args_s[args_s.index("--create-time-to") + 1], "2026-12-29")
 
@@ -331,6 +333,100 @@ class DwsBridgeFixesTests(unittest.TestCase):
             {"startDate": "2026-12-01", "endDate": "2026-12-10"},
         )
         self.assertEqual(bad_st, 422)
+
+    def test_trace_dingtalk_daily_real_dws_shapes_retry_and_cid_enrichment(self):
+        drive_attempts = {"op1": 0}
+
+        def fake_run(cli_args, **_kwargs):
+            cmd2 = tuple(cli_args[:2])
+            if cli_args[:3] == ["contact", "user", "get-self"]:
+                return 0, {
+                    "result": [
+                        {
+                            "isAdmin": True,
+                            "orgEmployeeModel": {
+                                "userId": "17067581360097279",
+                                "orgUserName": "测试管理员",
+                            },
+                        }
+                    ],
+                    "success": True,
+                }, ""
+            if cmd2 == ("chat", "+search-msg") and "--sender" in cli_args:
+                self.assertEqual(cli_args[cli_args.index("--sender") + 1], "17067581360097279")
+                return 0, {
+                    "messages": [
+                        {"conversationId": "cid-work", "sender": "测试管理员", "text": "推进定价", "createTime": "2026-12-29 18:00:00"},
+                        {"conversationId": "cid-noisy", "sender": "测试管理员", "text": "报数群应剔除", "createTime": "2026-12-29 18:05:00"},
+                    ]
+                }, ""
+            if cmd2 == ("chat", "+search-msg") and "--message-type" in cli_args:
+                return 0, {
+                    "messages": [
+                        {"conversationId": "cid-work", "sender": "同事甲", "fileName": "复盘.xlsx", "createTime": "2026-12-29 16:00:00"},
+                    ]
+                }, ""
+            if cmd2 == ("chat", "+recent-conversations"):
+                return 0, {
+                    "data": {
+                        "conversations": [
+                            {"conversationId": "cid-work", "name": "亿用管理层沟通群", "type": "group", "latestMessageTime": "2026-12-29T22:29:49+08:00"},
+                            {"conversationId": "cid-noisy", "name": "志高项目报数群", "type": "group", "latestMessageTime": "2026-12-29T21:00:00+08:00"},
+                        ]
+                    }
+                }, ""
+            if cmd2 == ("chat", "+chat-messages"):
+                return 0, {"messages": []}, ""
+            if cmd2 == ("drive", "+recent"):
+                op = cli_args[cli_args.index("--operate-type") + 1]
+                if op == "1":
+                    drive_attempts["op1"] += 1
+                    if drive_attempts["op1"] == 1:
+                        return 1, None, '{"ok":false,"error":{"subtype":"drive_pagination_page_read_failed","retryable":true,"message":"Internal server error"}}'
+                    return 0, {
+                        "data": {
+                            "items": [
+                                {"nodeId": "n-edit", "name": "2026年活动&日常价格表", "accessTime": "2026-12-29T16:29:48+08:00"},
+                            ]
+                        }
+                    }, ""
+                return 0, {"data": {"items": [{"nodeId": "n-view", "name": "8系列销售表", "accessTime": "2026-12-29T17:36:41+08:00"}]}}, ""
+            if cmd2 == ("oa", "+list-submitted"):
+                self.assertEqual(cli_args[cli_args.index("--page") + 1], "1")
+                self.assertEqual(cli_args[cli_args.index("--limit") + 1], "20")
+                return 0, {"data": {"instances": [{"processInstanceId": "sub-1", "title": "采购备货申请"}]}}, ""
+            if cmd2 == ("oa", "+list-executed"):
+                self.assertEqual(cli_args[cli_args.index("--page") + 1], "1")
+                self.assertEqual(cli_args[cli_args.index("--limit") + 1], "20")
+                return 0, {"data": {"instances": [{"processInstanceId": "exe-1", "title": "报销审批"}]}}, ""
+            if cmd2 == ("calendar", "+agenda"):
+                return 0, {"events": []}, ""
+            if cmd2 == ("todo", "+get-my-tasks"):
+                return 0, {"tasks": []}, ""
+            if cmd2 == ("report", "+outbox-list"):
+                return 0, {"reports": []}, ""
+            return 1, None, "unknown"
+
+        with patch.object(dws_bridge, "_run_dws", side_effect=fake_run):
+            status, body = dws_bridge.execute_command(
+                "trace.dingtalk_daily",
+                {"startDate": "2026-12-29", "endDate": "2026-12-29", "budgetSeconds": 15, "projectGroups": ["志高项目组"]},
+            )
+        self.assertEqual(status, 200)
+        res = body["result"]
+        self.assertTrue(res["selfResolved"])
+        self.assertEqual(drive_attempts["op1"], 2)
+        self.assertEqual(res["sectionStatus"]["driveRecent"], "ok")
+        self.assertEqual(res["sectionStatus"]["oaSubmitted"], "ok")
+        self.assertEqual(res["sectionStatus"]["oaExecuted"], "ok")
+        self.assertEqual([x["name"] for x in res["driveRecent"]["edited"]], ["2026年活动&日常价格表"])
+        self.assertEqual([x["name"] for x in res["driveRecent"]["viewed"]], ["8系列销售表"])
+        self.assertEqual(len(res["sentMessages"]), 1)
+        self.assertEqual(res["sentMessages"][0]["groupName"], "亿用管理层沟通群")
+        self.assertNotIn("_cid", res["sentMessages"][0])
+        self.assertEqual(res["chatFiles"][0]["groupName"], "亿用管理层沟通群")
+        self.assertNotIn("_cid", res["chatFiles"][0])
+        self.assertEqual(res["conversations"][0]["lastActiveAt"], "2026-12-29T22:29:49+08:00")
 
 
 class WorkTraceLocalBridgeTests(unittest.TestCase):

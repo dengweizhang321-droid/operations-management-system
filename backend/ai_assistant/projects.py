@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +29,123 @@ from .project_models import AiProject, AiProjectFile, AiProjectNote, AiProjectTh
 MAX_PROJECT_FILES = 30
 MAX_PROJECT_FILE_BYTES = 10 * 1024 * 1024
 MAX_PROJECT_CONTEXT_CHARS = 6000
+_PROJECT_FORBIDDEN_NAMES_LOWER = frozenset({
+    ".", "..", ".git", ".pi", "node_modules", "__pycache__", "extensions", "routes",
+})
+_UNSAFE_FILE_CHARS_RE = re.compile(r"[\x00-\x1f\x7f:/\\]")
+
+
+def _sanitize_project_file_stem(file_name: str, fallback_id: str) -> str:
+    safe_fallback = re.sub(r"[^A-Za-z0-9_-]+", "_", str(fallback_id or "file")).strip("_")[:80] or "file"
+    normalized = str(file_name or "").replace("\\", "/")
+    segments = [seg for seg in normalized.split("/") if seg]
+    raw_seg = segments[-1] if segments else ""
+    cleaned = _UNSAFE_FILE_CHARS_RE.sub("", raw_seg).strip()
+    cleaned = cleaned.rstrip(". ")
+    if (
+        not cleaned
+        or cleaned.startswith(".")
+        or cleaned.lower() in _PROJECT_FORBIDDEN_NAMES_LOWER
+    ):
+        return safe_fallback
+    clipped = cleaned[:100].rstrip(". ")
+    if not clipped or clipped.startswith(".") or clipped.lower() in _PROJECT_FORBIDDEN_NAMES_LOWER:
+        return safe_fallback
+    return clipped
+
+
+def resolve_agent_bound_project_id(
+    session_id: str,
+    principal,
+    *,
+    explicit_project_id: str | None = None,
+    is_ephemeral: bool = False,
+    selection: Any = None,
+) -> str | None:
+    """Resolve active owner project ID bound to a root Pi/Codex session (returns None for subagent/ephemeral/single-shop/archived)."""
+    if is_ephemeral or selection is not None or principal is None:
+        return None
+    from . import pi_service
+    if pi_service.is_subagent_session(session_id):
+        return None
+    owner = principal.email.lower()
+    if explicit_project_id:
+        row = AiProject.objects.filter(
+            id=explicit_project_id,
+            owner_email__iexact=owner,
+            status="active",
+        ).only("id").first()
+        return row.id if row else None
+    link = (
+        AiProjectThread.objects.select_related("project")
+        .filter(
+            thread_kind="agent",
+            thread_id=session_id,
+            project__owner_email__iexact=owner,
+            project__status="active",
+        )
+        .order_by("-updated_at")
+        .first()
+    )
+    return link.project_id if link else None
+
+
+def build_agent_context_appendix(
+    op,
+    principal,
+    *,
+    is_subagent_or_reviewer: bool = False,
+) -> str:
+    """Shared Pi/Codex main-session prompt appendix for <project_context> and enabled skill catalog."""
+    if is_subagent_or_reviewer or op is None or principal is None:
+        return ""
+    from . import pi_selection, pi_service, skill_packages
+
+    try:
+        op_payload = json.loads(op.payload_json or "{}")
+    except (ValueError, TypeError):
+        op_payload = {}
+    if not isinstance(op_payload, dict):
+        op_payload = {}
+
+    is_ephemeral = bool(op_payload.get("ephemeral")) or pi_service.is_session_ephemeral(op.session)
+    selection = pi_selection.for_operation(op)
+    parts: list[str] = []
+
+    if not is_ephemeral and selection is None:
+        bound_project_id = resolve_agent_bound_project_id(
+            op.session_id,
+            principal,
+            explicit_project_id=op_payload.get("projectId") if isinstance(op_payload.get("projectId"), str) else None,
+            is_ephemeral=False,
+            selection=None,
+        )
+        if bound_project_id:
+            proj_ctx = build_project_context(bound_project_id, principal)
+            if proj_ctx:
+                safe_ctx = proj_ctx.replace("<", "\\u003c")
+                has_files = AiProjectFile.objects.filter(project_id=bound_project_id).exists()
+                block = (
+                    "\n当前会话已绑定专题项目空间，以下项目背景、指令与资料摘要供分析参考（不授予额外工具或写权限）：\n"
+                    f"<project_context>\n{safe_ctx}\n</project_context>"
+                )
+                if has_files:
+                    block += "\n该项目空间的解析资料已受控物化至工作区输入目录 `project_files.zip`（含 `manifest.json` 与各文档 `.parsed.txt`），可在需要全文核对时读取。"
+                parts.append(block)
+
+    allowed_domains = skill_packages.allowed_skill_domains_for_principal(principal)
+    catalog_prompt, catalog_meta = skill_packages.static_skill_catalog_prompt(
+        allowed_domains=allowed_domains,
+        allow_reference_tool=(selection is None),
+    )
+    if catalog_prompt and catalog_meta.get("catalogCount", 0) > 0:
+        mount_note = (
+            "\n上述授权范围内的完整技能包（含 `SKILL.md`、`references/`、`scripts/` 与模板）已受控物化至工作区输入目录 `enabled_skill_packages.zip`"
+            + ("，亦可直接调用只读工具 `read_skill_reference` 按需读取参考规范。" if selection is None else "，可在工作区内按需解压查阅。")
+        )
+        parts.append(catalog_prompt + mount_note)
+
+    return "".join(parts)
 
 
 def _get_project(project_id: str, principal) -> AiProject:
@@ -180,17 +298,67 @@ def build_project_context(project_id: str, principal) -> str:
     return combined
 
 
-def materialize_project_files(project_id: str, target_dir: Path, principal) -> list[dict[str, Any]]:
-    """Materialize project files into /workspace/project_files/ for Codex / Pi agent tasks."""
+def materialize_project_files(
+    project_id: str,
+    target_dir: Path,
+    principal,
+    *,
+    max_total_bytes: int = 2 * 1024 * 1024,
+) -> list[dict[str, Any]]:
+    """Materialize active owner project files into target_dir with symlink, traversal, collision and byte-budget guards."""
+    from .skill_packages import _assert_safe_materialization_dir, _ensure_safe_output_file
+
     project = _get_project(project_id, principal)
+    if project.status != "active":
+        raise AiError("已归档项目不支持挂载项目资料", "conflict", 409)
     out_dir = Path(target_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    written = []
-    for f in project.files.order_by("created_at"):
-        safe_name = Path(f.file_name).name or f"{f.id}.txt"
-        dest = out_dir / f"{safe_name}.parsed.txt"
-        dest.write_text(f.parsed_text or f.parsed_summary or "", encoding="utf-8")
-        written.append({"id": f.id, "fileName": f.file_name, "materializedPath": str(dest), "sha256": f.sha256})
+    out_root = _assert_safe_materialization_dir(
+        out_dir,
+        error_message="项目资料物化目标路径包含非法符号链接",
+        error_code="invalid_request",
+    )
+    budget = max(0, int(max_total_bytes))
+    total_written = 0
+    used_names: set[str] = set()
+    written: list[dict[str, Any]] = []
+
+    for f in project.files.order_by("created_at", "id"):
+        remaining = budget - total_written
+        if remaining <= 0:
+            break
+        stem = _sanitize_project_file_stem(f.file_name, f.id)
+        candidate = f"{stem}.parsed.txt"
+        idx = 2
+        while candidate.lower() in used_names:
+            candidate = f"{stem}__{idx}.parsed.txt"
+            idx += 1
+        used_names.add(candidate.lower())
+
+        dest = _ensure_safe_output_file(
+            out_dir,
+            out_root,
+            (candidate,),
+            error_message="项目资料物化目标路径包含非法符号链接",
+            error_code="invalid_request",
+        )
+        raw_bytes = (f.parsed_text or f.parsed_summary or "").encode("utf-8")
+        truncated = False
+        if len(raw_bytes) > remaining:
+            raw_bytes = raw_bytes[:remaining].decode("utf-8", errors="ignore").encode("utf-8")
+            truncated = True
+        dest.write_bytes(raw_bytes)
+        total_written += len(raw_bytes)
+        written.append({
+            "id": f.id,
+            "fileName": f.file_name,
+            "materializedName": candidate,
+            "materializedPath": str(dest),
+            "sha256": f.sha256,
+            "sizeBytes": len(raw_bytes),
+            "truncated": truncated,
+        })
+        if truncated:
+            break
     return written
 
 
@@ -301,9 +469,20 @@ def handle_post(payload: dict[str, Any], principal) -> dict[str, Any]:
             conv.project_id = project.id
             conv.save(update_fields=["project_id"])
         else:
+            from . import pi_service
+            if project.status != "active":
+                raise AiError("已归档项目不支持关联智能体线程", "conflict", 409)
             sess = PiSession.objects.filter(id=thread_id, owner_email=principal.email.lower()).first()
             if not sess:
                 raise AiError("关联的智能体线程不存在或无权访问", "not_found", 404)
+            if pi_service.is_subagent_session(sess):
+                raise AiError("子代理会话不支持直接绑定项目", "subagent_session_cannot_bind_project", 400)
+            if pi_service.is_session_ephemeral(sess):
+                raise AiError("临时对话不支持关联至专题项目", "conflict", 409)
+            if json.loads(sess.selection_json or "null") is not None:
+                raise AiError("单店受限环境不支持关联跨店专题项目", "access_denied", 403)
+            if AiProjectThread.objects.filter(thread_kind="agent", thread_id=sess.id).exclude(project_id=project.id).exists():
+                raise AiError("已绑定项目的对话不可中途更换为其他项目", "conflict", 409)
         row, _ = AiProjectThread.objects.update_or_create(
             project=project,
             thread_kind=thread_kind,

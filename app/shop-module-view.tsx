@@ -1,6 +1,7 @@
 "use client";
 
 import { useAiPageDetails } from "./ai-page-context-provider";
+import { buildB2bAiPageDetails } from "@/lib/ai/page-context";
 import ModuleErrorBoundary from "./shell/module-error-boundary";
 import { createReloadableLazy, resetReloadableLazyScope } from "./shell/reloadable-lazy";
 import PromotionDiagnosticPanel from "./promotion-diagnostic-panel";
@@ -1933,6 +1934,17 @@ function ShopViewContent(props: ShopViewProps & {
   const switcher = !integrated && props.moduleView === "analysis" && netshopColumnModules.analysis && props.onContextChange ? <div className="overview-view-switch" role="group" aria-label="店铺分析视图">{(["panorama", "legacy"] as const).map(mode => <button type="button" key={mode} aria-pressed={(props.context?.analysisMode ?? "panorama") === mode} onClick={() => props.onContextChange!({ analysisMode: mode })}>{mode === "legacy" ? "原ERP分析" : "店铺全景"}</button>)}</div> : null;
   const Column = props.moduleView === "outlets" || props.moduleView === "analysis" && props.context?.analysisMode === "legacy" ? undefined : netshopColumnModules[props.moduleView];
   useAiPageDetails("shop", netshopColumnPageDetails(props.moduleView, props.context ?? defaultShopLocationContext, effectivePeriod.periodKind), Boolean(Column) && !b2bActive);
+  useAiPageDetails(
+    "shop",
+    buildB2bAiPageDetails({
+      startDate: effectivePeriod.startDate,
+      endDate: effectivePeriod.endDate,
+      periodKind: effectivePeriod.periodKind,
+      leftTab: "bu",
+    }),
+    b2bActive,
+    0,
+  );
   const returnNavigation = !b2bActive && (props.moduleView === "products" || props.moduleView === "analysis") && props.context?.returnTo && props.onReturn ? <div className="overview-view-switch"><button type="button" onClick={props.onReturn}>返回原范围</button></div> : null;
   if (!coldGateReleased && integrated) {
     return <><NetshopNavigation active={props.moduleView} b2bActive={b2bActive} trailing={cutoffChip} onChange={handleSelectNetshopView} onPrepareView={prepareNetshopView} onOpenB2b={() => { void b2bAnalysisCode.preload(); setB2bActive(true); }} onOpenCustomerService={() => props.onNavigate("customer_service", undefined, "manager")} /><ModuleLoadingState title="正在准备网店分析">正在同步平台授权范围与最新完整业务截至日…</ModuleLoadingState></>;

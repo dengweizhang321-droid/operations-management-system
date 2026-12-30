@@ -325,7 +325,7 @@ export default function SalesView({ range, customStartDate, customEndDate, curre
   useAiPageDetails("sales", {
     period: activeTab === "targets" ? null : { startDate: customStartDate, endDate: customEndDate },
     filters: activeTab === "targets" ? {} : { query: debouncedProductQuery.trim(), platforms: filters.platforms, outletKeys: filters.outletKeys, categories: filters.categories },
-  }, activeTab !== "category" && activeTab !== "finance");
+  }, activeTab !== "category" && activeTab !== "finance", activeTab === "targets" ? 0 : 1);
 
 
   const updateFilters = useCallback((next: SalesSharedFilters) => {

@@ -1,6 +1,8 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
+import { buildFinanceAnnualProgressAiPageDetails } from "@/lib/ai/page-context";
+import { useAiPageDetails } from "./ai-page-context-provider";
 import type { FinanceTarget } from "./module-view-shared";
 import { formatCurrencyFromCents } from "./module-view-shared";
 import { requestJson } from "@/lib/http/api-client";
@@ -70,6 +72,16 @@ export default function FinanceAnnualProgressView({ year, refreshKey, canManageT
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [retry, setRetry] = useState(0);
+  const annualAiDetails = useMemo(
+    () => buildFinanceAnnualProgressAiPageDetails({
+      year,
+      cutoffMonth: data?.cutoffMonth ?? null,
+      items: data?.items,
+      page,
+    }),
+    [data?.cutoffMonth, data?.items, page, year],
+  );
+  useAiPageDetails("sales", annualAiDetails);
   useEffect(() => {
     const controller = new AbortController();
     let active = true;

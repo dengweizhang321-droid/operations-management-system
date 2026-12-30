@@ -44,6 +44,7 @@ export const NETSHOP_JZT_CONFIRM_PATH = "/api/netshop/jzt/confirm";
 export const NETSHOP_JZT_PATROL_PATH = "/api/netshop/jzt/patrol";
 export const NETSHOP_JZT_CONFIG_PATH = "/api/netshop/jzt/config";
 export const NETSHOP_WEEKLY_REPORT_ARCHIVE_PATH = "/api/netshop/weekly-report/archive";
+export const NETSHOP_VERIFY_JD_PRODUCT_IMAGE_PATH = "/api/netshop/product-images/verify-jd-reference";
 
 const STATIC_PATHS = new Set([
   NETSHOP_ANALYSIS_RECORDS_PATH,
@@ -83,6 +84,7 @@ const STATIC_PATHS = new Set([
   NETSHOP_PROMOTION_DIAGNOSTIC_PATH,
   NETSHOP_CONSUMER_QUERY_PATH,
   NETSHOP_ASSET_UPLOADS_PATH,
+  NETSHOP_VERIFY_JD_PRODUCT_IMAGE_PATH,
 ]);
 const PRODUCT_IMAGE_METADATA_PATH = /^\/api\/netshop\/product-images\/[a-f0-9]{64}\/metadata$/;
 const encoder = new TextEncoder();

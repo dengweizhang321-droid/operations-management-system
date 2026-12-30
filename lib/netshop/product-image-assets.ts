@@ -13,6 +13,8 @@ const MAX_ASSET_RELATIONSHIPS = 1_000;
 const MAX_RELATIONSHIP_TARGET_LENGTH = 1_024;
 const MAX_PRODUCT_IMAGE_PIXELS = 40_000_000;
 const MAX_PRODUCT_IMAGE_DIMENSION = 16_384;
+const MAX_JD_PRODUCT_IMAGE_URL_LENGTH = 500;
+const JD_PRODUCT_IMAGE_HOST_RE = /^(?:img\d{1,2}|m)\.360buyimg\.com$/;
 const PRODUCT_IMAGE_OBJECT_PREFIX = "netshop-product-images/v1";
 
 export type TmallProductAssetImage = {
@@ -272,6 +274,88 @@ function sniffImage(bytes: Uint8Array): { mimeType: TmallProductAssetImage["mime
   if (validatePng(bytes)) return { mimeType: "image/png", extension: "png" };
   if (validateWebp(bytes)) return { mimeType: "image/webp", extension: "webp" };
   throw new Error("商品主图只接受结构完整、像素尺寸安全的 JPEG、PNG 或 WebP 图片");
+}
+
+export function sniffNetshopProductImage(
+  bytes: Uint8Array,
+): { mimeType: TmallProductAssetImage["mimeType"]; extension: string } {
+  return sniffImage(bytes);
+}
+
+function hasUnsafePathSegment(pathname: string): boolean {
+  if (pathname.length < 2 || !pathname.startsWith("/") || pathname.includes("\\")) {
+    return true;
+  }
+  if (/[\x00-\x1f\x7f]/.test(pathname)) return true;
+  return pathname.split("/").some((segment) => segment === "." || segment === "..");
+}
+
+export function normalizeAllowedJdProductImageUrl(raw: string): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > MAX_JD_PRODUCT_IMAGE_URL_LENGTH) return null;
+  if (/[\x00-\x1f\x7f\\#\s]/.test(trimmed)) return null;
+
+  let candidate: string;
+  if (trimmed.startsWith("//")) {
+    candidate = `https:${trimmed}`;
+  } else if (/^http:\/\//i.test(trimmed)) {
+    candidate = `https://${trimmed.slice(7)}`;
+  } else if (/^https:\/\//i.test(trimmed)) {
+    candidate = `https://${trimmed.slice(8)}`;
+  } else {
+    return null;
+  }
+
+  const afterScheme = candidate.slice(8);
+  const slashIndex = afterScheme.indexOf("/");
+  if (slashIndex <= 0) return null;
+  const rawAuthority = afterScheme.slice(0, slashIndex);
+  if (rawAuthority.includes(":") || rawAuthority.includes("@")) return null;
+  if (!JD_PRODUCT_IMAGE_HOST_RE.test(rawAuthority.toLowerCase())) return null;
+  const rawPathAndQuery = afterScheme.slice(slashIndex);
+  const queryIndex = rawPathAndQuery.indexOf("?");
+  const rawPath = queryIndex >= 0 ? rawPathAndQuery.slice(0, queryIndex) : rawPathAndQuery;
+  if (hasUnsafePathSegment(rawPath)) return null;
+
+  let decodedRawPath: string;
+  try {
+    decodedRawPath = decodeURIComponent(rawPath);
+  } catch {
+    return null;
+  }
+  if (hasUnsafePathSegment(decodedRawPath)) return null;
+
+  let url: URL;
+  try {
+    url = new URL(candidate);
+  } catch {
+    return null;
+  }
+
+  if (
+    url.protocol !== "https:"
+    || url.username !== ""
+    || url.password !== ""
+    || url.port !== ""
+    || url.hash !== ""
+  ) {
+    return null;
+  }
+
+  const hostname = url.hostname.toLowerCase();
+  if (!JD_PRODUCT_IMAGE_HOST_RE.test(hostname)) return null;
+
+  if (hasUnsafePathSegment(url.pathname)) return null;
+  let decodedPathname: string;
+  try {
+    decodedPathname = decodeURIComponent(url.pathname);
+  } catch {
+    return null;
+  }
+  if (hasUnsafePathSegment(decodedPathname)) return null;
+
+  return url.toString();
 }
 
 async function sha256(bytes: Uint8Array) {

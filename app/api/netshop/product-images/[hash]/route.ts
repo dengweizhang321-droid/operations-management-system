@@ -1,5 +1,5 @@
-import { authorizationErrorResponse, requireAppPrincipal } from "@/lib/auth/authorization";
-import { netshopPlatformsForPrincipal } from "@/lib/netshop/access";
+import { AuthorizationError, authorizationErrorResponse, requireAppPrincipal } from "@/lib/auth/authorization";
+import { netshopPlatformOptionsForPrincipal, requireSupportedInsightScope } from "@/lib/netshop/access";
 import {
   createDjangoNetshopService,
 } from "@/lib/django/netshop-service";
@@ -13,7 +13,11 @@ type RouteContext = { params: Promise<{ hash: string }> };
 export async function GET(request: Request, context: RouteContext) {
   try {
     const principal = await requireAppPrincipal();
-    netshopPlatformsForPrincipal(principal, ["天猫"]);
+    requireSupportedInsightScope(principal);
+    const allowedPlatforms = netshopPlatformOptionsForPrincipal(principal);
+    if (allowedPlatforms.length === 0) {
+      throw new AuthorizationError(403, "access_denied", "当前账号没有可读取的网店平台范围");
+    }
     const { hash } = await context.params;
     if (!/^[a-f0-9]{64}$/.test(hash)) return new Response("Not found", { status: 404 });
     const result = await createDjangoNetshopService().request<{ item?: StoredNetshopProductImage | null }>(

@@ -125,3 +125,47 @@ class WorkspaceTests(TestCase):
                 chat.messages(query, narrowed)
         with self.assertRaises(AiError):
             normalize(self.context("customer_service", filters={"query": "private fixture"}))
+
+    def test_central_ai_workspace_accepts_cross_module_handoff_context(self):
+        import json
+
+        cs_ctx = self.context(
+            "customer_service",
+            view="manager",
+            filters={"dataset": "jd_cs_manager", "platforms": ["京东"]},
+        )
+        cs_res = self.ask("ai-handoff-cs", module="ai", pageContext=cs_ctx)
+        cs_ws = m.AiConversationWorkspace.objects.get(conversation_id=cs_res["conversationId"])
+        self.assertEqual(cs_ws.module_key, "ai")
+        stored_cs = json.loads(cs_ws.page_context_json)
+        self.assertEqual(stored_cs["module"], "customer_service")
+        self.assertEqual(stored_cs["view"], "manager")
+        self.assertEqual(stored_cs["filters"]["dataset"], "jd_cs_manager")
+
+        # Subsequent turn in the same "ai" workspace inherits the cross-module context intact
+        self.ask("ai-handoff-cs-next", module="ai", conversationId=cs_res["conversationId"])
+        cs_ws.refresh_from_db()
+        self.assertEqual(cs_ws.module_key, "ai")
+        self.assertEqual(json.loads(cs_ws.page_context_json), stored_cs)
+        detail = chat.messages({"conversationId": cs_res["conversationId"], "workspaceModule": "ai"}, self.owner)
+        self.assertEqual(detail["conversation"]["workspaceModule"], "ai")
+        self.assertEqual(detail["conversation"]["pageContext"]["module"], "customer_service")
+
+        b2b_ctx = self.context("shop", view="outlets", filters={"dataset": "jd_b2b", "platforms": ["京东"]})
+        b2b_res = self.ask("ai-handoff-b2b", module="ai", pageContext=b2b_ctx)
+        b2b_ws = m.AiConversationWorkspace.objects.get(conversation_id=b2b_res["conversationId"])
+        self.assertEqual(b2b_ws.module_key, "ai")
+        self.assertEqual(json.loads(b2b_ws.page_context_json)["filters"]["dataset"], "jd_b2b")
+
+        # Privacy & schema guards remain strictly enforced even for workspaceModule="ai"
+        with self.assertRaises(AiError):
+            self.ask(
+                "ai-handoff-cs-private",
+                module="ai",
+                pageContext=self.context("customer_service", view="manager", filters={"query": "顾客隐私"}),
+            )
+
+        # Non-"ai" business module drawers still reject mismatched pageContext modules
+        with self.assertRaises(AiError) as ctx_err:
+            self.ask("sales-mismatch", module="sales", pageContext=self.context("inventory"))
+        self.assertIn("页面上下文与会话板块不一致", str(ctx_err.exception))

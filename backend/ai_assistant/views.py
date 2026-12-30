@@ -38,6 +38,7 @@ from .policy import (
     boolean,
     canonical,
     cas,
+    choice,
     current_principal,
     digest,
     fields,
@@ -45,6 +46,7 @@ from .policy import (
     mutation,
     revision,
     authority,
+    text,
     uid,
 )
 
@@ -306,7 +308,6 @@ def _dispatch(request, path=""):
             else {}
         )
         consumer_read = root == "consumer" and payload.get("operation") in {
-            "knowledge",
             "memory-recall",
             "analysis-describe",
             "datasets-describe",
@@ -314,7 +315,7 @@ def _dispatch(request, path=""):
             "skill-reference-read",
         }
         credential_read = root == "consumer" and payload.get("operation") in {
-            "model-runtime", "model-list"}
+            "model-runtime", "model-list", "knowledge"}
         # Cost summary aggregates chat receipts and Pi dispatch ledgers, which
         # only the writer role may read (the reader role is deliberately
         # denied those tables), so it is routed like the model admin GET.
@@ -1388,9 +1389,77 @@ def consumer(payload, principal, request_id):
         fields(payload, {"operation"}, {"operation"})
         return sandbox.describe()
     if operation == "knowledge":
-        fields(payload, {"operation", "query", "limit"})
+        from .knowledge_rag_models import DOC_KINDS
+
+        fields(
+            payload,
+            {
+                "operation",
+                "query",
+                "limit",
+                "category",
+                "brand",
+                "product_code",
+                "sku_id",
+                "doc_kind",
+                "productCode",
+                "skuId",
+                "docKind",
+            },
+        )
+        category = (
+            text(payload["category"], "category", 100, empty=True)
+            if "category" in payload
+            else ""
+        )
+        brand = (
+            text(payload["brand"], "brand", 100, empty=True)
+            if "brand" in payload
+            else ""
+        )
+        product_code_primary = (
+            text(payload["product_code"], "product_code", 120, empty=True)
+            if "product_code" in payload
+            else ""
+        )
+        product_code_alias = (
+            text(payload["productCode"], "productCode", 120, empty=True)
+            if "productCode" in payload
+            else ""
+        )
+        product_code = product_code_primary or product_code_alias
+        sku_id_primary = (
+            text(payload["sku_id"], "sku_id", 120, empty=True)
+            if "sku_id" in payload
+            else ""
+        )
+        sku_id_alias = (
+            text(payload["skuId"], "skuId", 120, empty=True)
+            if "skuId" in payload
+            else ""
+        )
+        sku_id = sku_id_primary or sku_id_alias
+        doc_kind_primary = (
+            text(payload["doc_kind"], "doc_kind", 40, empty=True)
+            if "doc_kind" in payload
+            else ""
+        )
+        doc_kind_alias = (
+            text(payload["docKind"], "docKind", 40, empty=True)
+            if "docKind" in payload
+            else ""
+        )
+        doc_kind_raw = doc_kind_primary or doc_kind_alias
+        doc_kind = choice(doc_kind_raw, list(DOC_KINDS), "doc_kind") if doc_kind_raw else ""
         return knowledge.search(
-            payload.get("query"), principal, payload.get("limit", 4)
+            payload.get("query"),
+            principal,
+            payload.get("limit", 4),
+            category=category,
+            brand=brand,
+            product_code=product_code,
+            sku_id=sku_id,
+            doc_kind=doc_kind,
         )
     raise AiError("AI consumer 操作不在白名单")
 

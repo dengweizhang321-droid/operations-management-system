@@ -953,12 +953,17 @@ export const aiToolRegistry = [
   {
     name: "search_system_knowledge",
     title: "检索系统口径与知识",
-    description: "检索版本化、可追溯的系统规则、业务指标口径和身份映射知识。只返回稳定解释，不返回当前经营数字；需要当前数据时仍应调用对应数据工具。",
+    description: "检索版本化、可追溯的系统规则、业务指标口径、身份映射知识以及产品知识库（Hybrid RAG：产品规格参数表、说明书与售后问答）。只返回稳定解释与产品知识片段，不返回当前经营数字；需要当前数据时仍应调用对应数据工具。",
     inputSchema: {
       type: "object",
       properties: {
         query: { type: "string", minLength: 2, maxLength: 80, description: "要检索的口径、规则或映射问题。" },
         limit: { type: "integer", minimum: 1, maximum: 8, default: 4 },
+        category: { type: "string", minLength: 1, maxLength: 100, description: "可选，按产品品类/类目过滤（如 直饮机、开水器、净水器）。" },
+        brand: { type: "string", minLength: 1, maxLength: 100, description: "可选，按品牌过滤（如 志高）。" },
+        product_code: { type: "string", minLength: 1, maxLength: 120, description: "可选，按货品编码/产品型号过滤（如 ZG-70L）。" },
+        sku_id: { type: "string", minLength: 1, maxLength: 120, description: "可选，按平台 SKU ID 或条码过滤。" },
+        doc_kind: { type: "string", enum: ["structured_table", "manual_doc", "after_sales_qa", "policy_doc"], description: "可选，按产品知识文档类型精确过滤。" },
       },
       required: ["query"],
       additionalProperties: false,
@@ -971,7 +976,10 @@ export const aiToolRegistry = [
     // data, so a single-shop environment withholds nothing here. See the premise
     // recorded in backend/ai_assistant/knowledge.py search().
     execution: piReadOnly({ ...synchronousReadOnlyExecution, maxCallsPerRequest: 2 }),
-    handler: (args, context) => searchAiKnowledge(args, context.principal, { signal: context.signal }),
+    handler: (args, context) => searchAiKnowledge(args, context.principal, {
+      signal: context.signal,
+      requestId: context.invocationId ?? context.requestId,
+    }),
   },
   {
     name: "search_personal_memory",
@@ -1136,7 +1144,7 @@ export const aiToolRegistry = [
     execution: {
       environment: "worker_inline",
       mode: "direct",
-      allowedSurfaces: ["ai_chat", "codex_mcp", "test"],
+      allowedSurfaces: ["ai_chat", "dingtalk_chat", "codex_mcp", "pi_agent", "test"],
       timeoutMs: 12_000,
       maxResultCharacters: 40_000,
       maxCallsPerRequest: 6,
@@ -2293,7 +2301,7 @@ export const aiToolRegistry = [
     risk: "read_only",
     allowedRoles: allRoles,
     scopePolicy: "principal_scope",
-    execution: { ...synchronousReadOnlyExecution, timeoutMs: JD_BATCH3_AI_TIMEOUT_MS, maxResultCharacters: JD_BATCH3_AI_MAX_CHARACTERS, maxCallsPerRequest: 4 },
+    execution: piReadOnly({ ...dingTalkReadOnlyExecution, timeoutMs: JD_BATCH3_AI_TIMEOUT_MS, maxResultCharacters: JD_BATCH3_AI_MAX_CHARACTERS, maxCallsPerRequest: 4 }),
     handler: getJdCsManagerForAi,
   },
   {
@@ -2306,7 +2314,7 @@ export const aiToolRegistry = [
     risk: "read_only",
     allowedRoles: allRoles,
     scopePolicy: "principal_scope",
-    execution: { ...synchronousReadOnlyExecution, timeoutMs: JD_BATCH3_AI_TIMEOUT_MS, maxResultCharacters: JD_BATCH3_AI_MAX_CHARACTERS, maxCallsPerRequest: 4 },
+    execution: piReadOnly({ ...dingTalkReadOnlyExecution, timeoutMs: JD_BATCH3_AI_TIMEOUT_MS, maxResultCharacters: JD_BATCH3_AI_MAX_CHARACTERS, maxCallsPerRequest: 4 }),
     handler: getJdHotKeywordsForAi,
   },
   {
@@ -2319,7 +2327,7 @@ export const aiToolRegistry = [
     risk: "read_only",
     allowedRoles: allRoles,
     scopePolicy: "principal_scope",
-    execution: { ...synchronousReadOnlyExecution, timeoutMs: JD_BATCH3_AI_TIMEOUT_MS, maxResultCharacters: JD_BATCH3_AI_MAX_CHARACTERS, maxCallsPerRequest: 4 },
+    execution: piReadOnly({ ...dingTalkReadOnlyExecution, timeoutMs: JD_BATCH3_AI_TIMEOUT_MS, maxResultCharacters: JD_BATCH3_AI_MAX_CHARACTERS, maxCallsPerRequest: 4 }),
     handler: getJdSkuKeywordRanksForAi,
   },
   {

@@ -61,7 +61,7 @@ beforeEach(() => {
 });
 afterEach(() => { globalThis.fetch = originalFetch; });
 
-test("each tool is one complete central entry on the explicit chat surfaces only", () => {
+test("each tool is one complete central entry on the explicit read-only chat, DingTalk and Pi surfaces", () => {
   validateToolRegistry(aiToolRegistry);
   for (const item of cases) {
     const matches = aiToolRegistry.filter(e => e.name === item.name);
@@ -72,7 +72,7 @@ test("each tool is one complete central entry on the explicit chat surfaces only
     assert.equal(entry.annotations.readOnlyHint, true);
     assert.equal(entry.scopePolicy, "principal_scope");
     assert.equal(entry.inputSchema.additionalProperties, false);
-    assert.deepEqual(entry.execution.allowedSurfaces, ["ai_chat", "ai_agent", "codex_mcp", "test"]);
+    assert.deepEqual(entry.execution.allowedSurfaces, ["ai_chat", "ai_agent", "codex_mcp", "test", "dingtalk_chat", "pi_agent"]);
     assert.equal(entry.execution.environment, "worker_inline");
     assert.equal(entry.execution.mode, "direct");
     assert.equal(entry.execution.maxResultCharacters, tools.JD_BATCH3_AI_MAX_CHARACTERS);
@@ -83,7 +83,7 @@ test("each tool is one complete central entry on the explicit chat surfaces only
         assert.equal(getAnthropicTools(actor, surface, aiToolRegistry).find(t => t.name === item.name)?.input_schema, entry.inputSchema);
         assert.equal(getVisibleToolCatalog(actor, surface, aiToolRegistry).find(t => t.name === item.name)?.inputSchema, entry.inputSchema);
       }
-      for (const surface of ["dingtalk_chat", "pi_agent", "ai_sandbox", "market_ai", "customer_service_ai", "business_collection"] as const) {
+      for (const surface of ["ai_sandbox", "market_ai", "customer_service_ai", "business_collection"] as const) {
         assert.equal(getOpenAiTools(actor, surface, aiToolRegistry).some(t => t.function.name === item.name), false, `${item.name} on ${surface}`);
       }
     }

@@ -16,6 +16,7 @@ const { aiToolRegistry } = await import("../lib/ai/tool-registry");
 
 test("DingTalk opt-in explicitly covers all business modules with read-only tools", () => {
   const admin = { email: "fixture@example.invalid", displayName: "Fixture", role: "admin" as const, scope: null };
+  const analyst = { email: "analyst@example.invalid", displayName: "Analyst", role: "analyst" as const, scope: null };
   const admitted = getToolsForPrincipal(admin, "dingtalk_chat", aiToolRegistry);
   const names = admitted.map((entry) => entry.name).sort();
   assert.deepEqual(names, [
@@ -30,7 +31,10 @@ test("DingTalk opt-in explicitly covers all business modules with read-only tool
     "get_import_status",
     "get_inventory_health",
     "get_inventory_page_data",
+    "get_jd_cs_manager",
+    "get_jd_hot_keywords",
     "get_jd_self_operated_reconciliation",
+    "get_jd_sku_keyword_ranks",
     "get_market_benchmark_groups",
     "get_market_brand_analysis",
     "get_market_filter_options",
@@ -67,9 +71,26 @@ test("DingTalk opt-in explicitly covers all business modules with read-only tool
     "prepare_workflow_operation_action_draft",
     "query_dingtalk_workspace",
     "query_system_dataset",
+    "read_skill_reference",
     "run_pandas_analysis",
     "search_system_data",
   ].sort());
+  const analystNames = getToolsForPrincipal(analyst, "dingtalk_chat", aiToolRegistry).map((entry) => entry.name).sort();
+  for (const required of ["get_jd_cs_manager", "get_jd_hot_keywords", "get_jd_sku_keyword_ranks", "read_skill_reference"]) {
+    assert.ok(analystNames.includes(required), `analyst must see ${required} on dingtalk_chat`);
+  }
+  for (const adminOnly of [
+    "generate_business_file",
+    "get_daily_work_traces",
+    "get_system_autoimport_status",
+    "prepare_auxiliary_config_action_draft",
+    "prepare_dingtalk_action_draft",
+    "prepare_inventory_plan_action_draft",
+    "prepare_workflow_operation_action_draft",
+    "query_dingtalk_workspace",
+  ]) {
+    assert.equal(analystNames.includes(adminOnly), false, `analyst must not see admin-only ${adminOnly} on dingtalk_chat`);
+  }
   for (const entry of admitted) {
     assert.equal(entry.risk, "read_only", `${entry.name} must be read_only on dingtalk_chat`);
   }
