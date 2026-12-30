@@ -1169,8 +1169,23 @@ def follow_up(command: str, params: dict[str, Any], parsed: Any) -> tuple[list[s
 
 
 _DEFAULT_TRACE_EXCLUDE_GROUPS = ("志高项目报数群",)
-_DEFAULT_TRACE_PROJECT_GROUPS = ("志高项目组", "志高项目价格问题处理群")
+_DEFAULT_TRACE_PROJECT_GROUPS = (
+    "运营部",
+    "志高项目组",
+    "志高项目价格问题处理群",
+    "天猫志高品牌组",
+    "【天猫渠道】-店长客服日常沟通群",
+    "京东志高品牌组",
+    "【京东-抖音渠道】-店长客服日常售前售后沟通群",
+    "京东仓入仓/差异对接群",
+    "拼多多志高品牌组",
+    "【拼多多渠道】-店长客服沟通群",
+    "京东/拼多多安德安装对接",
+)
+_STOCK_PLAN_GROUP_NAME = "志高/特睿思备货计划群"
 _TRACE_BOT_MARKER = "志高助手"
+_DIRECT_BOT_TITLE_MARKERS = ("助手", "机器人", "通知", "小秘书")
+_DIRECT_BOT_EXACT_TITLES = frozenset({"志高助手", "钉钉管理助手"})
 
 
 def _extract_list_from_dws(payload: Any, candidate_keys: tuple[str, ...]) -> list[dict[str, Any]]:
@@ -1225,10 +1240,10 @@ def _ts_to_shanghai_iso(val: Any) -> str | None:
         return None
 
 
-def _extract_self_identity(payload: Any) -> tuple[str, str]:
-    """Extract (self_id, self_name) in memory only; never returned directly to callers."""
+def _extract_self_identity_full(payload: Any) -> tuple[str, str, str]:
+    """Extract (user_id, open_dingtalk_id, self_name) in memory only; never returned directly to callers."""
     if not isinstance(payload, (dict, list)):
-        return "", ""
+        return "", "", ""
     containers: list[dict[str, Any]] = []
     queue: list[tuple[Any, int]] = [(payload, 0)]
     while queue:
@@ -1247,14 +1262,21 @@ def _extract_self_identity(payload: Any) -> tuple[str, str]:
             v = node.get(k)
             if isinstance(v, (dict, list)):
                 queue.append((v, depth + 1))
-    self_id = ""
+    user_id = ""
+    open_dingtalk_id = ""
     self_name = ""
     for c in containers:
-        if not self_id:
-            for id_key in ("userId", "userid", "orgUserId", "openDingTalkId", "staffId", "id"):
+        if not user_id:
+            for id_key in ("userId", "userid", "orgUserId", "staffId", "id"):
                 cand = _clean_str(c.get(id_key), 128)
                 if cand:
-                    self_id = cand
+                    user_id = cand
+                    break
+        if not open_dingtalk_id:
+            for oid_key in ("openDingTalkId", "open_dingtalk_id", "openId", "openid"):
+                cand = _clean_str(c.get(oid_key), 128)
+                if cand:
+                    open_dingtalk_id = cand
                     break
         if not self_name:
             for name_key in ("orgUserName", "name", "nick", "displayName", "userName"):
@@ -1262,7 +1284,36 @@ def _extract_self_identity(payload: Any) -> tuple[str, str]:
                 if cand:
                     self_name = cand
                     break
-    return self_id, self_name
+    return user_id, open_dingtalk_id, self_name
+
+
+def _extract_self_identity(payload: Any) -> tuple[str, str]:
+    """Backward-compatible helper returning (open_dingtalk_id or user_id, self_name)."""
+    user_id, open_dingtalk_id, self_name = _extract_self_identity_full(payload)
+    return (open_dingtalk_id or user_id), self_name
+
+
+def _msg_sender_id(msg: dict[str, Any]) -> str:
+    for key in ("senderId", "senderOpenId", "openSenderId"):
+        val = _clean_str(msg.get(key), 128)
+        if val:
+            return val
+    sender = msg.get("sender") or msg.get("from")
+    if isinstance(sender, dict):
+        for key in ("openDingTalkId", "senderId", "id", "userId"):
+            val = _clean_str(sender.get(key), 128)
+            if val:
+                return val
+    return ""
+
+
+def _is_bot_direct_title(title: str) -> bool:
+    t = (title or "").strip()
+    if not t:
+        return True
+    if t in _DIRECT_BOT_EXACT_TITLES:
+        return True
+    return any(marker in t for marker in _DIRECT_BOT_TITLE_MARKERS)
 
 
 def _msg_group_name(msg: dict[str, Any]) -> str:
@@ -1296,10 +1347,20 @@ def _msg_sender_name(msg: dict[str, Any]) -> str:
 
 
 def _msg_text_body(msg: dict[str, Any], max_len: int = 240) -> str:
-    for key in ("text", "content", "summary", "body", "message", "msgText"):
+    for key in ("text", "content", "msgContent", "summary", "body", "message", "msgText"):
         val = msg.get(key)
         if isinstance(val, str) and val.strip():
-            return " ".join(val.split())[:max_len]
+            s = val.strip()
+            if s.startswith("{") and s.endswith("}"):
+                try:
+                    parsed = json.loads(s)
+                except ValueError:
+                    parsed = None
+                if isinstance(parsed, dict):
+                    inner = parsed.get("text") or parsed.get("content") or parsed.get("title") or parsed.get("fileName")
+                    if isinstance(inner, str) and inner.strip():
+                        return " ".join(inner.split())[:max_len]
+            return " ".join(s.split())[:max_len]
         if isinstance(val, dict):
             inner = val.get("text") or val.get("content") or val.get("title") or val.get("fileName")
             if isinstance(inner, str) and inner.strip():
@@ -1489,7 +1550,7 @@ def _handle_trace_dingtalk_daily(p: dict[str, Any]) -> tuple[int, dict[str, Any]
             "message": "trace.dingtalk_daily 日期跨度必须在 1~7 天内且 endDate >= startDate",
         }
 
-    budget_seconds = _clamp_int(p.get("budgetSeconds"), 18, 6, 40)
+    budget_seconds = _clamp_int(p.get("budgetSeconds"), 18, 6, 60)
     raw_exclude = p.get("excludeGroups")
     exclude_groups = (
         [_clean_str(x, 120) for x in raw_exclude if _clean_str(x, 120)]
@@ -1515,6 +1576,14 @@ def _handle_trace_dingtalk_daily(p: dict[str, Any]) -> tuple[int, dict[str, Any]
     warnings: list[str] = []
     warnings_lock = threading.Lock()
     section_status: dict[str, str] = {}
+
+    self_lock = threading.Lock()
+    self_ready = threading.Event()
+    self_info: dict[str, Any] = {"userId": "", "openId": "", "name": "", "resolved": False}
+
+    conv_lock = threading.Lock()
+    conv_ready = threading.Event()
+    conv_state: dict[str, Any] = {"status": "", "directTargets": []}
 
     def _add_warning(msg: str) -> None:
         with warnings_lock:
@@ -1556,17 +1625,29 @@ def _handle_trace_dingtalk_daily(p: dict[str, Any]) -> tuple[int, dict[str, Any]
         return "error", None
 
     def task_sent_messages() -> tuple[str, dict[str, Any]]:
-        # Resolve self identity inside this task so other 7 tasks start immediately in parallel.
-        self_st, self_payload = _run_bounded("self", ["contact", "user", "get-self", "--format", "json"], cap=8)
-        self_id, _ = _extract_self_identity(self_payload) if self_st == "ok" else ("", "")
-        if not self_id:
+        # Resolve self identity inside this task so other tasks start immediately in parallel.
+        self_user_id, self_open_id, self_name = "", "", ""
+        try:
+            self_st, self_payload = _run_bounded("self", ["contact", "user", "get-self", "--format", "json"], cap=8)
+            if self_st == "ok":
+                self_user_id, self_open_id, self_name = _extract_self_identity_full(self_payload)
+        finally:
+            with self_lock:
+                self_info["userId"] = self_user_id
+                self_info["openId"] = self_open_id
+                self_info["name"] = self_name
+                self_info["resolved"] = bool(self_open_id or self_user_id)
+            self_ready.set()
+
+        sender_query_id = self_open_id or self_user_id
+        if not sender_query_id:
             _add_warning("self: unable_to_resolve_self_id")
             return "skipped", {"selfResolved": False, "items": []}
         st, data = _run_bounded(
             "sentMessages",
             [
                 "chat", "+search-msg",
-                "--sender", self_id,
+                "--senders", sender_query_id,
                 "--start", start_iso,
                 "--end", end_iso,
                 "--no-reactions",
@@ -1580,6 +1661,10 @@ def _handle_trace_dingtalk_daily(p: dict[str, Any]) -> tuple[int, dict[str, Any]
         items = _extract_list_from_dws(data, ("messages", "items", "list", "records"))
         cleaned: list[dict[str, Any]] = []
         for m in items:
+            # Guard against DWS returning other senders when filtering by sender.
+            msg_sid = _msg_sender_id(m)
+            if self_open_id and msg_sid and msg_sid != self_open_id:
+                continue
             gname = _msg_group_name(m)
             sname = _msg_sender_name(m)
             raw_t = m.get("createAt") or m.get("createTime") or m.get("sendTime") or m.get("timestamp") or m.get("time")
@@ -1635,56 +1720,66 @@ def _handle_trace_dingtalk_daily(p: dict[str, Any]) -> tuple[int, dict[str, Any]
         return "ok", cleaned[:80]
 
     def task_conversations() -> tuple[str, dict[str, Any]]:
-        st, data = _run_bounded(
-            "conversations",
-            [
-                "chat", "+recent-conversations",
-                "--start", start_iso,
-                "--end", end_iso,
-                "--limit", "50",
-                "--page-limit", "2",
-                "--format", "json",
-            ],
-        )
-        if st != "ok":
-            return st, {"items": [], "cidMap": {}}
-        raw_convs = _extract_list_from_dws(data, ("conversations", "chats", "items", "list"))
-        convs: list[dict[str, Any]] = []
-        cid_map: dict[str, str] = {}
-        for c in raw_convs:
-            title = _clean_str(c.get("title") or c.get("name") or c.get("groupName") or "", 200)
-            cid = _clean_str(c.get("conversationId") or c.get("cid") or "", 200)
-            if cid and title:
-                cid_map[cid] = title
-            if _is_excluded_group(title, exclude_set):
-                continue
-            convs.append({
-                "title": title,
-                "type": _clean_str(c.get("type") or c.get("chatType") or "", 32),
-                "lastActiveAt": _ts_to_shanghai_iso(
-                    c.get("latestMessageTime")
-                    or c.get("lastMessageTime")
-                    or c.get("lastActiveTime")
-                    or c.get("updateTime")
-                    or c.get("modifyTime")
-                ),
-                "messageCount": c.get("messageCount") if isinstance(c.get("messageCount"), int) else None,
-            })
-        return "ok", {"items": convs[:50], "cidMap": cid_map}
+        st = "error"
+        direct_targets: list[dict[str, str]] = []
+        try:
+            st, data = _run_bounded(
+                "conversations",
+                [
+                    "chat", "+recent-conversations",
+                    "--start", start_iso,
+                    "--end", end_iso,
+                    "--limit", "50",
+                    "--page-limit", "2",
+                    "--format", "json",
+                ],
+            )
+            if st != "ok":
+                return st, {"items": [], "cidMap": {}}
+            raw_convs = _extract_list_from_dws(data, ("conversations", "chats", "items", "list"))
+            convs: list[dict[str, Any]] = []
+            cid_map: dict[str, str] = {}
+            for c in raw_convs:
+                title = _clean_str(c.get("title") or c.get("name") or c.get("groupName") or "", 200)
+                cid = _clean_str(c.get("conversationId") or c.get("cid") or "", 200)
+                conv_type = _clean_str(c.get("type") or c.get("chatType") or "", 32)
+                if cid and title:
+                    cid_map[cid] = title
+                if cid and conv_type.lower() in ("direct", "single", "dm"):
+                    direct_targets.append({"cid": cid, "title": title})
+                if _is_excluded_group(title, exclude_set):
+                    continue
+                convs.append({
+                    "title": title,
+                    "type": conv_type,
+                    "lastActiveAt": _ts_to_shanghai_iso(
+                        c.get("latestMessageTime")
+                        or c.get("lastMessageTime")
+                        or c.get("lastActiveTime")
+                        or c.get("updateTime")
+                        or c.get("modifyTime")
+                    ),
+                    "messageCount": c.get("messageCount") if isinstance(c.get("messageCount"), int) else None,
+                })
+            return "ok", {"items": convs[:50], "cidMap": cid_map}
+        finally:
+            with conv_lock:
+                conv_state["status"] = st
+                conv_state["directTargets"] = direct_targets
+            conv_ready.set()
 
     def task_project_groups() -> tuple[str, list[dict[str, Any]]]:
         # Query configured projectGroups directly so noisy groups never crowd them out.
         target_groups = [g for g in project_groups if g and not _is_excluded_group(g, exclude_set)]
         if not target_groups:
             return "ok", []
-        proj_results: list[dict[str, Any]] = []
-        statuses: list[str] = []
-        for gname in target_groups[:6]:
+        max_groups = 12 if budget_seconds > 22 else 4
+        selected_groups = target_groups[:max_groups]
+
+        def _fetch_one_group(gname: str) -> tuple[str, dict[str, Any]]:
             if _remaining_timeout(12) <= 0:
                 _add_warning(f"projectGroup:{gname}: budget_exhausted")
-                statuses.append("timeout")
-                proj_results.append({"groupName": gname, "status": "timeout", "messages": []})
-                break
+                return "timeout", {"groupName": gname, "status": "timeout", "messages": []}
             gst, gdata = _run_bounded(
                 f"projectGroup:{gname}",
                 [
@@ -1697,36 +1792,265 @@ def _handle_trace_dingtalk_daily(p: dict[str, Any]) -> tuple[int, dict[str, Any]
                     "--format", "json",
                 ],
             )
-            statuses.append(gst)
             if gst != "ok":
-                proj_results.append({"groupName": gname, "status": gst, "messages": []})
-                continue
+                return gst, {"groupName": gname, "status": gst, "messages": []}
             raw_msgs = _extract_list_from_dws(gdata, ("messages", "items", "list"))
             msgs: list[dict[str, Any]] = []
             for m in raw_msgs:
                 sname = _msg_sender_name(m)
-                raw_t = m.get("createAt") or m.get("sendTime") or m.get("timestamp") or m.get("time")
+                raw_t = m.get("createAt") or m.get("createTime") or m.get("sendTime") or m.get("timestamp") or m.get("time")
                 if _is_bot_sender(sname, m):
                     continue
                 if not _in_time_window(raw_t, start_ts, end_ts):
                     continue
-                body = _scrub_trace_text(_msg_text_body(m, 240), 240)
+                raw_full = _msg_text_body(m, 2000)
+                body = _scrub_trace_text(raw_full, 240)
                 if not body:
                     continue
                 msgs.append({
                     "sentAt": _ts_to_shanghai_iso(raw_t),
                     "senderName": sname,
                     "text": body,
+                    "_rawText": raw_full,
+                    "_isAtMe": bool(m.get("isAtMe") is True),
                 })
-            proj_results.append({"groupName": gname, "status": "ok", "messages": msgs[:40]})
+            return "ok", {"groupName": gname, "status": "ok", "messages": msgs[:40]}
+
+        proj_results: list[dict[str, Any]] = []
+        statuses: list[str] = []
+        gpool = ThreadPoolExecutor(max_workers=min(4, len(selected_groups)))
+        try:
+            futs = [(g, gpool.submit(_fetch_one_group, g)) for g in selected_groups]
+            rem = max(0.2, deadline - time.monotonic())
+            done_futs, _ = futures_wait([f for _, f in futs], timeout=rem)
+            for gname, fut in futs:
+                if fut in done_futs:
+                    try:
+                        gst, entry = fut.result(timeout=0)
+                        statuses.append(gst)
+                        proj_results.append(entry)
+                    except Exception as exc:
+                        statuses.append("error")
+                        _add_warning(f"projectGroup:{gname}: {type(exc).__name__}")
+                        proj_results.append({"groupName": gname, "status": "error", "messages": []})
+                else:
+                    fut.cancel()
+                    statuses.append("timeout")
+                    _add_warning(f"projectGroup:{gname}: budget_timeout")
+                    proj_results.append({"groupName": gname, "status": "timeout", "messages": []})
+        finally:
+            gpool.shutdown(wait=False, cancel_futures=True)
+
         overall = "ok" if all(s == "ok" for s in statuses) else ("degraded" if any(s == "ok" for s in statuses) else statuses[0])
         return overall, proj_results
+
+    def task_stock_plan_messages() -> tuple[str, list[dict[str, Any]]]:
+        # Dedicated stock plan group: NEVER filter bot messages (志高助手 / 特能干 push stock plans).
+        st, data = _run_bounded(
+            "stockPlanMessages",
+            [
+                "chat", "+chat-messages",
+                "--group", _STOCK_PLAN_GROUP_NAME,
+                "--start", start_iso,
+                "--end", end_iso,
+                "--no-reactions",
+                "--limit", "50",
+                "--format", "json",
+            ],
+        )
+        if st != "ok":
+            return st, []
+        raw_msgs = _extract_list_from_dws(data, ("messages", "items", "list"))
+        msgs: list[dict[str, Any]] = []
+        for m in raw_msgs:
+            sname = _msg_sender_name(m)
+            raw_t = m.get("createAt") or m.get("createTime") or m.get("sendTime") or m.get("timestamp") or m.get("time")
+            if not _in_time_window(raw_t, start_ts, end_ts):
+                continue
+            body = _scrub_trace_text(_msg_text_body(m, 400), 400)
+            if not body:
+                continue
+            msgs.append({
+                "sentAt": _ts_to_shanghai_iso(raw_t),
+                "senderName": sname,
+                "text": body,
+            })
+        return "ok", msgs[:40]
+
+    def task_direct_messages() -> tuple[str, list[dict[str, Any]]]:
+        wait_conv = min(10.0, max(0.1, deadline - time.monotonic() - 0.5))
+        if not conv_ready.wait(timeout=wait_conv):
+            _add_warning("directMessages: conversations_wait_timeout")
+            return "timeout", []
+        wait_self = min(5.0, max(0.1, deadline - time.monotonic() - 0.5))
+        self_ready.wait(timeout=wait_self)
+
+        with conv_lock:
+            c_status = str(conv_state.get("status") or "")
+            raw_targets = list(conv_state.get("directTargets") or [])
+        if c_status != "ok":
+            return ("skipped" if not c_status else c_status), []
+
+        with self_lock:
+            s_uid = str(self_info.get("userId") or "")
+            s_oid = str(self_info.get("openId") or "")
+            s_name = str(self_info.get("name") or "")
+        self_ids = {x for x in (s_oid, s_uid) if x}
+
+        max_peers = 20 if budget_seconds > 22 else 8
+        seen_cids: set[str] = set()
+        selected_targets: list[tuple[str, str, bool]] = []
+        peer_count = 0
+        self_count = 0
+        for t in raw_targets:
+            cid = str(t.get("cid") or "").strip()
+            title = str(t.get("title") or "").strip()
+            if not cid or cid in seen_cids:
+                continue
+            if _is_bot_direct_title(title) or _is_excluded_group(title, exclude_set):
+                continue
+            seen_cids.add(cid)
+            is_self_tx = bool(s_name and title == s_name)
+            if is_self_tx:
+                if self_count >= 1:
+                    continue
+                self_count += 1
+                selected_targets.append((cid, title, True))
+            else:
+                if peer_count >= max_peers:
+                    continue
+                peer_count += 1
+                selected_targets.append((cid, title, False))
+
+        if not selected_targets:
+            return "ok", []
+
+        def _fetch_one_direct(cid: str, peer_name: str, is_self_tx: bool) -> tuple[str, dict[str, Any] | None]:
+            safe_label = f"directChat:{peer_name[:40]}"
+            if _remaining_timeout(10) <= 0:
+                _add_warning(f"{safe_label}: budget_exhausted")
+                return "timeout", None
+            dst, ddata = _run_bounded(
+                safe_label,
+                [
+                    "chat", "+chat-messages",
+                    "--group", cid,
+                    "--start", start_iso,
+                    "--end", end_iso,
+                    "--no-reactions",
+                    "--limit", "30",
+                    "--format", "json",
+                ],
+                cap=10,
+            )
+            if dst != "ok":
+                return dst, None
+            raw_msgs = _extract_list_from_dws(ddata, ("messages", "items", "list"))
+            dedup_seen: set[tuple[Any, ...]] = set()
+            msgs_out: list[dict[str, Any]] = []
+            sent_count = 0
+            received_count = 0
+            for m in raw_msgs:
+                sname = _msg_sender_name(m)
+                raw_t = m.get("createAt") or m.get("createTime") or m.get("sendTime") or m.get("timestamp") or m.get("time")
+                if _is_bot_sender(sname, m):
+                    continue
+                if not _in_time_window(raw_t, start_ts, end_ts):
+                    continue
+                msg_type = _clean_str(m.get("msgType") or m.get("messageType") or m.get("type") or "text", 32)
+                if is_self_tx:
+                    fname = _msg_file_name(m) if (
+                        msg_type.lower() == "file"
+                        or m.get("fileName")
+                        or m.get("filename")
+                        or isinstance(m.get("file"), dict)
+                    ) else ""
+                    if fname:
+                        body = _scrub_trace_text(fname, 80)
+                    else:
+                        raw_body = _msg_text_body(m, 120)
+                        first_line = raw_body.splitlines()[0] if raw_body else ""
+                        body = _scrub_trace_text(first_line, 60)
+                else:
+                    body = _scrub_trace_text(_msg_text_body(m, 240), 240)
+                    if not body:
+                        fname = _msg_file_name(m)
+                        if fname:
+                            body = _scrub_trace_text(f"[文件] {fname}", 240)
+                if not body:
+                    continue
+
+                msg_sid = _msg_sender_id(m)
+                if msg_sid and self_ids:
+                    is_sent = msg_sid in self_ids
+                elif s_name and sname:
+                    is_sent = (sname == s_name)
+                else:
+                    is_sent = False
+                direction = "sent" if is_sent else "received"
+                sent_iso = _ts_to_shanghai_iso(raw_t)
+                dedup_key = (sent_iso, direction, sname, msg_type, body)
+                if dedup_key in dedup_seen:
+                    continue
+                dedup_seen.add(dedup_key)
+                if is_sent:
+                    sent_count += 1
+                else:
+                    received_count += 1
+                if len(msgs_out) < 15:
+                    msgs_out.append({
+                        "sentAt": sent_iso,
+                        "direction": direction,
+                        "senderName": _scrub_trace_text(sname, 120),
+                        "messageType": msg_type,
+                        "text": body,
+                    })
+            return "ok", {
+                "peerName": _scrub_trace_text(peer_name, 120),
+                "isSelfTransfer": is_self_tx,
+                "repliedByMe": sent_count > 0,
+                "receivedCount": received_count,
+                "sentCount": sent_count,
+                "messages": msgs_out,
+            }
+
+        dm_results: list[dict[str, Any]] = []
+        statuses: list[str] = []
+        dpool = ThreadPoolExecutor(max_workers=min(4, len(selected_targets)))
+        try:
+            futs = [
+                (peer_name, dpool.submit(_fetch_one_direct, cid, peer_name, is_self_tx))
+                for cid, peer_name, is_self_tx in selected_targets
+            ]
+            rem = max(0.2, deadline - time.monotonic())
+            done_futs, _ = futures_wait([f for _, f in futs], timeout=rem)
+            for peer_name, fut in futs:
+                if fut in done_futs:
+                    try:
+                        dst, entry = fut.result(timeout=0)
+                        statuses.append(dst)
+                        if entry is not None:
+                            dm_results.append(entry)
+                    except Exception as exc:
+                        statuses.append("error")
+                        _add_warning(f"directChat:{peer_name[:40]}: {type(exc).__name__}")
+                else:
+                    fut.cancel()
+                    statuses.append("timeout")
+                    _add_warning(f"directChat:{peer_name[:40]}: budget_timeout")
+        finally:
+            dpool.shutdown(wait=False, cancel_futures=True)
+
+        overall = "ok" if all(s == "ok" for s in statuses) else ("degraded" if any(s == "ok" for s in statuses) else statuses[0])
+        return overall, dm_results
 
     def task_drive_recent() -> tuple[str, dict[str, Any]]:
         edited: list[dict[str, Any]] = []
         viewed: list[dict[str, Any]] = []
         statuses: list[str] = []
-        for op_type, label, target_list in (("1", "driveEdited", edited), ("0", "driveViewed", viewed)):
+        for idx, (op_type, label, target_list) in enumerate((("1", "driveEdited", edited), ("0", "driveViewed", viewed))):
+            if idx > 0 and (deadline - time.monotonic()) >= 4.0:
+                time.sleep(0.6)
             st, data = _run_bounded(
                 label,
                 ["drive", "+recent", "--operate-type", op_type, "--limit", "20", "--format", "json"],
@@ -1833,13 +2157,15 @@ def _handle_trace_dingtalk_daily(p: dict[str, Any]) -> tuple[int, dict[str, Any]
         items = _extract_list_from_dws(data, ("reports", "dataList", "items", "list"))[:10]
         return "ok", [_project_report_item(it) for it in items]
 
-    pool = ThreadPoolExecutor(max_workers=8)
+    pool = ThreadPoolExecutor(max_workers=12)
     try:
         future_map = {
             "sentMessages": pool.submit(task_sent_messages),
             "chatFiles": pool.submit(task_chat_files),
             "conversations": pool.submit(task_conversations),
             "projectGroupMessages": pool.submit(task_project_groups),
+            "stockPlanMessages": pool.submit(task_stock_plan_messages),
+            "directMessages": pool.submit(task_direct_messages),
             "driveRecent": pool.submit(task_drive_recent),
             "oaSubmitted": pool.submit(task_oa_submitted),
             "oaExecuted": pool.submit(task_oa_executed),
@@ -1866,6 +2192,9 @@ def _handle_trace_dingtalk_daily(p: dict[str, Any]) -> tuple[int, dict[str, Any]
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
 
+    with self_lock:
+        resolved_self_name = str(self_info.get("name") or "")
+
     sent_block = results.get("sentMessages") if isinstance(results.get("sentMessages"), dict) else {}
     conv_block = results.get("conversations") if isinstance(results.get("conversations"), dict) else {}
     cid_map = conv_block.get("cidMap") if isinstance(conv_block.get("cidMap"), dict) else {}
@@ -1889,6 +2218,24 @@ def _handle_trace_dingtalk_daily(p: dict[str, Any]) -> tuple[int, dict[str, Any]
     sent_items = _enrich_and_filter_group(list(sent_block.get("items") or []), 80)
     chat_file_items = _enrich_and_filter_group(list(results.get("chatFiles") or []), 60)
 
+    proj_groups_clean: list[dict[str, Any]] = []
+    for grp in (results.get("projectGroupMessages") or []):
+        if not isinstance(grp, dict):
+            continue
+        clean_msgs: list[dict[str, Any]] = []
+        for msg in (grp.get("messages") or []):
+            if not isinstance(msg, dict):
+                continue
+            raw_txt = str(msg.pop("_rawText", "") or msg.get("text") or "")
+            is_at = bool(msg.pop("_isAtMe", False))
+            msg["mentionsMe"] = bool(is_at or (resolved_self_name and f"@{resolved_self_name}" in raw_txt))
+            clean_msgs.append(msg)
+        proj_groups_clean.append({
+            "groupName": grp.get("groupName") or "",
+            "status": grp.get("status") or "ok",
+            "messages": clean_msgs,
+        })
+
     with warnings_lock:
         warnings_snapshot = list(warnings)
 
@@ -1907,7 +2254,9 @@ def _handle_trace_dingtalk_daily(p: dict[str, Any]) -> tuple[int, dict[str, Any]
             "sentMessages": sent_items,
             "chatFiles": chat_file_items,
             "conversations": conv_block.get("items") or [],
-            "projectGroupMessages": results.get("projectGroupMessages") or [],
+            "projectGroupMessages": proj_groups_clean,
+            "stockPlanMessages": results.get("stockPlanMessages") or [],
+            "directMessages": results.get("directMessages") or [],
             "driveRecent": {
                 "edited": drive_block.get("edited") or [],
                 "viewed": drive_block.get("viewed") or [],
@@ -1923,10 +2272,312 @@ def _handle_trace_dingtalk_daily(p: dict[str, Any]) -> tuple[int, dict[str, Any]
     }
 
 
+def _extract_mentions_containers(payload: Any) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool]:
+    """Return (conversation_entries, flat_messages, pagination_incomplete)."""
+    incomplete = False
+    conv_entries: list[dict[str, Any]] = []
+    flat_msgs: list[dict[str, Any]] = []
+    if isinstance(payload, list):
+        flat_msgs = [x for x in payload if isinstance(x, dict)]
+        return conv_entries, flat_msgs, incomplete
+    if not isinstance(payload, dict):
+        return conv_entries, flat_msgs, incomplete
+
+    containers: list[dict[str, Any]] = [payload]
+    for k in ("result", "data"):
+        v = payload.get(k)
+        if isinstance(v, dict):
+            containers.append(v)
+            for k2 in ("result", "data"):
+                v2 = v.get(k2)
+                if isinstance(v2, dict):
+                    containers.append(v2)
+
+    for c in containers:
+        if c.get("hasMore") is True or c.get("complete") is False:
+            incomplete = True
+
+    for c in containers:
+        for key in ("conversationMessagesList", "conversations"):
+            val = c.get(key)
+            if isinstance(val, list):
+                conv_entries = [x for x in val if isinstance(x, dict)]
+                return conv_entries, flat_msgs, incomplete
+
+    for c in containers:
+        for key in ("messages", "items", "list"):
+            val = c.get(key)
+            if isinstance(val, list):
+                flat_msgs = [x for x in val if isinstance(x, dict)]
+                return conv_entries, flat_msgs, incomplete
+
+    return conv_entries, flat_msgs, incomplete
+
+
+def _handle_trace_dingtalk_mentions(p: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    now = datetime.now(SHANGHAI_TZ)
+    default_date = (now - timedelta(days=1)).strftime("%Y-%m-%d")
+    start_date = _clean_str(p.get("startDate"), 32) or default_date
+    end_date = _clean_str(p.get("endDate"), 32) or start_date
+    if not _DATE_ONLY_RE.fullmatch(start_date) or not _DATE_ONLY_RE.fullmatch(end_date):
+        return 422, {
+            "ok": False,
+            "nonRetryable": True,
+            "error": "invalid_date",
+            "message": "startDate 与 endDate 必须为 YYYY-MM-DD 格式",
+        }
+    try:
+        start_d = datetime.strptime(start_date, "%Y-%m-%d").date()
+        end_d = datetime.strptime(end_date, "%Y-%m-%d").date()
+    except ValueError:
+        return 422, {
+            "ok": False,
+            "nonRetryable": True,
+            "error": "invalid_date",
+            "message": "startDate 或 endDate 不是合法日历日期",
+        }
+    span_days = (end_d - start_d).days + 1
+    if span_days < 1 or span_days > 7:
+        return 422, {
+            "ok": False,
+            "nonRetryable": True,
+            "error": "invalid_date_range",
+            "message": "trace.dingtalk_mentions 日期跨度必须在 1~7 天内且 endDate >= startDate",
+        }
+
+    budget_seconds = _clamp_int(p.get("budgetSeconds"), 35, 10, 60)
+    next_day = (end_d + timedelta(days=1)).strftime("%Y-%m-%d")
+    start_iso = f"{start_date}T00:00:00+08:00"
+    end_iso = f"{next_day}T00:00:00+08:00"
+    start_ts = datetime(start_d.year, start_d.month, start_d.day, tzinfo=SHANGHAI_TZ).timestamp()
+    end_ts = datetime(end_d.year, end_d.month, end_d.day, tzinfo=SHANGHAI_TZ).timestamp() + 86400.0
+
+    started_at = time.monotonic()
+    deadline = started_at + float(budget_seconds)
+    warnings: list[str] = []
+
+    cli_args = [
+        "chat", "message", "list-mentions",
+        "--start", start_iso,
+        "--end", end_iso,
+        "--limit", "50",
+        "--cursor", "0",
+        "--page-all",
+        "--page-limit", "20",
+        "--page-delay", "150",
+        "--format", "json",
+    ]
+    call_timeout = max(5, min(budget_seconds, 55))
+    try:
+        rc, parsed, err = _run_dws(cli_args, timeout=call_timeout)
+    except subprocess.TimeoutExpired:
+        warnings.append(f"list_mentions: timeout({call_timeout}s)")
+        return 200, {
+            "ok": True,
+            "command": "trace.dingtalk_mentions",
+            "result": {
+                "startDate": start_date,
+                "endDate": end_date,
+                "complete": False,
+                "error": f"list-mentions 超时（{call_timeout}s）",
+                "scannedCount": 0,
+                "skippedSingleChat": 0,
+                "skippedOutOfWindow": 0,
+                "mentions": [],
+                "warnings": warnings,
+            },
+        }
+    except Exception as exc:
+        warnings.append(f"list_mentions: {type(exc).__name__}")
+        return 200, {
+            "ok": True,
+            "command": "trace.dingtalk_mentions",
+            "result": {
+                "startDate": start_date,
+                "endDate": end_date,
+                "complete": False,
+                "error": f"list-mentions 调用异常：{type(exc).__name__}",
+                "scannedCount": 0,
+                "skippedSingleChat": 0,
+                "skippedOutOfWindow": 0,
+                "mentions": [],
+                "warnings": warnings,
+            },
+        }
+
+    if rc != 0:
+        warnings.append(f"list_mentions: dws_rc_{rc}")
+        return 200, {
+            "ok": True,
+            "command": "trace.dingtalk_mentions",
+            "result": {
+                "startDate": start_date,
+                "endDate": end_date,
+                "complete": False,
+                "error": f"list-mentions 返回非零退出码 {rc}：{err[:160]}",
+                "scannedCount": 0,
+                "skippedSingleChat": 0,
+                "skippedOutOfWindow": 0,
+                "mentions": [],
+                "warnings": warnings,
+            },
+        }
+
+    conv_entries, flat_msgs, pagination_incomplete = _extract_mentions_containers(parsed)
+    complete = not pagination_incomplete
+    error_msg = ""
+    if pagination_incomplete:
+        warnings.append("mentions_pagination_incomplete")
+        error_msg = "list-mentions 分页未拉取完整（hasMore=true 或 complete=false）"
+
+    scanned_count = 0
+    skipped_single_chat = 0
+    skipped_out_of_window = 0
+    missing_open_msg_id_count = 0
+    seen_open_msg_ids: set[str] = set()
+    kept: list[dict[str, Any]] = []
+
+    def _is_single_chat_flag(obj: dict[str, Any]) -> bool | None:
+        if "singleChat" in obj:
+            val = obj.get("singleChat")
+            if isinstance(val, bool):
+                return val
+            s = str(val or "").strip().lower()
+            if s in ("true", "1"):
+                return True
+            if s in ("false", "0"):
+                return False
+            return True
+        if "isSingleChat" in obj:
+            val = obj.get("isSingleChat")
+            return bool(val)
+        ctype = str(obj.get("chatType") or obj.get("conversationType") or obj.get("type") or "").strip().lower()
+        if ctype in ("single", "direct", "dm", "p2p"):
+            return True
+        if ctype in ("group", "chat"):
+            return False
+        return None
+
+    def _process_group_msg(m: dict[str, Any], default_group_name: str, default_cid: str) -> None:
+        nonlocal scanned_count, skipped_single_chat, skipped_out_of_window, missing_open_msg_id_count, complete, error_msg
+        scanned_count += 1
+        msg_single = _is_single_chat_flag(m)
+        if msg_single is True:
+            skipped_single_chat += 1
+            return
+        raw_t = m.get("createTime") or m.get("createAt") or m.get("sendTime") or m.get("timestamp") or m.get("time")
+        ts = _parse_any_timestamp_seconds(raw_t)
+        if ts is None or not (start_ts <= ts < end_ts):
+            skipped_out_of_window += 1
+            return
+        open_msg_id = _clean_str(m.get("openMessageId"), 200)
+        if not open_msg_id:
+            missing_open_msg_id_count += 1
+            complete = False
+            if "missing_open_message_id" not in warnings:
+                warnings.append("missing_open_message_id")
+            error_msg = f"存在 {missing_open_msg_id_count} 条群聊 @我 消息缺失 openMessageId，已失败关闭拒绝归档"
+            return
+        if open_msg_id in seen_open_msg_ids:
+            return
+        seen_open_msg_ids.add(open_msg_id)
+        gname = _msg_group_name(m) or default_group_name
+        cid = _clean_str(m.get("openConversationId") or m.get("conversationId") or m.get("cid") or default_cid, 200)
+        sname = _msg_sender_name(m)
+        kept.append({
+            "openMessageId": open_msg_id,
+            "groupName": _scrub_trace_text(gname, 200),
+            "senderName": _scrub_trace_text(sname, 120),
+            "sentAt": _ts_to_shanghai_iso(raw_t),
+            "text": _scrub_trace_text(_msg_text_body(m, 500), 500),
+            "_cid": cid,
+        })
+
+    if conv_entries:
+        for conv in conv_entries:
+            conv_msgs = conv.get("messages")
+            msg_list = [x for x in conv_msgs if isinstance(x, dict)] if isinstance(conv_msgs, list) else []
+            conv_single = _is_single_chat_flag(conv)
+            if conv_single is not False:
+                # Strictly retain only group chats (singleChat is False); drop single chats.
+                n_skip = len(msg_list) if msg_list else 1
+                scanned_count += n_skip
+                skipped_single_chat += n_skip
+                continue
+            conv_title = _clean_str(
+                conv.get("conversationTitle") or conv.get("groupName") or conv.get("title") or conv.get("name"),
+                200,
+            )
+            conv_cid = _clean_str(conv.get("openConversationId") or conv.get("conversationId") or conv.get("cid"), 200)
+            for m in msg_list:
+                _process_group_msg(m, conv_title, conv_cid)
+    else:
+        for m in flat_msgs:
+            msg_single = _is_single_chat_flag(m)
+            if msg_single is not False:
+                scanned_count += 1
+                skipped_single_chat += 1
+                continue
+            _process_group_msg(m, "", "")
+
+    # Enrich missing groupName from recent-conversations if any kept item has _cid but blank groupName.
+    need_enrich = any((not item["groupName"]) and item.get("_cid") for item in kept)
+    if need_enrich and missing_open_msg_id_count == 0 and (deadline - time.monotonic()) >= 3.0:
+        try:
+            rem_t = max(2, min(10, int(deadline - time.monotonic())))
+            c_rc, c_data, _ = _run_dws(
+                [
+                    "chat", "+recent-conversations",
+                    "--start", start_iso,
+                    "--end", end_iso,
+                    "--limit", "50",
+                    "--page-limit", "2",
+                    "--format", "json",
+                ],
+                timeout=rem_t,
+            )
+            if c_rc == 0:
+                cid_map: dict[str, str] = {}
+                for c in _extract_list_from_dws(c_data, ("conversations", "chats", "items", "list")):
+                    cid = _clean_str(c.get("conversationId") or c.get("openConversationId") or c.get("cid"), 200)
+                    title = _clean_str(c.get("title") or c.get("name") or c.get("groupName"), 200)
+                    if cid and title:
+                        cid_map[cid] = _scrub_trace_text(title, 200)
+                for item in kept:
+                    if not item["groupName"] and item.get("_cid") in cid_map:
+                        item["groupName"] = cid_map[item["_cid"]]
+        except Exception:
+            warnings.append("conversations_enrich_failed")
+
+    for item in kept:
+        item.pop("_cid", None)
+
+    result_payload: dict[str, Any] = {
+        "startDate": start_date,
+        "endDate": end_date,
+        "complete": complete,
+        "scannedCount": scanned_count,
+        "skippedSingleChat": skipped_single_chat,
+        "skippedOutOfWindow": skipped_out_of_window,
+        "mentions": [] if missing_open_msg_id_count > 0 else kept,
+        "warnings": warnings,
+    }
+    if error_msg:
+        result_payload["error"] = error_msg
+
+    return 200, {
+        "ok": True,
+        "command": "trace.dingtalk_mentions",
+        "result": result_payload,
+    }
+
+
 def execute_command(command: str, params: dict[str, Any]) -> tuple[int, dict[str, Any]]:
     """Run one allowlisted command and return (HTTP status, response body)."""
     if command == "trace.dingtalk_daily":
         return _handle_trace_dingtalk_daily(params)
+    if command == "trace.dingtalk_mentions":
+        return _handle_trace_dingtalk_mentions(params)
     if command == "doc.read":
         return _handle_smart_doc_read(params)
     if command == "drive.archive_file":
@@ -1973,7 +2624,7 @@ ALLOWLISTED_COMMANDS = frozenset({
     "oa.list", "oa.detail", "report.list", "report.latest",
     "mail.list", "mail.search", "mail.read",
     "contact.search_person", "contact.dept_members", "contact.by_mobile",
-    "trace.dingtalk_daily",
+    "trace.dingtalk_daily", "trace.dingtalk_mentions",
     "calendar.create", "calendar.reschedule", "calendar.cancel",
     "todo.create", "todo.complete",
     "doc.draft", "sheet.create", "aitable.upsert", "drive.archive_file",
@@ -2340,6 +2991,10 @@ class BridgeHandler(BaseHTTPRequestHandler):
             return
         if command == "trace.dingtalk_daily":
             status, payload = _handle_trace_dingtalk_daily(params)
+            self._send(status, payload)
+            return
+        if command == "trace.dingtalk_mentions":
+            status, payload = _handle_trace_dingtalk_mentions(params)
             self._send(status, payload)
             return
 

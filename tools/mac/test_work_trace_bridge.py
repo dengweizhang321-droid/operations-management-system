@@ -227,7 +227,7 @@ class DwsBridgeFixesTests(unittest.TestCase):
                         "name": "张三",
                     }
                 }, ""
-            if cmd2 == ("chat", "+search-msg") and "--sender" in cli_args:
+            if cmd2 == ("chat", "+search-msg") and "--senders" in cli_args:
                 return 0, {
                     "messages": [
                         {"groupName": "志高项目组", "senderName": "张三", "text": long_text, "createAt": target_ts_ms},
@@ -352,8 +352,8 @@ class DwsBridgeFixesTests(unittest.TestCase):
                     ],
                     "success": True,
                 }, ""
-            if cmd2 == ("chat", "+search-msg") and "--sender" in cli_args:
-                self.assertEqual(cli_args[cli_args.index("--sender") + 1], "17067581360097279")
+            if cmd2 == ("chat", "+search-msg") and "--senders" in cli_args:
+                self.assertEqual(cli_args[cli_args.index("--senders") + 1], "17067581360097279")
                 return 0, {
                     "messages": [
                         {"conversationId": "cid-work", "sender": "测试管理员", "text": "推进定价", "createTime": "2026-12-29 18:00:00"},
@@ -427,6 +427,349 @@ class DwsBridgeFixesTests(unittest.TestCase):
         self.assertEqual(res["chatFiles"][0]["groupName"], "亿用管理层沟通群")
         self.assertNotIn("_cid", res["chatFiles"][0])
         self.assertEqual(res["conversations"][0]["lastActiveAt"], "2026-12-29T22:29:49+08:00")
+
+    def test_trace_dingtalk_daily_ra1_open_id_11_groups_stock_plan_direct_and_drive_pacing(self):
+        # Verify exact 11 default project groups
+        self.assertEqual(
+            dws_bridge._DEFAULT_TRACE_PROJECT_GROUPS,
+            (
+                "运营部",
+                "志高项目组",
+                "志高项目价格问题处理群",
+                "天猫志高品牌组",
+                "【天猫渠道】-店长客服日常沟通群",
+                "京东志高品牌组",
+                "【京东-抖音渠道】-店长客服日常售前售后沟通群",
+                "京东仓入仓/差异对接群",
+                "拼多多志高品牌组",
+                "【拼多多渠道】-店长客服沟通群",
+                "京东/拼多多安德安装对接",
+            ),
+        )
+
+        target_ts_ms = int(datetime(2026, 12, 29, 14, 0, 0, tzinfo=SHANGHAI_TZ).timestamp() * 1000)
+        old_ts_ms = int(datetime(2026, 12, 28, 23, 59, 0, tzinfo=SHANGHAI_TZ).timestamp() * 1000)
+        self_uid = "17067581360097279"
+        self_oid = "De8oLC5LEiPtGiPIiPL2Damt0EEfPRd0kC5L"
+        other_oid = "OtherPersonOpenId999999999999"
+        queried_groups: list[str] = []
+        sent_senders_arg: list[str] = []
+        sleep_calls: list[float] = []
+
+        def fake_run(cli_args, **_kwargs):
+            cmd2 = tuple(cli_args[:2])
+            if cli_args[:3] == ["contact", "user", "get-self"]:
+                return 0, {
+                    "result": [{
+                        "isAdmin": True,
+                        "orgEmployeeModel": {
+                            "userId": self_uid,
+                            "openDingTalkId": self_oid,
+                            "orgUserName": "邓伟章",
+                            "mobile": "13800138888",
+                            "email": "dwz@example.invalid",
+                        },
+                    }]
+                }, ""
+            if cmd2 == ("chat", "+search-msg") and "--senders" in cli_args:
+                sent_senders_arg.append(cli_args[cli_args.index("--senders") + 1])
+                return 0, {
+                    "messages": [
+                        {"conversationId": "cid-g1", "groupName": "运营部", "senderId": self_oid, "senderName": "邓伟章", "text": "本人真实发言", "createTime": target_ts_ms},
+                        {"conversationId": "cid-g1", "groupName": "运营部", "senderId": other_oid, "senderName": "他人甲", "text": "混入的他人发言必须剔除", "createTime": target_ts_ms},
+                        {"conversationId": "cid-g1", "groupName": "运营部", "senderName": "邓伟章", "text": "无senderId兼容放行", "createTime": target_ts_ms},
+                    ]
+                }, ""
+            if cmd2 == ("chat", "+search-msg") and "--message-type" in cli_args:
+                return 0, {"messages": []}, ""
+            if cmd2 == ("chat", "+recent-conversations"):
+                return 0, {
+                    "conversations": [
+                        {"conversationId": "cid-dm-peer1", "title": "李经理", "type": "direct", "latestMessageTime": target_ts_ms},
+                        {"conversationId": "cid-dm-peer2", "title": "王运营", "type": "direct", "latestMessageTime": target_ts_ms},
+                        {"conversationId": "cid-dm-self", "title": "邓伟章", "type": "direct", "latestMessageTime": target_ts_ms},
+                        {"conversationId": "cid-dm-bot1", "title": "志高助手", "type": "direct", "latestMessageTime": target_ts_ms},
+                        {"conversationId": "cid-dm-bot2", "title": "钉钉管理助手", "type": "direct", "latestMessageTime": target_ts_ms},
+                        {"conversationId": "cid-dm-bot3", "title": "审批通知小秘书", "type": "direct", "latestMessageTime": target_ts_ms},
+                        {"conversationId": "cid-dm-bot4", "title": "告警机器人", "type": "direct", "latestMessageTime": target_ts_ms},
+                    ]
+                }, ""
+            if cmd2 == ("chat", "+chat-messages"):
+                grp = cli_args[cli_args.index("--group") + 1]
+                queried_groups.append(grp)
+                if grp == "志高/特睿思备货计划群":
+                    return 0, {
+                        "messages": [
+                            {
+                                "senderName": "志高助手",
+                                "isRobot": True,
+                                "text": "【备货计划】SKU-001 净水器 数量500台 供应商A 跟进人李四 联系13900001111 " + "详" * 380,
+                                "createTime": target_ts_ms,
+                            },
+                            {
+                                "senderName": "特能干",
+                                "isBot": True,
+                                "text": "【补货提醒】SKU-002 即热饮水机 200台",
+                                "createTime": target_ts_ms,
+                            },
+                            {
+                                "senderName": "志高助手",
+                                "text": "前一天过期备货单",
+                                "createTime": old_ts_ms,
+                            },
+                        ]
+                    }, ""
+                if grp == "cid-dm-peer1":
+                    return 0, {
+                        "messages": [
+                            {"senderId": other_oid, "senderName": "李经理", "text": "请确认明天活动价 13811112222", "createTime": target_ts_ms},
+                            {"senderId": other_oid, "senderName": "李经理", "text": "请确认明天活动价 13811112222", "createTime": target_ts_ms},
+                            {"senderId": self_oid, "senderName": "邓伟章", "text": "已核对，按199元执行", "createTime": target_ts_ms + 1000},
+                        ]
+                    }, ""
+                if grp == "cid-dm-peer2":
+                    return 0, {
+                        "messages": [
+                            {"senderId": other_oid, "senderName": "王运营", "text": "京东主图已更新请看", "createTime": target_ts_ms},
+                        ]
+                    }, ""
+                if grp == "cid-dm-self":
+                    return 0, {
+                        "messages": [
+                            {"senderId": self_oid, "senderName": "邓伟章", "msgType": "file", "fileName": "临时报表.xlsx", "createTime": target_ts_ms},
+                            {"senderId": self_oid, "senderName": "邓伟章", "msgType": "text", "text": "超长自传备忘正文" * 30, "createTime": target_ts_ms + 1000},
+                        ]
+                    }, ""
+                if grp == "运营部":
+                    return 0, {
+                        "messages": [
+                            {"senderName": "张主管", "text": "@邓伟章 请确认下周促销方案", "createTime": target_ts_ms},
+                            {"senderName": "李同事", "text": "普通群消息未点名", "createTime": target_ts_ms + 1000},
+                        ]
+                    }, ""
+                return 0, {"messages": []}, ""
+            if cmd2 == ("drive", "+recent"):
+                return 0, {"items": []}, ""
+            if cmd2 in (("oa", "+list-submitted"), ("oa", "+list-executed")):
+                return 0, {"items": []}, ""
+            if cmd2 == ("calendar", "+agenda"):
+                return 0, {"events": []}, ""
+            if cmd2 == ("todo", "+get-my-tasks"):
+                return 0, {"tasks": []}, ""
+            if cmd2 == ("report", "+outbox-list"):
+                return 0, {"reports": []}, ""
+            return 1, None, "unknown"
+
+        # 1) Scheduled mode (budgetSeconds=30 > 22): pulls all 11 default project groups + stock plan + direct chats
+        with patch.object(dws_bridge, "_run_dws", side_effect=fake_run), \
+                patch.object(dws_bridge.time, "sleep", side_effect=lambda s: sleep_calls.append(s)):
+            status, body = dws_bridge.execute_command(
+                "trace.dingtalk_daily",
+                {"startDate": "2026-12-29", "endDate": "2026-12-29", "budgetSeconds": 30},
+            )
+        self.assertEqual(status, 200)
+        res = body["result"]
+        serialized = json.dumps(body, ensure_ascii=False)
+
+        # Prefer openDingTalkId in --senders and filter out other senderId
+        self.assertEqual(sent_senders_arg, [self_oid])
+        self.assertEqual([m["text"] for m in res["sentMessages"]], ["本人真实发言", "无senderId兼容放行"])
+
+        # All 11 default project groups queried in scheduled mode; mentionsMe marked accurately
+        self.assertEqual(len(res["projectGroupMessages"]), 11)
+        self.assertEqual([g["groupName"] for g in res["projectGroupMessages"]], list(dws_bridge._DEFAULT_TRACE_PROJECT_GROUPS))
+        ops_msgs = res["projectGroupMessages"][0]["messages"]
+        self.assertEqual(len(ops_msgs), 2)
+        self.assertTrue(ops_msgs[0]["mentionsMe"])
+        self.assertFalse(ops_msgs[1]["mentionsMe"])
+
+        # Stock plan group retains bot messages (志高助手 & 特能干), respects time window, allows up to 400 chars, scrubs PII
+        self.assertEqual(res["sectionStatus"]["stockPlanMessages"], "ok")
+        self.assertEqual(len(res["stockPlanMessages"]), 2)
+        self.assertEqual([m["senderName"] for m in res["stockPlanMessages"]], ["志高助手", "特能干"])
+        self.assertGreater(len(res["stockPlanMessages"][0]["text"]), 240)
+        self.assertLessEqual(len(res["stockPlanMessages"][0]["text"]), 400)
+        self.assertNotIn("13900001111", serialized)
+
+        # Direct messages: bot chats excluded, peers bidirectional + repliedByMe + dedup, self-transfer compact
+        self.assertEqual(res["sectionStatus"]["directMessages"], "ok")
+        dm_by_peer = {d["peerName"]: d for d in res["directMessages"]}
+        self.assertEqual(set(dm_by_peer.keys()), {"李经理", "王运营", "邓伟章"})
+        self.assertNotIn("cid-dm-bot1", queried_groups)
+        self.assertNotIn("cid-dm-bot2", queried_groups)
+        self.assertNotIn("cid-dm-bot3", queried_groups)
+        self.assertNotIn("cid-dm-bot4", queried_groups)
+
+        dm_li = dm_by_peer["李经理"]
+        self.assertFalse(dm_li["isSelfTransfer"])
+        self.assertTrue(dm_li["repliedByMe"])
+        self.assertEqual(dm_li["receivedCount"], 1)  # duplicate message deduplicated
+        self.assertEqual(dm_li["sentCount"], 1)
+        self.assertEqual([m["direction"] for m in dm_li["messages"]], ["received", "sent"])
+        self.assertNotIn("13811112222", serialized)
+
+        dm_wang = dm_by_peer["王运营"]
+        self.assertFalse(dm_wang["isSelfTransfer"])
+        self.assertFalse(dm_wang["repliedByMe"])
+        self.assertEqual(dm_wang["receivedCount"], 1)
+        self.assertEqual(dm_wang["sentCount"], 0)
+
+        dm_self = dm_by_peer["邓伟章"]
+        self.assertTrue(dm_self["isSelfTransfer"])
+        self.assertEqual(dm_self["messages"][0]["text"], "临时报表.xlsx")
+        self.assertLessEqual(len(dm_self["messages"][1]["text"]), 60)
+
+        # Drive 1-QPS spacing applied (0.6s sleep between op=1 and op=0)
+        self.assertIn(0.6, sleep_calls)
+
+        # Strictly never leak openDingTalkId, userId, cid, mobile, or email
+        for secret_val in (self_oid, self_uid, other_oid, "cid-dm-peer1", "cid-dm-self", "cid-g1", "13800138888", "dwz@example.invalid"):
+            self.assertNotIn(secret_val, serialized)
+
+        # 2) Interactive mode (budgetSeconds=18 <= 22): pulls only first 4 core groups
+        with patch.object(dws_bridge, "_run_dws", side_effect=fake_run), \
+                patch.object(dws_bridge.time, "sleep"):
+            st_inter, body_inter = dws_bridge.execute_command(
+                "trace.dingtalk_daily",
+                {"startDate": "2026-12-29", "endDate": "2026-12-29", "budgetSeconds": 18},
+            )
+        self.assertEqual(st_inter, 200)
+        self.assertEqual(
+            [g["groupName"] for g in body_inter["result"]["projectGroupMessages"]],
+            list(dws_bridge._DEFAULT_TRACE_PROJECT_GROUPS[:4]),
+        )
+
+    def test_trace_dingtalk_mentions_filtering_fail_closed_and_redaction(self):
+        self.assertIn("trace.dingtalk_mentions", dws_bridge.ALLOWLISTED_COMMANDS)
+        self.assertNotIn("trace.dingtalk_mentions", dws_bridge.WRITE_COMMANDS)
+
+        in_win_ms = int(datetime(2026, 12, 29, 15, 0, 0, tzinfo=SHANGHAI_TZ).timestamp() * 1000)
+        out_win_ms = int(datetime(2026, 12, 28, 20, 0, 0, tzinfo=SHANGHAI_TZ).timestamp() * 1000)
+        captured_args: list[list[str]] = []
+
+        # 1) Normal case: keeps group mentions (singleChat=False), drops singleChat=True & out-of-window, scrubs PII, enriches groupName
+        def fake_run_ok(cli_args, **_kwargs):
+            captured_args.append(list(cli_args))
+            if cli_args[:3] == ["chat", "message", "list-mentions"]:
+                return 0, {
+                    "result": {
+                        "hasMore": False,
+                        "conversationMessagesList": [
+                            {
+                                "openConversationId": "cid-single-1",
+                                "conversationTitle": "私聊李四",
+                                "singleChat": True,
+                                "messages": [
+                                    {"openMessageId": "m-single", "senderName": "李四", "createTime": in_win_ms, "text": "@邓伟章 单聊应丢弃"},
+                                ],
+                            },
+                            {
+                                "openConversationId": "cid-grp-named",
+                                "conversationTitle": "志高项目组",
+                                "singleChat": False,
+                                "messages": [
+                                    {
+                                        "openMessageId": "m-grp-1",
+                                        "senderId": "leak-sender-id-1",
+                                        "userId": "leak-user-id-1",
+                                        "senderName": "张三",
+                                        "createTime": in_win_ms,
+                                        "content": '{"content":"@邓伟章 请核对价格 联系13812345678 test@corp.invalid token=SecretToken99999"}',
+                                    },
+                                    {
+                                        "openMessageId": "m-grp-old",
+                                        "senderName": "张三",
+                                        "createTime": out_win_ms,
+                                        "text": "@邓伟章 窗口外应剔除",
+                                    },
+                                ],
+                            },
+                            {
+                                "openConversationId": "cid-grp-unnamed",
+                                "singleChat": False,
+                                "messages": [
+                                    {
+                                        "openMessageId": "m-grp-2",
+                                        "senderName": "王五",
+                                        "createTime": in_win_ms + 5000,
+                                        "text": "@邓伟章 " + "长文本" * 200,
+                                    },
+                                ],
+                            },
+                        ],
+                    }
+                }, ""
+            if cli_args[:2] == ["chat", "+recent-conversations"]:
+                return 0, {
+                    "conversations": [
+                        {"conversationId": "cid-grp-unnamed", "title": "京东志高品牌组", "type": "group"},
+                    ]
+                }, ""
+            return 1, None, "unexpected"
+
+        with patch.object(dws_bridge, "_run_dws", side_effect=fake_run_ok):
+            st, body = dws_bridge.execute_command(
+                "trace.dingtalk_mentions",
+                {"startDate": "2026-12-29", "endDate": "2026-12-29", "budgetSeconds": 35},
+            )
+        self.assertEqual(st, 200)
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["command"], "trace.dingtalk_mentions")
+        res = body["result"]
+        self.assertTrue(res["complete"])
+        self.assertEqual(res["skippedSingleChat"], 1)
+        self.assertEqual(res["skippedOutOfWindow"], 1)
+        self.assertEqual(len(res["mentions"]), 2)
+        self.assertEqual(res["mentions"][0]["openMessageId"], "m-grp-1")
+        self.assertEqual(res["mentions"][0]["groupName"], "志高项目组")
+        self.assertEqual(res["mentions"][1]["openMessageId"], "m-grp-2")
+        self.assertEqual(res["mentions"][1]["groupName"], "京东志高品牌组")
+        self.assertLessEqual(len(res["mentions"][1]["text"]), 500)
+        # Verify CLI invocation includes --page-all --page-limit 20 --page-delay 150
+        self.assertIn("--page-all", captured_args[0])
+        self.assertEqual(captured_args[0][captured_args[0].index("--page-limit") + 1], "20")
+        self.assertEqual(captured_args[0][captured_args[0].index("--page-delay") + 1], "150")
+        # Verify PII and internal IDs are scrubbed / omitted
+        serialized = json.dumps(body, ensure_ascii=False)
+        for leak in ("13812345678", "test@corp.invalid", "SecretToken99999", "leak-sender-id-1", "leak-user-id-1", "cid-grp-named", "cid-grp-unnamed"):
+            self.assertNotIn(leak, serialized)
+
+        # 2) Missing openMessageId MUST fail-closed (complete=False, explicit error, mentions=[])
+        def fake_run_missing_id(cli_args, **_kwargs):
+            return 0, {
+                "result": {
+                    "conversationMessagesList": [
+                        {
+                            "conversationTitle": "运营部",
+                            "singleChat": False,
+                            "messages": [
+                                {"openMessageId": "m-ok", "senderName": "张三", "createTime": in_win_ms, "text": "@邓伟章 ok"},
+                                {"senderName": "李四", "createTime": in_win_ms, "text": "@邓伟章 缺少openMessageId"},
+                            ],
+                        }
+                    ]
+                }
+            }, ""
+
+        with patch.object(dws_bridge, "_run_dws", side_effect=fake_run_missing_id):
+            st_fail, body_fail = dws_bridge.execute_command(
+                "trace.dingtalk_mentions",
+                {"startDate": "2026-12-29", "endDate": "2026-12-29"},
+            )
+        self.assertEqual(st_fail, 200)
+        res_fail = body_fail["result"]
+        self.assertFalse(res_fail["complete"])
+        self.assertTrue(res_fail.get("error"))
+        self.assertIn("openMessageId", res_fail["error"])
+        self.assertEqual(res_fail["mentions"], [])
+        self.assertIn("missing_open_message_id", res_fail["warnings"])
+
+        # 3) Date span > 7 days rejected with 422
+        st_bad, _ = dws_bridge.execute_command(
+            "trace.dingtalk_mentions",
+            {"startDate": "2026-12-01", "endDate": "2026-12-10"},
+        )
+        self.assertEqual(st_bad, 422)
 
 
 class WorkTraceLocalBridgeTests(unittest.TestCase):
@@ -869,6 +1212,192 @@ class WorkTraceLocalBridgeTests(unittest.TestCase):
             (dangling_dir / "2026-10-15_每日工作痕迹与日志草稿.md").symlink_to(self.root / "nonexistent_target")
             st_dang, _ = wt_bridge.handle_archive_markdown({"businessDate": "2026-10-15", "markdown": "nope"})
             self.assertEqual(st_dang, 403)
+
+    def test_ra1_local_exclusions_chrome_private_domains_and_git_published_receipt(self):
+        target_ts = datetime(2026, 12, 29, 14, 0, 0, tzinfo=SHANGHAI_TZ).timestamp()
+
+        # Allowed work files (including words containing 'cv' substring like opencv/activity)
+        keep_files = [
+            self.home / "Documents/opencv_notes.md",
+            self.home / "Documents/activity_plan.xlsx",
+        ]
+        for kf in keep_files:
+            kf.write_text("工作文档", encoding="utf-8")
+            os.utime(kf, (target_ts, target_ts))
+
+        # RA-1 excluded files: 工作流账户密码 dir, installer/archive exts, resume/CV names
+        excluded_ra1 = [
+            self.home / "Documents/工作流账户密码/账号清单.xlsx",
+            self.home / "Downloads/ChromeInstaller.dmg",
+            self.home / "Downloads/ToolSetup.pkg",
+            self.home / "Downloads/素材包.zip",
+            self.home / "Downloads/archive.tar",
+            self.home / "Downloads/backup.gz",
+            self.home / "Downloads/release.tgz",
+            self.home / "Downloads/pack.7z",
+            self.home / "Downloads/old.rar",
+            self.home / "Documents/张三个人简历2026.pdf",
+            self.home / "Desktop/求职意向表.docx",
+            self.home / "Documents/My_Resume_Final.pdf",
+            self.home / "Documents/Curriculum Vitae.docx",
+            self.home / "Documents/zhang_cv.pdf",
+            self.home / "Documents/2026-CV.docx",
+        ]
+        for ef in excluded_ra1:
+            ef.parent.mkdir(parents=True, exist_ok=True)
+            ef.write_text("excluded", encoding="utf-8")
+            os.utime(ef, (target_ts, target_ts))
+
+        # Chrome DB with private domains (must exclude), work domains (must keep), and .zip download (must keep path)
+        chrome_dir = self.home / "Library/Application Support/Google/Chrome"
+        default_dir = chrome_dir / "Default"
+        default_dir.mkdir(parents=True)
+        start_dt = datetime(2026, 12, 29, 11, 0, 0, tzinfo=SHANGHAI_TZ)
+        webkit_t = int((start_dt.timestamp() + wt_bridge.WEBKIT_EPOCH_OFFSET_SECONDS) * 1_000_000)
+
+        conn = sqlite3.connect(str(default_dir / "History"))
+        conn.executescript(
+            """
+            CREATE TABLE urls (id INTEGER PRIMARY KEY, url TEXT, title TEXT);
+            CREATE TABLE visits (id INTEGER PRIMARY KEY, url INTEGER, visit_time INTEGER, visit_duration INTEGER, transition INTEGER);
+            CREATE TABLE downloads (id INTEGER PRIMARY KEY, target_path TEXT, current_path TEXT, start_time INTEGER, end_time INTEGER, received_bytes INTEGER, total_bytes INTEGER, state INTEGER);
+            CREATE TABLE downloads_url_chains (id INTEGER, chain_index INTEGER, url TEXT);
+            """
+        )
+        test_urls = [
+            (1, "https://www.zhipin.com/web/geek/job", "BOSS直聘"),
+            (2, "https://m.bosszhipin.com/jobs", "BOSS"),
+            (3, "https://www.liepin.com/zhaopin/", "猎聘"),
+            (4, "https://www.51job.com/", "前程无忧"),
+            (5, "https://www.lagou.com/", "拉勾"),
+            (6, "https://sou.zhaopin.com/", "智联"),
+            (7, "https://mail.qq.com/cgi-bin/frame_html", "QQ邮箱"),
+            (8, "https://mail.163.com/js6/main.jsp", "163邮箱"),
+            (9, "https://mail.126.com/", "126邮箱"),
+            (10, "https://mail.google.com/mail/u/0/", "Gmail"),
+            (11, "http://10.0.8.49:3000/dashboard", "局域网运维看板"),
+            (12, "https://teruisi.cc.cd/sales?tab=1", "特睿思线上系统"),
+            (13, "https://detail.tmall.com/item.htm?id=123", "天猫商品"),
+            (14, "https://mms.pinduoduo.com/orders", "拼多多后台"),
+            (15, "https://alidocs.dingtalk.com/i/nodes/abc", "钉钉文档"),
+            (16, "http://localhost:3000/home", "本地系统"),
+        ]
+        for uid, u, t in test_urls:
+            conn.execute("INSERT INTO urls VALUES (?, ?, ?)", (uid, u, t))
+            conn.execute("INSERT INTO visits VALUES (?, ?, ?, 10000000, 0)", (uid, uid, webkit_t + uid * 1000))
+        conn.execute(
+            "INSERT INTO downloads VALUES (1, ?, '', ?, ?, 4096, 4096, 1)",
+            (str(self.home / "Downloads/素材包.zip"), webkit_t, webkit_t + 5000),
+        )
+        conn.execute("INSERT INTO downloads_url_chains VALUES (1, 0, 'https://jdsz.jd.com/download/pack.zip')")
+        conn.commit()
+        conn.close()
+
+        # Create temp git repo + runtime MAC-PUBLISHED.json
+        repo = self.root / "ra1_repo"
+        repo.mkdir()
+        subprocess.run(["git", "-C", str(repo), "init", "-q", "-b", "main"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.invalid"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.name", "t"], check=True)
+        (repo / "x.txt").write_text("ra1\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+        env_git = {**os.environ, "GIT_AUTHOR_DATE": "2026-12-29T16:00:00+08:00", "GIT_COMMITTER_DATE": "2026-12-29T16:00:00+08:00"}
+        subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "feat: ra1 git commit"], env=env_git, check=True)
+
+        runtime_dir = self.root / "mac-runtime"
+        runtime_dir.mkdir()
+        (runtime_dir / "MAC-PUBLISHED.json").write_text(
+            json.dumps({
+                "status": "deployed_and_ready",
+                "commit": "abcdef1234567890",
+                "subject": "feat:上线发布",
+                "publishedAt": "2026-12-29T17:30:00+08:00",
+                "restarted": ["worker", "django"],
+                "internalSecretNote": "must_not_be_exposed",
+                "syncedFilesCount": 99,
+            }, ensure_ascii=False),
+            encoding="utf-8",
+        )
+
+        secret = "r" * 32
+        sec_file = self.root / "ra1.secret"
+        sec_file.write_text(secret + "\n", encoding="utf-8")
+        os.chmod(sec_file, 0o600)
+
+        with patch.dict(
+            os.environ,
+            {
+                "TERUISI_WORK_TRACE_HOME": str(self.home),
+                "TERUISI_WORK_TRACE_BRIDGE_SECRET_FILE": str(sec_file),
+                "TERUISI_WORK_TRACE_DISABLE_SPOTLIGHT": "1",
+                "TERUISI_SOURCE_REPO": str(repo),
+                "TERUISI_MAC_RUNTIME": str(runtime_dir),
+            },
+            clear=False,
+        ):
+            st, res = wt_bridge.handle_collect({"startDate": "2026-12-29", "endDate": "2026-12-29"})
+            self.assertEqual(st, 200)
+            mod_names = {item["name"] for item in res["files"]["modifiedOrCreated"]}
+            self.assertEqual(mod_names, {"opencv_notes.md", "activity_plan.xlsx"})
+
+            # Chrome private domains excluded, work domains kept, .zip download path still displayed
+            visit_domains = {v["domain"] for v in res["chrome"]["visits"]}
+            self.assertEqual(visit_domains, {"10.0.8.49", "teruisi.cc.cd", "detail.tmall.com", "mms.pinduoduo.com", "alidocs.dingtalk.com"})
+            self.assertEqual(res["chrome"]["localOpsSystemVisits"], 1)
+            self.assertEqual(len(res["chrome"]["downloads"]), 1)
+            self.assertEqual(res["chrome"]["downloads"][0]["fileName"], "素材包.zip")
+            self.assertEqual(res["chrome"]["downloads"][0]["path"], "~/Downloads/素材包.zip")
+
+            # Git section in /v1/collect carries safe publishedReceipt fields only
+            receipt = res["git"]["publishedReceipt"]
+            self.assertEqual(
+                receipt,
+                {
+                    "status": "deployed_and_ready",
+                    "commit": "abcdef1234567890",
+                    "subject": "feat:上线发布",
+                    "publishedAt": "2026-12-29T17:30:00+08:00",
+                    "restarted": ["worker", "django"],
+                },
+            )
+            self.assertNotIn("must_not_be_exposed", json.dumps(res, ensure_ascii=False))
+
+            # Signed POST /v1/git returns commits + publishedReceipt
+            server = wt_bridge.ThreadingHTTPServer(("127.0.0.1", 0), wt_bridge.WorkTraceBridgeHandler)
+            port = server.server_address[1]
+            t = threading.Thread(target=server.serve_forever, daemon=True)
+            t.start()
+            self.addCleanup(lambda: (server.shutdown(), server.server_close()))
+
+            body = json.dumps({"startDate": "2026-12-29", "endDate": "2026-12-29"}).encode("utf-8")
+            ts = str(int(time.time()))
+            req = Request(
+                f"http://127.0.0.1:{port}/v1/git",
+                data=body,
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Teruisi-Timestamp": ts,
+                    "X-Teruisi-Signature": _sign(secret, ts, body),
+                },
+                method="POST",
+            )
+            with urlopen(req, timeout=10) as resp:
+                git_resp = json.loads(resp.read().decode("utf-8"))
+            self.assertTrue(git_resp["ok"])
+            self.assertEqual(git_resp["status"], "ok")
+            self.assertEqual(git_resp["commits"][0]["subject"], "feat: ra1 git commit")
+            self.assertEqual(git_resp["publishedReceipt"], receipt)
+
+        # Missing MAC-PUBLISHED.json silently returns None
+        with patch.dict(os.environ, {"TERUISI_MAC_RUNTIME": str(self.root / "no-such-runtime")}, clear=False):
+            self.assertIsNone(wt_bridge._read_published_receipt())
+
+        # Symlink MAC-PUBLISHED.json is rejected safely
+        sym_rt = self.root / "sym-runtime"
+        sym_rt.mkdir()
+        (sym_rt / "MAC-PUBLISHED.json").symlink_to(runtime_dir / "MAC-PUBLISHED.json")
+        with patch.dict(os.environ, {"TERUISI_MAC_RUNTIME": str(sym_rt)}, clear=False):
+            self.assertIsNone(wt_bridge._read_published_receipt())
 
 
 class InstallWorkTraceBridgeTests(unittest.TestCase):

@@ -81,8 +81,25 @@ _EXCLUDED_DIR_SEGMENTS_LOWER = frozenset({
     "dist",
     "build",
     "每日工作痕迹台账",
+    "工作流账户密码",
     ".trash",
 })
+
+_EXCLUDED_LOCAL_FILE_EXTS = frozenset({
+    ".dmg",
+    ".pkg",
+    ".zip",
+    ".tar",
+    ".gz",
+    ".tgz",
+    ".7z",
+    ".rar",
+})
+
+_PERSONAL_RESUME_NAME_RE = re.compile(
+    r"(?:简历|求职|resume|curriculum[\s_-]+vitae|(?<![a-z0-9])cv(?![a-z0-9]))",
+    re.IGNORECASE,
+)
 
 _EXCLUDED_SUBPATH_PAIRS = (
     ("本机文件", "运营系统迁移"),
@@ -160,6 +177,19 @@ _EXCLUDED_SENSITIVE_PATH_SEGMENTS = frozenset({
     "reset-password",
     "sso",
 })
+
+_CHROME_PRIVATE_DOMAIN_MARKERS = (
+    "zhipin.com",
+    "bosszhipin.com",
+    "liepin.com",
+    "51job.com",
+    "lagou.com",
+    "zhaopin.com",
+    "mail.qq.com",
+    "mail.163.com",
+    "mail.126.com",
+    "mail.google.com",
+)
 
 _EXCLUDED_SENSITIVE_DOMAINS = (
     "accounts.google.com",
@@ -388,6 +418,7 @@ def _is_excluded_name_or_path(
     *,
     is_dir: bool = False,
     root_label: str = "",
+    for_local_scan: bool = True,
 ) -> bool:
     dir_parts = rel_parts if is_dir else rel_parts[:-1]
     for idx, seg in enumerate(rel_parts):
@@ -413,7 +444,11 @@ def _is_excluded_name_or_path(
         file_name = rel_parts[-1]
         if file_name.startswith("."):
             return True
+        if _PERSONAL_RESUME_NAME_RE.search(file_name):
+            return True
         lower_name = file_name.lower()
+        if for_local_scan and Path(lower_name).suffix in _EXCLUDED_LOCAL_FILE_EXTS:
+            return True
         for pat in _EXCLUDED_FILE_GLOBS:
             if fnmatch.fnmatch(lower_name, pat.lower()):
                 return True
@@ -890,6 +925,9 @@ def _is_excluded_browser_host(host: str) -> bool:
     for dom in _EXCLUDED_SENSITIVE_DOMAINS:
         if h == dom or h.endswith("." + dom):
             return True
+    for dom in _CHROME_PRIVATE_DOMAIN_MARKERS:
+        if h == dom or h.endswith("." + dom):
+            return True
     if ".bank." in h or h.startswith("bank.") or h.startswith("ebank.") or h.startswith("pay.") or ".pay." in h:
         return True
     return False
@@ -1245,7 +1283,7 @@ def _collect_chrome_traces(
                             allow_root = os.path.realpath(str(home / _sub))
                             if _is_within_root(allow_root, real_dl):
                                 rel_parts = Path(os.path.relpath(real_dl, allow_root)).parts
-                                if not _is_excluded_name_or_path(rel_parts, is_dir=False, root_label=_lbl):
+                                if not _is_excluded_name_or_path(rel_parts, is_dir=False, root_label=_lbl, for_local_scan=False):
                                     rel_display = "~/" + os.path.relpath(real_dl, os.path.realpath(home_str)).replace("\\", "/")
                                 break
                     downloads_out.append({
@@ -1306,6 +1344,48 @@ def _collect_chrome_traces(
     }
 
 
+def _read_published_receipt() -> dict[str, Any] | None:
+    """Read-only lookup of <TERUISI_MAC_RUNTIME>/MAC-PUBLISHED.json returning safe fields only."""
+    runtime_env = os.environ.get("TERUISI_MAC_RUNTIME", "").strip()
+    if not runtime_env:
+        return None
+    receipt_path = Path(runtime_env) / "MAC-PUBLISHED.json"
+    try:
+        fd = os.open(str(receipt_path), os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > 256 * 1024:
+            return None
+        raw = os.read(fd, 256 * 1024 + 1)
+        if len(raw) > 256 * 1024:
+            return None
+        data = json.loads(raw.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    if not isinstance(data, dict):
+        return None
+    restarted_raw = data.get("restarted")
+    restarted = (
+        [_clean_str(x, 64) for x in restarted_raw[:20] if _clean_str(x, 64)]
+        if isinstance(restarted_raw, list)
+        else []
+    )
+    return {
+        "status": _clean_str(data.get("status"), 64),
+        "commit": _clean_str(data.get("commit"), 64),
+        "subject": _redact_secrets(_clean_str(data.get("subject"), 200)),
+        "publishedAt": _clean_str(data.get("publishedAt"), 64),
+        "restarted": restarted,
+    }
+
+
 def _collect_git_commits(
     start_iso: str,
     end_iso: str,
@@ -1314,16 +1394,17 @@ def _collect_git_commits(
     deadline: float,
     add_warning,
 ) -> dict[str, Any]:
+    published_receipt = _read_published_receipt()
     repo_env = os.environ.get("TERUISI_SOURCE_REPO", "").strip()
     if not repo_env:
-        return {"status": "unconfigured", "commits": []}
+        return {"status": "unconfigured", "commits": [], "publishedReceipt": published_receipt}
     repo = Path(repo_env)
     try:
         has_git = (repo / ".git").exists()
     except (PermissionError, OSError):
-        return {"status": "error", "commits": []}
+        return {"status": "error", "commits": [], "publishedReceipt": published_receipt}
     if not has_git:
-        return {"status": "not_git_repo", "commits": []}
+        return {"status": "not_git_repo", "commits": [], "publishedReceipt": published_receipt}
     timeout = min(5.0, max(0.5, deadline - time.monotonic()))
     try:
         res = subprocess.run(
@@ -1340,7 +1421,7 @@ def _collect_git_commits(
         )
         if res.returncode != 0:
             add_warning(f"git: rc_{res.returncode}")
-            return {"status": "error", "commits": []}
+            return {"status": "error", "commits": [], "publishedReceipt": published_receipt}
         commits: list[dict[str, str]] = []
         for line in res.stdout.splitlines():
             parts = line.split("\x1f", 2)
@@ -1360,10 +1441,45 @@ def _collect_git_commits(
                 "committedAt": committed_at,
                 "subject": _redact_secrets(parts[2].strip())[:200],
             })
-        return {"status": "ok", "commits": commits}
+        return {"status": "ok", "commits": commits, "publishedReceipt": published_receipt}
     except Exception as exc:
         add_warning(f"git: {type(exc).__name__}")
-        return {"status": "error", "commits": []}
+        return {"status": "error", "commits": [], "publishedReceipt": published_receipt}
+
+
+def handle_git(req: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    now = datetime.now(SHANGHAI_TZ)
+    default_date = (now - timedelta(days=1)).strftime("%Y-%m-%d")
+    start_date = _clean_str(req.get("startDate"), 32) or default_date
+    end_date = _clean_str(req.get("endDate"), 32) or start_date
+    if not _DATE_ONLY_RE.fullmatch(start_date) or not _DATE_ONLY_RE.fullmatch(end_date):
+        return 422, {"ok": False, "error": "invalid_date", "message": "startDate 与 endDate 必须为 YYYY-MM-DD"}
+    try:
+        start_d = datetime.strptime(start_date, "%Y-%m-%d").date()
+        end_d = datetime.strptime(end_date, "%Y-%m-%d").date()
+    except ValueError:
+        return 422, {"ok": False, "error": "invalid_date", "message": "日期非法"}
+    span_days = (end_d - start_d).days + 1
+    if span_days < 1 or span_days > 7:
+        return 422, {"ok": False, "error": "invalid_date_range", "message": "日期跨度必须在 1~7 天内且 endDate >= startDate"}
+
+    budget_seconds = _clamp_int(req.get("budgetSeconds"), 10, 2, 30)
+    next_day = (end_d + timedelta(days=1)).strftime("%Y-%m-%d")
+    start_iso = f"{start_date}T00:00:00+08:00"
+    end_iso = f"{next_day}T00:00:00+08:00"
+    start_ts = datetime(start_d.year, start_d.month, start_d.day, tzinfo=SHANGHAI_TZ).timestamp()
+    end_ts = datetime(end_d.year, end_d.month, end_d.day, tzinfo=SHANGHAI_TZ).timestamp() + 86400.0
+    deadline = time.monotonic() + float(budget_seconds)
+    warnings: list[str] = []
+
+    git_result = _collect_git_commits(start_iso, end_iso, start_ts, end_ts, deadline, warnings.append)
+    return 200, {
+        "ok": True,
+        "startDate": start_date,
+        "endDate": end_date,
+        "warnings": warnings,
+        **git_result,
+    }
 
 
 def handle_collect(req: dict[str, Any]) -> tuple[int, dict[str, Any]]:
@@ -1461,11 +1577,11 @@ def handle_collect(req: dict[str, Any]) -> tuple[int, dict[str, Any]]:
                 git_result = fut_git.result(timeout=0)
             except Exception as exc:
                 add_warning(f"git: {type(exc).__name__}")
-                git_result = {"status": "error", "commits": []}
+                git_result = {"status": "error", "commits": [], "publishedReceipt": _read_published_receipt()}
         else:
             fut_git.cancel()
             add_warning("git: budget_timeout")
-            git_result = {"status": "timeout", "commits": []}
+            git_result = {"status": "timeout", "commits": [], "publishedReceipt": _read_published_receipt()}
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
 
@@ -1684,6 +1800,13 @@ class WorkTraceBridgeHandler(BaseHTTPRequestHandler):
             if req is None:
                 return
             status, payload = handle_collect(req)
+            self._send(status, payload)
+            return
+        if self.path == "/v1/git":
+            req = self._read_authenticated_json(max_bytes=MAX_COLLECT_BODY_BYTES)
+            if req is None:
+                return
+            status, payload = handle_git(req)
             self._send(status, payload)
             return
         if self.path == "/v1/archive-markdown":
