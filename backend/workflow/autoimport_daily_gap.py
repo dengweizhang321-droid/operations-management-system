@@ -286,7 +286,7 @@ def _call_orm_or_http(
     if target_domain is not None:
         if role not in _owning_roles_for_domain(target_domain):
             return http_fn()
-    elif _is_split_workflow_role():
+    elif role != "development":
         return http_fn()
     try:
         with transaction.atomic():
@@ -446,6 +446,102 @@ def _get_reader_json(domain: str, path: str, query_params: dict[str, str] | None
     with urllib.request.urlopen(req, timeout=15) as resp:
         payload = json.loads(resp.read(4 * 1024 * 1024).decode("utf-8"))
     return payload if isinstance(payload, dict) else {}
+
+
+def _get_workflow_paginated_items(
+    path: str,
+    query_params: dict[str, str] | None = None,
+    *,
+    max_pages: int = 10,
+    page_size: int = 200,
+) -> list[dict[str, Any]]:
+    base_params = dict(query_params or {})
+    base_params["pageSize"] = str(page_size)
+    out: list[dict[str, Any]] = []
+    truncated = False
+    for page in range(1, max_pages + 1):
+        params = dict(base_params)
+        params["page"] = str(page)
+        payload = _get_reader_json("workflow", path, params)
+        items = payload.get("items") if isinstance(payload.get("items"), list) else []
+        out.extend(item for item in items if isinstance(item, dict))
+        pagination = payload.get("pagination") if isinstance(payload.get("pagination"), dict) else None
+        truncated = bool(pagination.get("truncated")) if pagination is not None else False
+        if not truncated:
+            break
+    else:
+        if truncated:
+            raise RuntimeError(f"workflow {path} 分页读取超过 {max_pages} 页上限，拒绝使用截断数据")
+    return out
+
+
+def _parse_iso_datetime(value: object, *, require_tz: bool = False) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        if require_tz:
+            return None
+        parsed = parsed.replace(tzinfo=dt_timezone.utc)
+    return parsed
+
+
+def _erp_reference_batch_completed_today_orm(source: str, check_date: date) -> bool:
+    day_start_utc, day_end_utc = _beijing_day_bounds_utc(check_date)
+    return (
+        ErpReferenceImportBatch.objects.filter(
+            source_key=source,
+            status="completed",
+        )
+        .filter(
+            Q(completed_at__gte=day_start_utc, completed_at__lt=day_end_utc)
+            | Q(completed_at__isnull=True, created_at__gte=day_start_utc, created_at__lt=day_end_utc)
+        )
+        .exists()
+    )
+
+
+def _erp_reference_batch_completed_today_http(source: str, check_date: date) -> bool:
+    day_start_utc, day_end_utc = _beijing_day_bounds_utc(check_date)
+    day_start_iso = day_start_utc.isoformat()
+    day_end_iso = day_end_utc.isoformat()
+    rows = _query_dataset_records_all(
+        "erp_reference",
+        "rows_erp_reference_import_batches_pg",
+        columns=["id", "completed_at", "created_at"],
+        filters=[
+            {"field": "source_key", "op": "eq", "value": source},
+            {"field": "status", "op": "eq", "value": "completed"},
+            {"field": "completed_at", "op": "gte", "value": day_start_iso},
+            {"field": "completed_at", "op": "lt", "value": day_end_iso},
+        ],
+        max_pages=5,
+    )
+    if any(_timestamp_in_beijing_day(r.get("completed_at") or r.get("created_at"), check_date) for r in rows):
+        return True
+    null_completed_rows = _query_dataset_records_all(
+        "erp_reference",
+        "rows_erp_reference_import_batches_pg",
+        columns=["id", "completed_at", "created_at"],
+        filters=[
+            {"field": "source_key", "op": "eq", "value": source},
+            {"field": "status", "op": "eq", "value": "completed"},
+            {"field": "completed_at", "op": "isnull", "value": True},
+            {"field": "created_at", "op": "gte", "value": day_start_iso},
+            {"field": "created_at", "op": "lt", "value": day_end_iso},
+        ],
+        max_pages=5,
+    )
+    return any(
+        _timestamp_in_beijing_day(r.get("completed_at") or r.get("created_at"), check_date)
+        for r in null_completed_rows
+    )
 
 
 def _load_rules_checked() -> tuple[list[dict[str, object]], str]:
@@ -608,28 +704,10 @@ def _check_source_batch_imported(
     if chain == "jackyun_daily":
         if source in {"products", "combos"}:
             def _orm() -> bool:
-                return ErpReferenceImportBatch.objects.filter(
-                    source_key=source,
-                    status="completed",
-                    completed_at__gte=day_start_utc,
-                    completed_at__lt=day_end_utc,
-                ).exists()
+                return _erp_reference_batch_completed_today_orm(source, check_date)
 
             def _http() -> bool:
-                rows = _query_dataset_records_all(
-                    "erp_reference",
-                    "rows_erp_reference_import_batches_pg",
-                    columns=["id", "completed_at", "created_at"],
-                    filters=[
-                        {"field": "source_key", "op": "eq", "value": source},
-                        {"field": "status", "op": "eq", "value": "completed"},
-                    ],
-                    max_pages=20,
-                )
-                return any(
-                    _timestamp_in_beijing_day(r.get("completed_at") or r.get("created_at"), check_date)
-                    for r in rows
-                )
+                return _erp_reference_batch_completed_today_http(source, check_date)
 
             return task_succeeded or bool(_call_orm_or_http(_orm, _http)), False
         if source in {"inventory", "inventory_age"}:
@@ -868,23 +946,28 @@ def _check_source_batch_imported(
                 return False
             if not cat_name:
                 return True
-            batch_ids = {str(b.get("id") or "") for b in batches if b.get("id")}
-            entries = _query_dataset_records_all(
-                "market",
-                "rows_market_ranking_entries",
-                columns=["last_import_batch_id"],
-                filters=[
-                    {"field": "category", "op": "eq", "value": cat_name},
-                    {"field": "period_start", "op": "lte", "value": data_day_str},
-                    {"field": "period_end", "op": "gte", "value": data_day_str},
-                ],
-                max_pages=10,
-            )
-            if any(str(e.get("last_import_batch_id") or "") in batch_ids for e in entries):
+            if any(
+                (b.get("scope_json") if isinstance(b.get("scope_json"), dict) else {}).get("category") == cat_name
+                or cat_name in str(b.get("file_name") or "")
+                for b in batches
+            ):
                 return True
-            for batch in batches:
-                scope = batch.get("scope_json") if isinstance(batch.get("scope_json"), dict) else {}
-                if scope.get("category") == cat_name or cat_name in str(batch.get("file_name") or ""):
+            batch_ids = sorted({str(b.get("id") or "") for b in batches if b.get("id")})
+            for idx in range(0, len(batch_ids), 50):
+                chunk = batch_ids[idx : idx + 50]
+                if _query_dataset_records_all(
+                    "market",
+                    "rows_market_ranking_entries",
+                    columns=["last_import_batch_id"],
+                    filters=[
+                        {"field": "last_import_batch_id", "op": "in", "value": chunk},
+                        {"field": "category", "op": "eq", "value": cat_name},
+                        {"field": "period_start", "op": "lte", "value": data_day_str},
+                        {"field": "period_end", "op": "gte", "value": data_day_str},
+                    ],
+                    max_pages=1,
+                    stop_on_first=True,
+                ):
                     return True
             return False
 
@@ -926,6 +1009,11 @@ def _check_source_batch_imported(
             ), False
         if source == "sku_assets":
             # The collector's batches carry no snapshot date, so the completion day is what counts.
+            # completed_at/created_at are ISO text fields (Z, +00:00, or +08:00), so bound by a
+            # safe wide window [check_date - 1d, check_date + 2d) before exact Beijing-day check.
+            window_lower = (check_date - timedelta(days=1)).isoformat()
+            window_upper = (check_date + timedelta(days=2)).isoformat()
+
             def _orm_assets() -> bool:
                 stamps = (
                     NetshopImportBatch.objects.filter(
@@ -933,6 +1021,13 @@ def _check_source_batch_imported(
                         dataset="yimei_sku",
                         shop_name__in=shop_candidates,
                         status="completed",
+                    )
+                    .filter(
+                        Q(completed_at__gte=window_lower, completed_at__lt=window_upper)
+                        | (
+                            (Q(completed_at__isnull=True) | Q(completed_at=""))
+                            & Q(created_at__gte=window_lower, created_at__lt=window_upper)
+                        )
                     )
                     .exclude(id__startswith="excl-batch:")
                     .values_list("completed_at", "created_at")
@@ -952,13 +1047,36 @@ def _check_source_batch_imported(
                         {"field": "dataset", "op": "eq", "value": "yimei_sku"},
                         {"field": "shop_name", "op": "in", "value": shop_candidates[:50]},
                         {"field": "status", "op": "eq", "value": "completed"},
+                        {"field": "completed_at", "op": "gte", "value": window_lower},
+                        {"field": "completed_at", "op": "lt", "value": window_upper},
                     ],
-                    max_pages=20,
+                    max_pages=10,
                 )
-                return any(
+                if any(
                     not str(b.get("id") or "").startswith("excl-batch:")
                     and _timestamp_in_beijing_day(b.get("completed_at") or b.get("created_at"), check_date)
                     for b in rows
+                ):
+                    return True
+                fallback_rows = _query_dataset_records_all(
+                    "netshop",
+                    "rows_netshop_import_batches",
+                    columns=["id", "completed_at", "created_at"],
+                    filters=[
+                        {"field": "source", "op": "eq", "value": "jd_yimei_sku"},
+                        {"field": "dataset", "op": "eq", "value": "yimei_sku"},
+                        {"field": "shop_name", "op": "in", "value": shop_candidates[:50]},
+                        {"field": "status", "op": "eq", "value": "completed"},
+                        {"field": "created_at", "op": "gte", "value": window_lower},
+                        {"field": "created_at", "op": "lt", "value": window_upper},
+                    ],
+                    max_pages=10,
+                )
+                return any(
+                    not str(b.get("id") or "").startswith("excl-batch:")
+                    and not b.get("completed_at")
+                    and _timestamp_in_beijing_day(b.get("created_at"), check_date)
+                    for b in fallback_rows
                 )
 
             return task_succeeded or bool(_call_orm_or_http(_orm_assets, _http_assets)), False
@@ -1179,6 +1297,59 @@ def _daily_check_text(
     return text
 
 
+def _next_retry_at_from_http_item(
+    item: dict[str, Any],
+    rule: dict[str, object] | None,
+    current: datetime,
+    default_plan_date: date,
+    *,
+    attempts: list[dict[str, Any]] | None = None,
+) -> datetime | None:
+    """Mirror autoimport.next_retry_at() using the read-only workflow HTTP projection item."""
+    if rule is None or bool(item.get("trialPausedToday")):
+        return None
+    raw_plan_date = item.get("planDate")
+    plan_date = default_plan_date
+    if isinstance(raw_plan_date, str) and len(raw_plan_date.strip()) >= 10:
+        try:
+            plan_date = date.fromisoformat(raw_plan_date.strip()[:10])
+        except ValueError:
+            plan_date = default_plan_date
+    overall_status = str(item.get("overallStatus") or "")
+    final_outcome = str(item.get("finalOutcome") or "")
+    if overall_status == "pending_claim":
+        raw_not_before = item.get("rawNotBeforeAt") if "rawNotBeforeAt" in item else item.get("notBeforeAt")
+        due = _parse_iso_datetime(raw_not_before, require_tz=True)
+    elif overall_status == "failed" or (overall_status == "finished" and final_outcome == "partial"):
+        counted_attempts = int(item.get("countedAttemptCount") or 0)
+        if autoimport._attempt_limit_reached(rule, counted_attempts):
+            return None
+        last_finished = _parse_iso_datetime(item.get("lastFinishedAt"))
+        if last_finished is None and attempts:
+            parsed_finishes = [
+                dt
+                for att in attempts
+                if isinstance(att, dict)
+                for dt in [_parse_iso_datetime(att.get("finishedAt"))]
+                if dt is not None
+            ]
+            if parsed_finishes:
+                last_finished = max(parsed_finishes)
+        due = (
+            last_finished + timedelta(minutes=int(rule["retry"]["intervalMinutes"]))
+            if last_finished is not None
+            else None
+        )
+    else:
+        return None
+    if due is None or due <= current:
+        return None
+    local = due.astimezone(BEIJING)
+    if local.date() != plan_date or local.time() >= autoimport._parse_hhmm(str(rule["retry"]["until"])):
+        return None
+    return local
+
+
 def _load_schedule_runs_for_day(
     target_day: date,
     *,
@@ -1228,14 +1399,16 @@ def _load_schedule_runs_for_day(
         return runs_map, evidence_map
 
     def _http() -> tuple[dict[tuple[str, str], dict[str, Any]], dict[tuple[str, str], str]]:
-        payload = _get_reader_json(
-            "workflow",
+        items = _get_workflow_paginated_items(
             "/api/workflow/automation-runs",
-            {"planDateFrom": day_str, "planDateTo": day_str, "pageSize": "200"},
+            {"planDateFrom": day_str, "planDateTo": day_str},
+            max_pages=10,
+            page_size=200,
         )
-        items = payload.get("items") if isinstance(payload.get("items"), list) else []
         runs_map: dict[tuple[str, str], dict[str, Any]] = {}
         evidence_map: dict[tuple[str, str], str] = {}
+        rules_by_key = {rule["ruleKey"]: rule for rule in _load_raw_rules()}
+        current = _as_beijing_now(now)
         for item in items:
             if not isinstance(item, dict) or item.get("triggerSource") != "schedule":
                 continue
@@ -1244,42 +1417,79 @@ def _load_schedule_runs_for_day(
             subject_key = str(item.get("subjectKey") or "")
             if not run_id or not chain_key or not subject_key:
                 continue
-            source_errors: dict[str, str] = {}
-            if int(item.get("attemptCount") or 0) > 0 and item.get("overallStatus") != "completed":
-                att_payload = _get_reader_json(
-                    "workflow",
+            overall_status = str(item.get("overallStatus") or "")
+            final_outcome = str(item.get("finalOutcome") or "")
+            has_item_source_errors = isinstance(item.get("sourceErrors"), dict)
+            source_errors: dict[str, str] = (
+                {str(k): str(v or "") for k, v in item["sourceErrors"].items()}
+                if has_item_source_errors
+                else {}
+            )
+            attempts: list[dict[str, Any]] = []
+            need_attempts_for_errors = (
+                not has_item_source_errors
+                and (overall_status != "finished" or final_outcome != "finished")
+            )
+            need_attempts_for_finish = (
+                not item.get("lastFinishedAt")
+                and (overall_status == "failed" or (overall_status == "finished" and final_outcome == "partial"))
+            )
+            if int(item.get("attemptCount") or 0) > 0 and (need_attempts_for_errors or need_attempts_for_finish):
+                attempts = _get_workflow_paginated_items(
                     f"/api/workflow/automation-runs/{run_id}/attempts",
-                    {"pageSize": "200"},
+                    max_pages=10,
+                    page_size=200,
                 )
-                for att in att_payload.get("items") or []:
-                    if not isinstance(att, dict):
-                        continue
-                    for se in att.get("sourceErrors") or []:
-                        if isinstance(se, dict) and se.get("source"):
-                            source_errors[str(se["source"])] = str(se.get("errorClass") or "")
+                if not has_item_source_errors:
+                    for att in attempts:
+                        for se in att.get("sourceErrors") or []:
+                            if isinstance(se, dict) and se.get("source"):
+                                source_errors[str(se["source"])] = str(se.get("errorClass") or "")
+            rule_key = item.get("ruleKey") if isinstance(item.get("ruleKey"), str) else None
+            rule_def = rules_by_key.get(rule_key) if rule_key else None
             runs_map[(chain_key, subject_key)] = {
                 "logical_run_id": run_id,
-                "overall_status": str(item.get("overallStatus") or ""),
-                "final_outcome": str(item.get("finalOutcome") or ""),
+                "overall_status": overall_status,
+                "final_outcome": final_outcome,
                 "source_errors": source_errors,
                 "last_error_class": str(item.get("lastErrorClass") or ""),
+                "next_retry_at": _next_retry_at_from_http_item(
+                    item,
+                    rule_def,
+                    current,
+                    target_day,
+                    attempts=attempts,
+                ),
+                "retry_sources": set(),
                 "succeeded_sources": set(),
             }
             if int(item.get("moduleResultCount") or 0) > 0:
-                mod_payload = _get_reader_json(
-                    "workflow",
+                mod_items = _get_workflow_paginated_items(
                     f"/api/workflow/automation-runs/{run_id}/module-results",
-                    {"pageSize": "200"},
+                    max_pages=10,
+                    page_size=200,
                 )
-                for mod in mod_payload.get("items") or []:
+                for mod in mod_items:
                     if not isinstance(mod, dict):
                         continue
                     ds = str(mod.get("dataset") or "")
                     ev = mod.get("evidence") if isinstance(mod.get("evidence"), dict) else {}
                     if ds:
                         evidence_map[(run_id, ds)] = str(ev.get("evidenceSource") or "")
+                        import_st = (
+                            (mod.get("phaseStatus") or {}).get("import")
+                            if isinstance(mod.get("phaseStatus"), dict)
+                            else None
+                        )
+                        biz_st = (
+                            (mod.get("axes") or {}).get("businessState")
+                            if isinstance(mod.get("axes"), dict)
+                            else mod.get("businessState")
+                        )
+                        if import_st != "succeeded" and biz_st != "verified":
+                            runs_map[(chain_key, subject_key)]["retry_sources"].add(ds)
                         if (
-                            (mod.get("phaseStatus") or {}).get("import") == "succeeded"
+                            import_st == "succeeded"
                             and evidence_map[(run_id, ds)] not in NOT_PUBLISHED_EVIDENCE_SOURCES
                         ):
                             runs_map[(chain_key, subject_key)]["succeeded_sources"].add(ds)
@@ -1647,36 +1857,25 @@ def run_daily_gap_reconcile(
 
 def _check_jackyun_products_batch_state(target_day: date) -> tuple[bool, bool]:
     """Return (has_any_erp_products_batches, has_completed_today_products_batch)."""
-    day_start_utc, day_end_utc = _beijing_day_bounds_utc(target_day)
 
     def _orm() -> tuple[bool, bool]:
-        qs = ErpReferenceImportBatch.objects.filter(source_key="products")
-        has_any = qs.exists()
+        has_any = ErpReferenceImportBatch.objects.filter(source_key="products").exists()
         if not has_any:
             return False, False
-        done_today = qs.filter(
-            status="completed",
-            completed_at__gte=day_start_utc,
-            completed_at__lt=day_end_utc,
-        ).exists()
-        return True, done_today
+        return True, _erp_reference_batch_completed_today_orm("products", target_day)
 
     def _http() -> tuple[bool, bool]:
-        rows = _query_dataset_records_all(
+        any_rows = _query_dataset_records_all(
             "erp_reference",
             "rows_erp_reference_import_batches_pg",
-            columns=["id", "status", "completed_at", "created_at"],
+            columns=["id"],
             filters=[{"field": "source_key", "op": "eq", "value": "products"}],
-            max_pages=50,
+            max_pages=1,
+            stop_on_first=True,
         )
-        if not rows:
+        if not any_rows:
             return False, False
-        done_today = any(
-            r.get("status") == "completed"
-            and _timestamp_in_beijing_day(r.get("completed_at") or r.get("created_at"), target_day)
-            for r in rows
-        )
-        return True, done_today
+        return True, _erp_reference_batch_completed_today_http("products", target_day)
 
     return _call_orm_or_http(_orm, _http, target_domain="erp_reference")
 
@@ -1935,14 +2134,19 @@ def _load_link_check_inputs_orm(target_day: date, window_start: date) -> dict[st
 def _load_link_check_inputs_http(target_day: date, window_start: date) -> dict[str, Any]:
     window_start_str = window_start.isoformat()
     target_day_str = target_day.isoformat()
+    anchor_day = max(target_day, _as_beijing_now().date())
 
     # 1. ErpProductMaster & ErpComboItem scoped to latest completed batch when present
+    recent_erp_lower = _beijing_day_bounds_utc(anchor_day - timedelta(days=90))[0].isoformat()
     erp_batches = _query_dataset_records_all(
         "erp_reference",
         "rows_erp_reference_import_batches_pg",
         columns=["id", "source_key", "status", "completed_at", "created_at"],
-        filters=[{"field": "status", "op": "eq", "value": "completed"}],
-        max_pages=50,
+        filters=[
+            {"field": "status", "op": "eq", "value": "completed"},
+            {"field": "completed_at", "op": "gte", "value": recent_erp_lower},
+        ],
+        max_pages=20,
     )
     erp_batches.sort(
         key=lambda b: (str(b.get("completed_at") or ""), str(b.get("created_at") or ""), str(b.get("id") or "")),
@@ -1956,45 +2160,123 @@ def _load_link_check_inputs_http(target_day: date, window_start: date) -> dict[s
         (str(b["id"]) for b in erp_batches if b.get("source_key") == "combos" and b.get("id")),
         None,
     )
-    master_rows = _query_dataset_records_all(
-        "erp_reference",
-        "rows_erp_product_master",
-        columns=["product_code", "last_import_batch_id"],
-        filters=(
-            [{"field": "last_import_batch_id", "op": "eq", "value": latest_prod_batch_id}]
-            if latest_prod_batch_id
-            else []
-        ),
-        max_pages=300,
-    )
-    if not master_rows and latest_prod_batch_id:
-        # Fallback if test fixture mocked batch rows separately from master rows without matching last_import_batch_id
+    if latest_prod_batch_id is None or latest_combo_batch_id is None:
+        scope_heads = _query_dataset_records_all(
+            "erp_reference",
+            "rows_erp_reference_import_scope_heads",
+            columns=["source_key", "status", "current_batch_id"],
+            filters=[],
+            max_pages=5,
+        )
+        head_batches: dict[str, list[dict[str, Any]]] = {"products": [], "combos": []}
+        for head in scope_heads:
+            src_key = str(head.get("source_key") or "")
+            cur_bid = str(head.get("current_batch_id") or "").strip()
+            if not cur_bid:
+                continue
+            if (src_key == "products" and latest_prod_batch_id is None) or (
+                src_key == "combos" and latest_combo_batch_id is None
+            ):
+                matched = _query_dataset_records_all(
+                    "erp_reference",
+                    "rows_erp_reference_import_batches_pg",
+                    columns=["id", "status", "completed_at", "created_at"],
+                    filters=[{"field": "id", "op": "eq", "value": cur_bid}],
+                    max_pages=1,
+                    stop_on_first=True,
+                )
+                head_batches[src_key].extend(
+                    b for b in matched if str(b.get("status") or "") == "completed" and b.get("id")
+                )
+        for src_key in ("products", "combos"):
+            candidates = head_batches[src_key]
+            if not candidates:
+                continue
+            candidates.sort(
+                key=lambda b: (
+                    str(b.get("completed_at") or ""),
+                    str(b.get("created_at") or ""),
+                    str(b.get("id") or ""),
+                ),
+                reverse=True,
+            )
+            if src_key == "products" and latest_prod_batch_id is None:
+                latest_prod_batch_id = str(candidates[0]["id"])
+            elif src_key == "combos" and latest_combo_batch_id is None:
+                latest_combo_batch_id = str(candidates[0]["id"])
+
+    if latest_prod_batch_id:
         master_rows = _query_dataset_records_all(
             "erp_reference",
             "rows_erp_product_master",
-            columns=["product_code"],
-            filters=[],
+            columns=["product_code", "last_import_batch_id"],
+            filters=[{"field": "last_import_batch_id", "op": "eq", "value": latest_prod_batch_id}],
             max_pages=300,
         )
+        if not master_rows:
+            # Fallback if test fixture mocked batch rows separately from master rows without matching last_import_batch_id
+            master_rows = _query_dataset_records_all(
+                "erp_reference",
+                "rows_erp_product_master",
+                columns=["product_code"],
+                filters=[],
+                max_pages=300,
+            )
+    else:
+        any_prod_batches = _query_dataset_records_all(
+            "erp_reference",
+            "rows_erp_reference_import_batches_pg",
+            columns=["id", "source_key"],
+            filters=[{"field": "source_key", "op": "eq", "value": "products"}],
+            max_pages=1,
+            stop_on_first=True,
+        )
+        if any(str(b.get("source_key") or "") == "products" for b in any_prod_batches):
+            master_rows = []
+        else:
+            master_rows = _query_dataset_records_all(
+                "erp_reference",
+                "rows_erp_product_master",
+                columns=["product_code", "last_import_batch_id"],
+                filters=[],
+                max_pages=300,
+            )
     master_codes = {
         str(r["product_code"])
         for r in master_rows
         if r.get("product_code")
     }
 
-    combos = _query_dataset_records_all(
-        "erp_reference",
-        "rows_erp_combo_items",
-        columns=["parent_code", "child_code", "parent_name", "child_name"],
-        filters=(
-            [{"field": "last_import_batch_id", "op": "eq", "value": latest_combo_batch_id}]
-            if latest_combo_batch_id
-            else []
-        ),
-        max_pages=200,
-    )[:20_000]
+    if latest_combo_batch_id:
+        combos = _query_dataset_records_all(
+            "erp_reference",
+            "rows_erp_combo_items",
+            columns=["parent_code", "child_code", "parent_name", "child_name"],
+            filters=[{"field": "last_import_batch_id", "op": "eq", "value": latest_combo_batch_id}],
+            max_pages=200,
+        )[:20_000]
+    else:
+        any_combo_batches = _query_dataset_records_all(
+            "erp_reference",
+            "rows_erp_reference_import_batches_pg",
+            columns=["id", "source_key"],
+            filters=[{"field": "source_key", "op": "eq", "value": "combos"}],
+            max_pages=1,
+            stop_on_first=True,
+        )
+        if any(str(b.get("source_key") or "") == "combos" for b in any_combo_batches):
+            combos = []
+        else:
+            combos = _query_dataset_records_all(
+                "erp_reference",
+                "rows_erp_combo_items",
+                columns=["parent_code", "child_code", "parent_name", "child_name"],
+                filters=[],
+                max_pages=200,
+            )[:20_000]
 
     # 2. InventoryStockLine scoped to latest completed stock batch
+    recent_inv_lower = (anchor_day - timedelta(days=90)).isoformat()
     inv_batches = _query_dataset_records_all(
         "inventory",
         "rows_inventory_import_batches",
@@ -2002,6 +2284,7 @@ def _load_link_check_inputs_http(target_day: date, window_start: date) -> dict[s
         filters=[
             {"field": "dataset", "op": "eq", "value": "stock"},
             {"field": "status", "op": "eq", "value": "completed"},
+            {"field": "snapshot_date", "op": "gte", "value": recent_inv_lower},
         ],
         max_pages=20,
     )
@@ -2015,17 +2298,69 @@ def _load_link_check_inputs_http(target_day: date, window_start: date) -> dict[s
         reverse=True,
     )
     latest_stock_batch_id = str(inv_batches[0]["id"]) if inv_batches and inv_batches[0].get("id") else None
-    stock_rows = _query_dataset_records_all(
-        "inventory",
-        "rows_inventory_stock_lines",
-        columns=["warehouse", "product_code", "unit_cost_cents"],
-        filters=(
-            [{"field": "batch_id", "op": "eq", "value": latest_stock_batch_id}]
-            if latest_stock_batch_id
-            else []
-        ),
-        max_pages=300,
-    )
+    if latest_stock_batch_id is None:
+        inv_heads = _query_dataset_records_all(
+            "inventory",
+            "rows_inventory_import_scope_heads",
+            columns=["dataset", "status", "current_batch_id"],
+            filters=[{"field": "dataset", "op": "eq", "value": "stock"}],
+            max_pages=5,
+        )
+        inv_head_candidates: list[dict[str, Any]] = []
+        for head in inv_heads:
+            cur_bid = str(head.get("current_batch_id") or "").strip()
+            if not cur_bid:
+                continue
+            matched = _query_dataset_records_all(
+                "inventory",
+                "rows_inventory_import_batches",
+                columns=["id", "status", "snapshot_date", "completed_at", "created_at"],
+                filters=[{"field": "id", "op": "eq", "value": cur_bid}],
+                max_pages=1,
+                stop_on_first=True,
+            )
+            inv_head_candidates.extend(
+                b for b in matched if str(b.get("status") or "") == "completed" and b.get("id")
+            )
+        if inv_head_candidates:
+            inv_head_candidates.sort(
+                key=lambda b: (
+                    str(b.get("snapshot_date") or ""),
+                    str(b.get("completed_at") or ""),
+                    str(b.get("created_at") or ""),
+                    str(b.get("id") or ""),
+                ),
+                reverse=True,
+            )
+            latest_stock_batch_id = str(inv_head_candidates[0]["id"])
+
+    if latest_stock_batch_id:
+        stock_rows = _query_dataset_records_all(
+            "inventory",
+            "rows_inventory_stock_lines",
+            columns=["warehouse", "product_code", "unit_cost_cents"],
+            filters=[{"field": "batch_id", "op": "eq", "value": latest_stock_batch_id}],
+            max_pages=300,
+        )
+    else:
+        any_stock_batches = _query_dataset_records_all(
+            "inventory",
+            "rows_inventory_import_batches",
+            columns=["id", "dataset"],
+            filters=[{"field": "dataset", "op": "eq", "value": "stock"}],
+            max_pages=1,
+            stop_on_first=True,
+        )
+        if any(str(b.get("dataset") or "") == "stock" for b in any_stock_batches):
+            stock_rows = []
+        else:
+            stock_rows = _query_dataset_records_all(
+                "inventory",
+                "rows_inventory_stock_lines",
+                columns=["warehouse", "product_code", "unit_cost_cents"],
+                filters=[],
+                max_pages=300,
+            )
     known_warehouses = {
         str(r.get("warehouse") or "").strip()
         for r in stock_rows
@@ -2037,21 +2372,32 @@ def _load_link_check_inputs_http(target_day: date, window_start: date) -> dict[s
         if (r.get("unit_cost_cents") or 0) > 0 and str(r.get("product_code") or "").strip()
     }
 
-    cost_history_rows = _query_dataset_records_all(
+    cost_history_open_rows = _query_dataset_records_all(
         "erp_reference",
         "rows_erp_product_cost_history",
-        columns=["product_code", "effective_to"],
+        columns=["product_code"],
         filters=[
             {"field": "effective_from", "op": "lte", "value": target_day_str},
             {"field": "unit_cost_cents", "op": "gt", "value": 0},
+            {"field": "effective_to", "op": "isnull", "value": True},
+        ],
+        max_pages=200,
+    )
+    cost_history_bounded_rows = _query_dataset_records_all(
+        "erp_reference",
+        "rows_erp_product_cost_history",
+        columns=["product_code"],
+        filters=[
+            {"field": "effective_from", "op": "lte", "value": target_day_str},
+            {"field": "unit_cost_cents", "op": "gt", "value": 0},
+            {"field": "effective_to", "op": "gte", "value": target_day_str},
         ],
         max_pages=200,
     )
     history_cost_codes = {
         str(r.get("product_code") or "").strip()
-        for r in cost_history_rows
+        for r in (*cost_history_open_rows, *cost_history_bounded_rows)
         if str(r.get("product_code") or "").strip()
-        and (not r.get("effective_to") or str(r.get("effective_to"))[:10] >= target_day_str)
     }
 
     # 3. Sales summary via 1 bounded server-side SQL GROUP BY consumer call!
@@ -2114,7 +2460,7 @@ def run_jackyun_post_import_link_check(
             and str(r.get("ruleKey") or "") not in paused_trial_rules
         ]
         if enabled_jackyun_rules:
-            runs_by_pair, _ = _load_schedule_runs_for_day(target_day)
+            runs_by_pair, _ = _load_schedule_runs_for_day(target_day, now=beijing_now)
             waiting_reason = ""
             for j_rule in enabled_jackyun_rules:
                 j_run = runs_by_pair.get(("jackyun_daily", str(j_rule["accountKey"])))

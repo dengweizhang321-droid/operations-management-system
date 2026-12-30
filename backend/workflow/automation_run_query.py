@@ -357,6 +357,12 @@ def list_logical_runs(options: RunListOptions, *, now: datetime | None = None) -
             rc = result_counts.get(row.logical_run_id, {})
             ac = attempt_stats.get(row.logical_run_id, {})
             last_finished = ac.get("lastFinishedAt")
+            raw_source_errors = summary.get("sourceErrors")
+            source_errors = (
+                {str(k): str(v or "") for k, v in raw_source_errors.items()}
+                if isinstance(raw_source_errors, dict)
+                else {}
+            )
             items.append(
                 {
                     "logicalRunId": str(row.logical_run_id),
@@ -371,6 +377,9 @@ def list_logical_runs(options: RunListOptions, *, now: datetime | None = None) -
                     "lastErrorClass": str(summary.get("needsHumanReason") or summary.get("lastErrorClass") or ""),
                     "heartbeatAt": summary.get("heartbeatAt") if isinstance(summary.get("heartbeatAt"), str) else None,
                     "notBeforeAt": waiting_until(row),
+                    "rawNotBeforeAt": summary.get("notBeforeAt") if isinstance(summary.get("notBeforeAt"), str) else None,
+                    "trialPausedToday": bool(summary.get("trialPausedToday")),
+                    "sourceErrors": source_errors,
                     "noAutoRetry": bool(summary.get("noAutoRetry")),
                     "historyMissingDays": _history_missing_days(summary),
                     "moduleResultCount": rc.get("moduleResultCount", 0),

@@ -1139,16 +1139,49 @@ class _JsonResp:
         return self._raw
 
 
+def _parse_aware_iso(value: object) -> datetime | None:
+    if isinstance(value, datetime):
+        return value if value.tzinfo is not None else None
+    if not isinstance(value, str) or "T" not in value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else None
+
+
 def _filtered(rows: list[dict], filters: list[dict]) -> list[dict]:
     """Honour the dataset filters, so a missing date bound shows up in the HTTP tests."""
-    ops = {
-        "eq": lambda a, b: a == b,
-        "in": lambda a, b: a in b,
-        "gte": lambda a, b: a >= b,
-        "lte": lambda a, b: a <= b,
-        "lt": lambda a, b: a < b,
-    }
-    return [r for r in rows if all(ops[f["op"]](r.get(f["field"]) or "", f["value"]) for f in filters)]
+
+    def _match(row: dict, flt: dict) -> bool:
+        op = flt["op"]
+        val = row.get(flt["field"])
+        target = flt["value"]
+        if op == "isnull":
+            return (val is None) is bool(target)
+        if op == "in":
+            return val in target
+        if op == "eq":
+            a_dt, b_dt = _parse_aware_iso(val), _parse_aware_iso(target)
+            if a_dt is not None and b_dt is not None:
+                return a_dt == b_dt
+            return val == target
+        if val is None:
+            return False
+        a_dt, b_dt = _parse_aware_iso(val), _parse_aware_iso(target)
+        a, b = (a_dt, b_dt) if (a_dt is not None and b_dt is not None) else (val, target)
+        if op == "gte":
+            return a >= b
+        if op == "gt":
+            return a > b
+        if op == "lte":
+            return a <= b
+        if op == "lt":
+            return a < b
+        raise AssertionError(f"Unsupported filter op: {op}")
+
+    return [r for r in rows if all(_match(r, f) for f in filters)]
 
 
 @contextmanager
@@ -1529,3 +1562,977 @@ class DailyGapArrivalDateTests(TestCase):
             results = {("jd_customer_service", "rolling_window"): (import_status, "stage")}
             for result in self._reconcile_both(rules, results):
                 self.assertEqual(result["counts"]["ok"], ok, import_status)
+
+
+class Stage2GapPaginationAndSplitRoleRetryTests(TestCase):
+    """S2-2 regression tests: bounded batch queries (>2,500 historical rows),
+    snapshot duplicate non-regression, and ORM vs split-role HTTP retry equivalence.
+    """
+
+    CHECK = date(2026, 12, 23)
+    NOW = _beijing(2026, 12, 23, 12, 30)
+    SHOP = "志高商用设备旗舰店"
+
+    def tearDown(self):
+        NetshopImportBatch.objects.all().delete()
+        _bump_netshop_revision("s2-2-teardown")
+        super().tearDown()
+
+    def _paginated_dataset_handler(
+        self,
+        datasets: dict[str, list[dict]],
+        *,
+        page_counts: dict[str, int],
+        sales_summary: dict | None = None,
+        netshop_summary: dict | None = None,
+        use_real_workflow_query: bool = False,
+        workflow_hits: dict[str, int] | None = None,
+    ):
+        """Simulate /api/ai/dataset-records with real pageSize=100 cursor pagination
+        and optionally serve /api/workflow/automation-runs* from real automation_run_query."""
+        import urllib.parse
+        from workflow import automation_run_query, automation_run_views
+
+        def _urlopen(req, timeout=15):
+            url = req.full_url
+            parsed = urllib.parse.urlsplit(url)
+            if parsed.path == "/api/ai/dataset-records":
+                body = json.loads(req.data.decode("utf-8"))
+                ds = body["dataset"]
+                q = body["query"]
+                page_size = int(q.get("pageSize") or 100)
+                self.assertEqual(page_size, 100)
+                page_counts[ds] = page_counts.get(ds, 0) + 1
+                all_rows = _filtered(datasets.get(ds, []), q.get("filters") or [])
+                offset = 0
+                cur = q.get("cursor")
+                if isinstance(cur, str) and cur.startswith("offset:"):
+                    offset = int(cur.split(":", 1)[1])
+                chunk = all_rows[offset : offset + page_size]
+                has_more = (offset + len(chunk)) < len(all_rows)
+                return _JsonResp(
+                    {
+                        "rows": chunk,
+                        "hasMore": has_more,
+                        "nextCursor": f"offset:{offset + len(chunk)}" if has_more else None,
+                    }
+                )
+            if parsed.path == "/api/sales/consumers/query":
+                return _JsonResp(
+                    {
+                        "data": sales_summary
+                        or {
+                            "hasEndDaySales": True,
+                            "shops": [],
+                            "positiveCostCodes": [],
+                            "products": [],
+                            "zeroCostProducts": [],
+                            "emptyCodeOrders": [],
+                            "warehouses": [],
+                            "emptyWarehouseOrders": [],
+                            "emptyShopOrders": [],
+                            "truncated": False,
+                        }
+                    }
+                )
+            if parsed.path == "/api/netshop/consumers/query":
+                return _JsonResp(
+                    {"data": netshop_summary or {"mappedRows": [], "netshopRows": [], "truncated": False}}
+                )
+            if parsed.path.startswith("/api/workflow/automation-runs"):
+                qs = {k: v[0] for k, v in urllib.parse.parse_qs(parsed.query).items() if v}
+                if parsed.path == "/api/workflow/automation-runs":
+                    self.assertTrue(
+                        set(qs.keys()).issubset(automation_run_views._RUN_LIST_PARAMS),
+                        f"Unexpected run list query params: {qs}",
+                    )
+                    if workflow_hits is not None:
+                        workflow_hits["runs"] = workflow_hits.get("runs", 0) + 1
+                else:
+                    self.assertTrue(
+                        set(qs.keys()).issubset(automation_run_views._SUB_LIST_PARAMS),
+                        f"Unexpected sub-resource query params: {qs}",
+                    )
+                if not use_real_workflow_query:
+                    return _JsonResp({"items": [], "pagination": {"truncated": False}})
+                page = int(qs.get("page") or "1")
+                page_size = int(qs.get("pageSize") or "50")
+                if parsed.path == "/api/workflow/automation-runs":
+                    options = automation_run_query.parse_run_list_options(qs, page=page, page_size=page_size)
+                    return _JsonResp(automation_run_query.list_logical_runs(options))
+                parts = parsed.path.strip("/").split("/")
+                # api/workflow/automation-runs/<run_id>/(attempts|module-results)
+                run_id, leaf = parts[3], parts[4]
+                if leaf == "attempts":
+                    if workflow_hits is not None:
+                        workflow_hits["attempts"] = workflow_hits.get("attempts", 0) + 1
+                    return _JsonResp(automation_run_query.list_attempts(run_id, page=page, page_size=page_size))
+                if leaf == "module-results":
+                    if workflow_hits is not None:
+                        workflow_hits["module_results"] = workflow_hits.get("module_results", 0) + 1
+                    return _JsonResp(automation_run_query.list_module_results(run_id, page=page, page_size=page_size))
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        return _urlopen
+
+    def _build_large_historical_datasets(self, *, days_offset: int = 1) -> dict[str, list[dict]]:
+        """Generate >2,500 completed batches per table over ~3.5 years before CHECK."""
+        from datetime import timedelta
+
+        erp_batches: list[dict] = []
+        netshop_batches: list[dict] = []
+        inv_batches: list[dict] = []
+        # 1,300 days * 2 batches/day = 2,600 batches per source_key (>2,500 -> >25 pages if unfiltered!)
+        for idx in range(1300):
+            day = self.CHECK - timedelta(days=days_offset + idx)
+            ts1 = f"{day.isoformat()}T01:00:00+08:00"
+            ts2 = f"{day.isoformat()}T14:00:00+08:00"
+            for seq, ts in ((1, ts1), (2, ts2)):
+                erp_batches.append(
+                    {
+                        "id": f"erp-p-{idx}-{seq}",
+                        "source_key": "products",
+                        "status": "completed",
+                        "completed_at": ts,
+                        "created_at": ts,
+                    }
+                )
+                erp_batches.append(
+                    {
+                        "id": f"erp-c-{idx}-{seq}",
+                        "source_key": "combos",
+                        "status": "completed",
+                        "completed_at": ts,
+                        "created_at": ts,
+                    }
+                )
+                netshop_batches.append(
+                    {
+                        "id": f"ns-a-{idx}-{seq}",
+                        "source": "jd_yimei_sku",
+                        "dataset": "yimei_sku",
+                        "shop_name": self.SHOP,
+                        "status": "completed",
+                        "completed_at": ts,
+                        "created_at": ts,
+                    }
+                )
+                inv_batches.append(
+                    {
+                        "id": f"inv-s-{idx}-{seq}",
+                        "dataset": "stock",
+                        "status": "completed",
+                        "snapshot_date": day.isoformat(),
+                        "completed_at": ts,
+                        "created_at": ts,
+                    }
+                )
+        return {
+            "rows_erp_reference_import_batches_pg": erp_batches,
+            "rows_erp_reference_import_scope_heads": [],
+            "rows_erp_product_master": [],
+            "rows_erp_combo_items": [],
+            "rows_erp_product_cost_history": [],
+            "rows_netshop_import_batches": netshop_batches,
+            "rows_inventory_import_batches": inv_batches,
+            "rows_inventory_import_scope_heads": [],
+            "rows_inventory_stock_lines": [],
+        }
+
+    def test_large_history_batches_never_overflow_max_pages_for_gap_and_link_check(self):
+        rules = [
+            {
+                "ruleKey": "jackyun-daily",
+                "chain": "jackyun_daily",
+                "accountKey": "jackyun-main",
+                "browserGroup": "jackyun",
+                "sources": ["products", "combos", "inventory"],
+                "schedule": {"kind": "daily", "at": "00:10"},
+                "retry": {"intervalMinutes": 60, "until": "23:00", "maxAttempts": 6},
+                "enabled": True,
+                "trial": False,
+            },
+            {
+                "ruleKey": "jd-products-equipment-daily",
+                "chain": "jd_products",
+                "accountKey": "jd-yiyong-director",
+                "browserGroup": "jd",
+                "sources": ["sku_assets"],
+                "schedule": {"kind": "daily", "at": "10:00"},
+                "retry": {"intervalMinutes": 60, "until": "23:00", "maxAttempts": 6},
+                "enabled": True,
+                "trial": False,
+            },
+        ]
+
+        # 1) >2,500 historical batches only -> NO RuntimeError crash, bounded page counts, all 4 missing
+        datasets = self._build_large_historical_datasets(days_offset=1)
+        page_counts: dict[str, int] = {}
+        with (
+            _isolated_rules_and_states(rules),
+            override_settings(DJANGO_PROCESS_ROLE="workflow_writer"),
+            patch.dict(os.environ, {"TERUISI_DJANGO_INTERNAL_SECRET": TEST_SECRET}),
+            patch("urllib.request.urlopen", side_effect=self._paginated_dataset_handler(datasets, page_counts=page_counts)),
+        ):
+            missing_res = autoimport_daily_gap.run_daily_gap_reconcile(self.CHECK, now=self.NOW, dry_run=True)
+            self.assertEqual(missing_res["counts"]["ok"], 0)
+            self.assertEqual(missing_res["counts"]["missing"], 4)
+            # Each dataset query took at most a handful of pages (nowhere near 20+ pages of history)
+            self.assertLessEqual(page_counts.get("rows_erp_reference_import_batches_pg", 0), 4)
+            self.assertLessEqual(page_counts.get("rows_netshop_import_batches", 0), 4)
+            self.assertLessEqual(page_counts.get("rows_inventory_import_batches", 0), 2)
+
+        # 2) Add today's batches (including completed_at=None fallback for products & completed_at="" for sku_assets)
+        datasets["rows_erp_reference_import_batches_pg"].append(
+            {
+                "id": "erp-p-today-null",
+                "source_key": "products",
+                "status": "completed",
+                "completed_at": None,
+                "created_at": "2026-12-23T00:30:00+08:00",
+            }
+        )
+        datasets["rows_erp_reference_import_batches_pg"].append(
+            {
+                "id": "erp-c-today",
+                "source_key": "combos",
+                "status": "completed",
+                "completed_at": "2026-12-23T01:00:00+08:00",
+                "created_at": "2026-12-23T01:00:00+08:00",
+            }
+        )
+        datasets["rows_netshop_import_batches"].append(
+            {
+                "id": "ns-a-today-blank",
+                "source": "jd_yimei_sku",
+                "dataset": "yimei_sku",
+                "shop_name": self.SHOP,
+                "status": "completed",
+                "completed_at": "",
+                "created_at": "2026-12-23T02:00:00Z",
+            }
+        )
+        datasets["rows_inventory_import_batches"].append(
+            {
+                "id": "inv-s-today",
+                "dataset": "stock",
+                "status": "completed",
+                "snapshot_date": "2026-12-23",
+                "completed_at": "2026-12-23T01:00:00+08:00",
+                "created_at": "2026-12-23T01:00:00+08:00",
+            }
+        )
+        page_counts_today: dict[str, int] = {}
+        with (
+            _isolated_rules_and_states(rules),
+            override_settings(DJANGO_PROCESS_ROLE="workflow_writer"),
+            patch.dict(os.environ, {"TERUISI_DJANGO_INTERNAL_SECRET": TEST_SECRET}),
+            patch("urllib.request.urlopen", side_effect=self._paginated_dataset_handler(datasets, page_counts=page_counts_today)),
+        ):
+            ok_res = autoimport_daily_gap.run_daily_gap_reconcile(self.CHECK, now=self.NOW, dry_run=True)
+            self.assertEqual(ok_res["counts"]["ok"], 4, ok_res["gaps"])
+            self.assertEqual(ok_res["counts"]["missing"], 0)
+            self.assertLessEqual(page_counts_today.get("rows_erp_reference_import_batches_pg", 0), 4)
+            self.assertLessEqual(page_counts_today.get("rows_netshop_import_batches", 0), 4)
+
+        # 3) Link check with >2,500 batches all older than 90 days -> falls back to scope_heads cleanly,
+        # plus >20,500 expired ErpProductCostHistory rows (effective_to < target_day) are never scanned!
+        stale_datasets = self._build_large_historical_datasets(days_offset=120)
+        stale_datasets["rows_erp_reference_import_batches_pg"].append(
+            {
+                "id": "erp-p-stale-head",
+                "source_key": "products",
+                "status": "completed",
+                "completed_at": "2026-07-01T01:00:00+08:00",
+                "created_at": "2026-07-01T01:00:00+08:00",
+            }
+        )
+        stale_datasets["rows_erp_reference_import_batches_pg"].append(
+            {
+                "id": "erp-c-stale-head",
+                "source_key": "combos",
+                "status": "completed",
+                "completed_at": "2026-07-01T01:00:00+08:00",
+                "created_at": "2026-07-01T01:00:00+08:00",
+            }
+        )
+        stale_datasets["rows_erp_reference_import_scope_heads"] = [
+            {"source_key": "products", "status": "ready", "current_batch_id": "erp-p-stale-head"},
+            {"source_key": "combos", "status": "ready", "current_batch_id": "erp-c-stale-head"},
+        ]
+        stale_datasets["rows_erp_product_master"] = [
+            {"product_code": "ERP-HEAD-OK", "last_import_batch_id": "erp-p-stale-head"},
+            {"product_code": "ERP-COST-OPEN", "last_import_batch_id": "erp-p-stale-head"},
+            {"product_code": "ERP-COST-BOUNDED", "last_import_batch_id": "erp-p-stale-head"},
+        ]
+        stale_datasets["rows_erp_combo_items"] = [
+            {
+                "parent_code": "COMBO-MISSING-PARENT",
+                "child_code": "ERP-HEAD-OK",
+                "parent_name": "测试组合",
+                "child_name": "正常子件",
+                "last_import_batch_id": "erp-c-stale-head",
+            }
+        ]
+        stale_datasets["rows_inventory_import_batches"].append(
+            {
+                "id": "inv-s-stale-head",
+                "dataset": "stock",
+                "status": "completed",
+                "snapshot_date": "2026-07-01",
+                "completed_at": "2026-07-01T01:00:00+08:00",
+                "created_at": "2026-07-01T01:00:00+08:00",
+            }
+        )
+        stale_datasets["rows_inventory_import_scope_heads"] = [
+            {"dataset": "stock", "status": "ready", "current_batch_id": "inv-s-stale-head"},
+        ]
+        stale_datasets["rows_inventory_stock_lines"] = [
+            {"batch_id": "inv-s-stale-head", "warehouse": "广州总仓", "product_code": "ERP-HEAD-OK", "unit_cost_cents": 2500},
+        ]
+        # >20,500 expired cost history rows (would exceed max_pages=200 if not SQL-filtered by effective_to!)
+        stale_datasets["rows_erp_product_cost_history"] = [
+            {
+                "product_code": f"ERP-OLD-{i}",
+                "effective_from": "2025-01-01",
+                "effective_to": "2026-06-30",
+                "unit_cost_cents": 1000,
+            }
+            for i in range(20_500)
+        ] + [
+            {
+                "product_code": "ERP-COST-OPEN",
+                "effective_from": "2026-01-01",
+                "effective_to": None,
+                "unit_cost_cents": 1200,
+            },
+            {
+                "product_code": "ERP-COST-BOUNDED",
+                "effective_from": "2026-12-01",
+                "effective_to": "2026-12-31",
+                "unit_cost_cents": 1500,
+            },
+        ]
+        stale_sales = {
+            "hasEndDaySales": True,
+            "shops": [{"platform": "京东", "shopName": self.SHOP, "shopKey": self.SHOP}],
+            "positiveCostCodes": [],
+            "products": [
+                {"productCode": "ERP-HEAD-OK", "productName": "正常货品"},
+                {"productCode": "ERP-COST-OPEN", "productName": "开放有效期货品"},
+                {"productCode": "ERP-COST-BOUNDED", "productName": "区间有效期货品"},
+            ],
+            "zeroCostProducts": [
+                {"productCode": "ERP-HEAD-OK", "productName": "正常货品"},
+                {"productCode": "ERP-COST-OPEN", "productName": "开放有效期货品"},
+                {"productCode": "ERP-COST-BOUNDED", "productName": "区间有效期货品"},
+            ],
+            "emptyCodeOrders": [],
+            "warehouses": ["广州总仓"],
+            "emptyWarehouseOrders": [],
+            "emptyShopOrders": [],
+            "truncated": False,
+        }
+        link_pages: dict[str, int] = {}
+        with (
+            _isolated_rules_and_states(rules),
+            override_settings(DJANGO_PROCESS_ROLE="ai_writer"),
+            patch.dict(os.environ, {"TERUISI_DJANGO_INTERNAL_SECRET": TEST_SECRET}),
+            patch(
+                "urllib.request.urlopen",
+                side_effect=self._paginated_dataset_handler(
+                    stale_datasets, page_counts=link_pages, sales_summary=stale_sales
+                ),
+            ),
+        ):
+            link_res = autoimport_daily_gap.run_jackyun_post_import_link_check(
+                self.CHECK, now=_beijing(2026, 12, 23, 0, 10), dry_run=True
+            )
+            # ERP-HEAD-OK resolved from scope_heads + stock cost; ERP-COST-OPEN/BOUNDED from cost history;
+            # only COMBO-MISSING-PARENT is unmapped!
+            self.assertEqual(link_res["counts"]["unmappedErpCodes"], 1, link_res)
+            self.assertEqual(link_res["counts"]["missingProductCosts"], 0, link_res)
+            self.assertEqual(link_res["counts"]["brokenWarehouseShopLinks"], 0, link_res)
+            self.assertLessEqual(link_pages.get("rows_erp_reference_import_batches_pg", 0), 8)
+            self.assertLessEqual(link_pages.get("rows_inventory_import_batches", 0), 3)
+            self.assertEqual(link_pages.get("rows_erp_reference_import_scope_heads", 0), 1)
+            self.assertEqual(link_pages.get("rows_inventory_import_scope_heads", 0), 1)
+            # 1 page for effective_to isnull=True + 1 page for effective_to >= target_day; 20,500 expired rows untouched!
+            self.assertEqual(link_pages.get("rows_erp_product_cost_history", 0), 2)
+
+        # 4) Failed-only batch tables (no completed batch, failed head) must NOT full-scan stock/master/combo lines!
+        failed_only_datasets = {
+            "rows_erp_reference_import_batches_pg": [
+                {"id": "erp-p-fail", "source_key": "products", "status": "failed", "completed_at": None, "created_at": "2026-12-23T01:00:00+08:00"},
+                {"id": "erp-c-fail", "source_key": "combos", "status": "failed", "completed_at": None, "created_at": "2026-12-23T01:00:00+08:00"},
+            ],
+            "rows_erp_reference_import_scope_heads": [
+                {"source_key": "products", "status": "failed", "current_batch_id": "erp-p-fail"},
+                {"source_key": "combos", "status": "failed", "current_batch_id": "erp-c-fail"},
+            ],
+            "rows_erp_product_master": [{"product_code": "SHOULD-NOT-SCAN", "last_import_batch_id": "erp-p-fail"}],
+            "rows_erp_combo_items": [{"parent_code": "P", "child_code": "C", "parent_name": "P", "child_name": "C", "last_import_batch_id": "erp-c-fail"}],
+            "rows_inventory_import_batches": [
+                {"id": "inv-s-fail", "dataset": "stock", "status": "failed", "snapshot_date": "2026-12-23", "completed_at": None, "created_at": "2026-12-23T01:00:00+08:00"},
+            ],
+            "rows_inventory_import_scope_heads": [
+                {"dataset": "stock", "status": "failed", "current_batch_id": "inv-s-fail"},
+            ],
+            "rows_inventory_stock_lines": [
+                {"batch_id": "inv-s-fail", "warehouse": "广州总仓", "product_code": "X", "unit_cost_cents": 100},
+            ],
+            "rows_erp_product_cost_history": [],
+        }
+        failed_pages: dict[str, int] = {}
+        with (
+            override_settings(DJANGO_PROCESS_ROLE="ai_writer"),
+            patch.dict(os.environ, {"TERUISI_DJANGO_INTERNAL_SECRET": TEST_SECRET}),
+            patch(
+                "urllib.request.urlopen",
+                side_effect=self._paginated_dataset_handler(failed_only_datasets, page_counts=failed_pages),
+            ),
+        ):
+            failed_inputs = autoimport_daily_gap._load_link_check_inputs_http(self.CHECK, date(2026, 12, 17))
+            self.assertEqual(failed_inputs["master_codes"], set())
+            self.assertEqual(failed_inputs["combos"], [])
+            self.assertEqual(failed_inputs["known_warehouses"], set())
+            self.assertEqual(failed_pages.get("rows_erp_product_master", 0), 0)
+            self.assertEqual(failed_pages.get("rows_erp_combo_items", 0), 0)
+            self.assertEqual(failed_pages.get("rows_inventory_stock_lines", 0), 0)
+
+    def test_jd_market_large_ranking_entries_stops_on_first_page_without_overflow(self):
+        rules = [NON_TRIAL_MARKET_RULE]
+        # 1) Generic batch metadata (no category in scope_json/file_name) + >2,500 ranking entries -> 1 page stop_on_first!
+        entries = [
+            {
+                "last_import_batch_id": "mb-1",
+                "category": "商用净水设备",
+                "period_start": "2026-12-22",
+                "period_end": "2026-12-22",
+            }
+            for _ in range(2600)
+        ]
+        datasets_entries = {
+            "rows_market_import_batches": [
+                {
+                    "id": "mb-1",
+                    "status": "completed",
+                    "period_start": "2026-12-22",
+                    "period_end": "2026-12-22",
+                    "file_name": "ranking_20261222.xlsx",
+                    "scope_json": {},
+                }
+            ],
+            "rows_market_ranking_entries": entries,
+        }
+        pages_1: dict[str, int] = {}
+        with (
+            _isolated_rules_and_states(rules),
+            override_settings(DJANGO_PROCESS_ROLE="ai_writer"),
+            patch.dict(os.environ, {"TERUISI_DJANGO_INTERNAL_SECRET": TEST_SECRET}),
+            patch(
+                "urllib.request.urlopen",
+                side_effect=self._paginated_dataset_handler(datasets_entries, page_counts=pages_1),
+            ),
+        ):
+            res = autoimport_daily_gap.run_daily_gap_reconcile(self.CHECK, now=self.NOW, dry_run=True)
+            self.assertEqual(res["counts"]["ok"], 1, res)
+            self.assertEqual(res["counts"]["missing"], 0)
+            self.assertEqual(pages_1.get("rows_market_ranking_entries", 0), 1)
+
+        # 2) Fast path: batch scope_json matches category -> 0 queries to rows_market_ranking_entries!
+        datasets_fast = {
+            "rows_market_import_batches": [
+                {
+                    "id": "mb-2",
+                    "status": "completed",
+                    "period_start": "2026-12-22",
+                    "period_end": "2026-12-22",
+                    "file_name": "ranking.xlsx",
+                    "scope_json": {"category": "商用净水设备"},
+                }
+            ],
+            "rows_market_ranking_entries": entries,
+        }
+        pages_2: dict[str, int] = {}
+        with (
+            _isolated_rules_and_states(rules),
+            override_settings(DJANGO_PROCESS_ROLE="ai_writer"),
+            patch.dict(os.environ, {"TERUISI_DJANGO_INTERNAL_SECRET": TEST_SECRET}),
+            patch(
+                "urllib.request.urlopen",
+                side_effect=self._paginated_dataset_handler(datasets_fast, page_counts=pages_2),
+            ),
+        ):
+            res_fast = autoimport_daily_gap.run_daily_gap_reconcile(self.CHECK, now=self.NOW, dry_run=True)
+            self.assertEqual(res_fast["counts"]["ok"], 1, res_fast)
+            self.assertEqual(pages_2.get("rows_market_ranking_entries", 0), 0)
+
+    def test_utc_midnight_timezone_boundaries_for_erp_and_sku_assets_orm_and_http(self):
+        from erp_reference.models import ErpReferenceImportBatch
+
+        # Check day 2026-12-23 Beijing = [2026-12-22T16:00:00Z, 2026-12-23T16:00:00Z)
+        cases = [
+            ("2026-12-22T15:59:59Z", False),
+            ("2026-12-22T16:00:00Z", True),
+            ("2026-12-23T23:59:59+08:00", True),
+            ("2026-12-24T00:00:00+08:00", False),
+        ]
+        for idx, (ts_str, expected) in enumerate(cases):
+            with self.subTest(ts=ts_str, expected=expected):
+                ErpReferenceImportBatch.objects.all().delete()
+                NetshopImportBatch.objects.all().delete()
+                dt_val = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
+                ErpReferenceImportBatch.objects.create(
+                    id=f"erp-tz-{idx}",
+                    source_key="products",
+                    source_label="货品",
+                    file_name="p.xlsx",
+                    file_size_bytes=1,
+                    file_hash=f"fh-{idx}",
+                    raw_file_hash=f"rfh-{idx}",
+                    content_hash=f"ch-{idx}",
+                    scope_key="sk",
+                    sheet_name="Sheet1",
+                    status="completed",
+                    completed_at=dt_val,
+                )
+                NetshopImportBatch.objects.create(
+                    id=f"ns-tz-{idx}",
+                    source="jd_yimei_sku",
+                    dataset="yimei_sku",
+                    platform="京东",
+                    shop_name=self.SHOP,
+                    file_name="sku.xlsx",
+                    file_size_bytes=1,
+                    file_hash=f"nfh-{idx}",
+                    raw_file_hash=f"nrfh-{idx}",
+                    content_hash=f"nch-{idx}",
+                    scope_key=f"nsk-{idx}",
+                    status="completed",
+                    created_at=ts_str,
+                    completed_at=ts_str,
+                )
+                _bump_netshop_revision(f"tz-{idx}")
+                erp_orm, _ = autoimport_daily_gap._check_source_batch_imported(
+                    {"chain": "jackyun_daily", "accountKey": "jackyun-main"},
+                    "products",
+                    check_date=self.CHECK,
+                    data_day=date(2026, 12, 22),
+                    jd_stores={},
+                    tmall_stores={},
+                    selfop_accounts={},
+                    market_categories={},
+                )
+                sku_orm, _ = autoimport_daily_gap._check_source_batch_imported(
+                    {"chain": "jd_products", "accountKey": "jd-yiyong-director"},
+                    "sku_assets",
+                    check_date=self.CHECK,
+                    data_day=date(2026, 12, 22),
+                    jd_stores={"jd-yiyong-director": {"shopName": self.SHOP}},
+                    tmall_stores={},
+                    selfop_accounts={},
+                    market_categories={},
+                )
+                self.assertEqual(erp_orm, expected)
+                self.assertEqual(sku_orm, expected)
+
+                tz_datasets = {
+                    "rows_erp_reference_import_batches_pg": [
+                        {"id": f"erp-tz-{idx}", "source_key": "products", "status": "completed", "completed_at": ts_str, "created_at": ts_str}
+                    ],
+                    "rows_netshop_import_batches": [
+                        {
+                            "id": f"ns-tz-{idx}",
+                            "source": "jd_yimei_sku",
+                            "dataset": "yimei_sku",
+                            "shop_name": self.SHOP,
+                            "status": "completed",
+                            "completed_at": ts_str,
+                            "created_at": ts_str,
+                        }
+                    ],
+                }
+                with (
+                    override_settings(DJANGO_PROCESS_ROLE="ai_writer"),
+                    patch.dict(os.environ, {"TERUISI_DJANGO_INTERNAL_SECRET": TEST_SECRET}),
+                    patch(
+                        "urllib.request.urlopen",
+                        side_effect=self._paginated_dataset_handler(tz_datasets, page_counts={}),
+                    ),
+                ):
+                    erp_http, _ = autoimport_daily_gap._check_source_batch_imported(
+                        {"chain": "jackyun_daily", "accountKey": "jackyun-main"},
+                        "products",
+                        check_date=self.CHECK,
+                        data_day=date(2026, 12, 22),
+                        jd_stores={},
+                        tmall_stores={},
+                        selfop_accounts={},
+                        market_categories={},
+                    )
+                    sku_http, _ = autoimport_daily_gap._check_source_batch_imported(
+                        {"chain": "jd_products", "accountKey": "jd-yiyong-director"},
+                        "sku_assets",
+                        check_date=self.CHECK,
+                        data_day=date(2026, 12, 22),
+                        jd_stores={"jd-yiyong-director": {"shopName": self.SHOP}},
+                        tmall_stores={},
+                        selfop_accounts={},
+                        market_categories={},
+                    )
+                    self.assertEqual(erp_http, expected)
+                    self.assertEqual(sku_http, expected)
+
+    def test_snapshot_duplicate_task_succeeded_stays_ok_with_large_history_in_orm_and_http(self):
+        rules = [
+            {
+                "ruleKey": "jackyun-daily",
+                "chain": "jackyun_daily",
+                "accountKey": "jackyun-main",
+                "browserGroup": "jackyun",
+                "sources": ["products", "combos"],
+                "schedule": {"kind": "daily", "at": "00:10"},
+                "retry": {"intervalMinutes": 60, "until": "23:00", "maxAttempts": 6},
+                "enabled": True,
+                "trial": False,
+            },
+            {
+                "ruleKey": "jd-products-equipment-daily",
+                "chain": "jd_products",
+                "accountKey": "jd-yiyong-director",
+                "browserGroup": "jd",
+                "sources": ["sku_assets"],
+                "schedule": {"kind": "daily", "at": "10:00"},
+                "retry": {"intervalMinutes": 60, "until": "23:00", "maxAttempts": 6},
+                "enabled": True,
+                "trial": False,
+            },
+        ]
+        jy_run = AutomationLogicalRun.objects.create(
+            chain_key="jackyun_daily",
+            subject_key="jackyun-main",
+            plan_date=self.CHECK,
+            trigger_source="schedule",
+            overall_status="failed",
+            plan_summary={"ruleKey": "jackyun-daily", "finalOutcome": "failed"},
+        )
+        jy_mods = [
+            AutomationModuleResult.objects.create(
+                logical_run=jy_run,
+                module_key=f"jackyun_daily.{src}",
+                subject_key="jackyun-main",
+                dataset=src,
+                date_range=self.CHECK.isoformat(),
+                import_status="failed",
+                business_state="gap_remaining",
+                evidence_source="error",
+            )
+            for src in ("products", "combos")
+        ]
+        jd_run = AutomationLogicalRun.objects.create(
+            chain_key="jd_products",
+            subject_key="jd-yiyong-director",
+            plan_date=self.CHECK,
+            trigger_source="schedule",
+            overall_status="failed",
+            plan_summary={"ruleKey": "jd-products-equipment-daily", "finalOutcome": "failed"},
+        )
+        jd_mod = AutomationModuleResult.objects.create(
+            logical_run=jd_run,
+            module_key="jd_products.sku_assets",
+            subject_key="jd-yiyong-director",
+            dataset="sku_assets",
+            date_range=self.CHECK.isoformat(),
+            import_status="failed",
+            business_state="gap_remaining",
+            evidence_source="error",
+        )
+
+        # >2,500 historical batches, NO batch today:
+        # 1) When task_succeeded=False, split-role ai_writer HTTP queries bounded batch datasets and reports missing=3.
+        datasets = self._build_large_historical_datasets(days_offset=1)
+        page_counts_fail: dict[str, int] = {}
+        wf_hits_fail: dict[str, int] = {}
+        with _isolated_rules_and_states(rules):
+            with (
+                override_settings(DJANGO_PROCESS_ROLE="ai_writer"),
+                patch.dict(os.environ, {"TERUISI_DJANGO_INTERNAL_SECRET": TEST_SECRET}),
+                patch(
+                    "urllib.request.urlopen",
+                    side_effect=self._paginated_dataset_handler(
+                        datasets,
+                        page_counts=page_counts_fail,
+                        use_real_workflow_query=True,
+                        workflow_hits=wf_hits_fail,
+                    ),
+                ),
+            ):
+                http_fail = autoimport_daily_gap.run_daily_gap_reconcile(self.CHECK, now=self.NOW, dry_run=True)
+                self.assertEqual((http_fail["counts"]["ok"], http_fail["counts"]["missing"]), (0, 3))
+                self.assertGreater(wf_hits_fail.get("runs", 0), 0)
+                self.assertGreater(wf_hits_fail.get("module_results", 0), 0)
+                self.assertGreater(page_counts_fail.get("rows_erp_reference_import_batches_pg", 0), 0)
+                self.assertLessEqual(page_counts_fail.get("rows_erp_reference_import_batches_pg", 0), 4)
+                self.assertGreater(page_counts_fail.get("rows_netshop_import_batches", 0), 0)
+                self.assertLessEqual(page_counts_fail.get("rows_netshop_import_batches", 0), 4)
+
+        # 2) When task_succeeded=True with evidence_source="duplicate", BOTH ORM and ai_writer HTTP judge ok=3!
+        jy_run.overall_status = "finished"
+        jy_run.plan_summary = {"ruleKey": "jackyun-daily", "finalOutcome": "finished"}
+        jy_run.save(update_fields=["overall_status", "plan_summary"])
+        jd_run.overall_status = "finished"
+        jd_run.plan_summary = {"ruleKey": "jd-products-equipment-daily", "finalOutcome": "finished"}
+        jd_run.save(update_fields=["overall_status", "plan_summary"])
+        for mod in (*jy_mods, jd_mod):
+            mod.import_status = "succeeded"
+            mod.business_state = "verified"
+            mod.evidence_source = "duplicate"
+            mod.save(update_fields=["import_status", "business_state", "evidence_source"])
+
+        page_counts_ok: dict[str, int] = {}
+        wf_hits_ok: dict[str, int] = {}
+        with _isolated_rules_and_states(rules):
+            orm_res = autoimport_daily_gap.run_daily_gap_reconcile(self.CHECK, now=self.NOW, dry_run=True)
+            self.assertEqual((orm_res["counts"]["ok"], orm_res["counts"]["missing"]), (3, 0), orm_res["gaps"])
+            with (
+                override_settings(DJANGO_PROCESS_ROLE="ai_writer"),
+                patch.dict(os.environ, {"TERUISI_DJANGO_INTERNAL_SECRET": TEST_SECRET}),
+                patch(
+                    "urllib.request.urlopen",
+                    side_effect=self._paginated_dataset_handler(
+                        datasets,
+                        page_counts=page_counts_ok,
+                        use_real_workflow_query=True,
+                        workflow_hits=wf_hits_ok,
+                    ),
+                ),
+            ):
+                http_res = autoimport_daily_gap.run_daily_gap_reconcile(self.CHECK, now=self.NOW, dry_run=True)
+                self.assertEqual((http_res["counts"]["ok"], http_res["counts"]["missing"]), (3, 0), http_res["gaps"])
+                self.assertEqual(http_res["dailyText"], orm_res["dailyText"])
+                self.assertGreater(wf_hits_ok.get("runs", 0), 0)
+                self.assertGreater(wf_hits_ok.get("module_results", 0), 0)
+
+    def test_split_role_http_and_orm_retry_and_queue_states_are_identical(self):
+        from workflow.automation_models import AutomationAttempt
+
+        rule = {
+            "ruleKey": "jd-products-equipment-daily",
+            "chain": "jd_products",
+            "accountKey": "jd-yiyong-director",
+            "browserGroup": "jd",
+            "sources": ["sku_daily", "spu_daily"],
+            "schedule": {"kind": "daily", "at": "10:00"},
+            "retry": {"intervalMinutes": 60, "until": "23:00", "maxAttempts": 2},
+            "enabled": True,
+            "trial": False,
+        }
+        empty_datasets = {"rows_netshop_import_batches": []}
+
+        def _compare_orm_and_http(*, now: datetime | None = None):
+            eval_now = now or self.NOW
+            wf_hits: dict[str, int] = {}
+            with _isolated_rules_and_states([rule]):
+                orm_res = autoimport_daily_gap.run_daily_gap_reconcile(self.CHECK, now=eval_now, dry_run=True)
+                with (
+                    override_settings(DJANGO_PROCESS_ROLE="ai_writer"),
+                    patch.dict(os.environ, {"TERUISI_DJANGO_INTERNAL_SECRET": TEST_SECRET}),
+                    patch(
+                        "urllib.request.urlopen",
+                        side_effect=self._paginated_dataset_handler(
+                            empty_datasets,
+                            page_counts={},
+                            use_real_workflow_query=True,
+                            workflow_hits=wf_hits,
+                        ),
+                    ),
+                ):
+                    http_res = autoimport_daily_gap.run_daily_gap_reconcile(self.CHECK, now=eval_now, dry_run=True)
+            # Prove _load_schedule_runs_for_day._http() actually executed over HTTP!
+            self.assertGreater(wf_hits.get("runs", 0), 0)
+            self.assertGreater(wf_hits.get("module_results", 0), 0)
+            self.assertEqual(http_res["gaps"], orm_res["gaps"])
+            self.assertEqual(http_res["dailyText"], orm_res["dailyText"])
+            return orm_res, http_res
+
+        # Case 1a: pending_claim with no notBeforeAt -> fetching=True, retryAt=""
+        AutomationLogicalRun.objects.all().delete()
+        r1 = AutomationLogicalRun.objects.create(
+            chain_key="jd_products",
+            subject_key="jd-yiyong-director",
+            plan_date=self.CHECK,
+            trigger_source="schedule",
+            overall_status="pending_claim",
+            plan_summary={"ruleKey": rule["ruleKey"], "notBeforeAt": None},
+        )
+        for src in ("sku_daily", "spu_daily"):
+            AutomationModuleResult.objects.create(
+                logical_run=r1, module_key=f"jd_products.{src}", subject_key="jd-yiyong-director",
+                dataset=src, date_range=self.CHECK.isoformat(),
+            )
+        orm_1a, _ = _compare_orm_and_http()
+        self.assertTrue(all(g["fetching"] and g["retryAt"] == "" for g in orm_1a["gaps"]))
+        self.assertIn("正在取：", orm_1a["dailyText"])
+
+        # Case 1b: pending_claim with notBeforeAt <= now -> fetching=True, retryAt=""
+        r1.plan_summary = {"ruleKey": rule["ruleKey"], "notBeforeAt": _beijing(2026, 12, 23, 12, 20).isoformat()}
+        r1.save(update_fields=["plan_summary"])
+        orm_1b, _ = _compare_orm_and_http()
+        self.assertTrue(all(g["fetching"] and g["retryAt"] == "" for g in orm_1b["gaps"]))
+        self.assertIn("正在取：", orm_1b["dailyText"])
+
+        # Case 1c: pending_claim with naive notBeforeAt (missing tz) -> ignored like autoimport._not_before_at
+        r1.plan_summary = {"ruleKey": rule["ruleKey"], "notBeforeAt": "2026-12-23T12:35:00"}
+        r1.save(update_fields=["plan_summary"])
+        orm_1c, _ = _compare_orm_and_http()
+        self.assertTrue(all(g["fetching"] and g["retryAt"] == "" for g in orm_1c["gaps"]))
+
+        # Case 2: pending_claim with notBeforeAt > now (12:35 Beijing; even though wall-clock > 2026-12-23,
+        # rawNotBeforeAt keeps the original timestamp so HTTP matches ORM!)
+        r1.plan_summary = {"ruleKey": rule["ruleKey"], "notBeforeAt": _beijing(2026, 12, 23, 12, 35).isoformat()}
+        r1.save(update_fields=["plan_summary"])
+        orm_2, _ = _compare_orm_and_http()
+        self.assertTrue(all((not g["fetching"]) and g["retryAt"] == "12:35" for g in orm_2["gaps"]))
+        self.assertIn("系统 12:35 会再取一次", orm_2["dailyText"])
+
+        # Case 3a: finished + partial with 1 counted attempt (< maxAttempts=2), lastFinishedAt=12:15 -> retryAt=13:15;
+        # sku_daily is verified (must NOT enter retry_sources even without DB batch), spu_daily failed (retryAt=13:15)
+        AutomationLogicalRun.objects.all().delete()
+        r3 = AutomationLogicalRun.objects.create(
+            chain_key="jd_products",
+            subject_key="jd-yiyong-director",
+            plan_date=self.CHECK,
+            trigger_source="schedule",
+            overall_status="finished",
+            plan_summary={
+                "ruleKey": rule["ruleKey"],
+                "finalOutcome": "partial",
+                "sourceErrors": {"spu_daily": "TEMP_TIMEOUT"},
+            },
+        )
+        AutomationAttempt.objects.create(
+            logical_run=r3,
+            stage="claim",
+            started_at=_beijing(2026, 12, 23, 12, 10),
+            finished_at=_beijing(2026, 12, 23, 12, 15),
+            error_class="TEMP_TIMEOUT",
+        )
+        AutomationModuleResult.objects.create(
+            logical_run=r3, module_key="jd_products.sku_daily", subject_key="jd-yiyong-director",
+            dataset="sku_daily", date_range=self.CHECK.isoformat(),
+            import_status="failed", business_state="verified",
+        )
+        AutomationModuleResult.objects.create(
+            logical_run=r3, module_key="jd_products.spu_daily", subject_key="jd-yiyong-director",
+            dataset="spu_daily", date_range=self.CHECK.isoformat(),
+            import_status="failed", business_state="gap_remaining",
+        )
+        orm_3, _ = _compare_orm_and_http()
+        by_src_3 = {g["source"]: g for g in orm_3["gaps"]}
+        self.assertEqual(by_src_3["sku_daily"]["retryAt"], "")
+        self.assertEqual(by_src_3["spu_daily"]["retryAt"], "13:15")
+        self.assertEqual(by_src_3["spu_daily"]["errorClass"], "TEMP_TIMEOUT")
+        self.assertIn("系统 13:15 会再取一次", orm_3["dailyText"])
+
+        # Case 3b: ABANDONED_LOCK_BUSY attempts do NOT count toward countedAttemptCount -> still retries at 13:15!
+        for seq in range(2):
+            AutomationAttempt.objects.create(
+                logical_run=r3,
+                stage="claim",
+                started_at=_beijing(2026, 12, 23, 12, 11 + seq),
+                finished_at=_beijing(2026, 12, 23, 12, 12 + seq),
+                error_class="ABANDONED_LOCK_BUSY",
+            )
+        orm_3b, _ = _compare_orm_and_http()
+        by_src_3b = {g["source"]: g for g in orm_3b["gaps"]}
+        self.assertEqual(by_src_3b["spu_daily"]["retryAt"], "13:15")
+
+        # Case 4a: trialPausedToday=True -> retryAt=""
+        r3.plan_summary = {**r3.plan_summary, "trialPausedToday": True}
+        r3.save(update_fields=["plan_summary"])
+        orm_4a, _ = _compare_orm_and_http()
+        self.assertTrue(all(g["retryAt"] == "" and not g["fetching"] for g in orm_4a["gaps"]))
+
+        # Case 4b: countedAttemptCount >= maxAttempts (2) -> retryAt=""
+        r3.overall_status = "failed"
+        r3.plan_summary = {"ruleKey": rule["ruleKey"], "finalOutcome": "failed"}
+        r3.save(update_fields=["overall_status", "plan_summary"])
+        AutomationAttempt.objects.create(
+            logical_run=r3,
+            stage="claim",
+            started_at=_beijing(2026, 12, 23, 12, 20),
+            finished_at=_beijing(2026, 12, 23, 12, 25),
+            error_class="TEMP_TIMEOUT",
+        )
+        orm_4b, _ = _compare_orm_and_http()
+        self.assertTrue(all(g["retryAt"] == "" and not g["fetching"] for g in orm_4b["gaps"]))
+
+        # Case 5: running -> fetching=True, retryAt=""
+        r3.overall_status = "running"
+        r3.save(update_fields=["overall_status"])
+        orm_5, _ = _compare_orm_and_http()
+        self.assertTrue(all(g["fetching"] and g["retryAt"] == "" for g in orm_5["gaps"]))
+        self.assertIn("正在取：", orm_5["dailyText"])
+
+        # Case 6: needs_human -> fetching=False, retryAt=""
+        r3.overall_status = "needs_human"
+        r3.plan_summary = {"ruleKey": rule["ruleKey"], "needsHumanReason": "JD_PRODUCTS_LOGIN_MANUAL_ACTION"}
+        r3.save(update_fields=["overall_status", "plan_summary"])
+        orm_6, _ = _compare_orm_and_http()
+        self.assertTrue(all((not g["fetching"]) and g["retryAt"] == "" for g in orm_6["gaps"]))
+
+        # Case 7a: next retry time reaches/exceeds retry.until (22:15 + 60m = 23:15 >= 23:00) -> retryAt=""
+        AutomationLogicalRun.objects.all().delete()
+        r7 = AutomationLogicalRun.objects.create(
+            chain_key="jd_products",
+            subject_key="jd-yiyong-director",
+            plan_date=self.CHECK,
+            trigger_source="schedule",
+            overall_status="failed",
+            plan_summary={"ruleKey": rule["ruleKey"], "finalOutcome": "failed"},
+        )
+        att7 = AutomationAttempt.objects.create(
+            logical_run=r7,
+            stage="claim",
+            started_at=_beijing(2026, 12, 23, 22, 10),
+            finished_at=_beijing(2026, 12, 23, 22, 15),
+            error_class="TEMP_TIMEOUT",
+        )
+        for src in ("sku_daily", "spu_daily"):
+            AutomationModuleResult.objects.create(
+                logical_run=r7, module_key=f"jd_products.{src}", subject_key="jd-yiyong-director",
+                dataset=src, date_range=self.CHECK.isoformat(),
+                import_status="failed", business_state="gap_remaining",
+            )
+        orm_7a, _ = _compare_orm_and_http(now=_beijing(2026, 12, 23, 22, 30))
+        self.assertTrue(all((not g["fetching"]) and g["retryAt"] == "" for g in orm_7a["gaps"]))
+
+        # Case 7b: next retry time crosses midnight (23:30 + 60m = 2026-12-24 00:30, local.date() != plan_date) -> retryAt=""
+        att7.finished_at = _beijing(2026, 12, 23, 23, 30)
+        att7.save(update_fields=["finished_at"])
+        orm_7b, _ = _compare_orm_and_http(now=_beijing(2026, 12, 23, 23, 40))
+        self.assertTrue(all((not g["fetching"]) and g["retryAt"] == "" for g in orm_7b["gaps"]))
+
+    def test_workflow_paginated_items_fetches_multiple_pages_and_fails_closed_on_truncation(self):
+        calls: list[dict] = []
+
+        def _fake_get(domain, path, query_params=None):
+            calls.append(dict(query_params or {}))
+            page = int((query_params or {}).get("page") or "1")
+            if page == 1:
+                return {"items": [{"id": "1"}], "pagination": {"truncated": True}}
+            return {"items": [{"id": "2"}], "pagination": {"truncated": False}}
+
+        with patch.object(autoimport_daily_gap, "_get_reader_json", side_effect=_fake_get):
+            rows = autoimport_daily_gap._get_workflow_paginated_items("/api/workflow/automation-runs", max_pages=3)
+        self.assertEqual(rows, [{"id": "1"}, {"id": "2"}])
+        self.assertEqual([c["page"] for c in calls], ["1", "2"])
+
+        with patch.object(
+            autoimport_daily_gap,
+            "_get_reader_json",
+            return_value={"items": [{"id": "x"}], "pagination": {"truncated": True}},
+        ):
+            with self.assertRaises(RuntimeError):
+                autoimport_daily_gap._get_workflow_paginated_items("/api/workflow/automation-runs", max_pages=2)

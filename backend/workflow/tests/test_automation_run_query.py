@@ -359,3 +359,30 @@ class AutoimportQueueFilterTests(TestCase):
 
         by_rule = list_logical_runs(parse_run_list_options({"ruleKey": "jd-products-cutmeat-daily"}, page=1, page_size=20))
         self.assertEqual([i["logicalRunId"] for i in by_rule["items"]], [str(self.run_human.logical_run_id)])
+
+    def test_list_logical_runs_exposes_raw_not_before_trial_paused_and_source_errors(self):
+        run = AutomationLogicalRun.objects.create(
+            chain_key="jd_products",
+            subject_key="jd-yiyong-director",
+            plan_date=date(2026, 12, 8),
+            business_range={},
+            trigger_source="schedule",
+            overall_status="pending_claim",
+            plan_summary={
+                "ruleKey": "jd-products-equipment-daily",
+                "notBeforeAt": "2020-01-01T04:35:00+00:00",
+                "trialPausedToday": True,
+                "sourceErrors": {"sku_daily": "SOURCE_NOT_READY", "spu_daily": ""},
+            },
+        )
+        res = list_logical_runs(
+            parse_run_list_options({"planDateFrom": "2026-12-08", "planDateTo": "2026-12-08"}, page=1, page_size=20)
+        )
+        self.assertEqual(len(res["items"]), 1)
+        item = res["items"][0]
+        self.assertEqual(item["logicalRunId"], str(run.logical_run_id))
+        # Expired notBeforeAt is cleared by waiting_until() on notBeforeAt, while rawNotBeforeAt preserves it.
+        self.assertIsNone(item["notBeforeAt"])
+        self.assertEqual(item["rawNotBeforeAt"], "2020-01-01T04:35:00+00:00")
+        self.assertTrue(item["trialPausedToday"])
+        self.assertEqual(item["sourceErrors"], {"sku_daily": "SOURCE_NOT_READY", "spu_daily": ""})
