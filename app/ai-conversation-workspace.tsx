@@ -36,7 +36,9 @@ export default function AiConversationWorkspace({ onModuleViewChange, requestedM
   useEffect(() => {
     try {
       const pendingProjectIntent = sessionStorage.getItem(projectChatStorageKey(props.currentUser?.email));
-      if (pendingProjectIntent) {
+      const urlHasConversationId = typeof window !== "undefined"
+        && Boolean(new URLSearchParams(window.location.search).get("conversationId")?.trim());
+      if (pendingProjectIntent || urlHasConversationId) {
         setMode("chat");
         return;
       }

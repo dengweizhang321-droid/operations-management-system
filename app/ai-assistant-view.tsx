@@ -780,6 +780,11 @@ function AiAssistantView({
   const navigationGenerationRef = useRef(0);
   const searchQueryRef = useRef("");
   const skipAutoLoadConversationRef = useRef("");
+  const pendingUrlConversationIdRef = useRef<string | null>(
+    showChat && (workspaceModule ?? "ai") === "ai" && typeof window !== "undefined"
+      ? (new URLSearchParams(window.location.search).get("conversationId")?.trim() || null)
+      : null,
+  );
   const dismissedContextKeyRef = useRef("");
   const currentContextRef = useRef(initialPageContext);
   useEffect(() => { currentContextRef.current = initialPageContext; }, [initialPageContext]);
@@ -979,7 +984,23 @@ function AiAssistantView({
       setAvailableChatModels(models);
       setAvailableChatSkills(payload.skills ?? []);
       setSelectedModelId((current) => models.some((model) => model.id === current) ? current : models.find((model) => model.isDefault)?.id || models[0]?.id || "");
-      if (!options.append && firstLoad && !explicitBlankConversationRef.current) setActiveConversationId(current => current || items[0]?.id || "");
+      const requestedUrlConversationId = !options.append && firstLoad ? pendingUrlConversationIdRef.current : null;
+      if (requestedUrlConversationId) {
+        pendingUrlConversationIdRef.current = null;
+        if (typeof window !== "undefined") {
+          const nextUrl = new URL(window.location.href);
+          if (nextUrl.searchParams.has("conversationId")) {
+            nextUrl.searchParams.delete("conversationId");
+            window.history.replaceState(window.history.state, "", `${nextUrl.pathname}${nextUrl.search}${nextUrl.hash}`);
+          }
+        }
+      }
+      const matchedUrlConversationId = requestedUrlConversationId && items.some((item) => item.id === requestedUrlConversationId)
+        ? requestedUrlConversationId
+        : "";
+      if (!options.append && firstLoad && !explicitBlankConversationRef.current) {
+        setActiveConversationId(current => matchedUrlConversationId || current || items[0]?.id || "");
+      }
       const pending = pendingChatRequestRef.current;
       if (pending?.response && items.some((item) => item.id === pending.response!.conversationId)) {
         const synchronized = markPendingAiChatSynchronized(pending, {

@@ -40,6 +40,12 @@ const errors: Record<string, string> = {
   work_trace_bridge_error: "本机 5794 工作痕迹桥执行出错",
   work_trace_request_rejected: "本机 5794 工作痕迹桥拒绝了本次请求",
   tcc_permission_denied: "缺少 macOS 完全磁盘访问权限（FDA）",
+  mention_scan_incomplete: "钉钉 @我 消息扫描未完整完成，已安全中止归档",
+  mention_archive_parse_failed: "模型未能返回规范的 @我 事项筛选 JSON，未写入运营事务",
+  mention_archive_limit_exceeded: "当日可执行 @我 事项超过单日 30 条安全上限，已暂停自动写入请人工复核",
+  mention_archive_write_failed: "部分 @我 事项写入运营事务或回查核验失败，请检查后重试",
+  no_pending_mentions: "昨日无新增待归档 @我 群聊事项（跳过模型调用）",
+  workflow_tasks_read_failed: "读取运营事务列表失败，无法完成幂等防重检查",
 };
 
 export function scheduleErrorLabel(code: string): string {

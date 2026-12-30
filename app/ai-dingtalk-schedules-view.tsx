@@ -17,7 +17,14 @@ type DeterministicExecutionMode =
   | "cs_weekly_insights"
   | "shop_followup";
 
-type ExecutionMode = "open_analysis" | "guangdong_monitor" | "daily_work_trace" | DeterministicExecutionMode;
+type ExecutionMode =
+  | "open_analysis"
+  | "guangdong_monitor"
+  | "daily_work_trace"
+  | "dingtalk_mention_archive"
+  | DeterministicExecutionMode;
+
+type DeliveryChannel = "dingtalk" | "ai_chat" | "both";
 
 type WorkTraceTccStatus = {
   chromeReadable?: boolean;
@@ -46,6 +53,7 @@ type Schedule = {
   day: number;
   modelId: string;
   executionMode: ExecutionMode;
+  deliveryChannel: DeliveryChannel;
   thinkingLevel: string;
   contentType: "text" | "screenshot" | "report_file";
   sourceRef: string;
@@ -78,6 +86,7 @@ type Run = {
   deliveryStatus: string;
   stages: Record<string, { errorCode: string; startedAt?: string; completedAt?: string; observation?: DeliveryObservation }>;
   modelSnapshot: { name?: string; version?: number; adapterVersion?: string };
+  conversationId?: string;
 };
 type Draft = Pick<
   Schedule,
@@ -87,6 +96,7 @@ type Draft = Pick<
   | "sourceRef"
   | "modelId"
   | "executionMode"
+  | "deliveryChannel"
   | "thinkingLevel"
   | "cadence"
   | "hour"
@@ -251,23 +261,82 @@ const DETERMINISTIC_PRESETS: readonly DeterministicPreset[] = [
   },
 ] as const;
 
-const DAILY_WORK_TRACE_PRESET = {
-  mode: "daily_work_trace" as const,
-  optionLabel: "每日工作痕迹与日志草稿（建议每日 08:45 · 仅本人单聊）",
+type PrivatePersonalMode = "daily_work_trace" | "dingtalk_mention_archive";
+
+type PrivatePersonalPreset = {
+  mode: PrivatePersonalMode;
+  optionLabel: string;
+  badgeLabel: string;
+  defaultName: string;
+  defaultPrompt: string;
+  cadence: "daily";
+  hour: number;
+  minute: number;
+  day: number;
+  defaultDeliveryChannel: DeliveryChannel;
+  timeHint: string;
+  description: string;
+  showWorkTraceBridge?: boolean;
+};
+
+const DAILY_WORK_TRACE_PRESET: PrivatePersonalPreset = {
+  mode: "daily_work_trace",
+  optionLabel: "每日工作痕迹与日志草稿（建议每日 08:45 · 仅本人私密）",
   badgeLabel: "08:45 工作痕迹日志",
   defaultName: "08:45 每日工作痕迹与日志草稿",
-  defaultPrompt: "按昨日钉钉、电脑4大工作目录文件、日常Chrome浏览与下载及系统操作痕迹整理6-10条工作日志草稿，严格区分已完成与仅查阅，自动排重前日已交日志，并同步归档本机每日台账。",
-  cadence: "daily" as const,
+  defaultPrompt: "按昨日钉钉（11个工作群 + 备货计划群只计志高 + 全量工作私聊）、电脑4大工作目录、日常Chrome全部Profile及运营系统/发布回执整理6-10条工作日志草稿，严格区分已完成与仅查阅，自动排重前日已交日志，并同步归档本机每日台账。",
+  cadence: "daily",
   hour: 8,
   minute: 45,
   day: 1,
-  timeHint: "建议每日 08:45（上海时间 · 仅本人单聊）",
-  description: "并发采集钉钉工作区、电脑 4 大工作目录、日常 Chrome 全部 Profile 浏览与下载及系统操作痕迹，生成草稿并同步归档本机每日台账，不代交官方日志。",
+  defaultDeliveryChannel: "ai_chat",
+  timeHint: "建议每日 08:45（上海时间 · 仅本人私密）",
+  description: "并发采集钉钉 11 个工作群、备货计划群（只计志高）、全量工作私聊、电脑 4 大工作目录、日常 Chrome 全部 Profile 与运营系统/发布回执，生成草稿并自动归档本机台账，不代交官方日志。",
+  showWorkTraceBridge: true,
 };
 
+const DINGTALK_MENTION_ARCHIVE_PRESET: PrivatePersonalPreset = {
+  mode: "dingtalk_mention_archive",
+  optionLabel: "钉钉 @我 事项归档（建议每日 08:27 · 仅本人私密）",
+  badgeLabel: "08:27 @我事项归档",
+  defaultName: "08:27 钉钉 @我 事项归档（写入运营事务）",
+  defaultPrompt: "扫描昨日钉钉群聊中 @我的消息，按可执行工作事项标准逐条筛选、合并同类并排除闲聊与空@，经运营事务接口幂等写入并逐项回查核验，单日上限 30 条，完成后输出归档汇总。",
+  cadence: "daily",
+  hour: 8,
+  minute: 27,
+  day: 1,
+  defaultDeliveryChannel: "ai_chat",
+  timeHint: "建议每日 08:27（上海时间 · 仅本人私密）",
+  description: "扫描昨日钉钉群聊 @我 消息，按可执行标准筛选合并、排除闲聊与空@ 后幂等写入运营事务并逐项回查核验（单日上限 30 条）。默认汇总写入系统 AI 对话，也可改选同时或仅发本人钉钉单聊。",
+};
+
+const PRIVATE_PERSONAL_PRESETS: readonly PrivatePersonalPreset[] = [
+  DINGTALK_MENTION_ARCHIVE_PRESET,
+  DAILY_WORK_TRACE_PRESET,
+];
+
+const DELIVERY_CHANNEL_LABELS: Record<DeliveryChannel, string> = {
+  ai_chat: "输出至 AI 对话",
+  both: "AI 对话 + 钉钉",
+  dingtalk: "钉钉",
+};
+
+function pickPreferredDeepModelId(models: readonly Model[]): string {
+  const candidates = models.filter(model => model.status === "enabled" && model.modelType === "text");
+  const preferred =
+    candidates.find(model => /GPT-6\.3/i.test(model.name) && /Astra/i.test(model.name))
+    || candidates.find(model => /GPT-6\.3/i.test(model.name))
+    || candidates.find(model => /Astra/i.test(model.name))
+    || candidates.find(model => /Codex/i.test(model.name));
+  return preferred?.id || "";
+}
+
 const PRESET_BY_MODE = new Map<string, DeterministicPreset>(DETERMINISTIC_PRESETS.map(p => [p.mode, p]));
+const PRIVATE_PRESET_BY_MODE = new Map<string, PrivatePersonalPreset>(PRIVATE_PERSONAL_PRESETS.map(p => [p.mode, p]));
 const isDeterministicMode = (mode: ExecutionMode): mode is DeterministicExecutionMode => PRESET_BY_MODE.has(mode);
+const isPrivatePersonalMode = (mode: ExecutionMode): mode is PrivatePersonalMode => PRIVATE_PRESET_BY_MODE.has(mode);
 const isDailyWorkTraceMode = (mode: ExecutionMode): mode is "daily_work_trace" => mode === DAILY_WORK_TRACE_PRESET.mode;
+const isMentionArchiveMode = (mode: ExecutionMode): mode is "dingtalk_mention_archive" => mode === DINGTALK_MENTION_ARCHIVE_PRESET.mode;
 
 const pages = [
   ["workflow:launch-followup", "运营事务 · 上新跟进 · 钉钉周报完整表格（最近完整周）"],
@@ -283,6 +352,7 @@ const empty = (): Draft => ({
   sourceRef: "",
   modelId: "",
   executionMode: "open_analysis",
+  deliveryChannel: "dingtalk",
   thinkingLevel: "",
   cadence: "daily",
   hour: 9,
@@ -296,7 +366,7 @@ const empty = (): Draft => ({
 const stageLabels: Record<string, string> = { pending: "待执行", running: "进行中", succeeded: "完成", failed: "失败", unknown: "结果未知", not_required: "未执行或不适用" };
 const labels: Record<string, string> = { queued: "等待接收器", running: "执行中", ready: "准备投递", sending: "发送请求处理中", sent: "历史发送完成记录", unknown: "结果未知，未自动重发", denied: "已拒绝或错过时段", failed: "执行失败" };
 const deliveryLabels: Record<string, string> = { preparing: "准备投递", in_flight: "发送请求处理中", not_sent: "未发出消息请求", rejected: "平台拒绝投递", unknown: "平台受理结果未知，未自动重发", accepted: "平台已受理，送达及已读未核验" };
-const deliveryStages: Record<string, string> = { preparation: "准备投递", credentials: "读取机器人凭据", token: "获取应用令牌", upload: "上传媒体", identity: "核验投递身份", send_request: "发送消息请求", receipt: "解析平台回执" };
+const deliveryStages: Record<string, string> = { preparation: "准备投递", credentials: "读取机器人凭据", token: "获取应用令牌", upload: "上传媒体", identity: "核验投递身份", send_request: "发送消息请求", receipt: "解析平台回执", ai_chat: "写入 AI 对话" };
 const deliveryErrors: Record<string, string> = {
   bot_credentials_unavailable: "读取机器人凭据失败。",
   dingtalk_token_unavailable: "获取钉钉应用令牌失败。",
@@ -325,7 +395,11 @@ function DeliveryDetails({ observation }: { observation: DeliveryObservation }) 
 
 function ScheduleRunDetails({ run }: { run: Run }) {
   const observation = run.stages?.delivery?.observation;
-  const delivery = observation && deliveryLabels[observation.outcome];
+  const delivery = observation && (
+    observation.stage === "ai_chat" && observation.outcome === "accepted"
+      ? "已写入系统 AI 对话"
+      : deliveryLabels[observation.outcome]
+  );
   const status = run.errorCode === "schedule_no_alerts" ? "无预警，无需发送"
     : run.errorCode === "waiting_completeness" ? "等待数据齐备（自动复查）"
     : run.errorCode === "caption_sent_image_unknown" ? "文案已发送，图片未确认，未重发"
@@ -338,14 +412,26 @@ function ScheduleRunDetails({ run }: { run: Run }) {
       const detail = run.stages[key];
       const withinAnalysis = key === "data" && detail?.errorCode === "data_within_open_analysis";
       const deterministicSkip = key === "analysis" && detail?.errorCode === "deterministic_execution";
+      const noMentionsSkip = key === "analysis" && detail?.errorCode === "no_pending_mentions";
       const result = withinAnalysis ? "随开放分析查询"
         : deterministicSkip ? "系统确定性直算（免模型）"
+        : noMentionsSkip ? "无新增待归档 @我 事项（跳过模型）"
         : key === "analysis" && phase === "succeeded" ? "已生成"
         : key === "delivery" && delivery ? delivery : stageLabels[phase] || phase;
       return <small key={key} title={[detail?.startedAt, detail?.completedAt].filter(Boolean).join(" → ")}>{title}：{result}
-        {detail?.errorCode && detail.errorCode !== run.errorCode && !withinAnalysis && !deterministicSkip && ` · ${errorLabel(detail.errorCode)}`}</small>;
+        {detail?.errorCode && detail.errorCode !== run.errorCode && !withinAnalysis && !deterministicSkip && !noMentionsSkip && ` · ${errorLabel(detail.errorCode)}`}</small>;
     })}</div> : <small>旧记录未分段</small>}
     {observation && <DeliveryDetails observation={observation} />}
+    {run.conversationId && (
+      <div style={{ marginTop: "4px" }}>
+        <a
+          className="row-action"
+          href={`/?module=ai&conversationId=${encodeURIComponent(run.conversationId)}`}
+        >
+          打开 AI 对话
+        </a>
+      </div>
+    )}
     {run.errorCode && !(delivery && run.errorCode === "delivery_unknown") && <small role="status">{errorLabel(run.errorCode)}</small>}
   </>;
 }
@@ -460,11 +546,13 @@ export default function AiDingTalkSchedulesView() {
   const modeBaselineRef = useRef<{
     targetType: Draft["targetType"];
     targetId: string;
+    deliveryChannel: DeliveryChannel;
     cadence: Draft["cadence"];
     day: number;
     hour: number;
     minute: number;
     scheduleTouchedInLockedMode: boolean;
+    deliveryChannelTouchedInLockedMode: boolean;
   } | null>(null);
   const lastGroupTargetIdRef = useRef<string>("");
   const GUANGDONG_DEFAULT_NAME = "广东仓入仓监控风险播报";
@@ -472,12 +560,12 @@ export default function AiDingTalkSchedulesView() {
   const isBuiltInDefaultName = (value: string) =>
     !value.trim()
     || value === GUANGDONG_DEFAULT_NAME
-    || value === DAILY_WORK_TRACE_PRESET.defaultName
+    || PRIVATE_PERSONAL_PRESETS.some(p => p.defaultName === value)
     || DETERMINISTIC_PRESETS.some(p => p.defaultName === value);
   const isBuiltInDefaultPrompt = (value: string) =>
     !value.trim()
     || value === GUANGDONG_DEFAULT_PROMPT
-    || value === DAILY_WORK_TRACE_PRESET.defaultPrompt
+    || PRIVATE_PERSONAL_PRESETS.some(p => p.defaultPrompt === value)
     || DETERMINISTIC_PRESETS.some(p => p.defaultPrompt === value);
 
   useEffect(() => {
@@ -511,11 +599,13 @@ export default function AiDingTalkSchedulesView() {
       modeBaselineRef.current = {
         targetType: current.targetType,
         targetId: current.targetId,
+        deliveryChannel: current.deliveryChannel || "dingtalk",
         cadence: current.cadence,
         day: current.day,
         hour: current.hour,
         minute: current.minute,
         scheduleTouchedInLockedMode: false,
+        deliveryChannelTouchedInLockedMode: false,
       };
     }
   };
@@ -535,6 +625,7 @@ export default function AiDingTalkSchedulesView() {
         contentType: "text",
         sourceRef: "",
         executionMode: preset.mode,
+        deliveryChannel: "dingtalk",
         name: shouldFillName ? preset.defaultName : current.name,
         prompt: shouldFillPrompt ? preset.defaultPrompt : current.prompt,
         cadence: applyRecommendedTime ? preset.cadence : current.cadence,
@@ -547,32 +638,39 @@ export default function AiDingTalkSchedulesView() {
     });
   }, [preferredApprovedGroupId]);
 
-  const applyDailyWorkTraceToDraft = useCallback((overwriteAll: boolean) => {
+  const applyPrivatePresetToDraft = useCallback((preset: PrivatePersonalPreset, overwriteAll: boolean) => {
+    const preferredModelId = pickPreferredDeepModelId(models);
     setDraft(current => {
       captureBaselineBeforeLockedMode(current);
       const shouldFillName = overwriteAll || isBuiltInDefaultName(current.name);
       const shouldFillPrompt = overwriteAll || isBuiltInDefaultPrompt(current.prompt);
       const applyRecommendedTime = overwriteAll || (!current.id && !modeBaselineRef.current?.scheduleTouchedInLockedMode);
+      const applyDefaultChannel = overwriteAll || (!current.id && !modeBaselineRef.current?.deliveryChannelTouchedInLockedMode);
+      const nextModelId = overwriteAll ? (preferredModelId || current.modelId) : (current.modelId || preferredModelId);
       return {
         ...current,
         contentType: "text",
         sourceRef: "",
-        executionMode: DAILY_WORK_TRACE_PRESET.mode,
-        name: shouldFillName ? DAILY_WORK_TRACE_PRESET.defaultName : current.name,
-        prompt: shouldFillPrompt ? DAILY_WORK_TRACE_PRESET.defaultPrompt : current.prompt,
-        cadence: applyRecommendedTime ? DAILY_WORK_TRACE_PRESET.cadence : current.cadence,
-        day: applyRecommendedTime ? DAILY_WORK_TRACE_PRESET.day : current.day,
-        hour: applyRecommendedTime ? DAILY_WORK_TRACE_PRESET.hour : current.hour,
-        minute: applyRecommendedTime ? DAILY_WORK_TRACE_PRESET.minute : current.minute,
+        executionMode: preset.mode,
+        deliveryChannel: applyDefaultChannel ? preset.defaultDeliveryChannel : current.deliveryChannel,
+        modelId: nextModelId,
+        thinkingLevel: nextModelId !== current.modelId ? "" : current.thinkingLevel,
+        name: shouldFillName ? preset.defaultName : current.name,
+        prompt: shouldFillPrompt ? preset.defaultPrompt : current.prompt,
+        cadence: applyRecommendedTime ? preset.cadence : current.cadence,
+        day: applyRecommendedTime ? preset.day : current.day,
+        hour: applyRecommendedTime ? preset.hour : current.hour,
+        minute: applyRecommendedTime ? preset.minute : current.minute,
         targetType: "person",
         targetId: current.senderId,
       };
     });
-  }, []);
+  }, [models]);
 
   const handleModeChange = (nextMode: ExecutionMode) => {
-    if (nextMode === DAILY_WORK_TRACE_PRESET.mode) {
-      applyDailyWorkTraceToDraft(false);
+    const privatePreset = PRIVATE_PRESET_BY_MODE.get(nextMode);
+    if (privatePreset) {
+      applyPrivatePresetToDraft(privatePreset, false);
       return;
     }
     const preset = PRESET_BY_MODE.get(nextMode);
@@ -591,6 +689,9 @@ export default function AiDingTalkSchedulesView() {
             targetId: baseline.targetType === "person" ? current.senderId : baseline.targetId,
           }
         : {};
+      const restoredChannel = baseline && !baseline.deliveryChannelTouchedInLockedMode
+        ? { deliveryChannel: baseline.deliveryChannel }
+        : {};
       const restoredSchedule = baseline && !baseline.scheduleTouchedInLockedMode
         ? {
             cadence: baseline.cadence,
@@ -603,6 +704,7 @@ export default function AiDingTalkSchedulesView() {
         return {
           ...current,
           ...restoredTarget,
+          ...restoredChannel,
           ...restoredSchedule,
           executionMode: nextMode,
           name: clearBuiltInName ? GUANGDONG_DEFAULT_NAME : current.name,
@@ -612,6 +714,7 @@ export default function AiDingTalkSchedulesView() {
       return {
         ...current,
         ...restoredTarget,
+        ...restoredChannel,
         ...restoredSchedule,
         executionMode: nextMode,
         name: clearBuiltInName ? "" : current.name,
@@ -620,26 +723,32 @@ export default function AiDingTalkSchedulesView() {
     });
   };
 
-  const openQuickCreateDailyWorkTrace = () => {
+  const openQuickCreatePrivatePreset = (preset: PrivatePersonalPreset) => {
     modeBaselineRef.current = null;
     lastGroupTargetIdRef.current = "";
-    const existingSender = items.find(i => i.executionMode === DAILY_WORK_TRACE_PRESET.mode)?.senderId || items[0]?.senderId || "";
+    const existingSender =
+      items.find(i => i.executionMode === preset.mode)?.senderId
+      || items.find(i => isPrivatePersonalMode(i.executionMode))?.senderId
+      || items[0]?.senderId
+      || "";
     setDraft({
       ...empty(),
       senderId: existingSender,
       targetType: "person",
       targetId: existingSender,
-      executionMode: DAILY_WORK_TRACE_PRESET.mode,
-      name: DAILY_WORK_TRACE_PRESET.defaultName,
-      prompt: DAILY_WORK_TRACE_PRESET.defaultPrompt,
-      cadence: DAILY_WORK_TRACE_PRESET.cadence,
-      day: DAILY_WORK_TRACE_PRESET.day,
-      hour: DAILY_WORK_TRACE_PRESET.hour,
-      minute: DAILY_WORK_TRACE_PRESET.minute,
+      executionMode: preset.mode,
+      deliveryChannel: preset.defaultDeliveryChannel,
+      modelId: pickPreferredDeepModelId(models),
+      name: preset.defaultName,
+      prompt: preset.defaultPrompt,
+      cadence: preset.cadence,
+      day: preset.day,
+      hour: preset.hour,
+      minute: preset.minute,
     });
     setEditing(true);
     setError("");
-    setNotice(`已填入「${DAILY_WORK_TRACE_PRESET.defaultName}」推荐时间与模板，仅允许投递给执行账号本人单聊，请核对 staffId 后保存。`);
+    setNotice(`已填入「${preset.defaultName}」推荐时间、深度模型与模板，默认写入系统 AI 对话；若改选钉钉投递则仅允许本人单聊，请核对 staffId 后保存。`);
   };
 
   const openQuickCreatePreset = (preset: DeterministicPreset) => {
@@ -652,6 +761,7 @@ export default function AiDingTalkSchedulesView() {
       targetType: "group",
       targetId: preferredApprovedGroupId(),
       executionMode: preset.mode,
+      deliveryChannel: "dingtalk",
       name: preset.defaultName,
       prompt: preset.defaultPrompt,
       cadence: preset.cadence,
@@ -667,17 +777,25 @@ export default function AiDingTalkSchedulesView() {
   const save = async (event: FormEvent) => {
     event.preventDefault(); setBusy(true); setError(""); setNotice("");
     try {
-      const payload: Draft = isDeterministicMode(draft.executionMode)
-        ? { ...draft, modelId: "", thinkingLevel: "", targetType: "group" }
-        : isDailyWorkTraceMode(draft.executionMode)
-          ? { ...draft, targetType: "person", targetId: draft.senderId }
-          : draft;
+      const payload: Draft = draft.contentType !== "text"
+        ? { ...draft, deliveryChannel: "dingtalk" }
+        : isDeterministicMode(draft.executionMode)
+          ? { ...draft, modelId: "", thinkingLevel: "", deliveryChannel: "dingtalk", targetType: "group" }
+          : isPrivatePersonalMode(draft.executionMode)
+            ? { ...draft, targetType: "person", targetId: draft.senderId, deliveryChannel: draft.deliveryChannel || "ai_chat" }
+            : { ...draft, deliveryChannel: draft.deliveryChannel || "dingtalk" };
       await json(await fetch("/api/ai/dingtalk-schedules", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(payload) }));
       modeBaselineRef.current = null;
       setDraft(empty()); setEditing(false); setNotice("任务已保存；启用任务将在接收器运行且身份核验通过后执行。"); await load();
     } catch (reason) { setError(reason instanceof Error ? reason.message : "保存失败"); } finally { setBusy(false); }
   };
   const run = async (item: Schedule) => {
+    const channel: DeliveryChannel = item.deliveryChannel || "dingtalk";
+    const destination = channel === "ai_chat"
+      ? "你的系统「AI 对话」列表（不向钉钉外发消息）"
+      : channel === "both"
+        ? `你的系统「AI 对话」并发送到钉钉${item.targetType === "group" ? "群" : "个人"}`
+        : `钉钉${item.targetType === "group" ? "群" : "个人"}`;
     const effect = item.contentType === "screenshot"
       ? (item.prompt ? "截取指定系统页面并由机器人发送一条标题与图片合并的图文消息" : "截取指定系统页面并由机器人发送图片")
       : item.contentType === "report_file"
@@ -685,23 +803,27 @@ export default function AiDingTalkSchedulesView() {
         : isDeterministicMode(item.executionMode)
           ? "执行系统确定性巡检/日报程序（不调用付费 AI 模型）并按规则由机器人投递"
           : isDailyWorkTraceMode(item.executionMode)
-            ? "采集钉钉、本机 4 大工作目录、Chrome 与系统操作痕迹并调用 AI 生成日志草稿，同时归档本机每日台账（不代交官方日志）"
-            : "调用付费 AI 模型并由机器人发送文字";
-    if (!window.confirm(`确认立即执行“${item.name}”？将${effect}到钉钉${item.targetType === "group" ? "群" : "个人"}。`)) return;
+            ? "采集钉钉、本机 4 大工作目录、Chrome 与运营系统/发布回执并调用 AI 生成日志草稿，同时归档本机每日台账（不代交官方日志）"
+            : isMentionArchiveMode(item.executionMode)
+              ? "扫描昨日钉钉群聊 @我 消息，筛选合并后幂等写入运营事务并逐项回查核验（单日上限 30 条）"
+              : "调用付费 AI 模型生成分析结果";
+    if (!window.confirm(`确认立即执行“${item.name}”？将${effect}，结果输出至${destination}。`)) return;
     setBusy(true); setError(""); setNotice("");
     try {
       await json(await fetch("/api/ai/dingtalk-schedules/run", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id: item.id, expectedVersion: item.version }) }));
       setNotice("已入队；刷新可查看执行状态。结果不明时不会自动重发。"); await load();
     } catch (reason) { setError(reason instanceof Error ? reason.message : "执行失败"); } finally { setBusy(false); }
   };
-  const edit = (item: Schedule) => { modeBaselineRef.current = null; lastGroupTargetIdRef.current = item.targetType === "group" ? item.targetId : ""; setDraft({ id: item.id, expectedVersion: item.version, name: item.name, prompt: item.prompt, contentType: item.contentType || "text", sourceRef: item.sourceRef || "", modelId: item.modelId || "", executionMode: item.executionMode || "open_analysis", thinkingLevel: item.thinkingLevel || "", cadence: item.cadence, hour: item.hour, minute: item.minute, day: item.day, targetType: item.targetType, targetId: item.targetId, senderId: item.senderId, enabled: item.enabled }); setEditing(true); };
+  const edit = (item: Schedule) => { modeBaselineRef.current = null; lastGroupTargetIdRef.current = item.targetType === "group" ? item.targetId : ""; setDraft({ id: item.id, expectedVersion: item.version, name: item.name, prompt: item.prompt, contentType: item.contentType || "text", sourceRef: item.sourceRef || "", modelId: item.modelId || "", executionMode: item.executionMode || "open_analysis", deliveryChannel: item.deliveryChannel || "dingtalk", thinkingLevel: item.thinkingLevel || "", cadence: item.cadence, hour: item.hour, minute: item.minute, day: item.day, targetType: item.targetType, targetId: item.targetId, senderId: item.senderId, enabled: item.enabled }); setEditing(true); };
 
   const activePreset = draft.contentType === "text" ? PRESET_BY_MODE.get(draft.executionMode) : undefined;
-  const isDailyWorkTrace = draft.contentType === "text" && isDailyWorkTraceMode(draft.executionMode);
+  const activePrivatePreset = draft.contentType === "text" ? PRIVATE_PRESET_BY_MODE.get(draft.executionMode) : undefined;
+  const isPrivatePersonal = Boolean(activePrivatePreset);
+  const canChooseDeliveryChannel = draft.contentType === "text" && !activePreset;
   const configuredModes = new Set(items.map(i => i.executionMode));
 
   return <section className="panel ai-admin-card ai-ding-schedules">
-    <div className="section-header"><div><h3>AI定时任务</h3><p>按上海时间发送确定性巡检/日报播报、只读 AI 分析、系统页面截图或已复核 Excel 报告。工作流巡检与播报任务固定由「志高助手」发送到已批准群（测试群聊）；创建任务不会立即发送。</p></div><div><button type="button" className="secondary-button" onClick={() => void load()} disabled={busy}>刷新状态</button><button type="button" className="secondary-button" onClick={() => { modeBaselineRef.current = null; lastGroupTargetIdRef.current = ""; setDraft(empty()); setEditing(true); }} disabled={busy}>新增任务</button></div></div>
+    <div className="section-header"><div><h3>AI定时任务</h3><p>按上海时间执行确定性巡检/日报播报、个人工作痕迹与 @我 归档、只读 AI 分析、系统页面截图或已复核 Excel 报告。文本非确定性任务支持直接写入系统「AI 对话」；工作流巡检与播报任务固定由「志高助手」发送到已批准群（测试群聊）。</p></div><div><button type="button" className="secondary-button" onClick={() => void load()} disabled={busy}>刷新状态</button><button type="button" className="secondary-button" onClick={() => { modeBaselineRef.current = null; lastGroupTargetIdRef.current = ""; setDraft(empty()); setEditing(true); }} disabled={busy}>新增任务</button></div></div>
     <div className="ai-ding-preset-strip" aria-label="一键创建确定性自动化巡检与播报任务" style={{ display: "flex", flexWrap: "wrap", gap: "8px", alignItems: "center", marginBottom: "12px" }}>
       <small style={{ fontWeight: 600 }}>快捷新建标准巡检/日报：</small>
       {DETERMINISTIC_PRESETS.filter(preset => !preset.hideQuickCreate).map(preset => (
@@ -716,23 +838,34 @@ export default function AiDingTalkSchedulesView() {
           {preset.badgeLabel}{configuredModes.has(preset.mode) ? "（已建）" : " +"}
         </button>
       ))}
-      <button
-        type="button"
-        className="secondary-button"
-        disabled={busy}
-        title={`${DAILY_WORK_TRACE_PRESET.optionLabel} — ${DAILY_WORK_TRACE_PRESET.description}`}
-        onClick={openQuickCreateDailyWorkTrace}
-      >
-        {DAILY_WORK_TRACE_PRESET.badgeLabel}{configuredModes.has(DAILY_WORK_TRACE_PRESET.mode) ? "（已建）" : " +"}
-      </button>
+      {PRIVATE_PERSONAL_PRESETS.map(preset => (
+        <button
+          key={preset.mode}
+          type="button"
+          className="secondary-button"
+          disabled={busy}
+          title={`${preset.optionLabel} — ${preset.description}`}
+          onClick={() => openQuickCreatePrivatePreset(preset)}
+        >
+          {preset.badgeLabel}{configuredModes.has(preset.mode) ? "（已建）" : " +"}
+        </button>
+      ))}
     </div>
     {(error || notice) && <p role={error ? "alert" : "status"} className={error ? "ai-ding-error" : "ai-ding-notice"}>{error || notice}</p>}
     <div className="ai-ding-table-wrap"><table><thead><tr><th>名称</th><th>周期</th><th>执行模式 / 内容</th><th>推送到</th><th>状态</th><th>下次执行</th><th>最近执行</th><th>操作</th></tr></thead><tbody>
       {items.map(item => {
         const latest = runs.find(run => run.scheduleId === item.id);
         const itemPreset = PRESET_BY_MODE.get(item.executionMode);
-        const itemBadge = itemPreset?.badgeLabel ?? (isDailyWorkTraceMode(item.executionMode) ? DAILY_WORK_TRACE_PRESET.badgeLabel : "");
-        return <tr key={item.id}><td>{item.name}</td><td>{item.cadence === "daily" ? "每天" : item.cadence === "weekly" ? `每${formatScheduleWeekday(item.day)}` : `每月${item.day}日`} {String(item.hour).padStart(2, "0")}:{String(item.minute).padStart(2, "0")}</td><td className="ai-ding-prompt" title={item.prompt || item.sourceRef}>{item.contentType === "screenshot" ? `图片：${pages.find(p => p[0] === item.sourceRef)?.[1] || item.sourceRef}${item.prompt ? `；文案：${item.prompt}` : ""}` : item.contentType === "report_file" ? `Excel 报告 · ${item.sourceRef}` : itemBadge ? `[${itemBadge}] ${item.prompt}` : item.prompt}</td><td>{item.targetType === "group" ? groups.find(g => g.id === item.targetId)?.name || item.targetId : `本人 · ${item.targetId}`}</td><td>{item.enabled ? "启用" : "已停用（可随时重新启用）"}</td><td>{when(item.nextRunAt)}</td><td>{latest ? <ScheduleRunDetails run={latest} /> : "尚未执行"}</td><td><button type="button" className="row-action" onClick={() => edit(item)}>编辑</button><button type="button" className="row-action" disabled={!item.enabled || busy} onClick={() => void run(item)}>立即执行</button></td></tr>;
+        const itemPrivatePreset = PRIVATE_PRESET_BY_MODE.get(item.executionMode);
+        const itemBadge = itemPreset?.badgeLabel ?? itemPrivatePreset?.badgeLabel ?? "";
+        const itemChannel: DeliveryChannel = item.deliveryChannel || "dingtalk";
+        const targetLabel = item.targetType === "group" ? groups.find(g => g.id === item.targetId)?.name || item.targetId : `本人 · ${item.targetId}`;
+        const badgeStyle = itemChannel === "ai_chat"
+          ? { background: "#eff8ff", color: "#175cd3", border: "1px solid #b2ddff" }
+          : itemChannel === "both"
+            ? { background: "#f4f3ff", color: "#5925dc", border: "1px solid #d9d6fe" }
+            : { background: "#f2f4f7", color: "#344054", border: "1px solid #d0d5dd" };
+        return <tr key={item.id}><td>{item.name}</td><td>{item.cadence === "daily" ? "每天" : item.cadence === "weekly" ? `每${formatScheduleWeekday(item.day)}` : `每月${item.day}日`} {String(item.hour).padStart(2, "0")}:{String(item.minute).padStart(2, "0")}</td><td className="ai-ding-prompt" title={item.prompt || item.sourceRef}>{item.contentType === "screenshot" ? `图片：${pages.find(p => p[0] === item.sourceRef)?.[1] || item.sourceRef}${item.prompt ? `；文案：${item.prompt}` : ""}` : item.contentType === "report_file" ? `Excel 报告 · ${item.sourceRef}` : itemBadge ? `[${itemBadge}] ${item.prompt}` : item.prompt}</td><td><span style={{ display: "inline-block", padding: "1px 6px", borderRadius: "999px", fontSize: "11px", fontWeight: 600, marginRight: "6px", ...badgeStyle }}>{DELIVERY_CHANNEL_LABELS[itemChannel]}</span>{itemChannel === "ai_chat" ? <small>绑定：{item.senderId}</small> : targetLabel}</td><td>{item.enabled ? "启用" : "已停用（可随时重新启用）"}</td><td>{when(item.nextRunAt)}</td><td>{latest ? <ScheduleRunDetails run={latest} /> : "尚未执行"}</td><td><button type="button" className="row-action" onClick={() => edit(item)}>编辑</button><button type="button" className="row-action" disabled={!item.enabled || busy} onClick={() => void run(item)}>立即执行</button></td></tr>;
       })}
       {!items.length && <tr><td colSpan={8}>暂无定时任务；可点击上方快捷按钮 10 秒创建标准巡检/日报，核对目标群和执行账号后再启用。</td></tr>}
     </tbody></table></div>
@@ -761,6 +894,7 @@ export default function AiDingTalkSchedulesView() {
             prompt: "",
             modelId: "",
             executionMode: "open_analysis",
+            deliveryChannel: "dingtalk",
             thinkingLevel: "",
           }));
         }}><option value="text">文本巡检 / 只读 AI 文字 / 确定性日报</option><option value="screenshot">智能管理系统页面截图（可附文案）</option><option value="report_file">已复核的 Excel 报告</option></select></label>
@@ -772,8 +906,10 @@ export default function AiDingTalkSchedulesView() {
                 <option value="open_analysis">开放分析 · 多轮工具与复杂推理</option>
                 <option value="guangdong_monitor">广东仓监控 · 系统取数与风险计算后 AI 解读</option>
               </optgroup>
-              <optgroup label="个人工作痕迹（仅本人单聊 · 可选模型）">
-                <option value={DAILY_WORK_TRACE_PRESET.mode}>{DAILY_WORK_TRACE_PRESET.optionLabel}</option>
+              <optgroup label="个人私密任务（仅本人单聊 / AI 对话 · 可选模型）">
+                {PRIVATE_PERSONAL_PRESETS.map(preset => (
+                  <option key={preset.mode} value={preset.mode}>{preset.optionLabel}</option>
+                ))}
               </optgroup>
               <optgroup label="确定性巡检与自动播报（零模型费用 · 固定群聊）">
                 {DETERMINISTIC_PRESETS.map(preset => (
@@ -782,22 +918,22 @@ export default function AiDingTalkSchedulesView() {
               </optgroup>
             </select>
           </label>
-          {isDailyWorkTrace && (
+          {activePrivatePreset && (
             <div className="ai-form-wide" role="note" style={{ padding: "10px 12px", borderRadius: "8px", border: "1px solid var(--line-subtle, #dbe3ec)", background: "var(--surface-muted, #f6f9fc)" }}>
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "12px", flexWrap: "wrap" }}>
-                <strong>{DAILY_WORK_TRACE_PRESET.timeHint}</strong>
+                <strong>{activePrivatePreset.timeHint}</strong>
                 <button
                   type="button"
                   className="secondary-button"
-                  onClick={() => applyDailyWorkTraceToDraft(true)}
+                  onClick={() => applyPrivatePresetToDraft(activePrivatePreset, true)}
                 >
                   一键填入推荐时间与标题
                 </button>
               </div>
-              <small style={{ display: "block", marginTop: "6px" }}>{DAILY_WORK_TRACE_PRESET.description} 模型与思考强度保持可选。</small>
+              <small style={{ display: "block", marginTop: "6px" }}>{activePrivatePreset.description} 模型与思考强度保持可选。</small>
             </div>
           )}
-          {isDailyWorkTrace && <WorkTraceBridgeStatusBar status={workTraceBridge} />}
+          {activePrivatePreset?.showWorkTraceBridge && <WorkTraceBridgeStatusBar status={workTraceBridge} />}
           {activePreset ? (
             <div className="ai-form-wide" role="note" style={{ padding: "10px 12px", borderRadius: "8px", border: "1px solid var(--line-subtle, #dbe3ec)", background: "var(--surface-muted, #f6f9fc)" }}>
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "12px", flexWrap: "wrap" }}>
@@ -836,20 +972,45 @@ export default function AiDingTalkSchedulesView() {
         {draft.cadence === "monthly" && <label><span>日期（1–28）</span><input type="number" min={1} max={28} value={draft.day} onChange={e => { if (modeBaselineRef.current) modeBaselineRef.current.scheduleTouchedInLockedMode = true; setDraft({ ...draft, day: Number(e.target.value) }); }} /></label>}
         <label><span>小时 · 上海时间</span><input type="number" min={0} max={23} value={draft.hour} onChange={e => { if (modeBaselineRef.current) modeBaselineRef.current.scheduleTouchedInLockedMode = true; setDraft({ ...draft, hour: Number(e.target.value) }); }} /></label>
         <label><span>分钟</span><input type="number" min={0} max={59} value={draft.minute} onChange={e => { if (modeBaselineRef.current) modeBaselineRef.current.scheduleTouchedInLockedMode = true; setDraft({ ...draft, minute: Number(e.target.value) }); }} /></label>
+        <label className="ai-form-wide">
+          <span>输出去向</span>
+          {canChooseDeliveryChannel ? (
+            <select
+              value={draft.deliveryChannel}
+              onChange={e => {
+                if (modeBaselineRef.current) modeBaselineRef.current.deliveryChannelTouchedInLockedMode = true;
+                setDraft({ ...draft, deliveryChannel: e.target.value as DeliveryChannel });
+              }}
+            >
+              <option value="ai_chat">写入系统 AI 对话（推荐，不限字数且可继续追问）</option>
+              <option value="both">同时写入系统 AI 对话 + 发送钉钉</option>
+              <option value="dingtalk">仅发送钉钉</option>
+            </select>
+          ) : (
+            <select value="dingtalk" disabled>
+              <option value="dingtalk">仅发送钉钉</option>
+            </select>
+          )}
+          {canChooseDeliveryChannel && draft.deliveryChannel === "ai_chat" ? (
+            <small>结果将自动生成在你的「AI 对话」左侧列表中，不向钉钉外发消息（仍需保留执行账号绑定以校验本机采集与写入权限）。</small>
+          ) : !canChooseDeliveryChannel ? (
+            <small>确定性群播报任务与图片/文件任务固定仅发送钉钉。</small>
+          ) : null}
+        </label>
         <label>
           <span>投递目标</span>
           <select
-            value={activePreset ? "group" : isDailyWorkTrace ? "person" : draft.targetType}
-            disabled={Boolean(activePreset) || isDailyWorkTrace}
+            value={activePreset ? "group" : isPrivatePersonal ? "person" : draft.targetType}
+            disabled={Boolean(activePreset) || isPrivatePersonal}
             onChange={e => setDraft({ ...draft, targetType: e.target.value as Draft["targetType"], targetId: e.target.value === "person" ? draft.senderId : preferredApprovedGroupId() })}
           >
             {!activePreset && <option value="person">执行账号本人私聊</option>}
-            {!isDailyWorkTrace && <option value="group">已批准的钉钉群</option>}
+            {!isPrivatePersonal && <option value="group">已批准的钉钉群</option>}
           </select>
-          {isDailyWorkTrace && <small>个人工作痕迹任务仅允许投递给执行账号本人单聊，防止文件与浏览痕迹发入群聊。</small>}
+          {isPrivatePersonal && <small>个人私密任务钉钉侧仅允许投递给执行账号本人单聊，防止工作痕迹或 @我 事项发入群聊。</small>}
         </label>
-        {(activePreset || (!isDailyWorkTrace && draft.targetType === "group")) && <label><span>目标群</span><select required value={draft.targetId} onChange={e => { lastGroupTargetIdRef.current = e.target.value; setDraft({ ...draft, targetId: e.target.value }); }}><option value="">选择已启用群</option>{draft.targetId && !groups.some(g => g.id === draft.targetId && g.enabled) && <option value={draft.targetId}>当前目标群不可用</option>}{groups.filter(g => g.enabled).map(g => <option key={g.id} value={g.id}>{g.name}</option>)}</select>{!groups.some(g => g.enabled) && <small>尚未配置已启用群，请先前往 <a href="/?module=settings&view=dingtalk">系统设置 → 钉钉机器人设置</a> 添加并启用机器人对话群（测试群聊）。</small>}</label>}
-        <label className="ai-form-wide"><span>执行账号 staffId（必须已绑定系统账号）</span><input required maxLength={160} value={draft.senderId} onChange={e => setDraft({ ...draft, senderId: e.target.value, targetId: isDailyWorkTrace || (!activePreset && draft.targetType === "person") ? e.target.value : draft.targetId })} /><small>{isDailyWorkTrace ? "个人工作痕迹任务仅限当前无范围超级管理员本人 staffId 绑定执行，投递目标锁定为本人单聊。" : "文字与确定性巡检任务按此人的现行无范围管理员权限执行；工作流确定性任务严禁回退个人单聊。"}</small></label>
+        {(activePreset || (!isPrivatePersonal && draft.targetType === "group")) && <label><span>目标群</span><select required value={draft.targetId} onChange={e => { lastGroupTargetIdRef.current = e.target.value; setDraft({ ...draft, targetId: e.target.value }); }}><option value="">选择已启用群</option>{draft.targetId && !groups.some(g => g.id === draft.targetId && g.enabled) && <option value={draft.targetId}>当前目标群不可用</option>}{groups.filter(g => g.enabled).map(g => <option key={g.id} value={g.id}>{g.name}</option>)}</select>{!groups.some(g => g.enabled) && <small>尚未配置已启用群，请先前往 <a href="/?module=settings&view=dingtalk">系统设置 → 钉钉机器人设置</a> 添加并启用机器人对话群（测试群聊）。</small>}</label>}
+        <label className="ai-form-wide"><span>执行账号 staffId（必须已绑定系统账号）</span><input required maxLength={160} value={draft.senderId} onChange={e => setDraft({ ...draft, senderId: e.target.value, targetId: isPrivatePersonal || (!activePreset && draft.targetType === "person") ? e.target.value : draft.targetId })} /><small>{isPrivatePersonal ? "个人私密任务仅限当前无范围超级管理员本人 staffId 绑定执行，钉钉投递目标锁定为本人单聊。" : "文字与确定性巡检任务按此人的现行无范围管理员权限执行；工作流确定性任务严禁回退个人单聊。"}</small></label>
         <label className="ai-check-field"><input type="checkbox" checked={draft.enabled} onChange={e => setDraft({ ...draft, enabled: e.target.checked })} /><span>启用定时执行</span></label>
         <div className="ai-form-actions"><button type="button" className="secondary-button" onClick={() => setEditing(false)}>取消</button><button className="primary-button" disabled={busy}>{busy ? "保存中…" : "保存任务"}</button></div>
       </form>
