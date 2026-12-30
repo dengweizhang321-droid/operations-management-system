@@ -429,13 +429,14 @@ def upload_file_to_drive(
     folder_id: str | None = None,
     timeout: int = 65,
     dws_runner: Callable[[list[str], int], object] | None = None,
+    allow_bridge: bool = True,
 ) -> dict[str, object]:
     resolved = file_path.resolve()
     if not resolved.is_file():
         raise CommandError("待上传到钉盘的文件不存在")
     target_name = (file_name or resolved.name).strip()
     clean_folder = folder_id.strip() if isinstance(folder_id, str) and folder_id.strip() else None
-    if dws_runner is None:
+    if allow_bridge and dws_runner is None:
         bridge_url = os.environ.get("TERUISI_DWS_BRIDGE_URL", "").strip()
         bridge_secret = os.environ.get("TERUISI_DWS_BRIDGE_SECRET", "").strip()
         if bridge_url and len(bridge_secret.encode("utf-8")) >= 16:

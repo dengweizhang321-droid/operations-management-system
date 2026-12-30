@@ -1650,3 +1650,38 @@ class Stage23DeterministicSchedulesTests(TestCase):
             text = sender.call_args.args[1]
             self.assertEqual("京准通每日巡检" in text, bool(runs), text)
             self.assertEqual(text.endswith("\n\n建议段落") if runs else text == "建议段落", bool(advice), text)
+
+    def test_netshop_weekly_report_unknown_upload_result_marks_schedule_run_unknown(self):
+        from netshop.errors import NetshopApiError
+
+        reader = lambda: dingtalk_settings.effective(self.config)
+        sender = Mock(side_effect=_accepted_delivery)
+        routes = {
+            ("POST", "/api/netshop/weekly-report/archive"): netshop_views.weekly_report_archive,
+        }
+
+        # 1) Direct mark_unknown AiError from run_netshop_weekly_report -> run status=unknown, error_code=execution_result_unknown
+        _, q1 = self._create_and_queue("netshop_weekly_report", hour=9, minute=40)
+        unknown_err = system_actions.mark_unknown(
+            AiError("网店写入服务调用失败（HTTP 504）：DWS 桥上传钉盘中断或超时", "netshop_weekly_report_failed", 502)
+        )
+        with patch("ai_assistant.system_actions.run_netshop_weekly_report", side_effect=unknown_err):
+            schedules.step(reader, sender)
+        run1 = m.AiDingTalkScheduleRun.objects.get(pk=q1["id"])
+        self.assertEqual(run1.status, "unknown")
+        self.assertEqual(run1.error_code, "execution_result_unknown")
+        self.assertEqual(run1.data_status, "unknown")
+        sender.assert_not_called()
+
+        # 2) End-to-end: archive_monday_weekly_report raising 504 NetshopApiError through HTTP view -> run status=unknown
+        _, q2 = self._create_and_queue("netshop_weekly_report", hour=9, minute=41)
+        with patch(
+            "netshop.weekly_report.archive_monday_weekly_report",
+            side_effect=NetshopApiError("DWS 桥上传钉盘中断或超时", code="dws_bridge_result_unknown", status=504),
+        ), patch("ai_assistant.system_actions.urllib.request.urlopen", side_effect=_route_map(self.rf, routes)):
+            schedules.step(reader, sender)
+        run2 = m.AiDingTalkScheduleRun.objects.get(pk=q2["id"])
+        self.assertEqual(run2.status, "unknown")
+        self.assertEqual(run2.error_code, "execution_result_unknown")
+        self.assertEqual(run2.data_status, "unknown")
+        sender.assert_not_called()

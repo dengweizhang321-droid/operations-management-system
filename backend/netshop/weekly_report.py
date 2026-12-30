@@ -5,6 +5,7 @@ import base64
 from datetime import date, datetime, timedelta
 import hashlib
 import hmac
+import http.client
 import io
 import json
 import os
@@ -536,7 +537,7 @@ def _fetch_cs_weekly_insights_http(
     try:
         base = _cs_reader_base_url()
         req = urllib.request.Request(f"{base}{path}?{query}", headers=headers, method="GET")
-        with urllib.request.urlopen(req, timeout=8) as resp:
+        with _open_loopback_request(req, timeout=8) as resp:
             raw = resp.read(2 * 1024 * 1024).decode("utf-8")
             parsed = json.loads(raw) if raw else {}
             return parsed if isinstance(parsed, dict) else None
@@ -1631,6 +1632,18 @@ def _open_loopback_request(req: urllib.request.Request, *, timeout: int = 65):
     return opener.open(req, timeout=timeout)
 
 
+def _is_pre_connect_refused(err: BaseException) -> bool:
+    if isinstance(err, ConnectionRefusedError):
+        return True
+    return isinstance(err, urllib.error.URLError) and isinstance(err.reason, ConnectionRefusedError)
+
+
+def _is_timeout_error(err: BaseException) -> bool:
+    if isinstance(err, (TimeoutError, socket.timeout)):
+        return True
+    return isinstance(err, urllib.error.URLError) and isinstance(err.reason, (TimeoutError, socket.timeout))
+
+
 def _upload_via_dws_bridge(
     file_path: Path,
     *,
@@ -1671,17 +1684,25 @@ def _upload_via_dws_bridge(
     upload_payload: dict[str, object] = {
         "fileName": file_name,
         "contentBase64": b64,
-        "filePath": str(file_path.resolve()),
         "sha256": sha256_hex,
     }
     if folder_id:
         upload_payload["folderId"] = folder_id.strip()
         upload_payload["folder"] = folder_id.strip()
 
-    def _raise_bridge_timeout(exc: BaseException) -> None:
+    def _handle_bridge_transport_error(exc: BaseException) -> None:
+        if _is_pre_connect_refused(exc):
+            if getattr(settings, "DJANGO_PROCESS_ROLE", "development") in {"netshop_reader", "netshop_writer"}:
+                raise NetshopApiError(
+                    "宿主机 DWS 桥（5792）未就绪，无法归档网店周报",
+                    code="dws_bridge_unavailable",
+                    status=503,
+                ) from exc
+            return
+        is_timeout = _is_timeout_error(exc)
         raise NetshopApiError(
-            "DWS 桥上传钉盘超时（结果未知，已停止自动回退重传以防重复归档）",
-            code="dws_bridge_timeout",
+            "DWS 桥上传钉盘中断或超时（结果未知，已停止自动回退重传以防重复归档）",
+            code="dws_bridge_timeout" if is_timeout else "dws_bridge_result_unknown",
             status=504,
         ) from exc
 
@@ -1724,13 +1745,8 @@ def _upload_via_dws_bridge(
                     code="dws_bridge_error",
                     status=502 if err2.code >= 500 else 422,
                 ) from err2
-            except (TimeoutError, socket.timeout) as err2:
-                _raise_bridge_timeout(err2)
-            except urllib.error.URLError as err2:
-                if isinstance(err2.reason, (TimeoutError, socket.timeout)):
-                    _raise_bridge_timeout(err2)
-                return None
-            except OSError:
+            except (OSError, urllib.error.URLError, http.client.HTTPException) as err2:
+                _handle_bridge_transport_error(err2)
                 return None
         detail = err.read(2048).decode("utf-8", errors="replace")[:300]
         raise NetshopApiError(
@@ -1738,15 +1754,9 @@ def _upload_via_dws_bridge(
             code="dws_bridge_error",
             status=502 if err.code >= 500 else 422,
         ) from err
-    except (TimeoutError, socket.timeout) as err:
-        _raise_bridge_timeout(err)
-    except urllib.error.URLError as err:
-        if isinstance(err.reason, (TimeoutError, socket.timeout)):
-            _raise_bridge_timeout(err)
-        # Loopback bridge unreachable in local dev/CLI environment -> fallback to upload_file_to_drive
-        return None
-    except OSError:
-        # Loopback bridge unreachable in local dev/CLI environment -> fallback to upload_file_to_drive
+    except (OSError, urllib.error.URLError, http.client.HTTPException) as err:
+        _handle_bridge_transport_error(err)
+        # Pre-connect refused in local dev/CLI environment -> fallback to local dws CLI
         return None
 
 
@@ -1768,6 +1778,7 @@ def _default_drive_uploader(
         file_path,
         file_name=target_name,
         folder_id=folder_id,
+        allow_bridge=False,
     )
 
 

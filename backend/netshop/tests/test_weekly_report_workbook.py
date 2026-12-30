@@ -716,6 +716,7 @@ class WeeklyReportWorkbookTests(TestCase):
         self.assertIn("127.0.0.1:5792/drive/upload", bridge_calls[0][0])
         self.assertIn("X-teruisi-signature", {k.capitalize(): v for k, v in bridge_calls[0][2].items()})
         self.assertEqual(bridge_calls[0][3]["folderId"], "fld-1")
+        self.assertNotIn("filePath", bridge_calls[0][3])
 
         # Verify POST /api/netshop/weekly-report/archive catches CommandError into 502 JSON instead of 500
         NetshopWriteAuthority.objects.filter(id=1).update(
@@ -1175,6 +1176,8 @@ class WeeklyReportWorkbookTests(TestCase):
         },
     )
     def test_dws_bridge_timeout_raises_504_without_fallback_while_connection_refused_falls_back(self) -> None:
+        import http.client
+        import json
         import urllib.error
         from netshop.errors import NetshopApiError
 
@@ -1186,9 +1189,11 @@ class WeeklyReportWorkbookTests(TestCase):
             #    and NEVER trigger upload_file_to_drive fallback (preventing duplicate upload).
             for exc in (TimeoutError("read timed out"), urllib.error.URLError(TimeoutError("connect timed out"))):
                 seen_timeouts = []
+                seen_payloads = []
 
                 def _timeout_urlopen(req, timeout=0):
                     seen_timeouts.append(timeout)
+                    seen_payloads.append(json.loads(req.data.decode("utf-8")))
                     raise exc
 
                 with (
@@ -1200,25 +1205,52 @@ class WeeklyReportWorkbookTests(TestCase):
                 self.assertEqual(ctx.exception.code, "dws_bridge_timeout")
                 self.assertEqual(ctx.exception.status, 504)
                 self.assertEqual(seen_timeouts, [65])
+                self.assertNotIn("filePath", seen_payloads[0])
                 fallback_mock.assert_not_called()
 
-            # 2) 404 fallback to /v1/dws hitting TimeoutError must also raise 504 without fallback.
-            def _404_then_timeout(req, timeout=0):
-                if req.full_url.endswith("/drive/upload"):
-                    raise urllib.error.HTTPError(req.full_url, 404, "Not Found", {}, io.BytesIO(b"not found"))
-                raise urllib.error.URLError(TimeoutError("v1 timed out"))
-
-            with (
-                patch("urllib.request.urlopen", side_effect=_404_then_timeout),
-                patch("netshop.weekly_report.upload_file_to_drive") as fallback_mock,
+            # 2) Mid-flight disconnects / protocol errors (RemoteDisconnected, ConnectionResetError,
+            #    BrokenPipeError, ConnectionAbortedError, IncompleteRead, URLError(RemoteDisconnected))
+            #    must fail closed with 504 dws_bridge_result_unknown and NEVER trigger fallback.
+            for exc in (
+                http.client.RemoteDisconnected("Remote end closed connection without response"),
+                ConnectionResetError(54, "Connection reset by peer"),
+                BrokenPipeError(32, "Broken pipe"),
+                ConnectionAbortedError(53, "Software caused connection abort"),
+                http.client.IncompleteRead(b"partial"),
+                urllib.error.URLError(http.client.RemoteDisconnected("closed")),
             ):
-                with self.assertRaises(NetshopApiError) as ctx_v1:
-                    wr._default_drive_uploader(sample, file_name="weekly.xlsx", folder_id="fld_v1")
-            self.assertEqual(ctx_v1.exception.code, "dws_bridge_timeout")
-            self.assertEqual(ctx_v1.exception.status, 504)
-            fallback_mock.assert_not_called()
+                with (
+                    patch("urllib.request.urlopen", side_effect=exc),
+                    patch("netshop.weekly_report.upload_file_to_drive") as fallback_mock,
+                ):
+                    with self.assertRaises(NetshopApiError) as ctx_disc:
+                        wr._default_drive_uploader(sample, file_name="weekly.xlsx", folder_id="fld_disc")
+                self.assertEqual(ctx_disc.exception.code, "dws_bridge_result_unknown", type(exc).__name__)
+                self.assertEqual(ctx_disc.exception.status, 504, type(exc).__name__)
+                fallback_mock.assert_not_called()
 
-            # 3) ConnectionRefusedError (bridge not running) still falls back cleanly to upload_file_to_drive.
+            # 3) 404 fallback to /v1/dws hitting TimeoutError or RemoteDisconnected must also fail closed with 504.
+            for v1_exc, expected_code in (
+                (urllib.error.URLError(TimeoutError("v1 timed out")), "dws_bridge_timeout"),
+                (http.client.RemoteDisconnected("v1 closed"), "dws_bridge_result_unknown"),
+            ):
+                def _404_then_err(req, timeout=0, _err=v1_exc):
+                    if req.full_url.endswith("/drive/upload"):
+                        raise urllib.error.HTTPError(req.full_url, 404, "Not Found", {}, io.BytesIO(b"not found"))
+                    raise _err
+
+                with (
+                    patch("urllib.request.urlopen", side_effect=_404_then_err),
+                    patch("netshop.weekly_report.upload_file_to_drive") as fallback_mock,
+                ):
+                    with self.assertRaises(NetshopApiError) as ctx_v1:
+                        wr._default_drive_uploader(sample, file_name="weekly.xlsx", folder_id="fld_v1")
+                self.assertEqual(ctx_v1.exception.code, expected_code)
+                self.assertEqual(ctx_v1.exception.status, 504)
+                fallback_mock.assert_not_called()
+
+            # 4) Local dev role: ConnectionRefusedError falls back to upload_file_to_drive(..., allow_bridge=False)
+            #    and never issues a second POST to 5792 even when TERUISI_DWS_BRIDGE_URL is configured.
             for exc in (
                 ConnectionRefusedError(61, "Connection refused"),
                 urllib.error.URLError(ConnectionRefusedError(61, "Connection refused")),
@@ -1233,3 +1265,35 @@ class WeeklyReportWorkbookTests(TestCase):
                     receipt = wr._default_drive_uploader(sample, file_name="weekly.xlsx", folder_id="fld_fb")
                 self.assertEqual(receipt["receipt"]["nodeId"], "fallback-ok")
                 fallback_mock.assert_called_once()
+                self.assertIs(fallback_mock.call_args.kwargs.get("allow_bridge"), False)
+
+            # End-to-end check: ConnectionRefusedError goes straight to local dws CLI without re-entering 5792.
+            with (
+                patch(
+                    "urllib.request.urlopen",
+                    side_effect=urllib.error.URLError(ConnectionRefusedError(61, "Connection refused")),
+                ) as urlopen_mock,
+                patch(
+                    "workflow.weekly_report_image._run_dws_json",
+                    return_value={"nodeId": "cli-ok"},
+                ) as cli_mock,
+            ):
+                receipt_cli = wr._default_drive_uploader(sample, file_name="weekly.xlsx", folder_id="fld_cli")
+            self.assertEqual(receipt_cli["receipt"]["nodeId"], "cli-ok")
+            self.assertEqual(urlopen_mock.call_count, 1)
+            cli_mock.assert_called_once()
+
+            # 5) Production netshop_writer role: ConnectionRefusedError fails closed with 503 dws_bridge_unavailable.
+            with (
+                override_settings(DJANGO_PROCESS_ROLE="netshop_writer"),
+                patch(
+                    "urllib.request.urlopen",
+                    side_effect=urllib.error.URLError(ConnectionRefusedError(61, "Connection refused")),
+                ),
+                patch("netshop.weekly_report.upload_file_to_drive") as fallback_mock,
+            ):
+                with self.assertRaises(NetshopApiError) as ctx_prod:
+                    wr._default_drive_uploader(sample, file_name="weekly.xlsx", folder_id="fld_prod")
+            self.assertEqual(ctx_prod.exception.code, "dws_bridge_unavailable")
+            self.assertEqual(ctx_prod.exception.status, 503)
+            fallback_mock.assert_not_called()

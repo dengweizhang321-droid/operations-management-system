@@ -1693,7 +1693,11 @@ def step(config_reader, sender, media_sender=None, *, min_dispatch_interval_seco
                     if not known and not unknown:
                         code = "dingtalk_send_unavailable"
                 else:
-                    unknown = not known or code in ("delivery_unknown", "ai_chat_result_unknown")
+                    if row.execution_mode == "netshop_weekly_report" and system_actions.is_unknown(error):
+                        unknown = True
+                        code = "execution_result_unknown"
+                    else:
+                        unknown = not known or code in ("delivery_unknown", "ai_chat_result_unknown")
                 observation = {"stage": "send_request" if unknown else "preparation", "outcome": "unknown" if unknown else "not_sent"}
             if locked.conversation_id:
                 if observation.get("outcome") == "not_sent":
