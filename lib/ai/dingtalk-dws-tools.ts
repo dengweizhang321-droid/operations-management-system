@@ -11,6 +11,7 @@ export const QUERY_DINGTALK_WORKSPACE_TOOL_NAME = "query_dingtalk_workspace";
 export const PREPARE_DINGTALK_ACTION_DRAFT_TOOL_NAME = "prepare_dingtalk_action_draft";
 export const GENERATE_BUSINESS_FILE_TOOL_NAME = "generate_business_file";
 export const GET_SYSTEM_AUTOIMPORT_STATUS_TOOL_NAME = "get_system_autoimport_status";
+export const GET_DAILY_WORK_TRACES_TOOL_NAME = "get_daily_work_traces";
 
 export const DINGTALK_DWS_TIMEOUT_MS = 30_000;
 export const DINGTALK_DWS_MAX_CHARACTERS = 38_000;
@@ -103,6 +104,12 @@ export const queryDingtalkWorkspaceInputSchema = {
       minLength: 1,
       maxLength: 120,
       description: "chat.messages 可选按群名查询。",
+    },
+    days: {
+      type: "integer",
+      minimum: 1,
+      maximum: 30,
+      description: "chat.at_me 回溯天数（1~30 天，默认 7）。",
     },
     preset: {
       type: "string",
@@ -355,6 +362,28 @@ export const getSystemAutoimportStatusInputSchema = {
   additionalProperties: false,
 } satisfies JsonSchema;
 
+export const getDailyWorkTracesInputSchema = {
+  type: "object",
+  properties: {
+    startDate: {
+      type: "string",
+      pattern: "^\\d{4}-\\d{2}-\\d{2}$",
+      description: "可选，采集开始日期（YYYY-MM-DD，上海时区，默认昨日）。",
+    },
+    endDate: {
+      type: "string",
+      pattern: "^\\d{4}-\\d{2}-\\d{2}$",
+      description: "可选，采集结束日期（YYYY-MM-DD，上海时区，默认同 startDate，跨度 1~7 天）。",
+    },
+    includeDocSnippets: {
+      type: "boolean",
+      default: true,
+      description: "是否提取本机白名单目录下新建/修改文档的内容摘要片段（默认 true）。",
+    },
+  },
+  additionalProperties: false,
+} satisfies JsonSchema;
+
 function requireNotCancelled(signal?: AbortSignal) {
   if (!signal?.aborted) return;
   if (signal.reason instanceof RegistryToolError) throw signal.reason;
@@ -407,7 +436,7 @@ export async function queryDingtalkWorkspaceForAi(
   const params: Record<string, unknown> = {};
   for (const key of [
     "query", "nodeId", "folderId", "scope", "keyword", "operateType",
-    "cid", "groupName", "preset", "date", "duration", "users",
+    "cid", "groupName", "days", "preset", "date", "duration", "users",
     "start", "end", "status", "minuteId", "box", "instanceId",
     "messageId", "deptId", "mobile", "limit",
   ] as const) {
@@ -609,5 +638,35 @@ export async function getSystemAutoimportStatusForAi(
   } catch (error) {
     requireNotCancelled(context.signal);
     mapDwsError(error, "读取 5791 自动导入与抓数队列状态失败");
+  }
+}
+
+export async function getDailyWorkTracesForAi(
+  args: Record<string, unknown>,
+  context: AiToolExecutionContext,
+): Promise<Record<string, unknown>> {
+  requireNotCancelled(context.signal);
+  validateToolArguments(args, getDailyWorkTracesInputSchema);
+  const query = new URLSearchParams({ action: "work_traces" });
+  if (typeof args.startDate === "string" && args.startDate.trim()) {
+    query.set("startDate", args.startDate.trim());
+  }
+  if (typeof args.endDate === "string" && args.endDate.trim()) {
+    query.set("endDate", args.endDate.trim());
+  }
+  if (typeof args.includeDocSnippets === "boolean") {
+    query.set("includeDocSnippets", args.includeDocSnippets ? "true" : "false");
+  }
+  try {
+    const res = await requestDjangoAi<Record<string, unknown>>(
+      context.principal,
+      { path: "/api/ai/action-drafts", method: "GET", query, service: "reader" },
+      { signal: context.signal, requestId: `work-trace-${crypto.randomUUID()}` },
+    );
+    requireNotCancelled(context.signal);
+    return compactPayload(res.data, 36_000);
+  } catch (error) {
+    requireNotCancelled(context.signal);
+    mapDwsError(error, "采集每日工作痕迹失败，请确认本机 DWS 桥与 5794 工作痕迹桥运行状态");
   }
 }

@@ -58,6 +58,8 @@ READONLY_COMMANDS = frozenset({
     "contact.search_person",
     "contact.dept_members",
     "contact.by_mobile",
+    # Daily work trace aggregation (read-only)
+    "trace.dingtalk_daily",
 })
 
 WRITE_CONFIRM_COMMANDS = frozenset({
@@ -133,7 +135,14 @@ def bridge_status() -> dict[str, Any]:
     }
 
 
-def _dispatch(command: str, params: dict[str, Any], *, actor_email: str, confirmation_digest: str = "") -> dict[str, Any]:
+def _dispatch(
+    command: str,
+    params: dict[str, Any],
+    *,
+    actor_email: str,
+    confirmation_digest: str = "",
+    timeout: float = 45.0,
+) -> dict[str, Any]:
     base_url = validate_loopback_url(os.environ.get("TERUISI_DWS_BRIDGE_URL", ""))
     secret = os.environ.get("TERUISI_DWS_BRIDGE_SECRET", "").strip()
     payload = {
@@ -155,8 +164,10 @@ def _dispatch(command: str, params: dict[str, Any], *, actor_email: str, confirm
             "X-Teruisi-Signature": sig,
         },
     )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    bounded_timeout = max(1.0, float(timeout))
     try:
-        with urllib.request.urlopen(req, timeout=45) as resp:
+        with opener.open(req, timeout=bounded_timeout) as resp:
             raw = resp.read(4 * 1024 * 1024)
             return json.loads(raw.decode("utf-8"))
     except urllib.error.HTTPError as err:
@@ -223,11 +234,14 @@ def check_write_answer(response: Any) -> None:
         raise mark_unknown(AiError("钉钉返回有部分没有写入，请到钉钉里核对", "dws_write_partial", 502))
 
 
-def call_readonly(command: str, params: dict[str, Any], principal) -> dict[str, Any]:
+def call_readonly(command: str, params: dict[str, Any], principal, *, timeout: float = 45.0) -> dict[str, Any]:
     require_l1_admin(principal)
+    if command == "trace.dingtalk_daily":
+        from . import work_trace_bridge
+        work_trace_bridge.require_human_l1_admin(principal)
     if command not in READONLY_COMMANDS:
         raise AiError(f"命令 {command} 不在只读白名单中", "forbidden_command", 403)
-    return _dispatch(command, params, actor_email=principal.email.lower())
+    return _dispatch(command, params, actor_email=principal.email.lower(), timeout=timeout)
 
 
 def execute_confirmed_write(command: str, params: dict[str, Any], confirmation_digest: str, principal) -> dict[str, Any]:

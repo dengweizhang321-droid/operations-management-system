@@ -322,6 +322,7 @@ def _auto_select_thinking_level(
     return chosen, reason
 PROMOTION_CONTEXT_TAG = "verified_promotion_context"
 PROMOTION_TOOL = "get_jd_promotion_diagnostic"
+WORK_TRACE_TOOL = "get_daily_work_traces"
 PROMOTION_SHOP = "志高商用设备旗舰店"
 PROMOTION_MAX_DAYS = 31
 
@@ -4322,6 +4323,8 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
             tools = (
                 transport.catalog(principal, surface) if shortcut == "help" else []
             )
+            if dingtalk_session is not None and dingtalk_session.conversation_type != "1":
+                tools = [entry for entry in tools if entry.get("name") != WORK_TRACE_TOOL]
             reply = (
                 "当前可用只读工具：\n" + "\n".join(t["title"] for t in tools)
                 if shortcut == "help"
@@ -4351,6 +4354,8 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
             )
             if is_ephemeral:
                 eligible_tools = [entry for entry in eligible_tools if entry.get("name") != "search_personal_memory"]
+            if dingtalk_session is not None and dingtalk_session.conversation_type != "1":
+                eligible_tools = [entry for entry in eligible_tools if entry.get("name") != WORK_TRACE_TOOL]
             eligible_tools = sorted(eligible_tools, key=lambda entry: str(entry.get("name") or ""))
             t_ctx_start = time.monotonic()
             zero_tool_system_override = None
@@ -4455,6 +4460,8 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
             )
             if dingtalk_session is None and scheduled_analysis is None and not is_zero_tool_mode:
                 system += CHAT_VISUAL_ANALYSIS_SYSTEM + CHAT_CLARIFICATION_SYSTEM
+                if principal.role == "admin" and principal.scope is None:
+                    system += "\n当前发送人为网页端 L1 超级管理员：整理工作痕迹或撰写工作日志草稿时，可调用 get_daily_work_traces 并发采集指定日期的钉钉、电脑文件、Chrome 浏览与运营系统操作痕迹（只读，不自动代交日志）。"
             if dingtalk_session is not None and scheduled_analysis is None:
                 if is_colleague_only:
                     from . import knowledge_rag
@@ -4472,6 +4479,8 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
                             frames[-1]["content"] += rag_block
                     if principal.role == "admin" and principal.scope is None:
                         system += "\n当前发送人为 L1 超级管理员：除全系统只读分析外，还可通过 query_dingtalk_workspace 读取钉钉文档/云盘/聊天/日历/待办/听记/审批/日志/邮件/通讯录，通过 get_system_autoimport_status 检查 5791 自动导入与抓数队列，通过 generate_business_file 生成 Excel/Word/PDF/HTML/CSV/MD 文件（生成后系统会自动回传到钉钉聊天；用户要求存钉盘时才传 autoArchive，系统会生成归档确认草稿并附确认码，确认后才写入钉盘），以及通过 prepare_dingtalk_action_draft 预生成受控写操作确认草稿（待办/日程/审批/邮件/钉钉文档/表格/AI表格/企业机器人通知/重新排队抓数/AI空间生图/知识库入库/系统开关；系统会在消息末尾自动附上确认码和回复方式）。备货计划、广东仓监控与库存设置用 prepare_inventory_plan_action_draft（使用 submit_replenishment 提交备货审批时，用户只需提供货品编码、备货数量、采购员姓名、预计消耗天数即可直接生成草稿；仓库默认广东仓、部门默认志高项目组、下单日期默认当天、备货类型默认常规备货、对应运营默认发起人本人、默认不验货、近30天无销量按0、无品牌默认志高，均由系统自动补齐并在确认卡明示；用户口述了某项则以用户为准；用户若同时提供货品名称，应先与该编码的库存货品名称核对，不符时停下提醒），工作计划、运营记录与上新项目用 prepare_workflow_operation_action_draft，客服分析开关、新品周报、产品线与工作模板用 prepare_auxiliary_config_action_draft：它们只生成草稿，系统会在回复末尾附上完整摘要和确认码，你不要复述确认码和明细；缺少对象 ID 时先查询，不得编造。只传用户提到的字段和条目，其余保持原样；补充品类、目标店铺、匹配词和产品代码在钉钉里只能新增或修改，用户要移除时请他到页面操作。库存快照过期时停下说明，只有用户明确要求继续才设 acknowledgeStale。严禁宣称已绕过确认直接执行外部写入。"
+                        if dingtalk_session.conversation_type == "1":
+                            system += "\n当前为 L1 超级管理员本人单聊：整理工作痕迹或撰写工作日志草稿时，可调用 get_daily_work_traces 并发采集指定日期的钉钉、电脑文件、Chrome 浏览与运营系统操作痕迹（只读，不自动代交日志）。"
                     else:
                         system += "\n不执行系统写入任务。"
                     system += "\n不要让对方“回复确认”或“回复取消”，也不要自己写确认方式：这两个词只用于系统生成的待确认草稿，提示语由系统附加。需要对方拿主意时，请他直接说要做什么。"
@@ -5264,6 +5273,15 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
                         expected_revision = promotion_data.get("reportLocator", {}).get("sourceRevision")
                         if mode not in {"table", "relations"} or requested.get("sourceRevision") != expected_revision:
                             raise AiError("模型请求的推广对象来源修订与本次总览不一致", "access_denied", 403)
+                    if (
+                        call["name"] == WORK_TRACE_TOOL
+                        and dingtalk_session is not None
+                        and dingtalk_session.conversation_type != "1"
+                    ):
+                        with mutation(principal):
+                            audit(principal, request_id, call["name"][:100], "denied",
+                                  provider_call_id=call["id"], error_code="access_denied")
+                        raise AiError("个人工作痕迹工具仅限网页端或钉钉本人单聊使用，群聊禁止调用", "access_denied", 403)
                     entry = next((t for t in eligible_tools if t["name"] == call["name"]), None)
                     if not entry:
                         with mutation(principal):
@@ -5302,6 +5320,12 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
                     })
 
                 def _invoke_readonly_tool(call_item, *, close_db_after=False):
+                    if (
+                        call_item["name"] == WORK_TRACE_TOOL
+                        and dingtalk_session is not None
+                        and dingtalk_session.conversation_type != "1"
+                    ):
+                        raise AiError("个人工作痕迹工具仅限网页端或钉钉本人单聊使用，群聊禁止调用", "access_denied", 403)
                     t0 = time.monotonic()
                     try:
                         res = transport.execute_tool(

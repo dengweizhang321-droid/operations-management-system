@@ -75,6 +75,9 @@ DINGTALK_ENABLED_FILE = LAYOUT.dingtalk_enabled_file
 VERIFY_STACK_SCRIPT = LAYOUT.script("mac_verify_stack.py")
 AUTOIMPORT_HELPER_SCRIPT = LAYOUT.script("mac_autoimport_helper.sh")
 DINGTALK_SERVICE_SCRIPT = LAYOUT.script("mac_dingtalk_service.py")
+WORK_TRACE_INSTALL_SCRIPT = INNER_REPO / "tools/mac/install_work_trace_bridge.py"
+WORK_TRACE_LABEL = "com.teruisi.work-trace-bridge"
+WORK_TRACE_PLIST = LAYOUT.home / f"Library/LaunchAgents/{WORK_TRACE_LABEL}.plist"
 
 NODE_BIN_DIR = LAYOUT.node_bin_dir
 LOCAL_BIN_DIR = LAYOUT.local_bin_dir
@@ -281,6 +284,7 @@ def classify_scope(changed_files: list[str]) -> dict[str, bool]:
         "pythonDeps": False,
         "helperTools": False,
         "dwsBridge": False,
+        "workTraceBridge": False,
         "skillSync": False,
         "docsOnly": False,
     }
@@ -305,6 +309,8 @@ def classify_scope(changed_files: list[str]) -> dict[str, bool]:
             scope["helperTools"] = True
         elif rel == "tools/mac/dws_local_bridge.py":
             scope["dwsBridge"] = True
+        elif rel in ("tools/mac/work_trace_local_bridge.py", "tools/mac/install_work_trace_bridge.py"):
+            scope["workTraceBridge"] = True
         elif rel.startswith("tools/"):
             scope["helperTools"] = True
         elif rel.startswith(".agents/skills/"):
@@ -408,6 +414,60 @@ def restart_django_and_worker(keep_worker: bool = False) -> None:
 
 def restart_dws_bridge_only() -> None:
     subprocess.run([str(VENV_PYTHON), str(VERIFY_STACK_SCRIPT), "dws-restart"], cwd=str(MIGRATION_BASE), check=True)
+
+
+def _probe_work_trace_health(expected_digest: str) -> tuple[bool, str]:
+    req = Request("http://127.0.0.1:5794/health", headers={"Accept": "application/json"})
+    try:
+        with OPENER.open(req, timeout=2.5) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        if resp.status != 200 or data.get("ok") is not True:
+            return False, f"http={resp.status}"
+        got_digest = str(data.get("codeDigest") or "")
+        if expected_digest and got_digest != expected_digest:
+            return False, f"digest_mismatch:{got_digest[:12]}"
+        return True, "verified"
+    except Exception as exc:
+        return False, type(exc).__name__
+
+
+def refresh_work_trace_bridge_if_installed() -> tuple[bool, str]:
+    """Idempotently verify/install, kickstart 5794 if installed, and verify /health + codeDigest."""
+    if not WORK_TRACE_PLIST.is_file():
+        log_line("提示：5794 本机工作痕迹桥 LaunchAgent 尚未安装，跳过重启（不阻断主发布）。")
+        return False, "not_installed"
+    if not WORK_TRACE_INSTALL_SCRIPT.is_file():
+        log_line("警告：缺少 install_work_trace_bridge.py，跳过 5794 重启（不阻断主发布）。")
+        return False, "install_script_missing"
+    try:
+        res = subprocess.run(
+            [str(VENV_PYTHON), str(WORK_TRACE_INSTALL_SCRIPT), "--install", "--kickstart"],
+            cwd=str(MIGRATION_BASE),
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+    except Exception as exc:
+        log_line(f"警告：5794 本机工作痕迹桥重启异常（{type(exc).__name__}），不阻断主发布。")
+        return False, f"exception:{type(exc).__name__}"
+    if res.returncode != 0:
+        detail = (res.stderr or res.stdout or f"exit={res.returncode}").strip()[-300:]
+        log_line(f"警告：5794 本机工作痕迹桥重启未成功（{detail}），不阻断主发布。")
+        return False, detail
+
+    wt_script = INNER_REPO / "tools/mac/work_trace_local_bridge.py"
+    expected_digest = file_sha256(wt_script) if wt_script.is_file() else ""
+    deadline = time.monotonic() + 12.0
+    last_reason = "not_ready"
+    while time.monotonic() < deadline:
+        ok, last_reason = _probe_work_trace_health(expected_digest)
+        if ok:
+            log_line("已完成 5794 本机工作痕迹桥幂等安装、kickstart 及 /health + codeDigest 核验。")
+            return True, "verified"
+        time.sleep(0.3)
+    log_line(f"警告：5794 重启后 12 秒内未通过 /health + codeDigest 核验（{last_reason}），不阻断主发布。")
+    return False, f"health_verify_failed:{last_reason}"
 
 
 def sync_local_skills_after_ready() -> tuple[bool, str]:
@@ -564,6 +624,7 @@ def do_publish(pull: bool, scheduled: bool, force: bool, include_dirty: bool) ->
             or scope["backend"]
             or scope["frontend"]
             or scope["dwsBridge"]
+            or scope["workTraceBridge"]
             or scope["skillSync"]
         )
         with maintenance_window(needs_maintenance) as (token, deferred):
@@ -621,6 +682,14 @@ def do_publish(pull: bool, scheduled: bool, force: bool, include_dirty: bool) ->
                 restart_dws_bridge_only()
                 restarted.append("dws_bridge_5792")
 
+            work_trace_bridge_warning = ""
+            if scope["workTraceBridge"]:
+                wt_ok, wt_detail = refresh_work_trace_bridge_if_installed()
+                if wt_ok:
+                    restarted.append("work_trace_bridge_5794")
+                elif wt_detail != "not_installed":
+                    work_trace_bridge_warning = wt_detail
+
             if scope["helperTools"]:
                 if not restart_helper_if_idle(token):
                     raise RuntimeError("5791 未确认重新加载，保留原发布回执")
@@ -663,6 +732,7 @@ def do_publish(pull: bool, scheduled: bool, force: bool, include_dirty: bool) ->
                 "restartSkipped": restart_skipped,
                 **({"aiRuntimeStatus": "unavailable"} if ai_runtime_degraded else {}),
                 **({"skillSyncWarning": skill_sync_warning} if skill_sync_warning else {}),
+                **({"workTraceBridgeWarning": work_trace_bridge_warning} if work_trace_bridge_warning else {}),
                 **({"staffEntryStatus": "ok" if staff_ok else staff_detail} if staff_detail != "disabled" else {}),
             }
             receipt_tmp = PUBLISHED_RECEIPT.with_name(f".publish-{token}.tmp")

@@ -25,6 +25,7 @@ test("DingTalk opt-in explicitly covers all business modules with read-only tool
     "get_automation_run_status",
     "get_bi_cockpit",
     "get_customer_service_conversations",
+    "get_daily_work_traces",
     "get_data_freshness",
     "get_finance_page_data",
     "get_import_status",
@@ -80,6 +81,7 @@ test("DingTalk opt-in explicitly covers all business modules with read-only tool
   }
   for (const adminOnly of [
     "generate_business_file",
+    "get_daily_work_traces",
     "get_system_autoimport_status",
     "prepare_auxiliary_config_action_draft",
     "prepare_dingtalk_action_draft",

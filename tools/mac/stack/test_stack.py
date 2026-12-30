@@ -1224,6 +1224,8 @@ class PublishTests(DjangoStackCase):
         self.assertEqual({k for k, v in scope(["package-lock.json"]).items() if v}, {"npmDeps", "frontend", "helperTools"})
         self.assertEqual({k for k, v in scope(["lib/a.ts"]).items() if v}, {"frontend", "helperTools"})
         self.assertEqual({k for k, v in scope(["tools/mac/stack/mac_publish.py"]).items() if v}, {"helperTools"})
+        self.assertEqual({k for k, v in scope(["tools/mac/work_trace_local_bridge.py"]).items() if v}, {"workTraceBridge"})
+        self.assertEqual({k for k, v in scope(["tools/mac/install_work_trace_bridge.py"]).items() if v}, {"workTraceBridge"})
         self.assertEqual({k for k, v in scope(["vite.config.ts"]).items() if v}, {"frontend"})
 
     def test_protected_paths_are_never_synced(self):

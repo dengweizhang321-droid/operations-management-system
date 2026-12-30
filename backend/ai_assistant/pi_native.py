@@ -74,6 +74,7 @@ def is_forbidden_readonly_tool(name):
             "delete_personal_memory",
             "archive_personal_memory",
             "query_dingtalk_workspace",
+            "get_daily_work_traces",
         }
     ):
         return True

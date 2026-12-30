@@ -1,7 +1,7 @@
 """Read-only listener address audit for the Mac running stack (5-2C step 4).
 
 Parses `lsof -nP -w -iTCP -sTCP:LISTEN -Fpcn` (or `-Fpn`) output and checks:
-1. Internal service ports (3000, 3100, 5791-5793, 8001-8102, 8111, 8112,
+1. Internal service ports (3000, 3100, 5791-5794, 8001-8102, 8111, 8112,
    55432, 9229) may ONLY listen on 127.0.0.1 or ::1.
    (8111 and 8112 are the AI Django services alongside 8001-8102.)
 2. The staff gateway port (default 8443), when enabled (or when allowed IPs
@@ -27,7 +27,7 @@ LSOF_TIMEOUT_SECONDS = 10.0
 DEFAULT_LOOPBACK_PORTS: frozenset[int] = frozenset({
     3000,
     3100,
-    5791, 5792, 5793,
+    5791, 5792, 5793, 5794,
     *range(8001, 8103),
     8111, 8112,
     55432,

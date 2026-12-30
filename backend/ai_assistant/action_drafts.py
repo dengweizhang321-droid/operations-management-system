@@ -28,7 +28,7 @@ from zoneinfo import ZoneInfo
 from django.utils import timezone
 
 from . import action_cards, action_outcomes, business_actions, replenishment_actions
-from . import dingtalk, dingtalk_settings, dingtalk_transport, dws_bridge, file_generator, system_actions
+from . import daily_work_trace, dingtalk, dingtalk_settings, dingtalk_transport, dws_bridge, file_generator, system_actions, work_trace_bridge
 from .policy import (
     AiError,
     authorize_owner,
@@ -1385,6 +1385,9 @@ def handle_get(params: dict[str, Any], principal) -> dict[str, Any]:
     current_principal(principal, write=False)
     if params.get("action") == "dws_readonly":
         fields(params, {"action", "command", "params"}, {"action", "command"})
+        cmd = str(params["command"])
+        if cmd == "trace.dingtalk_daily":
+            raise AiError("请使用专用工作痕迹接口读取个人工作痕迹", "access_denied", 403)
         raw_params = params.get("params") or "{}"
         try:
             parsed_params = json.loads(raw_params) if isinstance(raw_params, str) else raw_params
@@ -1392,7 +1395,35 @@ def handle_get(params: dict[str, Any], principal) -> dict[str, Any]:
             raise AiError("DWS 查询参数必须为有效 JSON 对象", "invalid_request", 400) from err
         if not isinstance(parsed_params, dict):
             raise AiError("DWS 查询参数必须为 JSON 对象", "invalid_request", 400)
-        return dws_bridge.call_readonly(str(params["command"]), parsed_params, principal)
+        return dws_bridge.call_readonly(cmd, parsed_params, principal)
+    if params.get("action") == "work_traces":
+        work_trace_bridge.require_human_l1_admin(principal)
+        fields(params, {"action", "startDate", "endDate", "includeDocSnippets"}, {"action"})
+        raw_inc = params.get("includeDocSnippets")
+        if raw_inc in (None, ""):
+            include_doc_snippets = True
+        elif isinstance(raw_inc, bool):
+            include_doc_snippets = raw_inc
+        elif str(raw_inc).strip().lower() in ("true", "1", "yes"):
+            include_doc_snippets = True
+        elif str(raw_inc).strip().lower() in ("false", "0", "no"):
+            include_doc_snippets = False
+        else:
+            raise AiError("includeDocSnippets 参数无效", "invalid_request", 400)
+        start_d = str(params["startDate"]).strip() if params.get("startDate") else None
+        end_d = str(params["endDate"]).strip() if params.get("endDate") else None
+        return daily_work_trace.collect_work_traces(
+            principal,
+            start_date=start_d or None,
+            end_date=end_d or None,
+            include_doc_snippets=include_doc_snippets,
+            budget_seconds=20,
+            mode="interactive",
+        )
+    if params.get("action") == "work_trace_health":
+        work_trace_bridge.require_human_l1_admin(principal)
+        fields(params, {"action"}, {"action"})
+        return work_trace_bridge.health_probe()
     if params.get("action") == "autoimport_status":
         fields(params, {"action"}, {"action"})
         return system_actions.read_autoimport_status(principal)
@@ -1429,5 +1460,8 @@ def handle_post(payload: dict[str, Any], principal) -> dict[str, Any]:
     if action == "dws_readonly":
         current_principal(principal, write=False)
         fields(payload, {"action", "command", "params"}, {"action", "command"})
-        return dws_bridge.call_readonly(str(payload["command"]), payload.get("params") or {}, principal)
+        cmd = str(payload["command"])
+        if cmd == "trace.dingtalk_daily":
+            raise AiError("请使用专用工作痕迹接口读取个人工作痕迹", "access_denied", 403)
+        return dws_bridge.call_readonly(cmd, payload.get("params") or {}, principal)
     raise AiError("不支持的业务草稿操作", "invalid_request", 400)

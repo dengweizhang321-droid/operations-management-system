@@ -23,9 +23,12 @@ PostgreSQL data directory are never copied into Git; the scripts read them in pl
 from __future__ import annotations
 
 from dataclasses import dataclass
+import errno
 import json
 import os
 from pathlib import Path
+import secrets
+import stat
 
 HERE = Path(__file__).resolve().parent
 CONFIG_ENV = "TERUISI_MAC_STACK_CONFIG"
@@ -189,6 +192,78 @@ class Layout:
             raise SystemExit(
                 f"发布来源 {self.source_repo} 不是 Git 检出。请在 {CONFIG_NAME} 中设置 sourceRepo。"
             )
+
+
+def ensure_work_trace_bridge_secret(pg_root: Path, filename: str = "work_trace_bridge.secret") -> str:
+    """Race-free, symlink-safe creation/reading of the 5794 HMAC secret file (0600).
+
+    Shared across mac_verify_stack, mac_dingtalk_service, and install_work_trace_bridge:
+    - Existing file is opened with O_RDONLY | O_NOFOLLOW, checked via fstat for regular file,
+      current UID ownership, <= 4096 bytes, and tightened to 0600 via fchmod if loose.
+    - New file is written + fsynced to a 0600 unique temp file, then atomically published via
+      os.link() (never leaving a 0-byte window visible to concurrent readers).
+    """
+    root = Path(pg_root)
+    root.mkdir(parents=True, exist_ok=True)
+    target = root / filename
+    uid = os.getuid()
+
+    def _read_existing() -> str | None:
+        try:
+            fd = os.open(str(target), os.O_RDONLY | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise RuntimeError(f"work_trace_bridge_secret_is_symlink: {target}") from exc
+            raise
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise RuntimeError(f"work_trace_bridge_secret_not_regular_file: {target}")
+            if st.st_uid != uid:
+                raise RuntimeError(f"work_trace_bridge_secret_wrong_owner: {target}")
+            if st.st_size > 4096:
+                raise RuntimeError(f"work_trace_bridge_secret_too_large: {target}")
+            if (st.st_mode & 0o077) != 0:
+                os.fchmod(fd, 0o600)
+            raw = os.read(fd, 4097)
+        finally:
+            os.close(fd)
+        val = raw.decode("utf-8", errors="strict").strip()
+        return val if len(val) >= 32 else ""
+
+    existing = _read_existing()
+    if existing:
+        return existing
+
+    val = secrets.token_hex(32)
+    tmp = root / f".{filename}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        os.write(fd, (val + "\n").encode("utf-8"))
+        os.fsync(fd)
+    except Exception:
+        os.close(fd)
+        tmp.unlink(missing_ok=True)
+        raise
+    os.close(fd)
+
+    try:
+        if existing is None:
+            try:
+                os.link(str(tmp), str(target))
+                return val
+            except FileExistsError:
+                raced = _read_existing()
+                if raced:
+                    return raced
+        os.replace(str(tmp), str(target))
+        os.chmod(str(target), 0o600)
+        return val
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def load(environ: dict[str, str] | None = None, home: Path | None = None,

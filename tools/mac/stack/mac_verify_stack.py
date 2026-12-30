@@ -67,6 +67,12 @@ AI_BROWSER_PORT = 5793
 AI_BROWSER_SCRIPT = REPO / "tools/mac/ai_browser_bridge.mjs"
 # Same files, same order as codeDigest in the service: a change to any of them restarts it.
 AI_BROWSER_CODE = (AI_BROWSER_SCRIPT, REPO / "tools/mac/ai_browser_policy.mjs", REPO / "config/ai-browser-policy.json")
+WORK_TRACE_BRIDGE_SECRET_PATH = PG_ROOT / "work_trace_bridge.secret"
+WORK_TRACE_BRIDGE_PORT = 5794
+WORK_TRACE_BRIDGE_SCRIPT = REPO / "tools/mac/work_trace_local_bridge.py"
+WORK_TRACE_INSTALL_SCRIPT = REPO / "tools/mac/install_work_trace_bridge.py"
+WORK_TRACE_LABEL = "com.teruisi.work-trace-bridge"
+WORK_TRACE_PLIST = LAYOUT.home / f"Library/LaunchAgents/{WORK_TRACE_LABEL}.plist"
 
 OPENER = build_opener(ProxyHandler({}))
 
@@ -156,6 +162,11 @@ def ensure_ai_browser_secret() -> str:
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write(val + "\n")
     return val
+
+
+def ensure_work_trace_bridge_secret() -> str:
+    """Idempotently create or read PG_ROOT/work_trace_bridge.secret via shared race-free helper."""
+    return stack_layout.ensure_work_trace_bridge_secret(PG_ROOT)
 
 
 def ensure_postgres_running() -> None:
@@ -289,6 +300,7 @@ def stack_context() -> dict:
             "dws_bridge_secret": ensure_dws_bridge_secret(),
             "dev_vars": dev_vars,
             "ai_browser_secret": ensure_ai_browser_secret(),
+            "work_trace_bridge_secret": ensure_work_trace_bridge_secret(),
             "role_passwords": json.loads(ROLES_SECRET_PATH.read_text(encoding="utf-8")),
             "authorities": load_authorities()}
 
@@ -584,6 +596,9 @@ def build_service_env(service: tuple, ctx: dict, application_name: str | None = 
         env["TERUISI_DWS_BRIDGE_SECRET"] = ctx["dws_bridge_secret"]
         env["TERUISI_AI_BROWSER_URL"] = f"http://127.0.0.1:{AI_BROWSER_PORT}"
         env["TERUISI_AI_BROWSER_SECRET"] = ctx["ai_browser_secret"]
+        env["TERUISI_WORK_TRACE_BRIDGE_URL"] = f"http://127.0.0.1:{WORK_TRACE_BRIDGE_PORT}"
+        env["TERUISI_WORK_TRACE_BRIDGE_SECRET"] = ctx.get("work_trace_bridge_secret", "")
+        env["TERUISI_WORK_TRACE_BRIDGE_SECRET_FILE"] = str(WORK_TRACE_BRIDGE_SECRET_PATH)
         if process_role == "ai_writer":
             env["TERUISI_DJANGO_WORKFLOW_WRITER_BASE_URL"] = "http://127.0.0.1:8062"
             env["TERUISI_DJANGO_FINANCE_WRITER_BASE_URL"] = "http://127.0.0.1:8012"
@@ -594,8 +609,7 @@ def build_service_env(service: tuple, ctx: dict, application_name: str | None = 
                     env[fin_key] = dev_vars[fin_key]
             dt_cfg = PG_ROOT / "dingtalk-ask.json"
             dt_creds = PG_ROOT / "dingtalk-bot.mac.json"
-            if dt_cfg.is_file():
-                env["TERUISI_DINGTALK_CONFIG_PATH"] = str(dt_cfg)
+            env["TERUISI_DINGTALK_CONFIG_PATH"] = str(dt_cfg)
             if dt_creds.is_file():
                 env["TERUISI_DINGTALK_BOT_CREDENTIALS"] = str(dt_creds)
     if process_role in {"ai_reader", "ai_writer"}:
@@ -762,6 +776,8 @@ def start_stack() -> None:
     ensure_dws_bridge(records, ctx)
     # AI-only browser service (127.0.0.1:5793); it never blocks the rest of the stack.
     ensure_ai_browser(records, ctx)
+    # Resident-parent FDA work-trace bridge (127.0.0.1:5794); non-blocking if not installed.
+    ensure_work_trace_bridge()
     # Start the :3000 Worker before Pi worker so internal edge calls succeed immediately.
     start_worker(records)
     # A restarted AI writer means new backend code: the Pi worker must restart with it.
@@ -938,6 +954,55 @@ def ensure_ai_browser(records: dict, ctx: dict) -> None:
         print(f"Warning: AI browser service not started: {type(exc).__name__}", flush=True)
 
 
+def probe_work_trace_bridge() -> tuple[bool, dict]:
+    req = Request(f"http://127.0.0.1:{WORK_TRACE_BRIDGE_PORT}/health", headers={"Accept": "application/json"})
+    with OPENER.open(req, timeout=2.5) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+        return resp.status == 200 and data.get("ok") is True, data
+
+
+def work_trace_bridge_code_digest() -> str:
+    return hashlib.sha256(WORK_TRACE_BRIDGE_SCRIPT.read_bytes()).hexdigest()
+
+
+def ensure_work_trace_bridge() -> None:
+    """Kickstart the installed LaunchAgent for 5794 if down or stale; never blocks main stack."""
+    try:
+        if not WORK_TRACE_PLIST.is_file():
+            print(
+                f"Info: work-trace bridge LaunchAgent ({WORK_TRACE_LABEL}) not installed yet; skipping 127.0.0.1:{WORK_TRACE_BRIDGE_PORT}",
+                flush=True,
+            )
+            return
+        expected_digest = work_trace_bridge_code_digest() if WORK_TRACE_BRIDGE_SCRIPT.is_file() else ""
+        if is_port_listening(WORK_TRACE_BRIDGE_PORT):
+            try:
+                ok, data = probe_work_trace_bridge()
+                if ok and (not expected_digest or data.get("codeDigest") == expected_digest):
+                    return
+            except Exception:
+                pass
+        domain = f"gui/{os.getuid()}"
+        target = f"{domain}/{WORK_TRACE_LABEL}"
+        res = subprocess.run(
+            ["/bin/launchctl", "kickstart", "-k", target],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        if res.returncode != 0:
+            subprocess.run(
+                ["/bin/launchctl", "bootstrap", domain, str(WORK_TRACE_PLIST)],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+    except Exception as exc:
+        print(f"Warning: work-trace bridge ensure failed: {type(exc).__name__}", flush=True)
+
+
 def start_worker(records: dict) -> None:
     """启动 Vite/Worker 前端 (127.0.0.1:3000)；只把实际监听端口的本仓库进程记入 services.pids.json。"""
     recorded = recorded_worker_pid(records)
@@ -1066,6 +1131,17 @@ def status_stack() -> None:
     except Exception:
         print(f"AI browser (127.0.0.1:{AI_BROWSER_PORT}): not listening")
     try:
+        ok, wt_info = probe_work_trace_bridge()
+        tcc = wt_info.get("tccStatus") if isinstance(wt_info, dict) else None
+        chrome_ok = tcc.get("chromeReadable") if isinstance(tcc, dict) else None
+        print(
+            f"Work trace bridge (127.0.0.1:{WORK_TRACE_BRIDGE_PORT}):",
+            f"ready (chromeReadable={chrome_ok})" if ok else "degraded",
+        )
+    except Exception:
+        state = "not listening" if WORK_TRACE_PLIST.is_file() else "not installed"
+        print(f"Work trace bridge (127.0.0.1:{WORK_TRACE_BRIDGE_PORT}): {state}")
+    try:
         rt = load_ai_runtime()
         print("AI runtime:", json.dumps(rt.status(rt.Lima()), ensure_ascii=False))
     except Exception as exc:
@@ -1113,9 +1189,18 @@ def restart_dws_bridge_only() -> None:
     ensure_dws_bridge(records, stack_context())
 
 
+def ensure_host_bridges_only() -> None:
+    """Ensure 5792 DWS bridge and 5793 AI browser bridge are healthy (5794 managed separately)."""
+    LOGS_DIR.mkdir(parents=True, exist_ok=True)
+    records = load_pids()
+    ctx = stack_context()
+    ensure_dws_bridge(records, ctx)
+    ensure_ai_browser(records, ctx)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=("start", "stop", "status", "ai-ensure", "ai-stop-worker", "dws-restart", "staff-ensure", "staff-stop", "staff-status", "manage"))
+    parser.add_argument("action", choices=("start", "stop", "status", "ai-ensure", "ai-stop-worker", "dws-restart", "bridges-ensure", "staff-ensure", "staff-stop", "staff-status", "manage"))
     parser.add_argument("--with-postgres", action="store_true")
     parser.add_argument("--service", default="", help="manage 时用哪个服务的数据库账号")
     args, extra = parser.parse_known_args()
@@ -1131,6 +1216,9 @@ def main() -> None:
         return
     if args.action == "dws-restart":
         restart_dws_bridge_only()
+        return
+    if args.action == "bridges-ensure":
+        ensure_host_bridges_only()
         return
     if args.action == "staff-ensure":
         ok, msg = staff_entry_control.ensure_running(LAYOUT)
