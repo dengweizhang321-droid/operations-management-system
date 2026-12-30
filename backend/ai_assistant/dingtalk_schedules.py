@@ -106,8 +106,27 @@ def next_slot(cadence, hour, minute, day, after):
     raise AiError("无法计算下次执行时间")
 
 
+def _clamp_utf8_bytes(value: str, max_bytes: int = 15800) -> str:
+    raw = str(value or "")
+    if max_bytes <= 0:
+        return ""
+    encoded = raw.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return raw
+    suffix = "…" if max_bytes >= 3 else ""
+    limit = max(0, max_bytes - len(suffix.encode("utf-8")))
+    cut = encoded[:limit]
+    while cut:
+        try:
+            return cut.decode("utf-8") + suffix
+        except UnicodeDecodeError:
+            cut = cut[:-1]
+    return suffix if len(suffix.encode("utf-8")) <= max_bytes else ""
+
+
 def record(row):
     return {"id": row.id, "name": row.name, "prompt": row.prompt,
+        "ownerEmail": row.owner_email,
         "contentType": row.content_type, "sourceRef": row.source_ref,
         "modelId": row.model_id, "executionMode": row.execution_mode,
         "deliveryChannel": row.delivery_channel, "thinkingLevel": row.thinking_level,
@@ -1274,7 +1293,7 @@ def step(config_reader, sender, media_sender=None, *, min_dispatch_interval_seco
                 elif row.execution_mode == DINGTALK_MENTION_ARCHIVE_MODE:
                     active_phase = "data"
                     stage(run, "data", "running")
-                    mention_bdate = run.scheduled_at.astimezone(SHANGHAI).date().isoformat()
+                    mention_bdate = (run.scheduled_at.astimezone(SHANGHAI).date() - timedelta(days=1)).isoformat()
                     mention_facts = dingtalk_mention_archive.collect_mention_candidates(
                         principal,
                         business_date=mention_bdate,
@@ -1421,7 +1440,12 @@ def step(config_reader, sender, media_sender=None, *, min_dispatch_interval_seco
             content = content.replace(_NO_CODE_NOTE, _GROUP_NO_CODE_NOTE)
         if not ai_chat_content:
             ai_chat_content = content
-        stored_content = ai_chat_content if row.delivery_channel == "ai_chat" else content
+        raw_stored_content = ai_chat_content if row.delivery_channel == "ai_chat" else content
+        stored_content = (
+            raw_stored_content
+            if len(raw_stored_content.encode("utf-8")) <= 16000
+            else _clamp_utf8_bytes(raw_stored_content, 15800)
+        )
         with mutation(principal):
             ready = m.AiDingTalkScheduleRun.objects.select_for_update().get(pk=run.id)
             if ready.status != "running":
@@ -1455,14 +1479,6 @@ def step(config_reader, sender, media_sender=None, *, min_dispatch_interval_seco
             conv_id = _deliver_to_ai_chat(row, run, principal, ai_chat_title, ai_chat_content, target_model_id)
             observation = {"stage": "ai_chat", "outcome": "accepted", "conversationId": conv_id}
         else:
-            conv_id = None
-            if row.delivery_channel == "both":
-                channel_guard()
-                if row.execution_mode == "guangdong_monitor" and facts:
-                    current = schedule_monitor.collect(principal, run.id, facts["businessDate"], channel_guard, verify=True)
-                    if current != facts:
-                        raise AiError("来源在分析后变化，本次未投递", "schedule_source_changed", 409)
-                conv_id = _deliver_to_ai_chat(row, run, principal, ai_chat_title, ai_chat_content, target_model_id)
             if attachment is None:
                 receipt = sender(session, content, before_send=delivery_guard)
             elif media_sender is None:
@@ -1472,8 +1488,15 @@ def step(config_reader, sender, media_sender=None, *, min_dispatch_interval_seco
             else:
                 receipt = media_sender(session, *attachment, before_send=delivery_guard)
             observation = _accepted_delivery(receipt)
-            if conv_id:
-                observation["conversationId"] = conv_id
+            if row.delivery_channel == "both":
+                try:
+                    conv_id = _deliver_to_ai_chat(row, run, principal, ai_chat_title, ai_chat_content, target_model_id)
+                    observation["aiChatDelivered"] = True
+                    observation["conversationId"] = conv_id
+                except Exception as ai_chat_err:
+                    logger.warning("schedule_both_ai_chat_failed run_id=%s error=%s", run.id, type(ai_chat_err).__name__)
+                    observation["aiChatDelivered"] = False
+                    observation["aiChatError"] = (str(ai_chat_err).strip() or type(ai_chat_err).__name__)[:200]
         with mutation():
             task = m.AiDingTalkSchedule.objects.select_for_update().get(pk=row.id)
             locked = m.AiDingTalkScheduleRun.objects.select_for_update().get(pk=run.id)
@@ -1504,7 +1527,7 @@ def step(config_reader, sender, media_sender=None, *, min_dispatch_interval_seco
             known = isinstance(error, AiError)
             code = error.code if known else "execution_result_unknown"
             if isinstance(error, DingTalkDeliveryError):
-                observation = error.delivery
+                observation = dict(error.delivery)
                 unknown = observation["outcome"] == "unknown"
             else:
                 if active_phase == "delivery":
@@ -1514,6 +1537,13 @@ def step(config_reader, sender, media_sender=None, *, min_dispatch_interval_seco
                 else:
                     unknown = not known or code in ("delivery_unknown", "ai_chat_result_unknown")
                 observation = {"stage": "send_request" if unknown else "preparation", "outcome": "unknown" if unknown else "not_sent"}
+            if locked.conversation_id:
+                if observation.get("outcome") == "not_sent":
+                    observation["outcome"] = "unknown"
+                    if active_phase == "delivery":
+                        unknown = True
+                observation["aiChatDelivered"] = True
+                observation["conversationId"] = locked.conversation_id
             if active_phase:
                 stage(locked, active_phase, "unknown" if unknown else "failed", code,
                       observation=observation if active_phase == "delivery" else None)

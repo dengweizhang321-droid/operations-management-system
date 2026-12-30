@@ -14,12 +14,16 @@
 """
 from django.db import migrations, models
 
-_PREVIOUS = (
-    "'open_analysis','guangdong_monitor',"
+_DETERMINISTIC = (
     "'ops_daily_gap_reconcile','ops_jackyun_link_check','market_benchmark_sentinel',"
     "'daily_sales_report','netshop_weekly_report','cs_weekly_insights',"
     "'finance_drive_poll','inventory_replenishment_summary','jzt_daily_patrol',"
-    "'shop_followup','daily_work_trace'"
+    "'shop_followup'"
+)
+_PREVIOUS = (
+    "'open_analysis','guangdong_monitor',"
+    + _DETERMINISTIC
+    + ",'daily_work_trace'"
 )
 _CURRENT = _PREVIOUS + ",'dingtalk_mention_archive'"
 
@@ -47,7 +51,8 @@ def build_delivery_channel_constraint_sql() -> str:
     return (
         "ALTER TABLE ai_dingtalk_schedules ADD CONSTRAINT ai_schedule_delivery_channel\n"
         "                CHECK (delivery_channel IN ('dingtalk', 'ai_chat', 'both') AND\n"
-        "                       (content_type = 'text' OR delivery_channel = 'dingtalk'))"
+        "                       (content_type = 'text' OR delivery_channel = 'dingtalk') AND\n"
+        f"                       (execution_mode NOT IN ({_DETERMINISTIC}) OR delivery_channel = 'dingtalk'))"
     )
 
 

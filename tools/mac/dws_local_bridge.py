@@ -1368,6 +1368,38 @@ def _msg_text_body(msg: dict[str, Any], max_len: int = 240) -> str:
     return ""
 
 
+def _msg_explicit_file_name(msg: dict[str, Any]) -> str:
+    """Extract only explicit file-attachment names; never fall back to plain text body."""
+    for key in ("fileName", "filename"):
+        val = msg.get(key)
+        if isinstance(val, str) and val.strip():
+            return _sanitize_file_name(val, "")
+    for nested_key in ("file", "attachment"):
+        nested = msg.get(nested_key)
+        if isinstance(nested, dict):
+            for key in ("fileName", "filename", "name", "title"):
+                val = nested.get(key)
+                if isinstance(val, str) and val.strip():
+                    return _sanitize_file_name(val, "")
+    content = msg.get("content")
+    if isinstance(content, str) and content.strip().startswith("{"):
+        try:
+            parsed = json.loads(content)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, dict):
+            for key in ("fileName", "filename"):
+                val = parsed.get(key)
+                if isinstance(val, str) and val.strip():
+                    return _sanitize_file_name(val, "")
+    elif isinstance(content, dict):
+        for key in ("fileName", "filename"):
+            val = content.get(key)
+            if isinstance(val, str) and val.strip():
+                return _sanitize_file_name(val, "")
+    return ""
+
+
 def _msg_file_name(msg: dict[str, Any]) -> str:
     for key in ("fileName", "filename", "name", "title"):
         val = msg.get(key)
@@ -1659,11 +1691,12 @@ def _handle_trace_dingtalk_daily(p: dict[str, Any]) -> tuple[int, dict[str, Any]
         if st != "ok":
             return st, {"selfResolved": True, "items": []}
         items = _extract_list_from_dws(data, ("messages", "items", "list", "records"))
+        self_ids = {x for x in (self_open_id, self_user_id) if x}
         cleaned: list[dict[str, Any]] = []
         for m in items:
             # Guard against DWS returning other senders when filtering by sender.
             msg_sid = _msg_sender_id(m)
-            if self_open_id and msg_sid and msg_sid != self_open_id:
+            if self_ids and msg_sid and msg_sid not in self_ids:
                 continue
             gname = _msg_group_name(m)
             sname = _msg_sender_name(m)
@@ -1773,8 +1806,11 @@ def _handle_trace_dingtalk_daily(p: dict[str, Any]) -> tuple[int, dict[str, Any]
         target_groups = [g for g in project_groups if g and not _is_excluded_group(g, exclude_set)]
         if not target_groups:
             return "ok", []
-        max_groups = 12 if budget_seconds > 22 else 4
+        max_groups = 12 if budget_seconds >= 16 else 4
+        truncated_groups = len(target_groups) > max_groups
         selected_groups = target_groups[:max_groups]
+        if truncated_groups:
+            _add_warning(f"projectGroupMessages: truncated_groups({len(selected_groups)}/{len(target_groups)})")
 
         def _fetch_one_group(gname: str) -> tuple[str, dict[str, Any]]:
             if _remaining_timeout(12) <= 0:
@@ -1818,7 +1854,7 @@ def _handle_trace_dingtalk_daily(p: dict[str, Any]) -> tuple[int, dict[str, Any]
 
         proj_results: list[dict[str, Any]] = []
         statuses: list[str] = []
-        gpool = ThreadPoolExecutor(max_workers=min(4, len(selected_groups)))
+        gpool = ThreadPoolExecutor(max_workers=min(6, len(selected_groups)))
         try:
             futs = [(g, gpool.submit(_fetch_one_group, g)) for g in selected_groups]
             rem = max(0.2, deadline - time.monotonic())
@@ -1841,7 +1877,12 @@ def _handle_trace_dingtalk_daily(p: dict[str, Any]) -> tuple[int, dict[str, Any]
         finally:
             gpool.shutdown(wait=False, cancel_futures=True)
 
-        overall = "ok" if all(s == "ok" for s in statuses) else ("degraded" if any(s == "ok" for s in statuses) else statuses[0])
+        if all(s == "ok" for s in statuses):
+            overall = "degraded" if truncated_groups else "ok"
+        elif any(s == "ok" for s in statuses):
+            overall = "degraded"
+        else:
+            overall = statuses[0]
         return overall, proj_results
 
     def task_stock_plan_messages() -> tuple[str, list[dict[str, Any]]]:
@@ -1878,7 +1919,7 @@ def _handle_trace_dingtalk_daily(p: dict[str, Any]) -> tuple[int, dict[str, Any]
         return "ok", msgs[:40]
 
     def task_direct_messages() -> tuple[str, list[dict[str, Any]]]:
-        wait_conv = min(10.0, max(0.1, deadline - time.monotonic() - 0.5))
+        wait_conv = min(13.0, max(0.1, deadline - time.monotonic() - 0.5))
         if not conv_ready.wait(timeout=wait_conv):
             _add_warning("directMessages: conversations_wait_timeout")
             return "timeout", []
@@ -1901,6 +1942,8 @@ def _handle_trace_dingtalk_daily(p: dict[str, Any]) -> tuple[int, dict[str, Any]
         seen_cids: set[str] = set()
         selected_targets: list[tuple[str, str, bool]] = []
         peer_count = 0
+        total_eligible_peers = 0
+        truncated_peers = False
         self_count = 0
         for t in raw_targets:
             cid = str(t.get("cid") or "").strip()
@@ -1917,10 +1960,14 @@ def _handle_trace_dingtalk_daily(p: dict[str, Any]) -> tuple[int, dict[str, Any]
                 self_count += 1
                 selected_targets.append((cid, title, True))
             else:
+                total_eligible_peers += 1
                 if peer_count >= max_peers:
+                    truncated_peers = True
                     continue
                 peer_count += 1
                 selected_targets.append((cid, title, False))
+        if truncated_peers:
+            _add_warning(f"directMessages: truncated_peers({peer_count}/{total_eligible_peers})")
 
         if not selected_targets:
             return "ok", []
@@ -1959,18 +2006,8 @@ def _handle_trace_dingtalk_daily(p: dict[str, Any]) -> tuple[int, dict[str, Any]
                     continue
                 msg_type = _clean_str(m.get("msgType") or m.get("messageType") or m.get("type") or "text", 32)
                 if is_self_tx:
-                    fname = _msg_file_name(m) if (
-                        msg_type.lower() == "file"
-                        or m.get("fileName")
-                        or m.get("filename")
-                        or isinstance(m.get("file"), dict)
-                    ) else ""
-                    if fname:
-                        body = _scrub_trace_text(fname, 80)
-                    else:
-                        raw_body = _msg_text_body(m, 120)
-                        first_line = raw_body.splitlines()[0] if raw_body else ""
-                        body = _scrub_trace_text(first_line, 60)
+                    fname = _msg_explicit_file_name(m)
+                    body = _scrub_trace_text(fname, 80) if fname else "[本人自传消息]"
                 else:
                     body = _scrub_trace_text(_msg_text_body(m, 240), 240)
                     if not body:
@@ -2041,7 +2078,12 @@ def _handle_trace_dingtalk_daily(p: dict[str, Any]) -> tuple[int, dict[str, Any]
         finally:
             dpool.shutdown(wait=False, cancel_futures=True)
 
-        overall = "ok" if all(s == "ok" for s in statuses) else ("degraded" if any(s == "ok" for s in statuses) else statuses[0])
+        if all(s == "ok" for s in statuses):
+            overall = "degraded" if truncated_peers else "ok"
+        elif any(s == "ok" for s in statuses):
+            overall = "degraded"
+        else:
+            overall = statuses[0]
         return overall, dm_results
 
     def task_drive_recent() -> tuple[str, dict[str, Any]]:
@@ -2200,7 +2242,12 @@ def _handle_trace_dingtalk_daily(p: dict[str, Any]) -> tuple[int, dict[str, Any]
     cid_map = conv_block.get("cidMap") if isinstance(conv_block.get("cidMap"), dict) else {}
     drive_block = results.get("driveRecent") if isinstance(results.get("driveRecent"), dict) else {}
 
-    def _enrich_and_filter_group(raw_items: list[dict[str, Any]], cap_n: int) -> list[dict[str, Any]]:
+    def _enrich_and_filter_group(
+        raw_items: list[dict[str, Any]],
+        cap_n: int,
+        *,
+        redact_self_transfer: bool = False,
+    ) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
         for item in raw_items:
             cid = item.pop("_cid", "")
@@ -2210,12 +2257,19 @@ def _handle_trace_dingtalk_daily(p: dict[str, Any]) -> tuple[int, dict[str, Any]
                 item["groupName"] = gname
             if _is_excluded_group(gname, exclude_set):
                 continue
+            if (
+                redact_self_transfer
+                and resolved_self_name
+                and gname == resolved_self_name
+                and str(item.get("messageType") or "").strip().lower() != "file"
+            ):
+                item["text"] = "[本人自传消息]"
             out.append(item)
             if len(out) >= cap_n:
                 break
         return out
 
-    sent_items = _enrich_and_filter_group(list(sent_block.get("items") or []), 80)
+    sent_items = _enrich_and_filter_group(list(sent_block.get("items") or []), 80, redact_self_transfer=True)
     chat_file_items = _enrich_and_filter_group(list(results.get("chatFiles") or []), 60)
 
     proj_groups_clean: list[dict[str, Any]] = []
@@ -2294,7 +2348,20 @@ def _extract_mentions_containers(payload: Any) -> tuple[list[dict[str, Any]], li
                     containers.append(v2)
 
     for c in containers:
-        if c.get("hasMore") is True or c.get("complete") is False:
+        if (
+            c.get("success") is False
+            or c.get("hasMore") is True
+            or c.get("complete") is False
+            or c.get("truncated") is True
+            or c.get("sourceExhausted") is False
+        ):
+            incomplete = True
+        paging = c.get("paging")
+        if isinstance(paging, dict) and (
+            paging.get("truncated") is True
+            or paging.get("hasMore") is True
+            or paging.get("sourceExhausted") is False
+        ):
             incomplete = True
 
     for c in containers:
@@ -2428,7 +2495,7 @@ def _handle_trace_dingtalk_mentions(p: dict[str, Any]) -> tuple[int, dict[str, A
     error_msg = ""
     if pagination_incomplete:
         warnings.append("mentions_pagination_incomplete")
-        error_msg = "list-mentions 分页未拉取完整（hasMore=true 或 complete=false）"
+        error_msg = "list-mentions 返回不完整（success=false、分页截断或 hasMore=true / sourceExhausted=false）"
 
     scanned_count = 0
     skipped_single_chat = 0

@@ -1,6 +1,7 @@
 """Comprehensive RA-2 tests: migration 0110, AI Chat delivery channel, upgraded work-trace, and @me mention archive."""
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone as dt_timezone
 import importlib
 import json
 import os
@@ -8,6 +9,7 @@ from pathlib import Path
 import tempfile
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qs
+from zoneinfo import ZoneInfo
 
 from django.test import TestCase, override_settings
 from sales.auth import Principal
@@ -21,6 +23,7 @@ from . import (
     dingtalk_settings,
     dingtalk_transport as platform,
     dws_bridge,
+    health,
     models as m,
     system_actions,
     tests as support,
@@ -162,6 +165,12 @@ class MentionArchiveAndAiChatDeliveryTests(TestCase):
         self.assertIn("execution_mode <> 'daily_work_trace'", rev_exec)
         self.assertIn("delivery_channel IN ('dingtalk', 'ai_chat', 'both')", deliv_sql)
         self.assertIn("content_type = 'text' OR delivery_channel = 'dingtalk'", deliv_sql)
+        self.assertIn("execution_mode NOT IN (", deliv_sql)
+        self.assertIn("'daily_sales_report'", deliv_sql)
+        self.assertIn("OR delivery_channel = 'dingtalk'", deliv_sql)
+        # Low-2: health.py checks ai_schedule_delivery_channel constraint
+        health_src = Path(health.__file__).read_text(encoding="utf-8")
+        self.assertIn('"ai_schedule_delivery_channel"', health_src)
 
     # ------------------------------------------------------------------
     # 2. Upgraded daily_work_trace: passthrough, prompt rules, full AI chat, trimming
@@ -985,3 +994,357 @@ class MentionArchiveAndAiChatDeliveryTests(TestCase):
                 },
                 ADMIN,
             )
+
+    # ------------------------------------------------------------------
+    # 6. Red-team fixes: H1 (16KB clamp vs full AI Chat), H2 (D-1 at 08:27),
+    #    H3 (both fence order & single verify), M2/M3/M7/L4
+    # ------------------------------------------------------------------
+    def test_h1_content_text_clamped_under_16000_utf8_bytes_while_ai_chat_keeps_full_body(self):
+        item = schedules.save(
+            {
+                "name": "超长中文AI对话结果测试",
+                "prompt": "输出超长中文分析",
+                "executionMode": "open_analysis",
+                "deliveryChannel": "ai_chat",
+                "cadence": "daily",
+                "hour": 9,
+                "minute": 0,
+                "day": 1,
+                "targetType": "person",
+                "targetId": "staff-admin",
+                "senderId": "staff-admin",
+                "enabled": True,
+            },
+            ADMIN,
+        )["item"]
+        self.assertEqual(item["ownerEmail"], ADMIN.email.lower())
+        queued = schedules.run_now({"id": item["id"], "expectedVersion": item["version"]}, ADMIN)
+
+        # > 24,000 UTF-8 bytes of Chinese characters (8000+ Chinese chars * 3 bytes)
+        huge_chinese = "经营复盘详细数据明细分析报告：" + ("京东自营净水器大毛利率同比提升显著，" * 450)
+        self.assertGreater(len(huge_chinese.encode("utf-8")), 20000)
+
+        sender = Mock()
+        with (
+            patch("ai_assistant.transport.edge", side_effect=_background),
+            patch.object(schedules.chat, "answer", return_value={"reply": huge_chinese}),
+        ):
+            self.assertTrue(schedules.step(lambda: dingtalk_settings.effective(self.config), sender))
+
+        sender.assert_not_called()
+        run = m.AiDingTalkScheduleRun.objects.get(pk=queued["id"])
+        self.assertEqual(run.status, "sent")
+        self.assertLessEqual(len(run.content_text.encode("utf-8")), 16000)
+        self.assertLessEqual(len(run.content_text.encode("utf-8")), 15800)
+        self.assertTrue(run.content_text.endswith("…"))
+        # Must not corrupt UTF-8 multi-byte characters
+        self.assertEqual(run.content_text.encode("utf-8").decode("utf-8"), run.content_text)
+
+        assistant_msg = m.AiConversationMessages.objects.get(conversation_id=run.conversation_id, ordinal=2)
+        self.assertGreater(len(assistant_msg.content.encode("utf-8")), 20000)
+        self.assertEqual(assistant_msg.content, huge_chinese)
+
+    def test_h2_mention_archive_scheduled_0827_scans_yesterday_d_minus_1(self):
+        item = self._create_mention_schedule("ai_chat")
+        sh = ZoneInfo("Asia/Shanghai")
+        slot_0827 = datetime(2026, 12, 30, 8, 27, 0, tzinfo=sh).astimezone(dt_timezone.utc)
+        row = m.AiDingTalkSchedule.objects.get(pk=item["id"])
+        run = m.AiDingTalkScheduleRun.objects.create(
+            id="ding-run-h2-0827",
+            schedule=row,
+            schedule_version=row.version,
+            scheduled_at=slot_0827,
+            status="queued",
+        )
+
+        captured_params = {}
+
+        def fake_dws_call(cmd, params, principal, **kwargs):
+            captured_params["cmd"] = cmd
+            captured_params["params"] = dict(params)
+            return {
+                "ok": True,
+                "result": {
+                    "startDate": params["startDate"],
+                    "endDate": params["endDate"],
+                    "complete": True,
+                    "scannedCount": 0,
+                    "skippedSingleChat": 0,
+                    "skippedOutOfWindow": 0,
+                    "mentions": [],
+                },
+            }
+
+        with (
+            patch("ai_assistant.transport.edge", side_effect=_background),
+            patch.object(schedules.timezone, "now", return_value=slot_0827 + timedelta(seconds=5)),
+            patch.object(dws_bridge, "call_readonly", side_effect=fake_dws_call),
+            patch.object(
+                system_actions,
+                "_signed_request_json",
+                return_value={"items": [], "pagination": {"truncated": False}},
+            ),
+        ):
+            self.assertTrue(schedules.step(lambda: dingtalk_settings.effective(self.config), Mock()))
+
+        self.assertEqual(captured_params["cmd"], "trace.dingtalk_mentions")
+        self.assertEqual(captured_params["params"]["startDate"], "2026-12-29")
+        self.assertEqual(captured_params["params"]["endDate"], "2026-12-29")
+        run.refresh_from_db()
+        self.assertEqual(run.status, "sent")
+        conv = m.AiConversations.objects.get(pk=run.conversation_id)
+        self.assertIn("2026-12-29", conv.title)
+
+    def test_h3_both_delivery_fence_order_single_verify_no_leak_and_ai_chat_error_resilience(self):
+        # 1) When DingTalk sender fails before wire send (e.g. version conflict / prep error), ZERO AI Chat conversation is leaked
+        item = schedules.save(
+            {
+                "name": "双通道围栏测试",
+                "prompt": "分析昨日指标",
+                "executionMode": "open_analysis",
+                "deliveryChannel": "both",
+                "cadence": "daily",
+                "hour": 9,
+                "minute": 0,
+                "day": 1,
+                "targetType": "person",
+                "targetId": "staff-admin",
+                "senderId": "staff-admin",
+                "enabled": True,
+            },
+            ADMIN,
+        )["item"]
+        queued_fail = schedules.run_now({"id": item["id"], "expectedVersion": item["version"]}, ADMIN)
+        conv_count_before = m.AiConversations.objects.count()
+
+        def failing_sender(session, content, *, before_send):
+            # Simulate task disabled right before delivery_guard
+            m.AiDingTalkSchedule.objects.filter(pk=item["id"]).update(enabled=False)
+            before_send()
+            raise AssertionError("must not reach wire send")
+
+        with (
+            patch("ai_assistant.transport.edge", side_effect=_background),
+            patch.object(schedules.chat, "answer", return_value={"reply": "分析正文"}),
+        ):
+            self.assertTrue(schedules.step(lambda: dingtalk_settings.effective(self.config), failing_sender))
+
+        run_fail = m.AiDingTalkScheduleRun.objects.get(pk=queued_fail["id"])
+        self.assertEqual(run_fail.status, "denied")
+        self.assertEqual(run_fail.conversation_id, "")
+        self.assertEqual(m.AiConversations.objects.count(), conv_count_before)
+
+        # 2) guangdong_monitor + both: verify=True is called ONLY ONCE and sender runs BEFORE _deliver_to_ai_chat
+        m.AiDingTalkSchedule.objects.filter(pk=item["id"]).update(enabled=True)
+        gm_item = schedules.save(
+            {
+                "name": "广东仓双通道单次复核",
+                "prompt": "播报预警",
+                "executionMode": "guangdong_monitor",
+                "deliveryChannel": "both",
+                "cadence": "daily",
+                "hour": 9,
+                "minute": 10,
+                "day": 1,
+                "targetType": "person",
+                "targetId": "staff-admin",
+                "senderId": "staff-admin",
+                "enabled": True,
+            },
+            ADMIN,
+        )["item"]
+        queued_gm = schedules.run_now({"id": gm_item["id"], "expectedVersion": gm_item["version"]}, ADMIN)
+        order_log: list[str] = []
+        verify_calls = {"count": 0}
+        fake_facts = {"businessDate": "2026-12-30", "alerts": [{"sku": "SKU-1"}]}
+
+        def fake_collect(principal, run_id, bdate, guard, verify=False):
+            if verify:
+                verify_calls["count"] += 1
+            return fake_facts
+
+        def ordered_sender(session, content, *, before_send):
+            before_send()
+            order_log.append("dingtalk_sent")
+            return platform.validate_receipt({"processQueryKey": "gm-both-receipt"})
+
+        orig_deliver = schedules._deliver_to_ai_chat
+
+        def tracked_deliver(*args, **kwargs):
+            order_log.append("ai_chat_delivered")
+            return orig_deliver(*args, **kwargs)
+
+        with (
+            patch("ai_assistant.transport.edge", side_effect=_background),
+            patch.object(schedules.schedule_monitor, "collect", side_effect=fake_collect),
+            patch.object(schedules.schedule_monitor, "collect_late", return_value=[]),
+            patch.object(schedules.schedule_monitor, "alerts", return_value=[{"sku": "SKU-1"}]),
+            patch.object(schedules.schedule_monitor, "late_room", return_value=2000),
+            patch.object(schedules.schedule_monitor, "render", return_value="广东仓预警正文"),
+            patch.object(schedules.schedule_monitor, "with_extras", side_effect=lambda c, f, l: c),
+            patch.object(schedules.chat, "answer", return_value={"reply": "广东仓预警正文"}),
+            patch.object(schedules, "_deliver_to_ai_chat", side_effect=tracked_deliver),
+        ):
+            self.assertTrue(schedules.step(lambda: dingtalk_settings.effective(self.config), ordered_sender))
+
+        self.assertEqual(verify_calls["count"], 1)
+        self.assertEqual(order_log, ["dingtalk_sent", "ai_chat_delivered"])
+        run_gm = m.AiDingTalkScheduleRun.objects.get(pk=queued_gm["id"])
+        self.assertEqual(run_gm.status, "sent")
+        obs_gm = json.loads(run_gm.stage_details_json)["delivery"]["observation"]
+        self.assertTrue(obs_gm["aiChatDelivered"])
+        self.assertEqual(obs_gm["conversationId"], run_gm.conversation_id)
+
+        # 3) both mode: if _deliver_to_ai_chat raises AFTER DingTalk receipt accepted, receipt is preserved!
+        queued_err = schedules.run_now({"id": item["id"], "expectedVersion": item["version"]}, ADMIN)
+
+        def ok_sender(session, content, *, before_send):
+            before_send()
+            return platform.validate_receipt({"processQueryKey": "both-aichat-err-receipt"})
+
+        with (
+            patch("ai_assistant.transport.edge", side_effect=_background),
+            patch.object(schedules.chat, "answer", return_value={"reply": "正常正文"}),
+            patch.object(schedules, "_deliver_to_ai_chat", side_effect=RuntimeError("db blip")),
+        ):
+            self.assertTrue(schedules.step(lambda: dingtalk_settings.effective(self.config), ok_sender))
+
+        run_err = m.AiDingTalkScheduleRun.objects.get(pk=queued_err["id"])
+        self.assertEqual(run_err.status, "sent")
+        self.assertEqual(run_err.delivery_status, "succeeded")
+        obs_err = json.loads(run_err.stage_details_json)["delivery"]["observation"]
+        self.assertEqual(obs_err["outcome"], "accepted")
+        self.assertFalse(obs_err["aiChatDelivered"])
+        self.assertIn("db blip", obs_err["aiChatError"])
+
+        # 4) except branch: if locked.conversation_id is already non-empty, outcome is NEVER "not_sent"
+        queued_exc = schedules.run_now({"id": item["id"], "expectedVersion": item["version"]}, ADMIN)
+
+        def sender_after_existing_conv(session, content, *, before_send):
+            # Simulate conversation_id already persisted on run before a pre-send exception
+            m.AiDingTalkScheduleRun.objects.filter(pk=queued_exc["id"]).update(conversation_id="ai-conv-preexisting")
+            raise AiError("simulated_prep_error", "simulated_prep_error", 500)
+
+        with (
+            patch("ai_assistant.transport.edge", side_effect=_background),
+            patch.object(schedules.chat, "answer", return_value={"reply": "异常兜底正文"}),
+        ):
+            self.assertTrue(schedules.step(lambda: dingtalk_settings.effective(self.config), sender_after_existing_conv))
+
+        run_exc = m.AiDingTalkScheduleRun.objects.get(pk=queued_exc["id"])
+        obs_exc = json.loads(run_exc.stage_details_json)["delivery"]["observation"]
+        self.assertNotEqual(obs_exc["outcome"], "not_sent")
+        self.assertTrue(obs_exc["aiChatDelivered"])
+        self.assertEqual(obs_exc["conversationId"], "ai-conv-preexisting")
+
+    def test_m2_m3_m7_l4_mention_archive_quota_completed_title_owner_fallback_and_length_bounds(self):
+        # M2: Yesterday's morning run (createdAt on 2026-12-29) archiving 2026-12-28 messages
+        # must NOT count against today's (2026-12-30) quota when archiving business_date=2026-12-29!
+        sh = ZoneInfo("Asia/Shanghai")
+        yesterday_tasks = [
+            {
+                "id": f"wf-yest-{i}",
+                "title": f"前天归档任务-{i}",
+                "workContent": f"内容（来源群：群A｜2026-12-28T16:00:00+08:00｜[钉钉来源ID:yest-{i}]）",
+                "status": "待开始",
+                "createdAt": "2026-12-29T00:30:00Z",  # 2026-12-29 08:30 Shanghai
+            }
+            for i in range(25)
+        ]
+        # M3: Completed task with identical title MUST NOT block a new recurring task with different openMessageId,
+        # while its archived openMessageId STILL prevents duplicate re-archive!
+        yesterday_tasks.append({
+            "id": "wf-done-weekly",
+            "title": "每周核对库存水位",
+            "workContent": "核对库存（来源群：运营部｜2026-12-22T10:00:00+08:00｜[钉钉来源ID:msg-old-done]）",
+            "status": "已完成",
+            "createdAt": "2026-12-22T02:00:00Z",
+        })
+        fake_now = datetime(2026, 12, 30, 8, 27, 0, tzinfo=sh)
+        with patch.object(mention_archive, "datetime") as mock_dt:
+            mock_dt.now.return_value = fake_now
+            mock_dt.fromisoformat.side_effect = datetime.fromisoformat
+            msg_ids, titles_norm, today_cnt, titles_sample = mention_archive._index_existing_tasks(
+                yesterday_tasks,
+                "2026-12-29",
+            )
+        self.assertEqual(today_cnt, 0)
+        self.assertIn("msg-old-done", msg_ids)
+        self.assertNotIn("每周核对库存水位", titles_norm)
+        self.assertNotIn("每周核对库存水位", titles_sample)
+
+        # M7: Generic admin display names & emails fall back to 邓伟章; real display name is preserved
+        for generic_name in ("本地管理员", "系统管理员", "admin", "ADMIN", "boss@teruisi.cn", ""):
+            p_generic = Principal("admin@example.invalid", generic_name, "admin", None)
+            with (
+                patch.object(
+                    dws_bridge,
+                    "call_readonly",
+                    return_value={"ok": True, "result": {"complete": True, "mentions": []}},
+                ),
+                patch.object(
+                    system_actions,
+                    "_signed_request_json",
+                    return_value={"items": [], "pagination": {"truncated": False}},
+                ),
+            ):
+                res_g = mention_archive.collect_mention_candidates(p_generic, business_date="2026-12-29")
+            self.assertEqual(res_g["ownerDisplayName"], "邓伟章")
+
+        p_real = Principal("admin@example.invalid", "王运营", "admin", None)
+        with (
+            patch.object(
+                dws_bridge,
+                "call_readonly",
+                return_value={"ok": True, "result": {"complete": True, "mentions": []}},
+            ),
+            patch.object(
+                system_actions,
+                "_signed_request_json",
+                return_value={"items": [], "pagination": {"truncated": False}},
+            ),
+        ):
+            res_r = mention_archive.collect_mention_candidates(p_real, business_date="2026-12-29")
+        self.assertEqual(res_r["ownerDisplayName"], "王运营")
+
+        # L4-a: _build_workflow_task_payload with 25 huge openMessageIds never exceeds 2000 chars
+        long_ids = [f"msg_{i:02d}_" + ("X" * 140) for i in range(25)]
+        pending_map = {
+            mid: {
+                "openMessageId": mid,
+                "groupName": "志高项目组超长群名称测试",
+                "senderName": "张三",
+                "sentAt": "2026-12-29T10:00:00+08:00",
+                "text": "请推进事项",
+            }
+            for mid in long_ids
+        }
+        payload = mention_archive._build_workflow_task_payload(
+            {"title": "合并大量长ID事项", "workContent": "正文详细说明" * 200},
+            long_ids,
+            pending_map,
+            "邓伟章",
+        )
+        self.assertLessEqual(len(payload["workContent"]), 2000)
+        self.assertIn("[钉钉来源ID:", payload["workContent"])
+        self.assertTrue(payload["workContent"].endswith("]）"))
+
+        # L4-b: build_llm_facts converges strictly <= 140,000 UTF-8 bytes even with huge Chinese input
+        huge_pending = [
+            {
+                "openMessageId": f"msg-big-{i}",
+                "groupName": "超长中文业务群聊名称" * 15,
+                "senderName": "同事姓名" * 15,
+                "sentAt": "2026-12-29T10:00:00+08:00",
+                "text": "这是一段很长的中文群聊消息用于验证字节收敛上限控制逻辑。" * 25,
+            }
+            for i in range(400)
+        ]
+        llm_facts = mention_archive.build_llm_facts({
+            "businessDate": "2026-12-29",
+            "ownerDisplayName": "邓伟章",
+            "pendingMentions": huge_pending,
+            "existingTitlesSample": ["已有标题" * 20 for _ in range(60)],
+        })
+        self.assertLessEqual(len(canonical(llm_facts).encode("utf-8")), 140_000)
+        self.assertGreater(len(llm_facts["pendingMentions"]), 0)

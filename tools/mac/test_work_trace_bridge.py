@@ -478,6 +478,7 @@ class DwsBridgeFixesTests(unittest.TestCase):
                         {"conversationId": "cid-g1", "groupName": "运营部", "senderId": self_oid, "senderName": "邓伟章", "text": "本人真实发言", "createTime": target_ts_ms},
                         {"conversationId": "cid-g1", "groupName": "运营部", "senderId": other_oid, "senderName": "他人甲", "text": "混入的他人发言必须剔除", "createTime": target_ts_ms},
                         {"conversationId": "cid-g1", "groupName": "运营部", "senderName": "邓伟章", "text": "无senderId兼容放行", "createTime": target_ts_ms},
+                        {"conversationId": "cid-dm-self", "senderId": self_oid, "senderName": "邓伟章", "msgType": "text", "text": "自传私密备忘绝对不能从sentMessages泄露", "createTime": target_ts_ms + 2000},
                     ]
                 }, ""
             if cmd2 == ("chat", "+search-msg") and "--message-type" in cli_args:
@@ -571,9 +572,10 @@ class DwsBridgeFixesTests(unittest.TestCase):
         res = body["result"]
         serialized = json.dumps(body, ensure_ascii=False)
 
-        # Prefer openDingTalkId in --senders and filter out other senderId
+        # Prefer openDingTalkId in --senders and filter out other senderId; M5 redacts self-transfer text in sentMessages
         self.assertEqual(sent_senders_arg, [self_oid])
-        self.assertEqual([m["text"] for m in res["sentMessages"]], ["本人真实发言", "无senderId兼容放行"])
+        self.assertEqual([m["text"] for m in res["sentMessages"]], ["本人真实发言", "无senderId兼容放行", "[本人自传消息]"])
+        self.assertNotIn("自传私密备忘绝对不能从sentMessages泄露", serialized)
 
         # All 11 default project groups queried in scheduled mode; mentionsMe marked accurately
         self.assertEqual(len(res["projectGroupMessages"]), 11)
@@ -617,7 +619,8 @@ class DwsBridgeFixesTests(unittest.TestCase):
         dm_self = dm_by_peer["邓伟章"]
         self.assertTrue(dm_self["isSelfTransfer"])
         self.assertEqual(dm_self["messages"][0]["text"], "临时报表.xlsx")
-        self.assertLessEqual(len(dm_self["messages"][1]["text"]), 60)
+        self.assertEqual(dm_self["messages"][1]["text"], "[本人自传消息]")
+        self.assertNotIn("超长自传备忘正文", serialized)
 
         # Drive 1-QPS spacing applied (0.6s sleep between op=1 and op=0)
         self.assertIn(0.6, sleep_calls)
@@ -626,7 +629,7 @@ class DwsBridgeFixesTests(unittest.TestCase):
         for secret_val in (self_oid, self_uid, other_oid, "cid-dm-peer1", "cid-dm-self", "cid-g1", "13800138888", "dwz@example.invalid"):
             self.assertNotIn(secret_val, serialized)
 
-        # 2) Interactive mode (budgetSeconds=18 <= 22): pulls only first 4 core groups
+        # 2) Interactive mode (budgetSeconds=18 >= 16): scans all 11 default project groups with status ok
         with patch.object(dws_bridge, "_run_dws", side_effect=fake_run), \
                 patch.object(dws_bridge.time, "sleep"):
             st_inter, body_inter = dws_bridge.execute_command(
@@ -634,10 +637,72 @@ class DwsBridgeFixesTests(unittest.TestCase):
                 {"startDate": "2026-12-29", "endDate": "2026-12-29", "budgetSeconds": 18},
             )
         self.assertEqual(st_inter, 200)
+        self.assertEqual(body_inter["result"]["sectionStatus"]["projectGroupMessages"], "ok")
         self.assertEqual(
             [g["groupName"] for g in body_inter["result"]["projectGroupMessages"]],
+            list(dws_bridge._DEFAULT_TRACE_PROJECT_GROUPS),
+        )
+
+        # 3) Tight budget (budgetSeconds=12 < 16): truncates to 4 groups AND marks degraded + warning (never silent ok)
+        with patch.object(dws_bridge, "_run_dws", side_effect=fake_run), \
+                patch.object(dws_bridge.time, "sleep"):
+            st_tight, body_tight = dws_bridge.execute_command(
+                "trace.dingtalk_daily",
+                {"startDate": "2026-12-29", "endDate": "2026-12-29", "budgetSeconds": 12},
+            )
+        self.assertEqual(st_tight, 200)
+        self.assertEqual(
+            [g["groupName"] for g in body_tight["result"]["projectGroupMessages"]],
             list(dws_bridge._DEFAULT_TRACE_PROJECT_GROUPS[:4]),
         )
+        self.assertEqual(body_tight["result"]["sectionStatus"]["projectGroupMessages"], "degraded")
+        self.assertTrue(any("truncated_groups(4/11)" in w for w in body_tight["result"]["warnings"]))
+
+        # 4) L1: when get-self only provides userId (no openId), other senderId is still filtered out
+        def fake_run_uid_only(cli_args, **_kwargs):
+            if cli_args[:3] == ["contact", "user", "get-self"]:
+                return 0, {"result": [{"orgEmployeeModel": {"userId": self_uid, "orgUserName": "邓伟章"}}]}, ""
+            if cli_args[:2] == ["chat", "+search-msg"] and "--senders" in cli_args:
+                return 0, {
+                    "messages": [
+                        {"groupName": "运营部", "senderId": self_uid, "senderName": "邓伟章", "text": "自己发", "createTime": target_ts_ms},
+                        {"groupName": "运营部", "senderId": "someone-else", "senderName": "别人", "text": "别人发应剔除", "createTime": target_ts_ms},
+                    ]
+                }, ""
+            return fake_run(cli_args)
+
+        with patch.object(dws_bridge, "_run_dws", side_effect=fake_run_uid_only), \
+                patch.object(dws_bridge.time, "sleep"):
+            st_uid, body_uid = dws_bridge.execute_command(
+                "trace.dingtalk_daily",
+                {"startDate": "2026-12-29", "endDate": "2026-12-29", "budgetSeconds": 18, "projectGroups": ["运营部"]},
+            )
+        self.assertEqual(st_uid, 200)
+        self.assertEqual([m["text"] for m in body_uid["result"]["sentMessages"]], ["自己发"])
+
+        # 5) Carbon Medium-3: directMessages truncated by max_peers (> 8 when budget <= 22) marks degraded + warning
+        def fake_run_many_peers(cli_args, **_kwargs):
+            if cli_args[:2] == ["chat", "+recent-conversations"]:
+                return 0, {
+                    "conversations": [
+                        {"conversationId": f"cid-p-{i}", "title": f"同事{i}", "type": "direct", "latestMessageTime": target_ts_ms}
+                        for i in range(10)
+                    ]
+                }, ""
+            if cli_args[:2] == ["chat", "+chat-messages"]:
+                return 0, {"messages": []}, ""
+            return fake_run(cli_args)
+
+        with patch.object(dws_bridge, "_run_dws", side_effect=fake_run_many_peers), \
+                patch.object(dws_bridge.time, "sleep"):
+            st_mp, body_mp = dws_bridge.execute_command(
+                "trace.dingtalk_daily",
+                {"startDate": "2026-12-29", "endDate": "2026-12-29", "budgetSeconds": 18, "projectGroups": ["运营部"]},
+            )
+        self.assertEqual(st_mp, 200)
+        self.assertEqual(len(body_mp["result"]["directMessages"]), 8)
+        self.assertEqual(body_mp["result"]["sectionStatus"]["directMessages"], "degraded")
+        self.assertTrue(any("truncated_peers(8/10)" in w for w in body_mp["result"]["warnings"]))
 
     def test_trace_dingtalk_mentions_filtering_fail_closed_and_redaction(self):
         self.assertIn("trace.dingtalk_mentions", dws_bridge.ALLOWLISTED_COMMANDS)
@@ -764,7 +829,23 @@ class DwsBridgeFixesTests(unittest.TestCase):
         self.assertEqual(res_fail["mentions"], [])
         self.assertIn("missing_open_message_id", res_fail["warnings"])
 
-        # 3) Date span > 7 days rejected with 422
+        # 3) L2: payload success=False and top-level paging truncation / hasMore / sourceExhausted=False fail closed
+        for bad_payload in (
+            {"success": False, "result": {"conversationMessagesList": []}},
+            {"success": True, "paging": {"truncated": True}, "result": {"conversationMessagesList": []}},
+            {"success": True, "paging": {"hasMore": True}, "result": {"conversationMessagesList": []}},
+            {"success": True, "paging": {"sourceExhausted": False}, "result": {"conversationMessagesList": []}},
+        ):
+            with patch.object(dws_bridge, "_run_dws", return_value=(0, bad_payload, "")):
+                st_inc, body_inc = dws_bridge.execute_command(
+                    "trace.dingtalk_mentions",
+                    {"startDate": "2026-12-29", "endDate": "2026-12-29"},
+                )
+            self.assertEqual(st_inc, 200)
+            self.assertFalse(body_inc["result"]["complete"], f"failed for payload={bad_payload}")
+            self.assertIn("mentions_pagination_incomplete", body_inc["result"]["warnings"])
+
+        # 4) Date span > 7 days rejected with 422
         st_bad, _ = dws_bridge.execute_command(
             "trace.dingtalk_mentions",
             {"startDate": "2026-12-01", "endDate": "2026-12-10"},
@@ -1216,10 +1297,12 @@ class WorkTraceLocalBridgeTests(unittest.TestCase):
     def test_ra1_local_exclusions_chrome_private_domains_and_git_published_receipt(self):
         target_ts = datetime(2026, 12, 29, 14, 0, 0, tzinfo=SHANGHAI_TZ).timestamp()
 
-        # Allowed work files (including words containing 'cv' substring like opencv/activity)
+        # Allowed work files (including words containing 'cv' substring like opencv/activity and L6 resume_sync.md)
         keep_files = [
             self.home / "Documents/opencv_notes.md",
             self.home / "Documents/activity_plan.xlsx",
+            self.home / "Documents/resume_sync.md",
+            self.home / "Documents/resumed_task.md",
         ]
         for kf in keep_files:
             kf.write_text("工作文档", encoding="utf-8")
@@ -1238,7 +1321,7 @@ class WorkTraceLocalBridgeTests(unittest.TestCase):
             self.home / "Downloads/old.rar",
             self.home / "Documents/张三个人简历2026.pdf",
             self.home / "Desktop/求职意向表.docx",
-            self.home / "Documents/My_Resume_Final.pdf",
+            self.home / "Documents/My-Resume-Final.pdf",
             self.home / "Documents/Curriculum Vitae.docx",
             self.home / "Documents/zhang_cv.pdf",
             self.home / "Documents/2026-CV.docx",
@@ -1289,11 +1372,22 @@ class WorkTraceLocalBridgeTests(unittest.TestCase):
             "INSERT INTO downloads VALUES (1, ?, '', ?, ?, 4096, 4096, 1)",
             (str(self.home / "Downloads/素材包.zip"), webkit_t, webkit_t + 5000),
         )
+        # M4: Chrome downloads matching personal resume name or excluded directory segment MUST be dropped completely
+        conn.execute(
+            "INSERT INTO downloads VALUES (2, ?, '', ?, ?, 2048, 2048, 1)",
+            (str(self.home / "Downloads/张三个人简历2026.pdf"), webkit_t + 1000, webkit_t + 6000),
+        )
+        conn.execute(
+            "INSERT INTO downloads VALUES (3, ?, '', ?, ?, 2048, 2048, 1)",
+            (str(self.home / "Documents/工作流账户密码/全部账号密码表.xlsx"), webkit_t + 2000, webkit_t + 7000),
+        )
         conn.execute("INSERT INTO downloads_url_chains VALUES (1, 0, 'https://jdsz.jd.com/download/pack.zip')")
+        conn.execute("INSERT INTO downloads_url_chains VALUES (2, 0, 'https://docs.example.com/resume.pdf')")
+        conn.execute("INSERT INTO downloads_url_chains VALUES (3, 0, 'https://docs.example.com/secret.xlsx')")
         conn.commit()
         conn.close()
 
-        # Create temp git repo + runtime MAC-PUBLISHED.json
+        # Create temp git repo with one commit on main and one commit on a feature branch (Low-1 onMain)
         repo = self.root / "ra1_repo"
         repo.mkdir()
         subprocess.run(["git", "-C", str(repo), "init", "-q", "-b", "main"], check=True)
@@ -1303,6 +1397,11 @@ class WorkTraceLocalBridgeTests(unittest.TestCase):
         subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
         env_git = {**os.environ, "GIT_AUTHOR_DATE": "2026-12-29T16:00:00+08:00", "GIT_COMMITTER_DATE": "2026-12-29T16:00:00+08:00"}
         subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "feat: ra1 git commit"], env=env_git, check=True)
+        subprocess.run(["git", "-C", str(repo), "checkout", "-q", "-b", "codex/unmerged-branch"], check=True)
+        (repo / "branch.txt").write_text("branch only\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+        env_git2 = {**os.environ, "GIT_AUTHOR_DATE": "2026-12-29T17:00:00+08:00", "GIT_COMMITTER_DATE": "2026-12-29T17:00:00+08:00"}
+        subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "wip: branch only commit"], env=env_git2, check=True)
 
         runtime_dir = self.root / "mac-runtime"
         runtime_dir.mkdir()
@@ -1338,15 +1437,19 @@ class WorkTraceLocalBridgeTests(unittest.TestCase):
             st, res = wt_bridge.handle_collect({"startDate": "2026-12-29", "endDate": "2026-12-29"})
             self.assertEqual(st, 200)
             mod_names = {item["name"] for item in res["files"]["modifiedOrCreated"]}
-            self.assertEqual(mod_names, {"opencv_notes.md", "activity_plan.xlsx"})
+            self.assertEqual(mod_names, {"opencv_notes.md", "activity_plan.xlsx", "resume_sync.md", "resumed_task.md"})
 
-            # Chrome private domains excluded, work domains kept, .zip download path still displayed
+            # Chrome private domains excluded, work domains kept, .zip download path still displayed, M4 sensitive downloads dropped
             visit_domains = {v["domain"] for v in res["chrome"]["visits"]}
             self.assertEqual(visit_domains, {"10.0.8.49", "teruisi.cc.cd", "detail.tmall.com", "mms.pinduoduo.com", "alidocs.dingtalk.com"})
             self.assertEqual(res["chrome"]["localOpsSystemVisits"], 1)
             self.assertEqual(len(res["chrome"]["downloads"]), 1)
             self.assertEqual(res["chrome"]["downloads"][0]["fileName"], "素材包.zip")
             self.assertEqual(res["chrome"]["downloads"][0]["path"], "~/Downloads/素材包.zip")
+            chrome_json = json.dumps(res["chrome"], ensure_ascii=False)
+            self.assertNotIn("张三个人简历2026.pdf", chrome_json)
+            self.assertNotIn("全部账号密码表.xlsx", chrome_json)
+            self.assertNotIn("工作流账户密码", chrome_json)
 
             # Git section in /v1/collect carries safe publishedReceipt fields only
             receipt = res["git"]["publishedReceipt"]
@@ -1385,7 +1488,11 @@ class WorkTraceLocalBridgeTests(unittest.TestCase):
                 git_resp = json.loads(resp.read().decode("utf-8"))
             self.assertTrue(git_resp["ok"])
             self.assertEqual(git_resp["status"], "ok")
-            self.assertEqual(git_resp["commits"][0]["subject"], "feat: ra1 git commit")
+            commits_by_subject = {c["subject"]: c for c in git_resp["commits"]}
+            self.assertIn("feat: ra1 git commit", commits_by_subject)
+            self.assertIn("wip: branch only commit", commits_by_subject)
+            self.assertTrue(commits_by_subject["feat: ra1 git commit"]["onMain"])
+            self.assertFalse(commits_by_subject["wip: branch only commit"]["onMain"])
             self.assertEqual(git_resp["publishedReceipt"], receipt)
 
         # Missing MAC-PUBLISHED.json silently returns None

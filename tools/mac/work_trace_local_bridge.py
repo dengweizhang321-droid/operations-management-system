@@ -97,7 +97,7 @@ _EXCLUDED_LOCAL_FILE_EXTS = frozenset({
 })
 
 _PERSONAL_RESUME_NAME_RE = re.compile(
-    r"(?:简历|求职|resume|curriculum[\s_-]+vitae|(?<![a-z0-9])cv(?![a-z0-9]))",
+    r"(?:简历|求职|(?<![a-z0-9_])resume(?![a-z0-9_])|curriculum[\s_-]+vitae|(?<![a-z0-9])cv(?![a-z0-9]))",
     re.IGNORECASE,
 )
 
@@ -1263,6 +1263,13 @@ def _collect_chrome_traces(
                     fname = os.path.basename(raw_path) if raw_path else ""
                     if _is_sensitive_download_name(fname):
                         continue
+                    if fname and _PERSONAL_RESUME_NAME_RE.search(fname):
+                        continue
+                    if raw_path:
+                        raw_dir_parts = Path(raw_path).parts[:-1]
+                        real_dir_parts = Path(os.path.realpath(raw_path)).parts[:-1]
+                        if any(seg.lower() in _EXCLUDED_DIR_SEGMENTS_LOWER for seg in (*raw_dir_parts, *real_dir_parts)):
+                            continue
                     src_domain = ""
                     if src_url:
                         try:
@@ -1411,7 +1418,7 @@ def _collect_git_commits(
             [
                 "git", "-C", str(repo), "log", "--all", "--no-merges",
                 f"--since={start_iso}", f"--until={end_iso}",
-                "--format=%h%x1f%aI%x1f%s", "-n", "30",
+                "--format=%H%x1f%h%x1f%aI%x1f%s", "-n", "30",
             ],
             capture_output=True,
             text=True,
@@ -1422,12 +1429,15 @@ def _collect_git_commits(
         if res.returncode != 0:
             add_warning(f"git: rc_{res.returncode}")
             return {"status": "error", "commits": [], "publishedReceipt": published_receipt}
-        commits: list[dict[str, str]] = []
+        raw_entries: list[tuple[str, str, str, str]] = []
         for line in res.stdout.splitlines():
-            parts = line.split("\x1f", 2)
-            if len(parts) != 3:
+            parts = line.split("\x1f", 3)
+            if len(parts) != 4:
                 continue
-            committed_at = parts[1].strip()
+            full_hash = parts[0].strip()
+            short_hash = parts[1].strip()
+            committed_at = parts[2].strip()
+            subject = parts[3].strip()
             try:
                 iso_norm = committed_at[:-1] + "+00:00" if committed_at.endswith(("Z", "z")) else committed_at
                 cdt = datetime.fromisoformat(iso_norm)
@@ -1436,11 +1446,33 @@ def _collect_git_commits(
                     continue
             except ValueError:
                 pass
-            commits.append({
-                "hash": parts[0].strip(),
+            raw_entries.append((full_hash, short_hash, committed_at, subject))
+
+        main_hashes: set[str] = set()
+        if raw_entries:
+            for ref in ("origin/main", "main"):
+                rem_t = min(2.0, max(0.3, deadline - time.monotonic()))
+                rev_res = subprocess.run(
+                    ["git", "-C", str(repo), "rev-list", "--max-count=300", ref],
+                    capture_output=True,
+                    text=True,
+                    timeout=rem_t,
+                    check=False,
+                    shell=False,
+                )
+                if rev_res.returncode == 0:
+                    main_hashes = {h.strip() for h in rev_res.stdout.splitlines() if h.strip()}
+                    break
+
+        commits: list[dict[str, Any]] = [
+            {
+                "hash": short_hash,
                 "committedAt": committed_at,
-                "subject": _redact_secrets(parts[2].strip())[:200],
-            })
+                "subject": _redact_secrets(subject)[:200],
+                "onMain": full_hash in main_hashes,
+            }
+            for full_hash, short_hash, committed_at, subject in raw_entries
+        ]
         return {"status": "ok", "commits": commits, "publishedReceipt": published_receipt}
     except Exception as exc:
         add_warning(f"git: {type(exc).__name__}")

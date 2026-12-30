@@ -29,6 +29,8 @@ _DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _SOURCE_ID_RE = re.compile(r"\[钉钉来源ID:([^\]]+)\]")
 _CODE_FENCE_RE = re.compile(r"^```(?:json)?[ \t]*\r?\n(.*?)\r?\n[ \t]*```[ \t]*$", re.DOTALL | re.IGNORECASE)
 _VALID_PRIORITIES = frozenset({"high", "normal", "low"})
+_GENERIC_OWNER_DISPLAY_NAMES = frozenset({"本地管理员", "系统管理员", "admin"})
+MAX_LLM_FACTS_UTF8_BYTES = 140_000
 
 MENTION_ARCHIVE_SYSTEM_PROMPT = """你正在执行「钉钉群聊 @我 事项自动归档至运营事务」筛选任务。必须严格基于本轮 `<verified_monitor_facts>` 中 `pendingMentions` 列表逐条判断，并**只输出一个合法纯 JSON 对象**（不要输出任何 Markdown 解释文字、前后寒暄或额外文本）。
 
@@ -147,7 +149,8 @@ def _index_existing_tasks(
         if not isinstance(task, dict):
             continue
         title = str(task.get("title") or "").strip()
-        if title:
+        status = str(task.get("status") or "").strip()
+        if title and status != "已完成":
             norm = title.lower()
             existing_titles_norm.add(norm)
             if len(titles_sample) < 60:
@@ -157,7 +160,7 @@ def _index_existing_tasks(
         if msg_ids:
             existing_msg_ids.update(msg_ids)
             created_day = _shanghai_date_of_iso(task.get("createdAt"))
-            if business_date in work_content or created_day in (business_date, today_sh):
+            if business_date in work_content or created_day == today_sh:
                 existing_today_mention_count += 1
 
     return existing_msg_ids, existing_titles_norm, existing_today_mention_count, titles_sample
@@ -230,7 +233,10 @@ def collect_mention_candidates(
         })
 
     raw_display = str(getattr(principal, "display_name", "") or "").strip()
-    owner_display_name = raw_display if (raw_display and "@" not in raw_display) else "邓伟章"
+    if not raw_display or "@" in raw_display or raw_display.lower() in _GENERIC_OWNER_DISPLAY_NAMES:
+        owner_display_name = "邓伟章"
+    else:
+        owner_display_name = raw_display
 
     return {
         "businessDate": bdate,
@@ -279,24 +285,44 @@ def redact_facts_for_storage(facts: dict[str, Any], exec_result: dict[str, Any] 
 
 
 def build_llm_facts(facts: dict[str, Any]) -> dict[str, Any]:
-    """Trimmed passive dict passed to `chat.answer(..., scheduled_analysis=...)` (< 180 KB)."""
-    pending = list(facts.get("pendingMentions") or [])
-    titles = list(facts.get("existingTitlesSample") or [])
-    payload = {
+    """Trimmed passive dict passed to `chat.answer(..., scheduled_analysis=...)` (<= 140 KB UTF-8)."""
+    pending = [dict(m) for m in (facts.get("pendingMentions") or []) if isinstance(m, dict)]
+    titles = [str(t) for t in (facts.get("existingTitlesSample") or []) if str(t).strip()]
+    payload: dict[str, Any] = {
         "businessDate": str(facts.get("businessDate") or ""),
         "ownerDisplayName": str(facts.get("ownerDisplayName") or "邓伟章"),
         "pendingMentions": pending,
         "existingTitlesSample": titles[:60],
     }
-    # Ensure strictly under policy.passive's 200,000 limit
-    if len(canonical(payload).encode("utf-8")) > 160_000:
-        shrunk_pending = [
-            {**m, "text": str(m.get("text") or "")[:240]}
-            for m in pending[:120]
-            if isinstance(m, dict)
+    if len(canonical(payload).encode("utf-8")) <= MAX_LLM_FACTS_UTF8_BYTES:
+        return payload
+
+    # Progressive convergence to guarantee UTF-8 size <= 140_000 (well under policy.passive 200KB cap)
+    shrink_steps = (
+        (240, 120, 60, 30, 80),
+        (160, 80, 40, 15, 60),
+        (100, 60, 30, 0, 0),
+        (60, 40, 20, 0, 0),
+    )
+    for text_cap, group_cap, sender_cap, title_count, title_len in shrink_steps:
+        payload["pendingMentions"] = [
+            {
+                **m,
+                "groupName": str(m.get("groupName") or "")[:group_cap],
+                "senderName": str(m.get("senderName") or "")[:sender_cap],
+                "text": str(m.get("text") or "")[:text_cap],
+            }
+            for m in payload["pendingMentions"]
         ]
-        payload["pendingMentions"] = shrunk_pending
-        payload["existingTitlesSample"] = titles[:30]
+        payload["existingTitlesSample"] = [t[:title_len] for t in titles[:title_count]] if title_count > 0 else []
+        if len(canonical(payload).encode("utf-8")) <= MAX_LLM_FACTS_UTF8_BYTES:
+            return payload
+
+    while len(canonical(payload).encode("utf-8")) > MAX_LLM_FACTS_UTF8_BYTES and payload["pendingMentions"]:
+        cur_n = len(payload["pendingMentions"])
+        drop_n = max(1, cur_n // 5) if cur_n > 10 else 1
+        payload["pendingMentions"] = payload["pendingMentions"][: cur_n - drop_n]
+
     return payload
 
 
@@ -345,8 +371,25 @@ def _build_workflow_task_payload(
     ))
     group_label = "、".join(groups)[:120] or "钉钉群聊"
     sent_at_label = str(first_mention.get("sentAt") or "-")[:40]
+    suffix_head = f"（来源群：{group_label}｜{sent_at_label}｜[钉钉来源ID:"
+    suffix_tail = "]）"
+    min_body_reserve = 80
+    max_ids_chars = max(20, 2000 - len(suffix_head) - len(suffix_tail) - min_body_reserve)
     ids_label = ",".join(remaining_ids)
-    source_suffix = f"（来源群：{group_label}｜{sent_at_label}｜[钉钉来源ID:{ids_label}]）"
+    if len(ids_label) > max_ids_chars:
+        kept_ids: list[str] = []
+        used_len = 0
+        for mid in remaining_ids:
+            add_len = len(mid) + (1 if kept_ids else 0)
+            if used_len + add_len > max_ids_chars:
+                break
+            kept_ids.append(mid)
+            used_len += add_len
+        if kept_ids:
+            ids_label = ",".join(kept_ids)
+        else:
+            ids_label = remaining_ids[0][:max_ids_chars]
+    source_suffix = f"{suffix_head}{ids_label}{suffix_tail}"
 
     raw_title = str(decision.get("title") or "").strip()
     if not raw_title:
@@ -357,10 +400,15 @@ def _build_workflow_task_payload(
     raw_content = str(decision.get("workContent") or "").strip()
     if not raw_content:
         raw_content = title
-    max_body_chars = max(20, 2000 - len(source_suffix))
+    max_body_chars = max(0, 2000 - len(source_suffix))
     if len(raw_content) > max_body_chars:
-        raw_content = raw_content[: max_body_chars - 1].rstrip() + "…"
+        if max_body_chars >= 2:
+            raw_content = raw_content[: max_body_chars - 1].rstrip() + "…"
+        else:
+            raw_content = raw_content[:max_body_chars]
     work_content = f"{raw_content}{source_suffix}"
+    if len(work_content) > 2000:
+        work_content = work_content[:2000]
 
     category = (str(decision.get("category") or "").strip() or "工作计划")[:80]
     owner = (str(decision.get("owner") or "").strip() or default_owner or "邓伟章")[:120]
@@ -416,7 +464,11 @@ def _verify_created_task(
     if str(item.get("status") or "") != "待开始":
         raise AiError(f"回查运营事务初始状态异常：{item.get('status')}", "workflow_task_verify_failed", 502)
     saved_ids = _extract_source_ids_from_content(str(item.get("workContent") or ""))
-    missing_ids = [mid for mid in expected_msg_ids if mid not in saved_ids]
+    embedded_expected = _extract_source_ids_from_content(expected_payload["workContent"])
+    required_ids = [mid for mid in expected_msg_ids if mid in embedded_expected] if embedded_expected else list(expected_msg_ids)
+    if not required_ids and embedded_expected:
+        required_ids = sorted(embedded_expected)
+    missing_ids = [mid for mid in required_ids if mid not in saved_ids]
     if missing_ids:
         raise AiError(f"回查运营事务缺少来源消息ID：{','.join(missing_ids)}", "workflow_task_verify_failed", 502)
     return item

@@ -60,6 +60,7 @@ type Schedule = {
   targetType: "group" | "person";
   targetId: string;
   senderId: string;
+  ownerEmail?: string;
   enabled: boolean;
   version: number;
   nextRunAt: string | null;
@@ -107,7 +108,7 @@ type Draft = Pick<
   | "senderId"
   | "enabled"
 > & { id?: string; expectedVersion?: number };
-type Model = { id: string; name: string; status: string; modelType: string; isDefault?: boolean; supportedThinkingLevels?: string[] };
+type Model = { id: string; name: string; modelName?: string; status: string; modelType: string; isDefault?: boolean; supportedThinkingLevels?: string[] };
 type Group = { id: string; name: string; enabled: boolean };
 type Report = { id: string; name: string; status: string; dryRun: boolean };
 
@@ -323,11 +324,12 @@ const DELIVERY_CHANNEL_LABELS: Record<DeliveryChannel, string> = {
 
 function pickPreferredDeepModelId(models: readonly Model[]): string {
   const candidates = models.filter(model => model.status === "enabled" && model.modelType === "text");
+  const label = (model: Model) => `${model.name} ${model.modelName ?? ""}`;
   const preferred =
-    candidates.find(model => /GPT-6\.3/i.test(model.name) && /Astra/i.test(model.name))
-    || candidates.find(model => /GPT-6\.3/i.test(model.name))
-    || candidates.find(model => /Astra/i.test(model.name))
-    || candidates.find(model => /Codex/i.test(model.name));
+    candidates.find(model => /GPT-6\.3/i.test(label(model)) && /Astra/i.test(label(model)))
+    || candidates.find(model => /GPT-6\.3/i.test(label(model)))
+    || candidates.find(model => /Astra/i.test(label(model)))
+    || candidates.find(model => /Codex/i.test(label(model)));
   return preferred?.id || "";
 }
 
@@ -393,7 +395,7 @@ function DeliveryDetails({ observation }: { observation: DeliveryObservation }) 
   return <small>{parts.filter(Boolean).join(" · ")}</small>;
 }
 
-function ScheduleRunDetails({ run }: { run: Run }) {
+function ScheduleRunDetails({ run, ownerEmail }: { run: Run; ownerEmail?: string }) {
   const observation = run.stages?.delivery?.observation;
   const delivery = observation && (
     observation.stage === "ai_chat" && observation.outcome === "accepted"
@@ -427,6 +429,7 @@ function ScheduleRunDetails({ run }: { run: Run }) {
         <a
           className="row-action"
           href={`/?module=ai&conversationId=${encodeURIComponent(run.conversationId)}`}
+          title={ownerEmail ? `由创建人账号（${ownerEmail}）打开该 AI 对话` : "由创建人账号打开该 AI 对话"}
         >
           打开 AI 对话
         </a>
@@ -553,6 +556,7 @@ export default function AiDingTalkSchedulesView() {
     minute: number;
     scheduleTouchedInLockedMode: boolean;
     deliveryChannelTouchedInLockedMode: boolean;
+    lastEditableDeliveryChannel: DeliveryChannel | null;
   } | null>(null);
   const lastGroupTargetIdRef = useRef<string>("");
   const GUANGDONG_DEFAULT_NAME = "广东仓入仓监控风险播报";
@@ -599,13 +603,14 @@ export default function AiDingTalkSchedulesView() {
       modeBaselineRef.current = {
         targetType: current.targetType,
         targetId: current.targetId,
-        deliveryChannel: current.deliveryChannel || "dingtalk",
+        deliveryChannel: current.deliveryChannel || (isPrivatePersonalMode(current.executionMode) ? "ai_chat" : "dingtalk"),
         cadence: current.cadence,
         day: current.day,
         hour: current.hour,
         minute: current.minute,
         scheduleTouchedInLockedMode: false,
         deliveryChannelTouchedInLockedMode: false,
+        lastEditableDeliveryChannel: null,
       };
     }
   };
@@ -642,17 +647,25 @@ export default function AiDingTalkSchedulesView() {
     const preferredModelId = pickPreferredDeepModelId(models);
     setDraft(current => {
       captureBaselineBeforeLockedMode(current);
+      const baseline = modeBaselineRef.current;
       const shouldFillName = overwriteAll || isBuiltInDefaultName(current.name);
       const shouldFillPrompt = overwriteAll || isBuiltInDefaultPrompt(current.prompt);
-      const applyRecommendedTime = overwriteAll || (!current.id && !modeBaselineRef.current?.scheduleTouchedInLockedMode);
-      const applyDefaultChannel = overwriteAll || (!current.id && !modeBaselineRef.current?.deliveryChannelTouchedInLockedMode);
+      const applyRecommendedTime = overwriteAll || (!current.id && !baseline?.scheduleTouchedInLockedMode);
+      const applyDefaultChannel = overwriteAll || (!current.id && !baseline?.deliveryChannelTouchedInLockedMode);
+      const nextDeliveryChannel: DeliveryChannel = applyDefaultChannel
+        ? preset.defaultDeliveryChannel
+        : baseline && !baseline.deliveryChannelTouchedInLockedMode
+          ? (baseline.deliveryChannel ?? current.deliveryChannel)
+          : isDeterministicMode(current.executionMode) && baseline?.lastEditableDeliveryChannel
+            ? baseline.lastEditableDeliveryChannel
+            : current.deliveryChannel;
       const nextModelId = overwriteAll ? (preferredModelId || current.modelId) : (current.modelId || preferredModelId);
       return {
         ...current,
         contentType: "text",
         sourceRef: "",
         executionMode: preset.mode,
-        deliveryChannel: applyDefaultChannel ? preset.defaultDeliveryChannel : current.deliveryChannel,
+        deliveryChannel: nextDeliveryChannel,
         modelId: nextModelId,
         thinkingLevel: nextModelId !== current.modelId ? "" : current.thinkingLevel,
         name: shouldFillName ? preset.defaultName : current.name,
@@ -689,8 +702,12 @@ export default function AiDingTalkSchedulesView() {
             targetId: baseline.targetType === "person" ? current.senderId : baseline.targetId,
           }
         : {};
-      const restoredChannel = baseline && !baseline.deliveryChannelTouchedInLockedMode
-        ? { deliveryChannel: baseline.deliveryChannel }
+      const restoredChannel = baseline
+        ? !baseline.deliveryChannelTouchedInLockedMode
+          ? { deliveryChannel: baseline.deliveryChannel }
+          : isDeterministicMode(current.executionMode) && baseline.lastEditableDeliveryChannel
+            ? { deliveryChannel: baseline.lastEditableDeliveryChannel }
+            : {}
         : {};
       const restoredSchedule = baseline && !baseline.scheduleTouchedInLockedMode
         ? {
@@ -865,7 +882,7 @@ export default function AiDingTalkSchedulesView() {
           : itemChannel === "both"
             ? { background: "#f4f3ff", color: "#5925dc", border: "1px solid #d9d6fe" }
             : { background: "#f2f4f7", color: "#344054", border: "1px solid #d0d5dd" };
-        return <tr key={item.id}><td>{item.name}</td><td>{item.cadence === "daily" ? "每天" : item.cadence === "weekly" ? `每${formatScheduleWeekday(item.day)}` : `每月${item.day}日`} {String(item.hour).padStart(2, "0")}:{String(item.minute).padStart(2, "0")}</td><td className="ai-ding-prompt" title={item.prompt || item.sourceRef}>{item.contentType === "screenshot" ? `图片：${pages.find(p => p[0] === item.sourceRef)?.[1] || item.sourceRef}${item.prompt ? `；文案：${item.prompt}` : ""}` : item.contentType === "report_file" ? `Excel 报告 · ${item.sourceRef}` : itemBadge ? `[${itemBadge}] ${item.prompt}` : item.prompt}</td><td><span style={{ display: "inline-block", padding: "1px 6px", borderRadius: "999px", fontSize: "11px", fontWeight: 600, marginRight: "6px", ...badgeStyle }}>{DELIVERY_CHANNEL_LABELS[itemChannel]}</span>{itemChannel === "ai_chat" ? <small>绑定：{item.senderId}</small> : targetLabel}</td><td>{item.enabled ? "启用" : "已停用（可随时重新启用）"}</td><td>{when(item.nextRunAt)}</td><td>{latest ? <ScheduleRunDetails run={latest} /> : "尚未执行"}</td><td><button type="button" className="row-action" onClick={() => edit(item)}>编辑</button><button type="button" className="row-action" disabled={!item.enabled || busy} onClick={() => void run(item)}>立即执行</button></td></tr>;
+        return <tr key={item.id}><td>{item.name}</td><td>{item.cadence === "daily" ? "每天" : item.cadence === "weekly" ? `每${formatScheduleWeekday(item.day)}` : `每月${item.day}日`} {String(item.hour).padStart(2, "0")}:{String(item.minute).padStart(2, "0")}</td><td className="ai-ding-prompt" title={item.prompt || item.sourceRef}>{item.contentType === "screenshot" ? `图片：${pages.find(p => p[0] === item.sourceRef)?.[1] || item.sourceRef}${item.prompt ? `；文案：${item.prompt}` : ""}` : item.contentType === "report_file" ? `Excel 报告 · ${item.sourceRef}` : itemBadge ? `[${itemBadge}] ${item.prompt}` : item.prompt}</td><td><span style={{ display: "inline-block", padding: "1px 6px", borderRadius: "999px", fontSize: "11px", fontWeight: 600, marginRight: "6px", ...badgeStyle }}>{DELIVERY_CHANNEL_LABELS[itemChannel]}</span>{itemChannel === "ai_chat" ? <small>绑定：{item.senderId}</small> : targetLabel}</td><td>{item.enabled ? "启用" : "已停用（可随时重新启用）"}</td><td>{when(item.nextRunAt)}</td><td>{latest ? <ScheduleRunDetails run={latest} ownerEmail={item.ownerEmail} /> : "尚未执行"}</td><td><button type="button" className="row-action" onClick={() => edit(item)}>编辑</button><button type="button" className="row-action" disabled={!item.enabled || busy} onClick={() => void run(item)}>立即执行</button></td></tr>;
       })}
       {!items.length && <tr><td colSpan={8}>暂无定时任务；可点击上方快捷按钮 10 秒创建标准巡检/日报，核对目标群和执行账号后再启用。</td></tr>}
     </tbody></table></div>
@@ -978,8 +995,12 @@ export default function AiDingTalkSchedulesView() {
             <select
               value={draft.deliveryChannel}
               onChange={e => {
-                if (modeBaselineRef.current) modeBaselineRef.current.deliveryChannelTouchedInLockedMode = true;
-                setDraft({ ...draft, deliveryChannel: e.target.value as DeliveryChannel });
+                const nextChannel = e.target.value as DeliveryChannel;
+                if (modeBaselineRef.current) {
+                  modeBaselineRef.current.deliveryChannelTouchedInLockedMode = true;
+                  modeBaselineRef.current.lastEditableDeliveryChannel = nextChannel;
+                }
+                setDraft({ ...draft, deliveryChannel: nextChannel });
               }}
             >
               <option value="ai_chat">写入系统 AI 对话（推荐，不限字数且可继续追问）</option>

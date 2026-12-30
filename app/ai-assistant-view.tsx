@@ -785,6 +785,7 @@ function AiAssistantView({
       ? (new URLSearchParams(window.location.search).get("conversationId")?.trim() || null)
       : null,
   );
+  const urlConversationFallbackRef = useRef<{ requestedId: string; fallbackId: string } | null>(null);
   const dismissedContextKeyRef = useRef("");
   const currentContextRef = useRef(initialPageContext);
   useEffect(() => { currentContextRef.current = initialPageContext; }, [initialPageContext]);
@@ -994,12 +995,13 @@ function AiAssistantView({
             window.history.replaceState(window.history.state, "", `${nextUrl.pathname}${nextUrl.search}${nextUrl.hash}`);
           }
         }
+        urlConversationFallbackRef.current = {
+          requestedId: requestedUrlConversationId,
+          fallbackId: items.find((item) => item.id !== requestedUrlConversationId)?.id || "",
+        };
       }
-      const matchedUrlConversationId = requestedUrlConversationId && items.some((item) => item.id === requestedUrlConversationId)
-        ? requestedUrlConversationId
-        : "";
       if (!options.append && firstLoad && !explicitBlankConversationRef.current) {
-        setActiveConversationId(current => matchedUrlConversationId || current || items[0]?.id || "");
+        setActiveConversationId(current => requestedUrlConversationId || current || items[0]?.id || "");
       }
       const pending = pendingChatRequestRef.current;
       if (pending?.response && items.some((item) => item.id === pending.response!.conversationId)) {
@@ -1029,15 +1031,33 @@ function AiAssistantView({
       if (workspaceModule) params.set("workspaceModule", workspaceModule);
       if (options.before) params.set("before", String(options.before));
       const response = await fetch(`/api/ai/chat?${params.toString()}`, { cache: "no-store", signal: controller.signal });
-      const payload = await response.json().catch(() => null) as { items?: AiConversationMessage[]; conversation?: AiConversationRecord; pagination?: AiMessagePagination; error?: string } | null;
-      if (!response.ok) throw new Error(payload?.error || "读取对话失败");
+      const payload = await response.json().catch(() => null) as { items?: AiConversationMessage[]; conversation?: AiConversationRecord; pagination?: AiMessagePagination; error?: string; code?: string } | null;
+      if (!response.ok) {
+        throw new ApiError({
+          status: response.status,
+          code: payload?.code,
+          message: payload?.error || "读取对话失败",
+        });
+      }
       if (controller.signal.aborted || generation !== messageGenerationRef.current) return;
       const items = payload?.items ?? [];
       if ((workspaceModule && payload?.conversation?.id !== conversationId)
         || items.some(item => item.conversationId !== conversationId)) throw new Error("会话响应不匹配");
       if (!currentContextRef.current && !options.appendOlder) setPageContext(normalizeAiPageContext(payload?.conversation?.pageContext));
-      if (payload?.conversation?.id && payload.conversation.title) {
-        knownTitlesRef.current.set(payload.conversation.id, payload.conversation.title);
+      const loadedConversation = payload?.conversation;
+      if (loadedConversation?.id && loadedConversation.title) {
+        knownTitlesRef.current.set(loadedConversation.id, loadedConversation.title);
+      }
+      if (!options.appendOlder && loadedConversation?.id === conversationId) {
+        const isUrlDeepLink = urlConversationFallbackRef.current?.requestedId === conversationId;
+        if (isUrlDeepLink) {
+          urlConversationFallbackRef.current = null;
+          setConversationItems((current) => (
+            current.some((item) => item.id === loadedConversation.id)
+              ? current
+              : [loadedConversation, ...current]
+          ));
+        }
       }
       if (!options.appendOlder && payload?.conversation) {
         const isEph = Boolean(payload.conversation.ephemeral || payload.conversation.ephemeralExpiresAt);
@@ -1240,8 +1260,31 @@ function AiAssistantView({
       skipAutoLoadConversationRef.current = "";
       return;
     }
+    if (urlConversationFallbackRef.current && urlConversationFallbackRef.current.requestedId !== activeConversationId) {
+      urlConversationFallbackRef.current = null;
+    }
     void loadMessages(activeConversationId)
-      .catch((reason: unknown) => { if (!(reason instanceof Error && reason.name === "AbortError")) setError(reason instanceof Error ? reason.message : "读取对话失败"); });
+      .catch((reason: unknown) => {
+        if (reason instanceof Error && reason.name === "AbortError") return;
+        const pendingFallback = urlConversationFallbackRef.current;
+        if (
+          pendingFallback
+          && pendingFallback.requestedId === activeConversationId
+          && reason instanceof ApiError
+          && (reason.status === 404 || reason.status === 403)
+        ) {
+          urlConversationFallbackRef.current = null;
+          setError("");
+          setNotice(
+            pendingFallback.fallbackId
+              ? "链接指向的对话不存在或无权访问（可能属于其他管理员账号），已为你切换回默认对话。"
+              : "链接指向的对话不存在或无权访问（可能属于其他管理员账号）。",
+          );
+          setActiveConversationId(pendingFallback.fallbackId);
+          return;
+        }
+        setError(reason instanceof Error ? reason.message : "读取对话失败");
+      });
     return () => {
       messageControllerRef.current?.abort();
       messageGenerationRef.current += 1;
