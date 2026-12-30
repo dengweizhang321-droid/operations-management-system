@@ -1,5 +1,6 @@
 import copy
 import json
+import re
 from datetime import timedelta
 from unittest.mock import Mock, patch
 
@@ -167,6 +168,56 @@ class MonitorContractTests(SimpleTestCase):
         self.assertRegex(content, r"没列出（无库存 \d+ 个、补货 40 个），见广东仓监控页")
         self.assertNotIn("补货预警", content)
         self.assertIn("无库存可用\n商品名称 | 规格编码", content)
+
+    def test_card_layout_numbers_products_and_pairs_metrics_for_human_reading(self):
+        fresh, data = sample(count=2)
+        for row in data["items"]:
+            row["outbound30dQuantity"] = 30
+        facts = self.collect(fresh, data)
+        columns = ["productName", "productCode", "availableQuantity", "outbound30dQuantity",
+                   "turnoverDays", "inventoryAgeDays"]
+        content = monitor.render(facts, analysis(facts, blocks=[
+            {"type": "heading", "text": "库存管理-广东入仓监控-风险库存健康分布"},
+            {"type": "risk_counts"},
+            {"type": "card_list", "columns": columns, "rowIds": ["gd-1", "gd-2"], "riskGroup": "urgent"}]))
+        self.assertEqual(content.splitlines()[:7], [
+            "库存管理-广东入仓监控-风险库存健康分布",
+            "无库存可用：0 个；紧急补货：2 个；补货预警：0 个",
+            "紧急补货",
+            "1. 合成型号",
+            "   P0",
+            "   可用 10 · 近30天销量 30",
+            "   周转 12.5 天 · 库龄 45 天"])
+        # 编号按块内顺序，第二张卡片从 2 开始，且不带竖线表头。
+        self.assertIn("2. 合成型号\n   P1\n", content)
+        self.assertNotIn(" | ", content)
+        self.assertNotIn("商品名称：", content)
+
+    def test_card_layout_requires_name_and_code_as_the_first_two_columns(self):
+        facts = self.collect(*sample(count=1))
+        for columns in (["productCode", "productName", "turnoverDays", "inventoryAgeDays"],
+                        ["productName", "turnoverDays", "productCode", "inventoryAgeDays"]):
+            with self.subTest(columns=columns), self.assertRaises(AiError):
+                monitor.render(facts, analysis(facts, blocks=[
+                    {"type": "card_list", "columns": columns, "rowIds": ["gd-1"]}]))
+
+    def test_a_long_card_report_drops_whole_cards_and_still_counts_them(self):
+        fresh, data = sample(count=100)
+        for row in data["items"]:
+            row["productName"] = "合成型号" * 4
+        facts = self.collect(fresh, data)
+        columns = ["productName", "productCode", "availableQuantity", "outbound30dQuantity",
+                   "turnoverDays", "inventoryAgeDays"]
+        content = monitor.render(facts, analysis(facts, blocks=[
+            {"type": "card_list", "columns": columns,
+             "rowIds": [row["evidenceId"] for row in monitor.alerts(facts)]}]))
+        lines = content.splitlines()
+        listed = sum(bool(re.match(r"^\d+\. ", line)) for line in lines)
+        self.assertLessEqual(len(content), monitor.MAX_CONTENT_LENGTH)
+        self.assertGreater(listed, 0)
+        self.assertEqual(lines[-2], f"还有 {100 - listed} 个没列出（紧急 {100 - listed} 个），见广东仓监控页")
+        # 每张留下的卡片都完整：缩进行数正好是卡片数的三倍，没有半张卡片。
+        self.assertEqual(sum(line.startswith(monitor.CARD_INDENT) for line in lines), listed * 3)
 
     def test_no_alerts_are_valid(self):
         fresh, data = sample(count=0)
