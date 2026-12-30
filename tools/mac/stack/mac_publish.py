@@ -439,14 +439,18 @@ def refresh_work_trace_bridge_if_installed() -> tuple[bool, str]:
     if not WORK_TRACE_INSTALL_SCRIPT.is_file():
         log_line("警告：缺少 install_work_trace_bridge.py，跳过 5794 重启（不阻断主发布）。")
         return False, "install_script_missing"
-    res = subprocess.run(
-        [str(VENV_PYTHON), str(WORK_TRACE_INSTALL_SCRIPT), "--install", "--kickstart"],
-        cwd=str(MIGRATION_BASE),
-        capture_output=True,
-        text=True,
-        timeout=60,
-        check=False,
-    )
+    try:
+        res = subprocess.run(
+            [str(VENV_PYTHON), str(WORK_TRACE_INSTALL_SCRIPT), "--install", "--kickstart"],
+            cwd=str(MIGRATION_BASE),
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+    except Exception as exc:
+        log_line(f"警告：5794 本机工作痕迹桥重启异常（{type(exc).__name__}），不阻断主发布。")
+        return False, f"exception:{type(exc).__name__}"
     if res.returncode != 0:
         detail = (res.stderr or res.stdout or f"exit={res.returncode}").strip()[-300:]
         log_line(f"警告：5794 本机工作痕迹桥重启未成功（{detail}），不阻断主发布。")
@@ -454,7 +458,7 @@ def refresh_work_trace_bridge_if_installed() -> tuple[bool, str]:
 
     wt_script = INNER_REPO / "tools/mac/work_trace_local_bridge.py"
     expected_digest = file_sha256(wt_script) if wt_script.is_file() else ""
-    deadline = time.monotonic() + 6.0
+    deadline = time.monotonic() + 12.0
     last_reason = "not_ready"
     while time.monotonic() < deadline:
         ok, last_reason = _probe_work_trace_health(expected_digest)
@@ -462,7 +466,7 @@ def refresh_work_trace_bridge_if_installed() -> tuple[bool, str]:
             log_line("已完成 5794 本机工作痕迹桥幂等安装、kickstart 及 /health + codeDigest 核验。")
             return True, "verified"
         time.sleep(0.3)
-    log_line(f"警告：5794 重启后 6 秒内未通过 /health + codeDigest 核验（{last_reason}），不阻断主发布。")
+    log_line(f"警告：5794 重启后 12 秒内未通过 /health + codeDigest 核验（{last_reason}），不阻断主发布。")
     return False, f"health_verify_failed:{last_reason}"
 
 

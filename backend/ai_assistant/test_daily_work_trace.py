@@ -228,6 +228,11 @@ class DailyWorkTraceTests(TestCase):
 
     def setUp(self):
         support.AiDomainTests.setUp(self)
+        # M-6: Persist real AppUser rows so cross-admin & non-L1 tests reach target guards, not current_principal 403
+        self.user(OTHER_ADMIN.email, role="admin", scope=None)
+        self.user(L2_OPERATOR.email, role="operator", scope=L2_OPERATOR.scope)
+        self.user(L2_SCOPED_ADMIN.email, role="admin", scope=L2_SCOPED_ADMIN.scope)
+        self.user(SINGLE_STORE_STAFF.email, role="viewer", scope=SINGLE_STORE_STAFF.scope)
         self.config = {
             "version": 1,
             "enabled": True,
@@ -276,6 +281,20 @@ class DailyWorkTraceTests(TestCase):
             with self.assertRaises(AiError) as cm5:
                 action_drafts.handle_get({"action": "work_trace_health"}, forbidden_actor)
             self.assertEqual(cm5.exception.status, 403)
+
+        # M-4: dws_readonly endpoint & call_readonly("trace.dingtalk_daily") must block MCP principals
+        with self.assertRaises(AiError) as cm_dws_mcp:
+            daily_work_trace.dws_bridge.call_readonly("trace.dingtalk_daily", {}, MCP_SERVICE_ADMIN)
+        self.assertEqual(cm_dws_mcp.exception.status, 403)
+        self.assertIn("人工", str(cm_dws_mcp.exception))
+
+        with self.assertRaises(AiError) as cm_dws_ep:
+            action_drafts.handle_get(
+                {"action": "dws_readonly", "command": "trace.dingtalk_daily", "params": "{}"},
+                ADMIN,
+            )
+        self.assertEqual(cm_dws_ep.exception.status, 403)
+        self.assertIn("专用工作痕迹接口", str(cm_dws_ep.exception))
 
         # L1 admin allowed on action_drafts work_trace_health & work_traces
         with patch.object(work_trace_bridge, "health_probe", return_value={"configured": False, "reachable": False, "ok": False, "tccStatus": {}, "codeDigest": "", "error": "unconfigured"}):
@@ -491,7 +510,7 @@ class DailyWorkTraceTests(TestCase):
                 schedules.save(legacy_edit, ADMIN)
             self.assertEqual(cm_legacy.exception.status, 403)
 
-            # L-1: Another admin CANNOT edit or run_now ADMIN's daily_work_trace schedule
+            # L-1 / M-6: Another real persisted L1 admin CANNOT edit or run_now ADMIN's daily_work_trace schedule
             with self.assertRaises(AiError) as cm_other_edit:
                 schedules.save(
                     {
@@ -504,10 +523,12 @@ class DailyWorkTraceTests(TestCase):
                     OTHER_ADMIN,
                 )
             self.assertEqual(cm_other_edit.exception.status, 403)
+            self.assertIn("创建人本人修改", str(cm_other_edit.exception))
 
             with self.assertRaises(AiError) as cm_other_run:
                 schedules.run_now({"id": created["id"], "expectedVersion": created["version"]}, OTHER_ADMIN)
             self.assertEqual(cm_other_run.exception.status, 403)
+            self.assertIn("创建人本人立即执行", str(cm_other_run.exception))
 
             # listing() exposes workTraceBridge health status (with timeout=2.5)
             with patch.object(work_trace_bridge, "health_probe", return_value={"configured": True, "reachable": True, "ok": True, "tccStatus": {}, "codeDigest": "abc", "error": ""}) as mock_hp:
@@ -1141,25 +1162,8 @@ class DailyWorkTraceTests(TestCase):
         self.assertTrue(us2)
 
     def test_other_admin_cannot_morph_existing_schedule_into_daily_work_trace(self):
-        admin_b = Principal("admin-b@teruisi.local", "Admin B", "admin", None)
-        with patch.object(
-            schedules.dingtalk_settings,
-            "read",
-            return_value={
-                "config": {
-                    "configured": True,
-                    "enabled": True,
-                    "corpId": "corp-1",
-                    "robotCode": "bot-1",
-                    "robotName": "志高助手",
-                    "groups": [],
-                    "bindings": [
-                        {"staffId": "staff-admin", "email": ADMIN.email, "role": "admin", "scope": None, "enabled": True},
-                        {"staffId": "staff-b", "email": admin_b.email, "role": "admin", "scope": None, "enabled": True},
-                    ],
-                }
-            },
-        ):
+        # M-6: Use real persisted OTHER_ADMIN + real config file binding so we assert exact morph guard
+        with patch.dict(os.environ, {"TERUISI_DINGTALK_CONFIG_PATH": str(self.config_file)}, clear=False):
             created = schedules.save(
                 {
                     "name": "普通分析任务",
@@ -1189,12 +1193,13 @@ class DailyWorkTraceTests(TestCase):
                         "minute": 45,
                         "day": 1,
                         "targetType": "person",
-                        "targetId": "staff-b",
-                        "senderId": "staff-b",
+                        "targetId": "staff-other-admin",
+                        "senderId": "staff-other-admin",
                         "enabled": False,
                     },
-                    admin_b,
+                    OTHER_ADMIN,
                 )
             self.assertEqual(ctx.exception.status, 403)
+            self.assertIn("不能将他人创建", str(ctx.exception))
 
 

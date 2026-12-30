@@ -466,6 +466,7 @@ export default function AiDingTalkSchedulesView() {
     minute: number;
     scheduleTouchedInLockedMode: boolean;
   } | null>(null);
+  const lastGroupTargetIdRef = useRef<string>("");
   const GUANGDONG_DEFAULT_NAME = "广东仓入仓监控风险播报";
   const GUANGDONG_DEFAULT_PROMPT = "请重点汇总广东仓缺货与低周转风险 SKU，按优先级列出跟进建议。";
   const isBuiltInDefaultName = (value: string) =>
@@ -503,7 +504,10 @@ export default function AiDingTalkSchedulesView() {
   }, [groups]);
 
   const captureBaselineBeforeLockedMode = (current: Draft) => {
-    if (modeBaselineRef.current === null && !isDeterministicMode(current.executionMode) && !isDailyWorkTraceMode(current.executionMode)) {
+    if (current.targetType === "group" && current.targetId) {
+      lastGroupTargetIdRef.current = current.targetId;
+    }
+    if (modeBaselineRef.current === null) {
       modeBaselineRef.current = {
         targetType: current.targetType,
         targetId: current.targetId,
@@ -521,7 +525,10 @@ export default function AiDingTalkSchedulesView() {
       captureBaselineBeforeLockedMode(current);
       const shouldFillName = overwriteAll || isBuiltInDefaultName(current.name);
       const shouldFillPrompt = overwriteAll || isBuiltInDefaultPrompt(current.prompt);
-      const targetGroupId = current.targetType === "group" && current.targetId ? current.targetId : preferredApprovedGroupId();
+      const targetGroupId =
+        current.targetType === "group" && current.targetId
+          ? current.targetId
+          : (lastGroupTargetIdRef.current || preferredApprovedGroupId());
       const applyRecommendedTime = overwriteAll || (!current.id && !modeBaselineRef.current?.scheduleTouchedInLockedMode);
       return {
         ...current,
@@ -615,6 +622,7 @@ export default function AiDingTalkSchedulesView() {
 
   const openQuickCreateDailyWorkTrace = () => {
     modeBaselineRef.current = null;
+    lastGroupTargetIdRef.current = "";
     const existingSender = items.find(i => i.executionMode === DAILY_WORK_TRACE_PRESET.mode)?.senderId || items[0]?.senderId || "";
     setDraft({
       ...empty(),
@@ -636,6 +644,7 @@ export default function AiDingTalkSchedulesView() {
 
   const openQuickCreatePreset = (preset: DeterministicPreset) => {
     modeBaselineRef.current = null;
+    lastGroupTargetIdRef.current = preferredApprovedGroupId();
     const existingSender = items[0]?.senderId || "";
     setDraft({
       ...empty(),
@@ -685,14 +694,14 @@ export default function AiDingTalkSchedulesView() {
       setNotice("已入队；刷新可查看执行状态。结果不明时不会自动重发。"); await load();
     } catch (reason) { setError(reason instanceof Error ? reason.message : "执行失败"); } finally { setBusy(false); }
   };
-  const edit = (item: Schedule) => { modeBaselineRef.current = null; setDraft({ id: item.id, expectedVersion: item.version, name: item.name, prompt: item.prompt, contentType: item.contentType || "text", sourceRef: item.sourceRef || "", modelId: item.modelId || "", executionMode: item.executionMode || "open_analysis", thinkingLevel: item.thinkingLevel || "", cadence: item.cadence, hour: item.hour, minute: item.minute, day: item.day, targetType: item.targetType, targetId: item.targetId, senderId: item.senderId, enabled: item.enabled }); setEditing(true); };
+  const edit = (item: Schedule) => { modeBaselineRef.current = null; lastGroupTargetIdRef.current = item.targetType === "group" ? item.targetId : ""; setDraft({ id: item.id, expectedVersion: item.version, name: item.name, prompt: item.prompt, contentType: item.contentType || "text", sourceRef: item.sourceRef || "", modelId: item.modelId || "", executionMode: item.executionMode || "open_analysis", thinkingLevel: item.thinkingLevel || "", cadence: item.cadence, hour: item.hour, minute: item.minute, day: item.day, targetType: item.targetType, targetId: item.targetId, senderId: item.senderId, enabled: item.enabled }); setEditing(true); };
 
   const activePreset = draft.contentType === "text" ? PRESET_BY_MODE.get(draft.executionMode) : undefined;
   const isDailyWorkTrace = draft.contentType === "text" && isDailyWorkTraceMode(draft.executionMode);
   const configuredModes = new Set(items.map(i => i.executionMode));
 
   return <section className="panel ai-admin-card ai-ding-schedules">
-    <div className="section-header"><div><h3>AI定时任务</h3><p>按上海时间发送确定性巡检/日报播报、只读 AI 分析、系统页面截图或已复核 Excel 报告。工作流巡检与播报任务固定由「志高助手」发送到已批准群（测试群聊）；创建任务不会立即发送。</p></div><div><button type="button" className="secondary-button" onClick={() => void load()} disabled={busy}>刷新状态</button><button type="button" className="secondary-button" onClick={() => { modeBaselineRef.current = null; setDraft(empty()); setEditing(true); }} disabled={busy}>新增任务</button></div></div>
+    <div className="section-header"><div><h3>AI定时任务</h3><p>按上海时间发送确定性巡检/日报播报、只读 AI 分析、系统页面截图或已复核 Excel 报告。工作流巡检与播报任务固定由「志高助手」发送到已批准群（测试群聊）；创建任务不会立即发送。</p></div><div><button type="button" className="secondary-button" onClick={() => void load()} disabled={busy}>刷新状态</button><button type="button" className="secondary-button" onClick={() => { modeBaselineRef.current = null; lastGroupTargetIdRef.current = ""; setDraft(empty()); setEditing(true); }} disabled={busy}>新增任务</button></div></div>
     <div className="ai-ding-preset-strip" aria-label="一键创建确定性自动化巡检与播报任务" style={{ display: "flex", flexWrap: "wrap", gap: "8px", alignItems: "center", marginBottom: "12px" }}>
       <small style={{ fontWeight: 600 }}>快捷新建标准巡检/日报：</small>
       {DETERMINISTIC_PRESETS.filter(preset => !preset.hideQuickCreate).map(preset => (
@@ -731,7 +740,30 @@ export default function AiDingTalkSchedulesView() {
       <div className="section-header"><h3>{draft.id ? "编辑定时任务" : "新增定时任务"}</h3><button type="button" className="text-button" onClick={() => setEditing(false)} aria-label="关闭">×</button></div>
       <form className="ai-config-form" onSubmit={event => void save(event)}>
         <label className="ai-form-wide"><span>任务名称</span><input required maxLength={100} value={draft.name} onChange={e => setDraft({ ...draft, name: e.target.value })} /></label>
-        <label><span>发送内容</span><select value={draft.contentType} onChange={e => setDraft({ ...draft, contentType: e.target.value as Draft["contentType"], sourceRef: "", prompt: "", modelId: "", executionMode: "open_analysis", thinkingLevel: "" })}><option value="text">文本巡检 / 只读 AI 文字 / 确定性日报</option><option value="screenshot">智能管理系统页面截图（可附文案）</option><option value="report_file">已复核的 Excel 报告</option></select></label>
+        <label><span>发送内容</span><select value={draft.contentType} onChange={e => {
+          const nextContentType = e.target.value as Draft["contentType"];
+          const baseline = modeBaselineRef.current;
+          modeBaselineRef.current = null;
+          setDraft(current => ({
+            ...current,
+            ...(baseline ? {
+              targetType: baseline.targetType,
+              targetId: baseline.targetType === "person" ? current.senderId : baseline.targetId,
+              ...(!baseline.scheduleTouchedInLockedMode ? {
+                cadence: baseline.cadence,
+                day: baseline.day,
+                hour: baseline.hour,
+                minute: baseline.minute,
+              } : {}),
+            } : {}),
+            contentType: nextContentType,
+            sourceRef: "",
+            prompt: "",
+            modelId: "",
+            executionMode: "open_analysis",
+            thinkingLevel: "",
+          }));
+        }}><option value="text">文本巡检 / 只读 AI 文字 / 确定性日报</option><option value="screenshot">智能管理系统页面截图（可附文案）</option><option value="report_file">已复核的 Excel 报告</option></select></label>
         {draft.contentType === "text" && <>
           <label className={activePreset ? "ai-form-wide" : undefined}>
             <span>执行模式</span>
@@ -816,7 +848,7 @@ export default function AiDingTalkSchedulesView() {
           </select>
           {isDailyWorkTrace && <small>个人工作痕迹任务仅允许投递给执行账号本人单聊，防止文件与浏览痕迹发入群聊。</small>}
         </label>
-        {(activePreset || (!isDailyWorkTrace && draft.targetType === "group")) && <label><span>目标群</span><select required value={draft.targetId} onChange={e => setDraft({ ...draft, targetId: e.target.value })}><option value="">选择已启用群</option>{draft.targetId && !groups.some(g => g.id === draft.targetId && g.enabled) && <option value={draft.targetId}>当前目标群不可用</option>}{groups.filter(g => g.enabled).map(g => <option key={g.id} value={g.id}>{g.name}</option>)}</select>{!groups.some(g => g.enabled) && <small>尚未配置已启用群，请先前往 <a href="/?module=settings&view=dingtalk">系统设置 → 钉钉机器人设置</a> 添加并启用机器人对话群（测试群聊）。</small>}</label>}
+        {(activePreset || (!isDailyWorkTrace && draft.targetType === "group")) && <label><span>目标群</span><select required value={draft.targetId} onChange={e => { lastGroupTargetIdRef.current = e.target.value; setDraft({ ...draft, targetId: e.target.value }); }}><option value="">选择已启用群</option>{draft.targetId && !groups.some(g => g.id === draft.targetId && g.enabled) && <option value={draft.targetId}>当前目标群不可用</option>}{groups.filter(g => g.enabled).map(g => <option key={g.id} value={g.id}>{g.name}</option>)}</select>{!groups.some(g => g.enabled) && <small>尚未配置已启用群，请先前往 <a href="/?module=settings&view=dingtalk">系统设置 → 钉钉机器人设置</a> 添加并启用机器人对话群（测试群聊）。</small>}</label>}
         <label className="ai-form-wide"><span>执行账号 staffId（必须已绑定系统账号）</span><input required maxLength={160} value={draft.senderId} onChange={e => setDraft({ ...draft, senderId: e.target.value, targetId: isDailyWorkTrace || (!activePreset && draft.targetType === "person") ? e.target.value : draft.targetId })} /><small>{isDailyWorkTrace ? "个人工作痕迹任务仅限当前无范围超级管理员本人 staffId 绑定执行，投递目标锁定为本人单聊。" : "文字与确定性巡检任务按此人的现行无范围管理员权限执行；工作流确定性任务严禁回退个人单聊。"}</small></label>
         <label className="ai-check-field"><input type="checkbox" checked={draft.enabled} onChange={e => setDraft({ ...draft, enabled: e.target.checked })} /><span>启用定时执行</span></label>
         <div className="ai-form-actions"><button type="button" className="secondary-button" onClick={() => setEditing(false)}>取消</button><button className="primary-button" disabled={busy}>{busy ? "保存中…" : "保存任务"}</button></div>

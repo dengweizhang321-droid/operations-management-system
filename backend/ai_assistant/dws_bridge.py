@@ -236,6 +236,9 @@ def check_write_answer(response: Any) -> None:
 
 def call_readonly(command: str, params: dict[str, Any], principal, *, timeout: float = 45.0) -> dict[str, Any]:
     require_l1_admin(principal)
+    if command == "trace.dingtalk_daily":
+        from . import work_trace_bridge
+        work_trace_bridge.require_human_l1_admin(principal)
     if command not in READONLY_COMMANDS:
         raise AiError(f"命令 {command} 不在只读白名单中", "forbidden_command", 403)
     return _dispatch(command, params, actor_email=principal.email.lower(), timeout=timeout)

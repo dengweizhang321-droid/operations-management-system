@@ -1385,6 +1385,9 @@ def handle_get(params: dict[str, Any], principal) -> dict[str, Any]:
     current_principal(principal, write=False)
     if params.get("action") == "dws_readonly":
         fields(params, {"action", "command", "params"}, {"action", "command"})
+        cmd = str(params["command"])
+        if cmd == "trace.dingtalk_daily":
+            raise AiError("请使用专用工作痕迹接口读取个人工作痕迹", "access_denied", 403)
         raw_params = params.get("params") or "{}"
         try:
             parsed_params = json.loads(raw_params) if isinstance(raw_params, str) else raw_params
@@ -1392,7 +1395,7 @@ def handle_get(params: dict[str, Any], principal) -> dict[str, Any]:
             raise AiError("DWS 查询参数必须为有效 JSON 对象", "invalid_request", 400) from err
         if not isinstance(parsed_params, dict):
             raise AiError("DWS 查询参数必须为 JSON 对象", "invalid_request", 400)
-        return dws_bridge.call_readonly(str(params["command"]), parsed_params, principal)
+        return dws_bridge.call_readonly(cmd, parsed_params, principal)
     if params.get("action") == "work_traces":
         work_trace_bridge.require_human_l1_admin(principal)
         fields(params, {"action", "startDate", "endDate", "includeDocSnippets"}, {"action"})
@@ -1457,5 +1460,8 @@ def handle_post(payload: dict[str, Any], principal) -> dict[str, Any]:
     if action == "dws_readonly":
         current_principal(principal, write=False)
         fields(payload, {"action", "command", "params"}, {"action", "command"})
-        return dws_bridge.call_readonly(str(payload["command"]), payload.get("params") or {}, principal)
+        cmd = str(payload["command"])
+        if cmd == "trace.dingtalk_daily":
+            raise AiError("请使用专用工作痕迹接口读取个人工作痕迹", "access_denied", 403)
+        return dws_bridge.call_readonly(cmd, payload.get("params") or {}, principal)
     raise AiError("不支持的业务草稿操作", "invalid_request", 400)

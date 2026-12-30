@@ -114,12 +114,19 @@ def _resolve_work_trace_sender_principal(sender: str):
     if not settings_row:
         raise AiError("钉钉配置尚未采用，无法核验个人工作痕迹任务的执行账号身份", "access_denied", 403)
     config_path = os.environ.get("TERUISI_DINGTALK_CONFIG_PATH")
+    if config_path and not Path(config_path).is_file():
+        config_path = None
     if not config_path:
         runtime_dir = os.environ.get("TERUISI_MAC_RUNTIME")
         if runtime_dir:
-            candidate = Path(runtime_dir).parent / "pg" / "dingtalk-ask.json"
-            if candidate.is_file():
-                config_path = str(candidate)
+            rt = Path(runtime_dir)
+            for candidate in (
+                rt.parents[2] / "PostgreSQL" / "dingtalk-ask.json" if len(rt.parents) >= 3 else rt.parent / "PostgreSQL" / "dingtalk-ask.json",
+                rt.parent / "pg" / "dingtalk-ask.json",
+            ):
+                if candidate.is_file():
+                    config_path = str(candidate)
+                    break
     if config_path:
         cfg = dingtalk_settings.effective(dingtalk.load_config(config_path))
         if dingtalk.use_account_directory(cfg):

@@ -1233,10 +1233,21 @@ def _collect_chrome_traces(
                             src_domain = ""
                     if src_domain and _is_excluded_browser_host(src_domain):
                         continue
-                    if raw_path.startswith(home_str + os.sep):
-                        rel_display = "~/" + os.path.relpath(raw_path, home_str).replace("\\", "/")
-                    else:
-                        rel_display = fname
+                    rel_display = fname
+                    if raw_path:
+                        real_dl = os.path.realpath(raw_path)
+                        for _lbl, _sub in (
+                            ("Documents", "Documents"),
+                            ("Downloads", "Downloads"),
+                            ("Desktop", "Desktop"),
+                            ("BusinessData", "运营管理系统业务数据"),
+                        ):
+                            allow_root = os.path.realpath(str(home / _sub))
+                            if _is_within_root(allow_root, real_dl):
+                                rel_parts = Path(os.path.relpath(real_dl, allow_root)).parts
+                                if not _is_excluded_name_or_path(rel_parts, is_dir=False, root_label=_lbl):
+                                    rel_display = "~/" + os.path.relpath(real_dl, os.path.realpath(home_str)).replace("\\", "/")
+                                break
                     downloads_out.append({
                         "fileName": fname,
                         "path": rel_display,
@@ -1635,7 +1646,20 @@ class WorkTraceBridgeHandler(BaseHTTPRequestHandler):
             return None
         return req
 
+    def _is_safe_loopback_request(self) -> bool:
+        if self.headers.get("Origin"):
+            return False
+        host_hdr = (self.headers.get("Host") or "").strip().lower()
+        if not host_hdr:
+            return True
+        port = int(getattr(self.server, "server_port", os.environ.get("TERUISI_WORK_TRACE_BRIDGE_PORT", str(PORT))))
+        allowed = {f"127.0.0.1:{port}", f"localhost:{port}", "127.0.0.1", "localhost", f"[::1]:{port}", "[::1]"}
+        return host_hdr in allowed
+
     def do_GET(self) -> None:
+        if not self._is_safe_loopback_request():
+            self._send(403, {"ok": False, "error": "forbidden_host_or_origin"})
+            return
         if self.path == "/health":
             self._send(
                 200,
@@ -1652,6 +1676,9 @@ class WorkTraceBridgeHandler(BaseHTTPRequestHandler):
         self._send(404, {"ok": False, "error": "not_found"})
 
     def do_POST(self) -> None:
+        if not self._is_safe_loopback_request():
+            self._send(403, {"ok": False, "error": "forbidden_host_or_origin"})
+            return
         if self.path == "/v1/collect":
             req = self._read_authenticated_json(max_bytes=MAX_COLLECT_BODY_BYTES)
             if req is None:

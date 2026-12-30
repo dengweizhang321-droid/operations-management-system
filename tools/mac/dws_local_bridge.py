@@ -1324,11 +1324,19 @@ _PII_SECRET_RE = re.compile(
 )
 
 
+_TRACE_KV_SECRET_RE = re.compile(
+    r"(?i)\b(?:password|passwd|pwd|secret|api[_-]?key|access[_-]?token|refresh[_-]?token|token|ticket|session(?:id)?)\s*[:=]\s*['\"]?[^\s,;\"']{6,}['\"]?"
+)
+_TRACE_AWS_KEY_RE = re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")
+
+
 def _scrub_trace_text(val: Any, max_len: int = 240) -> str:
     text = " ".join(str(val if val is not None else "").split()).strip()
     if not text:
         return ""
     text = _PII_SECRET_RE.sub("[REDACTED]", text)
+    text = _TRACE_KV_SECRET_RE.sub("[REDACTED]", text)
+    text = _TRACE_AWS_KEY_RE.sub("[REDACTED]", text)
     text = _PII_EMAIL_RE.sub("[EMAIL]", text)
     text = _PII_MOBILE_RE.sub("[PHONE]", text)
     return text[:max_len]

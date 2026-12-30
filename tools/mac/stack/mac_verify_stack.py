@@ -609,8 +609,7 @@ def build_service_env(service: tuple, ctx: dict, application_name: str | None = 
                     env[fin_key] = dev_vars[fin_key]
             dt_cfg = PG_ROOT / "dingtalk-ask.json"
             dt_creds = PG_ROOT / "dingtalk-bot.mac.json"
-            if dt_cfg.is_file():
-                env["TERUISI_DINGTALK_CONFIG_PATH"] = str(dt_cfg)
+            env["TERUISI_DINGTALK_CONFIG_PATH"] = str(dt_cfg)
             if dt_creds.is_file():
                 env["TERUISI_DINGTALK_BOT_CREDENTIALS"] = str(dt_creds)
     if process_role in {"ai_reader", "ai_writer"}:

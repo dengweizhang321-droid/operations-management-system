@@ -54,6 +54,17 @@ WORK_TRACE_SYSTEM_PROMPT = """你正在为超级管理员撰写「每日工作�
 9. 只输出日志草稿，不宣称已代提交钉钉官方工作日志，也不调用任何外部写入。"""
 
 
+def _strip_nul(obj: Any) -> Any:
+    """Strip NUL bytes recursively so PostgreSQL jsonb checks never reject facts_json."""
+    if isinstance(obj, str):
+        return obj.replace("\x00", "")
+    if isinstance(obj, list):
+        return [_strip_nul(item) for item in obj]
+    if isinstance(obj, dict):
+        return {str(k).replace("\x00", ""): _strip_nul(v) for k, v in obj.items()}
+    return obj
+
+
 def _parse_date_range(start_date: str | None, end_date: str | None) -> tuple[str, str, datetime, datetime]:
     default_date = (datetime.now(SHANGHAI).date() - timedelta(days=1)).isoformat()
     s_raw = (start_date or "").strip() if start_date is not None else ""
@@ -701,7 +712,7 @@ def collect_work_traces(
         "git": git,
         "opsSystem": ops_system,
     }
-    return _trim_facts_to_budget(facts, mode=norm_mode)
+    return _trim_facts_to_budget(_strip_nul(facts), mode=norm_mode)
 
 
 def _date_label(facts: dict[str, Any]) -> str:

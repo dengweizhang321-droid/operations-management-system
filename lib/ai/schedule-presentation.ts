@@ -37,6 +37,8 @@ const errors: Record<string, string> = {
   work_trace_bridge_disabled: "本机 5794 工作痕迹桥未启用",
   work_trace_bridge_unreachable: "无法连接本机 5794 工作痕迹桥",
   work_trace_bridge_unconfigured: "本机 5794 工作痕迹桥密钥未配置",
+  work_trace_bridge_error: "本机 5794 工作痕迹桥执行出错",
+  work_trace_request_rejected: "本机 5794 工作痕迹桥拒绝了本次请求",
   tcc_permission_denied: "缺少 macOS 完全磁盘访问权限（FDA）",
 };
 

@@ -470,6 +470,9 @@ def main(argv: list[str] | None = None) -> int:
     if not do_install and not do_kickstart and not args.check:
         args.check = True
 
+    if do_install and not args.no_launchctl and args.python_bin == layout.venv_python and args.bridge_script == layout.app_root / "tools/mac/work_trace_local_bridge.py":
+        layout.require_running_copy()
+
     try:
         res = install_or_verify_launcher(
             app_dir=args.app_dir,
