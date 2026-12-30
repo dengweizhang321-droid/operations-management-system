@@ -360,6 +360,7 @@ _SUBAGENT_STRIPPED_EXTRA_TOOLS = frozenset({
     "delete_personal_memory",
     "archive_personal_memory",
     "query_dingtalk_workspace",
+    "get_daily_work_traces",
 })
 
 

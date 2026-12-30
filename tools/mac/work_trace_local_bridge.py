@@ -338,7 +338,7 @@ def _check_spotlight_status() -> tuple[bool, str | None]:
             [mdutil, "-s", "/"],
             capture_output=True,
             text=True,
-            timeout=2.5,
+            timeout=1.2,
             check=False,
             shell=False,
         )

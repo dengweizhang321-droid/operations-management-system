@@ -3,6 +3,7 @@ import base64
 import json
 import logging
 import os
+from pathlib import Path
 import re
 from datetime import datetime, time as dt_time, timedelta, timezone as utc
 from zoneinfo import ZoneInfo
@@ -13,7 +14,7 @@ from django.conf import settings
 from django.utils import timezone
 from sales.auth import Principal
 
-from . import action_drafts, chat, dingtalk, dingtalk_settings, jzt_advice_push, models as m, reports, scheduled_page_capture, schedule_monitor, shop_followup, system_actions, transport
+from . import action_drafts, chat, daily_work_trace, dingtalk, dingtalk_settings, dws_bridge, jzt_advice_push, models as m, reports, scheduled_page_capture, schedule_monitor, shop_followup, system_actions, transport, work_trace_bridge
 from .configuration import resolve_model
 from .dingtalk_transport import DingTalkDeliveryError
 from .model_capabilities import options as generation_options
@@ -28,6 +29,7 @@ SHANGHAI = ZoneInfo("Asia/Shanghai")
 # on-time run may start 5 minutes late, and its queued sibling expires after 20.
 ANALYSIS_LIMIT_SECONDS = 12 * 60
 
+DAILY_WORK_TRACE_MODE = "daily_work_trace"
 DETERMINISTIC_EXECUTION_MODES = (
     "ops_daily_gap_reconcile",
     "ops_jackyun_link_check",
@@ -40,7 +42,7 @@ DETERMINISTIC_EXECUTION_MODES = (
     "jzt_daily_patrol",
     "shop_followup",
 )
-VALID_EXECUTION_MODES = ("open_analysis", "guangdong_monitor", *DETERMINISTIC_EXECUTION_MODES)
+VALID_EXECUTION_MODES = ("open_analysis", "guangdong_monitor", DAILY_WORK_TRACE_MODE, *DETERMINISTIC_EXECUTION_MODES)
 APPROVED_WORKFLOW_ROBOT_NAME = "志高助手"
 DEFAULT_APPROVED_WORKFLOW_GROUP = "测试群聊"
 
@@ -106,6 +108,49 @@ def record(row):
         "lastRunAt": row.last_run_at.isoformat() if row.last_run_at else None}
 
 
+def _resolve_work_trace_sender_principal(sender: str):
+    """Resolve `sender` staffId via adopted DingTalk settings (config file or access_control directory)."""
+    settings_row = m.AiDingTalkSettings.objects.filter(pk=1).first()
+    if not settings_row:
+        raise AiError("钉钉配置尚未采用，无法核验个人工作痕迹任务的执行账号身份", "access_denied", 403)
+    config_path = os.environ.get("TERUISI_DINGTALK_CONFIG_PATH")
+    if not config_path:
+        runtime_dir = os.environ.get("TERUISI_MAC_RUNTIME")
+        if runtime_dir:
+            candidate = Path(runtime_dir).parent / "pg" / "dingtalk-ask.json"
+            if candidate.is_file():
+                config_path = str(candidate)
+    if config_path:
+        cfg = dingtalk_settings.effective(dingtalk.load_config(config_path))
+        if dingtalk.use_account_directory(cfg):
+            return dingtalk.lookup_bot_principal_from_accounts(cfg["corpId"], sender)
+        binding = next((b for b in cfg.get("bindings") or [] if b.get("senderId") == sender), None)
+        if binding is None:
+            return None
+        return Principal(binding["ownerEmail"], binding["ownerEmail"], binding["role"], binding["scope"])
+    try:
+        identity = json.loads(settings_row.identity_json or "{}")
+    except ValueError:
+        identity = {}
+    corp_id = str(identity.get("corpId") or "").strip()
+    if not corp_id:
+        return None
+    return dingtalk.lookup_bot_principal_from_accounts(corp_id, sender)
+
+
+def _verify_work_trace_sender_binding(sender: str, principal) -> None:
+    dws_bridge.require_l1_admin(principal)
+    bound = _resolve_work_trace_sender_principal(sender)
+    if bound is None:
+        raise AiError("执行账号 staffId 未绑定到当前超级管理员，禁止配置个人工作痕迹任务", "access_denied", 403)
+    if (
+        getattr(bound, "role", None) != "admin"
+        or getattr(bound, "scope", None) is not None
+        or str(getattr(bound, "email", "")).lower() != principal.email.lower()
+    ):
+        raise AiError("个人工作痕迹任务的执行账号必须绑定当前无范围超级管理员本人，禁止冒绑他人 staffId", "access_denied", 403)
+
+
 def listing(principal):
     current_principal(principal, admin=True)
     items = list(m.AiDingTalkSchedule.objects.order_by("-updated_at")[:100])
@@ -117,7 +162,7 @@ def listing(principal):
         | {"dataStatus": run.data_status, "analysisStatus": run.analysis_status,
            "deliveryStatus": run.delivery_status, "stages": json.loads(run.stage_details_json),
            "modelSnapshot": json.loads(run.model_snapshot_json)}
-        for run in runs]}
+        for run in runs], "workTraceBridge": work_trace_bridge.health_probe(timeout=2.5)}
 
 
 def save(body, principal):
@@ -174,6 +219,8 @@ def save(body, principal):
             row = m.AiDingTalkSchedule.objects.select_for_update().filter(pk=identifier(body["id"])).first()
             if not row:
                 raise AiError("任务不存在", "not_found", 404)
+            if row.execution_mode == DAILY_WORK_TRACE_MODE and row.owner_email.lower() != principal.email.lower():
+                raise AiError("个人工作痕迹定时任务仅允许创建人本人修改", "access_denied", 403)
             if integer(body.get("expectedVersion"), "expectedVersion") != row.version:
                 raise AiError("任务已被修改，请刷新", "version_conflict", 409)
             row.version += 1
@@ -194,6 +241,19 @@ def save(body, principal):
             mode = row.execution_mode
         if "thinkingLevel" not in body and row.pk and content_type == "text":
             thinking_level = row.thinking_level
+        if mode == DAILY_WORK_TRACE_MODE:
+            dws_bridge.require_l1_admin(principal)
+            if row.pk and row.owner_email.lower() != principal.email.lower():
+                raise AiError("不能将他人创建的定时任务修改为个人工作痕迹任务", "access_denied", 403)
+            if body["targetType"] != "person" or target != sender:
+                raise AiError("个人工作痕迹任务仅允许投递给执行账号本人单聊", "access_denied", 403)
+            if (
+                body["enabled"]
+                or not row.pk
+                or row.sender_id != sender
+                or row.execution_mode != DAILY_WORK_TRACE_MODE
+            ):
+                _verify_work_trace_sender_binding(sender, principal)
         if mode in DETERMINISTIC_EXECUTION_MODES and body["targetType"] != "group":
             raise AiError("工作流巡检与自动播报任务必须投递到已批准的钉钉群，禁止配置为个人单聊", "access_denied", 403)
         if body["targetType"] == "group" and (
@@ -241,6 +301,8 @@ def run_now(body, principal):
         row = m.AiDingTalkSchedule.objects.select_for_update().filter(pk=identifier(body["id"])).first()
         if not row or not row.enabled:
             raise AiError("任务未启用或不存在", "not_found", 404)
+        if row.execution_mode == DAILY_WORK_TRACE_MODE and row.owner_email.lower() != principal.email.lower():
+            raise AiError("个人工作痕迹定时任务仅允许创建人本人立即执行", "access_denied", 403)
         if row.version != integer(body["expectedVersion"], "expectedVersion"):
             raise AiError("任务版本已变化", "version_conflict", 409)
         if m.AiDingTalkScheduleRun.objects.filter(schedule=row, status__in=["queued"] + list(IN_PROGRESS_STATUSES)).exists():
@@ -969,6 +1031,8 @@ def step(config_reader, sender, media_sender=None, *, min_dispatch_interval_seco
         config = config_reader()
         if row.target_type == "group" and row.target_id not in {g["id"] for g in config["groups"]}:
             raise AiError("目标群已撤销", "access_denied", 403)
+        if row.execution_mode == DAILY_WORK_TRACE_MODE and (row.target_type != "person" or row.target_id != row.sender_id):
+            raise AiError("个人工作痕迹任务仅允许投递给执行账号本人单聊", "access_denied", 403)
         if row.execution_mode in DETERMINISTIC_EXECUTION_MODES:
             _validate_deterministic_group_binding(row.target_type, row.target_id, config)
         return config, dingtalk.principal_for(config, row.sender_id)
@@ -976,12 +1040,15 @@ def step(config_reader, sender, media_sender=None, *, min_dispatch_interval_seco
     bound_model = None
     snapshot = None
     facts = None
+    trace_facts = None
     post_delivery_commit = None
     principal = session = None
     try:
         config, principal = live()
-        if row.content_type != "text" and (principal.email.lower() != row.owner_email.lower() or principal.role != "admin" or principal.scope is not None):
-            raise AiError("媒体任务只允许创建管理员本人无范围限制的绑定账号执行", "access_denied", 403)
+        if (row.content_type != "text" or row.execution_mode == DAILY_WORK_TRACE_MODE) and (
+            principal.email.lower() != row.owner_email.lower() or principal.role != "admin" or principal.scope is not None
+        ):
+            raise AiError("媒体或个人工作痕迹任务只允许创建管理员本人无范围限制的绑定账号执行", "access_denied", 403)
         session_key = digest(["schedule", config, row.id, version, run.id, row.sender_id, row.target_type, row.target_id, principal.email, principal.scope])
         with mutation(principal):
             session, _ = m.AiDingTalkSession.objects.get_or_create(pk=session_key, defaults={
@@ -1092,6 +1159,29 @@ def step(config_reader, sender, media_sender=None, *, min_dispatch_interval_seco
                             locked_task.save(update_fields=["last_run_at"])
                         return True
                     analysis_args["scheduled_analysis"] = {"facts": facts, "systemPrompt": schedule_monitor.SYSTEM_PROMPT}
+                elif row.execution_mode == DAILY_WORK_TRACE_MODE:
+                    active_phase = "data"
+                    stage(run, "data", "running")
+                    business_date = (run.scheduled_at.astimezone(SHANGHAI).date() - timedelta(days=1)).isoformat()
+                    trace_facts = daily_work_trace.collect_work_traces(
+                        principal,
+                        start_date=business_date,
+                        end_date=business_date,
+                        include_doc_snippets=True,
+                        budget_seconds=40,
+                        mode="scheduled",
+                    )
+                    channel_guard()
+                    with mutation(principal):
+                        run.facts_json = canonical(trace_facts)
+                        run.save(update_fields=["facts_json"])
+                    if trace_facts.get("allExternalSourcesFailed"):
+                        raise AiError("钉钉、电脑文件与浏览器三路来源均不可用，未生成空白日志草稿", "work_trace_sources_unavailable", 503)
+                    stage(run, "data", "succeeded")
+                    analysis_args["scheduled_analysis"] = {
+                        "facts": trace_facts,
+                        "systemPrompt": daily_work_trace.WORK_TRACE_SYSTEM_PROMPT,
+                    }
                 else:
                     stage(run, "data", "not_required", "data_within_open_analysis")
                 if late_only:
@@ -1118,9 +1208,26 @@ def step(config_reader, sender, media_sender=None, *, min_dispatch_interval_seco
                                 "requestedThinkingLevel": row.thinking_level,
                                 "effectiveThinkingLevel": (answer.get("scheduledThinkingLevel") or {}).get("effective")})
                             run.save(update_fields=["model_snapshot_json"])
-                    if facts:
+                    if row.execution_mode == "guangdong_monitor":
                         content = dingtalk.plain_reply(schedule_monitor.render(facts, answer["reply"], schedule_monitor.late_room(late)), truncate=False)
                         content = schedule_monitor.with_extras(content, facts, late)
+                        _withhold_run_codes(principal, session, run, answer.get("draftIds"))
+                    elif row.execution_mode == DAILY_WORK_TRACE_MODE:
+                        channel_guard()
+                        full_md = daily_work_trace.render_archive_markdown(trace_facts, answer["reply"])
+                        bdate = str(
+                            trace_facts.get("endDate")
+                            or trace_facts.get("startDate")
+                            or (run.scheduled_at.astimezone(SHANGHAI).date() - timedelta(days=1)).isoformat()
+                        )
+                        try:
+                            archive_result = work_trace_bridge.archive_markdown(bdate, full_md, principal)
+                        except Exception as archive_err:
+                            archive_result = {"ok": False, "error": (str(archive_err).strip() or type(archive_err).__name__)[:200]}
+                        content = dingtalk.plain_reply(
+                            daily_work_trace.render_dingtalk_reply(trace_facts, answer["reply"], archive_result=archive_result),
+                            truncate=True,
+                        )
                         _withhold_run_codes(principal, session, run, answer.get("draftIds"))
                     else:
                         content = dingtalk.plain_reply(_with_answer_drafts(answer["reply"], answer, principal))
@@ -1157,7 +1264,7 @@ def step(config_reader, sender, media_sender=None, *, min_dispatch_interval_seco
 
         def delivery_guard():
             channel_guard()
-            if facts:
+            if row.execution_mode == "guangdong_monitor" and facts:
                 current = schedule_monitor.collect(principal, run.id, facts["businessDate"], channel_guard, verify=True)
                 if current != facts:
                     raise AiError("来源在分析后变化，本次未投递", "schedule_source_changed", 409)

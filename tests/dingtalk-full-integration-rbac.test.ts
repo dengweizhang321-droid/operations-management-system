@@ -18,6 +18,7 @@ const L1_ADMIN_TOOLS = [
   "prepare_dingtalk_action_draft",
   "generate_business_file",
   "get_system_autoimport_status",
+  "get_daily_work_traces",
 ] as const;
 
 const l1Admin: AppPrincipal = {
@@ -45,7 +46,7 @@ const l3Colleague: AppPrincipal = {
   scope: { warehouses: [], channels: [], platforms: [] },
 };
 
-test("L1 admin sees all 4 DingTalk/file/system tools on ai_chat & dingtalk_chat; L2/L3 see zero", () => {
+test("L1 admin sees all 5 DingTalk/file/system/work-trace tools on ai_chat & dingtalk_chat; L2/L3 see zero", () => {
   for (const surface of ["ai_chat", "dingtalk_chat"] as const) {
     const l1Names = new Set(getToolsForPrincipal(l1Admin, surface).map((t) => t.name));
     for (const name of L1_ADMIN_TOOLS) {
@@ -61,6 +62,13 @@ test("L1 admin sees all 4 DingTalk/file/system tools on ai_chat & dingtalk_chat;
         assert.ok(!names.has(name), `RBAC LEAK: ${label} saw ${name} on ${surface}`);
       }
     }
+  }
+  for (const blockedSurface of ["codex_mcp", "pi_agent", "ai_agent"] as const) {
+    const names = new Set(getToolsForPrincipal(l1Admin, blockedSurface).map((t) => t.name));
+    assert.ok(
+      !names.has("get_daily_work_traces"),
+      `SURFACE LEAK: get_daily_work_traces must never be exposed on ${blockedSurface}`,
+    );
   }
 });
 
