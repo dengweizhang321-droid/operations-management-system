@@ -1756,16 +1756,20 @@ def _handle_trace_dingtalk_daily(p: dict[str, Any]) -> tuple[int, dict[str, Any]
         st = "error"
         direct_targets: list[dict[str, str]] = []
         try:
+            page_limit = "25" if budget_seconds > 22 else "6"
+            conv_cap = 22 if budget_seconds > 22 else 12
             st, data = _run_bounded(
                 "conversations",
                 [
                     "chat", "+recent-conversations",
                     "--start", start_iso,
                     "--end", end_iso,
-                    "--limit", "50",
-                    "--page-limit", "2",
+                    "--limit", "100",
+                    "--page-limit", page_limit,
+                    "--page-delay", "0",
                     "--format", "json",
                 ],
+                cap=conv_cap,
             )
             if st != "ok":
                 return st, {"items": [], "cidMap": {}}
@@ -1919,7 +1923,7 @@ def _handle_trace_dingtalk_daily(p: dict[str, Any]) -> tuple[int, dict[str, Any]
         return "ok", msgs[:40]
 
     def task_direct_messages() -> tuple[str, list[dict[str, Any]]]:
-        wait_conv = min(13.0, max(0.1, deadline - time.monotonic() - 0.5))
+        wait_conv = min(23.0 if budget_seconds > 22 else 13.0, max(0.1, deadline - time.monotonic() - 0.5))
         if not conv_ready.wait(timeout=wait_conv):
             _add_warning("directMessages: conversations_wait_timeout")
             return "timeout", []
