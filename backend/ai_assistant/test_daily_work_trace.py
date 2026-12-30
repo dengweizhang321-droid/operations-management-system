@@ -953,7 +953,7 @@ class DailyWorkTraceTests(TestCase):
         # Archive markdown 450 KB cap
         huge_md = daily_work_trace.render_archive_markdown(sched_facts, "完成工作：\n\n" + ("1、测试超长日志内容\n" * 20000))
         self.assertLessEqual(len(huge_md.encode("utf-8")), daily_work_trace.ARCHIVE_MAX_UTF8_BYTES)
-        self.assertEqual(daily_work_trace.SCHEDULED_MAX_UTF8_BYTES, 76_000)
+        self.assertEqual(daily_work_trace.SCHEDULED_MAX_UTF8_BYTES, 110_000)
 
     # ------------------------------------------------------------------
     # 9. M-3 error propagation & L-2 defused DingTalk reply safety

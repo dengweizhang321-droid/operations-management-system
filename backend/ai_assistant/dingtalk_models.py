@@ -119,6 +119,7 @@ class AiDingTalkSchedule(models.Model):
     source_ref = models.CharField(max_length=160, default="")
     model_id = models.TextField(default="")
     execution_mode = models.CharField(max_length=32, default="open_analysis")
+    delivery_channel = models.CharField(max_length=16, default="dingtalk")
     thinking_level = models.CharField(max_length=16, default="")
     cadence = models.CharField(max_length=8)
     hour = models.PositiveSmallIntegerField()
@@ -153,6 +154,7 @@ class AiDingTalkScheduleRun(models.Model):
     facts_json = models.TextField(default="{}")
     content_text = models.TextField(default="")
     stage_details_json = models.TextField(default="{}")
+    conversation_id = models.CharField(max_length=64, default="")
     created_at = models.DateTimeField(default=timezone.now)
     completed_at = models.DateTimeField(null=True)
 

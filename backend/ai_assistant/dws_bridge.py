@@ -60,6 +60,7 @@ READONLY_COMMANDS = frozenset({
     "contact.by_mobile",
     # Daily work trace aggregation (read-only)
     "trace.dingtalk_daily",
+    "trace.dingtalk_mentions",
 })
 
 WRITE_CONFIRM_COMMANDS = frozenset({
@@ -236,7 +237,7 @@ def check_write_answer(response: Any) -> None:
 
 def call_readonly(command: str, params: dict[str, Any], principal, *, timeout: float = 45.0) -> dict[str, Any]:
     require_l1_admin(principal)
-    if command == "trace.dingtalk_daily":
+    if command in ("trace.dingtalk_daily", "trace.dingtalk_mentions"):
         from . import work_trace_bridge
         work_trace_bridge.require_human_l1_admin(principal)
     if command not in READONLY_COMMANDS:

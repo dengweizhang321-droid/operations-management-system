@@ -8,7 +8,7 @@ Security & boundary guarantees:
   3) Ops system local actions strictly read-only from `ai_confirmed_action_drafts` (never non-`ai_*` domain tables).
 - Explicit `sourceStatus`, `sourceAlerts`, and `allExternalSourcesFailed` so missing/TCC-denied sources
   are always surfaced prominently and never silently fabricated.
-- Progressive structural JSON budget trimming (`<= 76,000` UTF-8 bytes for `scheduled`,
+- Progressive structural JSON budget trimming (`<= 110,000` UTF-8 bytes for `scheduled`,
   `<= 34,000` chars for `interactive`) that never corrupts JSON.
 """
 from __future__ import annotations
@@ -28,30 +28,37 @@ from .project_models import AiConfirmedActionDraft
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 _DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
-SCHEDULED_MAX_UTF8_BYTES = 76_000
+SCHEDULED_MAX_UTF8_BYTES = 110_000
 INTERACTIVE_MAX_CHARS = 34_000
 ARCHIVE_MAX_UTF8_BYTES = 450 * 1024
 DINGTALK_MAX_REPLY_CHARS = 2700
 
-WORK_TRACE_SYSTEM_PROMPT = """你正在为超级管理员撰写「每日工作日志草稿」，必须严格依据本轮 `<verified_monitor_facts>`（即 `verified_work_trace_facts`）中的实证痕迹，按《规划汇报与工作日志》第四节口径整理输出。
+WORK_TRACE_SYSTEM_PROMPT = """你正在为超级管理员撰写「每日工作日志草稿」，必须严格依据本轮 `<verified_monitor_facts>`（即 `verified_work_trace_facts`）中的实证痕迹，按《规划汇报与工作日志》第四节与实战复盘口径整理输出。
 
 【输出格式硬要求】
-1. 严格以如下格式输出（不要加多余寒暄、不要输出 Markdown 管道表格 `|---|`）：
+1. 开头显式写明两行日期，再空一行进入正文（不要多余寒暄、不要输出 Markdown 管道表格 `|---|`）：
+事实日期：<startDate>（若跨多日写 startDate ~ endDate）
+填写日期：<事实日期次日或当天，对照 collectedAt 日期>
+
 完成工作：
 
 1、……
 2、……
-2. 正常整理 6–10 条；若当日实际工作事项少于 6 条，按实写出，绝不为了凑数而拆分或编造。
-3. 按业务重要性从高到低排序：核心经营决策、重点项目推进、线上系统研发与排障、跨部门协同与产出文件放前面，常规日常核查放后面。
-4. 明确区分工作状态，严禁把「仅打开查阅」或「仅浏览了解」包装成已完成交付：
-   - 已交付/已落地/已执行：写明具体产出、结论或完成动作（标注「已完成」或直接陈述完成结果）；
+2. 按业务重要性从高到低输出简洁编号列表（正常 6–10 条；若当日实际工作事项少于 6 条，按实写出，绝不凑数或编造），保留可追溯的时间与文件名，明确区分状态：
+   - 已交付/已落地/已执行：写明具体产出、结论或完成动作（标注「已完成」或陈述完成结果）；
    - 持续推进/讨论中：明确标注「推进中」及当日实际进展；
-   - 仅查看文档/浏览页面/检索信息：仅在确有业务价值时合并概括，并明确标注「仅查阅」或「已了解/调研」。
-5. 前日日志排重：对照 `dingtalk.recentReports` 中近几日已汇报事项，若某旧项在目标日期无任何新增沟通、文件修改或执行进展，必须排除；若有新进展，只写目标日期的新增推进。
-6. 严格时间边界：只汇总目标事实日期（`startDate` 至 `endDate`）的真实工作，绝不倒填次日成果，也不要把非目标日事项混入。
-7. 诚实处理缺失来源：若 `sourceStatus` 或 `sourceAlerts` 标明某来源（如钉钉、电脑文件或 Chrome 浏览记录）未读到、不可达或缺少 macOS 完全磁盘访问权限（FDA），严禁编造或推测该来源下的任何工作内容；如有必要，可在末尾简注「（注：未读到来源未纳入统计）」。
-8. 隐私与安全脱敏：严禁输出密钥、Token、Cookie、内部凭据、未脱敏原始私聊全文或与工作无关的个人浏览记录。
-9. 只输出日志草稿，不宣称已代提交钉钉官方工作日志，也不调用任何外部写入。"""
+   - 仅查看文档/浏览页面/检索信息：仅在确有业务价值时合并概括，明确标注「仅查阅」。
+3. 备货计划规则：对照 `dingtalk.stockPlanMessages`（`志高/特睿思备货计划群`），按商品名称和规格编码逐条区分品牌——志高商品的备货计入本人工作（写明商品、规格、数量、供应商、跟进人）；特睿思商品的备货不写入日志；品牌不明的列入附注待确认。群通知只证明备货计划已下发，无其他实证绝不写“已下单/已到货”。
+4. 全量工作私聊规则：对照 `dingtalk.directMessages` 逐人核对来件、问题、请求与反馈——本人有回复或处理证据的写明实际动作；收到但未见本人回复/处理的列入附注「私聊来件待跟进」；本人自传（`isSelfTransfer=true`）仅作传输备份；绝不把对方或同事的成果算作本人完成。
+5. 研发与上线三日期区分：对照 `opsSystem.publishedReceipt`（`MAC-PUBLISHED.json`）与 `git.commits`，严格区分开发提交、合并、上线三个日期；只有当日成功的生产发布回执（`publishedAt` 在目标日期且状态成功）才能证明当日上线，无当日成功回执绝不写成当日已上线。
+6. 前日日志排重：对照 `dingtalk.recentReports` 排除无新增进展的旧项；若有新进展，只写目标日期的新增推进。
+7. 末尾附简洁说明，覆盖四小块（无内容项可简写「无」或从略）：
+   - 私聊来件与回复情况（含待跟进）
+   - 同事和群内进展（非本人产出）
+   - 未完成事项
+   - 来源缺口（依据 `sourceStatus` / `sourceAlerts` 如实披露，严禁编造缺失来源内容）
+8. 归档与提交口径：系统会自动将本草稿归档至系统 AI 对话与本机台账文件，不要在正文或注脚里写“未执行本机台账写入”或“本轮未写入台账”；只需在需要时说明本草稿不自动代交钉钉官方日志即可。
+9. 隐私脱敏：严禁输出密钥、Token、Cookie、内部凭据、未脱敏原始私聊全文、手机号或与工作无关的个人浏览记录。"""
 
 
 def _strip_nul(obj: Any) -> Any:
@@ -104,6 +111,8 @@ def _empty_dingtalk(status: str, error: str = "") -> dict[str, Any]:
         "chatFiles": [],
         "conversations": [],
         "projectGroupMessages": [],
+        "stockPlanMessages": [],
+        "directMessages": [],
         "driveRecent": {"edited": [], "viewed": []},
         "oa": {"submitted": [], "executed": []},
         "calendar": [],
@@ -198,6 +207,8 @@ def _collect_dingtalk_track(
         "chatFiles": list(payload.get("chatFiles") or []),
         "conversations": list(payload.get("conversations") or []),
         "projectGroupMessages": list(payload.get("projectGroupMessages") or []),
+        "stockPlanMessages": list(payload.get("stockPlanMessages") or []),
+        "directMessages": list(payload.get("directMessages") or []),
         "driveRecent": {
             "edited": list(drive_raw.get("edited") or []),
             "viewed": list(drive_raw.get("viewed") or []),
@@ -293,7 +304,7 @@ def _collect_local_track(
             False,
             _empty_chrome(st, msg),
             False,
-            {"status": st, "commits": []},
+            {"status": st, "commits": [], "publishedReceipt": None},
         )
     except Exception as err:
         msg = f"{type(err).__name__}: {err}"[:200]
@@ -302,7 +313,7 @@ def _collect_local_track(
             False,
             _empty_chrome("partial_error", msg),
             False,
-            {"status": "partial_error", "commits": []},
+            {"status": "partial_error", "commits": [], "publishedReceipt": None},
         )
 
     if not isinstance(resp, dict) or resp.get("ok") is not True:
@@ -316,7 +327,7 @@ def _collect_local_track(
             False,
             _empty_chrome("partial_error", msg),
             False,
-            {"status": "partial_error", "commits": []},
+            {"status": "partial_error", "commits": [], "publishedReceipt": None},
         )
 
     warnings = [str(w)[:200] for w in (resp.get("warnings") or []) if w] if isinstance(resp.get("warnings"), list) else []
@@ -348,9 +359,11 @@ def _collect_local_track(
         "downloads": list(chrome_raw.get("downloads") or []),
     }
 
+    raw_pub = git_raw.get("publishedReceipt")
     git = {
         "status": str(git_raw.get("status") or "unconfigured"),
         "commits": list(git_raw.get("commits") or []),
+        "publishedReceipt": raw_pub if isinstance(raw_pub, dict) else None,
     }
     return local_files, f_usable, chrome, c_usable, git
 
@@ -462,6 +475,8 @@ def _compute_summary_counts(
     oa = dingtalk.get("oa") or {}
     return {
         "dingtalkMessages": len(dingtalk.get("sentMessages") or []) + proj_msgs,
+        "dingtalkStockPlan": len(dingtalk.get("stockPlanMessages") or []),
+        "dingtalkDirectPeers": len(dingtalk.get("directMessages") or []),
         "dingtalkFiles": len(dingtalk.get("chatFiles") or []),
         "dingtalkDocs": len(drive.get("edited") or []) + len(drive.get("viewed") or []),
         "dingtalkOa": len(oa.get("submitted") or []) + len(oa.get("executed") or []),
@@ -528,6 +543,7 @@ def _trim_facts_to_budget(facts: dict[str, Any], *, mode: str) -> dict[str, Any]
         ("localFiles.modifiedOrCreated", lambda f: f["localFiles"]["modifiedOrCreated"], (35, 20, 10, 4)),
         ("chrome.downloads", lambda f: f["chrome"]["downloads"], (25, 12, 5, 2)),
         ("dingtalk.recentReports", lambda f: f["dingtalk"]["recentReports"], (6, 4, 2, 1)),
+        ("dingtalk.stockPlanMessages", lambda f: f["dingtalk"]["stockPlanMessages"], (35, 20, 10, 4)),
         ("dingtalk.driveRecent.edited", lambda f: f["dingtalk"]["driveRecent"]["edited"], (15, 8, 4, 2)),
         ("dingtalk.oa.submitted", lambda f: f["dingtalk"]["oa"]["submitted"], (15, 8, 4, 2)),
         ("dingtalk.oa.executed", lambda f: f["dingtalk"]["oa"]["executed"], (15, 8, 4, 2)),
@@ -554,6 +570,24 @@ def _trim_facts_to_budget(facts: dict[str, Any], *, mode: str) -> dict[str, Any]
         if not _over():
             return trimmed
 
+        # Trim nested directMessages (per-peer messages first, then peer count)
+        dm_peers = trimmed.get("dingtalk", {}).get("directMessages") or []
+        dm_msg_cap = (12, 6, 3, 1)[round_idx]
+        dm_peer_cap = (20, 12, 6, 3)[round_idx]
+        dm_removed = 0
+        for peer in dm_peers:
+            if isinstance(peer, dict) and isinstance(peer.get("messages"), list):
+                msgs = peer["messages"]
+                if len(msgs) > dm_msg_cap:
+                    dm_removed += len(msgs) - dm_msg_cap
+                    del msgs[dm_msg_cap:]
+        if isinstance(dm_peers, list) and len(dm_peers) > dm_peer_cap:
+            dm_removed += len(dm_peers) - dm_peer_cap
+            del dm_peers[dm_peer_cap:]
+        _note("dingtalk.directMessages", dm_removed)
+        if not _over():
+            return trimmed
+
         for label, getter, caps in list_targets:
             lst = getter(trimmed)
             cap = caps[round_idx]
@@ -570,6 +604,7 @@ def _trim_facts_to_budget(facts: dict[str, Any], *, mode: str) -> dict[str, Any]
             return trimmed
         for seq in (
             trimmed["dingtalk"]["sentMessages"],
+            trimmed["dingtalk"]["stockPlanMessages"],
             trimmed["dingtalk"]["recentReports"],
             trimmed["localFiles"]["modifiedOrCreated"],
             trimmed["chrome"]["visits"],
@@ -587,6 +622,11 @@ def _trim_facts_to_budget(facts: dict[str, Any], *, mode: str) -> dict[str, Any]
                 for m in grp.get("messages") or []:
                     if isinstance(m, dict) and isinstance(m.get("text"), str) and len(m["text"]) > max_len:
                         m["text"] = m["text"][:max_len]
+        for peer in trimmed["dingtalk"].get("directMessages") or []:
+            if isinstance(peer, dict):
+                for m in peer.get("messages") or []:
+                    if isinstance(m, dict) and isinstance(m.get("text"), str) and len(m["text"]) > max_len:
+                        m["text"] = m["text"][:max_len]
 
     # Pass 4: emergency tail clear on detail arrays while preserving metadata/alerts/status
     if _over():
@@ -601,6 +641,10 @@ def _trim_facts_to_budget(facts: dict[str, Any], *, mode: str) -> dict[str, Any]
         if isinstance(pg, list) and pg:
             _note("dingtalk.projectGroupMessages", len(pg))
             pg.clear()
+        dm = trimmed["dingtalk"].get("directMessages")
+        if isinstance(dm, list) and dm:
+            _note("dingtalk.directMessages", len(dm))
+            dm.clear()
 
     return trimmed
 
@@ -619,16 +663,16 @@ def collect_work_traces(
     norm_mode = "scheduled" if mode == "scheduled" else "interactive"
     s_date, e_date, start_utc, end_utc = _parse_date_range(start_date, end_date)
 
-    max_budget = 40 if norm_mode == "scheduled" else 22
+    max_budget = 60 if norm_mode == "scheduled" else 22
     try:
         eff_budget = max(5, min(int(budget_seconds), max_budget))
     except (TypeError, ValueError):
-        eff_budget = 40 if norm_mode == "scheduled" else 20
+        eff_budget = 60 if norm_mode == "scheduled" else 20
 
-    dingtalk_budget = min(35, eff_budget - 3) if norm_mode == "scheduled" else min(18, max(5, eff_budget - 2))
-    dingtalk_timeout = min(45.0, float(eff_budget) + 1.0)
-    local_budget = min(32, eff_budget - 3) if norm_mode == "scheduled" else min(16, max(5, eff_budget - 2))
-    local_timeout = float(min(38.0, eff_budget)) if norm_mode == "scheduled" else float(min(21.5, eff_budget))
+    dingtalk_budget = min(52, eff_budget - 4) if norm_mode == "scheduled" else min(18, max(5, eff_budget - 2))
+    dingtalk_timeout = min(62.0, float(eff_budget) + 2.0) if norm_mode == "scheduled" else min(23.0, float(eff_budget) + 1.0)
+    local_budget = min(40, eff_budget - 4) if norm_mode == "scheduled" else min(16, max(5, eff_budget - 2))
+    local_timeout = float(min(48.0, eff_budget)) if norm_mode == "scheduled" else float(min(21.5, eff_budget))
 
     started = time.monotonic()
     deadline = started + float(eff_budget)
@@ -671,7 +715,7 @@ def collect_work_traces(
                 msg = f"{type(err).__name__}: {err}"[:200]
                 local_files = _empty_local_files("partial_error", msg)
                 chrome = _empty_chrome("partial_error", msg)
-                git = {"status": "partial_error", "commits": []}
+                git = {"status": "partial_error", "commits": [], "publishedReceipt": None}
                 files_usable = False
                 chrome_usable = False
         else:
@@ -679,11 +723,13 @@ def collect_work_traces(
             msg = "本机工作痕迹桥采集超出总时间预算"
             local_files = _empty_local_files("bridge_unreachable", msg)
             chrome = _empty_chrome("bridge_unreachable", msg)
-            git = {"status": "bridge_unreachable", "commits": []}
+            git = {"status": "bridge_unreachable", "commits": [], "publishedReceipt": None}
             files_usable = False
             chrome_usable = False
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
+
+    ops_system["publishedReceipt"] = git.get("publishedReceipt")
 
     source_status = {
         "dingtalk": dingtalk["status"],
@@ -737,7 +783,8 @@ def render_archive_markdown(facts: dict[str, Any], model_reply: str) -> str:
         f"- **采集模式**：{facts.get('mode') or 'scheduled'}",
         f"- **来源状态**：钉钉 `{status_map.get('dingtalk', 'unknown')}` | 电脑文件 `{status_map.get('localFiles', 'unknown')}` | Chrome `{status_map.get('chrome', 'unknown')}` | 运营系统 `{status_map.get('opsSystem', 'unknown')}`",
         (
-            f"- **汇总计数**：钉钉消息 {counts.get('dingtalkMessages', 0)} · 聊天文件 {counts.get('dingtalkFiles', 0)} · "
+            f"- **汇总计数**：钉钉消息 {counts.get('dingtalkMessages', 0)} · 备货群 {counts.get('dingtalkStockPlan', 0)} · "
+            f"私聊联系人 {counts.get('dingtalkDirectPeers', 0)} · 聊天文件 {counts.get('dingtalkFiles', 0)} · "
             f"云盘文档 {counts.get('dingtalkDocs', 0)} · 审批 {counts.get('dingtalkOa', 0)} · "
             f"电脑产出 {counts.get('localFilesModified', 0)} · 仅查阅 {counts.get('localFilesViewed', 0)} · "
             f"Chrome 浏览 {counts.get('chromeVisits', 0)} · 下载 {counts.get('chromeDownloads', 0)} · "
@@ -783,6 +830,28 @@ def render_archive_markdown(facts: dict[str, Any], model_reply: str) -> str:
             for m in grp["messages"]:
                 if isinstance(m, dict):
                     sec2_lines.append(f"- [{m.get('sentAt') or '-'}] {m.get('senderName') or ''}：{m.get('text') or ''}")
+    stock_plan_msgs = dt.get("stockPlanMessages") or []
+    if stock_plan_msgs:
+        sec2_lines.append(f"### 备货计划群明细（{len(stock_plan_msgs)}）")
+        for m in stock_plan_msgs:
+            if isinstance(m, dict):
+                sec2_lines.append(f"- [{m.get('sentAt') or '-'}] {m.get('senderName') or ''}：{m.get('text') or ''}")
+    direct_peers = dt.get("directMessages") or []
+    if direct_peers:
+        sec2_lines.append(f"### 全量工作私聊明细（{len(direct_peers)} 位联系人）")
+        for peer in direct_peers:
+            if not isinstance(peer, dict):
+                continue
+            pname = peer.get("peerName") or "未知联系人"
+            if peer.get("isSelfTransfer"):
+                tag = "本人自传备份"
+            else:
+                tag = f"收 {peer.get('receivedCount', 0)} / 发 {peer.get('sentCount', 0)} · {'本人已回复' if peer.get('repliedByMe') else '未见本人回复'}"
+            sec2_lines.append(f"#### {pname}（{tag}）")
+            for m in peer.get("messages") or []:
+                if isinstance(m, dict):
+                    dir_label = "我发" if m.get("direction") == "sent" else "来件"
+                    sec2_lines.append(f"- [{m.get('sentAt') or '-'}] ({dir_label}) {m.get('senderName') or ''}：{m.get('text') or ''}")
     chat_files = dt.get("chatFiles") or []
     if chat_files:
         sec2_lines.append(f"### 聊天收发文件（{len(chat_files)}）")
@@ -905,6 +974,17 @@ def render_archive_markdown(facts: dict[str, Any], model_reply: str) -> str:
         for c in commits:
             if isinstance(c, dict):
                 sec5_lines.append(f"- [{c.get('committedAt') or '-'}] `{c.get('hash') or ''}` {c.get('subject') or ''}")
+    pub_receipt = ops.get("publishedReceipt") or git.get("publishedReceipt")
+    if isinstance(pub_receipt, dict) and pub_receipt:
+        sec5_lines.append("### 最近生产发布回执（MAC-PUBLISHED.json）")
+        restarted_list = pub_receipt.get("restarted")
+        restarted_str = "、".join(str(x) for x in restarted_list) if isinstance(restarted_list, list) and restarted_list else "-"
+        sec5_lines.append(
+            f"- 状态：`{pub_receipt.get('status') or '-'}` · 提交：`{pub_receipt.get('commit') or '-'}` · "
+            f"发布时间：{pub_receipt.get('publishedAt') or '-'} · 重启：{restarted_str}"
+        )
+        if pub_receipt.get("subject"):
+            sec5_lines.append(f"- 提交说明：{pub_receipt.get('subject')}")
     if len(sec5_lines) == 2:
         sec5_lines.append("（当日无运营系统执行动作或 Git 提交记录）")
     sec5_lines.append("")
@@ -943,17 +1023,77 @@ def render_archive_markdown(facts: dict[str, Any], model_reply: str) -> str:
     return full
 
 
-def render_dingtalk_reply(
+def render_ai_chat_reply(
     facts: dict[str, Any],
     model_reply: str,
     *,
     archive_result: dict[str, Any] | None = None,
 ) -> str:
+    """Render complete untruncated Markdown for native web AI Chat conversation."""
+    dlabel = _date_label(facts)
+    collected_at = str(facts.get("collectedAt") or datetime.now(SHANGHAI).isoformat(timespec="seconds"))
+    status_map = facts.get("sourceStatus") if isinstance(facts.get("sourceStatus"), dict) else {}
+    counts = facts.get("summaryCounts") if isinstance(facts.get("summaryCounts"), dict) else {}
+
+    lines = [
+        f"# 每日工作日志草稿（{dlabel}）",
+        "",
+        f"> **事实日期**：{dlabel} ｜ **采集时间**：{collected_at}（上海）",
+        (
+            f"> **四路采集摘要**：钉钉（消息 {counts.get('dingtalkMessages', 0)} / 备货群 {counts.get('dingtalkStockPlan', 0)} / "
+            f"私聊 {counts.get('dingtalkDirectPeers', 0)} 人 / 文件 {counts.get('dingtalkFiles', 0)} / 文档 {counts.get('dingtalkDocs', 0)} / 审批 {counts.get('dingtalkOa', 0)}）"
+            f" · 电脑文件（产出 {counts.get('localFilesModified', 0)} / 仅查阅 {counts.get('localFilesViewed', 0)}）"
+            f" · Chrome（浏览 {counts.get('chromeVisits', 0)} / 下载 {counts.get('chromeDownloads', 0)}）"
+            f" · 系统/Git（操作 {counts.get('opsActions', 0)} / 提交 {counts.get('gitCommits', 0)}）"
+        ),
+        (
+            f"> **来源状态**：钉钉 `{status_map.get('dingtalk', 'unknown')}` ｜ 电脑文件 `{status_map.get('localFiles', 'unknown')}` ｜ "
+            f"Chrome `{status_map.get('chrome', 'unknown')}` ｜ 运营系统 `{status_map.get('opsSystem', 'unknown')}`"
+        ),
+    ]
+
+    alerts = [str(a).strip() for a in (facts.get("sourceAlerts") or []) if str(a).strip()]
+    if alerts:
+        lines.append("")
+        lines.append("### ⚠️ 来源缺失提醒")
+        for a in alerts:
+            lines.append(f"- {a if a.startswith('⚠️') else f'⚠️ {a}'}")
+
+    body = (model_reply or "").strip() or "（无模型日志正文）"
+    lines.append("")
+    lines.append(body)
+
+    if archive_result is not None:
+        lines.append("")
+        lines.append("---")
+        if archive_result.get("ok") is True and archive_result.get("relativePath"):
+            rel_path = str(archive_result["relativePath"]).strip()
+            lines.append(f"📁 **完整痕迹台账已归档本机**：`{rel_path}`")
+        else:
+            err = str(archive_result.get("error") or archive_result.get("message") or "未知错误").strip()
+            lines.append(f"⚠️ **本机台账落盘失败**：{err}")
+
+    return "\n".join(lines).strip()
+
+
+def render_dingtalk_reply(
+    facts: dict[str, Any],
+    model_reply: str,
+    *,
+    archive_result: dict[str, Any] | None = None,
+    ai_chat_delivered: bool = False,
+) -> str:
     """Render DingTalk 1:1 DM reply strictly <= 2,700 chars with pinned alerts & truthful archive status."""
     dlabel = _date_label(facts)
     now_hm = datetime.now(SHANGHAI).strftime("%H:%M")
     counts = facts.get("summaryCounts") if isinstance(facts.get("summaryCounts"), dict) else {}
-    dt_cnt = int(counts.get("dingtalkMessages", 0)) + int(counts.get("dingtalkFiles", 0)) + int(counts.get("dingtalkDocs", 0)) + int(counts.get("dingtalkOa", 0))
+    dt_cnt = (
+        int(counts.get("dingtalkMessages", 0))
+        + int(counts.get("dingtalkStockPlan", 0))
+        + int(counts.get("dingtalkFiles", 0))
+        + int(counts.get("dingtalkDocs", 0))
+        + int(counts.get("dingtalkOa", 0))
+    )
     file_cnt = int(counts.get("localFilesModified", 0)) + int(counts.get("localFilesViewed", 0))
     chrome_cnt = int(counts.get("chromeVisits", 0)) + int(counts.get("chromeDownloads", 0))
     sys_cnt = int(counts.get("opsActions", 0)) + int(counts.get("gitCommits", 0))
@@ -973,14 +1113,17 @@ def render_dingtalk_reply(
         if len(alerts_block) > 520:
             alerts_block = alerts_block[:515].rstrip() + "…"
 
-    footer = ""
+    footer_lines: list[str] = []
     if archive_result is not None:
         if archive_result.get("ok") is True and archive_result.get("relativePath"):
             rel_path = str(archive_result["relativePath"]).strip()[:220]
-            footer = dingtalk.defuse(f"📁 完整痕迹台账已归档本机：{rel_path}")
+            footer_lines.append(dingtalk.defuse(f"📁 完整痕迹台账已归档本机：{rel_path}"))
         else:
             err = str(archive_result.get("error") or archive_result.get("message") or "未知错误").strip()[:160]
-            footer = dingtalk.defuse(f"⚠️ 本机台账落盘失败：{err}")
+            footer_lines.append(dingtalk.defuse(f"⚠️ 本机台账落盘失败：{err}"))
+    if ai_chat_delivered:
+        footer_lines.append("💬 完整内容已同步至系统 AI 对话")
+    footer = "\n".join(footer_lines)
 
     body = dingtalk.defuse((model_reply or "").strip())
     cut_suffix = "\n…（日志草稿过长已精简，完整内容见本机归档台账）"

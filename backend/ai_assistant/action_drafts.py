@@ -1386,7 +1386,7 @@ def handle_get(params: dict[str, Any], principal) -> dict[str, Any]:
     if params.get("action") == "dws_readonly":
         fields(params, {"action", "command", "params"}, {"action", "command"})
         cmd = str(params["command"])
-        if cmd == "trace.dingtalk_daily":
+        if cmd in ("trace.dingtalk_daily", "trace.dingtalk_mentions"):
             raise AiError("请使用专用工作痕迹接口读取个人工作痕迹", "access_denied", 403)
         raw_params = params.get("params") or "{}"
         try:
@@ -1461,7 +1461,7 @@ def handle_post(payload: dict[str, Any], principal) -> dict[str, Any]:
         current_principal(principal, write=False)
         fields(payload, {"action", "command", "params"}, {"action", "command"})
         cmd = str(payload["command"])
-        if cmd == "trace.dingtalk_daily":
+        if cmd in ("trace.dingtalk_daily", "trace.dingtalk_mentions"):
             raise AiError("请使用专用工作痕迹接口读取个人工作痕迹", "access_denied", 403)
         return dws_bridge.call_readonly(cmd, payload.get("params") or {}, principal)
     raise AiError("不支持的业务草稿操作", "invalid_request", 400)
