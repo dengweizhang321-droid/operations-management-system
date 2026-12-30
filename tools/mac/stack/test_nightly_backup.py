@@ -4,11 +4,14 @@ from contextlib import closing
 import datetime as dt
 import fcntl
 import hashlib
+import io
 import json
+import os
 from pathlib import Path
 import plistlib
 import shutil
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -38,8 +41,13 @@ class NightlyCase(unittest.TestCase):
         self.assertIs(self.nb.op, self.op)
         self.disk = self.root / "disk"
         self.disk.mkdir()
-        for target, value in ((self.nb, {"volume": self.volume, "notify": lambda text: self.shown.append(text)}),
-                              (self.op, {"pg_restore_list": lambda path: 42})):
+        self._real_notify_dingtalk = self.nb.notify_dingtalk
+        self.dingtalk_shown = []
+        for target, value in ((self.nb, {
+            "volume": self.volume,
+            "notify": lambda text: self.shown.append(text),
+            "notify_dingtalk": lambda text: self.dingtalk_shown.append(text),
+        }), (self.op, {"pg_restore_list": lambda path: 42})):
             for name, replacement in value.items():
                 patcher = patch.object(target, name, replacement)
                 patcher.start()
@@ -336,6 +344,468 @@ class ScheduleTests(NightlyCase):
         self.assertNotIn("RunAtLoad", plist)
         self.assertEqual(plist["StandardErrorPath"],
                          str(self.tree.app / ".runtime/mac-pg-runtime/logs/launchd-nightly-backup.stderr.log"))
+
+
+class ProtectedRetentionAndSecretsTests(NightlyCase):
+    def _write_protected(self, point_names):
+        self.op.STATE_DIR.mkdir(parents=True, exist_ok=True)
+        items = []
+        for name in point_names:
+            folder = self.op.ARCHIVE_ROOT / name
+            sha = self.op.sha256_file(folder / self.op.MANIFEST_NAME)
+            items.append({"backupDirectory": str(folder), "manifestSha256": sha})
+        self.op.PROTECTED_PATH.write_text(json.dumps({"protected": items}), encoding="utf-8")
+
+    def _populate_runtime_secrets(self):
+        secret_values = {
+            "app_dev_vars": b"TERUISI_DJANGO_INTERNAL_SECRET=super-secret-internal-token-999\n",
+            "pg_admin_secret": b"pg-admin-pass-secret-777\n",
+            "pg_service_roles": json.dumps({"teruisi_sales_reader": "role-pass-888"}).encode("utf-8"),
+            "dws_bridge_secret": b"dws-bridge-hmac-secret-666\n",
+            "staff_entry_env": b"TERUISI_DJANGO_STAFF_SECRET=staff-secret-555\n",
+        }
+        slot_paths = dict(self.op.runtime_secret_slots())
+        for slot, payload in secret_values.items():
+            path = slot_paths[slot]
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(payload)
+            path.chmod(0o600)
+        # Symlink slot must be skipped safely
+        symlink_slot = slot_paths["ai_browser_secret"]
+        symlink_slot.parent.mkdir(parents=True, exist_ok=True)
+        target_outside = self.root / "outside.txt"
+        target_outside.write_text("do-not-capture", encoding="utf-8")
+        symlink_slot.symlink_to(target_outside)
+        return secret_values
+
+    def test_protected_and_rolling_restore_points_are_counted_separately_locally_and_on_mirror(self):
+        target = self.disk / "备份"
+        self.nb.set_mirror(target)
+        # 2 older protected points + 4 newer unprotected daily points
+        protected_names = []
+        for idx in range(2):
+            protected_names.append(self.restore_point(f"aa{idx:010x}"))
+            self.later(days=1)
+        self._write_protected(protected_names)
+
+        rolling_names = []
+        for idx in range(4):
+            rolling_names.append(self.restore_point(f"bb{idx:010x}"))
+            self.later(days=1)
+
+        # Mirror before local rotation: keeps 2 protected + 3 newest rolling = 5
+        expected_five = sorted(protected_names + rolling_names[1:])
+        self.assertEqual(self.nb.kept_restore_points(set(protected_names + rolling_names)), set(expected_five))
+        mirror_res = self.nb.sync_mirror()
+        self.assertEqual(sorted(mirror_res["copied"]), expected_five)
+        self.assertEqual(self.names(target / "数据库"), expected_five)
+        self.assertEqual(self.nb.sync_mirror(), {"status": "current"})
+
+        # Local retention: also keeps 2 protected + 3 newest rolling = 5, removes only oldest rolling
+        ret = self.op.retention(self.op.ARCHIVE_ROOT / rolling_names[-1])
+        self.assertEqual(ret["status"], "completed")
+        self.assertEqual([Path(d).name for d in ret["kept"]], expected_five)
+        self.assertEqual([Path(r["backupDirectory"]).name for r in ret["removed"]], [rolling_names[0]])
+        self.assertEqual(self.names(self.op.ARCHIVE_ROOT), expected_five)
+
+        # v1 three-file contract and full read_archive remain 100% intact
+        self.assertEqual(self.op.EXPECTED_FILES, {
+            "teruisi-sales.dump", "backup-manifest.json", "backup-manifest.json.sha256",
+        })
+        for name in expected_five:
+            folder = self.op.ARCHIVE_ROOT / name
+            self.assertEqual(set(self.names(folder)), self.op.EXPECTED_FILES)
+            self.op.read_archive(folder, full=True)
+
+    def test_runtime_secrets_archive_roundtrip_hmac_tamper_permissions_and_mirror_isolation(self):
+        secret_values = self._populate_runtime_secrets()
+        target = self.disk / "备份"
+        self.nb.set_mirror(target)
+
+        made = []
+        for idx in range(4):
+            bid = self.restore_point(f"cc{idx:010x}")
+            summary = self.op.archive_runtime_secrets(bid)
+            self.assertEqual(summary["status"], "completed")
+            self.assertEqual(summary["itemCount"], len(secret_values))
+            self.assertEqual(len(summary["sha256"]), 64)
+            made.append(bid)
+            self.later(days=1)
+
+        # Key and ciphertext files strictly 0600; directory 0700
+        self.assertEqual(self.op.SECRETS_KEY_PATH.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.op.SECRETS_ARCHIVE_ROOT.stat().st_mode & 0o777, 0o700)
+        latest_enc = self.op.SECRETS_ARCHIVE_ROOT / f"secrets-{made[-1]}.enc"
+        self.assertEqual(latest_enc.stat().st_mode & 0o777, 0o600)
+
+        # Plaintext secrets never appear on disk in the encrypted envelope or audit log
+        raw_enc_text = latest_enc.read_text(encoding="utf-8")
+        audit_text = self.op.AUDIT_PATH.read_text(encoding="utf-8")
+        for secret_bytes in secret_values.values():
+            token = secret_bytes.decode("utf-8").strip().split("=")[-1]
+            self.assertNotIn(token, raw_enc_text)
+            self.assertNotIn(token, audit_text)
+        self.assertNotIn(str(self.op.PG_ROOT), raw_enc_text)
+        self.assertNotIn(str(self.op.PG_ROOT), audit_text)
+        self.assertNotIn(".dev.vars", raw_enc_text)
+
+        # Roundtrip decrypt matches original bytes and skipped the symlink slot
+        decrypted = self.op.decrypt_runtime_secrets_archive(latest_enc)
+        self.assertEqual(decrypted["backupId"], made[-1])
+        self.assertEqual(decrypted["items"], secret_values)
+        self.assertNotIn("ai_browser_secret", decrypted["items"])
+
+        # Tampering ciphertext or envelope metadata fails HMAC verification before decryption
+        tampered_cipher = self.root / "tampered-cipher.enc"
+        env_obj = json.loads(raw_enc_text)
+        env_obj["ciphertextBase64"] = "AAAA" + env_obj["ciphertextBase64"][4:]
+        tampered_cipher.write_text(json.dumps(env_obj), encoding="utf-8")
+        with self.assertRaisesRegex(self.op.OperatorError, "HMAC"):
+            self.op.decrypt_runtime_secrets_archive(tampered_cipher)
+
+        tampered_meta = self.root / "tampered-meta.enc"
+        env_meta = json.loads(raw_enc_text)
+        env_meta["itemCount"] = 99
+        tampered_meta.write_text(json.dumps(env_meta), encoding="utf-8")
+        with self.assertRaisesRegex(self.op.OperatorError, "HMAC"):
+            self.op.decrypt_runtime_secrets_archive(tampered_meta)
+
+        # Mirror syncs ONLY .enc (0600) for kept restore points and NEVER copies the master key
+        res = self.nb.sync_mirror()
+        self.assertEqual(res["status"], "completed")
+        self.assertEqual(sorted(res["copied"]), made[1:])
+        self.assertEqual(sorted(res["copiedSecrets"]), made[1:])
+        mirror_secrets_dir = target / "运行密钥"
+        self.assertEqual(mirror_secrets_dir.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(self.names(mirror_secrets_dir), [f"secrets-{bid}.enc" for bid in made[1:]])
+        for enc_file in mirror_secrets_dir.iterdir():
+            self.assertEqual(enc_file.stat().st_mode & 0o777, 0o600)
+        # Master key must never exist in mirror or STATE_DIR
+        self.assertEqual(list(target.rglob("*.key")), [])
+        self.assertEqual(list(self.op.STATE_DIR.rglob("*.key")), [])
+        # Second sync is current
+        self.assertEqual(self.nb.sync_mirror(), {"status": "current"})
+
+        # Local retention rotates old .enc alongside old restore points
+        ret = self.op.retention(self.op.ARCHIVE_ROOT / made[-1])
+        self.assertEqual(ret["removedSecrets"], [made[0]])
+        self.assertEqual(self.names(self.op.SECRETS_ARCHIVE_ROOT), [f"secrets-{bid}.enc" for bid in made[1:]])
+
+    def test_backup_locked_publishes_v1_archive_and_sanitized_secrets_receipt(self):
+        secret_values = self._populate_runtime_secrets()
+        self.op.LAYOUT.runtime_dir.mkdir(parents=True, exist_ok=True)
+        for tool in (
+            self.op.EVIDENCE_TOOL, self.op.NO_KEY_MODULE,
+            self.op.PG_BIN / "pg_dump", self.op.PG_BIN / "pg_restore",
+        ):
+            tool.parent.mkdir(parents=True, exist_ok=True)
+            tool.write_text("#!/bin/sh\n", encoding="utf-8")
+
+        def fake_dump(output: Path):
+            output.write_bytes(b"PGDMP-synthetic-backup-bytes")
+            return {
+                "snapshotIdSha256": "a" * 64,
+                "evidence": {"contentSha256": "b" * 64},
+                "macProfile": {"profile": "mac-restored-catalog-v1"},
+            }
+
+        with patch.object(self.op, "postgres_identity", return_value={"listenerPid": 123, "port": 55432, "database": "teruisi_sales"}), \
+                patch.object(self.op, "run_helper", return_value={"status": "completed", "databaseBytes": 1024}), \
+                patch.object(self.op, "free_bytes", return_value=20 * (1 << 30)), \
+                patch.object(self.op, "consistent_dump", side_effect=fake_dump):
+            receipt = self.op._backup_locked(True)
+
+        self.assertEqual(receipt["status"], "completed")
+        self.assertEqual(receipt["secretsArchive"]["status"], "completed")
+        self.assertEqual(receipt["secretsArchive"]["itemCount"], len(secret_values))
+        backup_dir = Path(receipt["backupDirectory"])
+        # ARCHIVE_ROOT has ONLY the daily-* directory, and it has ONLY the 3 v1 files
+        self.assertEqual(self.names(self.op.ARCHIVE_ROOT), [receipt["backupId"]])
+        self.assertEqual(set(self.names(backup_dir)), self.op.EXPECTED_FILES)
+        # No plaintext secret or sensitive secret path in manifest, audit, or receipt
+        manifest_text = (backup_dir / self.op.MANIFEST_NAME).read_text(encoding="utf-8")
+        audit_text = self.op.AUDIT_PATH.read_text(encoding="utf-8")
+        receipt_text = json.dumps(receipt, ensure_ascii=False)
+        for blob in (manifest_text, audit_text, receipt_text):
+            for secret_bytes in secret_values.values():
+                token = secret_bytes.decode("utf-8").strip().split("=")[-1]
+                self.assertNotIn(token, blob)
+            self.assertNotIn("pg_admin.secret", blob)
+            self.assertNotIn("service_roles.secret.json", blob)
+            self.assertNotIn("backup_secrets_archive.key", blob)
+
+
+class DingTalkAlertTests(NightlyCase):
+    def setUp(self):
+        super().setUp()
+        # Create fake executable dws binary under local_bin_dir
+        self.fake_dws = self.nb.LAYOUT.local_bin_dir / "dws"
+        self.fake_dws.parent.mkdir(parents=True, exist_ok=True)
+        self.fake_dws.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        self.fake_dws.chmod(0o755)
+        # Configure valid dingtalk-ask.json profile
+        (self.nb.LAYOUT.pg_root / "dingtalk-ask.json").write_text(
+            json.dumps({"corpId": "dingcorp123", "profile": "dingcorp123:user456"}),
+            encoding="utf-8",
+        )
+        # Write decoy weekly-groups.json to prove notify_dingtalk NEVER reads it
+        (self.nb.LAYOUT.support_dir / "weekly-groups.json").write_text(
+            json.dumps(["生产大群", "老板群"]),
+            encoding="utf-8",
+        )
+
+    def _mock_dws(self, *, groups=None, bots=None, group_bots=None, send_resp=None):
+        calls = []
+        groups = groups if groups is not None else [{"title": "测试群聊", "openConversationId": "cid-test-001"}]
+        bots = bots if bots is not None else [{"robotName": "志高助手", "robotCode": "bot-zhigao-001"}]
+        group_bots = group_bots if group_bots is not None else [{"robotName": "志高助手", "robotCode": "bot-zhigao-001"}]
+        send_resp = send_resp if send_resp is not None else {
+            "success": True,
+            "result": {"processQueryKey": "pqk-12345"},
+        }
+
+        def fake_run(cmd, *args, **kwargs):
+            calls.append((list(cmd), kwargs))
+            if cmd[1:3] == ["chat", "search"]:
+                payload = {"success": True, "result": {"groups": groups, "hasMore": False}}
+            elif cmd[1:4] == ["chat", "bot", "search"]:
+                payload = {"success": True, "result": {"bots": bots, "hasMore": False}}
+            elif cmd[1:4] == ["chat", "group", "bots"]:
+                payload = {"success": True, "result": {"bots": group_bots}}
+            elif cmd[1:3] == ["chat", "+messages-send"]:
+                payload = send_resp
+            else:
+                raise AssertionError(f"Unexpected dws invocation: {cmd}")
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload, ensure_ascii=False), stderr="")
+
+        return calls, fake_run
+
+    def test_sanitize_alert_text_strips_dsn_credentials_bearer_jwt_and_space_paren_paths(self):
+        fake_user_home_path = "/" + "Users" + "/alice/Library/Application Support/TeruisiMac/pg_admin.secret"
+        spaced_support = str(self.nb.LAYOUT.support_dir) + "/Application Support (1)/audit.jsonl"
+        jwt_sample = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ0ZXN0MTIzNDUifQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV"
+        raw = (
+            f"数据库失败 postgresql://postgres:s3cr3t@127.0.0.1:55432/teruisi_sales "
+            f"path={fake_user_home_path} {spaced_support}，/Volumes/Backup Disk (1)/备份（测试）/daily-1 "
+            f"~/运营管理系统业务数据/daily-1 PGPASSWORD=pg_secret_val "
+            f"TERUISI_DJANGO_INTERNAL_SECRET=internal_val_999 "
+            f"Authorization: Bearer {jwt_sample} Bearer raw_bearer_xyz "
+            f"https://internal.example.invalid/hook " + ("长" * 500)
+        )
+        sanitized = self.nb.sanitize_alert_text(raw)
+        self.assertTrue(sanitized.startswith("【智能管理系统 · 夜间备份告警】\n时间：2026-12-22 22:15:05（上海）\n原因："))
+        self.assertLessEqual(len(sanitized), 400)
+        for forbidden in (
+            "postgresql://", "s3cr3t", "pg_admin.secret", "Application Support",
+            "Backup Disk", "pg_secret_val", "internal_val_999", "eyJhbGci",
+            "raw_bearer_xyz", "https://internal.example.invalid", "alice",
+        ):
+            self.assertNotIn(forbidden, sanitized)
+
+        # assert_no_links must not embed full absolute host path in OperatorError message
+        link_path = self.root / "bad-link"
+        link_path.symlink_to(self.disk)
+        with self.assertRaises(self.op.OperatorError) as raised:
+            self.op.assert_no_links(link_path)
+        self.assertNotIn(str(self.root), str(raised.exception))
+
+    def test_notify_dingtalk_resolves_hardlocked_test_group_and_zhigao_bot_single_send(self):
+        calls, fake_run = self._mock_dws(send_resp={
+            "success": True,
+            "errorCode": "0",
+            "result": {"processQueryKey": "pqk-12345"},
+        })
+        with patch.object(self.nb.subprocess, "run", side_effect=fake_run):
+            res = self._real_notify_dingtalk("数据库备份未完成：磁盘空间不足")
+        self.assertEqual(res, {"status": "sent"})
+        self.assertEqual(len(calls), 4)
+        # Verify group search targets hard-locked "测试群聊" (never weekly-groups.json)
+        self.assertIn("测试群聊", calls[0][0])
+        self.assertNotIn("生产大群", str(calls))
+        # Verify bot search targets hard-locked "志高助手"
+        self.assertIn("志高助手", calls[1][0])
+        # Verify group bots check uses resolved group id
+        self.assertEqual(calls[2][0][1:5], ["chat", "group", "bots", "--group"])
+        self.assertEqual(calls[2][0][5], "cid-test-001")
+        # Verify single send uses --group (NOT --groups), profile, timeout=20, and full PATH
+        send_cmd, send_kw = calls[3]
+        self.assertEqual(send_cmd[1:5], ["chat", "+messages-send", "--as", "bot"])
+        self.assertIn("--profile", send_cmd)
+        self.assertIn("dingcorp123:user456", send_cmd)
+        self.assertIn("--robot-code", send_cmd)
+        self.assertIn("bot-zhigao-001", send_cmd)
+        self.assertIn("--group", send_cmd)
+        self.assertNotIn("--groups", send_cmd)
+        self.assertIn("cid-test-001", send_cmd)
+        self.assertIn("--yes", send_cmd)
+        self.assertIn("--format", send_cmd)
+        self.assertEqual(send_kw["timeout"], 20)
+        path_parts = send_kw["env"]["PATH"].split(":")
+        for expected_dir in (
+            str(self.nb.LAYOUT.local_bin_dir),
+            str(self.nb.LAYOUT.node_bin_dir),
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+        ):
+            self.assertIn(expected_dir, path_parts)
+
+    def test_notify_dingtalk_batch_write_v1_receipts_and_homebrew_dws_discovery(self):
+        # im.batch-write.v1 success receipt accepted
+        calls, fake_run = self._mock_dws(send_resp={
+            "ok": True,
+            "schema": "im.batch-write.v1",
+            "result": {"requestedCount": 1, "succeededCount": 1, "failedCount": 0, "failures": []},
+        })
+        with patch.object(self.nb.subprocess, "run", side_effect=fake_run):
+            self.assertEqual(self._real_notify_dingtalk("备份告警"), {"status": "sent"})
+
+        # im.batch-write.v1 failedCount=1 / failures non-empty rejected
+        for bad_batch in (
+            {"ok": True, "result": {"requestedCount": 1, "succeededCount": 0, "failedCount": 1, "failures": [{"group": "cid"}]}},
+            {"ok": True, "result": {"requestedCount": 1, "succeededCount": 0, "failedCount": 0, "failures": []}},
+        ):
+            calls, fake_run = self._mock_dws(send_resp=bad_batch)
+            with patch.object(self.nb.subprocess, "run", side_effect=fake_run):
+                res = self._real_notify_dingtalk("备份告警")
+            self.assertEqual(res, {"status": "failed", "reason": "send_receipt_invalid"})
+
+        # Under minimal launchd PATH, falls back to /opt/homebrew/bin/dws (and honors TERUISI_DWS_BIN)
+        self.fake_dws.unlink()
+        orig_is_file = Path.is_file
+        orig_access = os.access
+        with patch.dict(os.environ, {"PATH": "/usr/bin:/bin", "TERUISI_DWS_BIN": ""}, clear=False), \
+                patch.object(Path, "is_file", side_effect=lambda p: True if str(p) == "/opt/homebrew/bin/dws" else orig_is_file(p), autospec=True), \
+                patch.object(os, "access", side_effect=lambda p, m: True if str(p) == "/opt/homebrew/bin/dws" else orig_access(p, m)), \
+                patch.object(self.nb.shutil, "which", return_value=None):
+            self.assertEqual(self.nb._resolve_dws_bin(), "/opt/homebrew/bin/dws")
+
+    def test_notify_dingtalk_fails_closed_on_missing_ambiguous_truncated_or_bad_receipt(self):
+        cases = [
+            ("group_missing", dict(groups=[]), "group_not_found", 1),
+            ("group_ambiguous", dict(groups=[
+                {"title": "测试群聊", "openConversationId": "cid-1"},
+                {"title": "测试群聊", "openConversationId": "cid-2"},
+            ]), "group_ambiguous", 1),
+            ("robot_missing", dict(bots=[]), "robot_not_found", 2),
+            ("robot_ambiguous", dict(bots=[
+                {"robotName": "志高助手", "robotCode": "b1"},
+                {"robotName": "志高助手", "robotCode": "b2"},
+            ]), "robot_ambiguous", 2),
+            ("robot_not_in_group", dict(group_bots=[{"robotName": "其他机器人", "robotCode": "other"}]), "robot_not_in_group", 3),
+            ("bad_receipt_empty", dict(send_resp={"result": {}}), "send_receipt_invalid", 4),
+            ("bad_receipt_error_code", dict(send_resp={"success": True, "errorCode": "500"}), "dws_error_response", 4),
+        ]
+        for label, overrides, expected_reason, expected_calls in cases:
+            with self.subTest(case=label):
+                calls, fake_run = self._mock_dws(**overrides)
+                with patch.object(self.nb.subprocess, "run", side_effect=fake_run):
+                    res = self._real_notify_dingtalk("外置盘已超过 3 天没有接入")
+                self.assertEqual(res["status"], "failed")
+                self.assertEqual(res["reason"], expected_reason)
+                self.assertEqual(len(calls), expected_calls)
+
+        # 5-page pagination still hasMore=True -> fail-closed truncated, never sends
+        for target_kind, expected_reason in (("group", "group_search_truncated"), ("robot", "robot_search_truncated")):
+            with self.subTest(truncated=target_kind):
+                page_counter = [0]
+                send_called = [False]
+
+                def truncated_run(cmd, *args, **kwargs):
+                    page_counter[0] += 1
+                    if cmd[1:3] == ["chat", "search"]:
+                        if target_kind == "group":
+                            payload = {"success": True, "result": {
+                                "groups": [{"title": "测试群聊", "openConversationId": "cid-1"}] if page_counter[0] == 1 else [],
+                                "hasMore": True, "nextCursor": str(page_counter[0]),
+                            }}
+                        else:
+                            payload = {"success": True, "result": {
+                                "groups": [{"title": "测试群聊", "openConversationId": "cid-1"}],
+                                "hasMore": False,
+                            }}
+                    elif cmd[1:4] == ["chat", "bot", "search"]:
+                        payload = {"success": True, "result": {
+                            "bots": [{"robotName": "志高助手", "robotCode": "b1"}] if page_counter[0] == 2 else [],
+                            "hasMore": True,
+                        }}
+                    elif cmd[1:3] == ["chat", "+messages-send"]:
+                        send_called[0] = True
+                        payload = {"success": True}
+                    else:
+                        payload = {"success": True, "result": {"bots": []}}
+                    return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload, ensure_ascii=False), stderr="")
+
+                with patch.object(self.nb.subprocess, "run", side_effect=truncated_run):
+                    res = self._real_notify_dingtalk("分页截断测试")
+                self.assertEqual(res, {"status": "failed", "reason": expected_reason})
+                self.assertFalse(send_called[0])
+
+    def test_database_step_surfaces_secrets_archive_failure_as_warning_and_triggers_alert(self):
+        slot = self.nb.latest_slot(self.clock)
+        fake_backup_receipt = {
+            "status": "completed",
+            "backupId": "daily-20261222T141505Z-111111111111",
+            "dumpSizeBytes": 4096,
+            "retention": {"status": "completed"},
+            "secretsArchive": {"status": "failed", "phase": "secrets_archive", "reason": "运行密钥加密失败"},
+        }
+        with patch.object(self.op, "action_backup", return_value=fake_backup_receipt):
+            step = self.nb.database_step(slot)
+        self.assertEqual(step["status"], "completed")
+        self.assertEqual(step["secretsArchive"], {"status": "failed", "itemCount": 0})
+        self.assertIn("运行密钥加密归档异常", step["warning"])
+        state, text = self.nb.update_state({}, slot, {"database": step}, self.clock)
+        self.assertIsNotNone(text)
+        self.assertIn("运行密钥加密归档异常", text)
+
+    def test_action_run_triggers_dingtalk_on_backup_failure_and_mirror_overdue_and_preserves_exit_code_1(self):
+        # Backup failure triggers alert on 2nd check; even if notify and notify_dingtalk both raise,
+        # action_run stays failed and main() exits with code 1.
+        slot = self.nb.latest_slot(self.clock)
+        self.nb.write_json(self.nb.STATE_PATH, {
+            "slot": slot.isoformat(),
+            "incompleteChecks": 1,
+            "notified": [],
+        })
+        failed_steps = {
+            "database": {"status": "failed", "phase": "capacity", "reason": "磁盘空间不足"},
+            "attachments": {"status": "current"},
+            "mirror": {"status": "not_configured"},
+        }
+        with patch.object(self.nb.subprocess, "Popen"), \
+                patch.object(self.nb, "run_steps", return_value=failed_steps), \
+                patch.object(self.nb, "notify", side_effect=RuntimeError("osascript boom")), \
+                patch.object(self.nb, "notify_dingtalk", side_effect=RuntimeError("dws boom")) as dt_alert, \
+                patch.object(sys, "argv", ["mac_nightly_backup.py", "run"]), \
+                patch.object(sys, "stdout", new=io.StringIO()) as out:
+            exit_code = self.nb.main()
+        self.assertEqual(exit_code, 1)
+        dt_alert.assert_called_once()
+        self.assertIn("数据库备份未完成", dt_alert.call_args.args[0])
+        output = json.loads(out.getvalue())
+        self.assertEqual(output["status"], "failed")
+
+        # External disk overdue (>3 days) triggers DingTalk alert with real notify_dingtalk
+        self.nb.write_json(self.nb.STATE_PATH, {
+            "slot": slot.isoformat(),
+            "incompleteChecks": 0,
+            "notified": [],
+            "lastMirrorAt": (self.clock - dt.timedelta(days=4)).isoformat(),
+        })
+        overdue_steps = {
+            "database": {"status": "current"},
+            "attachments": {"status": "current"},
+            "mirror": {"status": "unavailable", "reason": "外置盘未接入"},
+        }
+        calls, fake_run = self._mock_dws()
+        with patch.object(self.nb.subprocess, "Popen"), \
+                patch.object(self.nb, "run_steps", return_value=overdue_steps), \
+                patch.object(self.nb, "notify_dingtalk", side_effect=self._real_notify_dingtalk), \
+                patch.object(self.nb.subprocess, "run", side_effect=fake_run):
+            run_res = self.nb.action_run()
+        self.assertEqual(run_res["status"], "completed")
+        self.assertEqual(len(calls), 4)
+        self.assertIn("外置盘已超过 3 天没有接入", calls[3][0][calls[3][0].index("--text") + 1])
 
 
 if __name__ == "__main__":

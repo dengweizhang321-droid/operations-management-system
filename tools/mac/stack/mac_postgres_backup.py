@@ -19,15 +19,19 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import datetime as dt
+import errno
 import fcntl
 import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
 import re
 import secrets
 import shutil
+import stat
 import subprocess
 import sys
 from zoneinfo import ZoneInfo
@@ -56,6 +60,13 @@ STATE_DIR = LAYOUT.support_dir / "backup-state"
 LOCK_PATH = STATE_DIR / "backup.lock"
 AUDIT_PATH = STATE_DIR / "audit.jsonl"
 PROTECTED_PATH = STATE_DIR / "protected.json"
+SECRETS_KEY_PATH = PG_ROOT / "backup_secrets_archive.key"
+SECRETS_ARCHIVE_ROOT = STATE_DIR / "runtime-secrets"
+SECRETS_ARCHIVE_VERSION = "teruisi-runtime-secrets-archive-mac-v1"
+SECRETS_FILE_RE = re.compile(r"^secrets-(daily-\d{8}T\d{6}Z-[0-9a-f]{12})\.enc$")
+MAX_SECRET_ITEM_BYTES = 1024 * 1024
+MAX_SECRETS_ARCHIVE_BYTES = 32 * 1024 * 1024
+OPENSSL_BIN = Path("/usr/bin/openssl")
 
 MAX_RESTORE_POINTS = 3
 MAX_PROTECTED = 2
@@ -212,7 +223,7 @@ def assert_no_links(path: Path) -> None:
     p = path
     while True:
         if p.is_symlink():
-            raise OperatorError("preflight", f"路径含符号链接：{p}")
+            raise OperatorError("preflight", "检测到不允许的符号链接路径")
         if p.parent == p:
             break
         p = p.parent
@@ -349,6 +360,372 @@ def load_protected() -> list[dict]:
     return items
 
 
+# ---------------------------------------------------------------- runtime secrets archive
+
+def runtime_secret_slots() -> tuple[tuple[str, Path], ...]:
+    """受控运行密钥归档的逻辑槽位映射（外层元数据与审计永不暴露宿主机绝对路径）。"""
+    return (
+        ("app_dev_vars", REPO / ".dev.vars"),
+        ("pg_admin_secret", PG_ROOT / "pg_admin.secret"),
+        ("pg_service_roles", PG_ROOT / "service_roles.secret.json"),
+        ("django_secret_key", PG_ROOT / "django_secret_key.secret"),
+        ("dws_bridge_secret", PG_ROOT / "dws_bridge.secret"),
+        ("ai_browser_secret", PG_ROOT / "ai_browser.secret"),
+        ("work_trace_bridge_secret", PG_ROOT / "work_trace_bridge.secret"),
+        ("dingtalk_bot_credentials", PG_ROOT / "dingtalk-bot.mac.json"),
+        ("dingtalk_ask_config", PG_ROOT / "dingtalk-ask.json"),
+        ("staff_entry_env", LAYOUT.runtime_dir / "config/staff-entry.env"),
+        ("staff_login_env", LAYOUT.runtime_dir / "config/staff-login.env"),
+    )
+
+
+def _read_fd_bounded(fd: int, max_bytes: int, too_large_message: str) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = os.read(fd, 65536)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise OperatorError("secrets_archive", too_large_message)
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _write_fd_0600(fd: int, payload: bytes) -> None:
+    with os.fdopen(fd, "wb") as fh:
+        os.fchmod(fh.fileno(), 0o600)
+        fh.write(payload)
+        fh.flush()
+        os.fsync(fh.fileno())
+
+
+def _read_secrets_master_key(key_path: Path) -> bytes | None:
+    try:
+        fd = os.open(str(key_path), os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise OperatorError("secrets_archive", "运行密钥主密钥路径含符号链接") from None
+        raise OperatorError("secrets_archive", "无法读取运行密钥主密钥") from None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OperatorError("secrets_archive", "运行密钥主密钥不是普通文件")
+        if st.st_uid != os.getuid():
+            raise OperatorError("secrets_archive", "运行密钥主密钥属主不匹配")
+        if st.st_size > 4096:
+            raise OperatorError("secrets_archive", "运行密钥主密钥文件过大")
+        if (st.st_mode & 0o077) != 0:
+            os.fchmod(fd, 0o600)
+        raw = _read_fd_bounded(fd, 4096, "运行密钥主密钥文件过大")
+    finally:
+        os.close(fd)
+    try:
+        hex_text = raw.decode("ascii").strip()
+        if len(hex_text) != 64:
+            raise ValueError("invalid_key_len")
+        return bytes.fromhex(hex_text)
+    except ValueError:
+        raise OperatorError("secrets_archive", "运行密钥主密钥格式无效") from None
+
+
+def ensure_secrets_master_key(key_path: Path | None = None) -> bytes:
+    """以 0600 + O_NOFOLLOW 原子读取或创建 32 字节 hex 主包装密钥（仅存 PG_ROOT，永不拷入外置盘）。"""
+    target = Path(key_path) if key_path is not None else SECRETS_KEY_PATH
+    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    assert_no_links(target.parent)
+    existing = _read_secrets_master_key(target)
+    if existing is not None:
+        return existing
+
+    val = secrets.token_hex(32)
+    tmp = target.parent / f".{target.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        _write_fd_0600(fd, (val + "\n").encode("ascii"))
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+    try:
+        try:
+            os.link(str(tmp), str(target))
+            assert_no_links(target)
+            os.chmod(str(target), 0o600)
+            return bytes.fromhex(val)
+        except FileExistsError:
+            raced = _read_secrets_master_key(target)
+            if raced is not None:
+                return raced
+            os.replace(str(tmp), str(target))
+            assert_no_links(target)
+            os.chmod(str(target), 0o600)
+            return bytes.fromhex(val)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _derive_secrets_subkeys(master: bytes) -> tuple[str, bytes]:
+    enc_key = hmac.new(master, b"enc-v1", hashlib.sha256).hexdigest()
+    mac_key = hmac.new(master, b"mac-v1", hashlib.sha256).digest()
+    return enc_key, mac_key
+
+
+def _secrets_envelope_mac(mac_key: bytes, envelope: dict) -> str:
+    canonical = json.dumps(
+        {
+            "version": envelope["version"],
+            "backupId": envelope["backupId"],
+            "createdAt": envelope["createdAt"],
+            "itemCount": envelope["itemCount"],
+            "ciphertextBase64": envelope["ciphertextBase64"],
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hmac.new(mac_key, canonical, hashlib.sha256).hexdigest()
+
+
+def _openssl_crypt(data: bytes, enc_key: str, *, decrypt: bool) -> bytes:
+    if not OPENSSL_BIN.is_file():
+        raise OperatorError("secrets_archive", "缺少受控加密工具 openssl")
+    r_fd, w_fd = os.pipe()
+    try:
+        with os.fdopen(w_fd, "wb") as w_fh:
+            w_fh.write((enc_key + "\n").encode("ascii"))
+            w_fh.flush()
+        cmd = [
+            str(OPENSSL_BIN),
+            "enc",
+            *(["-d"] if decrypt else []),
+            "-aes-256-cbc",
+            "-pbkdf2",
+            "-iter",
+            "200000",
+            "-md",
+            "sha256",
+            "-salt",
+            "-pass",
+            f"fd:{r_fd}",
+        ]
+        completed = subprocess.run(
+            cmd,
+            input=data,
+            pass_fds=(r_fd,),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"},
+            timeout=60,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        raise OperatorError("secrets_archive", "运行密钥加解密超时") from None
+    finally:
+        os.close(r_fd)
+    if completed.returncode != 0:
+        raise OperatorError("secrets_archive", "运行密钥解密失败" if decrypt else "运行密钥加密失败")
+    return completed.stdout
+
+
+def _collect_runtime_secret_items() -> dict[str, dict]:
+    items: dict[str, dict] = {}
+    for slot, path in runtime_secret_slots():
+        if path.parent.exists() and path.parent.resolve() != path.parent:
+            continue
+        try:
+            fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            continue
+        except NotADirectoryError:
+            continue
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOENT, errno.ENOTDIR):
+                continue
+            raise OperatorError("secrets_archive", f"读取运行密钥槽位 {slot} 失败") from None
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            raw = _read_fd_bounded(fd, MAX_SECRET_ITEM_BYTES, f"运行密钥槽位 {slot} 超过单文件大小上限")
+            mode_str = f"{st.st_mode & 0o777:04o}"
+        finally:
+            os.close(fd)
+        items[slot] = {
+            "contentBase64": base64.b64encode(raw).decode("ascii"),
+            "sha256": hashlib.sha256(raw).hexdigest(),
+            "sizeBytes": len(raw),
+            "mode": mode_str,
+        }
+    return items
+
+
+def archive_runtime_secrets(backup_id: str) -> dict:
+    """将受控运行密钥打包加密为 STATE_DIR/runtime-secrets/secrets-<backup_id>.enc（0600）。"""
+    if not BACKUP_ID_RE.match(backup_id or ""):
+        raise OperatorError("secrets_archive", "运行密钥归档 backupId 无效")
+    STATE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    assert_no_links(STATE_DIR)
+    SECRETS_ARCHIVE_ROOT.mkdir(mode=0o700, parents=False, exist_ok=True)
+    assert_no_links(SECRETS_ARCHIVE_ROOT)
+    os.chmod(SECRETS_ARCHIVE_ROOT, 0o700)
+
+    master = ensure_secrets_master_key()
+    enc_key, mac_key = _derive_secrets_subkeys(master)
+    items = _collect_runtime_secret_items()
+    created_at = now_utc().isoformat()
+    plaintext = json.dumps(
+        {
+            "version": SECRETS_ARCHIVE_VERSION,
+            "backupId": backup_id,
+            "createdAt": created_at,
+            "items": items,
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    ciphertext = _openssl_crypt(plaintext, enc_key, decrypt=False)
+    envelope = {
+        "version": SECRETS_ARCHIVE_VERSION,
+        "backupId": backup_id,
+        "createdAt": created_at,
+        "itemCount": len(items),
+        "ciphertextBase64": base64.b64encode(ciphertext).decode("ascii"),
+    }
+    envelope["hmacSha256"] = _secrets_envelope_mac(mac_key, envelope)
+    encoded_envelope = (json.dumps(envelope, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+
+    target = SECRETS_ARCHIVE_ROOT / f"secrets-{backup_id}.enc"
+    tmp = SECRETS_ARCHIVE_ROOT / f".secrets-{backup_id}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        _write_fd_0600(fd, encoded_envelope)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    try:
+        os.replace(str(tmp), str(target))
+        assert_no_links(target)
+        os.chmod(str(target), 0o600)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+    archive_sha = sha256_file(target)
+    audit({
+        "event": "secrets_archive_created",
+        "backupId": backup_id,
+        "itemCount": len(items),
+        "sha256": archive_sha,
+    })
+    return {"status": "completed", "itemCount": len(items), "sha256": archive_sha}
+
+
+def decrypt_runtime_secrets_archive(archive_path: Path, key_path: Path | None = None) -> dict:
+    """先校验 Encrypt-then-MAC 签名，再使用主包装密钥解密运行密钥归档。"""
+    archive_path = Path(archive_path)
+    try:
+        fd = os.open(str(archive_path), os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise OperatorError("secrets_archive", "运行密钥归档路径含符号链接") from None
+        raise OperatorError("secrets_archive", "无法读取运行密钥归档") from None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OperatorError("secrets_archive", "运行密钥归档不是普通文件")
+        raw = _read_fd_bounded(fd, MAX_SECRETS_ARCHIVE_BYTES, "运行密钥归档超过大小上限")
+    finally:
+        os.close(fd)
+
+    try:
+        envelope = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        raise OperatorError("secrets_archive", "运行密钥归档格式损坏") from None
+    if (
+        not isinstance(envelope, dict)
+        or envelope.get("version") != SECRETS_ARCHIVE_VERSION
+        or not isinstance(envelope.get("backupId"), str)
+        or not isinstance(envelope.get("createdAt"), str)
+        or type(envelope.get("itemCount")) is not int
+        or not isinstance(envelope.get("ciphertextBase64"), str)
+        or not isinstance(envelope.get("hmacSha256"), str)
+    ):
+        raise OperatorError("secrets_archive", "运行密钥归档信封字段不完整")
+
+    target_key_path = Path(key_path) if key_path is not None else SECRETS_KEY_PATH
+    master = _read_secrets_master_key(target_key_path)
+    if master is None:
+        raise OperatorError("secrets_archive", "缺少运行密钥主密钥文件")
+    enc_key, mac_key = _derive_secrets_subkeys(master)
+
+    expected_mac = _secrets_envelope_mac(mac_key, envelope)
+    if not hmac.compare_digest(expected_mac, envelope["hmacSha256"]):
+        raise OperatorError("secrets_archive", "运行密钥归档 HMAC 校验失败")
+
+    try:
+        ciphertext = base64.b64decode(envelope["ciphertextBase64"].encode("ascii"), validate=True)
+    except (ValueError, UnicodeEncodeError):
+        raise OperatorError("secrets_archive", "运行密钥归档密文编码无效") from None
+
+    plaintext = _openssl_crypt(ciphertext, enc_key, decrypt=True)
+    try:
+        payload = json.loads(plaintext.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        raise OperatorError("secrets_archive", "运行密钥归档明文载荷无效") from None
+    if (
+        not isinstance(payload, dict)
+        or payload.get("version") != SECRETS_ARCHIVE_VERSION
+        or payload.get("backupId") != envelope["backupId"]
+        or not isinstance(payload.get("items"), dict)
+        or len(payload["items"]) != envelope["itemCount"]
+    ):
+        raise OperatorError("secrets_archive", "运行密钥归档内容校验失败")
+
+    decoded_items: dict[str, bytes] = {}
+    for slot, meta in payload["items"].items():
+        if not isinstance(slot, str) or not isinstance(meta, dict) or not isinstance(meta.get("contentBase64"), str):
+            raise OperatorError("secrets_archive", "运行密钥归档条目结构无效")
+        try:
+            content = base64.b64decode(meta["contentBase64"].encode("ascii"), validate=True)
+        except (ValueError, UnicodeEncodeError):
+            raise OperatorError("secrets_archive", "运行密钥归档条目编码无效") from None
+        if hashlib.sha256(content).hexdigest() != meta.get("sha256") or len(content) != meta.get("sizeBytes"):
+            raise OperatorError("secrets_archive", "运行密钥归档条目摘要不匹配")
+        decoded_items[slot] = content
+
+    return {
+        "version": payload["version"],
+        "backupId": payload["backupId"],
+        "createdAt": payload["createdAt"],
+        "items": decoded_items,
+    }
+
+
+def rotate_runtime_secrets_archives(keep_backup_ids: set[str]) -> list[str]:
+    """按保留的恢复点 backupId 集合同步清理超额旧 .enc 文件。"""
+    if not SECRETS_ARCHIVE_ROOT.exists():
+        return []
+    assert_no_links(SECRETS_ARCHIVE_ROOT)
+    if not SECRETS_ARCHIVE_ROOT.is_dir():
+        return []
+    removed: list[str] = []
+    for entry in sorted(os.scandir(SECRETS_ARCHIVE_ROOT), key=lambda item: item.name):
+        match = SECRETS_FILE_RE.match(entry.name)
+        if not match or entry.is_symlink() or not entry.is_file(follow_symlinks=False):
+            continue
+        bid = match.group(1)
+        if bid in keep_backup_ids:
+            continue
+        (SECRETS_ARCHIVE_ROOT / entry.name).unlink()
+        removed.append(bid)
+        audit({"event": "secrets_retention_remove", "backupId": bid})
+    return removed
+
+
 # ---------------------------------------------------------------- actions
 
 def action_status() -> dict:
@@ -367,7 +744,10 @@ def action_status() -> dict:
 
 
 def retention(new_dir: Path) -> dict:
-    """受控三份轮换：先完整复验全部保留项，再删除超额的已验证旧份。"""
+    """受控轮换：保护恢复点（最多 2 份）与日常滚动恢复点（最多 3 份）分开计数。
+
+    先完整复验全部保留项，再删除超额的已验证未保护旧份，并同步轮换运行密钥加密归档。
+    """
     protected = load_protected()
     protected_dirs = {p.get("backupDirectory"): p.get("manifestSha256") for p in protected}
     valid, invalid = inventory(full=True)
@@ -378,10 +758,15 @@ def retention(new_dir: Path) -> dict:
         if d not in by_dir or by_dir[d]["manifestSha256"] != sha:
             raise OperatorError("retention", "保护项丢失或摘要不符，不淘汰任何旧份")
     keep = set(protected_dirs)
-    for v in sorted(valid, key=lambda r: r.get("completedAt") or "", reverse=True):
-        if len(keep) >= MAX_RESTORE_POINTS:
+    rolling_kept = 0
+    for v in sorted(valid, key=lambda r: (r.get("completedAt") or "", r.get("backupId") or ""), reverse=True):
+        d = v["backupDirectory"]
+        if d in protected_dirs:
+            continue
+        if rolling_kept >= MAX_RESTORE_POINTS:
             break
-        keep.add(v["backupDirectory"])
+        keep.add(d)
+        rolling_kept += 1
     removed = []
     for v in valid:
         d = v["backupDirectory"]
@@ -391,7 +776,9 @@ def retention(new_dir: Path) -> dict:
         shutil.rmtree(d)
         removed.append({"backupDirectory": d, "manifestSha256": again["manifestSha256"]})
         audit({"event": "retention_remove", **removed[-1]})
+    removed_secrets = rotate_runtime_secrets_archives({Path(d).name for d in keep})
     return {"status": "completed", "kept": sorted(keep), "removed": removed,
+            "removedSecrets": removed_secrets,
             "invalidEntriesNotTouched": invalid}
 
 
@@ -480,6 +867,15 @@ def _backup_locked(execute: bool) -> dict:
         raise
 
     try:
+        secrets_archive = archive_runtime_secrets(backup_id)
+    except OperatorError as exc:
+        secrets_archive = {"status": "failed", "phase": exc.phase, "reason": str(exc)}
+        audit({"event": "secrets_archive_failed", "backupId": backup_id, "phase": exc.phase, "reason": str(exc)})
+    except Exception as exc:  # noqa: BLE001
+        secrets_archive = {"status": "failed", "phase": "secrets_archive", "reason": type(exc).__name__}
+        audit({"event": "secrets_archive_failed", "backupId": backup_id, "errorType": type(exc).__name__})
+
+    try:
         rotation = retention(final)
     except OperatorError as exc:
         rotation = {"status": "blocked", "phase": exc.phase, "reason": str(exc)}
@@ -490,7 +886,7 @@ def _backup_locked(execute: bool) -> dict:
         "manifestSha256": verified["manifestSha256"], "dumpSha256": verified["dumpSha256"],
         "contentSha256": verified["contentSha256"], "dumpSizeBytes": verified["dumpSizeBytes"],
         "archiveEntryCount": verified["archiveEntryCount"], "completedAt": verified["completedAt"],
-        "serviceStateChanged": False, "retention": rotation,
+        "serviceStateChanged": False, "secretsArchive": secrets_archive, "retention": rotation,
         "releaseRetention": {"status": "not_applicable", "reason": "Mac 本机无 Worker 发布包保留链"},
     }
 

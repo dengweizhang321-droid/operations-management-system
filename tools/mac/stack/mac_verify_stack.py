@@ -20,6 +20,7 @@ import signal
 import subprocess
 import sys
 import time
+import unicodedata
 from urllib.parse import quote
 from urllib.request import ProxyHandler, Request, build_opener
 
@@ -525,6 +526,8 @@ def build_service_env(service: tuple, ctx: dict, application_name: str | None = 
         env["TERUISI_DJANGO_INVENTORY_READER_BASE_URL"] = "http://127.0.0.1:8051"
         env["TERUISI_DJANGO_CUSTOMER_SERVICE_READER_BASE_URL"] = "http://127.0.0.1:8071"
         env["TERUISI_DJANGO_ERP_REFERENCE_READER_BASE_URL"] = "http://127.0.0.1:8091"
+    if process_role in {"finance_reader", "finance_writer"}:
+        env["TERUISI_DJANGO_PRODUCTS_READER_BASE_URL"] = "http://127.0.0.1:8041"
     if process_role == "finance_writer":
         env["TERUISI_DWS_BRIDGE_URL"] = f"http://127.0.0.1:{DWS_BRIDGE_PORT}"
         env["TERUISI_DWS_BRIDGE_SECRET"] = dws_bridge_secret
@@ -795,17 +798,43 @@ def dws_bridge_code_digest() -> str:
     return hashlib.sha256(DWS_BRIDGE_SCRIPT.read_bytes()).hexdigest()
 
 
-def stop_dws_bridge(records: dict) -> None:
-    rec = records.pop("dwsBridge", None)
+def _stop_bridge_process(records: dict, record_key: str, port: int, script_path: Path, wait_seconds: float) -> None:
+    rec = records.pop(record_key, None)
     pid = int((rec or {}).get("pid") or 0)
-    if pid > 1 and pid_alive(pid) and str(DWS_BRIDGE_SCRIPT.name) in command_line(pid):
+    full_script = unicodedata.normalize("NFC", str(script_path.resolve()))
+    # A stale record may name a reused pid: only signal our own full script path.
+    if pid > 1 and pid_alive(pid) and full_script in unicodedata.normalize("NFC", command_line(pid)):
         try:
             os.kill(pid, signal.SIGTERM)
         except OSError:
             pass
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + wait_seconds
         while time.monotonic() < deadline and pid_alive(pid):
             time.sleep(0.1)
+
+    # Regardless of whether a recorded PID existed, clean up any residual own-copy listener on the port.
+    try:
+        listeners = confirmed_listeners(port)
+    except RuntimeError:
+        listeners = []
+    residual: list[int] = []
+    for cand in listeners:
+        if cand > 1 and pid_alive(cand) and full_script in unicodedata.normalize("NFC", command_line(cand)):
+            if cand not in residual:
+                residual.append(cand)
+    for target_pid in residual:
+        try:
+            os.kill(target_pid, signal.SIGTERM)
+        except OSError:
+            pass
+    if residual:
+        deadline = time.monotonic() + wait_seconds
+        while time.monotonic() < deadline and any(pid_alive(target_pid) for target_pid in residual):
+            time.sleep(0.1)
+
+
+def stop_dws_bridge(records: dict) -> None:
+    _stop_bridge_process(records, "dwsBridge", DWS_BRIDGE_PORT, DWS_BRIDGE_SCRIPT, wait_seconds=5.0)
 
 
 def ensure_dws_bridge(records: dict, ctx: dict) -> None:
@@ -883,18 +912,8 @@ def ai_browser_code_digest() -> str:
 
 
 def stop_ai_browser(records: dict) -> None:
-    rec = records.pop("aiBrowser", None)
-    pid = int((rec or {}).get("pid") or 0)
-    # A stale record may name a reused pid: only signal our own service script.
-    if pid > 1 and pid_alive(pid) and str(AI_BROWSER_SCRIPT.name) in command_line(pid):
-        try:
-            os.kill(pid, signal.SIGTERM)
-        except OSError:
-            pass
-        # The service closes its Chrome first and exits within 8 seconds.
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline and pid_alive(pid):
-            time.sleep(0.1)
+    # The service closes its Chrome first and exits within 8 seconds.
+    _stop_bridge_process(records, "aiBrowser", AI_BROWSER_PORT, AI_BROWSER_SCRIPT, wait_seconds=10.0)
 
 
 def ensure_ai_browser(records: dict, ctx: dict) -> None:
@@ -1162,12 +1181,11 @@ def stop_ai_worker_only() -> None:
     """Gracefully stop Pi worker, Codex preview validator and host bridges before Django backend restarts."""
     try:
         records = load_pids()
-        if "dwsBridge" in records:
-            stop_dws_bridge(records)
-            save_pids(records)
-        if "aiBrowser" in records:
-            stop_ai_browser(records)
-            save_pids(records)
+        stop_dws_bridge(records)
+        stop_ai_browser(records)
+        records.pop("dwsBridge", None)
+        records.pop("aiBrowser", None)
+        save_pids(records)
     except Exception:
         pass
     try:
@@ -1189,13 +1207,15 @@ def restart_dws_bridge_only() -> None:
     ensure_dws_bridge(records, stack_context())
 
 
-def ensure_host_bridges_only() -> None:
-    """Ensure 5792 DWS bridge and 5793 AI browser bridge are healthy (5794 managed separately)."""
+def ensure_host_bridges_only(only: str = "") -> None:
+    """Ensure 5792 DWS bridge and/or 5793 AI browser bridge are healthy (5794 managed separately)."""
     LOGS_DIR.mkdir(parents=True, exist_ok=True)
     records = load_pids()
     ctx = stack_context()
-    ensure_dws_bridge(records, ctx)
-    ensure_ai_browser(records, ctx)
+    if only in ("", "dws"):
+        ensure_dws_bridge(records, ctx)
+    if only in ("", "ai-browser"):
+        ensure_ai_browser(records, ctx)
 
 
 def main() -> None:
@@ -1203,12 +1223,13 @@ def main() -> None:
     parser.add_argument("action", choices=("start", "stop", "status", "ai-ensure", "ai-stop-worker", "dws-restart", "bridges-ensure", "staff-ensure", "staff-stop", "staff-status", "manage"))
     parser.add_argument("--with-postgres", action="store_true")
     parser.add_argument("--service", default="", help="manage 时用哪个服务的数据库账号")
+    parser.add_argument("--only", choices=("dws", "ai-browser"), default="", help="bridges-ensure 时仅拉起指定桥接器")
     args, extra = parser.parse_known_args()
     LAYOUT.require_running_copy()
     if args.action == "manage":
         raise SystemExit(run_manage(extra, args.service))
-    if extra or args.service:
-        parser.error(f"unrecognized arguments: {' '.join(extra) or '--service'}")
+    if extra or args.service or (args.only and args.action != "bridges-ensure"):
+        parser.error(f"unrecognized arguments: {' '.join(extra) or ('--service' if args.service else '--only')}")
     if args.action == "ai-ensure":
         raise SystemExit(0 if ensure_ai_runtime(stack_context(), light=True) else 1)
     if args.action == "ai-stop-worker":
@@ -1218,7 +1239,7 @@ def main() -> None:
         restart_dws_bridge_only()
         return
     if args.action == "bridges-ensure":
-        ensure_host_bridges_only()
+        ensure_host_bridges_only(only=args.only)
         return
     if args.action == "staff-ensure":
         ok, msg = staff_entry_control.ensure_running(LAYOUT)

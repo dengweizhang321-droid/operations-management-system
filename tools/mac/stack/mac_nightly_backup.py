@@ -58,10 +58,31 @@ SPARE_BYTES = 1 << 30
 MAX_RUN_SECONDS = 4 * 3600
 ALERT_AFTER_CHECKS = 2
 MIRROR_ALERT_DAYS = 3
+ALERT_ROBOT_NAME = "志高助手"
+ALERT_GROUP_NAME = "测试群聊"
+ALERT_DWS_TIMEOUT_SECONDS = 20
+ALERT_MAX_TEXT_CHARS = 400
 SNAPSHOT_VERSION = "teruisi-attachment-snapshot-mac-v1"
 SNAPSHOT_RE = re.compile(r"^attachments-\d{8}T\d{6}Z-[0-9a-f]{12}$")
 STALE_RE = re.compile(r"^\.(attachments|daily)-\d{8}T\d{6}Z-[0-9a-f]{12}\.incomplete$")
 MD5_RE = re.compile(r"^[0-9a-f]{32}$")
+_URL_OR_DSN_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://\S+")
+_CREDENTIAL_RE = re.compile(
+    r"(?i)[A-Za-z0-9_.-]*(?:password|passwd|pwd|secret|token|api[_-]?key|dsn|authorization|cookie|credential)"
+    r"[A-Za-z0-9_.-]*\s*[:=]\s*(?:Bearer\s+)?\S+"
+)
+_BEARER_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+")
+_JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b")
+_PATH_DIR_SEG = r"[A-Za-z0-9._\u4e00-\u9fff()（）-]+(?: [A-Za-z0-9._\u4e00-\u9fff()（）-]+)*"
+_PATH_END_SEG = (
+    r"[A-Za-z0-9._\u4e00-\u9fff()（）-]+"
+    r"(?: (?:\([^)\r\n]*\)|（[^）\r\n]*）|[A-Za-z0-9._\u4e00-\u9fff()（）-]+\.[A-Za-z0-9]{1,10}))*"
+)
+_ABS_PATH_RE = re.compile(
+    rf"(?:~|/{_PATH_DIR_SEG})(?:/{_PATH_DIR_SEG})*/{_PATH_END_SEG}"
+    rf"|(?:~|/{_PATH_END_SEG})/{_PATH_END_SEG}"
+)
+_SAFE_PROFILE_RE = re.compile(r"^[A-Za-z0-9._:@-]{1,200}$")
 LIBC = ctypes.CDLL(None, use_errno=True)
 
 
@@ -256,13 +277,11 @@ def kept_snapshots(items: list[dict]) -> set[str]:
 
 
 def kept_restore_points(names: set[str]) -> set[str]:
-    """The same rule as the local rotation: protected ones first, then the newest, three in all."""
-    keep = {Path(p["backupDirectory"]).name for p in op.load_protected()} & names
-    for name in sorted(names, reverse=True):
-        if len(keep) >= KEEP:
-            break
-        keep.add(name)
-    return keep
+    """The same rule as local rotation: protected points (up to 2) do not consume rolling slots,
+    plus the newest KEEP (3) unprotected restore points."""
+    protected = {Path(p["backupDirectory"]).name for p in op.load_protected()} & names
+    rolling = [name for name in sorted(names, reverse=True) if name not in protected][:KEEP]
+    return protected | set(rolling)
 
 
 def remove_all_but(keep: set[str], names: set[str], root: Path, event: str) -> list[str]:
@@ -432,6 +451,97 @@ def copy_snapshot(item: dict, root: Path) -> None:
     install(root, source.name, fill, lambda final: read_snapshot(final, root, full=True, linked=linked))
 
 
+def _copy_secret_archive(source: Path, target: Path) -> None:
+    """Atomically copy one encrypted runtime secrets archive with strict 0600 permissions."""
+    src_fd = os.open(str(source), os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(src_fd, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > op.MAX_SECRETS_ARCHIVE_BYTES:
+                raise OperatorError("mirror", "运行密钥归档超出大小上限")
+            chunks.append(chunk)
+        payload = b"".join(chunks)
+    finally:
+        os.close(src_fd)
+    expected_sha = hashlib.sha256(payload).hexdigest()
+    tmp = target.parent / f".{target.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+    dst_fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(dst_fd, "wb") as fh:
+            os.fchmod(fh.fileno(), 0o600)
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    try:
+        os.replace(str(tmp), str(target))
+        op.assert_no_links(target)
+        os.chmod(str(target), 0o600)
+        if op.sha256_file(target) != expected_sha:
+            target.unlink(missing_ok=True)
+            raise OperatorError("mirror", "外置盘运行密钥归档校验不一致")
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _sync_mirror_secrets(directory: Path, keep_points: set[str]) -> tuple[list[str], list[str]]:
+    """Sync only encrypted runtime secrets (.enc, 0600) matching kept restore points; never copy the master key."""
+    local_sources: dict[str, Path] = {}
+    if op.SECRETS_ARCHIVE_ROOT.is_dir() and not op.SECRETS_ARCHIVE_ROOT.is_symlink():
+        op.assert_no_links(op.SECRETS_ARCHIVE_ROOT)
+        for bid in sorted(keep_points):
+            cand = op.SECRETS_ARCHIVE_ROOT / f"secrets-{bid}.enc"
+            if cand.is_file() and not cand.is_symlink():
+                local_sources[bid] = cand
+
+    secrets_root = directory / "运行密钥"
+    if not local_sources and not secrets_root.exists():
+        return [], []
+    secrets_root.mkdir(mode=0o700, exist_ok=True)
+    op.assert_no_links(secrets_root)
+    os.chmod(secrets_root, 0o700)
+
+    for entry in list(os.scandir(secrets_root)):
+        if entry.name.startswith(".secrets-") and entry.name.endswith(".tmp") and entry.is_file(follow_symlinks=False):
+            (secrets_root / entry.name).unlink(missing_ok=True)
+
+    copied_secrets: list[str] = []
+    for bid, src in local_sources.items():
+        dst = secrets_root / src.name
+        already_current = (
+            dst.exists()
+            and not dst.is_symlink()
+            and dst.is_file()
+            and (dst.stat().st_mode & 0o777) == 0o600
+            and op.sha256_file(dst) == op.sha256_file(src)
+        )
+        if already_current:
+            continue
+        _copy_secret_archive(src, dst)
+        copied_secrets.append(bid)
+        op.audit({"event": "mirror_secrets_copy", "backupId": bid})
+
+    removed_secrets: list[str] = []
+    for entry in sorted(os.scandir(secrets_root), key=lambda item: item.name):
+        match = op.SECRETS_FILE_RE.match(entry.name)
+        if not match or entry.is_symlink() or not entry.is_file(follow_symlinks=False):
+            continue
+        bid = match.group(1)
+        if bid in keep_points:
+            continue
+        (secrets_root / entry.name).unlink()
+        removed_secrets.append(bid)
+        op.audit({"event": "mirror_secrets_retention_remove", "backupId": bid})
+    return copied_secrets, removed_secrets
+
+
 def sync_mirror() -> dict:
     config = read_json(MIRROR_CONFIG)
     if not config:
@@ -459,8 +569,16 @@ def sync_mirror() -> dict:
         copy_snapshot(item, files_root)
     removed = (remove_all_but(keep_points, have_points, points_root, "mirror_retention_remove")
                + remove_all_but(keep_files, have_files, files_root, "mirror_retention_remove"))
+    copied_secrets, removed_secrets = _sync_mirror_secrets(directory, keep_points)
     copied = [item["backupId"] for item in new_points + new_files]
-    return {"status": "completed", "copied": copied, "removed": removed} if copied or removed else {"status": "current"}
+    if copied or removed or copied_secrets or removed_secrets:
+        result: dict[str, object] = {"status": "completed", "copied": copied, "removed": removed}
+        if copied_secrets:
+            result["copiedSecrets"] = copied_secrets
+        if removed_secrets:
+            result["removedSecrets"] = removed_secrets
+        return result
+    return {"status": "current"}
 
 
 # ---------------------------------------------------------------- nightly run
@@ -470,9 +588,26 @@ def database_step(slot: dt.datetime) -> dict:
     if done:
         return {"status": "current", "backupId": done["backupId"]}
     result = op.action_backup(True)
-    blocked = result["retention"]["status"] != "completed"
-    return {"status": "completed", "backupId": result["backupId"], "dumpSizeBytes": result["dumpSizeBytes"],
-            **({"warning": f"旧备份未轮换：{result['retention'].get('reason', '')}"} if blocked else {})}
+    warnings: list[str] = []
+    if result.get("retention", {}).get("status") != "completed":
+        warnings.append(f"旧备份未轮换：{result.get('retention', {}).get('reason', '')}")
+    secrets_res = result.get("secretsArchive") if isinstance(result.get("secretsArchive"), dict) else {}
+    secrets_status = secrets_res.get("status", "unknown")
+    secrets_summary = {
+        "status": secrets_status,
+        "itemCount": secrets_res.get("itemCount", 0),
+    }
+    if secrets_status != "completed":
+        phase = secrets_res.get("phase") or "archive"
+        reason = secrets_res.get("reason") or "failed"
+        warnings.append(f"运行密钥加密归档异常（{phase}: {reason}）")
+    return {
+        "status": "completed",
+        "backupId": result["backupId"],
+        "dumpSizeBytes": result["dumpSizeBytes"],
+        "secretsArchive": secrets_summary,
+        **({"warning": "；".join(warnings)} if warnings else {}),
+    }
 
 
 def attachment_step(slot: dt.datetime) -> dict:
@@ -526,6 +661,329 @@ def notify(text: str) -> None:
                    capture_output=True, timeout=30, check=False)
 
 
+def _sensitive_path_prefixes() -> list[str]:
+    candidates: list[str] = [
+        str(LAYOUT.support_dir),
+        str(LAYOUT.app_root),
+        str(LAYOUT.pg_root),
+        str(getattr(LAYOUT, "archive_root", "") or ""),
+        str(op.ARCHIVE_ROOT),
+        str(ATTACHMENT_ROOT),
+        str(LAYOUT.home),
+    ]
+    home_parent = str(LAYOUT.home.parent)
+    if home_parent and home_parent != "/":
+        candidates.append(home_parent)
+    mirror_dir = read_json(MIRROR_CONFIG).get("directory")
+    if isinstance(mirror_dir, str) and mirror_dir.strip():
+        candidates.append(mirror_dir.strip())
+    cleaned = {item.rstrip("/") for item in candidates if isinstance(item, str) and len(item.rstrip("/")) >= 2}
+    return sorted(cleaned, key=len, reverse=True)
+
+
+def sanitize_alert_text(text: str) -> str:
+    """剥离连接串、凭据/Bearer/JWT 与本机/外置盘路径，输出截断在 400 字以内的脱敏告警文案。"""
+    cleaned = str(text or "")
+    cleaned = _URL_OR_DSN_RE.sub("[已脱敏链接]", cleaned)
+    cleaned = _CREDENTIAL_RE.sub("[已脱敏凭据]", cleaned)
+    cleaned = _BEARER_RE.sub("[已脱敏凭据]", cleaned)
+    cleaned = _JWT_RE.sub("[已脱敏凭据]", cleaned)
+    for prefix in _sensitive_path_prefixes():
+        cleaned = re.sub(re.escape(prefix) + r"[^\r\n，。；！？、\"'<>]*", "[已脱敏路径]", cleaned)
+    cleaned = _ABS_PATH_RE.sub("[已脱敏路径]", cleaned)
+    cleaned = re.sub(r"[\r\n\t]+", " ", cleaned)
+    cleaned = "".join(ch for ch in cleaned if ch.isprintable()).strip()
+    if not cleaned:
+        cleaned = "夜间备份出现异常，请登录本机查看备份状态"
+    stamp = op.now_utc().astimezone(op.SHANGHAI).strftime("%Y-%m-%d %H:%M:%S")
+    header = f"【智能管理系统 · 夜间备份告警】\n时间：{stamp}（上海）\n原因："
+    budget = max(1, ALERT_MAX_TEXT_CHARS - len(header))
+    if len(cleaned) > budget:
+        cleaned = cleaned[: max(1, budget - 1)] + "…"
+    return header + cleaned
+
+
+def _resolve_dws_bin() -> str | None:
+    explicit = (os.environ.get("TERUISI_DWS_BIN") or "").strip()
+    if explicit:
+        cand = Path(explicit)
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return str(cand)
+    for candidate in (
+        LAYOUT.local_bin_dir / "dws",
+        LAYOUT.node_bin_dir / "dws",
+        LAYOUT.home / ".local/bin/dws",
+        Path("/opt/homebrew/bin/dws"),
+        Path("/usr/local/bin/dws"),
+    ):
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return shutil.which("dws")
+
+
+def _dws_env() -> dict[str, str]:
+    base_path = os.environ.get("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+    env = {
+        k: v for k, v in os.environ.items()
+        if k.lower() not in {"http_proxy", "https_proxy", "all_proxy", "no_proxy", "node_use_env_proxy"}
+    }
+    env["PATH"] = (
+        f"{LAYOUT.local_bin_dir}:{LAYOUT.node_bin_dir}:{LAYOUT.home / '.local/bin'}"
+        f":/opt/homebrew/bin:/usr/local/bin:{base_path}"
+    )
+    env["HOME"] = str(LAYOUT.home)
+    return env
+
+
+def _valid_dingtalk_profile() -> str | None:
+    cfg_path = LAYOUT.pg_root / "dingtalk-ask.json"
+    if not cfg_path.is_file() or cfg_path.is_symlink():
+        return None
+    try:
+        if cfg_path.stat().st_size > 32768:
+            return None
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(cfg, dict):
+        return None
+    corp = cfg.get("corpId")
+    profile = cfg.get("profile")
+    if (
+        not isinstance(profile, str)
+        or not profile
+        or profile.count(":") != 1
+        or profile.startswith("-")
+        or any(ch.isspace() for ch in profile)
+        or not _SAFE_PROFILE_RE.fullmatch(profile)
+    ):
+        return None
+    p_corp, p_user = profile.split(":", 1)
+    if not p_corp or not p_user:
+        return None
+    if isinstance(corp, str) and corp and p_corp != corp:
+        return None
+    return profile
+
+
+def _dws_records(value: object):
+    if isinstance(value, dict):
+        yield value
+        for nested in value.values():
+            yield from _dws_records(nested)
+    elif isinstance(value, list):
+        for nested in value:
+            yield from _dws_records(nested)
+
+
+def _dws_field(record: dict, names: tuple[str, ...]) -> str:
+    for name in names:
+        val = record.get(name)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
+def _dws_page_value(payload: object, field: str) -> object | None:
+    for record in _dws_records(payload):
+        if field in record:
+            return record[field]
+    return None
+
+
+def _is_error_code(val: object) -> bool:
+    return val not in (None, 0, "0", "", False)
+
+
+def _run_dws_json(dws_bin: str, args: list[str], profile: str | None) -> dict:
+    cmd = [dws_bin, *args]
+    if profile and "--profile" not in args:
+        cmd.extend(["--profile", profile])
+    if "--format" not in args:
+        cmd.extend(["--format", "json"])
+    res = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        timeout=ALERT_DWS_TIMEOUT_SECONDS,
+        env=_dws_env(),
+        check=False,
+    )
+    if res.returncode != 0:
+        raise RuntimeError(f"dws_exit_{res.returncode}")
+    try:
+        payload = json.loads(res.stdout)
+    except ValueError:
+        raise RuntimeError("dws_invalid_json") from None
+    if not isinstance(payload, dict):
+        raise RuntimeError("dws_payload_not_object")
+    if (
+        payload.get("success") is False
+        or payload.get("ok") is False
+        or _is_error_code(payload.get("errorCode"))
+        or _is_error_code(payload.get("errcode"))
+    ):
+        raise RuntimeError("dws_error_response")
+    return payload
+
+
+def _exact_dws_identity(
+    payloads: list[dict],
+    *,
+    expected_name: str,
+    name_fields: tuple[str, ...],
+    id_fields: tuple[str, ...],
+    missing_reason: str,
+    ambiguous_reason: str,
+) -> str:
+    matches: set[str] = set()
+    for payload in payloads:
+        for record in _dws_records(payload):
+            if _dws_field(record, name_fields) != expected_name:
+                continue
+            identity = _dws_field(record, id_fields)
+            if identity:
+                matches.add(identity)
+    if not matches:
+        raise RuntimeError(missing_reason)
+    if len(matches) > 1:
+        raise RuntimeError(ambiguous_reason)
+    return next(iter(matches))
+
+
+def _verify_send_receipt(payload: dict) -> bool:
+    if payload.get("success") is False or payload.get("ok") is False:
+        return False
+    if _is_error_code(payload.get("errorCode")) or _is_error_code(payload.get("errcode")):
+        return False
+    failure_statuses = {"failed", "failure", "error", "rejected"}
+    has_message_id = False
+    has_batch_fields = False
+    has_batch_ok = False
+    for record in _dws_records(payload):
+        if record.get("success") is False or record.get("ok") is False:
+            return False
+        if _is_error_code(record.get("errorCode")) or _is_error_code(record.get("errcode")):
+            return False
+        status = record.get("status")
+        if isinstance(status, str) and status.strip().lower() in failure_statuses:
+            return False
+        failed_count = record.get("failedCount")
+        if failed_count is not None:
+            if isinstance(failed_count, bool) or failed_count != 0:
+                return False
+        failures = record.get("failures")
+        if failures:
+            return False
+        if any(k in record for k in ("requestedCount", "succeededCount", "failedCount", "failures")):
+            has_batch_fields = True
+            if (
+                record.get("requestedCount") == 1
+                and record.get("succeededCount") == 1
+                and failed_count in (0, None)
+                and not failures
+            ):
+                has_batch_ok = True
+        if _dws_field(record, ("processQueryKey", "openTaskId", "messageId")):
+            has_message_id = True
+    if has_batch_fields:
+        return has_batch_ok
+    return has_message_id or payload.get("ok") is True or payload.get("success") is True
+
+
+def notify_dingtalk(text: str) -> dict:
+    """Best-effort 单次向硬锁目标「测试群聊」（经「志高助手」）发送脱敏夜间备份告警。
+
+    绝不读取 weekly-groups.json，绝不重试发送，任何失败仅记脱敏审计且不抛出异常。
+    """
+    try:
+        message = sanitize_alert_text(text)
+        dws_bin = _resolve_dws_bin()
+        if not dws_bin:
+            op.audit({"event": "nightly_dingtalk_alert", "status": "skipped", "reason": "dws_not_found"})
+            return {"status": "skipped", "reason": "dws_not_found"}
+        profile = _valid_dingtalk_profile()
+
+        group_pages: list[dict] = []
+        cursor = "0"
+        for page_index in range(5):
+            page_payload = _run_dws_json(
+                dws_bin,
+                ["chat", "search", "--query", ALERT_GROUP_NAME, "--limit", "20", "--cursor", cursor],
+                profile,
+            )
+            group_pages.append(page_payload)
+            if _dws_page_value(page_payload, "hasMore") is not True:
+                break
+            if page_index == 4:
+                raise RuntimeError("group_search_truncated")
+            next_cursor = _dws_page_value(page_payload, "nextCursor")
+            if not isinstance(next_cursor, (str, int)) or str(next_cursor) == cursor:
+                raise RuntimeError("group_cursor_invalid")
+            cursor = str(next_cursor)
+        group_id = _exact_dws_identity(
+            group_pages,
+            expected_name=ALERT_GROUP_NAME,
+            name_fields=("title", "name", "groupName", "conversationTitle"),
+            id_fields=("openConversationId", "conversationId", "chatId"),
+            missing_reason="group_not_found",
+            ambiguous_reason="group_ambiguous",
+        )
+
+        bot_pages: list[dict] = []
+        for page in range(1, 6):
+            bot_payload = _run_dws_json(
+                dws_bin,
+                ["chat", "bot", "search", "--name", ALERT_ROBOT_NAME, "--page", str(page), "--size", "50"],
+                profile,
+            )
+            bot_pages.append(bot_payload)
+            if _dws_page_value(bot_payload, "hasMore") is not True:
+                break
+            if page == 5:
+                raise RuntimeError("robot_search_truncated")
+        robot_code = _exact_dws_identity(
+            bot_pages,
+            expected_name=ALERT_ROBOT_NAME,
+            name_fields=("robotName", "name", "title"),
+            id_fields=("robotCode", "robot-code", "code"),
+            missing_reason="robot_not_found",
+            ambiguous_reason="robot_ambiguous",
+        )
+
+        group_bots = _run_dws_json(dws_bin, ["chat", "group", "bots", "--group", group_id], profile)
+        in_group = any(
+            _dws_field(record, ("robotCode", "robot-code", "code")) == robot_code
+            or (
+                _dws_field(record, ("robotName", "name", "title")) == ALERT_ROBOT_NAME
+                and not _dws_field(record, ("robotCode", "robot-code", "code"))
+            )
+            for record in _dws_records(group_bots)
+        )
+        if not in_group:
+            raise RuntimeError("robot_not_in_group")
+
+        send_args = ["chat", "+messages-send", "--as", "bot"]
+        if profile:
+            send_args.extend(["--profile", profile])
+        send_args.extend([
+            "--robot-code", robot_code,
+            "--group", group_id,
+            "--text", message,
+            "--yes",
+            "--format", "json",
+        ])
+        receipt = _run_dws_json(dws_bin, send_args, None)
+        if not _verify_send_receipt(receipt):
+            raise RuntimeError("send_receipt_invalid")
+        op.audit({"event": "nightly_dingtalk_alert", "status": "sent", "reason": "ok"})
+        return {"status": "sent"}
+    except Exception as exc:  # noqa: BLE001
+        reason = str(exc) if isinstance(exc, RuntimeError) and re.fullmatch(r"[a-z0-9_]{1,64}", str(exc)) else type(exc).__name__
+        op.audit({"event": "nightly_dingtalk_alert", "status": "failed", "reason": reason})
+        return {"status": "failed", "reason": reason}
+
+
 def on_timeout(*_: object) -> None:
     raise RunTimeout
 
@@ -552,7 +1010,14 @@ def action_run() -> dict:
         state, text = update_state(read_json(STATE_PATH), slot, results, op.now_utc())
         write_json(STATE_PATH, state)
     if text:
-        notify(text)
+        try:
+            notify(text)
+        except Exception as exc:  # noqa: BLE001
+            op.audit({"event": "nightly_osascript_notify", "status": "failed", "reason": type(exc).__name__})
+        try:
+            notify_dingtalk(text)
+        except Exception as exc:  # noqa: BLE001
+            op.audit({"event": "nightly_dingtalk_alert", "status": "failed", "reason": type(exc).__name__})
     return {"status": "failed" if state["incompleteChecks"] else "completed", "action": "run", "slot": state["slot"],
             "steps": results}
 

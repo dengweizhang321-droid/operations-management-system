@@ -18,17 +18,20 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import signal
 import socket
 import subprocess
 import sys
 import threading
 import time
+import unicodedata
 from datetime import datetime, timezone
 from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, Request, build_opener
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import stack_layout  # noqa: E402
+import stack_process  # noqa: E402
 import staff_entry_control  # noqa: E402
 
 os.umask(0o077)
@@ -47,9 +50,14 @@ DINGTALK_ENABLED_FILE = LAYOUT.dingtalk_enabled_file
 VERIFY_STACK_SCRIPT = LAYOUT.script("mac_verify_stack.py")
 AUTOIMPORT_HELPER_SCRIPT = LAYOUT.script("mac_autoimport_helper.sh")
 DINGTALK_SERVICE_SCRIPT = LAYOUT.script("mac_dingtalk_service.py")
+DWS_BRIDGE_SCRIPT = REPO / "tools/mac/dws_local_bridge.py"
+AI_BROWSER_SCRIPT = REPO / "tools/mac/ai_browser_bridge.mjs"
 
 FRONTEND_PORT = 3000
 HELPER_PORT = 5791
+HELPER_HEALTH_URL = f"http://127.0.0.1:{HELPER_PORT}/health"
+HELPER_HEALTH_FAIL_THRESHOLD = 3
+HELPER_COMMAND_MARKER = "tools/tmall-sycm-cookie-pipeline.ts serve --port 5791"
 DWS_BRIDGE_PORT = 5792
 AI_BROWSER_PORT = 5793
 WORK_TRACE_BRIDGE_PORT = 5794
@@ -182,24 +190,282 @@ def ensure_core_stack() -> bool:
         return False
 
 
-def ensure_autoimport_helper() -> bool:
-    if is_port_listening(HELPER_PORT):
+class BoundedRestartWindow:
+    """基于 time.monotonic() 的滑动窗口有界重启频控器。
+
+    同时记录每次真实重启尝试时间戳（拦截短时通过探针随即闪退的死循环）与失败冷却时间。
+    """
+
+    def __init__(
+        self,
+        window_seconds: float = 900.0,
+        max_attempts: int = 3,
+        cooldown_seconds: float = 300.0,
+    ) -> None:
+        self.window_seconds = float(window_seconds)
+        self.max_attempts = int(max_attempts)
+        self.cooldown_seconds = float(cooldown_seconds)
+        self._attempts: list[float] = []
+        self._last_failure_at: float | None = None
+
+    def _prune(self, now: float) -> None:
+        cutoff = now - self.window_seconds
+        self._attempts = [ts for ts in self._attempts if ts > cutoff]
+
+    def can_attempt(self, now: float | None = None) -> tuple[bool, str]:
+        current = time.monotonic() if now is None else now
+        self._prune(current)
+        if self._last_failure_at is not None and (current - self._last_failure_at) < self.cooldown_seconds:
+            return False, "cooldown"
+        if len(self._attempts) >= self.max_attempts:
+            return False, "window_limit"
+        return True, "allowed"
+
+    def record_attempt(self, now: float | None = None) -> None:
+        current = time.monotonic() if now is None else now
+        self._prune(current)
+        self._attempts.append(current)
+
+    def record_failure(self, now: float | None = None) -> None:
+        current = time.monotonic() if now is None else now
+        self._last_failure_at = current
+
+    def record_success(self) -> None:
+        self._last_failure_at = None
+
+    def reset(self) -> None:
+        self._attempts.clear()
+        self._last_failure_at = None
+
+
+_helper_restart_window = BoundedRestartWindow()
+_dws_bridge_restart_window = BoundedRestartWindow()
+_ai_browser_restart_window = BoundedRestartWindow()
+_work_trace_restart_window = BoundedRestartWindow()
+_helper_health_failures = 0
+
+
+def _helper_maintenance_yield() -> str | None:
+    if is_paused():
+        return "paused"
+    if (RUNTIME_DIR / "run/automation-drain.json").exists():
+        return "automation_drain"
+    return None
+
+
+def _probe_helper_health() -> bool:
+    req = Request(HELPER_HEALTH_URL, headers={"Accept": "application/json"})
+    try:
+        with OPENER.open(req, timeout=5.0) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        return resp.status == 200 and isinstance(data, dict) and data.get("ok") is True
+    except Exception:
+        return False
+
+
+def _wait_helper_ready(timeout: float = 5.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while True:
+        if is_port_listening(HELPER_PORT) and _probe_helper_health():
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.25)
+
+
+def _read_helper_pid() -> int:
+    pid_path = RUNTIME_DIR / "autoimport-helper.pid"
+    try:
+        raw = pid_path.read_text(encoding="utf-8").strip()
+        pid = int(raw)
+        return pid if pid > 1 else 0
+    except (OSError, ValueError):
+        return 0
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
         return True
+    except OSError:
+        return False
+
+
+def _helper_pid_owned(pid: int) -> bool:
+    """四重身份核验：存活 + 监听 5791 + 精确命令行 + 精确 cwd（全量 NFC 归一化，任一步异常即 fail-closed）。"""
+    if pid <= 1:
+        return False
+    try:
+        if not _pid_alive(pid):
+            return False
+        if pid not in stack_process.confirmed_listeners(HELPER_PORT):
+            return False
+        expected_cmd = unicodedata.normalize(
+            "NFC",
+            f"{LAYOUT.node_bin_dir / 'node'} --import tsx {HELPER_COMMAND_MARKER}",
+        )
+        actual_cmd = unicodedata.normalize("NFC", stack_process.command_line(pid).strip())
+        if actual_cmd != expected_cmd:
+            return False
+        cwd_res = subprocess.run(
+            ["/usr/sbin/lsof", "-a", "-p", str(pid), "-d", "cwd", "-Fn"],
+            capture_output=True,
+            timeout=5,
+            check=False,
+            env={"LC_ALL": "en_US.UTF-8"},
+        )
+        if cwd_res.returncode != 0:
+            return False
+        cwd_lines = unicodedata.normalize(
+            "NFC",
+            cwd_res.stdout.decode("utf-8", "replace"),
+        ).splitlines()
+        expected_cwd = unicodedata.normalize("NFC", "n" + str(REPO.resolve()))
+        return expected_cwd in cwd_lines
+    except Exception:
+        return False
+
+
+def ensure_autoimport_helper() -> bool:
+    global _helper_health_failures
+    yield_reason = _helper_maintenance_yield()
+    if yield_reason:
+        log_event("autoimport_helper_yielded", reason=yield_reason)
+        return False
+
+    # 快速只读路径：健康或未达连续失败阈值时不抢占 DESKTOP_LOCK
+    if is_port_listening(HELPER_PORT):
+        if _probe_helper_health():
+            _helper_health_failures = 0
+            return True
+        _helper_health_failures += 1
+        if _helper_health_failures < HELPER_HEALTH_FAIL_THRESHOLD:
+            log_event(
+                "autoimport_helper_health_degraded",
+                consecutiveFailures=_helper_health_failures,
+                threshold=HELPER_HEALTH_FAIL_THRESHOLD,
+            )
+            return False
+        mode = "wedged_restart"
+    else:
+        _helper_health_failures = 0
+        mode = "start"
+
     if not AUTOIMPORT_HELPER_SCRIPT.is_file():
         log_event("autoimport_helper_script_missing")
         return False
-    res = subprocess.run(
-        ["/bin/bash", str(AUTOIMPORT_HELPER_SCRIPT), "start"],
-        cwd=str(BASE),
-        env=LAYOUT.helper_env(),
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
-    )
-    ok = res.returncode == 0 and is_port_listening(HELPER_PORT)
-    log_event("autoimport_helper_start", ok=ok, returncode=res.returncode)
-    return ok
+    allowed, throttle_reason = _helper_restart_window.can_attempt()
+    if not allowed:
+        log_event("autoimport_helper_restart_throttled", mode=mode, reason=throttle_reason)
+        return False
+
+    RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+    with DESKTOP_LOCK.open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            log_event("autoimport_helper_yielded", reason="desktop_lock_busy", mode=mode)
+            return False
+        yield_reason = _helper_maintenance_yield()
+        if yield_reason:
+            log_event("autoimport_helper_yielded", reason=yield_reason, phase="in_lock", mode=mode)
+            return False
+
+        if mode == "start":
+            if is_port_listening(HELPER_PORT) and _probe_helper_health():
+                _helper_health_failures = 0
+                return True
+            _helper_restart_window.record_attempt()
+            res = subprocess.run(
+                ["/bin/bash", str(AUTOIMPORT_HELPER_SCRIPT), "start"],
+                cwd=str(BASE),
+                env=LAYOUT.helper_env(),
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            ok = res.returncode == 0 and _wait_helper_ready(timeout=5.0)
+            if ok:
+                _helper_restart_window.record_success()
+            else:
+                _helper_restart_window.record_failure()
+            log_event("autoimport_helper_start", ok=ok, returncode=res.returncode)
+            return ok
+
+        # mode == "wedged_restart"
+        old_pid = _read_helper_pid()
+        _helper_restart_window.record_attempt()
+        stop_res = subprocess.run(
+            ["/bin/bash", str(AUTOIMPORT_HELPER_SCRIPT), "stop"],
+            cwd=str(BASE),
+            env=LAYOUT.helper_env(),
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        if stop_res.returncode != 0:
+            _helper_restart_window.record_failure()
+            log_event(
+                "autoimport_helper_restart_refused",
+                returncode=stop_res.returncode,
+                oldPid=old_pid or None,
+            )
+            return False
+
+        def _port_free() -> bool:
+            return (not is_port_listening(HELPER_PORT)) and stack_process.port_released(HELPER_PORT)
+
+        released = stack_process.wait_until(_port_free, timeout=10.0, interval=0.25)
+        if not released:
+            yield_reason = _helper_maintenance_yield()
+            if yield_reason:
+                log_event("autoimport_helper_yielded", reason=yield_reason, phase="before_sigkill")
+                return False
+            if old_pid > 1 and _helper_pid_owned(old_pid):
+                try:
+                    os.kill(old_pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                released = stack_process.wait_until(_port_free, timeout=5.0, interval=0.25)
+            else:
+                _helper_restart_window.record_failure()
+                log_event("autoimport_helper_sigkill_refused", oldPid=old_pid or None)
+                return False
+
+        if not released:
+            _helper_restart_window.record_failure()
+            log_event("autoimport_helper_restart_failed", reason="port_not_released", oldPid=old_pid or None)
+            return False
+
+        yield_reason = _helper_maintenance_yield()
+        if yield_reason:
+            log_event("autoimport_helper_yielded", reason=yield_reason, phase="before_restart_start")
+            return False
+
+        start_res = subprocess.run(
+            ["/bin/bash", str(AUTOIMPORT_HELPER_SCRIPT), "start"],
+            cwd=str(BASE),
+            env=LAYOUT.helper_env(),
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        ok = start_res.returncode == 0 and _wait_helper_ready(timeout=5.0)
+        if ok:
+            _helper_health_failures = 0
+            _helper_restart_window.record_success()
+        else:
+            _helper_restart_window.record_failure()
+        log_event(
+            "autoimport_helper_wedged_restarted",
+            ok=ok,
+            oldPid=old_pid or None,
+            returncode=start_res.returncode,
+        )
+        return ok
 
 
 def ensure_dingtalk_services(run_weekly_check: bool) -> None:
@@ -310,11 +576,6 @@ def ensure_staff_entry(previous_ok: bool | None) -> bool:
         return False
 
 
-BRIDGE_HEAL_BACKOFF_SECONDS = 300.0
-_last_bridges_heal_fail_at = 0.0
-_last_wt_heal_fail_at = 0.0
-
-
 def _probe_bridge_health(port: int) -> bool:
     if not is_port_listening(port):
         return False
@@ -322,7 +583,7 @@ def _probe_bridge_health(port: int) -> bool:
     try:
         with OPENER.open(req, timeout=2.5) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-        return resp.status == 200 and data.get("ok") is True
+        return resp.status == 200 and isinstance(data, dict) and data.get("ok") is True
     except Exception:
         return False
 
@@ -339,26 +600,51 @@ def _wait_bridge_ready(port: int, timeout: float = 5.0) -> bool:
 def ensure_host_bridges() -> dict[str, bool]:
     """Silently check and self-heal host loopback bridges (5792, 5793, 5794).
 
-    Acquires DESKTOP_LOCK non-blocking and re-checks is_paused() before mutating
-    services.pids.json or calling launchctl; applies 5-minute backoff after failures
-    and never double-kickstarts 5794.
+    Respects per-bridge enablement (script/plist existence), isolates failure domains
+    with independent sliding-window throttles for 5792 / 5793 / 5794, and acquires
+    DESKTOP_LOCK non-blocking with double is_paused() checks.
     """
-    global _last_bridges_heal_fail_at, _last_wt_heal_fail_at
     if is_paused():
         return {}
-    dws_ok = _probe_bridge_health(DWS_BRIDGE_PORT)
-    browser_ok = _probe_bridge_health(AI_BROWSER_PORT)
+    dws_enabled = DWS_BRIDGE_SCRIPT.is_file()
+    browser_enabled = AI_BROWSER_SCRIPT.is_file()
     wt_installed = WORK_TRACE_PLIST.is_file()
+
+    dws_ok = _probe_bridge_health(DWS_BRIDGE_PORT) if dws_enabled else False
+    browser_ok = _probe_bridge_health(AI_BROWSER_PORT) if browser_enabled else False
     wt_ok = _probe_bridge_health(WORK_TRACE_BRIDGE_PORT) if wt_installed else False
 
-    now = time.monotonic()
-    need_5792_5793 = (not dws_ok or not browser_ok) and (
-        _last_bridges_heal_fail_at == 0.0 or (now - _last_bridges_heal_fail_at) >= BRIDGE_HEAL_BACKOFF_SECONDS
-    )
-    need_5794 = wt_installed and (not wt_ok) and (
-        _last_wt_heal_fail_at == 0.0 or (now - _last_wt_heal_fail_at) >= BRIDGE_HEAL_BACKOFF_SECONDS
-    )
-    if not need_5792_5793 and not need_5794:
+    want_5792 = dws_enabled and not dws_ok
+    want_5793 = browser_enabled and not browser_ok
+    want_5794 = wt_installed and not wt_ok
+    if not want_5792 and not want_5793 and not want_5794:
+        return {"dws": dws_ok, "aiBrowser": browser_ok, "workTrace": wt_ok}
+
+    need_5792 = False
+    if want_5792:
+        can_dws, reason_dws = _dws_bridge_restart_window.can_attempt()
+        if can_dws:
+            need_5792 = True
+        else:
+            log_event("host_bridges_heal_throttled", target="dws_5792", reason=reason_dws)
+
+    need_5793 = False
+    if want_5793:
+        can_browser, reason_browser = _ai_browser_restart_window.can_attempt()
+        if can_browser:
+            need_5793 = True
+        else:
+            log_event("host_bridges_heal_throttled", target="ai_browser_5793", reason=reason_browser)
+
+    need_5794 = False
+    if want_5794:
+        can_wt, reason_wt = _work_trace_restart_window.can_attempt()
+        if can_wt:
+            need_5794 = True
+        else:
+            log_event("host_bridges_heal_throttled", target="work_trace_5794", reason=reason_wt)
+
+    if not need_5792 and not need_5793 and not need_5794:
         return {"dws": dws_ok, "aiBrowser": browser_ok, "workTrace": wt_ok}
 
     RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
@@ -372,10 +658,11 @@ def ensure_host_bridges() -> dict[str, bool]:
             log_event("host_bridges_heal_yielded", reason="paused")
             return {"dws": dws_ok, "aiBrowser": browser_ok, "workTrace": wt_ok}
 
-        if need_5792_5793:
+        if need_5792 and not is_paused():
+            _dws_bridge_restart_window.record_attempt()
             try:
                 res = subprocess.run(
-                    [str(VENV_PYTHON), str(VERIFY_STACK_SCRIPT), "bridges-ensure"],
+                    [str(VENV_PYTHON), str(VERIFY_STACK_SCRIPT), "bridges-ensure", "--only", "dws"],
                     cwd=str(BASE),
                     capture_output=True,
                     text=True,
@@ -383,22 +670,38 @@ def ensure_host_bridges() -> dict[str, bool]:
                     check=False,
                 )
                 dws_ok = _probe_bridge_health(DWS_BRIDGE_PORT)
-                browser_ok = _probe_bridge_health(AI_BROWSER_PORT)
-                if res.returncode != 0 or not dws_ok or not browser_ok:
-                    _last_bridges_heal_fail_at = time.monotonic()
+                if res.returncode == 0 and dws_ok:
+                    _dws_bridge_restart_window.record_success()
                 else:
-                    _last_bridges_heal_fail_at = 0.0
-                log_event(
-                    "host_bridges_healed",
-                    dwsOk=dws_ok,
-                    aiBrowserOk=browser_ok,
-                    returncode=res.returncode,
-                )
+                    _dws_bridge_restart_window.record_failure()
+                log_event("host_bridges_healed", target="dws_5792", dwsOk=dws_ok, returncode=res.returncode)
             except Exception as exc:
-                _last_bridges_heal_fail_at = time.monotonic()
-                log_event("host_bridges_heal_failed", error=type(exc).__name__)
+                _dws_bridge_restart_window.record_failure()
+                log_event("host_bridges_heal_failed", target="dws_5792", error=type(exc).__name__)
+
+        if need_5793 and not is_paused():
+            _ai_browser_restart_window.record_attempt()
+            try:
+                res = subprocess.run(
+                    [str(VENV_PYTHON), str(VERIFY_STACK_SCRIPT), "bridges-ensure", "--only", "ai-browser"],
+                    cwd=str(BASE),
+                    capture_output=True,
+                    text=True,
+                    timeout=35,
+                    check=False,
+                )
+                browser_ok = _probe_bridge_health(AI_BROWSER_PORT)
+                if res.returncode == 0 and browser_ok:
+                    _ai_browser_restart_window.record_success()
+                else:
+                    _ai_browser_restart_window.record_failure()
+                log_event("host_bridges_healed", target="ai_browser_5793", aiBrowserOk=browser_ok, returncode=res.returncode)
+            except Exception as exc:
+                _ai_browser_restart_window.record_failure()
+                log_event("host_bridges_heal_failed", target="ai_browser_5793", error=type(exc).__name__)
 
         if need_5794 and not is_paused():
+            _work_trace_restart_window.record_attempt()
             domain = f"gui/{os.getuid()}"
             target = f"{domain}/{WORK_TRACE_LABEL}"
             try:
@@ -418,13 +721,13 @@ def ensure_host_bridges() -> dict[str, bool]:
                         check=False,
                     )
                 wt_ok = _wait_bridge_ready(WORK_TRACE_BRIDGE_PORT, timeout=5.0)
-                if not wt_ok:
-                    _last_wt_heal_fail_at = time.monotonic()
+                if wt_ok:
+                    _work_trace_restart_window.record_success()
                 else:
-                    _last_wt_heal_fail_at = 0.0
+                    _work_trace_restart_window.record_failure()
                 log_event("work_trace_bridge_healed", ok=wt_ok, returncode=ks.returncode)
             except Exception as exc:
-                _last_wt_heal_fail_at = time.monotonic()
+                _work_trace_restart_window.record_failure()
                 log_event("work_trace_bridge_heal_failed", error=type(exc).__name__)
     return {"dws": dws_ok, "aiBrowser": browser_ok, "workTrace": wt_ok}
 
@@ -449,7 +752,8 @@ def main() -> None:
                 continue
             helper_ok = ensure_autoimport_helper()
 
-            if stack_ok:
+            if stack_ok and not is_paused():
+                ensure_host_bridges()
                 trigger_runner.maybe_fire()
                 now = time.monotonic()
                 run_weekly = (now - last_weekly_check_at) >= 300.0
@@ -459,7 +763,6 @@ def main() -> None:
                 if now - last_ai_check_at >= AI_ENSURE_INTERVAL_SECONDS:
                     last_ai_check_at = now
                     ai_ok = ensure_ai_runtime(ai_ok)
-                    ensure_host_bridges()
                     staff_ok = ensure_staff_entry(staff_ok)
         except KeyboardInterrupt:
             log_event("supervisor_stopped", reason="KeyboardInterrupt")

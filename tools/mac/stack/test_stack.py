@@ -24,6 +24,7 @@ from unittest.mock import patch
 HERE = Path(__file__).resolve().parent
 REAL_RUN = subprocess.run
 sys.path.insert(0, str(HERE))
+import listen_audit  # noqa: E402
 import stack_layout  # noqa: E402
 import stack_process  # noqa: E402
 
@@ -319,6 +320,10 @@ class VerifyStackTests(TreeCase):
         self.assertEqual(inv_reader["TERUISI_DJANGO_NETSHOP_READER_BASE_URL"], "http://127.0.0.1:8021")
         wf_writer, _ = self.env_for("workflow.writer")
         self.assertEqual(wf_writer["TERUISI_DJANGO_WORKFLOW_READER_BASE_URL"], "http://127.0.0.1:8061")
+        fin_reader, _ = self.env_for("finance.reader")
+        fin_writer, _ = self.env_for("finance.writer")
+        self.assertEqual(fin_reader["TERUISI_DJANGO_PRODUCTS_READER_BASE_URL"], "http://127.0.0.1:8041")
+        self.assertEqual(fin_writer["TERUISI_DJANGO_PRODUCTS_READER_BASE_URL"], "http://127.0.0.1:8041")
 
     def test_ai_services_take_runtime_env_and_only_writer_holds_the_key(self):
         runtime = {"AI_MODEL_ENDPOINT_ORIGIN_ALLOWLIST": "https://example.test", "PI_GATEWAY_URL": "http://g"}
@@ -386,7 +391,7 @@ class AiBrowserTests(TreeCase):
         self.signals = []
 
     def run_ensure(self, records, *, alive=(), listening=(), digest=None, health_pid=None, proc=None, command=None,
-                   released=None):
+                   released=None, listeners=()):
         """ensure_ai_browser with every process and network access faked."""
         running = set(alive)
         proc = proc or FakeProc()
@@ -404,6 +409,7 @@ class AiBrowserTests(TreeCase):
                 patch.object(self.vs, "is_port_listening", side_effect=list(listening) or [False]), \
                 patch.object(self.vs, "port_released",
                              side_effect=lambda port: not self.vs.is_port_listening(port) if released is None else released), \
+                patch.object(self.vs, "confirmed_listeners", return_value=list(listeners)), \
                 patch.object(self.vs, "probe_ai_browser", side_effect=probe), \
                 patch.object(self.vs, "command_line", return_value=line), \
                 patch.object(self.vs.os, "kill", side_effect=kill), \
@@ -413,6 +419,48 @@ class AiBrowserTests(TreeCase):
         self.output = out.getvalue()
         self.assertNotIn("b" * 64, self.output)
         return popen
+
+    def test_stop_bridges_recovers_missing_pid_only_for_own_full_script_path(self):
+        for stop_fn, port, script_path, key in (
+            (self.vs.stop_dws_bridge, self.vs.DWS_BRIDGE_PORT, self.vs.DWS_BRIDGE_SCRIPT, "dwsBridge"),
+            (self.vs.stop_ai_browser, self.vs.AI_BROWSER_PORT, self.vs.AI_BROWSER_SCRIPT, "aiBrowser"),
+        ):
+            with self.subTest(stop_fn=stop_fn.__name__):
+                # Own unrecorded listener -> signalled with SIGTERM
+                running = {777}
+                signals = []
+
+                def kill(pid, sig):
+                    signals.append((pid, sig))
+                    running.discard(pid)
+
+                records = {key: {"pid": 999}}  # stale dead PID
+                with patch.object(self.vs, "pid_alive", side_effect=lambda p: p in running), \
+                        patch.object(self.vs, "confirmed_listeners", return_value=[777]) as cl, \
+                        patch.object(self.vs, "command_line", return_value=f"python {script_path}"), \
+                        patch.object(self.vs.os, "kill", side_effect=kill):
+                    stop_fn(records)
+                cl.assert_called_once_with(port)
+                self.assertEqual(signals, [(777, signal.SIGTERM)])
+                self.assertNotIn(key, records)
+
+                # Another checkout or stranger on the port -> never signalled
+                signals.clear()
+                running = {888}
+                other_checkout = f"python {self.tree.root / 'other-checkout' / 'tools/mac' / script_path.name}"
+                with patch.object(self.vs, "pid_alive", side_effect=lambda p: p in running), \
+                        patch.object(self.vs, "confirmed_listeners", return_value=[888]), \
+                        patch.object(self.vs, "command_line", return_value=other_checkout), \
+                        patch.object(self.vs.os, "kill", side_effect=kill):
+                    stop_fn({})
+                self.assertEqual(signals, [])
+
+                # confirmed_listeners raises RuntimeError -> fails safely without signalling
+                with patch.object(self.vs, "pid_alive", return_value=True), \
+                        patch.object(self.vs, "confirmed_listeners", side_effect=RuntimeError("lsof failed")), \
+                        patch.object(self.vs.os, "kill", side_effect=kill):
+                    stop_fn({})
+                self.assertEqual(signals, [])
 
     def test_secret_is_private_and_reused(self):
         first = self.vs.ensure_ai_browser_secret()
@@ -477,6 +525,7 @@ class AiBrowserTests(TreeCase):
         running = {200, 5151}
         proc = FakeProc(pid=5151)
         with patch.object(self.vs, "pid_alive", side_effect=lambda pid: pid in running), \
+                patch.object(self.vs, "confirmed_listeners", return_value=[]), \
                 patch.object(self.vs, "is_port_listening", side_effect=[True, False]), \
                 patch.object(self.vs, "port_released", side_effect=lambda port: not self.vs.is_port_listening(port)), \
                 patch.object(self.vs, "probe_dws_bridge", side_effect=[
@@ -492,6 +541,52 @@ class AiBrowserTests(TreeCase):
         popen.assert_called_once()
         self.assertEqual(records["dwsBridge"]["pid"], 5151)
 
+    def test_stop_bridges_checks_full_path_for_recorded_pid_cleans_residual_and_stop_ai_worker_unconditional(self):
+        # Recorded PID pointing to another checkout's same-named script is NEVER signalled,
+        # while a residual own-copy listener on the port IS signalled.
+        running = {101, 202}
+        signals = []
+
+        def kill(pid, sig):
+            signals.append((pid, sig))
+            running.discard(pid)
+
+        other_script = self.tree.root / "other-checkout/tools/mac/dws_local_bridge.py"
+        cmds = {
+            101: f"python {other_script}",
+            202: f"python {self.vs.DWS_BRIDGE_SCRIPT}",
+        }
+        records = {"dwsBridge": {"pid": 101}}
+        with patch.object(self.vs, "pid_alive", side_effect=lambda p: p in running), \
+                patch.object(self.vs, "confirmed_listeners", return_value=[202]), \
+                patch.object(self.vs, "command_line", side_effect=lambda p: cmds.get(p, "")), \
+                patch.object(self.vs.os, "kill", side_effect=kill):
+            self.vs.stop_dws_bridge(records)
+        self.assertEqual(signals, [(202, signal.SIGTERM)])
+
+        # Recorded own PID + residual second own listener -> BOTH are stopped
+        signals.clear()
+        running = {301, 302}
+        cmds = {
+            301: f"node {self.vs.AI_BROWSER_SCRIPT}",
+            302: f"node {self.vs.AI_BROWSER_SCRIPT}",
+        }
+        with patch.object(self.vs, "pid_alive", side_effect=lambda p: p in running), \
+                patch.object(self.vs, "confirmed_listeners", return_value=[302]), \
+                patch.object(self.vs, "command_line", side_effect=lambda p: cmds.get(p, "")), \
+                patch.object(self.vs.os, "kill", side_effect=kill):
+            self.vs.stop_ai_browser({"aiBrowser": {"pid": 301}})
+        self.assertEqual(signals, [(301, signal.SIGTERM), (302, signal.SIGTERM)])
+
+        # stop_ai_worker_only unconditionally invokes stop_dws_bridge & stop_ai_browser even when pids file is empty
+        self.vs.save_pids({})
+        with patch.object(self.vs, "load_ai_runtime", side_effect=RuntimeError("offline")), \
+                patch.object(self.vs, "stop_dws_bridge") as stop_dws, \
+                patch.object(self.vs, "stop_ai_browser") as stop_browser:
+            self.vs.stop_ai_worker_only()
+        stop_dws.assert_called_once()
+        stop_browser.assert_called_once()
+
     def test_a_listener_that_does_not_answer_a_connect_is_not_doubled(self):
         popen = self.run_ensure({}, listening=[False], released=False)
         popen.assert_not_called()
@@ -501,7 +596,8 @@ class AiBrowserTests(TreeCase):
         self.vs.DWS_BRIDGE_SCRIPT.parent.mkdir(parents=True, exist_ok=True)
         self.vs.DWS_BRIDGE_SCRIPT.write_text("# dws bridge v1\n", encoding="utf-8")
         records = {}
-        with patch.object(self.vs, "port_released", return_value=False), \
+        with patch.object(self.vs, "confirmed_listeners", return_value=[]), \
+                patch.object(self.vs, "port_released", return_value=False), \
                 patch.object(self.vs.subprocess, "Popen") as popen, contextlib.redirect_stdout(io.StringIO()):
             self.vs.ensure_dws_bridge(records, {"dws_bridge_secret": "w" * 64})
         popen.assert_not_called()
@@ -512,7 +608,8 @@ class AiBrowserTests(TreeCase):
             proc.returncode = 1  # the new one lost the port and is gone by the next look
             return True, {"pid": 200}
 
-        with patch.object(self.vs, "port_released", return_value=True), \
+        with patch.object(self.vs, "confirmed_listeners", return_value=[]), \
+                patch.object(self.vs, "port_released", return_value=True), \
                 patch.object(self.vs, "probe_dws_bridge", side_effect=old_bridge_answers), \
                 patch.object(self.vs.subprocess, "Popen", return_value=proc), \
                 contextlib.redirect_stdout(io.StringIO()):
@@ -1497,6 +1594,303 @@ class SupervisorTests(TreeCase):
         with patch.object(self.sup, "log_event") as log, self.assertRaises(SystemExit):
             self.sup.main()
         log.assert_not_called()
+
+    def _prepare_helper_script(self):
+        self.sup.AUTOIMPORT_HELPER_SCRIPT.parent.mkdir(parents=True, exist_ok=True)
+        self.sup.AUTOIMPORT_HELPER_SCRIPT.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
+
+    def test_helper_busy_with_ok_true_is_never_restarted(self):
+        self._prepare_helper_script()
+
+        class FakeResp:
+            status = 200
+
+            def read(self):
+                return json.dumps({"ok": True, "busy": True, "running": True}).encode("utf-8")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        self.sup._helper_health_failures = 1
+        with patch.object(self.sup, "is_port_listening", return_value=True), \
+                patch.object(self.sup.OPENER, "open", return_value=FakeResp()), \
+                patch.object(self.sup.subprocess, "run") as run:
+            self.assertTrue(self.sup.ensure_autoimport_helper())
+        run.assert_not_called()
+        self.assertEqual(self.sup._helper_health_failures, 0)
+
+    def test_helper_wedged_three_consecutive_failures_triggers_stop_and_restart(self):
+        self._prepare_helper_script()
+        self.sup.RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+        (self.sup.RUNTIME_DIR / "autoimport-helper.pid").write_text("43210\n", encoding="utf-8")
+        self.assertEqual(self.sup.HELPER_HEALTH_FAIL_THRESHOLD, 3)
+        events = []
+
+        def fake_run(cmd, *args, **kwargs):
+            action = cmd[-1]
+            events.append(("run", action))
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with patch.object(self.sup, "log_event", side_effect=lambda ev, **kw: events.append((ev, kw))), \
+                patch.object(self.sup, "is_port_listening", side_effect=[True, True, True, False, True]), \
+                patch.object(self.sup, "_probe_helper_health", side_effect=[False, False, False, True]), \
+                patch.object(self.sup.stack_process, "port_released", return_value=True), \
+                patch.object(self.sup.subprocess, "run", side_effect=fake_run):
+            # 1st & 2nd failures -> degraded only, no restart yet
+            self.assertFalse(self.sup.ensure_autoimport_helper())
+            self.assertEqual(self.sup._helper_health_failures, 1)
+            self.assertFalse(self.sup.ensure_autoimport_helper())
+            self.assertEqual(self.sup._helper_health_failures, 2)
+            self.assertFalse(any(e[0] == "run" for e in events))
+            # 3rd consecutive failure -> stop + start + recovered
+            self.assertTrue(self.sup.ensure_autoimport_helper())
+        self.assertEqual(self.sup._helper_health_failures, 0)
+        self.assertEqual([e[1] for e in events if e[0] == "run"], ["stop", "start"])
+        self.assertTrue(any(e[0] == "autoimport_helper_wedged_restarted" and e[1].get("ok") is True for e in events))
+
+    def test_helper_wedged_stranger_stop_refused_fails_closed_without_sigkill(self):
+        self._prepare_helper_script()
+        self.sup.RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+        (self.sup.RUNTIME_DIR / "autoimport-helper.pid").write_text("54321\n", encoding="utf-8")
+        self.sup._helper_health_failures = 2
+        events = []
+        with patch.object(self.sup, "log_event", side_effect=lambda ev, **kw: events.append((ev, kw))), \
+                patch.object(self.sup, "is_port_listening", return_value=True), \
+                patch.object(self.sup, "_probe_helper_health", return_value=False), \
+                patch.object(self.sup.subprocess, "run", return_value=subprocess.CompletedProcess([], 2)) as run, \
+                patch.object(self.sup.os, "kill") as kill:
+            self.assertFalse(self.sup.ensure_autoimport_helper())
+        run.assert_called_once()
+        self.assertEqual(run.call_args.args[0][-1], "stop")
+        kill.assert_not_called()
+        self.assertTrue(any(e[0] == "autoimport_helper_restart_refused" for e in events))
+
+    def test_helper_wedged_sigkill_requires_four_fold_identity_and_refuses_wrong_cwd_or_listener(self):
+        self._prepare_helper_script()
+        self.sup.RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+        (self.sup.RUNTIME_DIR / "autoimport-helper.pid").write_text("60001\n", encoding="utf-8")
+        expected_cmd = f"{self.sup.LAYOUT.node_bin_dir / 'node'} --import tsx {self.sup.HELPER_COMMAND_MARKER}"
+        expected_cwd = f"p60001\nn{self.sup.REPO.resolve()}\n".encode("utf-8")
+
+        def run_helper_and_lsof(cwd_stdout: bytes):
+            def fake_run(cmd, *args, **kwargs):
+                if cmd[0] == "/usr/sbin/lsof":
+                    return subprocess.CompletedProcess(cmd, 0, stdout=cwd_stdout, stderr=b"")
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            return fake_run
+
+        # Case A: all 4 identity checks pass -> SIGKILL allowed and restart succeeds
+        self.sup._helper_health_failures = 2
+        self.sup._helper_restart_window.reset()
+        kills = []
+        wait_answers = iter([False, True])
+        with patch.object(self.sup, "is_port_listening", side_effect=[True, True]), \
+                patch.object(self.sup, "_probe_helper_health", side_effect=[False, True]), \
+                patch.object(self.sup.stack_process, "wait_until", side_effect=lambda *a, **k: next(wait_answers)), \
+                patch.object(self.sup, "_pid_alive", return_value=True), \
+                patch.object(self.sup.stack_process, "confirmed_listeners", return_value=[60001]), \
+                patch.object(self.sup.stack_process, "command_line", return_value=expected_cmd), \
+                patch.object(self.sup.os, "kill", side_effect=lambda p, s: kills.append((p, s))), \
+                patch.object(self.sup.subprocess, "run", side_effect=run_helper_and_lsof(expected_cwd)) as run:
+            self.assertTrue(self.sup.ensure_autoimport_helper())
+        self.assertEqual(kills, [(60001, signal.SIGKILL)])
+        helper_actions = [c.args[0][-1] for c in run.call_args_list if c.args[0][0] == "/bin/bash"]
+        self.assertEqual(helper_actions, ["stop", "start"])
+
+        # Case B: different cwd (other worktree/checkout) -> refuses SIGKILL and NEVER calls start
+        self.sup._helper_health_failures = 2
+        self.sup._helper_restart_window.reset()
+        kills.clear()
+        events = []
+        wrong_cwd = f"p60001\nn{self.tree.root / 'other-worktree'}\n".encode("utf-8")
+        with patch.object(self.sup, "log_event", side_effect=lambda ev, **kw: events.append((ev, kw))), \
+                patch.object(self.sup, "is_port_listening", return_value=True), \
+                patch.object(self.sup, "_probe_helper_health", return_value=False), \
+                patch.object(self.sup.stack_process, "wait_until", return_value=False), \
+                patch.object(self.sup, "_pid_alive", return_value=True), \
+                patch.object(self.sup.stack_process, "confirmed_listeners", return_value=[60001]), \
+                patch.object(self.sup.stack_process, "command_line", return_value=expected_cmd), \
+                patch.object(self.sup.os, "kill", side_effect=lambda p, s: kills.append((p, s))), \
+                patch.object(self.sup.subprocess, "run", side_effect=run_helper_and_lsof(wrong_cwd)) as run:
+            self.assertFalse(self.sup.ensure_autoimport_helper())
+        self.assertEqual(kills, [])
+        helper_actions = [c.args[0][-1] for c in run.call_args_list if c.args[0][0] == "/bin/bash"]
+        self.assertEqual(helper_actions, ["stop"])
+        self.assertTrue(any(e[0] == "autoimport_helper_sigkill_refused" for e in events))
+
+        # Case C: PID is NOT listening on 5791 (reused PID) -> refuses SIGKILL and NEVER calls start
+        self.sup._helper_health_failures = 2
+        self.sup._helper_restart_window.reset()
+        kills.clear()
+        events.clear()
+        with patch.object(self.sup, "log_event", side_effect=lambda ev, **kw: events.append((ev, kw))), \
+                patch.object(self.sup, "is_port_listening", return_value=True), \
+                patch.object(self.sup, "_probe_helper_health", return_value=False), \
+                patch.object(self.sup.stack_process, "wait_until", return_value=False), \
+                patch.object(self.sup, "_pid_alive", return_value=True), \
+                patch.object(self.sup.stack_process, "confirmed_listeners", return_value=[99999]), \
+                patch.object(self.sup.stack_process, "command_line", return_value=expected_cmd), \
+                patch.object(self.sup.os, "kill", side_effect=lambda p, s: kills.append((p, s))), \
+                patch.object(self.sup.subprocess, "run", side_effect=run_helper_and_lsof(expected_cwd)) as run:
+            self.assertFalse(self.sup.ensure_autoimport_helper())
+        self.assertEqual(kills, [])
+        helper_actions = [c.args[0][-1] for c in run.call_args_list if c.args[0][0] == "/bin/bash"]
+        self.assertEqual(helper_actions, ["stop"])
+        self.assertTrue(any(e[0] == "autoimport_helper_sigkill_refused" for e in events))
+
+    def test_helper_yields_when_desktop_lock_busy_and_healthy_probe_needs_no_lock(self):
+        self._prepare_helper_script()
+        self.sup.RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+        events = []
+        with self.sup.DESKTOP_LOCK.open("a") as held:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            # Healthy probe does not need DESKTOP_LOCK
+            with patch.object(self.sup, "is_port_listening", return_value=True), \
+                    patch.object(self.sup, "_probe_helper_health", return_value=True):
+                self.assertTrue(self.sup.ensure_autoimport_helper())
+            # Start yields cleanly when DESKTOP_LOCK is held (e.g. publish in progress)
+            with patch.object(self.sup, "log_event", side_effect=lambda ev, **kw: events.append((ev, kw))), \
+                    patch.object(self.sup, "is_port_listening", return_value=False), \
+                    patch.object(self.sup.subprocess, "run") as run:
+                self.assertFalse(self.sup.ensure_autoimport_helper())
+            run.assert_not_called()
+            self.assertTrue(any(e[0] == "autoimport_helper_yielded" and e[1].get("reason") == "desktop_lock_busy" for e in events))
+
+    def test_helper_yields_when_paused_or_automation_drain_present(self):
+        self._prepare_helper_script()
+        self.sup.RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+        # Case 1: pause file exists
+        self.sup.PAUSE_FILE.write_text("pause\n", encoding="utf-8")
+        with patch.object(self.sup, "is_port_listening", return_value=False), \
+                patch.object(self.sup.subprocess, "run") as run:
+            self.assertFalse(self.sup.ensure_autoimport_helper())
+        run.assert_not_called()
+        self.sup.PAUSE_FILE.unlink()
+
+        # Case 2: automation-drain.json exists
+        drain = self.sup.RUNTIME_DIR / "run/automation-drain.json"
+        drain.parent.mkdir(parents=True, exist_ok=True)
+        drain.write_text('{"draining": true}\n', encoding="utf-8")
+        with patch.object(self.sup, "is_port_listening", return_value=False), \
+                patch.object(self.sup.subprocess, "run") as run:
+            self.assertFalse(self.sup.ensure_autoimport_helper())
+        run.assert_not_called()
+
+    def test_helper_sliding_window_throttles_crash_loop_after_three_attempts(self):
+        self._prepare_helper_script()
+        clock = [1000.0]
+        events = []
+        listening = [False]
+
+        def fake_start(cmd, *args, **kwargs):
+            listening[0] = True
+            return subprocess.CompletedProcess(cmd, 0)
+
+        with patch.object(self.sup.time, "monotonic", side_effect=lambda: clock[0]), \
+                patch.object(self.sup, "log_event", side_effect=lambda ev, **kw: events.append((ev, kw))), \
+                patch.object(self.sup, "is_port_listening", side_effect=lambda port: listening[0]), \
+                patch.object(self.sup, "_probe_helper_health", return_value=True), \
+                patch.object(self.sup.subprocess, "run", side_effect=fake_start) as run:
+            for _ in range(3):
+                listening[0] = False
+                self.assertTrue(self.sup.ensure_autoimport_helper())
+                clock[0] += 30.0
+            # 4th attempt within 900s must be throttled even though previous 3 succeeded
+            listening[0] = False
+            self.assertFalse(self.sup.ensure_autoimport_helper())
+            self.assertEqual(run.call_count, 3)
+            self.assertTrue(any(e[0] == "autoimport_helper_restart_throttled" for e in events))
+            # After 900s window expires, restarts are permitted again
+            clock[0] += 905.0
+            listening[0] = False
+            self.assertTrue(self.sup.ensure_autoimport_helper())
+            self.assertEqual(run.call_count, 4)
+
+    def test_host_bridges_respect_script_enablement_pause_and_independent_fault_domains(self):
+        # Neither script exists -> zero probes, zero bridges-ensure calls
+        with patch.object(self.sup, "_probe_bridge_health") as probe, \
+                patch.object(self.sup.subprocess, "run") as run:
+            res = self.sup.ensure_host_bridges()
+        probe.assert_not_called()
+        run.assert_not_called()
+        self.assertEqual(res, {"dws": False, "aiBrowser": False, "workTrace": False})
+
+        # Create 5792 & 5793 bridge scripts
+        self.sup.DWS_BRIDGE_SCRIPT.parent.mkdir(parents=True, exist_ok=True)
+        self.sup.DWS_BRIDGE_SCRIPT.write_text("# dws\n", encoding="utf-8")
+        self.sup.AI_BROWSER_SCRIPT.write_text("// browser\n", encoding="utf-8")
+
+        # Paused -> yields immediately
+        self.sup.RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+        self.sup.PAUSE_FILE.write_text("paused\n", encoding="utf-8")
+        with patch.object(self.sup.subprocess, "run") as run:
+            self.assertEqual(self.sup.ensure_host_bridges(), {})
+        run.assert_not_called()
+        self.sup.PAUSE_FILE.unlink()
+
+        # Crash loop on 5793 (ai-browser) exhausts its own window, while 5792 (dws) heals independently!
+        clock = [2000.0]
+        events = []
+        state = {self.sup.DWS_BRIDGE_PORT: True, self.sup.AI_BROWSER_PORT: False}
+
+        def fake_bridge_run(cmd, *args, **kwargs):
+            if "--only" in cmd and cmd[cmd.index("--only") + 1] == "dws":
+                state[self.sup.DWS_BRIDGE_PORT] = True
+                return subprocess.CompletedProcess(cmd, 0)
+            if "--only" in cmd and cmd[cmd.index("--only") + 1] == "ai-browser":
+                # 5793 briefly comes up then dies again on next cycle
+                state[self.sup.AI_BROWSER_PORT] = True
+                return subprocess.CompletedProcess(cmd, 0)
+            return subprocess.CompletedProcess(cmd, 1)
+
+        with patch.object(self.sup.time, "monotonic", side_effect=lambda: clock[0]), \
+                patch.object(self.sup, "log_event", side_effect=lambda ev, **kw: events.append((ev, kw))), \
+                patch.object(self.sup, "_probe_bridge_health", side_effect=lambda port: state.get(port, False)), \
+                patch.object(self.sup.subprocess, "run", side_effect=fake_bridge_run) as run:
+            for _ in range(3):
+                state[self.sup.AI_BROWSER_PORT] = False
+                out = self.sup.ensure_host_bridges()
+                self.assertEqual(out, {"dws": True, "aiBrowser": True, "workTrace": False})
+                clock[0] += 20.0
+            # Now 5793 is throttled AND 5792 goes down -> 5792 MUST still heal via --only dws!
+            state[self.sup.AI_BROWSER_PORT] = False
+            state[self.sup.DWS_BRIDGE_PORT] = False
+            out4 = self.sup.ensure_host_bridges()
+            self.assertEqual(out4, {"dws": True, "aiBrowser": False, "workTrace": False})
+        cmds = [c.args[0] for c in run.call_args_list]
+        self.assertEqual(len(cmds), 4)
+        self.assertEqual(cmds[3][-3:], ["bridges-ensure", "--only", "dws"])
+        self.assertTrue(any(
+            e[0] == "host_bridges_heal_throttled" and e[1].get("target") == "ai_browser_5793"
+            for e in events
+        ))
+
+    def test_main_loop_runs_host_bridges_check_every_cycle_when_stack_ready(self):
+        with patch.object(self.sup, "is_paused", side_effect=[False, False, False, KeyboardInterrupt]), \
+                patch.object(self.sup, "ensure_core_stack", return_value=True), \
+                patch.object(self.sup, "ensure_autoimport_helper", return_value=True), \
+                patch.object(self.sup, "ensure_host_bridges") as bridges, \
+                patch.object(self.sup, "ensure_dingtalk_services"), \
+                patch.object(self.sup, "ensure_ai_runtime", return_value=True), \
+                patch.object(self.sup, "ensure_staff_entry", return_value=True), \
+                patch.object(self.sup.ScheduledTriggerRunner, "maybe_fire"), \
+                patch.object(self.sup.time, "sleep"):
+            self.sup.main()
+        bridges.assert_called_once()
+
+    def test_listen_audit_verifies_loopback_ports_including_5791_to_5794(self):
+        ports = [3000, 5791, 5792, 5793, 5794, 55432, *self.sup.DJANGO_PORTS]
+        lsof_ok = "".join(f"p{1000 + i}\ncsvc{i}\nn127.0.0.1:{p}\n" for i, p in enumerate(ports))
+        report_ok = listen_audit.audit_lsof_output(lsof_ok)
+        self.assertTrue(report_ok.ok)
+        self.assertEqual(report_ok.checked_sockets, len(ports))
+        lsof_bad = lsof_ok + "p9999\ncbridge\nn0.0.0.0:5792\n"
+        report_bad = listen_audit.audit_lsof_output(lsof_bad)
+        self.assertFalse(report_bad.ok)
+        self.assertEqual([v.port for v in report_bad.violations], [5792])
 
 
 # ---------------------------------------------------------------- dingtalk, backup, onboarding, helper
