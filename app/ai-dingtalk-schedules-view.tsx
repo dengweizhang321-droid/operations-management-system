@@ -457,10 +457,33 @@ export default function AiDingTalkSchedulesView() {
     setEditing(true);
     setNotice("已带入对话中的分析指令，请核对推送时间、目标与执行账号后保存。");
   }, []);
+  const modeBaselineRef = useRef<{
+    targetType: Draft["targetType"];
+    targetId: string;
+    cadence: Draft["cadence"];
+    day: number;
+    hour: number;
+    minute: number;
+    scheduleTouchedInLockedMode: boolean;
+  } | null>(null);
+  const GUANGDONG_DEFAULT_NAME = "广东仓入仓监控风险播报";
+  const GUANGDONG_DEFAULT_PROMPT = "请重点汇总广东仓缺货与低周转风险 SKU，按优先级列出跟进建议。";
+  const isBuiltInDefaultName = (value: string) =>
+    !value.trim()
+    || value === GUANGDONG_DEFAULT_NAME
+    || value === DAILY_WORK_TRACE_PRESET.defaultName
+    || DETERMINISTIC_PRESETS.some(p => p.defaultName === value);
+  const isBuiltInDefaultPrompt = (value: string) =>
+    !value.trim()
+    || value === GUANGDONG_DEFAULT_PROMPT
+    || value === DAILY_WORK_TRACE_PRESET.defaultPrompt
+    || DETERMINISTIC_PRESETS.some(p => p.defaultPrompt === value);
+
   useEffect(() => {
     if (!editing || draft.contentType !== "text" || !draft.thinkingLevel) return;
     if (isDeterministicMode(draft.executionMode)) {
-      setDraft(current => ({ ...current, modelId: "", thinkingLevel: "" }));
+      // Save payload strips modelId/thinkingLevel for deterministic modes; keep draft values intact
+      // so inspecting a deterministic mode and switching back does not erase bound model settings.
       return;
     }
     const resolved = models.find(model => model.id === (draft.modelId || models.find(m => m.isDefault)?.id));
@@ -479,25 +502,38 @@ export default function AiDingTalkSchedulesView() {
     return groups.find(g => g.enabled)?.id || "";
   }, [groups]);
 
+  const captureBaselineBeforeLockedMode = (current: Draft) => {
+    if (modeBaselineRef.current === null && !isDeterministicMode(current.executionMode) && !isDailyWorkTraceMode(current.executionMode)) {
+      modeBaselineRef.current = {
+        targetType: current.targetType,
+        targetId: current.targetId,
+        cadence: current.cadence,
+        day: current.day,
+        hour: current.hour,
+        minute: current.minute,
+        scheduleTouchedInLockedMode: false,
+      };
+    }
+  };
+
   const applyPresetToDraft = useCallback((preset: DeterministicPreset, overwriteAll: boolean) => {
     setDraft(current => {
-      const prevPreset = PRESET_BY_MODE.get(current.executionMode);
-      const shouldFillName = overwriteAll || !current.name.trim() || (prevPreset && current.name === prevPreset.defaultName);
-      const shouldFillPrompt = overwriteAll || !current.prompt.trim() || (prevPreset && current.prompt === prevPreset.defaultPrompt);
+      captureBaselineBeforeLockedMode(current);
+      const shouldFillName = overwriteAll || isBuiltInDefaultName(current.name);
+      const shouldFillPrompt = overwriteAll || isBuiltInDefaultPrompt(current.prompt);
       const targetGroupId = current.targetType === "group" && current.targetId ? current.targetId : preferredApprovedGroupId();
+      const applyRecommendedTime = overwriteAll || (!current.id && !modeBaselineRef.current?.scheduleTouchedInLockedMode);
       return {
         ...current,
         contentType: "text",
         sourceRef: "",
         executionMode: preset.mode,
-        modelId: "",
-        thinkingLevel: "",
         name: shouldFillName ? preset.defaultName : current.name,
         prompt: shouldFillPrompt ? preset.defaultPrompt : current.prompt,
-        cadence: overwriteAll || !current.id ? preset.cadence : current.cadence,
-        day: overwriteAll || !current.id ? preset.day : current.day,
-        hour: overwriteAll || !current.id ? preset.hour : current.hour,
-        minute: overwriteAll || !current.id ? preset.minute : current.minute,
+        cadence: applyRecommendedTime ? preset.cadence : current.cadence,
+        day: applyRecommendedTime ? preset.day : current.day,
+        hour: applyRecommendedTime ? preset.hour : current.hour,
+        minute: applyRecommendedTime ? preset.minute : current.minute,
         targetType: "group",
         targetId: targetGroupId,
       };
@@ -506,9 +542,10 @@ export default function AiDingTalkSchedulesView() {
 
   const applyDailyWorkTraceToDraft = useCallback((overwriteAll: boolean) => {
     setDraft(current => {
-      const prevPreset = PRESET_BY_MODE.get(current.executionMode);
-      const shouldFillName = overwriteAll || !current.name.trim() || (prevPreset && current.name === prevPreset.defaultName);
-      const shouldFillPrompt = overwriteAll || !current.prompt.trim() || (prevPreset && current.prompt === prevPreset.defaultPrompt);
+      captureBaselineBeforeLockedMode(current);
+      const shouldFillName = overwriteAll || isBuiltInDefaultName(current.name);
+      const shouldFillPrompt = overwriteAll || isBuiltInDefaultPrompt(current.prompt);
+      const applyRecommendedTime = overwriteAll || (!current.id && !modeBaselineRef.current?.scheduleTouchedInLockedMode);
       return {
         ...current,
         contentType: "text",
@@ -516,10 +553,10 @@ export default function AiDingTalkSchedulesView() {
         executionMode: DAILY_WORK_TRACE_PRESET.mode,
         name: shouldFillName ? DAILY_WORK_TRACE_PRESET.defaultName : current.name,
         prompt: shouldFillPrompt ? DAILY_WORK_TRACE_PRESET.defaultPrompt : current.prompt,
-        cadence: overwriteAll || !current.id ? DAILY_WORK_TRACE_PRESET.cadence : current.cadence,
-        day: overwriteAll || !current.id ? DAILY_WORK_TRACE_PRESET.day : current.day,
-        hour: overwriteAll || !current.id ? DAILY_WORK_TRACE_PRESET.hour : current.hour,
-        minute: overwriteAll || !current.id ? DAILY_WORK_TRACE_PRESET.minute : current.minute,
+        cadence: applyRecommendedTime ? DAILY_WORK_TRACE_PRESET.cadence : current.cadence,
+        day: applyRecommendedTime ? DAILY_WORK_TRACE_PRESET.day : current.day,
+        hour: applyRecommendedTime ? DAILY_WORK_TRACE_PRESET.hour : current.hour,
+        minute: applyRecommendedTime ? DAILY_WORK_TRACE_PRESET.minute : current.minute,
         targetType: "person",
         targetId: current.senderId,
       };
@@ -537,28 +574,47 @@ export default function AiDingTalkSchedulesView() {
       return;
     }
     setDraft(current => {
-      const prevPreset = PRESET_BY_MODE.get(current.executionMode);
-      const prevWasWorkTrace = current.executionMode === DAILY_WORK_TRACE_PRESET.mode;
-      const clearPresetName = (prevPreset && current.name === prevPreset.defaultName) || (prevWasWorkTrace && current.name === DAILY_WORK_TRACE_PRESET.defaultName);
-      const clearPresetPrompt = (prevPreset && current.prompt === prevPreset.defaultPrompt) || (prevWasWorkTrace && current.prompt === DAILY_WORK_TRACE_PRESET.defaultPrompt);
+      const baseline = modeBaselineRef.current;
+      modeBaselineRef.current = null;
+      const clearBuiltInName = isBuiltInDefaultName(current.name);
+      const clearBuiltInPrompt = isBuiltInDefaultPrompt(current.prompt);
+      const restoredTarget = baseline
+        ? {
+            targetType: baseline.targetType,
+            targetId: baseline.targetType === "person" ? current.senderId : baseline.targetId,
+          }
+        : {};
+      const restoredSchedule = baseline && !baseline.scheduleTouchedInLockedMode
+        ? {
+            cadence: baseline.cadence,
+            day: baseline.day,
+            hour: baseline.hour,
+            minute: baseline.minute,
+          }
+        : {};
       if (nextMode === "guangdong_monitor") {
         return {
           ...current,
+          ...restoredTarget,
+          ...restoredSchedule,
           executionMode: nextMode,
-          name: clearPresetName || !current.name.trim() ? "广东仓入仓监控风险播报" : current.name,
-          prompt: clearPresetPrompt || !current.prompt.trim() ? "请重点汇总广东仓缺货与低周转风险 SKU，按优先级列出跟进建议。" : current.prompt,
+          name: clearBuiltInName ? GUANGDONG_DEFAULT_NAME : current.name,
+          prompt: clearBuiltInPrompt ? GUANGDONG_DEFAULT_PROMPT : current.prompt,
         };
       }
       return {
         ...current,
+        ...restoredTarget,
+        ...restoredSchedule,
         executionMode: nextMode,
-        name: clearPresetName ? "" : current.name,
-        prompt: clearPresetPrompt ? "" : current.prompt,
+        name: clearBuiltInName ? "" : current.name,
+        prompt: clearBuiltInPrompt ? "" : current.prompt,
       };
     });
   };
 
   const openQuickCreateDailyWorkTrace = () => {
+    modeBaselineRef.current = null;
     const existingSender = items.find(i => i.executionMode === DAILY_WORK_TRACE_PRESET.mode)?.senderId || items[0]?.senderId || "";
     setDraft({
       ...empty(),
@@ -579,6 +635,7 @@ export default function AiDingTalkSchedulesView() {
   };
 
   const openQuickCreatePreset = (preset: DeterministicPreset) => {
+    modeBaselineRef.current = null;
     const existingSender = items[0]?.senderId || "";
     setDraft({
       ...empty(),
@@ -607,6 +664,7 @@ export default function AiDingTalkSchedulesView() {
           ? { ...draft, targetType: "person", targetId: draft.senderId }
           : draft;
       await json(await fetch("/api/ai/dingtalk-schedules", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(payload) }));
+      modeBaselineRef.current = null;
       setDraft(empty()); setEditing(false); setNotice("任务已保存；启用任务将在接收器运行且身份核验通过后执行。"); await load();
     } catch (reason) { setError(reason instanceof Error ? reason.message : "保存失败"); } finally { setBusy(false); }
   };
@@ -627,14 +685,14 @@ export default function AiDingTalkSchedulesView() {
       setNotice("已入队；刷新可查看执行状态。结果不明时不会自动重发。"); await load();
     } catch (reason) { setError(reason instanceof Error ? reason.message : "执行失败"); } finally { setBusy(false); }
   };
-  const edit = (item: Schedule) => { setDraft({ id: item.id, expectedVersion: item.version, name: item.name, prompt: item.prompt, contentType: item.contentType || "text", sourceRef: item.sourceRef || "", modelId: item.modelId || "", executionMode: item.executionMode || "open_analysis", thinkingLevel: item.thinkingLevel || "", cadence: item.cadence, hour: item.hour, minute: item.minute, day: item.day, targetType: item.targetType, targetId: item.targetId, senderId: item.senderId, enabled: item.enabled }); setEditing(true); };
+  const edit = (item: Schedule) => { modeBaselineRef.current = null; setDraft({ id: item.id, expectedVersion: item.version, name: item.name, prompt: item.prompt, contentType: item.contentType || "text", sourceRef: item.sourceRef || "", modelId: item.modelId || "", executionMode: item.executionMode || "open_analysis", thinkingLevel: item.thinkingLevel || "", cadence: item.cadence, hour: item.hour, minute: item.minute, day: item.day, targetType: item.targetType, targetId: item.targetId, senderId: item.senderId, enabled: item.enabled }); setEditing(true); };
 
   const activePreset = draft.contentType === "text" ? PRESET_BY_MODE.get(draft.executionMode) : undefined;
   const isDailyWorkTrace = draft.contentType === "text" && isDailyWorkTraceMode(draft.executionMode);
   const configuredModes = new Set(items.map(i => i.executionMode));
 
   return <section className="panel ai-admin-card ai-ding-schedules">
-    <div className="section-header"><div><h3>AI定时任务</h3><p>按上海时间发送确定性巡检/日报播报、只读 AI 分析、系统页面截图或已复核 Excel 报告。工作流巡检与播报任务固定由「志高助手」发送到已批准群（测试群聊）；创建任务不会立即发送。</p></div><div><button type="button" className="secondary-button" onClick={() => void load()} disabled={busy}>刷新状态</button><button type="button" className="secondary-button" onClick={() => { setDraft(empty()); setEditing(true); }} disabled={busy}>新增任务</button></div></div>
+    <div className="section-header"><div><h3>AI定时任务</h3><p>按上海时间发送确定性巡检/日报播报、只读 AI 分析、系统页面截图或已复核 Excel 报告。工作流巡检与播报任务固定由「志高助手」发送到已批准群（测试群聊）；创建任务不会立即发送。</p></div><div><button type="button" className="secondary-button" onClick={() => void load()} disabled={busy}>刷新状态</button><button type="button" className="secondary-button" onClick={() => { modeBaselineRef.current = null; setDraft(empty()); setEditing(true); }} disabled={busy}>新增任务</button></div></div>
     <div className="ai-ding-preset-strip" aria-label="一键创建确定性自动化巡检与播报任务" style={{ display: "flex", flexWrap: "wrap", gap: "8px", alignItems: "center", marginBottom: "12px" }}>
       <small style={{ fontWeight: 600 }}>快捷新建标准巡检/日报：</small>
       {DETERMINISTIC_PRESETS.filter(preset => !preset.hideQuickCreate).map(preset => (
@@ -734,18 +792,18 @@ export default function AiDingTalkSchedulesView() {
         {draft.contentType === "screenshot" && <label className="ai-form-wide"><span>截图页面</span><select required value={draft.sourceRef} onChange={e => setDraft({ ...draft, sourceRef: e.target.value })}><option value="">选择页面</option>{pages.map(([key, label]) => <option key={key} value={key}>{label}</option>)}</select><small>{draft.sourceRef === "workflow:launch-followup" ? "按上海时间取最近一个完整周（周一至周日），截取周报标题、产品图、趋势、全部行和累计周列；超出图片上限会报错，不会截掉内容。" : "使用专用已登录浏览器截取该页面当前内容。"} 登录账号必须与任务创建人一致。</small></label>}
         {draft.contentType === "screenshot" && <label className="ai-form-wide"><span>附带文案（可选）</span><textarea maxLength={4000} rows={4} placeholder="例如：新品周销量趋势数据" value={draft.prompt} onChange={e => setDraft({ ...draft, prompt: e.target.value })} /><small>每次将这段原文和最新完整截图合并为一条图文消息，标题在上、图片在下；留空只发图片。这里填写要发送的文案，不执行 AI 分析指令。编辑保存后从下一次执行生效。</small></label>}
         {draft.contentType === "report_file" && <label className="ai-form-wide"><span>报告文件</span><select required value={draft.sourceRef} onChange={e => setDraft({ ...draft, sourceRef: e.target.value })}><option value="">选择已复核报告</option>{draft.sourceRef && !reports.some(r => r.id === draft.sourceRef) && <option value={draft.sourceRef}>{draft.sourceRef}（不在最近 50 条列表中）</option>}{reports.map(report => <option key={report.id} value={report.id}>{report.name} · {report.id}</option>)}</select><small>每次发送从该报告已保存的证据生成 Excel；报告必须仍归任务创建人所有。</small></label>}
-        <label><span>周期</span><select value={draft.cadence} onChange={e => setDraft({ ...draft, cadence: e.target.value as Draft["cadence"], day: 1 })}><option value="daily">每天</option><option value="weekly">每周</option><option value="monthly">每月（1–28日）</option></select></label>
+        <label><span>周期</span><select value={draft.cadence} onChange={e => { if (modeBaselineRef.current) modeBaselineRef.current.scheduleTouchedInLockedMode = true; setDraft({ ...draft, cadence: e.target.value as Draft["cadence"], day: 1 }); }}><option value="daily">每天</option><option value="weekly">每周</option><option value="monthly">每月（1–28日）</option></select></label>
         {draft.cadence === "weekly" && (
           <label>
             <span>星期</span>
-            <select value={draft.day} onChange={e => setDraft({ ...draft, day: Number(e.target.value) })}>
+            <select value={draft.day} onChange={e => { if (modeBaselineRef.current) modeBaselineRef.current.scheduleTouchedInLockedMode = true; setDraft({ ...draft, day: Number(e.target.value) }); }}>
               {[1, 2, 3, 4, 5, 6, 7].map(d => <option key={d} value={d}>{formatScheduleWeekday(d)}</option>)}
             </select>
           </label>
         )}
-        {draft.cadence === "monthly" && <label><span>日期（1–28）</span><input type="number" min={1} max={28} value={draft.day} onChange={e => setDraft({ ...draft, day: Number(e.target.value) })} /></label>}
-        <label><span>小时 · 上海时间</span><input type="number" min={0} max={23} value={draft.hour} onChange={e => setDraft({ ...draft, hour: Number(e.target.value) })} /></label>
-        <label><span>分钟</span><input type="number" min={0} max={59} value={draft.minute} onChange={e => setDraft({ ...draft, minute: Number(e.target.value) })} /></label>
+        {draft.cadence === "monthly" && <label><span>日期（1–28）</span><input type="number" min={1} max={28} value={draft.day} onChange={e => { if (modeBaselineRef.current) modeBaselineRef.current.scheduleTouchedInLockedMode = true; setDraft({ ...draft, day: Number(e.target.value) }); }} /></label>}
+        <label><span>小时 · 上海时间</span><input type="number" min={0} max={23} value={draft.hour} onChange={e => { if (modeBaselineRef.current) modeBaselineRef.current.scheduleTouchedInLockedMode = true; setDraft({ ...draft, hour: Number(e.target.value) }); }} /></label>
+        <label><span>分钟</span><input type="number" min={0} max={59} value={draft.minute} onChange={e => { if (modeBaselineRef.current) modeBaselineRef.current.scheduleTouchedInLockedMode = true; setDraft({ ...draft, minute: Number(e.target.value) }); }} /></label>
         <label>
           <span>投递目标</span>
           <select
