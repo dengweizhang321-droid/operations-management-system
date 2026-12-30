@@ -134,7 +134,10 @@ def build_agent_context_appendix(
                 parts.append(block)
 
     allowed_domains = skill_packages.allowed_skill_domains_for_principal(principal)
-    catalog_prompt, catalog_meta = skill_packages.static_skill_catalog_prompt(allowed_domains=allowed_domains)
+    catalog_prompt, catalog_meta = skill_packages.static_skill_catalog_prompt(
+        allowed_domains=allowed_domains,
+        allow_reference_tool=(selection is None),
+    )
     if catalog_prompt and catalog_meta.get("catalogCount", 0) > 0:
         mount_note = (
             "\n上述授权范围内的完整技能包（含 `SKILL.md`、`references/`、`scripts/` 与模板）已受控物化至工作区输入目录 `enabled_skill_packages.zip`"

@@ -788,7 +788,7 @@ class S12SkillsAndProjectsMountTests(TestCase):
         self.assertNotIn("<project_context>", shop_appendix)
         self.assertNotIn("project_files.zip", shop_appendix)
         self.assertIn("enabled_skill_packages.zip", shop_appendix)
-        self.assertNotIn("亦可直接调用只读工具 `read_skill_reference`", shop_appendix)
+        self.assertNotIn("read_skill_reference", shop_appendix)
 
     # ------------------------------------------------------------------
     # 6. [P1-1] Ephemeral spawn inheritance, subagent no-project-bind & no main appendix

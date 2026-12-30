@@ -13,6 +13,7 @@ import {
   createAiPageContext,
   normalizeAiPageContext,
   normalizeAiPageFilters,
+  resolveAgentContextHandoffDraft,
 } from "../lib/ai/page-context";
 import {
   removeAiPageRegistration,
@@ -567,4 +568,134 @@ test("view detail builders reuse normalizePeriod to reject invalid calendar date
     span: { start: "2026-02-30", end: "2026-03-01" },
   });
   assert.equal("period" in weeklyBadSpan, false);
+});
+
+test("buildAiPageContextPrompt includes filter summaries across views and keeps filterless format unchanged", () => {
+  const plainCtx = createAiPageContext({ module: "inventory", view: "age", startDate: "2026-12-01", endDate: "2026-12-28" });
+  assert.equal(
+    buildAiPageContextPrompt(plainCtx),
+    "请结合当前页面“库存管理 / age”分析。统计周期：2026-12-01 至 2026-12-28。请先核对数据新鲜度，再按我的问题调用有界只读工具。",
+  );
+
+  // B2B
+  const b2bDetails = buildB2bAiPageDetails({
+    startDate: "2026-12-01",
+    endDate: "2026-12-28",
+    selectedShopKey: "京东\u001f特瑞斯官方旗舰店",
+    shops: [{ shopKey: "京东\u001f特瑞斯官方旗舰店", shopName: "特瑞斯官方旗舰店" }],
+    leftTab: "bu",
+  });
+  const b2bPrompt = buildAiPageContextPrompt(createAiPageContext({
+    module: "shop",
+    view: "outlets",
+    startDate: b2bDetails.period?.startDate,
+    endDate: b2bDetails.period?.endDate,
+    filters: b2bDetails.filters,
+  }));
+  assert.match(b2bPrompt, /“网店分析 \/ 企业购（jd_b2b）”/);
+  assert.match(b2bPrompt, /当前筛选：.*特瑞斯官方旗舰店.*行业事业部/);
+
+  // BI Cockpit
+  const biDetails = buildBiCockpitAiPageDetails({
+    window: { startDate: "2026-12-01", endDate: "2026-12-28" },
+    fallbackPeriod: { startDate: "2026-12-01", endDate: "2026-12-28" },
+    periodKind: "month",
+    dimension: "shop",
+    gdFilter: "urgent",
+    gdFilterLabel: "紧急补货",
+  });
+  const biPrompt = buildAiPageContextPrompt(createAiPageContext({
+    module: "dashboard",
+    view: "overview",
+    startDate: biDetails.period?.startDate,
+    endDate: biDetails.period?.endDate,
+    filters: biDetails.filters,
+  }));
+  assert.match(biPrompt, /当前筛选：.*库存状态：紧急补货/);
+
+  // JD CS Manager (no query leakage)
+  const csDetails = buildCsManagerAiPageDetails({
+    startDate: "2026-12-21",
+    endDate: "2026-12-27",
+    effectiveShop: "特瑞斯官方旗舰店",
+    orderType: "promoted",
+    waiterSort: "promotedAmountCents",
+  });
+  const csPrompt = buildAiPageContextPrompt(createAiPageContext({
+    module: "customer_service",
+    view: "manager",
+    startDate: csDetails.period?.startDate,
+    endDate: csDetails.period?.endDate,
+    filters: csDetails.filters,
+  }));
+  assert.match(csPrompt, /当前筛选：.*来源：促成订单明细.*观察指标：promotedAmountCents/);
+  assert.doesNotMatch(csPrompt, /搜索条件：/);
+
+  // Shop Followup
+  const fuDetails = buildShopFollowupAiPageDetails({
+    view: "open",
+    matchedShopName: "切肉机旗舰店",
+    expanded: "ISS-20261228-001",
+    checkDate: "2026-12-28",
+  });
+  const fuPrompt = buildAiPageContextPrompt(createAiPageContext({
+    module: "n8n_workflows",
+    view: "issues",
+    filters: fuDetails.filters,
+  }));
+  assert.match(fuPrompt, /当前筛选：.*状态：未结案跟进中.*已选记录：ISS-20261228-001/);
+
+  // Annual Targets
+  const annualDetails = buildFinanceAnnualProgressAiPageDetails({
+    year: "2026",
+    cutoffMonth: "2026-11",
+    page: 1,
+  });
+  const annualPrompt = buildAiPageContextPrompt(createAiPageContext({
+    module: "sales",
+    view: "targets",
+    filters: annualDetails.filters,
+  }));
+  assert.match(annualPrompt, /当前筛选：.*月份：2026、财报截至2026-11/);
+});
+
+test("resolveAgentContextHandoffDraft preserves page context on cold/warm handoff while respecting handwritten user drafts", () => {
+  const baseAsk = "请结合当前页面的数据分析重点变化、异常及可能原因，并说明数据来源和统计范围。";
+  const b2bDetails = buildB2bAiPageDetails({
+    startDate: "2026-12-01",
+    endDate: "2026-12-28",
+    selectedShopKey: "京东\u001f特瑞斯官方旗舰店",
+    shops: [{ shopKey: "京东\u001f特瑞斯官方旗舰店", shopName: "特瑞斯官方旗舰店" }],
+    leftTab: "bu",
+  });
+  const b2bCtx = createAiPageContext({
+    module: "shop",
+    view: "outlets",
+    startDate: "2026-12-01",
+    endDate: "2026-12-28",
+    filters: b2bDetails.filters,
+  });
+
+  // 1a. Cold mount initializer (starting from "")
+  const coldInit = resolveAgentContextHandoffDraft("", baseAsk, b2bCtx);
+  assert.ok(coldInit.startsWith(`${baseAsk}\n`));
+  assert.match(coldInit, /“网店分析 \/ 企业购（jd_b2b）”/);
+  assert.match(coldInit, /2026-12-01 至 2026-12-28/);
+  assert.match(coldInit, /当前筛选：.*特瑞斯官方旗舰店.*行业事业部/);
+
+  // 1b. Late context upgrade when draft currently equals raw initialContextPrompt
+  const upgraded = resolveAgentContextHandoffDraft(baseAsk, baseAsk, b2bCtx);
+  assert.equal(upgraded, coldInit);
+
+  // 2. Warm switch with empty composer
+  assert.equal(resolveAgentContextHandoffDraft("   ", baseAsk, b2bCtx), coldInit);
+
+  // 3. Handwritten draft must never be overwritten
+  const handwritten = "我手写的半截分析指令";
+  assert.equal(resolveAgentContextHandoffDraft(handwritten, baseAsk, b2bCtx), handwritten);
+
+  // 4. Verify AiPiAgentView wiring uses resolveAgentContextHandoffDraft in both initializer and effect
+  const agentSrc = readFileSync("app/ai-pi-agent-view.tsx", "utf8");
+  assert.match(agentSrc, /useState\(\(\) => resolveAgentContextHandoffDraft\("",\s*initialContextPrompt,\s*initialPageContext\)\)/);
+  assert.match(agentSrc, /setDraft\(current => resolveAgentContextHandoffDraft\(current,\s*initialContextPrompt,\s*initialPageContext\)\)/);
 });

@@ -24,11 +24,12 @@ def check(conv, principal, module):
 
 
 def save_context(conv, module, context, *, replace=False):
+    module = module_key(module)
     context = normalize(context)
-    if context and context["module"] != module:
+    if context and module != "ai" and context["module"] != module:
         raise AiError("页面上下文与会话板块不一致")
     item, _ = m.AiConversationWorkspace.objects.get_or_create(
-        conversation=conv, defaults={"module_key": module_key(module)},
+        conversation=conv, defaults={"module_key": module},
     )
     if item.module_key != module:
         raise AiError("不能改变既有会话的板块", "conflict", 409)

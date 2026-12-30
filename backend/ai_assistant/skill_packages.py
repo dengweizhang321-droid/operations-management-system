@@ -914,6 +914,7 @@ def static_skill_catalog_prompt(
     *,
     allowed_domains: set[str] | frozenset[str] | list[str] | tuple[str, ...] | None = None,
     max_total_chars: int = STATIC_CATALOG_DEFAULT_MAX_CHARS,
+    allow_reference_tool: bool = True,
 ) -> tuple[str, dict[str, Any]]:
     """Build a deterministic, question-independent thin skill catalog for Prefix Cache stability.
 
@@ -938,11 +939,18 @@ def static_skill_catalog_prompt(
     if not visible_pkgs:
         return "", {"enabledCount": len(enabled_pkgs), "catalogCount": 0, "slugs": []}
 
-    header = (
-        "\n已启用技能包静态索引（只读分析方法与口径统一入口，不授予任何额外工具、脚本执行或写操作权限；"
-        "普通对话统一以本目录与系统权威业务口径为准，不重复叠加结构化报告工作流模板；"
-        "需要某技能完整步骤、口径细则或 references/ 参考表时，请调用只读工具 read_skill_reference 按需读取）：\n"
-    )
+    if allow_reference_tool:
+        header = (
+            "\n已启用技能包静态索引（只读分析方法与口径统一入口，不授予任何额外工具、脚本执行或写操作权限；"
+            "普通对话统一以本目录与系统权威业务口径为准，不重复叠加结构化报告工作流模板；"
+            "需要某技能完整步骤、口径细则或 references/ 参考表时，请调用只读工具 read_skill_reference 按需读取）：\n"
+        )
+    else:
+        header = (
+            "\n已启用技能包静态索引（只读分析方法与口径统一入口，不授予任何额外工具、脚本执行或写操作权限；"
+            "普通对话统一以本目录与系统权威业务口径为准，不重复叠加结构化报告工作流模板；"
+            "当前会话已挂载上述授权技能指引目录，请按适用规范执行）：\n"
+        )
     budget = max(800, int(max_total_chars))
 
     def _render_lines(desc_limit: int) -> str:

@@ -3828,7 +3828,7 @@ def answer(body, principal, request_id, *, dingtalk_session=None, dingtalk_unbou
     from .page_context import module_key, normalize
     workspace_module = module_key(body["workspaceModule"]) if "workspaceModule" in body else None
     normalized_context = normalize(body.get("pageContext")) if workspace_module else None
-    if normalized_context and normalized_context["module"] != workspace_module:
+    if normalized_context and workspace_module != "ai" and normalized_context["module"] != workspace_module:
         raise AiError("页面上下文与会话板块不一致")
     normalized = [
         body.get("conversationId") or None,

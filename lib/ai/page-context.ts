@@ -166,7 +166,30 @@ export function buildAiPageContextPrompt(context: AiPageContext): string {
   const dataset = context.filters?.dataset;
   const isJdB2b = context.module === "shop" && (dataset === "jd_b2b" || (Array.isArray(dataset) && dataset.includes("jd_b2b")));
   const pageTitle = isJdB2b ? `${context.moduleLabel} / 企业购（jd_b2b）` : `${context.moduleLabel} / ${context.view}`;
-  return `请结合当前页面“${pageTitle}”分析。统计周期：${period}。请先核对数据新鲜度，再按我的问题调用有界只读工具。`;
+  const filterSummary = aiPageFilterSummary(context.filters);
+  const filterText = filterSummary.length > 0 ? `当前筛选：${filterSummary.join("；")}。` : "";
+  return `请结合当前页面“${pageTitle}”分析。统计周期：${period}。${filterText}请先核对数据新鲜度，再按我的问题调用有界只读工具。`;
+}
+
+/**
+ * 解析转入 Agent/Codex 时的草稿内容：
+ * - 当前草稿为空，或仅等于尚未拼接页面上下文的原始 initialContextPrompt 时，返回完整 combined；
+ * - 若用户已手写自定义草稿，则原样保留，绝不覆盖。
+ */
+export function resolveAgentContextHandoffDraft(
+  currentDraft: string,
+  initialContextPrompt: string,
+  initialPageContext: AiPageContext | null | undefined,
+): string {
+  const trimmedPrompt = initialContextPrompt.trim();
+  const ctxPrompt = initialPageContext && initialPageContext.module !== "ai"
+    ? buildAiPageContextPrompt(initialPageContext)
+    : "";
+  const combined = [trimmedPrompt, ctxPrompt].filter(Boolean).join("\n");
+  if (!combined) return currentDraft;
+  const trimmedCurrent = currentDraft.trim();
+  if (!trimmedCurrent || trimmedCurrent === trimmedPrompt) return combined;
+  return currentDraft;
 }
 
 export type AiPageDetailsPayload = {
