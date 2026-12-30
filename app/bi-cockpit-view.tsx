@@ -302,7 +302,7 @@ export default function BiCockpitView({ range, customStartDate, customEndDate, c
   const activeFlowRecord = flowResult?.key === flowKey ? flowResult : cachedFlowEntry?.value ?? null;
   const scopePopover = data && (
     <AnalyticsScopePopover label="口径与版本" title="BI 驾驶舱四域独立口径与修订号">
-      <p style={{ margin: "0 0 6px" }}>• <strong>ERP 销售域</strong>：吉客云日销售明细（排除刷刷仓），大毛利率 = (净销 − 货品成本) ÷ 净销，客单价 = 剔除配件净销 ÷ 净数量。</p>
+      <p style={{ margin: "0 0 6px" }}>• <strong>ERP 销售域</strong>：吉客云日销售明细（排除刷刷仓）；净销售额含配件，大毛利率 = (净销 − 货品成本) ÷ 净销（不扣费用），客单价 = 剔除配件净销 ÷ 净数量。</p>
       <p style={{ margin: "0 0 6px" }}>• <strong>ERP 目标域</strong>：{data.goals.disclosure}。时间进度竖针仅供对照，缺源不补零。</p>
       <p style={{ margin: "0 0 6px" }}>• <strong>库存域</strong>：仅计京东仓、天猫履约仓（菜鸟）、精确广东仓与自营仓，周转严格大于 180 天判低周转。</p>
       <p style={{ margin: 0 }}>• <strong>网店流量域</strong>：SPU 商品×日纯平台口径，访客累计不去重，跨平台推广归因不同不合并 ROI。</p>
@@ -550,7 +550,7 @@ export default function BiCockpitView({ range, customStartDate, customEndDate, c
           }
         >
           <div className={styles.metrics}>
-            <article><span>净销售额</span><strong>{compactMoney(current.netSalesCents)}</strong>{change("netSalesCents")}</article>
+            <article><span>净销售额（含配件）</span><strong>{compactMoney(current.netSalesCents)}</strong>{change("netSalesCents")}</article>
             <article><span>大毛利</span><strong>{compactMoney(current.grossProfitCents)}</strong>{change("grossProfitCents")}</article>
             <article><span>大毛利率</span><strong>{percent(current.grossMarginRate)}</strong><small>净销售额 − 销售成本</small></article>
             <article><span>客单价</span><strong>{money(current.averageOrderValueCents)}</strong>{change("averageOrderValueCents")}<small>净销售额（剔除配件）/ 净数量</small></article>
@@ -582,7 +582,7 @@ export default function BiCockpitView({ range, customStartDate, customEndDate, c
           <div className={styles.table}>
             <table data-column-filter-scope={declines.length > 20 ? "none" : "full"}>
               <thead>
-                <tr><th>店铺</th><th>本期净销售</th><th>同比</th><th>级别</th></tr>
+                <tr><th>店铺</th><th>本期净销售（含配件）</th><th>同比</th><th>级别</th></tr>
               </thead>
               <tbody>
                 {declines.slice(0, 20).map((row) => {
@@ -748,13 +748,13 @@ export default function BiCockpitView({ range, customStartDate, customEndDate, c
           <Card
             id="bi-sec-categories"
             title="类目经营表现"
-            hint="吉客云货品分类 · 净销售额单位：元"
+            hint="吉客云货品分类 · 净销售额（含配件，单位：元）"
             actions={action("sales", "查看品类分析", "category")}
           >
             <div className={styles.table}>
               <table>
                 <thead>
-                  <tr><th>类目与份额</th><th>本期净销售</th><th>环比</th><th>同比</th><th>本期走势</th></tr>
+                  <tr><th>类目与份额</th><th>本期净销售（含配件）</th><th>环比</th><th>同比</th><th>本期走势</th></tr>
                 </thead>
                 <tbody>
                   {erp.categories.map((row) => {

@@ -554,14 +554,7 @@ def master_workspace(params: dict[str, object]) -> dict[str, object]:
         "categories": category_values,
         "subcategories": [{"value": key, "count": value} for key, value in sorted(sub_counts.items())],
         "priceRecognition": {
-            "prompts": [
-                {
-                    "category": category,
-                    "prompt_id": MarketAnnotationPromptVersion.objects.filter(category=category, status="active").values_list("id", flat=True).first() or "",
-                    "pending_count": MarketPriceSnapshot.objects.filter(category=category, confirmed_market_price_cents__isnull=True).count(),
-                }
-                for category in MarketRankingEntry.objects.exclude(category="").values_list("category", flat=True).distinct().order_by("category")
-            ]
+            "prompts": _price_recognition_prompts(),
         },
         "brandRecognitionJob": _brand_job(current_job) if mode in {"all", "brand"} else None,
         "brandSeeds": brand_seed_workspace(params) if mode in {"all", "brand"} else {"dictionary": {"items": [], "counts": {"total": 0, "enabled": 0, "system": 0, "manual": 0}}, "unknown": {"items": [], "pagination": {"total": 0, "page": 1, "pageCount": 1}}},
@@ -569,6 +562,42 @@ def master_workspace(params: dict[str, object]) -> dict[str, object]:
         "subcategorySettings": subcategory_workspace(_text(params.get("category", ""), "category", 120)) if mode in {"all", "subcategory"} else {"category": "", "categories": [], "items": []},
         "audits": list(MarketMasterAuditLog.objects.order_by("-created_at").values()[:100]) if mode in {"all", "data"} else [],
     }
+
+
+def _price_recognition_prompts() -> list[dict[str, object]]:
+    categories = list(
+        MarketRankingEntry.objects.exclude(category="")
+        .values_list("category", flat=True)
+        .distinct()
+        .order_by("category")[:500]
+    )
+    if not categories:
+        return []
+    active_prompts: dict[str, str] = {}
+    for category, prompt_id in (
+        MarketAnnotationPromptVersion.objects.filter(
+            category__in=categories, status="active"
+        )
+        .order_by("category", "id")
+        .values_list("category", "id")
+    ):
+        active_prompts.setdefault(category, prompt_id)
+    pending_counts: dict[str, int] = dict(
+        MarketPriceSnapshot.objects.filter(
+            category__in=categories, confirmed_market_price_cents__isnull=True
+        )
+        .values("category")
+        .annotate(cnt=Count("id"))
+        .values_list("category", "cnt")
+    )
+    return [
+        {
+            "category": category,
+            "prompt_id": active_prompts.get(category, ""),
+            "pending_count": int(pending_counts.get(category, 0)),
+        }
+        for category in categories
+    ]
 
 
 def comparison(params: dict[str, object]) -> dict[str, object]:
@@ -680,7 +709,7 @@ def execute_master_query(payload: dict[str, object]) -> dict[str, object]:
         return {
             "pendingPrices": pending,
             "imageCache": _image_summary(),
-            "priceRecognition": {"prompts": []},
+            "priceRecognition": {"prompts": _price_recognition_prompts()},
             "statusCounts": {"total": total, "pendingPrices": total - confirmed, "confirmedPrices": confirmed},
         }
     if view == "master":

@@ -574,12 +574,111 @@ def _latest_batch(principal: Principal) -> dict[str, object] | None:
     }
 
 
+SHOP_COVERAGE_LIMIT = 200
+RAW_SHOP_COVERAGE_LIMIT = SHOP_COVERAGE_LIMIT * 5
+_FRESHNESS_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
+
+
+def _clean_freshness_label(value: object, maximum: int = 100) -> str:
+    cleaned = _FRESHNESS_CONTROL_CHARS_RE.sub(" ", str(value or "")).strip()
+    cleaned = cleaned[:maximum].strip()
+    return cleaned or "未分类"
+
+
 def _freshness(principal: Principal, _request: dict[str, object]) -> dict[str, object]:
-    data_start, data_cutoff = _bounds(_scoped_business(principal))
+    scoped = _scoped_business(principal)
+    summary = scoped.aggregate(
+        start=Min("business_date"),
+        end=Max("business_date"),
+        actual_days=Count("business_date", distinct=True),
+    )
+    start_val = summary["start"]
+    end_val = summary["end"]
+    data_start = start_val.isoformat() if start_val is not None else None
+    data_cutoff = end_val.isoformat() if end_val is not None else None
+    span_day_count = (
+        (end_val - start_val).days + 1
+        if start_val is not None and end_val is not None
+        else 0
+    )
+    actual_covered_day_count = (
+        int(summary["actual_days"] or 0) if start_val is not None else 0
+    )
+    missing_day_count = max(0, span_day_count - actual_covered_day_count)
+
+    shop_coverage: list[dict[str, object]] = []
+    shop_coverage_truncated = False
+    if start_val is not None:
+        grouped = (
+            scoped.values("platform_key", "shop_key")
+            .annotate(
+                start_date=Min("business_date"),
+                cutoff_date=Max("business_date"),
+                actual_days=Count("business_date", distinct=True),
+            )
+            .order_by("platform_key", "shop_key")[: RAW_SHOP_COVERAGE_LIMIT + 1]
+        )
+        raw_rows = list(grouped)
+        raw_truncated = len(raw_rows) > RAW_SHOP_COVERAGE_LIMIT
+        buckets: dict[tuple[str, str], list[dict[str, object]]] = defaultdict(list)
+        for row in raw_rows[:RAW_SHOP_COVERAGE_LIMIT]:
+            if row["start_date"] is None or row["cutoff_date"] is None:
+                continue
+            cleaned_key = (
+                _clean_freshness_label(row["platform_key"]),
+                _clean_freshness_label(row["shop_key"]),
+            )
+            buckets[cleaned_key].append(row)
+
+        sorted_keys = sorted(buckets.keys())
+        shop_coverage_truncated = raw_truncated or len(sorted_keys) > SHOP_COVERAGE_LIMIT
+        selected_keys = sorted_keys[:SHOP_COVERAGE_LIMIT]
+
+        for clean_platform, clean_shop in selected_keys:
+            entries = buckets[(clean_platform, clean_shop)]
+            if len(entries) == 1:
+                s_start = entries[0]["start_date"]
+                s_end = entries[0]["cutoff_date"]
+                s_actual = int(entries[0]["actual_days"] or 0)
+            else:
+                pair_filter = Q()
+                for entry in entries:
+                    pair_filter |= Q(
+                        platform_key=entry["platform_key"],
+                        shop_key=entry["shop_key"],
+                    )
+                merged = scoped.filter(pair_filter).aggregate(
+                    start_date=Min("business_date"),
+                    cutoff_date=Max("business_date"),
+                    actual_days=Count("business_date", distinct=True),
+                )
+                s_start = merged["start_date"]
+                s_end = merged["cutoff_date"]
+                s_actual = int(merged["actual_days"] or 0)
+            if s_start is None or s_end is None:
+                continue
+            s_span = (s_end - s_start).days + 1
+            shop_coverage.append(
+                {
+                    "platform": clean_platform,
+                    "shop": clean_shop,
+                    "startDate": s_start.isoformat(),
+                    "cutoffDate": s_end.isoformat(),
+                    "spanDayCount": s_span,
+                    "actualCoveredDayCount": s_actual,
+                    "missingDayCount": max(0, s_span - s_actual),
+                }
+            )
+
     return {
         "dataStartDate": data_start,
         "dataCutoffDate": data_cutoff,
         "latestBatch": _latest_batch(principal),
+        "spanDayCount": span_day_count,
+        "actualCoveredDayCount": actual_covered_day_count,
+        "missingDayCount": missing_day_count,
+        "shopCoverage": shop_coverage,
+        "shopCoverageTruncated": shop_coverage_truncated,
     }
 
 

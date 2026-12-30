@@ -172,7 +172,7 @@ function ChannelAnalysisView({
         <div className="ar-panel-head">
           <div>
             <h3>{dimensionLabel}净额份额分布</h3>
-            <p>按销售净额 100% 堆叠展示头部贡献与长尾格局，悬停可查金额与大毛利率</p>
+            <p>按销售净额（含配件） 100% 堆叠展示头部贡献与长尾格局，悬停可查金额与大毛利率</p>
           </div>
           <span className="ar-ctx-meta">综合大毛利率 {formatRate(current.grossMarginRate)} · 综合退货率 {formatRate(current.refundRate)} · 订单量 {formatCount(current.orderCount)}</span>
         </div>
@@ -184,7 +184,7 @@ function ChannelAnalysisView({
           <div className="ar-panel-head">
             <div>
               <h3>{dimensionLabel}规模 × 大毛利率四象限</h3>
-              <p>横轴为销售净额、纵轴为大毛利率、气泡面积映射退货率；{dimension === "shop" ? "点击店铺气泡可直接下钻经营明细抽屉" : "虚线为当前周期综合大毛利率基准"}{rows.length > 14 ? `（仅展示净额前 14 个${dimensionLabel}，其余详见下方明细表）` : ""}</p>
+              <p>横轴为销售净额（含配件）、纵轴为大毛利率、气泡面积映射退货率；{dimension === "shop" ? "点击店铺气泡可直接下钻经营明细抽屉" : "虚线为当前周期综合大毛利率基准"}{rows.length > 14 ? `（仅展示净额前 14 个${dimensionLabel}，其余详见下方明细表）` : ""}</p>
             </div>
             <span className="ar-badge ar-badge-ok">基准毛利 {formatRate(current.grossMarginRate)}</span>
           </div>
@@ -222,12 +222,12 @@ function ChannelAnalysisView({
 
       <section className="panel table-panel channel-detail-panel">
         <div className="table-toolbar">
-          <div className="title-with-hint"><h2>{dimensionLabel}经营明细</h2><HintBadge content="按销售净额从高到低排列，数据随顶部统计周期同步更新。" label={`${dimensionLabel}经营明细说明`} /></div>
+          <div className="title-with-hint"><h2>{dimensionLabel}经营明细</h2><HintBadge content="按销售净额（含配件）从高到低排列，数据随顶部统计周期同步更新。" label={`${dimensionLabel}经营明细说明`} /></div>
           <span className="soft-tag">共 {formatCount(rows.length)} 个{dimensionLabel}</span>
         </div>
         <div className="data-table-wrap">
           <table className="data-table channel-data-table" data-column-filter-scope={dimensionPagination?.truncated === false ? "full" : "none"}>
-            <thead><tr><th>排名</th><th>{dimensionLabel}</th><th>销售额（GMV）</th><th>销售净额</th><th>净额占比</th><th>净销售同比</th><th>订单毛利</th><th>毛利率</th><th>订单量</th><th>退货率</th><th>经营状态</th>{dimension === "shop" && <th>走势（近30天）</th>}</tr></thead>
+            <thead><tr><th>排名</th><th>{dimensionLabel}</th><th>销售额（GMV）</th><th>销售净额（含配件）</th><th>净额占比</th><th>净销售同比</th><th>订单毛利</th><th>毛利率</th><th>订单量</th><th>退货率</th><th>经营状态</th>{dimension === "shop" && <th>走势（近30天）</th>}</tr></thead>
             <tbody>{rows.map((item, index) => {
               const refundRate = item.grossSalesCents === 0 ? 0 : item.refundAmountCents / item.grossSalesCents;
               const needsAttention = item.grossMarginRate < current.grossMarginRate - .05 || refundRate > current.refundRate + .03;
@@ -542,7 +542,7 @@ export default function SalesView({ range, customStartDate, customEndDate, curre
       {error && <section className="inventory-feedback inventory-feedback-error" role="alert"><span>!</span><div><strong>销售数据刷新失败</strong><p>{error}；已成功的同范围区域仍保留。</p></div><button className="row-action" onClick={() => setRetryKey((key) => key + 1)}>重试</button></section>}
       {activeTab !== "channel" && <>
         <section className="metrics-grid sales-metrics-grid sales-metrics-primary data-refresh-region" aria-busy={loading}>
-          <MetricCard label="销售净额" value={formatCurrencyFromCents(current.netSalesCents)} change={formatChange(current.netSalesCents, previous?.netSalesCents)} hint={comparisonHint(current.netSalesCents, previous?.netSalesCents, yearAgo?.netSalesCents)} tone="green" />
+          <MetricCard label="销售净额（含配件）" value={formatCurrencyFromCents(current.netSalesCents)} change={formatChange(current.netSalesCents, previous?.netSalesCents)} hint={comparisonHint(current.netSalesCents, previous?.netSalesCents, yearAgo?.netSalesCents)} tone="green" />
           <MetricCard label="销售额（GMV）" value={formatCurrencyFromCents(current.grossSalesCents)} change={formatChange(current.grossSalesCents, previous?.grossSalesCents)} hint={comparisonHint(current.grossSalesCents, previous?.grossSalesCents, yearAgo?.grossSalesCents)} tone="blue" />
           <MetricCard label="订单毛利" value={formatCurrencyFromCents(current.grossProfitCents)} change={formatChange(current.grossProfitCents, previous?.grossProfitCents)} hint={comparisonHint(current.grossProfitCents, previous?.grossProfitCents, yearAgo?.grossProfitCents)} tone="purple" />
           <MetricCard label="大毛利率" value={formatRate(current.grossMarginRate)} change={formatChange(rateAsPercent(current.grossMarginRate), rateAsPercent(previous?.grossMarginRate))} hint={comparisonHint(rateAsPercent(current.grossMarginRate), rateAsPercent(previous?.grossMarginRate), rateAsPercent(yearAgo?.grossMarginRate))} tone="green" />
@@ -572,7 +572,7 @@ export default function SalesView({ range, customStartDate, customEndDate, curre
       <div className="data-refresh-region" aria-busy={loading}>{detailSummary ? <ChannelAnalysisView dimension={channelDimension} setDimension={setChannelDimension} shops={detailSummary.outlets ?? []} onOpenShop={item => { const [platform, shop] = item.groupKey.split("\u001f"); if (platform && shop) setDetailTarget({ kind: "shop", platform, shop }); }} channels={salesChannels} platforms={platforms} current={current} pagination={{ shop: detailSummary.groupPagination?.outlets, channel: detailSummary.groupPagination?.shops, platform: detailSummary.groupPagination?.platforms }} /> : <DashboardGridSkeleton title="核心指标已就绪，正在读取渠道明细…" kpiCount={0} tableRows={6} showChart={false} />}</div>
     ) : detailSummary ? <><section className="split-panels data-refresh-region" aria-busy={loading}>
       <article className="panel">
-        <SectionHeader title="渠道销售构成" note="按销售净额统计渠道占比，并展示各渠道净销售同比" />
+        <SectionHeader title="渠道销售构成" note="按销售净额（含配件）统计渠道占比，并展示各渠道净销售同比" />
         <div className="channel-chart">
           <InteractiveDonutChart
             slices={channelDonutSlices}
@@ -585,7 +585,7 @@ export default function SalesView({ range, customStartDate, customEndDate, curre
             ariaLabel="渠道销售构成环形图"
           />
           <div className="channel-list channel-sales-list" onPointerLeave={() => setHoveredChannelIndex(null)}>
-            <div className="channel-list-head"><span>渠道</span><strong>净销售额</strong><em>占比</em><small>净销售同比</small></div>
+            <div className="channel-list-head"><span>渠道</span><strong>净销售额（含配件）</strong><em>占比</em><small>净销售同比</small></div>
             {channels.map((item, index) => {
               const color = channelColors[index % channelColors.length];
               const isActive = hoveredChannelIndex === index;

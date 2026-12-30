@@ -15,6 +15,7 @@ from market.annotations import candidate_counts
 from market.models import (
     MarketAnnotationItem,
     MarketAnnotationJob,
+    MarketAnnotationPromptVersion,
     MarketDataRevision,
     MarketImportAttempt,
     MarketImportBatch,
@@ -700,3 +701,121 @@ class MarketApiContractTests(TestCase):
             ),
         )
         self.assertEqual(duplicate.status_code, 400)
+
+    @patch.dict("os.environ", {"TERUISI_DJANGO_INTERNAL_SECRET": TEST_SECRET})
+    def test_database_secondary_returns_real_price_recognition_prompts_matching_workspace(self) -> None:
+        MarketRankingEntry.objects.bulk_create(
+            [
+                MarketRankingEntry(
+                    natural_key="nk-ice-1",
+                    source_row_number=1,
+                    period_start="2026-08-01",
+                    period_end="2026-08-31",
+                    category="制冰机",
+                    scope="热销商品榜",
+                    sku_code="SKU-ICE-1",
+                    product_name="制冰机A",
+                    brand="志高",
+                ),
+                MarketRankingEntry(
+                    natural_key="nk-water-1",
+                    source_row_number=2,
+                    period_start="2026-08-01",
+                    period_end="2026-08-31",
+                    category="商用直饮机",
+                    scope="热销商品榜",
+                    sku_code="SKU-WATER-1",
+                    product_name="直饮机A",
+                    brand="志高",
+                ),
+                MarketRankingEntry(
+                    natural_key="nk-empty-1",
+                    source_row_number=3,
+                    period_start="2026-08-01",
+                    period_end="2026-08-31",
+                    category="",
+                    scope="热销商品榜",
+                    sku_code="SKU-EMPTY-1",
+                    product_name="无类目商品",
+                    brand="志高",
+                ),
+            ]
+        )
+        MarketAnnotationPromptVersion.objects.create(
+            id="prompt-ice-active",
+            category="制冰机",
+            version=1,
+            source="manual",
+            status="active",
+            prompt_body="ice prompt",
+            created_by="admin@example.test",
+        )
+        MarketAnnotationPromptVersion.objects.create(
+            id="prompt-water-draft",
+            category="商用直饮机",
+            version=1,
+            source="manual",
+            status="draft",
+            prompt_body="water draft",
+            created_by="admin@example.test",
+        )
+        MarketPriceSnapshot.objects.bulk_create(
+            [
+                MarketPriceSnapshot(
+                    id="snap-ice-pending-1",
+                    category="制冰机",
+                    scope="热销商品榜",
+                    sku_code="SKU-ICE-1",
+                    ranking_dimension="SKU",
+                    month="2026-08",
+                    confirmed_market_price_cents=None,
+                ),
+                MarketPriceSnapshot(
+                    id="snap-ice-pending-2",
+                    category="制冰机",
+                    scope="热销商品榜",
+                    sku_code="SKU-ICE-2",
+                    ranking_dimension="SKU",
+                    month="2026-08",
+                    confirmed_market_price_cents=None,
+                ),
+                MarketPriceSnapshot(
+                    id="snap-ice-confirmed",
+                    category="制冰机",
+                    scope="热销商品榜",
+                    sku_code="SKU-ICE-3",
+                    ranking_dimension="SKU",
+                    month="2026-08",
+                    confirmed_market_price_cents=120_000,
+                ),
+                MarketPriceSnapshot(
+                    id="snap-water-pending-1",
+                    category="商用直饮机",
+                    scope="热销商品榜",
+                    sku_code="SKU-WATER-1",
+                    ranking_dimension="SKU",
+                    month="2026-08",
+                    confirmed_market_price_cents=None,
+                ),
+            ]
+        )
+
+        secondary = self.post_query(
+            {"operation": "master", "view": "database_secondary", "params": {"page": 1, "pageSize": 20}},
+            "market-secondary-prompts",
+            role="viewer",
+        )
+        self.assertEqual(secondary.status_code, 200, secondary.content)
+        expected_prompts = [
+            {"category": "制冰机", "prompt_id": "prompt-ice-active", "pending_count": 2},
+            {"category": "商用直饮机", "prompt_id": "", "pending_count": 1},
+        ]
+        self.assertEqual(secondary.json()["priceRecognition"]["prompts"], expected_prompts)
+
+        workspace = self.post_query(
+            {"operation": "master", "view": "workspace", "params": {"mode": "database"}},
+            "market-workspace-prompts",
+            role="viewer",
+        )
+        self.assertEqual(workspace.status_code, 200, workspace.content)
+        self.assertEqual(workspace.json()["priceRecognition"]["prompts"], expected_prompts)

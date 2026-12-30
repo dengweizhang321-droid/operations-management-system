@@ -459,8 +459,13 @@ class DailySalesReportTests(TestCase):
 
         data = dsr.build(self.day1, now=datetime(2026, 12, 2, 13, 0, tzinfo=SHANGHAI))
         self.assertEqual(len(dsr.COLUMNS), 18)
+        self.assertEqual(dsr.COLUMNS[5][0], "月累计净销额\n(不含配件)")
+        self.assertEqual(dsr.COLUMNS[10][0], "当天净销额\n(不含配件)")
         doc, width, height = dsr.render_html(data)
         self.assertIn("自品牌项目组 销售额日报表 2026-12-01", doc)
+        self.assertIn("月累计净销额<br>(不含配件)", doc)
+        self.assertIn("当天净销额<br>(不含配件)", doc)
+        self.assertIn("口径：吉客云 ERP 净销量/净销售额（不含配件及赠品配件，剔除刷刷仓）· 京准通/阿里妈妈推广", doc)
         self.assertIn("#FCE4A6", doc)  # JD platform color
         self.assertIn("#F4CCCC", doc)  # Tmall platform color
         self.assertIn("<svg", doc)

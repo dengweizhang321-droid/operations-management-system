@@ -851,7 +851,7 @@ def generate_finance_vs_erp_diff_workbook(
             "吉客云_其中换货(元)",
             "金蝶_返点带符号(元)",
             "吉客云_单次退货扣减(元)",
-            "ERP口径折算净额(元)",
+            "ERP口径折算净额(元,不含配件及赠品配件)",
             "差异_ERP减财报(元)",
             "核对状态",
         ]
@@ -970,7 +970,7 @@ def generate_finance_vs_erp_diff_workbook(
             "吉客云发货含换货(元)",
             "金蝶返点带符号(元)",
             "单次退货扣减(元)",
-            "ERP折算净额合计(元)",
+            "ERP折算净额合计(元,不含配件及赠品配件)",
             "净差异_ERP减财报(元)",
             "口径说明",
         ]
@@ -988,7 +988,7 @@ def generate_finance_vs_erp_diff_workbook(
             _cents_to_yuan_float(mt["single_return_cents"]),
             _cents_to_yuan_float(mt["erp_net_cents"]),
             _cents_to_yuan_float(mt["diff_cents"]),
-            "ERP折算净额 = 发货含换货 - 金蝶返点(保留正负号) - 单次退货扣减(正值); 差异 = ERP折算净额 - 财报实际销售金额",
+            "ERP净销售额与折算净额口径：不含配件及赠品配件（剔除刷刷仓）；ERP折算净额 = 发货含换货 - 金蝶返点(保留正负号) - 单次退货扣减(正值); 差异 = ERP折算净额 - 财报实际销售金额",
         ])
 
     xlsx_bytes = build_xlsx_workbook([

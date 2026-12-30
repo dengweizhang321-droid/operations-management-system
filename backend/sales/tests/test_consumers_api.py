@@ -64,6 +64,30 @@ class SalesConsumerApiTests(TestCase):
                         "completedAt": "2026-08-01 11:01:00",
                         "rowCount": 5,
                     },
+                    "spanDayCount": 2,
+                    "actualCoveredDayCount": 2,
+                    "missingDayCount": 0,
+                    "shopCoverage": [
+                        {
+                            "platform": "京东",
+                            "shop": "京东一店",
+                            "startDate": "2026-08-01",
+                            "cutoffDate": "2026-08-02",
+                            "spanDayCount": 2,
+                            "actualCoveredDayCount": 2,
+                            "missingDayCount": 0,
+                        },
+                        {
+                            "platform": "京东",
+                            "shop": "京东二店",
+                            "startDate": "2026-08-02",
+                            "cutoffDate": "2026-08-02",
+                            "spanDayCount": 1,
+                            "actualCoveredDayCount": 1,
+                            "missingDayCount": 0,
+                        },
+                    ],
+                    "shopCoverageTruncated": False,
                 },
             },
         )
@@ -160,8 +184,184 @@ class SalesConsumerApiTests(TestCase):
             scope={"warehouses": [], "channels": [], "platforms": ["天猫"]},
         )
         self.assertEqual(restricted.status_code, 200)
-        self.assertIsNone(restricted.json()["data"]["dataCutoffDate"])
-        self.assertIsNone(restricted.json()["data"]["latestBatch"])
+        restricted_data = restricted.json()["data"]
+        self.assertIsNone(restricted_data["dataCutoffDate"])
+        self.assertIsNone(restricted_data["latestBatch"])
+        self.assertEqual(restricted_data["spanDayCount"], 0)
+        self.assertEqual(restricted_data["actualCoveredDayCount"], 0)
+        self.assertEqual(restricted_data["missingDayCount"], 0)
+        self.assertEqual(restricted_data["shopCoverage"], [])
+        self.assertFalse(restricted_data["shopCoverageTruncated"])
+
+    @patch.dict("os.environ", {"TERUISI_DJANGO_INTERNAL_SECRET": TEST_SECRET})
+    def test_freshness_reports_internal_day_gaps_and_per_shop_coverage(self) -> None:
+        # Existing fixture already has 2026-08-01 and 2026-08-02 for 京东一店, 2026-08-02 for 京东二店.
+        # Add 5 more days up to 2026-08-10 (total span 10 days, 7 distinct business days -> 3 missing days).
+        SalesOrderLine.objects.bulk_create(
+            [
+                make_line(10, "GAP-1", shop_name="京东一店", ship_time="2026-08-04 10:00:00"),
+                make_line(11, "GAP-2", shop_name="京东一店", ship_time="2026-08-05 10:00:00"),
+                make_line(12, "GAP-3", shop_name="京东一店", ship_time="2026-08-07 10:00:00"),
+                make_line(13, "GAP-4", shop_name="京东二店", ship_time="2026-08-08 10:00:00"),
+                make_line(14, "GAP-5", platform="天猫", shop_name="天猫一店", ship_time="2026-08-10 10:00:00"),
+                # Excluded warehouse row on 2026-08-03 must NOT count as covered day
+                make_line(15, "GAP-EXCL", warehouse="刷刷仓", shop_name="京东一店", ship_time="2026-08-03 10:00:00"),
+            ]
+        )
+        response = self.post({"operation": "freshness"})
+        self.assertEqual(response.status_code, 200, response.content)
+        data = response.json()["data"]
+        self.assertEqual(data["dataStartDate"], "2026-08-01")
+        self.assertEqual(data["dataCutoffDate"], "2026-08-10")
+        self.assertEqual(data["spanDayCount"], 10)
+        self.assertEqual(data["actualCoveredDayCount"], 7)
+        self.assertEqual(data["missingDayCount"], 3)
+        self.assertFalse(data["shopCoverageTruncated"])
+        self.assertEqual(
+            data["shopCoverage"],
+            [
+                {
+                    "platform": "京东",
+                    "shop": "京东一店",
+                    "startDate": "2026-08-01",
+                    "cutoffDate": "2026-08-07",
+                    "spanDayCount": 7,
+                    "actualCoveredDayCount": 5,
+                    "missingDayCount": 2,
+                },
+                {
+                    "platform": "京东",
+                    "shop": "京东二店",
+                    "startDate": "2026-08-02",
+                    "cutoffDate": "2026-08-08",
+                    "spanDayCount": 7,
+                    "actualCoveredDayCount": 2,
+                    "missingDayCount": 5,
+                },
+                {
+                    "platform": "天猫",
+                    "shop": "天猫一店",
+                    "startDate": "2026-08-10",
+                    "cutoffDate": "2026-08-10",
+                    "spanDayCount": 1,
+                    "actualCoveredDayCount": 1,
+                    "missingDayCount": 0,
+                },
+            ],
+        )
+
+    @patch.dict("os.environ", {"TERUISI_DJANGO_INTERNAL_SECRET": TEST_SECRET})
+    def test_freshness_sanitizes_control_chars_whitespace_and_dedupes_colliding_shop_days(self) -> None:
+        # Directly insert rows with dirty platform_key / shop_key (newline, tab, whitespace-only)
+        # that collide after sanitization on overlapping dates (2026-08-05 overlaps -> must NOT double-count).
+        dirty_tab = make_line(20, "DIRTY-1", ship_time="2026-08-04 10:00:00")
+        dirty_tab.platform_key = "京东\t"
+        dirty_tab.shop_key = "清洗\n店铺"
+
+        dirty_overlap = make_line(21, "DIRTY-2", ship_time="2026-08-05 10:00:00")
+        dirty_overlap.platform_key = "京东\t"
+        dirty_overlap.shop_key = "清洗\n店铺"
+
+        dirty_collide = make_line(22, "DIRTY-3", ship_time="2026-08-05 15:00:00")
+        dirty_collide.platform_key = "京东"
+        dirty_collide.shop_key = "清洗\t店铺"
+
+        dirty_collide_day2 = make_line(23, "DIRTY-4", ship_time="2026-08-07 10:00:00")
+        dirty_collide_day2.platform_key = "京东"
+        dirty_collide_day2.shop_key = "清洗 店铺"
+
+        blank_shop = make_line(24, "DIRTY-5", ship_time="2026-08-06 10:00:00")
+        blank_shop.platform_key = " \n\t "
+        blank_shop.shop_key = "\x00  \t"
+
+        SalesOrderLine.objects.bulk_create(
+            [dirty_tab, dirty_overlap, dirty_collide, dirty_collide_day2, blank_shop]
+        )
+
+        response = self.post({"operation": "freshness"})
+        self.assertEqual(response.status_code, 200, response.content)
+        shop_coverage = response.json()["data"]["shopCoverage"]
+
+        # Keys must be strictly unique and contain no control characters or empty labels
+        keys = [(item["platform"], item["shop"]) for item in shop_coverage]
+        self.assertEqual(len(keys), len(set(keys)))
+        self.assertEqual(keys, sorted(keys))
+        for item in shop_coverage:
+            self.assertNotRegex(item["platform"], r"[\x00-\x1f\x7f]")
+            self.assertNotRegex(item["shop"], r"[\x00-\x1f\x7f]")
+            self.assertTrue(item["platform"].strip())
+            self.assertTrue(item["shop"].strip())
+
+        by_key = {(item["platform"], item["shop"]): item for item in shop_coverage}
+        # Colliding raw keys ("清洗\n店铺", "清洗\t店铺", "清洗 店铺") span 08-04..08-07 (4 days)
+        # with distinct dates {08-04, 08-05, 08-07} -> actualCoveredDayCount == 3 (NOT 4!), missing == 1.
+        self.assertEqual(
+            by_key[("京东", "清洗 店铺")],
+            {
+                "platform": "京东",
+                "shop": "清洗 店铺",
+                "startDate": "2026-08-04",
+                "cutoffDate": "2026-08-07",
+                "spanDayCount": 4,
+                "actualCoveredDayCount": 3,
+                "missingDayCount": 1,
+            },
+        )
+        # Whitespace/control-only platform_key & shop_key fall back to "未分类"
+        self.assertEqual(
+            by_key[("未分类", "未分类")],
+            {
+                "platform": "未分类",
+                "shop": "未分类",
+                "startDate": "2026-08-06",
+                "cutoffDate": "2026-08-06",
+                "spanDayCount": 1,
+                "actualCoveredDayCount": 1,
+                "missingDayCount": 0,
+            },
+        )
+
+    @patch.dict("os.environ", {"TERUISI_DJANGO_INTERNAL_SECRET": TEST_SECRET})
+    def test_freshness_honestly_reports_truncation_on_both_bucket_and_raw_limits(self) -> None:
+        # Case 1: 3 clean shops exceed SHOP_COVERAGE_LIMIT=2 -> returns 2 shops & shopCoverageTruncated=True
+        SalesOrderLine.objects.bulk_create(
+            [
+                make_line(30, "TRUNC-1", platform="天猫", shop_name="天猫三店", ship_time="2026-08-02 10:00:00"),
+            ]
+        )
+        with (
+            patch("sales.consumers.SHOP_COVERAGE_LIMIT", 2),
+            patch("sales.consumers.RAW_SHOP_COVERAGE_LIMIT", 10),
+        ):
+            resp = self.post({"operation": "freshness"})
+        self.assertEqual(resp.status_code, 200, resp.content)
+        data = resp.json()["data"]
+        self.assertTrue(data["shopCoverageTruncated"])
+        self.assertEqual(len(data["shopCoverage"]), 2)
+
+        # Case 2: raw groups exceed RAW_SHOP_COVERAGE_LIMIT=2, even though colliding dirty keys
+        # collapse to < SHOP_COVERAGE_LIMIT=5 clean buckets -> MUST still honestly report shopCoverageTruncated=True
+        SalesOrderLine.objects.all().delete()
+        r1 = make_line(31, "RAW-1", ship_time="2026-08-01 10:00:00")
+        r1.platform_key = "京东"
+        r1.shop_key = "同店\n"
+        r2 = make_line(32, "RAW-2", ship_time="2026-08-02 10:00:00")
+        r2.platform_key = "京东"
+        r2.shop_key = "同店\t"
+        r3 = make_line(33, "RAW-3", ship_time="2026-08-03 10:00:00")
+        r3.platform_key = "京东"
+        r3.shop_key = "同店 "
+        SalesOrderLine.objects.bulk_create([r1, r2, r3])
+        with (
+            patch("sales.consumers.SHOP_COVERAGE_LIMIT", 5),
+            patch("sales.consumers.RAW_SHOP_COVERAGE_LIMIT", 2),
+        ):
+            resp_raw = self.post({"operation": "freshness"})
+        self.assertEqual(resp_raw.status_code, 200, resp_raw.content)
+        raw_data = resp_raw.json()["data"]
+        self.assertTrue(raw_data["shopCoverageTruncated"])
+        self.assertEqual(len(raw_data["shopCoverage"]), 1)
+        self.assertEqual(raw_data["shopCoverage"][0]["shop"], "同店")
 
     @patch.dict("os.environ", {"TERUISI_DJANGO_INTERNAL_SECRET": TEST_SECRET})
     def test_summary_customer_netshop_and_market_contracts(self) -> None:

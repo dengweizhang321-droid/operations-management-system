@@ -33,14 +33,43 @@ import {
 } from "./module-view-shared";
 
 type ImportTab = ModuleViewKey<"import">;
-const tmallProductAssetShopOptions = [
-  { value: "天猫-志高亿玖专卖店", label: "志高亿玖专卖店" },
-  { value: "天猫-志高马思图专卖店", label: "志高马思图专卖店" },
-  { value: "天猫-志高丽力专卖店", label: "志高丽力专卖店" },
-  { value: "天猫-志高炊之王专卖店", label: "志高炊之王专卖店" },
-  { value: "天猫-志高亿用专卖店", label: "志高亿用专卖店" },
-  { value: "天猫-志高拓丰专卖店", label: "志高拓丰专卖店" },
-] as const;
+type ImportShopOption = { storeKey: string; shopName: string; label: string };
+type ImportShopCatalog = { jd: ImportShopOption[]; tmall: ImportShopOption[] };
+
+// 不含任何本机路径；仅在 /api/netshop/import/shops 暂不可用时作为受控启用店铺兜底
+const FALLBACK_IMPORT_SHOPS: ImportShopCatalog = {
+  jd: [
+    { storeKey: "jd-yiyong-director", shopName: "志高商用设备旗舰店", label: "志高商用设备旗舰店" },
+    { storeKey: "jd-chudian-weizhang", shopName: "志高商用厨电旗舰店", label: "志高商用厨电旗舰店" },
+    { storeKey: "jd-maidehao-operator1", shopName: "志高切肉机旗舰店", label: "志高切肉机旗舰店" },
+    { storeKey: "jd-cuizhiwang-dengweizhang", shopName: "志高商用洗碗机旗舰店", label: "志高商用洗碗机旗舰店" },
+  ],
+  tmall: [
+    { storeKey: "tmall-yijiu", shopName: "天猫-志高亿玖专卖店", label: "志高亿玖专卖店" },
+    { storeKey: "tmall-lili", shopName: "天猫-志高丽力专卖店", label: "志高丽力专卖店" },
+    { storeKey: "tmall-tuofeng", shopName: "天猫-志高拓丰专卖店", label: "志高拓丰专卖店" },
+    { storeKey: "tmall-yiyong", shopName: "天猫-志高亿用专卖店", label: "志高亿用专卖店" },
+    { storeKey: "tmall-cuizhiwang", shopName: "天猫-志高炊之王专卖店", label: "志高炊之王专卖店" },
+    { storeKey: "tmall-masitu", shopName: "天猫-志高马思图专卖店", label: "志高马思图专卖店" },
+  ],
+};
+
+function sanitizeShopOptions(raw: unknown): ImportShopOption[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const items: ImportShopOption[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object") continue;
+    const candidate = entry as Record<string, unknown>;
+    const shopName = typeof candidate.shopName === "string" ? candidate.shopName.trim() : "";
+    if (!shopName || seen.has(shopName)) continue;
+    seen.add(shopName);
+    const storeKey = typeof candidate.storeKey === "string" && candidate.storeKey.trim() ? candidate.storeKey.trim() : shopName;
+    const label = typeof candidate.label === "string" && candidate.label.trim() ? candidate.label.trim() : shopName;
+    items.push({ storeKey, shopName, label });
+  }
+  return items;
+}
 
 const financeScopeLabels: Record<string, string> = { shop: "店铺", group: "组汇总", business: "事业部合计" };
 
@@ -120,11 +149,17 @@ export default function ImportView({
     if (activeSection !== "history") onModuleViewChange("history");
   };
   const canImport = currentUser?.role === "admin";
+  const isScopeRestrictedAdmin = canImport && Boolean(currentUser?.scopeRestricted);
+  const canLoadImportShops = canImport && !currentUser?.scopeRestricted;
+  const shopCatalogLoadedRef = useRef(false);
   const [selectedSource, setSelectedSource] = useState<ImportSourceKey>(() => importSource ?? "sales");
   const [snapshotDate, setSnapshotDate] = useState(shanghaiIsoToday);
   const [dailyStartDate, setDailyStartDate] = useState(() => addIsoDays(shanghaiIsoToday(), -1));
   const [dailyEndDate, setDailyEndDate] = useState(() => addIsoDays(shanghaiIsoToday(), -1));
-  const [tmallProductAssetShop, setTmallProductAssetShop] = useState<string>(tmallProductAssetShopOptions[0].value);
+  const [selectedShopName, setSelectedShopName] = useState<string>("");
+  const [shopCatalog, setShopCatalog] = useState<ImportShopCatalog>({ jd: [], tmall: [] });
+  const [shopCatalogLoading, setShopCatalogLoading] = useState(false);
+  const [shopCatalogNotice, setShopCatalogNotice] = useState("");
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [dragging, setDragging] = useState(false);
   const [uploading, setUploading] = useState(false);
@@ -137,6 +172,7 @@ export default function ImportView({
   useEffect(() => {
     if (!importSource) return;
     setSelectedSource(importSource);
+    setSelectedShopName("");
     setSelectedFile(null);
     setFeedback(null);
     if (importSource === "tmall_product_master") setSnapshotDate(addIsoDays(shanghaiIsoToday(), -1));
@@ -164,8 +200,8 @@ export default function ImportView({
     accept: string;
     systemLabel: string;
     formSource?: string;
-    platform?: string;
-    shopName?: string;
+    platform?: "京东" | "天猫";
+    needsShopSelection?: boolean;
     includeSnapshotDate?: boolean;
     expectedDataset?: "sku_daily" | "spu_daily";
     needsDailyRange?: boolean;
@@ -179,19 +215,95 @@ export default function ImportView({
     { key: "combos", icon: "组", label: "组合装", report: "组合装及子件", directEndpoint: "/api/imports/erp", chunkEndpoint: "/api/imports/erp/chunks", directFileSize: DIRECT_IMPORT_FILE_SIZE, maxFileSize: MAX_INVENTORY_FILE_SIZE, chunkSize: INVENTORY_UPLOAD_CHUNK_SIZE, needsSnapshotDate: false, extensions: [".xlsx"], accept: ".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", systemLabel: "吉客云 ERP" },
     { key: "finance", icon: "财", label: "月度财报", report: "志高事业部销售财报", directEndpoint: "/api/imports/finance", chunkEndpoint: "", directFileSize: MAX_FINANCE_FILE_SIZE, maxFileSize: MAX_FINANCE_FILE_SIZE, chunkSize: MAX_FINANCE_FILE_SIZE, needsSnapshotDate: false, extensions: [".xls", ".xlsx"], accept: ".xls,.xlsx,application/vnd.ms-excel,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", systemLabel: "月度财报" },
     { key: "customer_service", icon: "服", label: "客服会话", report: "会话记录与聊天记录关联", directEndpoint: "/api/customer-service/import", chunkEndpoint: "", directFileSize: MAX_JD_SKU_FILE_SIZE, maxFileSize: MAX_JD_SKU_FILE_SIZE, chunkSize: MAX_JD_SKU_FILE_SIZE, needsSnapshotDate: false, extensions: [".xlsx", ".log"], accept: ".xlsx,.log,.txt", systemLabel: "客服系统", isCustomerService: true },
-    { key: "jd_sku", icon: "京", label: "京东商品 SKU", report: "店铺后台 SKU 导出", directEndpoint: "/api/netshop/import", chunkEndpoint: "", directFileSize: MAX_JD_SKU_FILE_SIZE, maxFileSize: MAX_JD_SKU_FILE_SIZE, chunkSize: MAX_JD_SKU_FILE_SIZE, needsSnapshotDate: false, extensions: [".xlsx"], accept: ".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", systemLabel: "京东店铺", formSource: "jd_product_master", platform: "京东", shopName: "志高商用设备旗舰店", includeSnapshotDate: true },
-    { key: "jd_sku_daily", icon: "日", label: "京东商品 SKU 日数据", report: "商品明细 SKU 分天下载", directEndpoint: "/api/netshop/import", chunkEndpoint: "", directFileSize: MAX_JD_SKU_FILE_SIZE, maxFileSize: MAX_JD_SKU_FILE_SIZE, chunkSize: MAX_JD_SKU_FILE_SIZE, needsSnapshotDate: false, extensions: [".xlsx"], accept: ".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", systemLabel: "京东商智", formSource: "jd_sku_daily", platform: "京东", shopName: "志高商用设备旗舰店", expectedDataset: "sku_daily", needsDailyRange: true },
-    { key: "jd_spu_daily", icon: "日", label: "京东商品 SPU 日数据", report: "商品明细 SPU 分天下载", directEndpoint: "/api/netshop/import", chunkEndpoint: "", directFileSize: MAX_JD_SKU_FILE_SIZE, maxFileSize: MAX_JD_SKU_FILE_SIZE, chunkSize: MAX_JD_SKU_FILE_SIZE, needsSnapshotDate: false, extensions: [".xlsx"], accept: ".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", systemLabel: "京东商智", formSource: "jd_sku_daily", platform: "京东", shopName: "志高商用设备旗舰店", expectedDataset: "spu_daily", needsDailyRange: true },
-    { key: "jd_sku_images", icon: "图", label: "京东 SKU 主图", report: "亿美/商品主图导出", directEndpoint: "/api/netshop/import", chunkEndpoint: "", directFileSize: MAX_JD_SKU_FILE_SIZE, maxFileSize: MAX_JD_SKU_FILE_SIZE, chunkSize: MAX_JD_SKU_FILE_SIZE, needsSnapshotDate: false, extensions: [".xlsx", ".csv"], accept: ".xlsx,.csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,text/csv", systemLabel: "京东 SKU 主图", formSource: "jd_yimei_sku", platform: "京东", shopName: "志高商用设备旗舰店" },
-    { key: "tmall_product_master", icon: "猫", label: "天猫亿玖店铺货品", report: "店铺商品发布模板（SKU）", directEndpoint: "/api/netshop/import", chunkEndpoint: "", directFileSize: MAX_JD_SKU_FILE_SIZE, maxFileSize: MAX_JD_SKU_FILE_SIZE, chunkSize: MAX_JD_SKU_FILE_SIZE, needsSnapshotDate: true, extensions: [".xlsx"], accept: ".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", systemLabel: "天猫亿玖", formSource: "tmall_product_master", platform: "天猫", shopName: "天猫-志高亿玖专卖店" },
-    { key: "tmall_product_assets", icon: "图", label: "天猫 SPU 商品图", report: "店透视商品下载（内嵌主图与 SPU 链接）", directEndpoint: "/api/netshop/import", chunkEndpoint: "/api/netshop/import/chunks", directFileSize: MAX_JD_SKU_FILE_SIZE, maxFileSize: MAX_TMALL_PRODUCT_ASSET_FILE_SIZE, chunkSize: TMALL_PRODUCT_ASSET_CHUNK_SIZE, needsSnapshotDate: true, extensions: [".xlsx"], accept: ".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", systemLabel: "天猫店透视", formSource: "tmall_product_assets", platform: "天猫" },
-    { key: "tmall_product_daily", icon: "参", label: "天猫商品日数据", report: "生意参谋商品全部明细", directEndpoint: "/api/netshop/import", chunkEndpoint: "", directFileSize: MAX_JD_SKU_FILE_SIZE, maxFileSize: MAX_JD_SKU_FILE_SIZE, chunkSize: MAX_JD_SKU_FILE_SIZE, needsSnapshotDate: false, extensions: [".xls"], accept: ".xls,application/vnd.ms-excel", systemLabel: "生意参谋", formSource: "tmall_product_daily", platform: "天猫", shopName: "天猫-志高亿玖专卖店", needsDailyRange: true },
-    { key: "tmall_promotion", icon: "推", label: "天猫推广日数据", report: "推广商品报表 ZIP", directEndpoint: "/api/netshop/import", chunkEndpoint: "", directFileSize: MAX_JD_SKU_FILE_SIZE, maxFileSize: MAX_JD_SKU_FILE_SIZE, chunkSize: MAX_JD_SKU_FILE_SIZE, needsSnapshotDate: false, extensions: [".zip"], accept: ".zip,application/zip", systemLabel: "天猫推广", formSource: "tmall_promotion", platform: "天猫", shopName: "天猫-志高亿玖专卖店", needsDailyRange: true },
+    { key: "jd_sku", icon: "京", label: "京东商品 SKU", report: "店铺后台 SKU 导出", directEndpoint: "/api/netshop/import", chunkEndpoint: "", directFileSize: MAX_JD_SKU_FILE_SIZE, maxFileSize: MAX_JD_SKU_FILE_SIZE, chunkSize: MAX_JD_SKU_FILE_SIZE, needsSnapshotDate: false, extensions: [".xlsx"], accept: ".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", systemLabel: "京东店铺", formSource: "jd_product_master", platform: "京东", needsShopSelection: true, includeSnapshotDate: true },
+    { key: "jd_sku_daily", icon: "日", label: "京东商品 SKU 日数据", report: "商品明细 SKU 分天下载", directEndpoint: "/api/netshop/import", chunkEndpoint: "", directFileSize: MAX_JD_SKU_FILE_SIZE, maxFileSize: MAX_JD_SKU_FILE_SIZE, chunkSize: MAX_JD_SKU_FILE_SIZE, needsSnapshotDate: false, extensions: [".xlsx"], accept: ".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", systemLabel: "京东商智", formSource: "jd_sku_daily", platform: "京东", needsShopSelection: true, expectedDataset: "sku_daily", needsDailyRange: true },
+    { key: "jd_spu_daily", icon: "日", label: "京东商品 SPU 日数据", report: "商品明细 SPU 分天下载", directEndpoint: "/api/netshop/import", chunkEndpoint: "", directFileSize: MAX_JD_SKU_FILE_SIZE, maxFileSize: MAX_JD_SKU_FILE_SIZE, chunkSize: MAX_JD_SKU_FILE_SIZE, needsSnapshotDate: false, extensions: [".xlsx"], accept: ".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", systemLabel: "京东商智", formSource: "jd_sku_daily", platform: "京东", needsShopSelection: true, expectedDataset: "spu_daily", needsDailyRange: true },
+    { key: "jd_sku_images", icon: "图", label: "京东 SKU 主图", report: "亿美/商品主图导出", directEndpoint: "/api/netshop/import", chunkEndpoint: "", directFileSize: MAX_JD_SKU_FILE_SIZE, maxFileSize: MAX_JD_SKU_FILE_SIZE, chunkSize: MAX_JD_SKU_FILE_SIZE, needsSnapshotDate: false, extensions: [".xlsx", ".csv"], accept: ".xlsx,.csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,text/csv", systemLabel: "京东 SKU 主图", formSource: "jd_yimei_sku", platform: "京东", needsShopSelection: true },
+    { key: "tmall_product_master", icon: "猫", label: "天猫店铺货品", report: "店铺商品发布模板（SKU）", directEndpoint: "/api/netshop/import", chunkEndpoint: "", directFileSize: MAX_JD_SKU_FILE_SIZE, maxFileSize: MAX_JD_SKU_FILE_SIZE, chunkSize: MAX_JD_SKU_FILE_SIZE, needsSnapshotDate: true, extensions: [".xlsx"], accept: ".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", systemLabel: "天猫店铺", formSource: "tmall_product_master", platform: "天猫", needsShopSelection: true },
+    { key: "tmall_product_assets", icon: "图", label: "天猫 SPU 商品图", report: "店透视商品下载（内嵌主图与 SPU 链接）", directEndpoint: "/api/netshop/import", chunkEndpoint: "/api/netshop/import/chunks", directFileSize: MAX_JD_SKU_FILE_SIZE, maxFileSize: MAX_TMALL_PRODUCT_ASSET_FILE_SIZE, chunkSize: TMALL_PRODUCT_ASSET_CHUNK_SIZE, needsSnapshotDate: true, extensions: [".xlsx"], accept: ".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", systemLabel: "天猫店透视", formSource: "tmall_product_assets", platform: "天猫", needsShopSelection: true },
+    { key: "tmall_product_daily", icon: "参", label: "天猫商品日数据", report: "生意参谋商品全部明细", directEndpoint: "/api/netshop/import", chunkEndpoint: "", directFileSize: MAX_JD_SKU_FILE_SIZE, maxFileSize: MAX_JD_SKU_FILE_SIZE, chunkSize: MAX_JD_SKU_FILE_SIZE, needsSnapshotDate: false, extensions: [".xls"], accept: ".xls,application/vnd.ms-excel", systemLabel: "生意参谋", formSource: "tmall_product_daily", platform: "天猫", needsShopSelection: true, needsDailyRange: true },
+    { key: "tmall_promotion", icon: "推", label: "天猫推广日数据", report: "推广商品报表 ZIP", directEndpoint: "/api/netshop/import", chunkEndpoint: "", directFileSize: MAX_JD_SKU_FILE_SIZE, maxFileSize: MAX_JD_SKU_FILE_SIZE, chunkSize: MAX_JD_SKU_FILE_SIZE, needsSnapshotDate: false, extensions: [".zip"], accept: ".zip,application/zip", systemLabel: "天猫推广", formSource: "tmall_promotion", platform: "天猫", needsShopSelection: true, needsDailyRange: true },
   ];
   const activeSource = sourceOptions.find((item) => item.key === selectedSource)!;
-  const activeShopName = selectedSource === "tmall_product_assets"
-    ? tmallProductAssetShop
-    : activeSource.shopName;
+  const activeShopOptions: ImportShopOption[] = !canLoadImportShops
+    ? []
+    : activeSource.platform === "京东"
+      ? shopCatalog.jd
+      : activeSource.platform === "天猫"
+        ? shopCatalog.tmall
+        : [];
+  const selectedShopOption = activeSource.needsShopSelection
+    ? activeShopOptions.find((shop) => shop.shopName === selectedShopName) ?? null
+    : null;
+  const activeShopName = selectedShopOption?.shopName ?? "";
+  const selectedShopLabel = selectedShopOption?.label ?? "";
+
+  useEffect(() => {
+    if (!canLoadImportShops) {
+      shopCatalogLoadedRef.current = false;
+      setSelectedShopName("");
+      setShopCatalog({ jd: [], tmall: [] });
+      setShopCatalogLoading(false);
+      setShopCatalogNotice("");
+      return;
+    }
+    if (activeSection !== "files" || !activeSource.needsShopSelection || shopCatalogLoadedRef.current) {
+      return;
+    }
+    const controller = new AbortController();
+    setShopCatalogLoading(true);
+    setShopCatalogNotice("");
+    void (async () => {
+      try {
+        const response = await fetch("/api/netshop/import/shops", { cache: "no-store", signal: controller.signal });
+        const payload = await response.json().catch(() => null) as { jd?: unknown; tmall?: unknown; message?: string; error?: string } | null;
+        if (response.status === 401 || response.status === 403) {
+          if (controller.signal.aborted) return;
+          shopCatalogLoadedRef.current = true;
+          setSelectedShopName("");
+          setShopCatalog({ jd: [], tmall: [] });
+          setShopCatalogNotice(
+            response.status === 401
+              ? "登录状态已失效，请重新登录后再加载店铺清单。"
+              : "当前账号无权读取店铺清单，请确认管理员权限与数据范围。",
+          );
+          return;
+        }
+        if (!response.ok || !payload) {
+          throw new Error(payload?.message || payload?.error || `店铺清单读取失败（${response.status}）`);
+        }
+        const jd = sanitizeShopOptions(payload.jd);
+        const tmall = sanitizeShopOptions(payload.tmall);
+        if (jd.length === 0 && tmall.length === 0) {
+          throw new Error("店铺清单为空");
+        }
+        if (controller.signal.aborted) return;
+        shopCatalogLoadedRef.current = true;
+        setShopCatalog({
+          jd: jd.length > 0 ? jd : FALLBACK_IMPORT_SHOPS.jd,
+          tmall: tmall.length > 0 ? tmall : FALLBACK_IMPORT_SHOPS.tmall,
+        });
+        setShopCatalogNotice(
+          jd.length === 0 || tmall.length === 0
+            ? "部分平台店铺列表返回为空，已补充内置启用店铺清单，请核对目标店铺。"
+            : "",
+        );
+      } catch (requestError) {
+        if (controller.signal.aborted) return;
+        // 瞬时网络异常或 5xx 允许下次切换来源时重新尝试拉取最新配置
+        setShopCatalog(FALLBACK_IMPORT_SHOPS);
+        setShopCatalogNotice(
+          `${requestError instanceof Error ? requestError.message : "店铺列表接口暂不可用"}，已回退为内置启用店铺清单，请核对目标店铺后再导入。`,
+        );
+      } finally {
+        if (!controller.signal.aborted) setShopCatalogLoading(false);
+      }
+    })();
+    return () => {
+      controller.abort();
+      setShopCatalogLoading(false);
+    };
+  }, [canLoadImportShops, activeSection, activeSource.needsShopSelection]);
 
   const acceptFile = useCallback((candidate?: File) => {
     setDragging(false);
@@ -372,6 +484,24 @@ export default function ImportView({
       return;
     }
     if (!selectedFile || uploading) return;
+    if (activeSource.needsShopSelection && isScopeRestrictedAdmin) {
+      setFeedback({
+        tone: "error",
+        title: "受限范围账号不支持跨店手工补数",
+        message: "当前受限范围账号不支持跨店手工补数，请联系无范围限制管理员操作。",
+        details: [],
+      });
+      return;
+    }
+    if (activeSource.needsShopSelection && !activeShopName) {
+      setFeedback({
+        tone: "error",
+        title: "请先选择目标店铺",
+        message: `导入${activeSource.label}前，必须先显式选择目标${activeSource.platform ?? ""}店铺。`,
+        details: [],
+      });
+      return;
+    }
     if (activeSource.needsSnapshotDate && !/^\d{4}-\d{2}-\d{2}$/.test(snapshotDate)) {
       setFeedback({ tone: "error", title: "请选择快照日期", message: `${activeSource.label}必须指定有效的数据快照日期。`, details: [] });
       return;
@@ -450,13 +580,36 @@ export default function ImportView({
       <section className="import-grid">
         <article className="panel import-panel">
           <span className="eyebrow">第 1 步</span><h2>选择数据类型</h2><p>销售、库存、主数据、京东与天猫网店数据使用同一套批次校验和导入历史。</p>
-          <div className="source-grid">{sourceOptions.map((item) => <button type="button" className={item.key === selectedSource ? "selected" : ""} aria-pressed={item.key === selectedSource} key={item.key} onClick={() => { setSelectedSource(item.key); if (item.key === "tmall_product_master") setSnapshotDate(addIsoDays(shanghaiIsoToday(), -1)); if (item.key === "tmall_product_assets") setSnapshotDate(shanghaiIsoToday()); setSelectedFile(null); setFeedback(null); setUploadProgress(0); }}><span>{item.icon}</span><strong>{item.label}</strong><small>{item.report}</small></button>)}</div>
+          <div className="source-grid">{sourceOptions.map((item) => <button type="button" className={item.key === selectedSource ? "selected" : ""} aria-pressed={item.key === selectedSource} key={item.key} onClick={() => { setSelectedSource(item.key); setSelectedShopName(""); if (item.key === "tmall_product_master") setSnapshotDate(addIsoDays(shanghaiIsoToday(), -1)); if (item.key === "tmall_product_assets") setSnapshotDate(shanghaiIsoToday()); setSelectedFile(null); setFeedback(null); setUploadProgress(0); }}><span>{item.icon}</span><strong>{item.label}</strong><small>{item.report}</small></button>)}</div>
         </article>
         <article className="panel import-panel">
           {activeSource.isCustomerService ? <CustomerServiceImportCard canImport={canImport} onCompleted={loadHistory} /> : <>
           <span className="eyebrow">第 2 步</span><h2>上传{activeSource.label}报表</h2><p>支持 {activeSource.extensions.join(" / ")}，单文件最大 {formatFileSize(activeSource.maxFileSize)}；{selectedSource === "sku_shipping_rates" ? "固定读取“SKU累计”，按规格代码发布完整快递费率集合。" : "月度财报按月份自动去重并合并同名科目。"}</p>
           {!canImport && <div className="inventory-feedback" role="note"><span aria-hidden="true">只读</span><div><strong>当前账号仅可查看导入历史</strong><p>文件选择、拖放和正式导入仅向管理员开放。</p></div></div>}
-          {selectedSource === "tmall_product_assets" && <label className="import-snapshot-field"><span>目标天猫店铺</span><select value={tmallProductAssetShop} disabled={!canImport || uploading} onChange={(event) => { setTmallProductAssetShop(event.target.value); setSelectedFile(null); setFeedback(null); }}>{tmallProductAssetShopOptions.map((shop) => <option value={shop.value} key={shop.value}>{shop.label}</option>)}</select></label>}
+          {activeSource.needsShopSelection && (
+            <>
+              <label className="import-snapshot-field">
+                <span>目标{activeSource.platform}店铺<b style={{ color: "var(--red)", marginLeft: 4 }}>*</b></span>
+                <select
+                  value={activeShopName}
+                  disabled={!canLoadImportShops || uploading}
+                  aria-required="true"
+                  onChange={(event) => {
+                    const nextShop = event.target.value;
+                    if (selectedShopName && nextShop !== selectedShopName) setSelectedFile(null);
+                    setSelectedShopName(nextShop);
+                    setFeedback(null);
+                  }}
+                >
+                  <option value="">{isScopeRestrictedAdmin ? "— 受限范围账号不可选店 —" : `— 请先选择目标${activeSource.platform}店铺 —`}</option>
+                  {activeShopOptions.map((shop) => <option value={shop.shopName} key={shop.storeKey}>{shop.label}</option>)}
+                </select>
+              </label>
+              {isScopeRestrictedAdmin && <p style={{ margin: "-6px 0 10px", fontSize: "12px", color: "var(--red)" }} role="alert">当前受限范围账号不支持跨店手工补数，请联系无范围限制管理员操作</p>}
+              {!isScopeRestrictedAdmin && shopCatalogLoading && <p style={{ margin: "-6px 0 10px", fontSize: "12px", color: "var(--color-text-muted)" }} role="status">正在加载最新启用{activeSource.platform}店铺清单…</p>}
+              {!isScopeRestrictedAdmin && shopCatalogNotice && <p style={{ margin: "-6px 0 10px", fontSize: "12px", color: "var(--orange)" }} role="status">{shopCatalogNotice}</p>}
+            </>
+          )}
           {activeSource.needsSnapshotDate && <label className="import-snapshot-field"><span>数据快照日期</span><input type="date" value={snapshotDate} max={shanghaiIsoToday()} disabled={!canImport} onChange={(event) => setSnapshotDate(event.target.value)} /></label>}
           {activeSource.needsDailyRange && <div className="import-snapshot-field"><label><span>业务范围起始日期</span><input type="date" value={dailyStartDate} max={dailyEndDate} disabled={!canImport} onChange={(event) => { setDailyStartDate(event.target.value); dropRemovalConfirmation(); }} /></label><label><span>业务范围结束日期</span><input type="date" value={dailyEndDate} min={dailyStartDate} max={addIsoDays(shanghaiIsoToday(), -1)} disabled={!canImport} onChange={(event) => { setDailyEndDate(event.target.value); dropRemovalConfirmation(); }} /></label></div>}
           <input
@@ -484,9 +637,26 @@ export default function ImportView({
             <strong>{selectedFile ? selectedFile.name : `将 ${activeSource.extensions.join(" / ")} 文件拖到此处，或点击选择`}</strong>
             <small>{selectedFile ? `${formatFileSize(selectedFile.size)} · ${selectedFile.size > activeSource.directFileSize ? "将启用分片上传与断点续传" : "将直接上传并校验"}` : `上传后将写入${activeSource.label}正式数据`}</small>
           </button>
+          {activeSource.needsShopSelection && (
+            <div
+              role={activeShopName ? "status" : "note"}
+              style={{
+                marginTop: 10,
+                padding: "9px 12px",
+                borderRadius: 8,
+                fontSize: 13,
+                border: activeShopName ? "1px solid var(--color-brand-border)" : "1px solid #f1d9b9",
+                background: activeShopName ? "var(--color-brand-soft)" : "var(--orange-soft)",
+                color: activeShopName ? "var(--color-brand)" : "#8a5a14",
+                fontWeight: activeShopName ? 600 : 500,
+              }}
+            >
+              {activeShopName ? `目标店铺：${activeSource.platform} · ${selectedShopLabel}` : isScopeRestrictedAdmin ? "当前受限范围账号不支持跨店手工补数，请联系无范围限制管理员操作" : "必须先选择目标店铺才可导入"}
+            </div>
+          )}
           <div className="import-actions">
-            <span>{uploading ? uploadStage : selectedFile ? `准备导入${activeSource.systemLabel} ${activeSource.label}` : "请选择待导入文件"}</span>
-            <button type="button" className="primary-button" disabled={!canImport || !selectedFile || uploading} onClick={() => void importFile()}>{uploading ? `${uploadProgress}%` : canImport ? "开始导入" : "仅管理员可导入"}</button>
+            <span>{uploading ? uploadStage : activeSource.needsShopSelection && !activeShopName ? (isScopeRestrictedAdmin ? "当前受限范围账号不支持跨店手工补数，请联系无范围限制管理员操作" : "必须先选择目标店铺才可导入") : selectedFile ? (activeSource.needsShopSelection && selectedShopLabel ? `准备导入 ${activeSource.platform} · ${selectedShopLabel} 的 ${activeSource.label}` : `准备导入${activeSource.systemLabel} ${activeSource.label}`) : "请选择待导入文件"}</span>
+            <button type="button" className="primary-button" disabled={!canImport || !selectedFile || uploading || (activeSource.needsShopSelection && !activeShopName)} onClick={() => void importFile()}>{uploading ? `${uploadProgress}%` : canImport ? "开始导入" : "仅管理员可导入"}</button>
           </div>
           {uploading && selectedFile && <div className="import-progress" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={uploadProgress} aria-label={`${activeSource.label}上传进度`}><span style={{ width: `${uploadProgress}%` }} /></div>}
           </>}

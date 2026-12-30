@@ -859,6 +859,12 @@ class FinanceDriveIngestAndReconcileTests(TestCase):
         self.assertEqual(flagship["diffCents"], 0)
         self.assertEqual(flagship["status"], "匹配")
         self.assertEqual(SalesOrderLine.objects.count(), 3)
+        parsed_sheets = _read_xlsx_sheets(diff_wb["xlsxBytes"])
+        detail_sheet = next(s for s in parsed_sheets if s["name"] == "逐店差异明细")
+        summary_sheet = next(s for s in parsed_sheets if s["name"] == "月度汇总与口径")
+        self.assertIn("ERP口径折算净额(元,不含配件及赠品配件)", detail_sheet["rows"][0])
+        self.assertIn("ERP折算净额合计(元,不含配件及赠品配件)", summary_sheet["rows"][0])
+        self.assertIn("不含配件及赠品配件（剔除刷刷仓）", summary_sheet["rows"][1][-1])
 
     def test_legacy_xls_rejection_and_store_alias_normalization(self) -> None:
         from finance.import_service import import_finance_payload

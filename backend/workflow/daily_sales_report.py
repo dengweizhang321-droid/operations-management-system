@@ -59,12 +59,12 @@ COLUMNS: tuple[tuple[str, float], ...] = (
     ("月度GMV\n目标", 1.25),
     ("品类", 1.15),
     ("月累计销量\n/件", 1.05),
-    ("月累计\n销售额", 1.20),
+    ("月累计净销额\n(不含配件)", 1.20),
     ("月累计\n毛利率", 1.05),
     ("任务完成\n进度", 1.00),
     ("理论时间\n完成率", 1.00),
     ("当天销量\n/件", 1.00),
-    ("当天销售额", 1.15),
+    ("当天净销额\n(不含配件)", 1.15),
     ("当天件单价\n/元", 1.05),
     ("当天推广\n费用", 1.10),
     ("月推广费用\n汇总", 1.10),
@@ -1980,7 +1980,7 @@ tr.gap-row td{{height:8px;border:none;background:#fff;padding:0}}
 <tbody>{"".join(body_sections)}</tbody>
 </table>
 <div class="footnote">
-<span>口径：吉客云 ERP 净销量/净销售额（剔除刷刷仓与配件）· 京准通/阿里妈妈推广</span>
+<span>口径：吉客云 ERP 净销量/净销售额（不含配件及赠品配件，剔除刷刷仓）· 京准通/阿里妈妈推广</span>
 <span>{html.escape(conv_note)}</span>
 </div>
 </main>

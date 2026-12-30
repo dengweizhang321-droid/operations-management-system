@@ -191,6 +191,16 @@ export type SalesConsumerRequestMap = {
   };
 };
 
+export type SalesShopCoverageItem = {
+  platform: string;
+  shop: string;
+  startDate: string;
+  cutoffDate: string;
+  spanDayCount: number;
+  actualCoveredDayCount: number;
+  missingDayCount: number;
+};
+
 export type SalesConsumerResponseMap = {
   netshop_periods_v1: SalesPeriodsResponse;
   analysis_records: Record<string, unknown>;
@@ -203,6 +213,11 @@ export type SalesConsumerResponseMap = {
       completedAt: string | null;
       rowCount: number;
     } | null;
+    spanDayCount?: number;
+    actualCoveredDayCount?: number;
+    missingDayCount?: number;
+    shopCoverage?: SalesShopCoverageItem[];
+    shopCoverageTruncated?: boolean;
   };
   summary: SalesSummaryConsumerData;
   inventory_demand: {

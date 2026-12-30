@@ -383,7 +383,7 @@ function CategoryTrend({ data }: { data: CategoryAnalysisResponse }) {
 }
 
 const sortableColumns: Array<{ key: CategorySortKey; label: string }> = [
-  { key: "netSalesCents", label: "净销售额" },
+  { key: "netSalesCents", label: "净销售额（含配件）" },
   { key: "shareRate", label: "贡献率" },
   { key: "netQuantity", label: "净销量" },
   { key: "refundRate", label: "退货率" },
@@ -536,7 +536,7 @@ function CategorySubdivisionTab({ identity, range, startDate, endDate, filters, 
   const subColSpan = subCostHidden ? 12 : 14;
   const productTable = (products: SubdivisionProduct[], truncated: boolean) => products.length === 0
     ? <p className="muted-text">当前周期没有货品明细。</p>
-    : <><table className="data-table" data-column-filter-scope={truncated ? "none" : "full"}><thead><tr><th>规格代码</th><th>货品名称</th><th>吉客云分类</th><th>匹配方式</th><th>净销售额</th><th>净销量</th>{!subCostHidden && <th>毛利率</th>}</tr></thead><tbody>
+    : <><table className="data-table" data-column-filter-scope={truncated ? "none" : "full"}><thead><tr><th>规格代码</th><th>货品名称</th><th>吉客云分类</th><th>匹配方式</th><th>净销售额（含配件）</th><th>净销量</th>{!subCostHidden && <th>毛利率</th>}</tr></thead><tbody>
       {products.map((product) => <tr key={`${product.productCode}|${product.productName}|${product.erpCategory}`}><td>{product.productCode || "—"}</td><td>{product.productName || "—"}</td><td>{product.erpCategory || "—"}</td><td>{matchedByLabel[product.matchedBy]}</td><td>{formatCurrency(product.netSalesCents)}</td><td>{formatCount(product.netQuantity)}</td>{!subCostHidden && <td className={(product.grossMarginRate ?? 0) < 0 ? "orange-text" : "green-text"}>{formatRate(product.grossMarginRate ?? 0)}</td>}</tr>)}
     </tbody></table>{truncated && <p className="muted-text">仅显示前 50 个货品。</p>}</>;
 
@@ -562,7 +562,7 @@ function CategorySubdivisionTab({ identity, range, startDate, endDate, filters, 
       ];
       return <>
         <section className="category-kpi-grid">
-          <article><span>细分净销售额</span><strong>{formatCurrency(summary.netSalesCents)}</strong><small>共 {formatCount(summary.subdivisionCount)} 个细分，退款以负值参与</small></article>
+          <article><span>细分净销售额（含配件）</span><strong>{formatCurrency(summary.netSalesCents)}</strong><small>共 {formatCount(summary.subdivisionCount)} 个细分，退款以负值参与</small></article>
           <article><span>净销量</span><strong>{formatCount(summary.netQuantity)}</strong><small>退货 {formatCount(summary.returnQuantity)} 件 · 退款 {formatCurrency(summary.refundAmountCents)}</small></article>
           {!subCostHidden && <article><span>毛利额</span><strong>{formatCurrency(summary.grossProfitCents ?? 0)}</strong><small>毛利率 {formatRate(summary.grossMarginRate ?? 0)}</small></article>}
           <article><span>已归类货品</span><strong>{formatCount(mappedProducts)}</strong><small>映射覆盖率 {formatRate(mappedProducts / totalMatchedProducts)}</small></article>
@@ -619,7 +619,7 @@ function CategorySubdivisionTab({ identity, range, startDate, endDate, filters, 
 
         <section className="category-source-note"><strong>数据来源与口径</strong>
           <span>映射来源：{shown.mapping.sources.map((source) => `${source.fileName}（SHA-256 前 8 位 ${source.sha256.slice(0, 8)}，${formatCount(source.rowCount)} 条）`).join("；")}。</span>
-          <span>按吉客云规格代码归集；只有名称的映射条目先按名称在吉客云货品档案中找规格代码，找不到再到吉客云历史销售明细中按名称精确查找；仍找不到的按名称兜底计入；手动归类优先。趋势按日。覆盖分类：{covered}，其中未进映射的货品归“{shown.mapping.unclassifiedLabel}”。</span>
+          <span>按吉客云规格代码归集；只有名称的映射条目先按名称在吉客云货品档案中找规格代码，找不到再到吉客云历史销售明细中按名称精确查找；仍找不到的按名称兜底计入；手动归类优先。净销售额含配件；趋势按日。覆盖分类：{covered}，其中未进映射的货品归“{shown.mapping.unclassifiedLabel}”。</span>
           <span>同比：{shown.comparisonPeriods.yearAgo.startDate} 至 {shown.comparisonPeriods.yearAgo.endDate}；环比上周：近 7 天 {shown.comparisonPeriods.weekOverWeek.current.startDate} 至 {shown.comparisonPeriods.weekOverWeek.current.endDate}，对比此前 7 天 {shown.comparisonPeriods.weekOverWeek.previous.startDate} 至 {shown.comparisonPeriods.weekOverWeek.previous.endDate}。</span>
           <span>趋势：按日展示最近 {shown.details.trend.periodLimit} 个有数据日；数据截止 {shown.dataCutoffDate ?? "暂无"}。</span></section>
       </>;
@@ -838,7 +838,7 @@ export default function SalesCategoryView({ identity, range, startDate, endDate,
   ];
   return withContent(<>
     <section className="category-kpi-grid">
-      <article><span>品类净销售额</span><strong>{formatCurrency(summary.netSalesCents)}</strong><small>销售额扣除退款，退款以负值参与</small></article>
+      <article><span>品类净销售额（含配件）</span><strong>{formatCurrency(summary.netSalesCents)}</strong><small>销售额扣除退款，退款以负值参与</small></article>
       <article><span>正向销量</span><strong>{formatCount(summary.positiveQuantity)}</strong><small>仅数量大于 0 的销售行</small></article>
       <article><span>退货量 / 退款</span><strong>{formatCount(summary.returnQuantity)} <em>件</em></strong><small>{formatCurrency(summary.refundAmountCents)}</small></article>
       {!costHidden && <article><span>品类毛利额</span><strong>{formatCurrency(summary.grossProfitCents ?? 0)}</strong><small>毛利率 {formatRate(summary.grossMarginRate ?? 0)}</small></article>}
@@ -905,6 +905,6 @@ export default function SalesCategoryView({ identity, range, startDate, endDate,
         <footer className="category-pagination"><span>第 {data.details.pagination.page} 页 · 每页 {data.details.pagination.pageSize} 条</span><div><button type="button" disabled={effectiveUrlState.page <= 1 || loading} onClick={() => updateUrlState({ page: Math.max(1, effectiveUrlState.page - 1) })}>上一页</button><button type="button" disabled={!data.details.pagination.truncated || loading} onClick={() => updateUrlState({ page: effectiveUrlState.page + 1 })}>下一页</button></div></footer>
       </section>
     </>}
-    <section className="category-source-note"><strong>数据来源与口径</strong><span>品类：ERP 商品主数据优先，销售明细品类兜底，以商品编码关联；未命中归“未分类”。</span><span>销售：吉客云销售单明细账，排除“刷刷仓”；净销量沿用销售总览口径，排除配件、赠品配件、补差价专用和销售行未分类，退货率 = 退款金额 / 正向销售额。</span><span>同比：{data.comparisonPeriods.yearAgo.startDate} 至 {data.comparisonPeriods.yearAgo.endDate}；环比上周：近 7 天 {data.comparisonPeriods.weekOverWeek.current.startDate} 至 {data.comparisonPeriods.weekOverWeek.current.endDate}，对比此前 7 天 {data.comparisonPeriods.weekOverWeek.previous.startDate} 至 {data.comparisonPeriods.weekOverWeek.previous.endDate}。</span><span>品类趋势：按当前{data.details.trend.granularity === "day" ? "日" : data.details.trend.granularity === "week" ? "周" : "月"}粒度展示最近 {data.details.trend.periodLimit} 个有数据周期；数据截止 {data.dataCutoffDate ?? "暂无"}。</span></section>
+    <section className="category-source-note"><strong>数据来源与口径</strong><span>品类：ERP 商品主数据优先，销售明细品类兜底，以商品编码关联；未命中归“未分类”。</span><span>销售：吉客云销售单明细账，排除“刷刷仓”；净销售额含配件；净销量与客单价沿用销售总览口径，排除配件、赠品配件、补差价专用和销售行未分类，退货率 = 退款金额 / 正向销售额。</span><span>同比：{data.comparisonPeriods.yearAgo.startDate} 至 {data.comparisonPeriods.yearAgo.endDate}；环比上周：近 7 天 {data.comparisonPeriods.weekOverWeek.current.startDate} 至 {data.comparisonPeriods.weekOverWeek.current.endDate}，对比此前 7 天 {data.comparisonPeriods.weekOverWeek.previous.startDate} 至 {data.comparisonPeriods.weekOverWeek.previous.endDate}。</span><span>品类趋势：按当前{data.details.trend.granularity === "day" ? "日" : data.details.trend.granularity === "week" ? "周" : "月"}粒度展示最近 {data.details.trend.periodLimit} 个有数据周期；数据截止 {data.dataCutoffDate ?? "暂无"}。</span></section>
   </>);
 }
