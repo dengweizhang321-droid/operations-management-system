@@ -13,7 +13,7 @@ export type ErpGoal = { id: string; basis: "erp_net_sales"; periodType: "year" |
 export type BiGoalProgress = { kind: "year" | "month"; period: string; basis: string; targetCents: number | null; actualCents: number | null; completion: number | null; targetStatus: string; actualCoverageComplete: boolean; startDate: string; endDate: string; pace: number; targetedShops: number; companyTarget: boolean; mom: number | null; yoy: number | null; progressChangePp: number | null; sourceTargetIds: string[] };
 export type BiSource = { source: string; status: "ready" | "unavailable"; revision: string | null; reasonCode?: string; data: Record<string, unknown> | null };
 export type BiOperations = { asOfDate: string; mine: boolean; uniqueAttentionCount: number; invalidDueDateCount: number; groups: Array<{ key: string; label: string; kind: "plan" | "launch"; bucket: string; total: number; truncated: boolean; items: Array<{ id: string; title: string; owner: string; dueDate: string | null; lastProgressAt: string }> }> };
-export type BiInventory = { hasInventory: boolean; snapshotDate: string | null; stale: boolean; metrics: Record<string, number | boolean | null>; riskValueCents: number; riskShareKnown: number | null; buckets: Array<{ label: string; knownStockValueCents: number; positions: number }>; guangdong: { watchCount: number; pendingCount: number; counts: Record<string, number>; total: number; truncated: boolean; items: Array<{ productCode: string; productName: string; availableQuantity: number | null; turnoverDays: number | null; leadDays: number | null; riskLabel: string; unseenArrivalPlainNote?: string | null }> } };
+export type BiInventory = { hasInventory: boolean; snapshotDate: string | null; stale: boolean; metrics: Record<string, number | boolean | null>; riskValueCents: number; riskShareKnown: number | null; buckets: Array<{ label: string; knownStockValueCents: number; positions: number }>; guangdong: { watchCount: number; pendingCount: number; counts: Record<string, number>; total: number; returned?: number; anomalyCount?: number; truncated: boolean; items: Array<{ productCode: string; productName: string; availableQuantity: number | null; turnoverDays: number | null; leadDays: number | null; risk?: string | null; riskLabel: string; unseenArrivalPlainNote?: string | null }> } };
 export type BiFlowMetric = { value: number | null; unit: string; status: string; reasonCode?: string | null };
 export type BiFlowComparison = { value: number | null; method: string; status: string; reasonCode?: string | null };
 export type BiFlow = { status: string; reasonCode?: string | null; summary: Record<string, BiFlowMetric>; comparisons?: Record<string, BiFlowComparison>; platforms: Array<{ platform: string; metrics: Record<string, BiFlowMetric>; comparisons: Record<string, unknown> }>; shops: Array<{ platform: string; shopName: string; metrics: Record<string, BiFlowMetric> }>; options: Array<{ platform: string; shopName: string }>; coverage?: Record<string, unknown> };
@@ -93,12 +93,30 @@ export function operationsData(source: BiSource): BiOperations | null {
   return data as unknown as BiOperations;
 }
 
+const GUANGDONG_RISK_CODES = new Set(["no_stock", "urgent", "warning", "unknown", "stale", "healthy"]);
+
 export function inventoryData(source: BiSource): BiInventory | null {
   if (source.status !== "ready" || !source.data) return null;
   const data = source.data, gd = record(data.guangdong);
   if (data.schemaVersion !== "inventory-bi-cockpit-v1" || typeof data.hasInventory !== "boolean") throw new Error("库存来源契约无效");
-  record(data.metrics); boundedArray(data.buckets, 6); boundedArray(gd.items, 20); record(gd.counts);
+  record(data.metrics); boundedArray(data.buckets, 6); const gdItems = boundedArray(gd.items, 500); record(gd.counts);
   for (const key of ["watchCount", "pendingCount", "total"]) number(gd[key], false, true);
+  if (typeof gd.truncated !== "boolean") throw new Error("广东仓截断标记无效");
+  if (gd.returned !== undefined) {
+    number(gd.returned, false, true);
+    if (Number(gd.returned) < 0 || Number(gd.returned) > 500) throw new Error("广东仓返回条数超出范围");
+  }
+  if (gd.anomalyCount !== undefined) {
+    number(gd.anomalyCount, false, true);
+    if (Number(gd.anomalyCount) < 0) throw new Error("广东仓异常条数无效");
+  }
+  for (const entry of gdItems) {
+    const row = record(entry);
+    if (typeof row.riskLabel !== "string") throw new Error("广东仓风险标签无效");
+    if (row.risk !== undefined && row.risk !== null && (typeof row.risk !== "string" || !GUANGDONG_RISK_CODES.has(row.risk))) {
+      throw new Error("广东仓风险枚举无效");
+    }
+  }
   return data as unknown as BiInventory;
 }
 

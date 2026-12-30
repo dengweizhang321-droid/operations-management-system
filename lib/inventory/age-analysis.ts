@@ -104,6 +104,7 @@ function hasAgeSales(totals: unknown) {
 
 function statusCopy(status: InventoryAgeStatus) {
   if (status === "no_stock") return { label: "无可用库存", recommendation: "无需纳入滞销清理，等待下一次库存快照确认。" };
+  if (status === "missing_age") return { label: "待补库龄", recommendation: "当前报表未提供库龄，暂不参与库龄预警。" };
   if (status === "stagnant") return { label: "滞销清理", recommendation: "停止补货，优先评估促销、渠道调拨或清退。" };
   if (status === "slow") return { label: "低动销", recommendation: "控制补货，结合价格和渠道方案提升动销。" };
   if (status === "aged") return { label: "高库龄", recommendation: "库龄超过 90 天，建议核查动销并制定处理计划。" };
@@ -140,8 +141,8 @@ function filterClause(options: InventoryAgeAnalysisOptions) {
     clauses.push("category IN (SELECT value FROM json_each(?))");
     values.push(JSON.stringify(categories));
   }
-  const statuses = uniqueStrings(options.statuses, 5)
-    .filter((value) => ["healthy", "aged", "slow", "stagnant", "no_stock"].includes(value));
+  const statuses = uniqueStrings(options.statuses, 6)
+    .filter((value) => ["healthy", "missing_age", "aged", "slow", "stagnant", "no_stock"].includes(value));
   if (statuses.length > 0) {
     clauses.push("status IN (SELECT value FROM json_each(?))");
     values.push(JSON.stringify(statuses));
@@ -164,7 +165,7 @@ function ageCte(sourceSql: string) {
   return `WITH base AS (${sourceSql}), classified AS (
     SELECT *, CASE
       WHEN available_quantity <= 0 THEN 'no_stock'
-      WHEN inventory_age_days IS NULL THEN 'healthy'
+      WHEN inventory_age_days IS NULL THEN 'missing_age'
       WHEN sales_30d_quantity IS NOT NULL AND inventory_age_days >= 90 AND sales_30d_quantity <= 0 THEN 'stagnant'
       WHEN sales_30d_quantity IS NOT NULL AND inventory_age_days >= 60 AND sales_30d_quantity <= 3 THEN 'slow'
       WHEN inventory_age_days >= 90 THEN 'aged'
@@ -247,14 +248,12 @@ function mapItem(row: AgeRow): InventoryAgeItem {
     stockValueCents: row.stock_value_cents === null ? null : Number(row.stock_value_cents),
     inventoryAgeDays,
     ageBucketKey: ageBucket?.key ?? null,
-    ageBucketLabel: ageBucket?.label ?? "库龄未识别",
+    ageBucketLabel: ageBucket?.label ?? "未提供库龄",
     sales7dQuantity: row.sales_7d_quantity === null ? null : Number(row.sales_7d_quantity),
     sales30dQuantity,
     status: classified.status,
     statusLabel: copy.label,
-    recommendation: inventoryAgeDays === null && classified.status === "healthy"
-      ? "当前报表未提供库龄，暂不参与库龄预警。"
-      : copy.recommendation,
+    recommendation: copy.recommendation,
   };
 }
 
@@ -273,7 +272,7 @@ export async function getInventoryAgeAnalysis(db: InventoryDatabase, options: In
       coverage: { unagedStockCount: 0, unagedQuantity: 0 },
       distribution: [] as Array<{ key: string; label: string; count: number; valueCents: number }>,
       fineDistribution: [] as Array<{ key: string; label: string; count: number; quantity: number; valueCents: number; quantityShare: number; valueShare: number }>,
-      filters: { warehouses: [], brands: [], categories: [], statuses: ["healthy", "aged", "slow", "stagnant", "no_stock"], ageBuckets: inventoryAgeBuckets.map(({ key, label }) => ({ value: key, label })) },
+      filters: { warehouses: [], brands: [], categories: [], statuses: ["healthy", "missing_age", "aged", "slow", "stagnant", "no_stock"], ageBuckets: inventoryAgeBuckets.map(({ key, label }) => ({ value: key, label })) },
       pagination: { page: pagination.page, pageSize: pagination.pageSize, limit: pagination.pageSize, total: 0, returned: 0, totalPages: 0, truncated: false },
       items: [] as InventoryAgeItem[],
     };
@@ -339,7 +338,7 @@ export async function getInventoryAgeAnalysis(db: InventoryDatabase, options: In
     db.prepare(`${cte}, filtered AS (SELECT * FROM classified ${filter.sql})
       SELECT *,${metricsSelectSql(true)}
       FROM filtered
-      ORDER BY CASE status WHEN 'stagnant' THEN 0 WHEN 'slow' THEN 1 WHEN 'aged' THEN 2 WHEN 'healthy' THEN 3 ELSE 4 END,
+      ORDER BY CASE status WHEN 'stagnant' THEN 0 WHEN 'slow' THEN 1 WHEN 'aged' THEN 2 WHEN 'missing_age' THEN 3 WHEN 'healthy' THEN 4 ELSE 5 END,
         inventory_age_days DESC, stock_value_cents DESC, product_code ASC, warehouse ASC
       LIMIT ? OFFSET ?`).bind(...sourceValues, ...filter.values, pagination.pageSize, pagination.offset).all<AgePageRow>(),
     db.prepare(`${cte}, warehouse_options AS (
@@ -419,7 +418,7 @@ export async function getInventoryAgeAnalysis(db: InventoryDatabase, options: In
       warehouses: facetsResult.results.filter((row) => row.kind === "warehouse").map((row) => row.value),
       brands: facetsResult.results.filter((row) => row.kind === "brand").map((row) => row.value),
       categories: facetsResult.results.filter((row) => row.kind === "category").map((row) => row.value),
-      statuses: ["healthy", "aged", "slow", "stagnant", "no_stock"],
+      statuses: ["healthy", "missing_age", "aged", "slow", "stagnant", "no_stock"],
       ageBuckets: inventoryAgeBuckets.map(({ key, label }) => ({ value: key, label })),
     },
     pagination: { page: pagination.page, pageSize: pagination.pageSize, limit: pagination.pageSize, total, returned: pageResult.results.length, totalPages: total === 0 ? 0 : Math.ceil(total / pagination.pageSize), truncated: pagination.offset + pageResult.results.length < total },

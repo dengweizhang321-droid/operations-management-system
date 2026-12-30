@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { decodeBiCockpit, flowData } from "../lib/bi/cockpit-contract";
+import { decodeBiCockpit, flowData, inventoryData } from "../lib/bi/cockpit-contract";
 import { requestDjangoBiCockpit } from "../lib/django/bi-service";
 import { createDjangoFinanceService, FINANCE_ERP_TARGETS_PATH } from "../lib/django/finance-service";
 import { registerHooks } from "node:module";
@@ -26,6 +26,41 @@ test("cockpit contract preserves nulls and rejects invalid calendar and margin",
 test("unavailable flow values never become false zero", () => {
   assert.throws(() => flowData({ source: "flow", status: "ready", revision: "1:aaaa", data: { schemaVersion: "netshop-bi-flow-v1", status: "ready", summary: { payment: { value: 0, status: "unavailable", unit: "CNY_CENT" } }, platforms: [], shops: [], options: [] } }), /不可用/);
 });
+test("inventoryData accepts up to 500 guangdong abnormal rows and fails closed on malformed fields", () => {
+  const makeItems = (count: number, risk: string | null | "omit" = "no_stock") => Array.from({ length: count }, (_, idx) => ({
+    productCode: `GD-${idx + 1}`, productName: `货品${idx + 1}`, availableQuantity: 0, turnoverDays: null, leadDays: 10,
+    ...(risk !== "omit" ? { risk } : {}), riskLabel: "无库存",
+  }));
+  const makeSource = (gdOverrides: Record<string, unknown>, count = 2) => ({
+    source: "inventory",
+    status: "ready" as const,
+    revision: "1:aaaa",
+    data: {
+      schemaVersion: "inventory-bi-cockpit-v1",
+      hasInventory: true,
+      snapshotDate: "2026-09-10",
+      stale: false,
+      metrics: {},
+      riskValueCents: 0,
+      riskShareKnown: 0,
+      buckets: [],
+      guangdong: { watchCount: count, pendingCount: 0, counts: { no_stock: count }, total: count, returned: count, anomalyCount: count, truncated: false, items: makeItems(count), ...gdOverrides },
+    },
+  });
+  assert.equal(inventoryData(makeSource({}, 30))?.guangdong.items.length, 30);
+  assert.equal(inventoryData(makeSource({}, 500))?.guangdong.items.length, 500);
+  assert.equal(inventoryData(makeSource({ items: makeItems(1, null) }, 1))?.guangdong.items[0]?.risk, null);
+  assert.equal(inventoryData(makeSource({ items: makeItems(1, "omit") }, 1))?.guangdong.items[0]?.risk, undefined);
+  assert.throws(() => inventoryData(makeSource({}, 501)), /成员范围/);
+  assert.throws(() => inventoryData(makeSource({ truncated: "false" })), /截断标记/);
+  assert.throws(() => inventoryData(makeSource({ returned: -1 })), /返回条数/);
+  assert.throws(() => inventoryData(makeSource({ returned: 501 })), /返回条数/);
+  assert.throws(() => inventoryData(makeSource({ returned: 1.5 })), /数字/);
+  assert.throws(() => inventoryData(makeSource({ anomalyCount: -1 })), /异常条数/);
+  assert.throws(() => inventoryData(makeSource({ items: [null] })), /结构无效/);
+  assert.throws(() => inventoryData(makeSource({ items: [{ productCode: "GD-1", risk: "no_stock" }] })), /风险标签/);
+  assert.throws(() => inventoryData(makeSource({ items: makeItems(1, "invalid_risk") }, 1)), /风险枚举/);
+});
 test("dedicated cockpit signer validates its distinct revision and path", async () => {
   const result = await requestDjangoBiCockpit(principal, "range=month", { config, fetchImpl: async (input, init) => { const request = new Request(input, init); assert.equal(new URL(request.url).pathname, "/api/bi/cockpit"); assert.ok(request.headers.get("x-teruisi-signature")); return Response.json({ contractVersion: "bi-cockpit-v1", projection: "cockpit", revision }, { headers: { "x-bi-data-revision": revision } }); } });
   assert.equal(result.revision, revision);
@@ -42,4 +77,7 @@ test("BI summary is shared across providers, scoped principals cannot see it", (
   const scoped = { ...principal, scope: { platforms: ["京东"], warehouses: [], channels: [] } };
   assert.ok(!getOpenAiTools(scoped, "ai_chat", aiToolRegistry).some(row => row.function.name === entry.name));
   assert.throws(() => validateToolArguments({ range: "month", sql: "SELECT *" }, entry.inputSchema));
+  const invPage = aiToolRegistry.find(row => row.name === "get_inventory_page_data"); assert.ok(invPage);
+  validateToolArguments({ view: "age", statuses: ["healthy", "missing_age", "aged", "slow", "stagnant", "no_stock"] }, invPage.inputSchema);
+  assert.throws(() => validateToolArguments({ view: "age", statuses: ["unknown_status"] }, invPage.inputSchema));
 });

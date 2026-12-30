@@ -312,6 +312,28 @@ test("inventory age and inbound adapters validate filters, bound rows, and fail 
   assert.equal(age.filterOptions.brands.length, 50);
   assert.equal(age.filterOptions.categories.length, 50);
 
+  let missingAgeInput: unknown;
+  const allStatuses = ["healthy", "missing_age", "aged", "slow", "stagnant", "no_stock"] as const;
+  const missingAge = await getInventoryAgePageData({
+    statuses: ["missing_age"],
+    limit: 2,
+  }, { principal: unrestrictedAnalyst }, {
+    readInventoryAge: async (input) => {
+      missingAgeInput = input;
+      return {
+        hasInventory: true,
+        metrics: { skuWarehouseCount: 1, cleanupCount: 0 },
+        coverage: { unagedStockCount: 1, unagedQuantity: 10 },
+        filters: { warehouses: [], brands: [], categories: [], statuses: [...allStatuses] },
+        pagination: { page: 1, pageSize: 2, total: 1, returned: 1, truncated: false },
+        items: [{ productCode: "SKU-UNAGED", status: "missing_age", statusLabel: "待补库龄", recommendation: "当前报表未提供库龄，暂不参与库龄预警。" }],
+      };
+    },
+  });
+  assert.deepEqual((missingAgeInput as { statuses: string[] }).statuses, ["missing_age"]);
+  assert.deepEqual(missingAge.filterOptions.statuses, [...allStatuses]);
+  assert.equal(missingAge.items[0]?.status, "missing_age");
+
   let inboundInput: unknown;
   const inbound = await getInventoryInboundPageData({ suppliers: ["供应商A"], limit: 1 }, { principal: unrestrictedAnalyst }, {
     readInventoryInbound: async (input) => {

@@ -34,7 +34,7 @@ export type InventorySharedFilterOptions = {
 
 const inventoryWarehouseTypes = ["owned", "jd_rdc", "other"] as const;
 const inventoryHealthStatuses = ["no_stock", "urgent", "warning", "stale", "slow", "healthy"] as const;
-const inventoryAgeStatuses = ["healthy", "aged", "slow", "stagnant", "no_stock"] as const;
+const inventoryAgeStatuses = ["healthy", "missing_age", "aged", "slow", "stagnant", "no_stock"] as const;
 const inventoryPlanStatuses = ["draft", "confirmed", "completed", "cancelled", "overdue"] as const;
 const defaultAgeBucketOptions = [
   { value: "0-7", label: "0–7 天" },
@@ -72,6 +72,7 @@ const healthStatusOptions: SearchableSelectOption[] = [
 ];
 const ageStatusOptions: SearchableSelectOption[] = [
   { value: "healthy", label: "库龄健康" },
+  { value: "missing_age", label: "待补库龄" },
   { value: "aged", label: "高库龄" },
   { value: "slow", label: "低动销" },
   { value: "stagnant", label: "滞销清理" },

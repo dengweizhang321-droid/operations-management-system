@@ -32,7 +32,7 @@ export async function GET(request: Request) {
     normalizeInventorySelections(params.getAll("brand"), { maximum: 20, label: "品牌" });
     normalizeInventorySelections(params.getAll("category"), { maximum: 20, label: "品类" });
     normalizeInventorySelections(params.getAll("status"), {
-      maximum: 5, allowed: ["healthy", "aged", "slow", "stagnant", "no_stock"], label: "库龄状态",
+      maximum: 6, allowed: ["healthy", "missing_age", "aged", "slow", "stagnant", "no_stock"], label: "库龄状态",
     });
     normalizeInventorySelections(params.getAll("ageBucket"), {
       maximum: inventoryAgeBuckets.length,

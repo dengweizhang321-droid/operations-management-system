@@ -85,10 +85,18 @@ test("inventory pagination and partial cost coverage remain honest", () => {
     completeStockValueCents: null,
     unitCostCents: 1_000,
   });
+  assert.deepEqual(
+    normalizeInventorySelections(["healthy", "missing_age", "aged", "slow", "stagnant", "no_stock"], {
+      maximum: 6,
+      allowed: ["healthy", "missing_age", "aged", "slow", "stagnant", "no_stock"],
+      label: "库龄状态",
+    }),
+    ["healthy", "missing_age", "aged", "slow", "stagnant", "no_stock"],
+  );
   assert.throws(
     () => normalizeInventorySelections(["healthy", "unknown"], {
-      maximum: 5,
-      allowed: ["healthy", "aged", "slow", "stagnant", "no_stock"],
+      maximum: 6,
+      allowed: ["healthy", "missing_age", "aged", "slow", "stagnant", "no_stock"],
       label: "库龄状态",
     }),
     /允许清单/,
@@ -114,7 +122,7 @@ test("inventory pagination and partial cost coverage remain honest", () => {
   });
 });
 
-test("missing row-level age sales never becomes zero sales", () => {
+test("missing row-level age sales never becomes zero sales and missing age is separated from healthy", () => {
   assert.equal(classifyInventoryAge({
     availableQuantity: 10,
     inventoryAgeDays: 120,
@@ -125,6 +133,25 @@ test("missing row-level age sales never becomes zero sales", () => {
     inventoryAgeDays: 120,
     sales30dQuantity: 0,
   }).status, "stagnant");
+  assert.deepEqual(classifyInventoryAge({
+    availableQuantity: 10,
+    inventoryAgeDays: null,
+    sales30dQuantity: null,
+  }), {
+    status: "missing_age",
+    label: "待补库龄",
+    recommendation: "当前报表未提供库龄，暂不参与库龄预警。",
+  });
+  assert.equal(classifyInventoryAge({
+    availableQuantity: 0,
+    inventoryAgeDays: null,
+    sales30dQuantity: null,
+  }).status, "no_stock");
+});
+
+test("age-analysis route allows missing_age and up to 6 statuses", async () => {
+  const route = await source("../app/api/inventory/age-analysis/route.ts");
+  assert.match(route, /maximum:\s*6,\s*allowed:\s*\["healthy",\s*"missing_age",\s*"aged",\s*"slow",\s*"stagnant",\s*"no_stock"\]/);
 });
 
 test("product and inventory APIs expose real page contracts", async () => {

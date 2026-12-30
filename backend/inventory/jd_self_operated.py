@@ -13,7 +13,9 @@ import re
 import uuid
 
 from django.db import transaction
-from django.db.models import Max
+from django.db.models import BigIntegerField, Count, Max, Sum, Value
+from django.db.models.fields.json import KT
+from django.db.models.functions import Cast, NullIf
 from django.utils import timezone
 
 from . import jd_logistics as base
@@ -1343,37 +1345,81 @@ def monitor(filters):
     }
 
 
+def _json_int(field):
+    # SQLite JSON1 的 KT 对 JSON null 返回字符串 'null'，PostgreSQL JSONB 返回 SQL NULL；
+    # 双层 NullIf 统一把空串与字符串 'null' 转为 SQL NULL，保证两端 Cast/Count/Sum 语义一致。
+    return Cast(
+        NullIf(NullIf(KT(f"data__{field}"), Value("")), Value("null")),
+        output_field=BigIntegerField(),
+    )
+
+
 def trend(filters):
     """近30个数据日的库存与日出库；缺少导入的日期不补值。"""
     _departments, department = _selected_department(filters)
     if department is None:
-        return {"contractVersion": CONTRACT_VERSION, "goodsCode": "", "points": []}
+        return {"contractVersion": CONTRACT_VERSION, "goodsCode": "", "points": [], "truncated": False}
     batches = JdLogisticsBatch.objects.filter(department=department, source_kind=KIND, status="imported")
     latest = batches.aggregate(day=Max("range_start"))["day"]
     if latest is None:
-        return {"contractVersion": CONTRACT_VERSION, "goodsCode": "", "points": []}
+        return {"contractVersion": CONTRACT_VERSION, "goodsCode": "", "points": [], "truncated": False}
     start = latest - timedelta(days=TREND_DAYS - 1)
     keys = ("availableQuantity", "outbound1dQuantity")
     goods = filters.get("goodsCode") or ""
     scoped = {key: filters[key] for key in ("shopName", "networkType") if filters.get(key)}
     days = {}
     if goods or scoped or filters.get("warehouseName"):
-        facts = JdLogisticsFact.objects.filter(department=department, source_kind=KIND, business_date__gte=start)
+        latest_batch_by_day = dict(
+            batches.filter(range_start__gte=start, range_start__lte=latest)
+            .order_by("scope_revision", "id")
+            .values_list("range_start", "id")
+        )
+        facts = JdLogisticsFact.objects.filter(
+            department=department,
+            source_kind=KIND,
+            business_date__gte=start,
+            business_date__lte=latest,
+            batch_id__in=list(latest_batch_by_day.values()),
+        )
         if goods:
             facts = facts.filter(goods_code=goods)
         if filters.get("warehouseName"):
             facts = facts.filter(warehouse_key="name:" + filters["warehouseName"])
-        members = defaultdict(list)
-        for day, data in facts.values_list("business_date", "data")[:MAX_ROWS * 5]:
-            if all(data[key] == value for key, value in scoped.items()):
-                members[day].append(data)
-        for day, rows in members.items():
-            days[day] = {key: sum(known) if (known := [row[key] for row in rows if row[key] is not None]) else None for key in keys}
+        if filters.get("shopName"):
+            facts = facts.filter(data__shopName=filters["shopName"])
+        if filters.get("networkType"):
+            facts = facts.filter(data__networkType=filters["networkType"])
+        avail_expr = _json_int("availableQuantity")
+        out_expr = _json_int("outbound1dQuantity")
+        aggregated = (
+            facts.values("business_date")
+            .annotate(
+                avail_sum=Sum(avail_expr),
+                avail_cnt=Count(avail_expr),
+                out_sum=Sum(out_expr),
+                out_cnt=Count(out_expr),
+            )
+            .order_by("business_date")
+        )
+        for row in aggregated:
+            days[row["business_date"]] = {
+                "availableQuantity": int(row["avail_sum"] or 0) if row["avail_cnt"] else None,
+                "outbound1dQuantity": int(row["out_sum"] or 0) if row["out_cnt"] else None,
+            }
     else:
         # 同日多次导入时后写入的有效批次覆盖前一批。
-        for day, evidence in batches.filter(range_start__gte=start).order_by("scope_revision").values_list("range_start", "identity_evidence"):
+        for day, evidence in (
+            batches.filter(range_start__gte=start, range_start__lte=latest)
+            .order_by("scope_revision", "id")
+            .values_list("range_start", "identity_evidence")
+        ):
             days[day] = {key: evidence["totals"].get(key) for key in keys}
-    return {"contractVersion": CONTRACT_VERSION, "goodsCode": goods, "points": [{"date": day.isoformat(), **days[day]} for day in sorted(days)]}
+    return {
+        "contractVersion": CONTRACT_VERSION,
+        "goodsCode": goods,
+        "points": [{"date": day.isoformat(), **days[day]} for day in sorted(days)],
+        "truncated": False,
+    }
 
 
 def batches(filters):

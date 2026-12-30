@@ -47,7 +47,7 @@ export type JdSelfOperatedMonitor = {
   options: { shops: string[]; warehouses: string[]; categories: string[]; networkTypes: string[] }; healthCounts: Record<JdInventoryHealthFilter, number>;
   totals: JdSelfOperatedSummary; productCount: number; warehouseCount: number; networks: JdSelfOperatedNetwork[]; items: JdSelfOperatedItem[]; total: number; page: number; pageSize: number; notes: string[];
 };
-export type JdSelfOperatedTrend = { goodsCode: string; points: Array<{ date: string; availableQuantity: number | null; outbound1dQuantity: number | null }> };
+export type JdSelfOperatedTrend = { goodsCode: string; points: Array<{ date: string; availableQuantity: number | null; outbound1dQuantity: number | null }>; truncated?: boolean };
 
 export type JdSelfOperatedPurchaseLine = {
   poId: string;

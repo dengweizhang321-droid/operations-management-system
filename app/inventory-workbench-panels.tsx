@@ -26,6 +26,9 @@ export function getInventoryCleanupStrategy(status: InventoryAgeStatus) {
   if (status === "aged") {
     return { label: "调拨 / 人工复核", note: "高库龄但仍有动销，优先核对区域需求、残值和售后风险。" };
   }
+  if (status === "missing_age") {
+    return { label: "待补库龄资料", note: "待补充库龄资料，暂不纳入滞销清理。" };
+  }
   if (status === "no_stock") {
     return { label: "等待快照确认", note: "当前没有可用库存，不进入清理执行。" };
   }

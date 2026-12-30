@@ -81,7 +81,7 @@ export function calculateInventoryCostValuation(input: {
   return { coveredQuantity, coverageRate, knownStockValueCents, completeStockValueCents, unitCostCents };
 }
 
-export type InventoryAgeStatus = "healthy" | "aged" | "slow" | "stagnant" | "no_stock";
+export type InventoryAgeStatus = "healthy" | "missing_age" | "aged" | "slow" | "stagnant" | "no_stock";
 
 export const inventoryAgeBuckets = [
   { key: "0-7", label: "0–7 天", minDays: 0, maxDays: 7 },
@@ -107,7 +107,7 @@ export function classifyInventoryAge(input: {
     return { status: "no_stock" as const, label: "无可用库存", recommendation: "无需纳入滞销清理，等待下一次库存快照确认。" };
   }
   if (input.inventoryAgeDays === null) {
-    return { status: "healthy" as const, label: "待补库龄", recommendation: "当前报表未提供库龄，暂不参与库龄预警。" };
+    return { status: "missing_age" as const, label: "待补库龄", recommendation: "当前报表未提供库龄，暂不参与库龄预警。" };
   }
   if (input.sales30dQuantity !== null && input.inventoryAgeDays >= 90 && input.sales30dQuantity <= 0) {
     return { status: "stagnant" as const, label: "滞销清理", recommendation: "停止补货，优先评估促销、渠道调拨或清退。" };

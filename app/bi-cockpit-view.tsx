@@ -154,8 +154,10 @@ const GD_RISK_FILTER_OPTIONS = [
   ["stale", "低周转"],
 ] as const;
 
-function matchesGdFilter(riskLabel: string, filterKey: string): boolean {
+function matchesGdFilter(row: { risk?: string | null; riskLabel: string }, filterKey: string): boolean {
   if (filterKey === "all") return true;
+  if (row.risk) return row.risk === filterKey;
+  const riskLabel = row.riskLabel;
   if (filterKey === "no_stock") return riskLabel.includes("无库存") || riskLabel.includes("断货");
   if (filterKey === "urgent") return riskLabel.includes("紧急");
   if (filterKey === "warning") return riskLabel.includes("预警");
@@ -436,6 +438,7 @@ export default function BiCockpitView({ range, customStartDate, customEndDate, c
       }))
     : [];
 
+  const gdReturned = inventory ? (inventory.guangdong.returned ?? inventory.guangdong.items.length) : 0;
   const gdAnomalyTotal = inventory
     ? (inventory.guangdong.counts.no_stock ?? 0)
       + (inventory.guangdong.counts.urgent ?? 0)
@@ -444,7 +447,7 @@ export default function BiCockpitView({ range, customStartDate, customEndDate, c
       + (inventory.guangdong.counts.stale ?? 0)
     : 0;
   const visibleGdItems = inventory
-    ? inventory.guangdong.items.filter((row) => matchesGdFilter(row.riskLabel, gdFilter))
+    ? inventory.guangdong.items.filter((row) => matchesGdFilter(row, gdFilter))
     : [];
   const activeGdFilterLabel = GD_RISK_FILTER_OPTIONS.find(([key]) => key === gdFilter)?.[1] ?? "全部异常";
   const activeGdFilterTotal = inventory
@@ -655,7 +658,7 @@ export default function BiCockpitView({ range, customStartDate, customEndDate, c
                         <td>{count(row.availableQuantity)}</td>
                         <td>{row.turnoverDays === null ? "—" : row.turnoverDays.toFixed(1)} / {count(row.leadDays)}</td>
                         <td>
-                          <span className={`ar-badge ${row.riskLabel.includes("无库存") || row.riskLabel.includes("断货") || row.riskLabel.includes("紧急") ? "ar-badge-danger" : row.riskLabel.includes("预警") ? "ar-badge-warn" : "ar-badge-purple"}`}>
+                          <span className={`ar-badge ${row.risk === "no_stock" || row.risk === "urgent" || (!row.risk && (row.riskLabel.includes("无库存") || row.riskLabel.includes("断货") || row.riskLabel.includes("紧急"))) ? "ar-badge-danger" : row.risk === "warning" || (!row.risk && row.riskLabel.includes("预警")) ? "ar-badge-warn" : "ar-badge-purple"}`}>
                             {row.riskLabel}
                           </span>
                         </td>
@@ -667,10 +670,10 @@ export default function BiCockpitView({ range, customStartDate, customEndDate, c
               {inventory.guangdong.watchCount === 0 ? (
                 <Missing text="尚未配置广东仓监控货品" />
               ) : visibleGdItems.length === 0 ? (
-                <Missing text={inventory.guangdong.truncated && activeGdFilterTotal > 0 ? `风险优先前 20 项中暂无「${activeGdFilterLabel}」（全库共 ${count(activeGdFilterTotal)} 项），请进入广东仓监控查看完整列表` : `当前暂无「${activeGdFilterLabel}」货品`} />
+                <Missing text={inventory.guangdong.truncated && activeGdFilterTotal > 0 ? `风险优先前 ${count(gdReturned)} 项中暂无「${activeGdFilterLabel}」（全库共 ${count(activeGdFilterTotal)} 项），请进入广东仓监控查看完整列表` : `当前暂无「${activeGdFilterLabel}」货品`} />
               ) : null}
               <small className={styles.muted}>
-                异常 {count(gdAnomalyTotal)} 项 / 监控 {inventory.guangdong.watchCount} 项 · 参数待核对 {inventory.guangdong.pendingCount} 项{inventory.guangdong.truncated ? "；下表仅展示风险优先前 20 项" : ""}
+                异常 {count(gdAnomalyTotal)} 项 / 监控 {inventory.guangdong.watchCount} 项 · 参数待核对 {inventory.guangdong.pendingCount} 项{inventory.guangdong.truncated ? `；下表仅展示风险优先前 ${count(gdReturned)} 项` : ""}{gdFilter !== "all" && visibleGdItems.length > 0 && visibleGdItems.length < activeGdFilterTotal ? ` · 当前「${activeGdFilterLabel}」展示 ${count(visibleGdItems.length)} / ${count(activeGdFilterTotal)} 项` : ""}
               </small>
             </>
           )}

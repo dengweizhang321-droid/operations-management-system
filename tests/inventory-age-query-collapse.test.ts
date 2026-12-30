@@ -220,3 +220,41 @@ test("库龄空结果与越界页仅触发一次有界指标回退并保持原�
   assert.equal(ageCteQueries(overflowSql).filter((sql) => sql.includes("COUNT(*) AS total")).length, 1);
   sqlite.close();
 });
+
+test("待补库龄独立归类为 missing_age，按 healthy 筛选不混入缺库龄行", async () => {
+  const sqlite = createFixture();
+  const full = await getInventoryAgeAnalysis(sqliteAdapter(sqlite, []) as never, { page: 1, pageSize: 20 });
+  assert.deepEqual(full.filters.statuses, ["healthy", "missing_age", "aged", "slow", "stagnant", "no_stock"]);
+  assert.deepEqual(
+    full.items.map((item) => [item.productCode, item.status, item.statusLabel]),
+    [
+      ["C1", "stagnant", "滞销清理"],
+      ["B1", "slow", "低动销"],
+      ["D1", "aged", "高库龄"],
+      ["F1", "missing_age", "待补库龄"],
+      ["A1", "healthy", "库龄健康"],
+      ["E1", "no_stock", "无可用库存"],
+    ],
+  );
+
+  const onlyHealthy = await getInventoryAgeAnalysis(sqliteAdapter(sqlite, []) as never, {
+    statuses: ["healthy"],
+    page: 1,
+    pageSize: 20,
+  });
+  assert.deepEqual(onlyHealthy.items.map((item) => item.productCode), ["A1"]);
+  assert.equal(onlyHealthy.coverage.unagedStockCount, 0);
+
+  const onlyMissing = await getInventoryAgeAnalysis(sqliteAdapter(sqlite, []) as never, {
+    statuses: ["missing_age"],
+    page: 1,
+    pageSize: 20,
+  });
+  assert.deepEqual(onlyMissing.items.map((item) => [item.productCode, item.status, item.statusLabel, item.ageBucketLabel]), [
+    ["F1", "missing_age", "待补库龄", "未提供库龄"],
+  ]);
+  assert.equal(onlyMissing.metrics.cleanupCount, 0);
+  assert.equal(onlyMissing.coverage.unagedStockCount, 1);
+  assert.equal(onlyMissing.coverage.unagedQuantity, 4);
+  sqlite.close();
+});

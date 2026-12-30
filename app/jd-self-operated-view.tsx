@@ -67,14 +67,23 @@ function TrendPanel({ departmentId, goodsCode, shopName, networkType, warehouseN
   }, [departmentId, goodsCode, shopName, networkType, warehouseName, refresh]);
   if (error) return <p className="jd-selfop-note" role="alert">{error}</p>;
   if (!trend) return <p className="jd-selfop-note" role="status">正在读取趋势…</p>;
-  if (trend.points.length < 2) return <p className="jd-selfop-note">每天导入一次报表后形成趋势，目前有 {trend.points.length} 天数据。</p>;
+  const truncated = Boolean((trend as { truncated?: boolean } | null)?.truncated);
+  const truncatedNotice = truncated ? (
+    <div className="inventory-feedback inventory-feedback-warning" role="status">
+      <div>
+        <strong>趋势数据已截断</strong>
+        <p>数据量超过单次趋势汇总上限，当前仅展示部分完整日期，请缩小店铺或仓库筛选范围。</p>
+      </div>
+    </div>
+  ) : null;
+  if (trend.points.length < 2) return <>{truncatedNotice}<p className="jd-selfop-note">每天导入一次报表后形成趋势，目前有 {trend.points.length} 天数据。</p></>;
   const chart = (key: "outbound1dQuantity" | "availableQuantity", label: string) => {
     const known = trend.points.filter(point => point[key] != null), step = Math.max(1, Math.ceil(known.length / 8)), lastTick = Math.floor((known.length - 1) / step) * step;
     // 末日标签总会显示；与它相邻的刻度标签留空，避免重叠。
     const items = known.flatMap((point, index) => point[key] == null ? [] : [{ key: point.date, label: index === lastTick && index !== known.length - 1 ? "" : point.date.slice(5), value: point[key], tooltipTitle: point.date, tooltipValue: `${count(point[key])} 件` }]);
     return <figure><figcaption>{label}</figcaption>{items.length ? <AnimatedBarTrendChart items={items} ariaLabel={`${label}，${trend.points[0].date} 至 ${trend.points.at(-1)!.date}`} seriesLabel={label} height={compact ? 130 : 170} formatAxisValue={value => count(Math.round(value))} /> : <p className="jd-selfop-note">报表未提供该指标</p>}</figure>;
   };
-  return <div className="jd-selfop-trends">{chart("outbound1dQuantity", "每日出库（件）")}{chart("availableQuantity", "可用库存（件）")}</div>;
+  return <>{truncatedNotice}<div className="jd-selfop-trends">{chart("outbound1dQuantity", "每日出库（件）")}{chart("availableQuantity", "可用库存（件）")}</div></>;
 }
 
 /** 商品为行、仓为列，按仓网类型分表；合计行取完整筛选范围，不是当前页。 */

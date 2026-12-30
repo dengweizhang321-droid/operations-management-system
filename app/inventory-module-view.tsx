@@ -317,6 +317,7 @@ const inventoryStatusMeta: Record<InventoryHealthStatus, { label: string; tone: 
 
 const inventoryAgeStatusMeta: Record<InventoryAgeStatus, { label: string; tone: string }> = {
   healthy: { label: "库龄健康", tone: "success" },
+  missing_age: { label: "待补库龄", tone: "gray" },
   aged: { label: "高库龄", tone: "warning" },
   slow: { label: "低动销", tone: "purple" },
   stagnant: { label: "滞销清理", tone: "danger" },

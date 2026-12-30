@@ -1920,7 +1920,7 @@ export const aiToolRegistry = [
         warehouses: { type: "array", items: { type: "string", maxLength: 120 }, maxItems: 10 },
         brands: { type: "array", items: { type: "string", maxLength: 120 }, maxItems: 20 },
         categories: { type: "array", items: { type: "string", maxLength: 120 }, maxItems: 20 },
-        statuses: { type: "array", items: { type: "string", enum: ["healthy", "aged", "slow", "stagnant", "no_stock"] }, maxItems: 5 },
+        statuses: { type: "array", items: { type: "string", enum: ["healthy", "missing_age", "aged", "slow", "stagnant", "no_stock"] }, maxItems: 6 },
         ageBuckets: { type: "array", items: { type: "string", enum: ["0-7", "8-15", "16-30", "31-60", "61-90", "91-120", "121-150", "151-180", "181-360", "361+"] }, maxItems: 10 },
         suppliers: { type: "array", items: { type: "string", maxLength: 120 }, maxItems: 20 },
         departmentId: { type: "string", maxLength: 160 },

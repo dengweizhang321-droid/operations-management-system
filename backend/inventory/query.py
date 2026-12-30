@@ -36,7 +36,7 @@ LOW_EVIDENCE_MIN_DAYS = 7
 LOW_EVIDENCE_MAX_SALES = 3
 # 广东仓型号人工设为这些状态，表示不需要补货。
 MANUAL_STOP_RISKS = frozenset({"healthy", "stale", "unknown"})
-AGE_STATUSES = ("healthy", "aged", "slow", "stagnant", "no_stock")
+AGE_STATUSES = ("healthy", "missing_age", "aged", "slow", "stagnant", "no_stock")
 AGE_BUCKETS = (
     ("0-7", "0–7 天", 0, 7),
     ("8-15", "8–15 天", 8, 15),
@@ -1109,7 +1109,7 @@ def _age_classification(
     if available <= 0:
         return "no_stock", "无可用库存", "无需纳入滞销清理，等待下一次库存快照确认。"
     if age_days is None:
-        return "healthy", "待补库龄", "当前报表未提供库龄，暂不参与库龄预警。"
+        return "missing_age", "待补库龄", "当前报表未提供库龄，暂不参与库龄预警。"
     if sales_30d is not None and age_days >= 90 and sales_30d <= 0:
         return "stagnant", "滞销清理", "停止补货，优先评估促销、渠道调拨或清退。"
     if sales_30d is not None and age_days >= 60 and sales_30d <= 3:
@@ -1239,7 +1239,7 @@ def inventory_age_analysis(options: dict[str, object], principal: Principal | No
         filtered = [item for item in filtered if item["inventoryAgeDays"] is not None and int(item["inventoryAgeDays"]) >= 90 and int(item["availableQuantity"]) > 0]
     elif card_filter == "zero_sales":
         filtered = [item for item in filtered if item["sales30dQuantity"] is not None and int(item["sales30dQuantity"]) <= 0 and int(item["availableQuantity"]) > 0]
-    order = {"stagnant": 0, "slow": 1, "aged": 2, "healthy": 3, "no_stock": 4}
+    order = {"stagnant": 0, "slow": 1, "aged": 2, "missing_age": 3, "healthy": 4, "no_stock": 5}
     filtered.sort(
         key=lambda item: (
             order[str(item["status"])],

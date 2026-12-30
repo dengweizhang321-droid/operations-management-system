@@ -126,7 +126,7 @@ type InventoryAgeInput = {
   warehouses: string[];
   brands: string[];
   categories: string[];
-  statuses: Array<"healthy" | "aged" | "slow" | "stagnant" | "no_stock">;
+  statuses: Array<"healthy" | "missing_age" | "aged" | "slow" | "stagnant" | "no_stock">;
   ageBuckets: Array<
     | "0-7"
     | "8-15"
@@ -1114,7 +1114,7 @@ export async function getInventoryAgePageData(
     warehouses: stringList(input.warehouses, "warehouses", 10),
     brands: stringList(input.brands, "brands", 20),
     categories: stringList(input.categories, "categories", 20),
-    statuses: stringList(input.statuses, "statuses", 5, 20, ["healthy", "aged", "slow", "stagnant", "no_stock"]) as InventoryAgeInput["statuses"],
+    statuses: stringList(input.statuses, "statuses", 6, 20, ["healthy", "missing_age", "aged", "slow", "stagnant", "no_stock"]) as InventoryAgeInput["statuses"],
     ageBuckets: stringList(input.ageBuckets, "ageBuckets", 10, 20, ["0-7", "8-15", "16-30", "31-60", "61-90", "91-120", "121-150", "151-180", "181-360", "361+"]) as InventoryAgeInput["ageBuckets"],
   };
   const result = resultObject(await serviceSet(overrides).readInventoryAge(
@@ -1139,7 +1139,7 @@ export async function getInventoryAgePageData(
       warehouses: boundedStrings(filterOptions.warehouses, 50),
       brands: boundedStrings(filterOptions.brands, 50),
       categories: boundedStrings(filterOptions.categories, 50),
-      statuses: boundedStrings(filterOptions.statuses, 5),
+      statuses: boundedStrings(filterOptions.statuses, 6),
       ageBuckets: Array.isArray(filterOptions.ageBuckets)
         ? filterOptions.ageBuckets.slice(0, 10).map((item) => pickScalars(item, ["value", "label"]))
         : [],

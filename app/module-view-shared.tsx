@@ -190,7 +190,7 @@ export type ProductSummaryPageResponse = {
 };
 
 export type InventoryHealthStatus = "no_stock" | "urgent" | "warning" | "stale" | "slow" | "healthy";
-export type InventoryAgeStatus = "healthy" | "aged" | "slow" | "stagnant" | "no_stock";
+export type InventoryAgeStatus = "healthy" | "missing_age" | "aged" | "slow" | "stagnant" | "no_stock";
 
 export type UnseenArrivalNotice = {
   quantity: number;

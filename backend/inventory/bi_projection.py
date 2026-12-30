@@ -11,6 +11,16 @@ from .revisions import revision_value
 from .views import _principal, _json, _error
 from teruisi_backend.read_budget import bounded_read
 
+GD_ABNORMAL_LIMIT = 500
+GD_RISK_REASONS_MAX_ITEMS = 3
+GD_RISK_REASON_MAX_CHARS = 120
+
+
+def _bounded_risk_reasons(value):
+    if not isinstance(value, (list, tuple)):
+        return []
+    return [str(reason)[:GD_RISK_REASON_MAX_CHARS] for reason in value[:GD_RISK_REASONS_MAX_ITEMS]]
+
 
 def projection(principal):
     if principal.scope is not None:
@@ -51,9 +61,9 @@ def projection(principal):
         "riskValueCents": risk, "riskShareKnown": risk / known if known > 0 else None, "health": health,
         "samples": [{key: item[key] for key in ("productCode", "productName", "warehouse", "availableQuantity", "coverageDays", "knownStockValueCents", "status", "reason")} for item in samples],
         "guangdong": {"snapshotDate": gd_latest.snapshot_date.isoformat() if gd_latest else None, "watchCount": len(watched),
-            "counts": gd_counts, "pendingCount": pending, "returned": min(20, len(gd_abnormal)), "total": len(gd_all), "anomalyCount": len(gd_abnormal),
-            "truncated": len(gd_abnormal) > 20,
-            "items": [{key: row.get(key) for key in ("productCode", "productName", "availableQuantity", "turnoverDays", "leadDays", "bufferDays", "risk", "riskLabel", "riskReasons", "unseenArrivalPlainNote")} for row in gd_abnormal[:20]]},
+            "counts": gd_counts, "pendingCount": pending, "returned": min(GD_ABNORMAL_LIMIT, len(gd_abnormal)), "total": len(gd_all), "anomalyCount": len(gd_abnormal),
+            "truncated": len(gd_abnormal) > GD_ABNORMAL_LIMIT,
+            "items": [{**{key: row.get(key) for key in ("productCode", "productName", "availableQuantity", "turnoverDays", "leadDays", "bufferDays", "risk", "riskLabel", "unseenArrivalPlainNote")}, "riskReasons": _bounded_risk_reasons(row.get("riskReasons"))} for row in gd_abnormal[:GD_ABNORMAL_LIMIT]]},
         "limitations": ["公司库存采用最新快照及原30日正向出库窗口，不按店铺或销售选期分摊", "所有货值占比以已覆盖成本货值为基数，缺成本及缺销量分别披露", "覆盖天数不当财务周转率；广东仓风险复用生产周期、安全天数和原人工设置"]}
 
 
