@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import socket
 import tempfile
 import time
 from typing import Any, Callable, Iterable
@@ -1622,7 +1623,7 @@ def extract_safe_drive_archive_info(
     }
 
 
-def _open_loopback_request(req: urllib.request.Request, *, timeout: int = 45):
+def _open_loopback_request(req: urllib.request.Request, *, timeout: int = 65):
     urlopen_fn = urllib.request.urlopen
     if getattr(urlopen_fn, "__module__", "") != "urllib.request":
         return urlopen_fn(req, timeout=timeout)
@@ -1664,7 +1665,7 @@ def _upload_via_dws_bridge(
                 "X-Teruisi-Signature": sig,
             },
         )
-        with _open_loopback_request(req, timeout=45) as resp:
+        with _open_loopback_request(req, timeout=65) as resp:
             return json.loads(resp.read(8 * 1024 * 1024).decode("utf-8") or "{}")
 
     upload_payload: dict[str, object] = {
@@ -1676,6 +1677,13 @@ def _upload_via_dws_bridge(
     if folder_id:
         upload_payload["folderId"] = folder_id.strip()
         upload_payload["folder"] = folder_id.strip()
+
+    def _raise_bridge_timeout(exc: BaseException) -> None:
+        raise NetshopApiError(
+            "DWS 桥上传钉盘超时（结果未知，已停止自动回退重传以防重复归档）",
+            code="dws_bridge_timeout",
+            status=504,
+        ) from exc
 
     try:
         res = _post_bridge("/drive/upload", upload_payload)
@@ -1716,7 +1724,13 @@ def _upload_via_dws_bridge(
                     code="dws_bridge_error",
                     status=502 if err2.code >= 500 else 422,
                 ) from err2
-            except (OSError, urllib.error.URLError):
+            except (TimeoutError, socket.timeout) as err2:
+                _raise_bridge_timeout(err2)
+            except urllib.error.URLError as err2:
+                if isinstance(err2.reason, (TimeoutError, socket.timeout)):
+                    _raise_bridge_timeout(err2)
+                return None
+            except OSError:
                 return None
         detail = err.read(2048).decode("utf-8", errors="replace")[:300]
         raise NetshopApiError(
@@ -1724,7 +1738,14 @@ def _upload_via_dws_bridge(
             code="dws_bridge_error",
             status=502 if err.code >= 500 else 422,
         ) from err
-    except (OSError, urllib.error.URLError):
+    except (TimeoutError, socket.timeout) as err:
+        _raise_bridge_timeout(err)
+    except urllib.error.URLError as err:
+        if isinstance(err.reason, (TimeoutError, socket.timeout)):
+            _raise_bridge_timeout(err)
+        # Loopback bridge unreachable in local dev/CLI environment -> fallback to upload_file_to_drive
+        return None
+    except OSError:
         # Loopback bridge unreachable in local dev/CLI environment -> fallback to upload_file_to_drive
         return None
 

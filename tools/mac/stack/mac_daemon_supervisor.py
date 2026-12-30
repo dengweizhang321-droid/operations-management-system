@@ -263,7 +263,7 @@ def _probe_helper_health() -> bool:
         return False
 
 
-def _wait_helper_ready(timeout: float = 5.0) -> bool:
+def _wait_helper_ready(timeout: float = 20.0) -> bool:
     deadline = time.monotonic() + timeout
     while True:
         if is_port_listening(HELPER_PORT) and _probe_helper_health():
@@ -385,7 +385,7 @@ def ensure_autoimport_helper() -> bool:
                 timeout=30,
                 check=False,
             )
-            ok = res.returncode == 0 and _wait_helper_ready(timeout=5.0)
+            ok = res.returncode == 0 and _wait_helper_ready()
             if ok:
                 _helper_restart_window.record_success()
             else:
@@ -453,7 +453,7 @@ def ensure_autoimport_helper() -> bool:
             timeout=30,
             check=False,
         )
-        ok = start_res.returncode == 0 and _wait_helper_ready(timeout=5.0)
+        ok = start_res.returncode == 0 and _wait_helper_ready()
         if ok:
             _helper_health_failures = 0
             _helper_restart_window.record_success()

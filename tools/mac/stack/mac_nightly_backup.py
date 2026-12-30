@@ -918,9 +918,14 @@ def notify_dingtalk(text: str) -> dict:
             if page_index == 4:
                 raise RuntimeError("group_search_truncated")
             next_cursor = _dws_page_value(page_payload, "nextCursor")
-            if not isinstance(next_cursor, (str, int)) or str(next_cursor) == cursor:
+            if (
+                isinstance(next_cursor, bool)
+                or not isinstance(next_cursor, (str, int))
+                or not str(next_cursor).strip()
+                or str(next_cursor).strip() == cursor
+            ):
                 raise RuntimeError("group_cursor_invalid")
-            cursor = str(next_cursor)
+            cursor = str(next_cursor).strip()
         group_id = _exact_dws_identity(
             group_pages,
             expected_name=ALERT_GROUP_NAME,

@@ -610,7 +610,7 @@ def run_netshop_weekly_report(payload: dict[str, Any], principal) -> dict[str, A
         "/api/netshop/weekly-report/archive",
         body,
         principal,
-        timeout=90,
+        timeout=110,
         error_code="netshop_weekly_report_failed",
         service_label="网店写入服务",
     )
@@ -637,7 +637,7 @@ def poll_finance_drive(payload: dict[str, Any], principal) -> dict[str, Any]:
         "/api/finance/drive-ingest/poll",
         body,
         principal,
-        timeout=45,
+        timeout=90,
         error_code="finance_drive_poll_failed",
         service_label="财务写入服务",
     )

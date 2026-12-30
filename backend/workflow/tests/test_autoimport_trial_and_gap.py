@@ -2536,3 +2536,86 @@ class Stage2GapPaginationAndSplitRoleRetryTests(TestCase):
         ):
             with self.assertRaises(RuntimeError):
                 autoimport_daily_gap._get_workflow_paginated_items("/api/workflow/automation-runs", max_pages=2)
+
+
+class AutoimportLoopbackNoProxyTests(SimpleTestCase):
+    def test_loopback_requests_bypass_poisoned_http_proxy(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading
+
+        seen_paths: list[str] = []
+
+        class _Handler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                return
+
+            def _send_json(self, body: dict) -> None:
+                raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self):
+                seen_paths.append(f"GET {self.path}")
+                self._send_json({"ok": True, "items": [{"id": "run-1"}]})
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or "0")
+                _ = self.rfile.read(length)
+                seen_paths.append(f"POST {self.path}")
+                if self.path == "/api/ai/dataset-records":
+                    self._send_json({"rows": [{"id": "row-1"}], "hasMore": False})
+                else:
+                    self._send_json({"data": {"ok": True, "truncated": False}})
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        base = f"http://127.0.0.1:{port}"
+        try:
+            with patch.dict(
+                os.environ,
+                {
+                    "HTTP_PROXY": "http://127.0.0.1:1",
+                    "http_proxy": "http://127.0.0.1:1",
+                    "ALL_PROXY": "http://127.0.0.1:1",
+                    "TERUISI_DJANGO_INTERNAL_SECRET": TEST_SECRET,
+                    "TERUISI_DJANGO_WORKFLOW_READER_BASE_URL": base,
+                    "TERUISI_DJANGO_NETSHOP_READER_BASE_URL": base,
+                    "TERUISI_DJANGO_SALES_READER_BASE_URL": base,
+                },
+            ):
+                got = autoimport_daily_gap._get_reader_json("workflow", "/api/workflow/automation-runs", {"page": "1"})
+                rows = autoimport_daily_gap._query_dataset_records_all(
+                    "netshop",
+                    "rows_netshop_import_batches",
+                    columns=["id"],
+                )
+                ns = autoimport_daily_gap._post_netshop_consumer({"operation": "ping"})
+                sl = autoimport_daily_gap._post_sales_consumer({"operation": "ping"})
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
+        self.assertEqual(got["items"], [{"id": "run-1"}])
+        self.assertEqual(rows, [{"id": "row-1"}])
+        self.assertTrue(ns["ok"])
+        self.assertTrue(sl["ok"])
+        self.assertEqual(
+            seen_paths,
+            [
+                "GET /api/workflow/automation-runs?page=1",
+                "POST /api/ai/dataset-records",
+                "POST /api/netshop/consumers/query",
+                "POST /api/sales/consumers/query",
+            ],
+        )
+        self.assertFalse(hasattr(autoimport_daily_gap, "_is_split_workflow_role"))
+        self.assertEqual(
+            autoimport_daily_gap._owning_roles_for_domain("sales"),
+            {"development", "reader", "sales_writer"},
+        )

@@ -11,7 +11,7 @@
 - 复用仓库 tools/postgres-consistent-backup.py 的 collect_evidence（exported snapshot + pg_dump custom）；
   Mac 还原库不执行 no-new-keys 封闭 catalog 文本指纹比对（见 consistent_dump 说明）。
 - 每个恢复点只含 teruisi-sales.dump、backup-manifest.json、backup-manifest.json.sha256，先以 .incomplete 生成并复验后原子发布。
-- 正式恢复点根目录固定为 ~/运营管理系统业务数据，最多三份；state/protected.json 中的保护项占名额（最多两项）。
+- 正式恢复点根目录固定为 ~/运营管理系统业务数据，保护恢复点（最多两份）与日常未保护滚动恢复点（至少保留最新三份）分开计数。
   新份复验成功前不淘汰旧份；无效、未知或被篡改的目录不删除，只报告。
 - 不输出密码、连接串等敏感信息；结果为一个 JSON 回执。
 """

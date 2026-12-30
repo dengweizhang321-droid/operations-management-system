@@ -188,7 +188,7 @@ class DriveBridgeClient:
             params["query"] = query
         if cursor:
             params["cursor"] = cursor
-        res = self._post("/drive/list", params, timeout=25.0)
+        res = self._post("/drive/list", params, timeout=30.0)
         items = res.get("items")
         if isinstance(items, list):
             return [item for item in items if isinstance(item, dict)]
@@ -198,7 +198,7 @@ class DriveBridgeClient:
         res = self._post(
             "/drive/download",
             {"nodeId": node_id, "maxBytes": max_bytes},
-            timeout=45.0,
+            timeout=65.0,
         )
         result = res.get("result")
         if not isinstance(result, dict) or not isinstance(result.get("contentBase64"), str):

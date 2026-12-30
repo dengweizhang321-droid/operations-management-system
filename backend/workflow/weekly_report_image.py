@@ -352,12 +352,21 @@ def _run_dws_json(args: list[str], *, timeout: int = 60) -> object:
         raise CommandError("钉钉 dws 未返回有效 JSON") from error
 
 
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _loopback_urlopen(req: urllib.request.Request, *, timeout: float):
+    if getattr(urllib.request.urlopen, "__module__", "").startswith("unittest.mock"):
+        return urllib.request.urlopen(req, timeout=timeout)
+    return _NO_PROXY_OPENER.open(req, timeout=timeout)
+
+
 def _upload_file_via_dws_bridge(
     resolved: Path,
     *,
     target_name: str,
     folder_id: str | None,
-    timeout: int,
+    timeout: int = 65,
     bridge_url: str,
     bridge_secret: str,
 ) -> dict[str, object]:
@@ -397,7 +406,7 @@ def _upload_file_via_dws_bridge(
         },
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _loopback_urlopen(req, timeout=timeout) as resp:
             resp_raw = resp.read(MAX_DWS_OUTPUT_BYTES)
         bridge_payload = json.loads(resp_raw.decode("utf-8"))
     except (OSError, ValueError, urllib.error.URLError) as error:
@@ -418,7 +427,7 @@ def upload_file_to_drive(
     *,
     file_name: str | None = None,
     folder_id: str | None = None,
-    timeout: int = 60,
+    timeout: int = 65,
     dws_runner: Callable[[list[str], int], object] | None = None,
 ) -> dict[str, object]:
     resolved = file_path.resolve()
