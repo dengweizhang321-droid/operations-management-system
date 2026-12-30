@@ -33,6 +33,11 @@ const errors: Record<string, string> = {
   dingtalk_sender_unbound: "任务的执行 staffId 不在钉钉 AI 配置的账号绑定里，本次未发送。请在钉钉 AI 设置中为该 staffId 补一条绑定，或把任务改到已绑定的执行账号。",
   dingtalk_identity_mismatch: "消息携带的机器人编码或企业 ID 与已采用的钉钉配置不一致，本次未受理。请核对钉钉 AI 设置里的 robotCode 与 corpId 是否仍是当前企业和机器人。",
   dingtalk_group_not_allowed: "提问来自未批准的群，或群内没有 @ 机器人，本次未受理。请把该群加入钉钉 AI 设置的许可群并启用，提问时记得 @ 机器人。",
+  work_trace_sources_unavailable: "钉钉、电脑文件与浏览器三路来源均不可用（未生成空白日志）",
+  work_trace_bridge_disabled: "本机 5794 工作痕迹桥未启用",
+  work_trace_bridge_unreachable: "无法连接本机 5794 工作痕迹桥",
+  work_trace_bridge_unconfigured: "本机 5794 工作痕迹桥密钥未配置",
+  tcc_permission_denied: "缺少 macOS 完全磁盘访问权限（FDA）",
 };
 
 export function scheduleErrorLabel(code: string): string {
