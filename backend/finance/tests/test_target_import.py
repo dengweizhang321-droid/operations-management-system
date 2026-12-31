@@ -131,3 +131,53 @@ class AnnualTargetImportTests(TestCase):
             headers=signed_headers(url, method="POST", body=changed_body, request_id="annual-target-import"),
         )
         self.assertEqual(collision.status_code, 409)
+
+    def seed_alias_shop(self):
+        year = upsert_target({"periodType": "year", "periodKey": "2026", "platform": "天猫", "shopName": "甲店", "salesTargetCents": 1_000})[0]
+        upsert_target({"periodType": "month", "periodKey": "2026-10", "platform": "天猫", "shopName": "天猫-甲店", "salesTargetCents": 1})
+        return year
+
+    def test_exported_identity_reimports_the_original_annual_goal(self):
+        year = self.seed_alias_shop()
+        # The row shape the parser produces from an unmodified export of the 天猫 / 甲店 goal.
+        row = target_row(2, "天猫-甲店", platform="天猫", shopName="甲店", salesTargetCents=1_000)
+        result = import_annual_targets(import_payload(row))
+        self.assertEqual((result["createdCount"], result["updatedCount"]), (0, 1))
+        annual = FinanceTarget.objects.filter(period_type="year", period_key="2026")
+        self.assertEqual(list(annual.values_list("id", "sales_target_cents")), [(year["id"], 1_000)])
+
+    def test_label_only_row_with_two_readings_is_rejected(self):
+        self.seed_alias_shop()
+        with self.assertRaisesMessage(Exception, "第 7 行店铺匹配到多个候选"):
+            import_annual_targets(import_payload(target_row(7, "天猫-甲店")))
+        self.assertEqual(FinanceTarget.objects.filter(period_type="year").count(), 1)
+
+    def test_identity_columns_separate_same_names_and_hyphenated_shops(self):
+        for platform, shop in (("京东", "甲店"), ("天猫", "甲店"), ("京东", "甲-乙店")):
+            upsert_target({"periodType": "month", "periodKey": "2026-10", "platform": platform, "shopName": shop, "salesTargetCents": 1})
+        import_annual_targets(import_payload(
+            target_row(2, "京东-甲店", platform="京东", shopName="甲店"),
+            target_row(3, "天猫-甲店", platform="天猫", shopName="甲店"),
+            target_row(4, "京东-甲-乙店"),
+        ))
+        self.assertEqual(set(FinanceTarget.objects.filter(period_type="year").values_list("platform", "shop_name")),
+                         {("京东", "甲店"), ("天猫", "甲店"), ("京东", "甲-乙店")})
+
+    def test_edit_without_identity_is_rejected_and_unsubmitted_fields_survive(self):
+        body = {"periodType": "year", "periodKey": "2026", "platform": "京东", "shopName": "甲店", "manager": "张三",
+                "salesTargetCents": 1, "profitTargetCents": 2, "grossMarginBps": 3, "promotionFeeRatioBps": 4}
+        row = upsert_target(body)[0]
+        edit = {"id": row["id"], "expectedVersion": 1, "periodType": "year", "periodKey": "2026", "salesTargetCents": 9}
+        for payload in (edit, {**edit, "platform": ""}, {**edit, "shopName": ""}):
+            with self.assertRaisesMessage(Exception, "显式提交"):
+                upsert_target(payload)
+        self.assertEqual(FinanceTarget.objects.filter(id=row["id"]).values_list("version", "platform", "sales_target_cents").get(), (1, "京东", 1))
+        updated = upsert_target({**edit, "platform": "京东", "shopName": "甲店"})[0]
+        self.assertEqual([updated[key] for key in ("salesTargetCents", "manager", "profitTargetCents", "grossMarginBps", "promotionFeeRatioBps", "version")],
+                         [9, "张三", 2, 3, 4, 2])
+
+    def test_explicit_empty_identity_creates_and_edits_the_company_goal(self):
+        body = {"periodType": "month", "periodKey": "2026-10", "platform": "", "shopName": "", "salesTargetCents": 5, "profitTargetCents": 6}
+        row, created = upsert_target(body)
+        updated = upsert_target({**body, "id": row["id"], "expectedVersion": 1, "salesTargetCents": 7})[0]
+        self.assertEqual((created, updated["platform"], updated["shopName"], updated["salesTargetCents"], updated["version"]), (True, "", "", 7, 2))

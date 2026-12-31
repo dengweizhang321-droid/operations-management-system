@@ -126,3 +126,8 @@ class ErpTargetApiTests(TestCase):
         self.master("旧店", platform="")
         analysis = get_finance_analysis(requested_months=["2026-10"])
         self.assertEqual(analysis["targets"]["legacyCompatibility"]["excluded"], 1)
+
+    def test_omitted_identity_never_creates_a_company_goal(self):
+        payload = {key: value for key, value in self.payload.items() if key not in {"platform", "shopName"}}
+        self.assertEqual(self.post(payload).status_code, 400)
+        self.assertEqual(FinanceTarget.objects.count(), 0)

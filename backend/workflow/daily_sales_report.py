@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import calendar
+import http.client
 from collections import defaultdict
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
@@ -243,6 +244,7 @@ def _query_dataset_records_all(
     columns: list[str],
     filters: list[dict[str, Any]],
     max_pages: int = 2000,
+    strict: bool = False,
 ) -> list[dict[str, Any]]:
     path = "/api/ai/dataset-records"
     out: list[dict[str, Any]] = []
@@ -267,6 +269,8 @@ def _query_dataset_records_all(
         if not isinstance(payload, dict) or not isinstance(payload.get("rows"), list):
             raise RuntimeError(f"{dataset_id} 返回结构无效，拒绝使用半截数据")
         rows = payload["rows"]
+        if strict and not all(isinstance(r, dict) for r in rows):
+            raise RuntimeError(f"{dataset_id} 返回了无法识别的数据行")
         out.extend(r for r in rows if isinstance(r, dict))
         has_more = bool(payload.get("hasMore"))
         cursor = payload.get("nextCursor") if isinstance(payload.get("nextCursor"), str) else None
@@ -309,10 +313,19 @@ _TARGET_COLUMNS = ["platform", "shop_name", "manager", "sales_target_cents", "pr
 _UNREAD: Any = object()
 
 
+def _valid_target_row(row: dict[str, Any]) -> bool:
+    cents, rate = row.get("sales_target_cents"), row.get("promotion_fee_ratio_bps")
+    return (
+        all(isinstance(row.get(key), str) for key in ("platform", "shop_name", "manager"))
+        and type(cents) is int and cents >= 0
+        and type(rate) is int and 0 <= rate <= 10_000
+    )
+
+
 def _fetch_month_targets_http(period_key: str) -> list[dict[str, Any]] | None:
-    """Master monthly shop targets, or None when the finance reader could not be read."""
+    """Master monthly shop targets, or None when they could not be read completely."""
     try:
-        return _query_dataset_records_all(
+        rows = _query_dataset_records_all(
             _finance_reader_base(),
             "rows_finance_targets_scoped",
             columns=_TARGET_COLUMNS,
@@ -321,10 +334,14 @@ def _fetch_month_targets_http(period_key: str) -> list[dict[str, Any]] | None:
                 {"field": "period_key", "op": "eq", "value": period_key},
                 {"field": "category", "op": "eq", "value": ""},
             ],
+            strict=True,
         )
-    except (OSError, ValueError, RuntimeError) as error:
+        if not all(_valid_target_row(row) for row in rows):
+            raise ValueError("目标数据行结构或数值类型无效")
+    except (OSError, ValueError, RuntimeError, http.client.HTTPException) as error:
         logger.warning("日报读取店铺月度目标失败（%s）：%s", period_key, error)
         return None
+    return rows
 
 
 def _netshop_shop_candidates(shop: str, platform: str = "") -> list[str]:
@@ -343,17 +360,69 @@ def _netshop_shop_candidates(shop: str, platform: str = "") -> list[str]:
     return candidates
 
 
-def _add_target_shops(shop_platform: dict[str, str], rows: list[dict[str, Any]]) -> None:
-    """Add shops that only have a goal; a goal named like a selling shop's alias belongs to that shop."""
-    selling = [(set(_netshop_shop_candidates(shop, platform)), platform) for shop, platform in shop_platform.items()]
+def _platform_rank(platform: str) -> tuple[int, str]:
+    return (_PLATFORM_SORT_ORDER.get(platform, 9), platform)
+
+
+def _identified_targets(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Shop goals with a complete identity, in a fixed order.
+
+    BI ignores rows that carry only a platform or only a shop name, so the report does too.
+    """
+    identified = []
     for row in rows:
-        shop = str(row.get("shop_name") or "").strip()
         platform = str(row.get("platform") or "").strip()
-        if not shop or shop in shop_platform:
-            continue
-        if any(shop in names and (not platform or not other or platform == other) for names, other in selling):
-            continue
-        shop_platform[shop] = platform
+        shop = str(row.get("shop_name") or "").strip()
+        if platform and shop:
+            identified.append({**row, "platform": platform, "shop_name": shop})
+    return sorted(identified, key=lambda row: (not row["shop_name"].startswith("天猫-"), _platform_rank(row["platform"]), row["shop_name"]))
+
+
+def _shop_aliases(shop: str, platforms: set[str]) -> set[str]:
+    return {name for platform in platforms | {""} for name in _netshop_shop_candidates(shop, platform)} - {shop}
+
+
+def _assign_targets(
+    selling: dict[str, set[str]], rows: list[dict[str, Any]]
+) -> tuple[dict[str, set[str]], dict[str, list[dict[str, Any]]]]:
+    """Give every goal to exactly one report shop; shop discovery and goal loading share this.
+
+    A shop on the goal's platform wins over a same-named shop on another platform,
+    and within a platform the exact name wins over the 天猫- alias.
+    """
+    found = {shop: set(platforms) for shop, platforms in selling.items()}
+    claimed: dict[str, list[dict[str, Any]]] = {}
+    for row in _identified_targets(rows):
+        shop, platform = row["shop_name"], row["platform"]
+        owner = shop if platform in selling.get(shop, ()) else None
+        for pool in (selling, found):
+            if owner is None:
+                owner = next((name for name, values in sorted(pool.items())
+                              if platform in values and shop in _shop_aliases(name, values)), None)
+            if owner is None and pool is selling and platform in found.get(shop, ()):
+                owner = shop
+        if owner is None and shop not in found:
+            owner = next((name for name, values in sorted(found.items())
+                          if not values and shop in _shop_aliases(name, values)), None)
+        owner = owner or shop
+        found.setdefault(owner, set()).add(platform)
+        claimed.setdefault(owner, []).append(row)
+    return found, claimed
+
+
+def _merge_shop_platforms(
+    sales_pairs: list[tuple[str, str]], rows: list[dict[str, Any]], platforms: dict[str, set[str]] | None
+) -> list[tuple[str, str]]:
+    """One report row per shop name. ``platforms`` receives the platforms each shop sells on."""
+    selling: dict[str, set[str]] = {}
+    for shop, platform in sales_pairs:
+        if shop:
+            selling.setdefault(shop, set()).update({platform} - {"", "未分类"})
+    found, _claimed = _assign_targets(selling, rows)
+    if platforms is not None:
+        platforms.update(selling)
+    pairs = [(shop, min(selling.get(shop) or values or {""}, key=_platform_rank)) for shop, values in found.items()]
+    return sorted(pairs, key=lambda item: (*_platform_rank(item[1]), item[0]))
 
 
 def _netshop_shop_index(shop_platforms: list[tuple[str, str]]) -> dict[tuple[str, str], str]:
@@ -817,42 +886,36 @@ def evaluate_readiness(
     }
 
 
-def _discover_shops(month_start: date, report_date: date, period_key: str) -> list[tuple[str, str]]:
+def _discover_shops(
+    month_start: date, report_date: date, period_key: str, *, platforms: dict[str, set[str]] | None = None
+) -> list[tuple[str, str]]:
     """Return ordered list of (shop_name, platform) from sales + finance targets."""
     if _is_split_workflow_role():
-        return _discover_shops_http(month_start, report_date, period_key)
+        return _discover_shops_http(month_start, report_date, period_key, platforms=platforms)
     try:
-        return _discover_shops_orm(month_start, report_date, period_key)
+        return _discover_shops_orm(month_start, report_date, period_key, platforms=platforms)
     except ProgrammingError:
-        return _discover_shops_http(month_start, report_date, period_key)
+        return _discover_shops_http(month_start, report_date, period_key, platforms=platforms)
 
 
-def _discover_shops_orm(month_start: date, report_date: date, period_key: str) -> list[tuple[str, str]]:
-    shop_platform: dict[str, str] = {}
-
-    for row in (
-        SalesOrderLine.objects.filter(
+def _discover_shops_orm(
+    month_start: date, report_date: date, period_key: str, *, platforms: dict[str, set[str]] | None = None
+) -> list[tuple[str, str]]:
+    sales_pairs = [
+        (str(row["shop_key"] or "").strip(), str(row["platform_key"] or "").strip())
+        for row in SalesOrderLine.objects.filter(
             business_date__gte=month_start,
             business_date__lte=report_date,
             is_business_row=True,
         )
         .values("shop_key", "platform_key")
         .distinct()
-    ):
-        shop = str(row["shop_key"] or "").strip()
-        plat = str(row["platform_key"] or "").strip()
-        if shop:
-            shop_platform[shop] = plat if plat and plat != "未分类" else shop_platform.get(shop, "")
-
-    _add_target_shops(shop_platform, list(
+    ]
+    target_rows = list(
         FinanceTarget.objects.filter(period_type="month", period_key=period_key, category="")
-        .exclude(shop_name="").order_by("platform", "shop_name").values("shop_name", "platform")
-    ))
-
-    return sorted(
-        shop_platform.items(),
-        key=lambda item: (_PLATFORM_SORT_ORDER.get(item[1], 9), item[1], item[0]),
+        .values("shop_name", "platform")
     )
+    return _merge_shop_platforms(sales_pairs, target_rows, platforms)
 
 
 def _discover_shops_http(
@@ -862,91 +925,90 @@ def _discover_shops_http(
     *,
     sales_agg: dict[str, Any] | None = None,
     target_rows: list[dict[str, Any]] | None = _UNREAD,
+    platforms: dict[str, set[str]] | None = None,
 ) -> list[tuple[str, str]]:
-    shop_platform: dict[str, str] = {}
     agg = sales_agg if sales_agg is not None else _fetch_sales_report_consumer_http(month_start, report_date)
-    for row in agg.get("shops") or []:
-        if not isinstance(row, dict):
-            continue
-        shop = str(row.get("shopKey") or row.get("shop_key") or "").strip()
-        plat = str(row.get("platformKey") or row.get("platform_key") or "").strip()
-        if shop:
-            shop_platform[shop] = plat if plat and plat != "未分类" else shop_platform.get(shop, "")
-
+    sales_pairs = [
+        (str(row.get("shopKey") or row.get("shop_key") or "").strip(),
+         str(row.get("platformKey") or row.get("platform_key") or "").strip())
+        for row in agg.get("shops") or []
+        if isinstance(row, dict)
+    ]
     if target_rows is _UNREAD:
         target_rows = _fetch_month_targets_http(period_key)
-    _add_target_shops(shop_platform, target_rows or [])
-
-    return sorted(
-        shop_platform.items(),
-        key=lambda item: (_PLATFORM_SORT_ORDER.get(item[1], 9), item[1], item[0]),
-    )
+    return _merge_shop_platforms(sales_pairs, target_rows or [], platforms)
 
 
-def _load_targets(period_key: str, shop_platforms: list[tuple[str, str]]) -> dict[str, dict[str, object]]:
+def _load_targets(
+    period_key: str, shop_platforms: list[tuple[str, str]], *, platforms: dict[str, set[str]] | None = None
+) -> dict[str, dict[str, object]]:
     if _is_split_workflow_role():
-        return _load_targets_http(period_key, shop_platforms)
+        return _load_targets_http(period_key, shop_platforms, platforms=platforms)
     try:
-        return _load_targets_orm(period_key, shop_platforms)
+        return _load_targets_orm(period_key, shop_platforms, platforms=platforms)
     except ProgrammingError:
-        return _load_targets_http(period_key, shop_platforms)
+        return _load_targets_http(period_key, shop_platforms, platforms=platforms)
+
+
+def _combine_targets(shop: str, rows: list[dict[str, Any]]) -> dict[str, object]:
+    """Fold the goals of one merged shop: one goal per platform, positive sales goals first."""
+    per_platform: dict[str, dict[str, Any]] = {}
+    for row in sorted(rows, key=lambda row: (int(row.get("sales_target_cents") or 0) <= 0, row["shop_name"] != shop, row["shop_name"])):
+        kept = per_platform.setdefault(row["platform"], row)
+        if kept is not row:
+            logger.warning("日报忽略重复的别名目标：%s · %s", row["platform"], row["shop_name"])
+    ordered = [per_platform[platform] for platform in sorted(per_platform, key=_platform_rank)]
+    positive = [row for row in ordered if int(row.get("sales_target_cents") or 0) > 0]
+    relevant = positive or ordered
+    managers = [str(row.get("manager") or "").strip() for row in relevant]
+    rated = [row for row in relevant if row.get("promotion_fee_ratio_bps")]
+    rate, weight = None, 0
+    if positive and rated:
+        weight = sum(int(row["sales_target_cents"]) for row in rated)
+        rate = sum(int(row["sales_target_cents"]) * int(row["promotion_fee_ratio_bps"]) for row in rated) / weight / 10_000.0
+    elif rated and len({int(row["promotion_fee_ratio_bps"]) for row in rated}) == 1:
+        rate = float(rated[0]["promotion_fee_ratio_bps"]) / 10_000.0
+    return {
+        "target_cents": sum(int(row["sales_target_cents"]) for row in positive) if positive else None,
+        "promo_ratio_target": rate,
+        # Only goals that carry a rate weigh into the report's total rate.
+        "promo_weight_cents": weight,
+        # Different managers across platforms are listed, not silently picked.
+        "manager": "、".join(dict.fromkeys(name for name in managers if name)),
+    }
 
 
 def _apply_month_targets(
-    shop_platforms: list[tuple[str, str]], rows: list[dict[str, Any]]
+    shop_platforms: list[tuple[str, str]],
+    rows: list[dict[str, Any]],
+    platforms: dict[str, set[str]] | None = None,
 ) -> dict[str, dict[str, object]]:
-    """One master row per report shop: exact (platform, shop) first, else an unambiguous name."""
-    by_name: dict[str, list[dict[str, Any]]] = {}
-    for row in rows:
-        name = str(row.get("shop_name") or "").strip()
-        if name:
-            by_name.setdefault(name, []).append(row)
-    out: dict[str, dict[str, object]] = {
-        shop: {"target_cents": None, "promo_ratio_target": None, "manager": ""} for shop, _platform in shop_platforms
-    }
-    # Each master row feeds one report shop, otherwise the total counts its goal twice.
-    # Shops named exactly like the goal claim it before alias (天猫- prefix) matches.
-    claimed: set[int] = set()
-    matched: set[str] = set()
-    for aliases in (False, True):
-        for shop, platform in shop_platforms:
-            if shop in matched:
-                continue
-            names = _netshop_shop_candidates(shop, platform) if aliases else [shop]
-            matches = [row for name in names for row in by_name.get(name, []) if id(row) not in claimed]
-            exact = [row for row in matches if platform and str(row.get("platform") or "").strip() == platform]
-            row = exact[0] if exact else matches[0] if len(matches) == 1 else None
-            if row is None:
-                continue
-            claimed.add(id(row))
-            matched.add(shop)
-            entry = out[shop]
-            if row.get("manager"):
-                entry["manager"] = str(row["manager"]).strip()
-            if row.get("promotion_fee_ratio_bps"):
-                entry["promo_ratio_target"] = float(row["promotion_fee_ratio_bps"]) / 10_000.0
-            if row.get("sales_target_cents"):
-                entry["target_cents"] = int(row["sales_target_cents"])
-    return out
+    """``platforms`` holds the selling platforms per shop, as filled by shop discovery."""
+    selling = platforms if platforms is not None else {shop: {platform} - {""} for shop, platform in shop_platforms}
+    _found, claimed = _assign_targets(selling, rows)
+    return {shop: _combine_targets(shop, claimed.get(shop, [])) for shop, _platform in shop_platforms}
 
 
-def _load_targets_orm(period_key: str, shop_platforms: list[tuple[str, str]]) -> dict[str, dict[str, object]]:
-    names = [cand for shop, platform in shop_platforms for cand in _netshop_shop_candidates(shop, platform)]
+def _load_targets_orm(
+    period_key: str, shop_platforms: list[tuple[str, str]], *, platforms: dict[str, set[str]] | None = None
+) -> dict[str, dict[str, object]]:
     rows = list(
-        FinanceTarget.objects.filter(
-            period_type="month", period_key=period_key, category="", shop_name__in=names
-        ).order_by("platform", "shop_name").values(*_TARGET_COLUMNS)
-    ) if names else []
-    return _apply_month_targets(shop_platforms, rows)
+        FinanceTarget.objects.filter(period_type="month", period_key=period_key, category="").values(*_TARGET_COLUMNS)
+    ) if shop_platforms else []
+    return _apply_month_targets(shop_platforms, rows, platforms)
 
 
 def _load_targets_http(
-    period_key: str, shop_platforms: list[tuple[str, str]], *, target_rows: list[dict[str, Any]] | None = _UNREAD
+    period_key: str,
+    shop_platforms: list[tuple[str, str]],
+    *,
+    target_rows: list[dict[str, Any]] | None = _UNREAD,
+    platforms: dict[str, set[str]] | None = None,
 ) -> dict[str, dict[str, object]]:
     if not shop_platforms:
         return {}
     rows = _fetch_month_targets_http(period_key) if target_rows is _UNREAD else target_rows
-    out = _apply_month_targets(shop_platforms, rows or [])
+    out = _apply_month_targets(shop_platforms, rows or [], platforms)
     if rows is None:
         for entry in out.values():
             entry["target_unavailable"] = True
@@ -1426,16 +1488,17 @@ def build(
 
     sales_agg_cache: dict[str, Any] | None = None
     target_read_failed = False
+    shop_platform_sets: dict[str, set[str]] = {}
     if _is_split_workflow_role():
         sales_agg_cache = _fetch_sales_report_consumer_http(month_start, day)
         # One read feeds both the shop list and the goals, so a failure cannot hide between them.
         target_rows = _fetch_month_targets_http(period_key)
         target_read_failed = target_rows is None
-        shop_platforms = _discover_shops_http(month_start, day, period_key, sales_agg=sales_agg_cache, target_rows=target_rows)
-        targets = _load_targets_http(period_key, shop_platforms, target_rows=target_rows)
+        shop_platforms = _discover_shops_http(month_start, day, period_key, sales_agg=sales_agg_cache, target_rows=target_rows, platforms=shop_platform_sets)
+        targets = _load_targets_http(period_key, shop_platforms, target_rows=target_rows, platforms=shop_platform_sets)
     else:
-        shop_platforms = _discover_shops(month_start, day, period_key)
-        targets = _load_targets(period_key, shop_platforms)
+        shop_platforms = _discover_shops(month_start, day, period_key, platforms=shop_platform_sets)
+        targets = _load_targets(period_key, shop_platforms, platforms=shop_platform_sets)
     shops = [s for s, _p in shop_platforms]
     ads = _load_promotion_metrics(shop_platforms, month_start, day)
     visitors_by_shop = _load_visitor_conversion(shop_platforms, month_start, day)
@@ -1523,8 +1586,9 @@ def build(
             has_target = True
             targeted_mtd_yuan += mtd_amount
             if promo_target is not None:
-                promo_weight_num += (target_cents / 100.0) * float(promo_target)
-                promo_weight_den += target_cents / 100.0
+                weight_yuan = tinfo["promo_weight_cents"] / 100.0
+                promo_weight_num += weight_yuan * float(promo_target)
+                promo_weight_den += weight_yuan
 
         ad = ads[shop]
         ad_day_cents = int(ad["day_spend_cents"])

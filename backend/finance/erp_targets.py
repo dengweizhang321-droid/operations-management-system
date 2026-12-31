@@ -53,6 +53,8 @@ def upsert(payload, principal):
     period = _text(payload.get("periodKey"), "目标周期", 7, required=True)
     if kind not in {"year", "month"} or not re.fullmatch(r"(?:19|20|21)\d{2}" + (r"-(?:0[1-9]|1[0-2])" if kind == "month" else ""), period):
         raise FinanceApiError("ERP目标周期须为年度或自然月")
+    if not {"platform", "shopName"} <= set(payload):
+        raise FinanceApiError("须显式提交平台与店铺；全项目目标传空字符串")
     platform = _text(payload.get("platform", ""), "ERP平台", 100)
     shop = _text(payload.get("shopName", ""), "ERP店铺", 100)
     if bool(platform) != bool(shop):

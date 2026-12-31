@@ -952,6 +952,11 @@ function ErpTargetEditor({ data, close, saved }: { data: BiCockpit; close: () =>
   const [kind, setKind] = useState<"year" | "month">("month"), [scope, setScope] = useState(""), [amount, setAmount] = useState(""), [saving, setSaving] = useState(false), [error, setError] = useState("");
   const period = data.goals.periods.find((row) => row.kind === kind)!.period;
   const pair = scope ? JSON.parse(scope) as [string, string] : ["", ""];
+  // A shop with a goal but no sales yet must still be selectable, so its goal is edited with id and version.
+  const shopScopes = [...new Set([
+    ...data.erp.options.map((row) => JSON.stringify([row.platform, row.shop])),
+    ...data.goals.items.filter((row) => row.platform && row.shopName).map((row) => JSON.stringify([row.platform, row.shopName])),
+  ])];
   const existing = data.goals.items.find((row) => row.periodType === kind && row.periodKey === period && row.platform === pair[0] && row.shopName === pair[1]);
   useEffect(() => { setAmount(existing ? (existing.salesTargetCents / 100).toFixed(2) : ""); setError(""); }, [existing, kind, scope]);
   const parsedWan = Number.isFinite(Number(amount)) && Number(amount) > 0 ? (Number(amount) / 10_000).toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : null;
@@ -990,7 +995,7 @@ function ErpTargetEditor({ data, close, saved }: { data: BiCockpit; close: () =>
         项目 / 店铺
         <select value={scope} onChange={(event) => setScope(event.target.value)} disabled={saving}>
           <option value="">公司整体</option>
-          {data.erp.options.map((row) => <option key={`${row.platform}:${row.shop}`} value={JSON.stringify([row.platform, row.shop])}>{row.platform} · {row.shop}</option>)}
+          {shopScopes.map((value) => <option key={value} value={value}>{(JSON.parse(value) as [string, string]).join(" · ")}</option>)}
         </select>
       </label>
       <label>

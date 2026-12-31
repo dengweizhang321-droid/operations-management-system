@@ -101,8 +101,8 @@ def goals(sales, target_source):
         company = next((row for row in scoped if not row["platform"] and not row["shopName"]), None) if not filters["platform"] and not filters["shop"] else None
         selected = [row for row in scoped if row["platform"] and row["shopName"] and (not filters["platform"] or row["platform"] == filters["platform"]) and (not filters["shop"] or row["shopName"] == filters["shop"])]
         # A shop row may carry only profit or rate goals; its sales must not inflate the numerator.
-        planned = [company] if company else [row for row in selected if row["salesTargetCents"] > 0] or selected
-        target = _safe(sum(row["salesTargetCents"] for row in planned)) if planned else None
+        planned = [company] if company else [row for row in selected if row["salesTargetCents"] > 0]
+        target = _safe(sum(row["salesTargetCents"] for row in planned)) if planned else 0 if selected else None
         def value(key):
             if key not in windows:
                 return None, False

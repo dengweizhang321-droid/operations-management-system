@@ -110,3 +110,10 @@ test("finance initial missing month fallback is explicit and manual selection di
   assert.match(sales, /已显示最新可用财报[\s\S]*?手动选择月份后将严格按选择读取/);
   assert.match(shared, /fallbackApplied\?: boolean/);
 });
+
+test("BI goal editor offers shops that have a goal but no sales and edits them by id and version", async () => {
+  const cockpit = await readFile(new URL("../app/bi-cockpit-view.tsx", import.meta.url), "utf8");
+  assert.match(cockpit, /new Set\(\[\s*\.\.\.data\.erp\.options\.map[\s\S]*?\.\.\.data\.goals\.items\.filter\(\(row\) => row\.platform && row\.shopName\)/);
+  assert.match(cockpit, /shopScopes\.map\(/);
+  assert.match(cockpit, /existing \? \{ id: existing\.id, expectedVersion: existing\.version \}/);
+});

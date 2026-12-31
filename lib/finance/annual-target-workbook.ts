@@ -9,6 +9,10 @@ export const ANNUAL_TARGET_TEMPLATE_HEADERS = [
   "推广费目标",
 ] as const;
 
+/** Appended after the editable columns so a re-import never has to guess the shop from its label. */
+export const ANNUAL_TARGET_IDENTITY_HEADERS = ["平台", "店铺名称"] as const;
+const SHEET_HEADERS = [...ANNUAL_TARGET_TEMPLATE_HEADERS, ...ANNUAL_TARGET_IDENTITY_HEADERS];
+
 export const ANNUAL_TARGET_TEMPLATE_MAX_ROWS = 500;
 
 export type AnnualTargetExportRow = {
@@ -43,18 +47,19 @@ export function annualTargetTemplateWorkbook(shops: AnnualTargetTemplateShop[] =
     .map((shop) => ({ platform: String(shop.platform ?? ""), name: String(shop.name ?? "") }))
     .filter((shop) => shop.name !== "")
     .slice(0, ANNUAL_TARGET_TEMPLATE_MAX_ROWS);
-  const prefillLabels = Array.from(new Set(prefill.map((shop) => annualTargetShopLabel(shop.platform, shop.name))));
+  const prefillShops = Array.from(new Map(prefill.map((shop) => [JSON.stringify([shop.platform, shop.name]), shop])).values());
   const workbook = utils.book_new();
   const importSheet = utils.aoa_to_sheet([
-    [...ANNUAL_TARGET_TEMPLATE_HEADERS],
-    ...prefillLabels.map((label) => [label, "", "", "", "", ""]),
+    [...SHEET_HEADERS],
+    ...prefillShops.map((shop) => [annualTargetShopLabel(shop.platform, shop.name), "", "", "", "", "",
+      shop.platform, shop.platform ? shop.name : ""]),
   ]);
-  for (let row = prefillLabels.length + 2; row <= ANNUAL_TARGET_TEMPLATE_MAX_ROWS + 1; row += 1) {
-    for (let column = 0; column < ANNUAL_TARGET_TEMPLATE_HEADERS.length; column += 1) {
+  for (let row = prefillShops.length + 2; row <= ANNUAL_TARGET_TEMPLATE_MAX_ROWS + 1; row += 1) {
+    for (let column = 0; column < SHEET_HEADERS.length; column += 1) {
       importSheet[`${columnReference(column)}${row}`] = { t: "s", v: "", z: "@" };
     }
   }
-  importSheet["!ref"] = `A1:${columnReference(ANNUAL_TARGET_TEMPLATE_HEADERS.length - 1)}${ANNUAL_TARGET_TEMPLATE_MAX_ROWS + 1}`;
+  importSheet["!ref"] = `A1:${columnReference(SHEET_HEADERS.length - 1)}${ANNUAL_TARGET_TEMPLATE_MAX_ROWS + 1}`;
   importSheet["!cols"] = [
     { wch: 26 },
     { wch: 14 },
@@ -62,15 +67,18 @@ export function annualTargetTemplateWorkbook(shops: AnnualTargetTemplateShop[] =
     { wch: 16 },
     { wch: 16 },
     { wch: 16 },
+    { wch: 14 },
+    { wch: 26 },
   ];
-  importSheet["!autofilter"] = { ref: `A1:${columnReference(ANNUAL_TARGET_TEMPLATE_HEADERS.length - 1)}1` };
+  importSheet["!autofilter"] = { ref: `A1:${columnReference(SHEET_HEADERS.length - 1)}1` };
   utils.book_append_sheet(workbook, importSheet, "年度目标导入");
 
   const instructions = utils.aoa_to_sheet([
     ["填写说明", "内容"],
     ["必填字段", "店铺；其余列可按需填写，整行目标空白将跳过"],
-    ["店铺", prefillLabels.length > 0
-      ? `已预填当前系统内 ${prefillLabels.length} 个店铺（按“平台-店铺名”格式）；可增删行，但店铺名称必须能匹配系统店铺`
+    ["平台、店铺名称", "系统带出的身份列，请勿修改；新增行可两列都留空，按“店铺”列匹配"],
+    ["店铺", prefillShops.length > 0
+      ? `已预填当前系统内 ${prefillShops.length} 个店铺（按“平台-店铺名”格式）；可增删行，但店铺名称必须能匹配系统店铺`
       : "填写“平台-店铺名”或财报中的店铺名称；系统导入时自动匹配平台店铺"],
     ["金额单位", "销售目标、利润目标单位为万元，例如 1415 表示 1415 万元"],
     ["比率格式", "大毛利率目标、推广费目标使用百分比，例如 45% 或 4.5%"],
@@ -93,7 +101,7 @@ export function buildAnnualTargetExportWorkbook(
 ): Uint8Array {
   const workbook = utils.book_new();
   const tableRows: (string | number)[][] = [
-    [...ANNUAL_TARGET_TEMPLATE_HEADERS],
+    [...SHEET_HEADERS],
     ...rows.map((row) => [
       annualTargetShopLabel(row.platform, row.shopName),
       row.manager,
@@ -101,6 +109,8 @@ export function buildAnnualTargetExportWorkbook(
       row.profitTargetCents > 0 ? wan(row.profitTargetCents) : "",
       row.grossMarginBps > 0 ? percentText(row.grossMarginBps) : "",
       row.promotionFeeRatioBps > 0 ? percentText(row.promotionFeeRatioBps) : "",
+      row.platform,
+      row.shopName,
     ]),
   ];
   const exportSheet = utils.aoa_to_sheet(tableRows);
@@ -111,8 +121,10 @@ export function buildAnnualTargetExportWorkbook(
     { wch: 16 },
     { wch: 16 },
     { wch: 16 },
+    { wch: 14 },
+    { wch: 26 },
   ];
-  exportSheet["!autofilter"] = { ref: `A1:${columnReference(ANNUAL_TARGET_TEMPLATE_HEADERS.length - 1)}1` };
+  exportSheet["!autofilter"] = { ref: `A1:${columnReference(SHEET_HEADERS.length - 1)}1` };
   utils.book_append_sheet(workbook, exportSheet, "年度目标导入");
 
   const summary = utils.aoa_to_sheet([

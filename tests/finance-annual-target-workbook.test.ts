@@ -18,7 +18,7 @@ test("annual target template contains the sales/profit/margin/promotion headers 
   const workbook = XLSX.read(bytes, { type: "array" });
   assert.deepEqual(workbook.SheetNames, ["年度目标导入", "填写说明"]);
   const grid = XLSX.utils.sheet_to_json<unknown[]>(workbook.Sheets["年度目标导入"], { header: 1 });
-  assert.deepEqual(grid[0], [...ANNUAL_TARGET_TEMPLATE_HEADERS]);
+  assert.deepEqual(grid[0], [...ANNUAL_TARGET_TEMPLATE_HEADERS, "平台", "店铺名称"]);
   assert.equal(
     ANNUAL_TARGET_TEMPLATE_HEADERS.join(","),
     "店铺,负责人,销售目标,利润目标,大毛利率目标,推广费目标",
@@ -68,6 +68,8 @@ test("annual target template with pre-filled shops plus targets imports correctl
     {
       rowNumber: 2,
       storeLabel: "天猫-示例店",
+      platform: "天猫",
+      shopName: "示例店",
       manager: "",
       salesTargetCents: 1_415_000_000,
       profitTargetCents: 120_000_000,
@@ -106,6 +108,8 @@ test("annual target export workbook keeps the template layout and round-trips th
     {
       rowNumber: 2,
       storeLabel: "天猫-示例店",
+      platform: "天猫",
+      shopName: "示例店",
       manager: "张三",
       salesTargetCents: 1_415_000_000,
       profitTargetCents: 120_000_000,
@@ -115,6 +119,8 @@ test("annual target export workbook keeps the template layout and round-trips th
     {
       rowNumber: 3,
       storeLabel: "京东-零目标店",
+      platform: "京东",
+      shopName: "零目标店",
       manager: "李四",
       salesTargetCents: 0,
       profitTargetCents: 0,
@@ -122,4 +128,27 @@ test("annual target export workbook keeps the template layout and round-trips th
       promotionFeeRatioBps: 0,
     },
   ]);
+});
+
+const exportRow = (platform: string, shopName: string) => ({
+  platform, shopName, manager: "", salesTargetCents: 100_000_000, profitTargetCents: 0, grossMarginBps: 0, promotionFeeRatioBps: 0,
+});
+
+test("annual export keeps each shop identity, including same names and hyphens", () => {
+  const rows = [exportRow("天猫", "甲店"), exportRow("京东", "甲店"), exportRow("天猫", "天猫-甲店"), exportRow("京东", "甲-乙店"), exportRow("未分组", "天猫-甲店")];
+  const parsed = parseAnnualTargetWorkbook(buildAnnualTargetExportWorkbook("2026", rows));
+  assert.deepEqual(parsed.rows.map((row) => [row.platform, row.shopName]), rows.map((row) => [row.platform, row.shopName]));
+});
+
+test("an edited shop label that contradicts the identity columns is rejected with its row number", () => {
+  const workbook = XLSX.read(buildAnnualTargetExportWorkbook("2026", [exportRow("天猫", "甲店")]), { type: "array" });
+  workbook.Sheets["年度目标导入"]["A2"] = { t: "s", v: "京东-甲店" };
+  assert.throws(() => parseAnnualTargetWorkbook(XLSX.write(workbook, { type: "array", bookType: "xlsx" })), /第 2 行/);
+});
+
+test("an older sheet with its own 平台 column and no 店铺名称 column still imports by label", () => {
+  const workbook = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet([[...ANNUAL_TARGET_TEMPLATE_HEADERS, "平台"], ["甲店", "", 1, "", "", "", "天猫"]]), "sheet");
+  const [row] = parseAnnualTargetWorkbook(XLSX.write(workbook, { type: "array", bookType: "xlsx" })).rows;
+  assert.deepEqual([row.storeLabel, row.platform, row.shopName], ["甲店", undefined, undefined]);
 });

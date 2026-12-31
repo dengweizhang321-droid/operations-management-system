@@ -79,6 +79,8 @@ def validate_target_payload(payload: object) -> dict[str, object]:
             raise FinanceApiError("编辑经营目标必须提供有效的 expectedVersion")
     elif expected_version is not None:
         raise FinanceApiError("新建目标不能携带 expectedVersion")
+    if period_type != "project" and not {"platform", "shopName"} <= set(payload):
+        raise FinanceApiError("月度和年度目标必须显式提交平台与店铺；公司整体目标传空字符串")
     platform = "" if period_type == "project" else _text(payload.get("platform", ""), "平台", 100)
     shop_name = "" if period_type == "project" else _text(payload.get("shopName", ""), "店铺", 100)
     if bool(platform) != bool(shop_name):
@@ -201,11 +203,25 @@ def _target_values(input_value: dict[str, object], now_text: str) -> dict[str, o
     }
 
 
+_OPTIONAL_COLUMNS = {
+    "category": "category", "manager": "manager", "sales_target_cents": "salesTargetCents",
+    "profit_target_cents": "profitTargetCents", "gross_margin_bps": "grossMarginBps",
+    "small_margin_bps": "smallMarginBps", "inventory_cleanup_target_cents": "inventoryCleanupTargetCents",
+    "promotion_fee_ratio_bps": "promotionFeeRatioBps", "stagnant_inventory_target_cents": "stagnantInventoryTargetCents",
+}
+
+
 def upsert_target(payload: object) -> tuple[dict[str, object], bool]:
     input_value = validate_target_payload(payload)
     identifier = str(input_value["id"] or uuid.uuid4())
     expected_version = input_value["expectedVersion"]
     now_text = timezone.now().isoformat()
+    # An edit leaves every field the caller did not submit as it is.
+    submitted = {column for column, key in _OPTIONAL_COLUMNS.items() if key in payload}
+    if input_value["periodType"] != "project" and not input_value["platform"]:
+        submitted.add("category")
+    values = _target_values(input_value, now_text)
+    changes = {column: value for column, value in values.items() if column not in _OPTIONAL_COLUMNS or column in submitted}
     with transaction.atomic():
         assert_active_authority()
         exists = FinanceTarget.objects.filter(id=identifier).exists()
@@ -214,7 +230,7 @@ def upsert_target(payload: object) -> tuple[dict[str, object], bool]:
                 changed = FinanceTarget.objects.filter(
                     id=identifier, version=expected_version
                 ).update(
-                    **_target_values(input_value, now_text),
+                    **changes,
                     version=F("version") + 1,
                 )
             except IntegrityError as error:
@@ -241,7 +257,7 @@ def upsert_target(payload: object) -> tuple[dict[str, object], bool]:
                 id=identifier,
                 version=1,
                 created_at=now_text,
-                **_target_values(input_value, now_text),
+                **values,
             )
         except IntegrityError as error:
             raise FinanceApiError(
@@ -260,12 +276,18 @@ def _annual_import_row(payload: object) -> dict[str, object]:
         "rowNumber", "storeLabel", "manager", "salesTargetCents", "profitTargetCents",
         "grossMarginBps", "promotionFeeRatioBps",
     }
-    if set(payload) != allowed:
+    identity_keys = {"platform", "shopName"}
+    if set(payload) - identity_keys != allowed or len(set(payload) & identity_keys) == 1:
         raise FinanceApiError("年度目标行字段不完整或包含未知字段")
     row_number = _nonnegative_integer(payload.get("rowNumber"), "Excel 行号", 1_000_000)
     if row_number < 1:
         raise FinanceApiError("Excel 行号无效")
+    identity = {}
+    if "platform" in payload:
+        identity = {"platform": _text(payload["platform"], "平台", 100, required=True),
+                    "shopName": _text(payload["shopName"], "店铺名称", 100, required=True)}
     return {
+        **identity,
         "rowNumber": row_number,
         "storeLabel": _text(payload.get("storeLabel"), "店铺", 200, required=True),
         "manager": _text(payload.get("manager"), "负责人", 120),
@@ -307,27 +329,25 @@ def _resolve_import_shops(rows: list[dict[str, object]]) -> list[dict[str, objec
     identities: dict[tuple[str, str], int] = {}
     for row in rows:
         label = str(row["storeLabel"])
-        matches = set(by_name.get(label, set()))
-        pair: tuple[str, str] | None = next(iter(matches)) if len(matches) == 1 else None
-        normalized = re.sub(r"[－—–]", "-", label)
-        if pair is None and "-" in normalized:
-            platform, shop_name = (item.strip() for item in normalized.split("-", 1))
-            candidate = (platform, shop_name)
-            if platform and shop_name and candidate in known:
-                pair = candidate
-            elif platform and shop_name:
-                alias_matches = by_platform_alias.get(candidate, set())
-                matches.update(alias_matches)
-                if len(alias_matches) == 1:
-                    pair = next(iter(alias_matches))
-        if pair is None:
-            alias_matches = by_alias.get(label, set())
-            matches.update(alias_matches)
-            if len(alias_matches) == 1:
-                pair = next(iter(alias_matches))
-        if pair is None:
-            reason = "匹配到多个候选" if len(matches) > 1 else "未在财报或现有目标中找到"
+        matches: set[tuple[str, str]] = set()
+        if "platform" in row:
+            candidate = (str(row["platform"]), str(row["shopName"]))
+            if candidate in known:
+                matches = {candidate}
+        else:
+            # A label can read both as a full shop name and as 平台-店铺名; collect every reading.
+            splits = {(text[:index].strip(), text[index + 1:].strip())
+                      for text in (label, re.sub(r"[－—–]", "-", label))
+                      for index, char in enumerate(text) if char in "-－—–"}
+            matches = set(by_name.get(label, set())) | (splits & known)
+            if not matches:
+                matches = set(by_alias.get(label, set()))
+                for candidate in splits:
+                    matches.update(by_platform_alias.get(candidate, set()))
+        if len(matches) != 1:
+            reason = "匹配到多个候选，请在“平台”“店铺名称”两列写明" if matches else "未在财报或现有目标中找到"
             raise FinanceApiError(f"第 {row['rowNumber']} 行店铺{reason}：{label}")
+        pair = next(iter(matches))
         previous = identities.get(pair)
         if previous is not None:
             raise FinanceApiError(f"第 {row['rowNumber']} 行与第 {previous} 行指向同一平台店铺")

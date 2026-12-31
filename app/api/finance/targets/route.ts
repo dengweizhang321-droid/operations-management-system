@@ -31,7 +31,7 @@ function finiteInteger(value: unknown, field: string, maximum = MAX_FINANCE_TARG
   return number;
 }
 
-function parseTarget(body: Record<string, unknown>): FinanceTargetInput {
+function parseTarget(body: Record<string, unknown>): Partial<FinanceTargetInput> {
   const periodType = String(body.periodType ?? "") as FinanceTargetPeriodType;
   const periodKey = String(body.periodKey ?? "").trim();
   if (!(["month", "year", "project"] as const).includes(periodType)) throw new PublicApiError(400, "invalid_request", "目标周期类型无效");
@@ -40,6 +40,7 @@ function parseTarget(body: Record<string, unknown>): FinanceTargetInput {
   if (periodType === "project" && (!periodKey || periodKey.length > 100)) throw new PublicApiError(400, "invalid_request", "请输入不超过 100 字的项目名称");
   const shopName = String(body.shopName ?? "").trim();
   const platform = String(body.platform ?? "").trim();
+  if (periodType !== "project" && (typeof body.platform !== "string" || typeof body.shopName !== "string")) throw new PublicApiError(400, "invalid_request", "月度和年度目标必须显式提交平台与店铺；公司整体目标传空字符串");
   if (periodType !== "project" && (shopName.length > 100 || platform.length > 100)) throw new PublicApiError(400, "invalid_request", "平台或店铺名称不能超过 100 字");
   if (periodType !== "project" && Boolean(platform) !== Boolean(shopName)) throw new PublicApiError(400, "invalid_request", "店铺目标须同时选择平台与店铺；公司整体目标二者留空");
   // 月度/年度目标平台与店铺同时留空表示公司整体，不区分品类。
@@ -53,6 +54,8 @@ function parseTarget(body: Record<string, unknown>): FinanceTargetInput {
   const manager = String(body.manager ?? "").trim();
   if (category.length > 100) throw new PublicApiError(400, "invalid_request", "品类名称不能超过 100 字");
   if (manager.length > 120) throw new PublicApiError(400, "invalid_request", "负责人不能超过 120 字");
+  const submitted = <K extends keyof FinanceTargetInput>(key: K, value: FinanceTargetInput[K]) =>
+    !id || body[key] !== undefined ? { [key]: value } : {};
   return {
     id: id || undefined,
     expectedVersion,
@@ -60,15 +63,15 @@ function parseTarget(body: Record<string, unknown>): FinanceTargetInput {
     periodKey,
     platform: periodType === "project" ? "" : platform,
     shopName: periodType === "project" ? "" : shopName,
-    category,
-    manager,
-    salesTargetCents: finiteInteger(body.salesTargetCents, "销售额目标"),
-    profitTargetCents: finiteInteger(body.profitTargetCents, "利润目标"),
-    grossMarginBps: finiteInteger(body.grossMarginBps, "大毛利率目标", 10_000),
-    smallMarginBps: finiteInteger(body.smallMarginBps, "小毛利率目标", 10_000),
-    inventoryCleanupTargetCents: finiteInteger(body.inventoryCleanupTargetCents, "库存清理目标"),
-    promotionFeeRatioBps: finiteInteger(body.promotionFeeRatioBps, "推广费占比目标", 10_000),
-    stagnantInventoryTargetCents: finiteInteger(body.stagnantInventoryTargetCents, "呆滞库存目标"),
+    ...submitted("category", category),
+    ...submitted("manager", manager),
+    ...submitted("salesTargetCents", finiteInteger(body.salesTargetCents, "销售额目标")),
+    ...submitted("profitTargetCents", finiteInteger(body.profitTargetCents, "利润目标")),
+    ...submitted("grossMarginBps", finiteInteger(body.grossMarginBps, "大毛利率目标", 10_000)),
+    ...submitted("smallMarginBps", finiteInteger(body.smallMarginBps, "小毛利率目标", 10_000)),
+    ...submitted("inventoryCleanupTargetCents", finiteInteger(body.inventoryCleanupTargetCents, "库存清理目标")),
+    ...submitted("promotionFeeRatioBps", finiteInteger(body.promotionFeeRatioBps, "推广费占比目标", 10_000)),
+    ...submitted("stagnantInventoryTargetCents", finiteInteger(body.stagnantInventoryTargetCents, "呆滞库存目标")),
   };
 }
 

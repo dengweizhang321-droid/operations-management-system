@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from datetime import date, datetime
 import hashlib
+import http.client
+import io
 from io import StringIO
 import json
 from pathlib import Path
@@ -17,6 +19,8 @@ from django.core.management import call_command
 from django.db.models import F
 from django.test import SimpleTestCase, TestCase, override_settings
 
+from bi.cockpit import goals
+from finance import erp_targets as finance_erp_targets
 from finance.models import FinanceDataRevision, FinanceErpTarget, FinanceTarget
 from netshop.models import NetshopDataRevision, NetshopImportBatch, NetshopPromotionShopDaily, NetshopRow
 from sales.models import SalesImportBatch, SalesOrderLine
@@ -251,24 +255,122 @@ class DailySalesReportTests(TestCase):
         loaded = dsr._load_targets_orm("2026-12", [("志高商用设备旗舰店", "京东")])
         self.assertEqual(loaded["志高商用设备旗舰店"]["target_cents"], 50_000_000)
 
-    def test_target_matching_prefers_platform_and_ignores_ambiguous_names(self) -> None:
-        def row(platform, shop, cents):
-            return {"platform": platform, "shop_name": shop, "manager": "",
-                    "sales_target_cents": cents, "promotion_fee_ratio_bps": 0}
+    @staticmethod
+    def goal(platform, shop, cents, *, rate=0, manager=""):
+        return {"platform": platform, "shop_name": shop, "manager": manager,
+                "sales_target_cents": cents, "promotion_fee_ratio_bps": rate}
 
-        rows = [row("京东", "同名店", 1), row("天猫", "同名店", 2), row("京东", "独名店", 3)]
-        self.assertEqual(dsr._apply_month_targets([("同名店", "天猫")], rows)["同名店"]["target_cents"], 2)
-        self.assertIsNone(dsr._apply_month_targets([("同名店", "")], rows)["同名店"]["target_cents"])
-        self.assertEqual(dsr._apply_month_targets([("独名店", "")], rows)["独名店"]["target_cents"], 3)
+    def apply(self, sales_pairs, rows):
+        platforms: dict[str, set[str]] = {}
+        shops = dsr._merge_shop_platforms(sales_pairs, rows, platforms)
+        return shops, dsr._apply_month_targets(shops, rows, platforms)
+
+    def test_cross_platform_same_name_merges_goals_in_any_order(self) -> None:
+        rows = [self.goal("京东", "甲店", 10_000, rate=500, manager="张三"),
+                self.goal("天猫", "甲店", 20_000, rate=800, manager="李四")]
+        sales = [("甲店", "京东"), ("甲店", "天猫")]
+        results = [self.apply(pairs, ordered) for pairs in (sales, sales[::-1]) for ordered in (rows, rows[::-1])]
+        self.assertTrue(all(result == results[0] for result in results), results)
+        shops, loaded = results[0]
+        self.assertEqual(shops, [("甲店", "京东")])
+        entry = loaded["甲店"]
+        self.assertEqual((entry["target_cents"], entry["manager"]), (30_000, "张三、李四"))
+        self.assertAlmostEqual(entry["promo_ratio_target"], 0.07)
+
+    def test_zero_sales_goal_never_overrides_and_goal_only_shop_is_kept(self) -> None:
+        rows = [self.goal("京东", "甲店", 0, rate=900, manager="王五"), self.goal("天猫", "甲店", 20_000, rate=400, manager="李四")]
+        _shops, loaded = self.apply([("甲店", "京东")], rows)
+        self.assertEqual(loaded["甲店"], {"target_cents": 20_000, "promo_ratio_target": 0.04, "promo_weight_cents": 20_000, "manager": "李四"})
+        shops, only = self.apply([], rows[:1])
+        self.assertEqual(shops, [("甲店", "京东")])
+        self.assertEqual(only["甲店"], {"target_cents": None, "promo_ratio_target": 0.09, "promo_weight_cents": 0, "manager": "王五"})
+
+    def test_alias_duplicate_is_counted_once_and_never_becomes_a_second_shop(self) -> None:
+        rows = [self.goal("天猫", "甲店", 10_000), self.goal("天猫", "天猫-甲店", 20_000)]
+        for sales in ([("天猫-甲店", "天猫")], []):
+            shops, loaded = self.apply(sales, rows)
+            self.assertEqual(shops, [("天猫-甲店", "天猫")])
+            self.assertEqual(loaded["天猫-甲店"]["target_cents"], 20_000)
+        _shops, alias_only = self.apply([("天猫-甲店", "天猫")], rows[:1])
+        self.assertEqual(alias_only["天猫-甲店"]["target_cents"], 10_000)
+
+    def test_tmall_goal_goes_to_the_tmall_alias_shop_not_the_same_named_jd_shop(self) -> None:
+        rows = [self.goal("京东", "甲店", 7), self.goal("天猫", "甲店", 100)]
+        sales = [("天猫-甲店", "天猫"), ("甲店", "京东")]
+        for pairs, ordered in ((sales, rows), (sales[::-1], rows[::-1])):
+            _shops, loaded = self.apply(pairs, ordered)
+            self.assertEqual((loaded["甲店"]["target_cents"], loaded["天猫-甲店"]["target_cents"]), (7, 100))
+        shops, loaded = self.apply([], rows + [self.goal("天猫", "天猫-甲店", 100)])
+        self.assertEqual(sorted((shop, loaded[shop]["target_cents"]) for shop, _p in shops), [("天猫-甲店", 100), ("甲店", 7)])
+
+    def test_zero_exact_goal_does_not_drop_the_positive_alias_goal(self) -> None:
+        rows = [self.goal("天猫", "甲店", 0), self.goal("天猫", "天猫-甲店", 100)]
+        _shops, loaded = self.apply([("甲店", "天猫")], rows)
+        self.assertEqual(loaded["甲店"]["target_cents"], 100)
+
+    def test_rate_weight_excludes_goals_without_a_rate(self) -> None:
+        rows = [self.goal("天猫", "甲店", 100, rate=1_000), self.goal("京东", "甲店", 900)]
+        _shops, loaded = self.apply([("甲店", "京东"), ("甲店", "天猫")], rows)
+        self.assertEqual((loaded["甲店"]["promo_ratio_target"], loaded["甲店"]["promo_weight_cents"]), (0.1, 100))
+
+    def test_half_identified_history_rows_are_ignored_by_report_and_bi(self) -> None:
+        FinanceTarget.objects.all().delete()
+        for identifier, platform, shop in (("half-shop", "", "甲店"), ("half-platform", "京东", "")):
+            FinanceTarget.objects.create(id=identifier, period_type="month", period_key="2026-12", platform=platform,
+                shop_name=shop, category="", sales_target_cents=10_000, created_at="x", updated_at="x")
+        for sales in ([("甲店", "京东")], []):
+            platforms: dict[str, set[str]] = {}
+            shops = dsr._merge_shop_platforms(sales, list(FinanceTarget.objects.values("platform", "shop_name")), platforms)
+            self.assertEqual(shops, sales)
+            self.assertIsNone(dsr._load_targets_orm("2026-12", [("甲店", "京东")], platforms=platforms)["甲店"]["target_cents"])
+            self.assertIsNone(self.apply(sales, [self.goal("", "甲店", 10_000)])[1].get("甲店", {}).get("target_cents"))
+        self.assertEqual(finance_erp_targets.read_targets("2026", "2026-12")["items"], [])
+
+    def test_report_and_bi_agree_on_a_cross_platform_same_name_shop(self) -> None:
+        FinanceTarget.objects.all().delete()
+        for identifier, platform, cents in (("jd", "京东", 10_000), ("tm", "天猫", 20_000)):
+            FinanceTarget.objects.create(id=identifier, period_type="month", period_key="2026-12", platform=platform,
+                shop_name="甲店", category="", sales_target_cents=cents, created_at="x", updated_at="x")
+        _add_sale(key="jd-sale", bdate=self.day1, platform="京东", shop="甲店", amount_cents=5_000)
+        _add_sale(key="tm-sale", bdate=self.day1, platform="天猫", shop="甲店", amount_cents=10_000)
+        data = dsr.build(self.day1, now=datetime(2026, 12, 2, 13, 0, tzinfo=SHANGHAI))
+        shop = next(row for row in data["shops"] if row["shop"] == "甲店")
+        self.assertEqual((shop["target"], shop["progress"]), (300.0, 0.5))
+        self.assertEqual((data["total"]["target"], data["total"]["progress"]), (300.0, 0.5))
+
+        window = {"startDate": "2026-12-01", "endDate": "2026-12-01", "days": 1}
+        keys = ["annual", "annualPrevious", "annualYearAgo", "month", "monthPrevious", "monthYearAgo"]
+        def entry(cents):
+            return {"netSalesCents": cents, "coverage": {"dateComplete": True}}
+        sales = {"filters": {"platform": "", "shop": ""}, "periods": {"goalWindows": {key: window for key in keys}},
+            "goalActuals": {**{key: entry(15_000) for key in keys}, "shops": [
+                {"platform": platform, "shop": "甲店", "periods": {key: entry(cents) for key in keys}}
+                for platform, cents in (("京东", 5_000), ("天猫", 10_000))]}}
+        source = {"status": "ready", "data": finance_erp_targets.read_targets("2026", "2026-12")}
+        month = goals(sales, source)["periods"][1]
+        self.assertEqual((month["targetCents"], month["completion"]), (30_000, 0.5))
+
+    def test_unreadable_or_malformed_target_rows_are_unavailable(self) -> None:
+        good = self.goal("京东", "甲店", 1)
+        for rows in (["x"], [{**good, "sales_target_cents": "1"}], [{**good, "sales_target_cents": True}],
+                     [{**good, "promotion_fee_ratio_bps": 10_001}], [{k: v for k, v in good.items() if k != "platform"}]):
+            body = json.dumps({"rows": rows, "hasMore": False}).encode("utf-8")
+            with self.subTest(rows=rows), patch.dict("os.environ", {"TERUISI_DJANGO_INTERNAL_SECRET": "y" * 40}), \
+                    patch("urllib.request.urlopen", return_value=io.BytesIO(body)), \
+                    self.assertLogs("workflow.daily_sales_report", level="WARNING"):
+                self.assertIsNone(dsr._fetch_month_targets_http("2026-12"))
+        for error in (http.client.IncompleteRead(b""), http.client.BadStatusLine("x")):
+            with patch.dict("os.environ", {"TERUISI_DJANGO_INTERNAL_SECRET": "y" * 40}), \
+                    patch("urllib.request.urlopen", side_effect=error), \
+                    self.assertLogs("workflow.daily_sales_report", level="WARNING"):
+                self.assertIsNone(dsr._fetch_month_targets_http("2026-12"))
 
     def test_one_goal_is_never_counted_on_two_report_shops(self) -> None:
-        row = {"platform": "天猫", "shop_name": "甲店", "manager": "", "sales_target_cents": 100, "promotion_fee_ratio_bps": 0}
+        row = self.goal("天猫", "甲店", 100)
         both = dsr._apply_month_targets([("天猫-甲店", "天猫"), ("甲店", "天猫")], [row])
         self.assertEqual([both["天猫-甲店"]["target_cents"], both["甲店"]["target_cents"]], [None, 100])
-        shops = {"天猫-甲店": "天猫"}
-        dsr._add_target_shops(shops, [row])
-        self.assertEqual(shops, {"天猫-甲店": "天猫"})
-        self.assertEqual(dsr._apply_month_targets(list(shops.items()), [row])["天猫-甲店"]["target_cents"], 100)
+        shops, loaded = self.apply([("天猫-甲店", "天猫")], [row])
+        self.assertEqual((shops, loaded["天猫-甲店"]["target_cents"]), ([("天猫-甲店", "天猫")], 100))
 
     def test_completeness_and_wait_window_gate(self) -> None:
         # Initially all 4 sources are missing

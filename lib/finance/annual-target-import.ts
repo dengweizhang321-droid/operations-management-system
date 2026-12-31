@@ -1,4 +1,5 @@
 import { parseXlsxFirstSheets, type XlsxCellValue } from "@/lib/imports/xlsx";
+import { annualTargetShopLabel } from "./annual-target-workbook";
 
 export const ANNUAL_TARGET_IMPORT_SCHEMA_VERSION = "finance-annual-target-import-v1" as const;
 export const MAX_ANNUAL_TARGET_FILE_BYTES = 2 * 1024 * 1024;
@@ -7,6 +8,8 @@ export const MAX_ANNUAL_TARGET_ROWS = 500;
 export type AnnualTargetImportRow = {
   rowNumber: number;
   storeLabel: string;
+  platform?: string;
+  shopName?: string;
   manager: string;
   salesTargetCents: number;
   profitTargetCents: number;
@@ -102,12 +105,25 @@ export function parseAnnualTargetWorkbook(input: ArrayBuffer | Uint8Array): Pars
       skippedRowCount += 1;
       continue;
     }
-    const previousRow = seenLabels.get(storeLabel);
+    // Older files may carry an unrelated 平台 column; identity applies only when both columns exist.
+    const hasIdentityColumns = header.indices.has("平台") && header.indices.has("店铺名称");
+    // Identity must stay byte-for-byte as exported, so no whitespace collapsing here.
+    const identityText = (label: string) => hasIdentityColumns ? String(row.cells[header.indices.get(label)!] ?? "").trim() : "";
+    const platform = identityText("平台");
+    const shopName = identityText("店铺名称");
+    if (Boolean(platform) !== Boolean(shopName)) throw new Error(`第 ${row.rowNumber} 行“平台”和“店铺名称”须同时填写或同时留空`);
+    if (platform && (platform.length > 100 || shopName.length > 100)) throw new Error(`第 ${row.rowNumber} 行平台或店铺名称超过 100 字`);
+    if (platform && normalizedText(annualTargetShopLabel(platform, shopName)) !== storeLabel) {
+      throw new Error(`第 ${row.rowNumber} 行“店铺”与“平台”“店铺名称”不一致；改填其他店铺时请清空后两列`);
+    }
+    const identity = platform ? JSON.stringify([platform, shopName]) : storeLabel;
+    const previousRow = seenLabels.get(identity);
     if (previousRow !== undefined) throw new Error(`第 ${row.rowNumber} 行店铺与第 ${previousRow} 行重复：${storeLabel}`);
-    seenLabels.set(storeLabel, row.rowNumber);
+    seenLabels.set(identity, row.rowNumber);
     rows.push({
       rowNumber: row.rowNumber,
       storeLabel,
+      ...(platform ? { platform, shopName } : {}),
       manager,
       salesTargetCents: sales.value,
       profitTargetCents: profit.value,

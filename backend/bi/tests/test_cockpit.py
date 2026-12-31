@@ -178,4 +178,4 @@ class ErpGoalsTests(TestCase):
         month = goals(data, source(200, 0))["periods"][1]
         self.assertEqual((month["actualCents"], month["targetCents"], month["completion"], month["targetedShops"]), (100, 200, .5, 1))
         empty = goals(data, source(0, 0))["periods"][1]
-        self.assertEqual((empty["targetStatus"], empty["completion"]), ("zero_target", None))
+        self.assertEqual((empty["targetStatus"], empty["completion"], empty["targetCents"], empty["targetedShops"], empty["sourceTargetIds"]), ("zero_target", None, 0, 0, []))
