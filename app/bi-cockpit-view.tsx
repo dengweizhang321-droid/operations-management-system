@@ -1,5 +1,6 @@
 "use client";
 
+import { TARGET_BASIS_NOTE } from "@/lib/finance/target-basis-note";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { requestJson } from "@/lib/http/api-client";
 import { formatSnapshotAge, readViewSnapshot, writeViewSnapshot } from "@/lib/http/view-cache";
@@ -303,7 +304,7 @@ export default function BiCockpitView({ range, customStartDate, customEndDate, c
   const scopePopover = data && (
     <AnalyticsScopePopover label="口径与版本" title="BI 驾驶舱四域独立口径与修订号">
       <p style={{ margin: "0 0 6px" }}>• <strong>ERP 销售域</strong>：吉客云日销售明细（排除刷刷仓）；净销售额含配件，大毛利率 = (净销 − 货品成本) ÷ 净销（不扣费用），客单价 = 剔除配件净销 ÷ 净数量。</p>
-      <p style={{ margin: "0 0 6px" }}>• <strong>ERP 目标域</strong>：{data.goals.disclosure}。时间进度竖针仅供对照，缺源不补零。</p>
+      <p style={{ margin: "0 0 6px" }}>• <strong>经营主目标</strong>：{data.goals.disclosure}。时间进度竖针仅供对照，缺源不补零。</p>
       <p style={{ margin: "0 0 6px" }}>• <strong>库存域</strong>：仅计京东仓、天猫履约仓（菜鸟）、精确广东仓与自营仓，周转严格大于 180 天判低周转。</p>
       <p style={{ margin: 0 }}>• <strong>网店流量域</strong>：SPU 商品×日纯平台口径，访客累计不去重，跨平台推广归因不同不合并 ROI。</p>
     </AnalyticsScopePopover>
@@ -483,7 +484,7 @@ export default function BiCockpitView({ range, customStartDate, customEndDate, c
               {action("sales", "目标进度情况", "targets", undefined, true)}
               {currentUser?.role === "admin" && (
                 <button type="button" className={styles.link} disabled={data.sources.targets.status !== "ready"} onClick={() => setEditing(true)}>
-                  设置ERP目标 ›
+                  设置经营目标 ›
                 </button>
               )}
             </div>
@@ -975,9 +976,9 @@ function ErpTargetEditor({ data, close, saved }: { data: BiCockpit; close: () =>
   }
 
   return (
-    <Dialog open onClose={() => { if (!saving) close(); }} dialogId="bi-erp-target-dialog" ariaLabel="设置ERP经营目标" className={styles.editor}>
-      <h2 id="erp-target-title">设置ERP经营目标</h2>
-      <p>目标与ERP净销售口径一致；原财报目标另行保留。</p>
+    <Dialog open onClose={() => { if (!saving) close(); }} dialogId="bi-erp-target-dialog" ariaLabel="设置经营目标" className={styles.editor}>
+      <h2 id="erp-target-title">设置经营目标</h2>
+      <p>{TARGET_BASIS_NOTE}</p>
       <label>
         周期
         <select value={kind} onChange={(event) => setKind(event.target.value as "year" | "month")} disabled={saving}>
@@ -993,7 +994,7 @@ function ErpTargetEditor({ data, close, saved }: { data: BiCockpit; close: () =>
         </select>
       </label>
       <label>
-        <span>ERP净销售目标（元）{parsedWan && <> · <b className="ar-wan-hint">= {parsedWan} 万元</b></>}</span>
+        <span>净销售目标（元）{parsedWan && <> · <b className="ar-wan-hint">= {parsedWan} 万元</b></>}</span>
         <input value={amount} onChange={(event) => setAmount(event.target.value)} inputMode="decimal" disabled={saving} autoFocus />
       </label>
       {error && <p role="alert" className={styles.risk}>{error}</p>}

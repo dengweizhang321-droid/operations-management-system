@@ -246,6 +246,30 @@ class DailySalesReportTests(TestCase):
         )
         _bump_finance_revision("setup:fet-jd-1")
 
+    def test_targets_come_only_from_the_master_table(self) -> None:
+        # setUp also holds a 60M legacy ERP row, which must no longer override the master 50M.
+        loaded = dsr._load_targets_orm("2026-12", [("志高商用设备旗舰店", "京东")])
+        self.assertEqual(loaded["志高商用设备旗舰店"]["target_cents"], 50_000_000)
+
+    def test_target_matching_prefers_platform_and_ignores_ambiguous_names(self) -> None:
+        def row(platform, shop, cents):
+            return {"platform": platform, "shop_name": shop, "manager": "",
+                    "sales_target_cents": cents, "promotion_fee_ratio_bps": 0}
+
+        rows = [row("京东", "同名店", 1), row("天猫", "同名店", 2), row("京东", "独名店", 3)]
+        self.assertEqual(dsr._apply_month_targets([("同名店", "天猫")], rows)["同名店"]["target_cents"], 2)
+        self.assertIsNone(dsr._apply_month_targets([("同名店", "")], rows)["同名店"]["target_cents"])
+        self.assertEqual(dsr._apply_month_targets([("独名店", "")], rows)["独名店"]["target_cents"], 3)
+
+    def test_one_goal_is_never_counted_on_two_report_shops(self) -> None:
+        row = {"platform": "天猫", "shop_name": "甲店", "manager": "", "sales_target_cents": 100, "promotion_fee_ratio_bps": 0}
+        both = dsr._apply_month_targets([("天猫-甲店", "天猫"), ("甲店", "天猫")], [row])
+        self.assertEqual([both["天猫-甲店"]["target_cents"], both["甲店"]["target_cents"]], [None, 100])
+        shops = {"天猫-甲店": "天猫"}
+        dsr._add_target_shops(shops, [row])
+        self.assertEqual(shops, {"天猫-甲店": "天猫"})
+        self.assertEqual(dsr._apply_month_targets(list(shops.items()), [row])["天猫-甲店"]["target_cents"], 100)
+
     def test_completeness_and_wait_window_gate(self) -> None:
         # Initially all 4 sources are missing
         comp = dsr.completeness(self.day2)
@@ -417,7 +441,7 @@ class DailySalesReportTests(TestCase):
         self.assertEqual(len(report_single["shops"]), 1)
         jd_shop = report_single["shops"][0]
         self.assertEqual(jd_shop["manager"], "张三")
-        self.assertEqual(jd_shop["target"], 600_000.0)
+        self.assertEqual(jd_shop["target"], 500_000.0)
         self.assertEqual(jd_shop["groups"][-1]["mtd_amount"], 5000.0)
         self.assertEqual(jd_shop["groups"][-1]["mtd_qty"], 5)
         self.assertEqual((jd_shop["visitors"], jd_shop["buyers"]), (200, 10))
@@ -584,7 +608,7 @@ class DailySalesReportTests(TestCase):
 
     def test_split_workflow_role_uses_hmac_loopback_dataset_records_http(self) -> None:
         calls = []
-        erp_down: list[bool] = []
+        targets_down: list[bool] = []
 
         class FakeResp:
             def __init__(self, payload: dict):
@@ -628,16 +652,6 @@ class DailySalesReportTests(TestCase):
                         "truncated": False,
                     }
                 })
-            if url.startswith("http://127.0.0.1:8011/api/finance/erp-targets"):
-                if erp_down:
-                    raise OSError("finance reader down")
-                # Same contract as finance.erp_targets.read_targets: YYYY-MM, yearly rows included.
-                self.assertTrue(url.endswith("?year=2026&month=2026-12"), url)
-                shop_row = {"shopName": "志高商用设备旗舰店", "platform": "京东"}
-                return FakeResp({"items": [
-                    {**shop_row, "periodType": "month", "periodKey": "2026-12", "salesTargetCents": 50_000_000},
-                    {**shop_row, "periodType": "year", "periodKey": "2026", "salesTargetCents": 700_000_000},
-                ]})
             ds = (body or {}).get("dataset")
             if ds == "rows_sales_import_batches":
                 return FakeResp({"rows": [{"id": "sb-1", "status": "completed"}], "hasMore": False})
@@ -661,7 +675,9 @@ class DailySalesReportTests(TestCase):
                     "hasMore": False,
                 })
             if ds == "rows_finance_targets_scoped":
-                return FakeResp({"rows": [{"shop_name": "志高商用设备旗舰店", "platform": "京东", "manager": "李四", "sales_target_cents": 40_000_000, "promotion_fee_ratio_bps": 600}], "hasMore": False})
+                if targets_down:
+                    raise OSError("finance reader down")
+                return FakeResp({"rows": [{"shop_name": "志高商用设备旗舰店", "platform": "京东", "manager": "李四", "sales_target_cents": 50_000_000, "promotion_fee_ratio_bps": 600}], "hasMore": False})
             if ds == "rows_netshop_import_batches":
                 return FakeResp({"rows": [{"id": "nb-1", "status": "completed"}], "hasMore": False})
             if ds == "rows_netshop_promotion_shop_daily":
@@ -688,12 +704,13 @@ class DailySalesReportTests(TestCase):
         self.assertTrue(any("127.0.0.1:8001/api/sales/consumers/query" in u for u in urls_hit))
         self.assertTrue(any("127.0.0.1:8021/api/ai/dataset-records" in u for u in urls_hit))
         self.assertTrue(any("127.0.0.1:8011/api/ai/dataset-records" in u for u in urls_hit))
-        self.assertTrue(any("127.0.0.1:8011/api/finance/erp-targets" in u for u in urls_hit))
+        self.assertFalse(any("/api/finance/erp-targets" in u for u in urls_hit))
+        self.assertEqual(sum(1 for _m, _u, b in calls if (b or {}).get("dataset") == "rows_finance_targets_scoped"), 1)
 
-        self.assertFalse(data["total"]["flags"]["erp_target_unavailable"])
+        self.assertFalse(data["total"]["flags"]["target_unavailable"])
 
-        # An unreadable ERP target falls back to the finance target and says so on the report
-        erp_down.append(True)
+        # An unreadable master target is reported as unavailable, not as "no target set"
+        targets_down.append(True)
         with (
             override_settings(DJANGO_PROCESS_ROLE="workflow_reader"),
             patch.dict("os.environ", {"TERUISI_DJANGO_INTERNAL_SECRET": "y" * 40}),
@@ -701,8 +718,9 @@ class DailySalesReportTests(TestCase):
             self.assertLogs("workflow.daily_sales_report", level="WARNING"),
         ):
             degraded = dsr.build(self.day1, now=datetime(2026, 12, 2, 13, 0, tzinfo=SHANGHAI))
-        self.assertEqual(degraded["shops"][0]["target"], 400_000.0)
-        self.assertIn("ERP 店铺目标读取失败", dsr.render_html(degraded)[0])
+        self.assertIsNone(degraded["shops"][0]["target"])
+        self.assertTrue(degraded["total"]["flags"]["target_unavailable"])
+        self.assertIn("店铺月度目标读取失败", dsr.render_html(degraded)[0])
 
         # Truncated sales consumer payload must fail closed
         with (

@@ -167,3 +167,15 @@ class ErpGoalsTests(TestCase):
     def test_company_target_not_reused_for_shop_filter(self):
         data = self.sales(); data["filters"] = {"platform": "京东", "shop": "A"}
         self.assertIsNone(goals(data, self.source(200))["periods"][1]["targetCents"])
+
+    def test_shops_without_sales_goal_stay_out_of_numerator_and_denominator(self):
+        data = self.sales()
+        data["goalActuals"]["shops"] = [{"platform": "京东", "shop": shop, "periods": {key: {"netSalesCents": value, "coverage": {"dateComplete": True}}
+            for key in ["annual", "annualPrevious", "annualYearAgo", "month", "monthPrevious", "monthYearAgo"]}} for shop, value in [("A", 100), ("B", 900)]]
+        def source(*amounts):
+            return {"status": "ready", "data": {"items": [{"id": shop, "basis": "erp_net_sales", "periodType": "month", "periodKey": "2026-10",
+                "platform": "京东", "shopName": shop, "salesTargetCents": amount} for shop, amount in zip("AB", amounts)]}}
+        month = goals(data, source(200, 0))["periods"][1]
+        self.assertEqual((month["actualCents"], month["targetCents"], month["completion"], month["targetedShops"]), (100, 200, .5, 1))
+        empty = goals(data, source(0, 0))["periods"][1]
+        self.assertEqual((empty["targetStatus"], empty["completion"]), ("zero_target", None))

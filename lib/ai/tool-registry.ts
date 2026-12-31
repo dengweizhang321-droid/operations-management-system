@@ -611,7 +611,7 @@ export const aiToolRegistry = [
   {
     name: "get_bi_cockpit", title: "查询综合经营驾驶舱",
     shortDescription: "读经营驾驶舱有界摘要（目标进度、同比、库存、流量）；缺源不补零，查询截至上海昨天的完整日期。",
-    description: "读取ERP净销售年度/月度目标进度、经营指标、店铺同比下滑、吉客云类目同比环比、运营待处理、库存/广东仓和平台流量的有界摘要。ERP目标明确独立于财报目标；缺源不补零、不将缺记录或非正基期称正常同比。只支持未受限数据范围，查询截至上海昨天的完整日期。返回逐来源修订，不宣称跨域单一原子快照。",
+    description: "读取ERP净销售年度/月度目标进度、经营指标、店铺同比下滑、吉客云类目同比环比、运营待处理、库存/广东仓和平台流量的有界摘要。目标与目标进度页、销售日报共用同一套主目标，实际值为ERP净销售额（含配件）；缺源不补零、不将缺记录或非正基期称正常同比。只支持未受限数据范围，查询截至上海昨天的完整日期。返回逐来源修订，不宣称跨域单一原子快照。",
     inputSchema: { type: "object", properties: { range: { type: "string", enum: ["yesterday", "last7", "last15", "last30", "month", "quarter", "custom"] }, startDate: { type: "string", pattern: "^\\d{4}-\\d{2}-\\d{2}$" }, endDate: { type: "string", pattern: "^\\d{4}-\\d{2}-\\d{2}$" }, platform: { type: "string", maxLength: 200 }, shop: { type: "string", maxLength: 200 } }, additionalProperties: false },
     annotations: readOnlyAnnotations, risk: "read_only", allowedRoles: allRoles, scopePolicy: "unscoped_only",
     execution: piReadOnly({ ...dingTalkReadOnlyExecution, timeoutMs: 30_000, maxResultCharacters: 24_000, maxCallsPerRequest: 1 }), handler: getBiCockpitForAi,

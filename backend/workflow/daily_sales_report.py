@@ -25,7 +25,7 @@ from django.db import ProgrammingError
 from django.db.models import Exists, OuterRef, Sum
 from django.utils import timezone
 
-from finance.models import FinanceErpTarget, FinanceTarget
+from finance.models import FinanceTarget
 from netshop.models import NetshopImportBatch, NetshopPromotionShopDaily, NetshopRow
 from netshop.sales_client import CONTROLLED_JD_ALIASES
 from sales.models import SalesImportBatch, SalesOrderLine
@@ -305,32 +305,26 @@ def _fetch_sales_report_consumer_http(start_day: date, report_day: date) -> dict
     return data
 
 
-def _fetch_finance_erp_targets_http(year: int, month: int) -> list[dict[str, Any]] | None:
-    """Return this month's ERP shop targets, or None when the finance reader could not be read."""
-    path = "/api/finance/erp-targets"
-    period_key = f"{year:04d}-{month:02d}"
-    query = urllib.parse.urlencode({"year": f"{year:04d}", "month": period_key})
-    headers = _signed_internal_headers("GET", path, query, b"")
-    req = urllib.request.Request(
-        f"{_finance_reader_base()}{path}?{query}",
-        headers=headers,
-        method="GET",
-    )
+_TARGET_COLUMNS = ["platform", "shop_name", "manager", "sales_target_cents", "promotion_fee_ratio_bps"]
+_UNREAD: Any = object()
+
+
+def _fetch_month_targets_http(period_key: str) -> list[dict[str, Any]] | None:
+    """Master monthly shop targets, or None when the finance reader could not be read."""
     try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            payload = json.loads(resp.read(2 * 1024 * 1024).decode("utf-8"))
-        items = payload.get("items")
-        if not isinstance(items, list):
-            raise ValueError("ERP 目标接口返回无效数据")
-    except (OSError, ValueError, urllib.error.URLError) as error:
-        logger.warning("日报读取 ERP 店铺目标失败（%s）：%s", period_key, error)
+        return _query_dataset_records_all(
+            _finance_reader_base(),
+            "rows_finance_targets_scoped",
+            columns=_TARGET_COLUMNS,
+            filters=[
+                {"field": "period_type", "op": "eq", "value": "month"},
+                {"field": "period_key", "op": "eq", "value": period_key},
+                {"field": "category", "op": "eq", "value": ""},
+            ],
+        )
+    except (OSError, ValueError, RuntimeError) as error:
+        logger.warning("日报读取店铺月度目标失败（%s）：%s", period_key, error)
         return None
-    # The endpoint also returns the yearly targets; only the monthly ones belong in this report.
-    return [
-        item
-        for item in items
-        if isinstance(item, dict) and item.get("periodType") == "month" and item.get("periodKey") == period_key
-    ]
 
 
 def _netshop_shop_candidates(shop: str, platform: str = "") -> list[str]:
@@ -347,6 +341,19 @@ def _netshop_shop_candidates(shop: str, platform: str = "") -> list[str]:
         if prefixed not in candidates:
             candidates.append(prefixed)
     return candidates
+
+
+def _add_target_shops(shop_platform: dict[str, str], rows: list[dict[str, Any]]) -> None:
+    """Add shops that only have a goal; a goal named like a selling shop's alias belongs to that shop."""
+    selling = [(set(_netshop_shop_candidates(shop, platform)), platform) for shop, platform in shop_platform.items()]
+    for row in rows:
+        shop = str(row.get("shop_name") or "").strip()
+        platform = str(row.get("platform") or "").strip()
+        if not shop or shop in shop_platform:
+            continue
+        if any(shop in names and (not platform or not other or platform == other) for names, other in selling):
+            continue
+        shop_platform[shop] = platform
 
 
 def _netshop_shop_index(shop_platforms: list[tuple[str, str]]) -> dict[tuple[str, str], str]:
@@ -837,21 +844,10 @@ def _discover_shops_orm(month_start: date, report_date: date, period_key: str) -
         if shop:
             shop_platform[shop] = plat if plat and plat != "未分类" else shop_platform.get(shop, "")
 
-    for row in FinanceErpTarget.objects.filter(
-        period_type="month", period_key=period_key
-    ).exclude(shop_name="").values("shop_name", "platform"):
-        shop = str(row["shop_name"]).strip()
-        plat = str(row["platform"] or "").strip()
-        if shop and shop not in shop_platform:
-            shop_platform[shop] = plat
-
-    for row in FinanceTarget.objects.filter(
-        period_type="month", period_key=period_key, category=""
-    ).exclude(shop_name="").values("shop_name", "platform"):
-        shop = str(row["shop_name"]).strip()
-        plat = str(row["platform"] or "").strip()
-        if shop and shop not in shop_platform:
-            shop_platform[shop] = plat
+    _add_target_shops(shop_platform, list(
+        FinanceTarget.objects.filter(period_type="month", period_key=period_key, category="")
+        .exclude(shop_name="").order_by("platform", "shop_name").values("shop_name", "platform")
+    ))
 
     return sorted(
         shop_platform.items(),
@@ -865,6 +861,7 @@ def _discover_shops_http(
     period_key: str,
     *,
     sales_agg: dict[str, Any] | None = None,
+    target_rows: list[dict[str, Any]] | None = _UNREAD,
 ) -> list[tuple[str, str]]:
     shop_platform: dict[str, str] = {}
     agg = sales_agg if sales_agg is not None else _fetch_sales_report_consumer_http(month_start, report_date)
@@ -876,28 +873,9 @@ def _discover_shops_http(
         if shop:
             shop_platform[shop] = plat if plat and plat != "未分类" else shop_platform.get(shop, "")
 
-    year_i, month_i = (int(p) for p in period_key.split("-", 1))
-    for row in _fetch_finance_erp_targets_http(year_i, month_i) or []:
-        shop = str(row.get("shopName") or row.get("shop_name") or "").strip()
-        plat = str(row.get("platform") or "").strip()
-        if shop and shop not in shop_platform:
-            shop_platform[shop] = plat
-
-    fin_rows = _query_dataset_records_all(
-        _finance_reader_base(),
-        "rows_finance_targets_scoped",
-        columns=["shop_name", "platform"],
-        filters=[
-            {"field": "period_type", "op": "eq", "value": "month"},
-            {"field": "period_key", "op": "eq", "value": period_key},
-            {"field": "category", "op": "eq", "value": ""},
-        ],
-    )
-    for row in fin_rows:
-        shop = str(row.get("shop_name") or "").strip()
-        plat = str(row.get("platform") or "").strip()
-        if shop and shop not in shop_platform:
-            shop_platform[shop] = plat
+    if target_rows is _UNREAD:
+        target_rows = _fetch_month_targets_http(period_key)
+    _add_target_shops(shop_platform, target_rows or [])
 
     return sorted(
         shop_platform.items(),
@@ -914,91 +892,64 @@ def _load_targets(period_key: str, shop_platforms: list[tuple[str, str]]) -> dic
         return _load_targets_http(period_key, shop_platforms)
 
 
-def _load_targets_orm(period_key: str, shop_platforms: list[tuple[str, str]]) -> dict[str, dict[str, object]]:
-    shops = [s for s, _p in shop_platforms]
+def _apply_month_targets(
+    shop_platforms: list[tuple[str, str]], rows: list[dict[str, Any]]
+) -> dict[str, dict[str, object]]:
+    """One master row per report shop: exact (platform, shop) first, else an unambiguous name."""
+    by_name: dict[str, list[dict[str, Any]]] = {}
+    for row in rows:
+        name = str(row.get("shop_name") or "").strip()
+        if name:
+            by_name.setdefault(name, []).append(row)
     out: dict[str, dict[str, object]] = {
-        s: {"target_cents": None, "promo_ratio_target": None, "manager": ""} for s in shops
+        shop: {"target_cents": None, "promo_ratio_target": None, "manager": ""} for shop, _platform in shop_platforms
     }
-    if not shops:
-        return out
-
-    cand_to_canonical: dict[str, str] = {}
-    all_cands: list[str] = []
-    for s, p in shop_platforms:
-        for cand in _netshop_shop_candidates(s, p):
-            cand_to_canonical.setdefault(cand, s)
-            all_cands.append(cand)
-
-    for t in FinanceTarget.objects.filter(
-        period_type="month", period_key=period_key, shop_name__in=all_cands, category=""
-    ):
-        canon = cand_to_canonical.get(t.shop_name, t.shop_name)
-        if canon not in out:
-            continue
-        entry = out[canon]
-        if t.manager:
-            entry["manager"] = t.manager.strip()
-        if t.promotion_fee_ratio_bps:
-            entry["promo_ratio_target"] = float(t.promotion_fee_ratio_bps) / 10_000.0
-        if t.sales_target_cents:
-            entry["target_cents"] = int(t.sales_target_cents)
-
-    for et in FinanceErpTarget.objects.filter(
-        period_type="month", period_key=period_key, shop_name__in=all_cands
-    ):
-        canon = cand_to_canonical.get(et.shop_name, et.shop_name)
-        if canon in out and et.sales_target_cents is not None:
-            out[canon]["target_cents"] = int(et.sales_target_cents)
+    # Each master row feeds one report shop, otherwise the total counts its goal twice.
+    # Shops named exactly like the goal claim it before alias (天猫- prefix) matches.
+    claimed: set[int] = set()
+    matched: set[str] = set()
+    for aliases in (False, True):
+        for shop, platform in shop_platforms:
+            if shop in matched:
+                continue
+            names = _netshop_shop_candidates(shop, platform) if aliases else [shop]
+            matches = [row for name in names for row in by_name.get(name, []) if id(row) not in claimed]
+            exact = [row for row in matches if platform and str(row.get("platform") or "").strip() == platform]
+            row = exact[0] if exact else matches[0] if len(matches) == 1 else None
+            if row is None:
+                continue
+            claimed.add(id(row))
+            matched.add(shop)
+            entry = out[shop]
+            if row.get("manager"):
+                entry["manager"] = str(row["manager"]).strip()
+            if row.get("promotion_fee_ratio_bps"):
+                entry["promo_ratio_target"] = float(row["promotion_fee_ratio_bps"]) / 10_000.0
+            if row.get("sales_target_cents"):
+                entry["target_cents"] = int(row["sales_target_cents"])
     return out
 
 
-def _load_targets_http(period_key: str, shop_platforms: list[tuple[str, str]]) -> dict[str, dict[str, object]]:
-    shops = [s for s, _p in shop_platforms]
-    out: dict[str, dict[str, object]] = {
-        s: {"target_cents": None, "promo_ratio_target": None, "manager": ""} for s in shops
-    }
-    if not shops:
-        return out
+def _load_targets_orm(period_key: str, shop_platforms: list[tuple[str, str]]) -> dict[str, dict[str, object]]:
+    names = [cand for shop, platform in shop_platforms for cand in _netshop_shop_candidates(shop, platform)]
+    rows = list(
+        FinanceTarget.objects.filter(
+            period_type="month", period_key=period_key, category="", shop_name__in=names
+        ).order_by("platform", "shop_name").values(*_TARGET_COLUMNS)
+    ) if names else []
+    return _apply_month_targets(shop_platforms, rows)
 
-    cand_to_canonical: dict[str, str] = {}
-    for s, p in shop_platforms:
-        for cand in _netshop_shop_candidates(s, p):
-            cand_to_canonical.setdefault(cand, s)
 
-    fin_rows = _query_dataset_records_all(
-        _finance_reader_base(),
-        "rows_finance_targets_scoped",
-        columns=["shop_name", "manager", "sales_target_cents", "promotion_fee_ratio_bps"],
-        filters=[
-            {"field": "period_type", "op": "eq", "value": "month"},
-            {"field": "period_key", "op": "eq", "value": period_key},
-            {"field": "category", "op": "eq", "value": ""},
-        ],
-    )
-    for row in fin_rows:
-        raw_shop = str(row.get("shop_name") or "").strip()
-        canon = cand_to_canonical.get(raw_shop)
-        if canon not in out:
-            continue
-        entry = out[canon]
-        if row.get("manager"):
-            entry["manager"] = str(row["manager"]).strip()
-        if row.get("promotion_fee_ratio_bps"):
-            entry["promo_ratio_target"] = float(row["promotion_fee_ratio_bps"]) / 10_000.0
-        if row.get("sales_target_cents"):
-            entry["target_cents"] = int(row["sales_target_cents"])
-
-    year_i, month_i = (int(p) for p in period_key.split("-", 1))
-    erp_targets = _fetch_finance_erp_targets_http(year_i, month_i)
-    if erp_targets is None:
+def _load_targets_http(
+    period_key: str, shop_platforms: list[tuple[str, str]], *, target_rows: list[dict[str, Any]] | None = _UNREAD
+) -> dict[str, dict[str, object]]:
+    if not shop_platforms:
+        return {}
+    rows = _fetch_month_targets_http(period_key) if target_rows is _UNREAD else target_rows
+    out = _apply_month_targets(shop_platforms, rows or [])
+    if rows is None:
         for entry in out.values():
-            entry["erp_target_unavailable"] = True
-    for row in erp_targets or []:
-        raw_shop = str(row.get("shopName") or row.get("shop_name") or "").strip()
-        canon = cand_to_canonical.get(raw_shop)
-        val = row.get("salesTargetCents") if "salesTargetCents" in row else row.get("sales_target_cents")
-        if canon in out and val is not None:
-            out[canon]["target_cents"] = int(val)
+            entry["target_unavailable"] = True
     return out
 
 
@@ -1474,13 +1425,18 @@ def build(
     period_key = f"{day.year:04d}-{day.month:02d}"
 
     sales_agg_cache: dict[str, Any] | None = None
+    target_read_failed = False
     if _is_split_workflow_role():
         sales_agg_cache = _fetch_sales_report_consumer_http(month_start, day)
-        shop_platforms = _discover_shops_http(month_start, day, period_key, sales_agg=sales_agg_cache)
+        # One read feeds both the shop list and the goals, so a failure cannot hide between them.
+        target_rows = _fetch_month_targets_http(period_key)
+        target_read_failed = target_rows is None
+        shop_platforms = _discover_shops_http(month_start, day, period_key, sales_agg=sales_agg_cache, target_rows=target_rows)
+        targets = _load_targets_http(period_key, shop_platforms, target_rows=target_rows)
     else:
         shop_platforms = _discover_shops(month_start, day, period_key)
+        targets = _load_targets(period_key, shop_platforms)
     shops = [s for s, _p in shop_platforms]
-    targets = _load_targets(period_key, shop_platforms)
     ads = _load_promotion_metrics(shop_platforms, month_start, day)
     visitors_by_shop = _load_visitor_conversion(shop_platforms, month_start, day)
 
@@ -1683,7 +1639,7 @@ def build(
             "target_missing": not has_target,
             "mixed_jd_tmall": mixed_jd_tmall,
             "missing_days": any_missing_days,
-            "erp_target_unavailable": any(bool(t.get("erp_target_unavailable")) for t in targets.values()),
+            "target_unavailable": target_read_failed or any(bool(t.get("target_unavailable")) for t in targets.values()),
             "conversion_blank_reason": (
                 "mixed_jd_tmall"
                 if mixed_jd_tmall
@@ -1793,8 +1749,8 @@ def render_html(data: dict[str, object]) -> tuple[str, int, int]:
     notices = []
     if missing_labels:
         notices.append(f"数据未完整提示：缺失模块【{'、'.join(str(m) for m in missing_labels)}】")
-    if (data["total"].get("flags") or {}).get("erp_target_unavailable"):
-        notices.append("ERP 店铺目标读取失败，月度目标与完成进度可能不准")
+    if (data["total"].get("flags") or {}).get("target_unavailable"):
+        notices.append("店铺月度目标读取失败，月度目标与完成进度可能不准，仅有目标的店铺可能未列出")
     banner_h = 36 if notices else 0
 
     def _calc_height(blks: list[dict[str, object]]) -> int:

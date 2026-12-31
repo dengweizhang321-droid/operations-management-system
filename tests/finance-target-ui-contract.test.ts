@@ -69,7 +69,9 @@ test("finance target form preserves the platform+shop composite identity and dis
   assert.match(sales, /label: `\$\{item\.platform\} · \$\{item\.name\}`/);
   assert.match(sales, /options\.pagination\?\.shops\.truncated[\s\S]*?店铺选项已设上限/);
   assert.match(route, /const platform = String\(body\.platform/);
-  assert.match(route, /月度或年度目标必须选择有效平台/);
+  assert.match(route, /Boolean\(platform\) !== Boolean\(shopName\)/);
+  assert.match(route, /const companyWide = periodType !== "project" && !platform;/);
+  assert.match(sales, /公司整体 · 全项目整盘目标/);
 });
 
 test("finance target list is decoupled from slow admin-only options while full stays compatible", async () => {
@@ -84,7 +86,7 @@ test("finance target list is decoupled from slow admin-only options while full s
   assert.match(route, /financeOptions/);
   assert.match(route, /const \[financeResult, salesCategories\] = await Promise\.all\(/, "default full response must remain compatible");
 
-  assert.match(sales, /finance\/targets\?view=items&page=\$\{targetPage\}&pageSize=100/);
+  assert.match(sales, /finance\/targets\?view=items&page=\$\{targetPage\}&pageSize=100&periodType=/);
   assert.match(sales, /if \(!canManageTargets\) return;[\s\S]*?finance\/targets\?view=options/);
   assert.match(sales, /useEffect\(\(\) => \{ void loadTargets\(\); return \(\) => targetRequestControllerRef\.current\?\.abort\(\); \}, \[loadTargets\]\)/);
   assert.match(sales, /if \(optionsLoadedRef\.current\) return;\s*void loadOptions\(\);\s*return \(\) => optionsRequestControllerRef\.current\?\.abort\(\);\s*\}, \[canManageTargets, loadOptions\]\)/, "options have an independent effect and cannot block target-list settlement");

@@ -40,14 +40,16 @@ function parseTarget(body: Record<string, unknown>): FinanceTargetInput {
   if (periodType === "project" && (!periodKey || periodKey.length > 100)) throw new PublicApiError(400, "invalid_request", "请输入不超过 100 字的项目名称");
   const shopName = String(body.shopName ?? "").trim();
   const platform = String(body.platform ?? "").trim();
-  if (periodType !== "project" && (!shopName || shopName.length > 100)) throw new PublicApiError(400, "invalid_request", "月度或年度目标必须选择有效店铺");
-  if (periodType !== "project" && (!platform || platform.length > 100)) throw new PublicApiError(400, "invalid_request", "月度或年度目标必须选择有效平台");
+  if (periodType !== "project" && (shopName.length > 100 || platform.length > 100)) throw new PublicApiError(400, "invalid_request", "平台或店铺名称不能超过 100 字");
+  if (periodType !== "project" && Boolean(platform) !== Boolean(shopName)) throw new PublicApiError(400, "invalid_request", "店铺目标须同时选择平台与店铺；公司整体目标二者留空");
+  // 月度/年度目标平台与店铺同时留空表示公司整体，不区分品类。
+  const companyWide = periodType !== "project" && !platform;
   if (body.id !== undefined && typeof body.id !== "string") throw new PublicApiError(400, "invalid_request", "目标 ID 必须为字符串");
   const id = typeof body.id === "string" ? body.id.trim() : "";
   if (id.length > 128) throw new PublicApiError(400, "invalid_request", "目标 ID 长度超出限制");
   if (!id && body.expectedVersion !== undefined) throw new PublicApiError(400, "invalid_request", "新建目标不能携带 expectedVersion");
   const expectedVersion = id ? requirePositiveSafeIntegerNumber(body.expectedVersion, "expectedVersion") : undefined;
-  const category = periodType === "project" ? "" : String(body.category ?? "").trim();
+  const category = periodType === "project" || companyWide ? "" : String(body.category ?? "").trim();
   const manager = String(body.manager ?? "").trim();
   if (category.length > 100) throw new PublicApiError(400, "invalid_request", "品类名称不能超过 100 字");
   if (manager.length > 120) throw new PublicApiError(400, "invalid_request", "负责人不能超过 120 字");

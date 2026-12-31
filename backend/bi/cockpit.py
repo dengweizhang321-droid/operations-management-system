@@ -100,7 +100,8 @@ def goals(sales, target_source):
         filters = sales["filters"]
         company = next((row for row in scoped if not row["platform"] and not row["shopName"]), None) if not filters["platform"] and not filters["shop"] else None
         selected = [row for row in scoped if row["platform"] and row["shopName"] and (not filters["platform"] or row["platform"] == filters["platform"]) and (not filters["shop"] or row["shopName"] == filters["shop"])]
-        planned = [company] if company else selected
+        # A shop row may carry only profit or rate goals; its sales must not inflate the numerator.
+        planned = [company] if company else [row for row in selected if row["salesTargetCents"] > 0] or selected
         target = _safe(sum(row["salesTargetCents"] for row in planned)) if planned else None
         def value(key):
             if key not in windows:
@@ -130,7 +131,7 @@ def goals(sales, target_source):
             "progressChangePp": ((current - previous) / target * 100) if kind == "year" and completion is not None and previous is not None and previous_ok else None,
             "sourceTargetIds": [row["id"] for row in planned]})
     return {"basis": "erp_net_sales", "periods": rows, "items": items, "sourceStatus": target_source["status"],
-        "disclosure": "公司目标优先；否则仅已明确设置ERP目标店铺进入完成率分子分母。目标不线性摊月、不复制财报目标。实际日期覆盖不足时不计算完成率"}
+        "disclosure": "目标进度页、BI 晨会驾驶舱与销售日报共用同一套主目标；各模块实际完成值按各自页面已标注的实际口径（财报月度汇总 / ERP 净销售额含配件 / 销售日报净销售额不含配件及赠品配件）对照计算。本页实际值为 ERP 净销售额（含配件）。公司整体目标优先；否则仅已设销售目标的店铺进入完成率分子分母。目标不线性摊月，实际日期覆盖不足时不计算完成率"}
 
 
 def read_cockpit(principal, options):

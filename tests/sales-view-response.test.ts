@@ -40,3 +40,11 @@ test("malformed business regions never reach sales rendering", () => {
   const options = fixture("options").options; options.shops[0] = null;
   assert.equal(validTargetOptions(options), false);
 });
+
+test("target ledger guard binds monthly pages to the requested month", () => {
+  const list = fixture("targets");
+  for (const item of list.items) { item.periodType = "month"; item.periodKey = "2026-10"; item.platform = ""; item.shopName = ""; }
+  assert.equal(validTargetList(list, "2026-10", 1), true);
+  assert.equal(validTargetList(list, "2026-09", 1), false);
+  assert.equal(validTargetList(list, "2026", 1), false);
+});

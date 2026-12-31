@@ -614,7 +614,8 @@ def get_finance_analysis(
     target_details = filtered_targets[:1_000]
     month_targets = _target_totals([item for item in filtered_targets if item.period_type == "month"])
     year_targets = _target_totals([item for item in filtered_targets if item.period_type == "year"])
-    legacy_gap = sum(1 for item in period_candidates if not item.platform and resolved_target_platform(item) is None)
+    # Company-wide goals (no platform and no shop) are intentional, not legacy gaps.
+    legacy_gap = sum(1 for item in period_candidates if not item.platform and item.shop_name and resolved_target_platform(item) is None)
     project_total = FinanceTarget.objects.filter(period_type="project").count()
     project_targets = list(FinanceTarget.objects.filter(period_type="project").order_by("-updated_at", "-id")[:100])
 

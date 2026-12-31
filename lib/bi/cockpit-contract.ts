@@ -144,7 +144,7 @@ export function decodeBiCockpit(value: unknown): BiCockpit {
   const goals = record(root.goals);
   if (goals.basis !== "erp_net_sales" || boundedArray(goals.periods, 2).length !== 2) throw new Error("BI目标口径无效");
   for (const row of goals.periods as unknown[]) { const item = record(row); for (const key of ["targetCents", "actualCents"]) number(item[key], true, true); for (const key of ["completion", "pace", "mom", "yoy", "progressChangePp"]) number(item[key]); }
-  for (const row of boundedArray(goals.items, 200)) { const item = record(row); if (item.basis !== "erp_net_sales") throw new Error("财报目标不能当ERP目标"); number(item.salesTargetCents, false, true); number(item.version, false, true); }
+  for (const row of boundedArray(goals.items, 1000)) { const item = record(row); if (item.basis !== "erp_net_sales") throw new Error("财报目标不能当ERP目标"); number(item.salesTargetCents, false, true); number(item.version, false, true); }
   const sources = record(root.sources);
   for (const key of ["targets", "operations", "inventory", "flow"]) {
     const source = record(sources[key]);

@@ -48,8 +48,10 @@ export function validFinanceTarget(value: unknown): boolean {
       "promotionFeeRatioBps", "stagnantInventoryTargetCents"]);
 }
 
-export function validTargetList(value: unknown, year: string, page: number): boolean {
-  return record(value) && rows(value.items, (item) => record(item) && validFinanceTarget(item) && item.periodType === "year" && item.periodKey === year)
+/** periodKey is YYYY for annual rows or YYYY-MM for monthly rows. */
+export function validTargetList(value: unknown, periodKey: string, page: number): boolean {
+  const periodType = periodKey.length === 7 ? "month" : "year";
+  return record(value) && rows(value.items, (item) => record(item) && validFinanceTarget(item) && item.periodType === periodType && item.periodKey === periodKey)
     && pagination(value.pagination, (value.items as unknown[]).length) && record(value.pagination)
     && value.pagination.page === page && value.pagination.pageSize === 100;
 }

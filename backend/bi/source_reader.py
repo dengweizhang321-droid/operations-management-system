@@ -107,7 +107,7 @@ def _read_once(principal, source, params, *, deadline, budget_seconds=8):
             data = json.loads(b"".join(chunks).decode("utf8"), object_pairs_hook=_unique)
             if not isinstance(data, dict) or data.get("schemaVersion") != schema:
                 raise ValueError("schema")
-            if source == "targets" and (data.get("year") != params["year"] or data.get("month") != params["month"] or data.get("basis") != "erp_net_sales" or data.get("complete") is not True or not isinstance(data.get("items"), list) or len(data["items"]) > 200):
+            if source == "targets" and (data.get("year") != params["year"] or data.get("month") != params["month"] or data.get("basis") != "erp_net_sales" or data.get("complete") is not True or not isinstance(data.get("items"), list) or len(data["items"]) > 1000):
                 raise ValueError("target scope")
             if source == "targets":
                 for row in data["items"]:

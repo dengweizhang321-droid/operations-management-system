@@ -79,8 +79,12 @@ def validate_target_payload(payload: object) -> dict[str, object]:
             raise FinanceApiError("编辑经营目标必须提供有效的 expectedVersion")
     elif expected_version is not None:
         raise FinanceApiError("新建目标不能携带 expectedVersion")
-    platform = "" if period_type == "project" else _text(payload.get("platform", ""), "平台", 100, required=True)
-    shop_name = "" if period_type == "project" else _text(payload.get("shopName", ""), "店铺", 100, required=True)
+    platform = "" if period_type == "project" else _text(payload.get("platform", ""), "平台", 100)
+    shop_name = "" if period_type == "project" else _text(payload.get("shopName", ""), "店铺", 100)
+    if bool(platform) != bool(shop_name):
+        raise FinanceApiError("店铺目标须同时选择平台与店铺；公司整体目标二者留空")
+    # Both empty on a month/year goal means the company-wide goal, which has no category.
+    company_wide = period_type != "project" and not platform
     return {
         "id": identifier,
         "expectedVersion": expected_version,
@@ -88,7 +92,7 @@ def validate_target_payload(payload: object) -> dict[str, object]:
         "periodKey": period_key,
         "platform": platform,
         "shopName": shop_name,
-        "category": "" if period_type == "project" else _text(payload.get("category", ""), "品类", 100),
+        "category": "" if period_type == "project" or company_wide else _text(payload.get("category", ""), "品类", 100),
         "manager": _text(payload.get("manager", ""), "负责人", 120),
         "salesTargetCents": _nonnegative_integer(payload.get("salesTargetCents"), "销售额目标", MAX_TARGET_AMOUNT_CENTS),
         "profitTargetCents": _nonnegative_integer(payload.get("profitTargetCents"), "利润目标", MAX_TARGET_AMOUNT_CENTS),

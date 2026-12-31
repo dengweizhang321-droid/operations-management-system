@@ -6,6 +6,7 @@ import { useAiPageDetails } from "./ai-page-context-provider";
 import type { FinanceTarget } from "./module-view-shared";
 import { formatCurrencyFromCents } from "./module-view-shared";
 import { requestJson } from "@/lib/http/api-client";
+import { TARGET_BASIS_NOTE } from "@/lib/finance/target-basis-note";
 import { validAnnualProgress } from "@/lib/sales/view-response";
 import { BulletGoalBar, MonthCoverageDots } from "./ui/analytics/analytics-primitives";
 
@@ -150,7 +151,7 @@ export default function FinanceAnnualProgressView({ year, refreshKey, canManageT
 
   return <section className="panel finance-shop-panel" aria-busy={loading}>
     <div className="finance-panel-heading">
-      <div><span className="eyebrow">ANNUAL SHOP TARGETS</span><h2>店铺年度目标进度</h2><p>{year} 年累计财报对照全年目标；金额、比率均按已完成月份汇总后计算。</p></div>
+      <div><span className="eyebrow">ANNUAL SHOP TARGETS</span><h2>店铺年度目标进度</h2><p>{year} 年累计财报对照全年目标；金额、比率均按已完成月份汇总后计算。{TARGET_BASIS_NOTE}</p></div>
       <div className="ar-ctx-right">
         <span className="soft-tag">{data?.cutoffMonth ? `财报截至 ${data.cutoffMonth}${timePace !== null ? `（${isPastYear ? "年度已结束 100.0%" : `时间进度 ${(timePace * 100).toFixed(1)}%`}）` : ""}` : "暂无财报截止月份"}</span>
         <button type="button" className="row-action" disabled={loading} onClick={() => setRetry((value) => value + 1)}>刷新年度进度</button>

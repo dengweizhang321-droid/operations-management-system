@@ -22,6 +22,8 @@ type ExportedFinanceTarget = {
 
 function readExportRow(item: ExportedFinanceTarget): AnnualTargetExportRow | null {
   if (String(item.periodType ?? "") !== "year") return null;
+  // 公司整体目标不属于店铺年度表，导出后无法回导。
+  if (!String(item.platform ?? "") && !String(item.shopName ?? "")) return null;
   return {
     platform: String(item.platform ?? ""),
     shopName: String(item.shopName ?? ""),
