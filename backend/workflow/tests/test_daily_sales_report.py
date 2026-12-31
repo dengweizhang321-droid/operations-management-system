@@ -285,12 +285,12 @@ class DailySalesReportTests(TestCase):
         self.assertEqual(shops, [("甲店", "京东")])
         self.assertEqual(only["甲店"], {"target_cents": None, "promo_ratio_target": 0.09, "promo_weight_cents": 0, "manager": "王五"})
 
-    def test_alias_duplicate_is_counted_once_and_never_becomes_a_second_shop(self) -> None:
+    def test_alias_goals_are_each_counted_once_and_never_become_a_second_shop(self) -> None:
         rows = [self.goal("天猫", "甲店", 10_000), self.goal("天猫", "天猫-甲店", 20_000)]
         for sales in ([("天猫-甲店", "天猫")], []):
             shops, loaded = self.apply(sales, rows)
             self.assertEqual(shops, [("天猫-甲店", "天猫")])
-            self.assertEqual(loaded["天猫-甲店"]["target_cents"], 20_000)
+            self.assertEqual(loaded["天猫-甲店"]["target_cents"], 30_000)
         _shops, alias_only = self.apply([("天猫-甲店", "天猫")], rows[:1])
         self.assertEqual(alias_only["天猫-甲店"]["target_cents"], 10_000)
 
@@ -301,7 +301,7 @@ class DailySalesReportTests(TestCase):
             _shops, loaded = self.apply(pairs, ordered)
             self.assertEqual((loaded["甲店"]["target_cents"], loaded["天猫-甲店"]["target_cents"]), (7, 100))
         shops, loaded = self.apply([], rows + [self.goal("天猫", "天猫-甲店", 100)])
-        self.assertEqual(sorted((shop, loaded[shop]["target_cents"]) for shop, _p in shops), [("天猫-甲店", 100), ("甲店", 7)])
+        self.assertEqual(sorted((shop, loaded[shop]["target_cents"]) for shop, _p in shops), [("天猫-甲店", 200), ("甲店", 7)])
 
     def test_zero_exact_goal_does_not_drop_the_positive_alias_goal(self) -> None:
         rows = [self.goal("天猫", "甲店", 0), self.goal("天猫", "天猫-甲店", 100)]
@@ -349,6 +349,52 @@ class DailySalesReportTests(TestCase):
         source = {"status": "ready", "data": finance_erp_targets.read_targets("2026", "2026-12")}
         month = goals(sales, source)["periods"][1]
         self.assertEqual((month["targetCents"], month["completion"]), (30_000, 0.5))
+
+    def test_same_platform_alias_goals_give_report_and_bi_one_denominator(self) -> None:
+        rows = [self.goal("天猫", "甲店", 10_000), self.goal("天猫", "天猫-甲店", 20_000)]
+        for sales in ([("甲店", "天猫")], [("天猫-甲店", "天猫")], [("甲店", "天猫"), ("天猫-甲店", "天猫")], []):
+            for ordered in (rows, rows[::-1]):
+                _shops, loaded = self.apply(sales, ordered)
+                self.assertEqual(sum(entry["target_cents"] or 0 for entry in loaded.values()), 30_000, (sales, ordered))
+
+    def _add_two_platform_shop(self) -> None:
+        FinanceTarget.objects.all().delete()
+        for identifier, platform, cents in (("jd", "京东", 10_000), ("tm", "天猫", 20_000)):
+            FinanceTarget.objects.create(id=identifier, period_type="month", period_key="2026-12", platform=platform,
+                shop_name="甲店", category="", sales_target_cents=cents, created_at="x", updated_at="x")
+        _add_sale(key="jd-sale", bdate=self.day1, platform="京东", shop="甲店", amount_cents=5_000)
+        _add_sale(key="tm-sale", bdate=self.day1, platform="天猫", shop="甲店", amount_cents=10_000)
+
+    def test_merged_shop_collects_promotion_from_both_platforms(self) -> None:
+        self._add_two_platform_shop()
+        for platform, spend in (("京东", 1_000), ("天猫", 2_000)):
+            NetshopPromotionShopDaily.objects.create(platform=platform, shop_name="甲店", business_date=self.day1.isoformat(),
+                source="promo", spend_cents=spend, net_transaction_amount_cents=0, source_batch_id=f"p-{spend}", rebuilt_at="x")
+        _bump_netshop_revision("two-platform-promo")
+        data = dsr.build(self.day1, now=datetime(2026, 12, 2, 13, 0, tzinfo=SHANGHAI))
+        self.assertEqual([row["shop"] for row in data["shops"]], ["甲店"])
+        for row in (data["shops"][0], data["total"]):
+            self.assertEqual((row["target"], row["progress"], row["ad_mtd"], row["ad_day"]), (300.0, 0.5, 30.0, 30.0))
+            self.assertAlmostEqual(row["ad_ratio"], 0.2)
+            self.assertIsNone(row["visitor_conversion_rate"])
+            self.assertIsNone(row["visitors"])
+        self.assertTrue(data["total"]["flags"]["mixed_jd_tmall"])
+        self.assertEqual(data["shops"][0]["flags"]["conversion_blank_reason"], "mixed_jd_tmall")
+
+    def test_http_raw_promotion_fallback_is_decided_per_platform(self) -> None:
+        day = self.day1.isoformat()
+
+        def rows(_base, dataset, **_kwargs):
+            if dataset == "rows_netshop_promotion_shop_daily":
+                return [{"platform": "京东", "shop_name": "甲店", "business_date": day, "spend_cents": 1_000}]
+            if dataset == "rows_netshop_import_batches":
+                return [{"id": "b", "status": "completed"}]
+            return [{"platform": platform, "shop_name": "甲店", "business_date": day, "spend_cents": spend,
+                     "last_import_batch_id": "b"} for platform, spend in (("京东", 1_000), ("天猫", 2_000))]
+
+        with patch.object(dsr, "_query_dataset_records_all", side_effect=rows):
+            out = dsr._load_promotion_metrics_http([("甲店", "京东"), ("甲店", "天猫")], self.day1, self.day1)
+        self.assertEqual((out["甲店"]["mtd_spend_cents"], out["甲店"]["day_spend_cents"]), (3_000, 3_000))
 
     def test_unreadable_or_malformed_target_rows_are_unavailable(self) -> None:
         good = self.goal("京东", "甲店", 1)

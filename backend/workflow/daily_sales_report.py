@@ -951,13 +951,8 @@ def _load_targets(
 
 
 def _combine_targets(shop: str, rows: list[dict[str, Any]]) -> dict[str, object]:
-    """Fold the goals of one merged shop: one goal per platform, positive sales goals first."""
-    per_platform: dict[str, dict[str, Any]] = {}
-    for row in sorted(rows, key=lambda row: (int(row.get("sales_target_cents") or 0) <= 0, row["shop_name"] != shop, row["shop_name"])):
-        kept = per_platform.setdefault(row["platform"], row)
-        if kept is not row:
-            logger.warning("日报忽略重复的别名目标：%s · %s", row["platform"], row["shop_name"])
-    ordered = [per_platform[platform] for platform in sorted(per_platform, key=_platform_rank)]
+    """Fold every goal claimed by one report shop, so the report's denominator equals BI's."""
+    ordered = sorted(rows, key=lambda row: (_platform_rank(row["platform"]), row["shop_name"] != shop, row["shop_name"]))
     positive = [row for row in ordered if int(row.get("sales_target_cents") or 0) > 0]
     relevant = positive or ordered
     managers = [str(row.get("manager") or "").strip() for row in relevant]
@@ -1039,6 +1034,7 @@ def _load_promotion_metrics_orm(
 
     index = _netshop_shop_index(shop_platforms)
     all_names = sorted({name for _platform, name in index})
+    covered: set[tuple[str, str]] = set()  # (platform, shop) already served by the daily aggregate
 
     ms, rd = month_start.isoformat(), report_date.isoformat()
 
@@ -1059,10 +1055,11 @@ def _load_promotion_metrics_orm(
             out[canon]["mtd_spend_cents"] += int(row["spend"] or 0)
             out[canon]["mtd_order_cents"] += int(row["orders"] or 0)
             out[canon]["has_source"] = True
+            covered.add((row["platform"], canon))
 
     # Fallback to completed NetshopRow promotion facts for shops without NetshopPromotionShopDaily
-    fallback_shops = {s for s in shops if not out[s]["has_source"]}
-    fallback_names = sorted({name for (_platform, name), s in index.items() if s in fallback_shops})
+    fallback = {key: s for key, s in index.items() if (key[0], s) not in covered}
+    fallback_names = sorted({name for _platform, name in fallback})
     if fallback_names:
         completed = NetshopImportBatch.objects.filter(
             id=OuterRef("last_import_batch_id"), status="completed"
@@ -1075,15 +1072,15 @@ def _load_promotion_metrics_orm(
             business_date__lte=rd,
         ).filter(Exists(completed))
         for row in promo_qs.filter(business_date=rd).values("platform", "shop_name").annotate(spend=Sum("spend_cents")):
-            canon = index.get((row["platform"], row["shop_name"]))
-            if canon in fallback_shops:
+            canon = fallback.get((row["platform"], row["shop_name"]))
+            if canon in out:
                 out[canon]["day_spend_cents"] += int(row["spend"] or 0)
                 out[canon]["has_source"] = True
         for row in promo_qs.values("platform", "shop_name").annotate(
             spend=Sum("spend_cents"), orders=Sum("net_transaction_amount_cents")
         ):
-            canon = index.get((row["platform"], row["shop_name"]))
-            if canon in fallback_shops:
+            canon = fallback.get((row["platform"], row["shop_name"]))
+            if canon in out:
                 out[canon]["mtd_spend_cents"] += int(row["spend"] or 0)
                 out[canon]["mtd_order_cents"] += int(row["orders"] or 0)
                 out[canon]["has_source"] = True
@@ -1115,6 +1112,7 @@ def _load_promotion_metrics_http(
             {"field": "business_date", "op": "lte", "value": rd},
         ],
     )
+    covered: set[tuple[str, str]] = set()
     for row in agg_rows:
         canon = index.get((str(row.get("platform") or ""), str(row.get("shop_name") or "").strip()))
         if canon not in out:
@@ -1124,10 +1122,12 @@ def _load_promotion_metrics_http(
         out[canon]["mtd_spend_cents"] += spend
         out[canon]["mtd_order_cents"] += orders
         out[canon]["has_source"] = True
+        covered.add((str(row.get("platform") or ""), canon))
         if str(row.get("business_date") or "") == rd:
             out[canon]["day_spend_cents"] += spend
 
-    if any(not out[s]["has_source"] for s in shops):
+    fallback = {key: s for key, s in index.items() if (key[0], s) not in covered}
+    if any((platform, s) not in covered for s, platform in shop_platforms):
         batches = _query_dataset_records_all(
             netshop_base,
             "rows_netshop_import_batches",
@@ -1153,12 +1153,11 @@ def _load_promotion_metrics_http(
                 {"field": "business_date", "op": "lte", "value": rd},
             ],
         )
-        fallback_shops = {s for s in shops if not out[s]["has_source"]}
         for row in raw_rows:
             if str(row.get("last_import_batch_id") or "") not in completed_ids:
                 continue
-            canon = index.get((str(row.get("platform") or ""), str(row.get("shop_name") or "").strip()))
-            if canon not in fallback_shops:
+            canon = fallback.get((str(row.get("platform") or ""), str(row.get("shop_name") or "").strip()))
+            if canon not in out:
                 continue
             spend = int(row.get("spend_cents") or 0)
             orders = int(row.get("net_transaction_amount_cents") or 0)
@@ -1500,7 +1499,13 @@ def build(
         shop_platforms = _discover_shops(month_start, day, period_key, platforms=shop_platform_sets)
         targets = _load_targets(period_key, shop_platforms, platforms=shop_platform_sets)
     shops = [s for s, _p in shop_platforms]
-    ads = _load_promotion_metrics(shop_platforms, month_start, day)
+    # A merged same-name shop collects promotion from each JD/Tmall platform it sells on.
+    ad_pairs = [
+        (shop, value)
+        for shop, platform in shop_platforms
+        for value in sorted((v for v in shop_platform_sets.get(shop, ()) if "京东" in v or "天猫" in v), key=_platform_rank) or [platform]
+    ]
+    ads = _load_promotion_metrics(ad_pairs, month_start, day)
     visitors_by_shop = _load_visitor_conversion(shop_platforms, month_start, day)
 
     # Query SalesOrderLine for MTD & single day
@@ -1610,11 +1615,13 @@ def build(
             total_trend[i] += v
 
         vinfo = visitors_by_shop[shop]
+        selling_platforms = shop_platform_sets.get(shop) or {platform}
+        shop_mixed = any("京东" in v for v in selling_platforms) and any("天猫" in v for v in selling_platforms)
         conv_rate = compute_conversion_rate(
             buyers=vinfo["buyers"],
             visitors=vinfo["visitors"],
             has_missing_days=bool(vinfo["has_missing_days"]),
-            platforms={platform},
+            platforms=selling_platforms,
         )
 
         shop_out.append(
@@ -1633,7 +1640,7 @@ def build(
                     _ratio(ad_mtd_yuan, mtd_amount if mtd_amount > 0 else None), 6
                 ),
                 "ad_roi": _round_opt(_ratio(ad_order_yuan, ad_mtd_yuan), 4),
-                "visitors": vinfo["visitors"],
+                "visitors": None if shop_mixed else vinfo["visitors"],
                 "buyers": vinfo["buyers"],
                 "visitor_conversion_rate": conv_rate,
                 "missing_days": vinfo["missing_days"],
@@ -1642,7 +1649,9 @@ def build(
                     "ad_source": _ad_source(platform, bool(ad["has_source"])),
                     "target_missing": target_yuan is None,
                     "conversion_blank_reason": (
-                        "missing_days"
+                        "mixed_jd_tmall"
+                        if shop_mixed
+                        else "missing_days"
                         if vinfo["has_missing_days"]
                         else ("no_visitors" if conv_rate is None else None)
                     ),
@@ -1657,7 +1666,7 @@ def build(
     total_ad_mtd_yuan = round(total_ad_mtd_cents / 100.0, 2)
     total_ad_order_yuan = round(total_ad_order_cents / 100.0, 2)
 
-    platforms_present = {p for _s, p in shop_platforms if p}
+    platforms_present = {p for _s, p in shop_platforms if p}.union(*shop_platform_sets.values())
     any_missing_days = any(bool(visitors_by_shop[s]["has_missing_days"]) for s in shops)
     total_visitors = sum(int(visitors_by_shop[s]["visitors"] or 0) for s in shops)
     total_buyers = sum(int(visitors_by_shop[s]["buyers"] or 0) for s in shops)
