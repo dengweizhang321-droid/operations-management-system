@@ -614,6 +614,51 @@ def refresh_before_closing(principal: Principal, plan_id: str) -> None:
         _recalculate_after_action(principal, plan)
 
 
+def refresh_many_before_closing(principal: Principal, plans: list[ReplenishmentPlanItem]) -> None:
+    """批量取消/结单前按需刷新到货数：去重货号并按每批 25 个共用上下文，异常记录日志不阻断。"""
+    tracked = [plan for plan in plans if plan.status == "confirmed" and is_tracked(plan.warehouse)]
+    if not tracked or not InventoryArrivalState.objects.exists():
+        return
+    try:
+        described = describe(tracked)
+        codes = list(dict.fromkeys(plan.product_code for plan in tracked))
+        source = _current_source()
+        tokens = dict(
+            InventoryArrivalState.objects.filter(warehouse=WAREHOUSE, product_code__in=codes)
+            .values_list("product_code", "source_token")
+        )
+        stale_codes: list[str] = []
+        dates_by_code: dict[str, list[date]] = defaultdict(list)
+        seen_stale: set[str] = set()
+        for plan in tracked:
+            code = plan.product_code
+            dates_by_code[code].append(effective_order_date(plan))
+            token = tokens.get(code)
+            needed = (
+                described[plan.id]["calcStatus"] in {"stale", "failed"}
+                or (token is not None and token != source)
+            )
+            if needed and code not in seen_stale:
+                seen_stale.add(code)
+                stale_codes.append(code)
+    except Exception:
+        logger.exception("Arrival batch freshness check before closing failed")
+        return
+    for start in range(0, len(stale_codes), MAX_LIMIT):
+        batch = stale_codes[start:start + MAX_LIMIT]
+        extra_dates = tuple(d for code in batch for d in dates_by_code[code])
+        try:
+            context = _load_context(principal, batch, extra_dates)
+        except Exception:
+            logger.exception("Arrival batch context load before closing failed")
+            continue
+        for code in batch:
+            try:
+                _recalculate_product(context, code, tuple(dates_by_code[code]))
+            except Exception:
+                logger.exception("Arrival batch recalculation before closing failed for a product")
+
+
 def _source_changed(product_code: str) -> bool:
     """这个货品上次计算之后，库存或销售换过。状态看不出这一点，结束时记数要单独比。"""
     token = InventoryArrivalState.objects.filter(

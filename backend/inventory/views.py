@@ -16,7 +16,7 @@ from django.views.decorators.http import require_GET, require_POST, require_http
 
 from sales.auth import Principal, PrincipalEnvelopeError, verify_principal
 
-from . import bulk_hold, replenishment_reply, replenishment_run
+from . import bulk_hold, replenishment_reply, replenishment_run, replenishment_submit
 from .replenishment_review import with_submitted
 from .replenishment_table import read_approval_settings, save_approval_settings
 from .consumers import execute_consumer_query, validate_consumer_request
@@ -647,8 +647,8 @@ def _submission_request(principal: Principal, body: dict) -> dict[str, object]:
     if set(body) != common | extra:
         raise InventoryApiError("备货提交请求无效")
     raw_rows = body["rows"]
-    if not isinstance(raw_rows, list) or not 1 <= len(raw_rows) <= 20:
-        raise InventoryApiError("一次提交 1 到 20 条备货计划")
+    if not isinstance(raw_rows, list) or not 1 <= len(raw_rows) <= replenishment_submit.MAX_ROWS:
+        raise InventoryApiError(f"一次提交 1 到 {replenishment_submit.MAX_ROWS} 条备货计划")
     if not isinstance(body["acknowledgeStale"], bool):
         raise InventoryApiError("acknowledgeStale 必须是布尔值")
     if not isinstance(body["allowRepeat"], bool):

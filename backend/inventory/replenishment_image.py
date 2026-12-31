@@ -1,4 +1,4 @@
-"""备货审批的附图：一张审批里的全部货品列成表，每张图最多 15 行。
+"""备货审批的附图：一张审批里的全部货品列成表，按货品数动态分页（15/30/40 行）。
 
 数据是从钉钉备货表读回来的那份，这里只排版和算合计。
 """
@@ -20,6 +20,21 @@ from .errors import InventoryApiError
 
 
 ROWS_PER_IMAGE = 15
+
+
+def rows_per_image(count: int) -> int:
+    if count <= 30:
+        return 15
+    if count <= 120:
+        return 30
+    return 40
+
+
+def page_count(count: int) -> int:
+    if count < 2:
+        return 0
+    per_page = rows_per_image(count)
+    return (count + per_page - 1) // per_page
 WIDTH = 1400
 ROW_HEIGHT = 48
 LINE_HEIGHT = 18
@@ -57,7 +72,7 @@ def _lines(value: object, width: int) -> int:
 def _row_height(row: dict, columns: Sequence[tuple[str, str, int]]) -> int:
     lines = max(
         _lines(clean_notes(row.get(key)) if key == "notes" else row.get(key), size)
-        for _, key, size in columns if key in ("productName", "notes"))
+        for _, key, size in columns if key in ("productName", "supplier", "notes"))
     return max(ROW_HEIGHT, lines * LINE_HEIGHT + 12)
 
 
@@ -67,9 +82,12 @@ def clean_notes(value: object) -> str:
 
 
 def _columns(rows: Sequence[dict]) -> list[tuple[str, str, int]]:
-    """(标题, 行里的键, 列宽)。品牌、下单日期只在各行不同时单独成列。"""
+    """(标题, 行里的键, 列宽)。供应商、品牌、下单日期只在各行不同时单独成列。"""
     columns = [("序号", "index", 48), ("备货编号", "no", 110), ("货品编号", "productCode", 150),
-               ("货品名称", "productName", 300), ("备货类型", "planType", 84)]
+               ("货品名称", "productName", 300)]
+    if len({row.get("supplier") for row in rows if row.get("supplier")}) > 1:
+        columns.append(("供应商", "supplier", 180))
+    columns.append(("备货类型", "planType", 84))
     if len({row.get("brand") for row in rows}) > 1:
         columns.append(("品牌", "brand", 80))
     columns += [("现有库存", "stock", 76), ("近30天销量", "sales30d", 92), ("备货数量", "quantity", 80),
@@ -100,7 +118,8 @@ def pages(snapshot: dict, generated_at: str) -> list[Page]:
         facts.append(("下单日期", rows[0].get("orderDate")))
     facts_line = "".join(f"<span>{label}：{_show(value)}</span>" for label, value in facts)
     width = max(WIDTH, sum(size for _, _, size in columns) + 48)
-    count = (len(rows) + ROWS_PER_IMAGE - 1) // ROWS_PER_IMAGE
+    per_page = rows_per_image(len(rows))
+    count = page_count(len(rows))
     header = "".join(f'<th style="width:{size}px">{label}</th>' for label, _, size in columns)
     quantity_at = next(index for index, column in enumerate(columns) if column[1] == "quantity")
 
@@ -115,10 +134,10 @@ def pages(snapshot: dict, generated_at: str) -> list[Page]:
         json.dumps([common, data], ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")).hexdigest()[:8]
     result = []
     for page in range(count):
-        part = rows[page * ROWS_PER_IMAGE:(page + 1) * ROWS_PER_IMAGE]
+        part = rows[page * per_page:(page + 1) * per_page]
         body, heights = [], [_row_height(row, columns) for row in part]
         for offset, row in enumerate(part):
-            number = page * ROWS_PER_IMAGE + offset + 1
+            number = page * per_page + offset + 1
             main = number == 1
             cells = []
             for _, key, _ in columns:
@@ -140,7 +159,7 @@ main{{width:{width}px;padding:20px 24px 12px}}h1{{margin:0;height:34px;font-size
 table{{border-collapse:collapse;table-layout:fixed;width:100%}}th,td{{border:1px solid #abc4b4;padding:0 6px;text-align:center;font-size:13px}}
 th{{height:40px;background:#396149;color:#fff}}td{{height:{ROW_HEIGHT}px}}
 td div{{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:{MAX_LINES};overflow:hidden;line-height:{LINE_HEIGHT}px;word-break:break-all;white-space:pre-line}}
-td.c-productName,td.c-notes{{text-align:left}}tr.main td{{background:#dcefe2}}em{{display:block;font-style:normal;color:#396149;font-weight:700;font-size:11px}}
+td.c-productName,td.c-supplier,td.c-notes{{text-align:left}}tr.main td{{background:#dcefe2}}em{{display:block;font-style:normal;color:#396149;font-weight:700;font-size:11px}}
 tr.sum td{{height:36px;background:#f1f5f2;font-weight:700}}
 footer{{display:flex;justify-content:space-between;height:32px;align-items:center;color:#6e7e74;font-size:12px}}
 </style></head><body><main><h1>备货明细 · {html.escape(main_no)} · 共 {len(rows)} 个货品，合计 {total} 件</h1>
@@ -159,8 +178,9 @@ def render(
 ) -> list[tuple[str, bytes]]:
     files = []
     for page in pages(snapshot, generated_at):
+        scale = 1 if page.height > 4096 else 2
         try:
-            content, _ = renderer(page.html, width=page.width, height=page.height, scale_factor=2,
+            content, _ = renderer(page.html, width=page.width, height=page.height, scale_factor=scale,
                                   timeout=45, error_label="备货附图")
         except CommandError as error:
             logger.warning("replenishment_image_failed")

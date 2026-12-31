@@ -396,19 +396,27 @@ class ApprovalTable:
                 raise _unavailable(f"钉钉字段“{field['name']}”已变化，请管理员重新核验映射")
 
     def _records(self, record_ids: Sequence[str], field_ids: Sequence[str]) -> dict[str, dict[str, object]]:
-        payload = self.gateway.cli.run(
-            "aitable", "record", "query", *self._location(),
-            "--record-ids", ",".join(record_ids), "--field-ids", ",".join(field_ids),
-        )
-        rows = _data(payload).get("records")
-        if not isinstance(rows, list) or any(
-            not isinstance(row, dict) or not isinstance(row.get("cells"), dict) for row in rows
-        ):
-            raise _unavailable("钉钉备货记录读取失败")
-        found = {str(row.get("recordId")): row["cells"] for row in rows}
-        missing = [record_id for record_id in record_ids if record_id not in found]
-        if missing:
-            raise _unavailable(f"钉钉备货表里有 {len(missing)} 行读不到")
+        unique_ids = list(dict.fromkeys(record_ids))
+        if not unique_ids:
+            return {}
+        found: dict[str, dict[str, object]] = {}
+        field_ids_arg = ",".join(field_ids)
+        for start in range(0, len(unique_ids), 100):
+            chunk = unique_ids[start:start + 100]
+            payload = self.gateway.cli.run(
+                "aitable", "record", "query", *self._location(),
+                "--record-ids", ",".join(chunk), "--field-ids", field_ids_arg,
+            )
+            rows = _data(payload).get("records")
+            if not isinstance(rows, list) or any(
+                not isinstance(row, dict) or not isinstance(row.get("cells"), dict) for row in rows
+            ):
+                raise _unavailable("钉钉备货记录读取失败")
+            chunk_found = {str(row.get("recordId")): row["cells"] for row in rows}
+            missing = [record_id for record_id in chunk if record_id not in chunk_found]
+            if missing:
+                raise _unavailable(f"钉钉备货表里有 {len(missing)} 行读不到")
+            found.update(chunk_found)
         return found
 
     def _cells_of(self, record_id: str, *keys: str) -> dict[str, object]:
@@ -455,6 +463,7 @@ class ApprovalTable:
                 "planId": plan.id, "recordId": plan.dingtalk_record_id, "no": number,
                 "productCode": read("productCode"), "productName": read("productName"),
                 "brand": brand.get("name", "") if isinstance(brand, dict) else "",
+                "supplier": str(read("supplier") or "").strip(),
                 "planType": read("planType") or "",
                 "orderDate": str(read("orderDate") or "")[:10],
                 "stock": _number(read("currentStockQuantity")), "sales30d": _number(read("sales30dQuantity")),
@@ -464,6 +473,28 @@ class ApprovalTable:
                 "approvalUrl": self._text("approvalUrl", cells.get(self._id("approvalUrl"))),
             })
         return sorted(rows, key=lambda row: int(re.search(r"\d+$", row["no"]).group()))
+
+    def mismatched_plans(
+        self, plans: Sequence[ReplenishmentPlanItem],
+    ) -> list[tuple[ReplenishmentPlanItem, int | float | None]]:
+        """批量查表比对，一次取回（自动百行分片），避免逐行 N+1 查表。"""
+        linked = [plan for plan in plans if plan.dingtalk_record_id]
+        if not linked:
+            return []
+        fields = self.gateway.target.fields
+        qty_field_id = fields["plannedQuantity"]["id"]
+        records = self._records(
+            [plan.dingtalk_record_id for plan in linked],
+            [field["id"] for field in fields.values()],
+        )
+        mismatched: list[tuple[ReplenishmentPlanItem, int | float | None]] = []
+        for plan in linked:
+            cells = records[plan.dingtalk_record_id]
+            try:
+                self.gateway._verify_record({"cells": cells}, self.gateway._cells(plan))
+            except InventoryApiError:
+                mismatched.append((plan, _number(cells.get(qty_field_id))))
+        return mismatched
 
     def _attached(self, record_id: str) -> list[tuple[str, int | None]]:
         value = self._cells_of(record_id, "attachments").get(self._id("attachments"))

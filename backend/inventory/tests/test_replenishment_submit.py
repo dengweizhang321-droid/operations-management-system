@@ -66,12 +66,19 @@ class Directory:
 
 
 class GroupingTests(SimpleTestCase):
-    def test_rows_share_one_approval_only_when_all_six_match(self):
-        same = [row("P1"), row("P2", brand="特睿思", planType="新品首单", orderDate="2026-12-20")]
-        self.assertEqual(len(submit.group_rows(same)), 1)
+    def test_rows_share_one_approval_when_five_keys_match_and_suppliers_merge(self):
+        same = [
+            row("P1"),
+            row("P2", supplier="工厂乙", brand="特睿思", planType="新品首单", orderDate="2026-12-20"),
+            row("P3", supplier="工厂丙"),
+        ]
+        groups = submit.group_rows(same)
+        self.assertEqual(len(groups), 1)
+        self.assertEqual(groups[0].suppliers, ("工厂甲", "工厂乙", "工厂丙"))
+        self.assertEqual(groups[0].supplier, "工厂甲、工厂乙 等 3 家")
         for field, value in (
             ("buyer", "王采购"), ("operatorName", "赵运营"), ("warehouse", "京东自营实物仓"),
-            ("requiresInspection", True), ("department", "另一组"), ("supplier", "工厂乙"),
+            ("requiresInspection", True), ("department", "另一组"),
         ):
             with self.subTest(field=field):
                 groups = submit.group_rows([row("P1"), row("P2", **{field: value})])
@@ -79,13 +86,20 @@ class GroupingTests(SimpleTestCase):
                                  [["P1"], ["P2"]])
 
     def test_order_follows_the_instruction_and_spaces_do_not_split(self):
-        rows = [row("P3", supplier="工厂乙"), row("P1"), row("P2", supplier=" 工厂乙 ", buyer="张采购 ")]
+        rows = [
+            row("P3", warehouse="京东自营实物仓", supplier="工厂乙"),
+            row("P1", warehouse="广东仓", supplier="工厂甲"),
+            row("P2", warehouse=" 京东自营实物仓 ", buyer="张采购 ", supplier=" 工厂乙 "),
+            row("P4", warehouse="广东仓", supplier="工厂丙"),
+        ]
         groups = submit.group_rows(rows)
-        self.assertEqual([(group.supplier, [item["productCode"] for item in group.rows]) for group in groups],
-                         [("工厂乙", ["P3", "P2"]), ("工厂甲", ["P1"])])
+        self.assertEqual(
+            [(group.warehouse, group.supplier, [item["productCode"] for item in group.rows]) for group in groups],
+            [("京东自营实物仓", "工厂乙", ["P3", "P2"]), ("广东仓", "工厂甲、工厂丙（共 2 家）", ["P1", "P4"])],
+        )
         self.assertEqual((groups[0].buyer, groups[0].operator, groups[0].warehouse,
                           groups[0].department, groups[0].requires_inspection),
-                         ("张采购", "李运营", "广东仓", "运营组", False))
+                         ("张采购", "李运营", "京东自营实物仓", "运营组", False))
 
 
 class CheckTests(SimpleTestCase):
@@ -133,12 +147,13 @@ class CheckTests(SimpleTestCase):
         self.assertEqual(len(problems), 1)
         self.assertIn("P1：钉钉里没有唯一的“运营组”", problems[0])
 
-    def test_more_than_twenty_rows_or_none_is_refused(self):
-        for rows in ([], [row(f"P{index}") for index in range(21)]):
+    def test_more_than_three_hundred_rows_or_none_is_refused(self):
+        for rows in ([], [row(f"P{index}") for index in range(301)]):
             with self.subTest(count=len(rows)):
                 problems = submit.check_rows(rows, Directory())
                 self.assertEqual(len(problems), 1)
-                self.assertIn("20", problems[0])
+                self.assertIn("300", problems[0])
+        self.assertEqual(submit.check_rows([row(f"P{index}") for index in range(300)], Directory()), [])
 
     def test_dingtalk_being_down_is_not_reported_as_a_data_problem(self):
         with self.assertRaises(InventoryApiError) as context:

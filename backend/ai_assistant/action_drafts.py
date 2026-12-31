@@ -480,6 +480,8 @@ def _validate_kind_payload(action_kind: str, payload: dict[str, Any]) -> dict[st
             ],
             "subAction",
         )
+        if sub_action == "batch_create_plans" and isinstance(payload.get("items"), list) and len(payload["items"]) > 200:
+            raise AiError("批量新建备货计划最多 200 条 items 明细", "invalid_request", 400)
         out = dict(payload)
         out["subAction"] = sub_action
         return out

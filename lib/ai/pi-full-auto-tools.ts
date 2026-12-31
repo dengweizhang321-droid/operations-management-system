@@ -23,7 +23,7 @@ export const executeInventoryPlanInputSchema = {
         "update_inventory_settings",
       ],
       description:
-        "库存备货计划与广东入仓监控辅助配置动作（严禁修改底层库存/库龄原始快照）：batch_create_plans=批量新建1-200项备货计划，create_single_plan=单条新建备货计划，update_plan_status=流转或调整已有备货计划状态/数量，sync_plan_to_dingtalk=同步备货计划至钉钉，notify_replenishment_group=发送备货计划汇总至备货群并@采购员，submit_replenishment=新建备货计划并提交钉钉审批再发备货群（仅钉钉私聊、必须本人输确认码，一次1-20条，字段同 batch_create_plans；仅当用户明确要求“提交审批”时使用；只需用户提供货品编码、备货数量、采购员姓名、预计消耗天数即可直接生成草稿，仓库默认广东仓、部门默认志高项目组、下单日期默认当天、备货类型默认常规备货、对应运营默认发起人本人、默认不验货、近30天无销量按0、无品牌默认志高，均由系统自动补齐并在确认卡明示；用户口述任意项均以用户为准；若用户同时提供货品名称，须先核对与编码一致），update_guangdong_item/supplier/category_rules/watchlist=维护广东仓监控配置，update_inventory_settings=调整库存补货运营参数。",
+        "库存备货计划与广东入仓监控辅助配置动作（严禁修改底层库存/库龄原始快照）：batch_create_plans=批量新建1-200项备货计划，create_single_plan=单条新建备货计划，update_plan_status=流转或调整已有备货计划状态/数量，sync_plan_to_dingtalk=同步备货计划至钉钉，notify_replenishment_group=发送备货计划汇总至备货群并@采购员，submit_replenishment=新建备货计划并提交钉钉审批再发备货群（仅钉钉私聊、必须本人输确认码，一次1-300条，同采购+运营+仓库+部门+是否验货时即使跨多家供应商也自动合并发起 1 张审批、1 条群消息、1 个确认码，切勿因超过 20 条或跨供应商而拆分多次调用，字段同 batch_create_plans；仅当用户明确要求“提交审批”时使用；只需用户提供货品编码、备货数量、采购员姓名、预计消耗天数即可直接生成草稿，仓库默认广东仓、部门默认志高项目组、下单日期默认当天、备货类型默认常规备货、对应运营默认发起人本人、默认不验货、近30天无销量按0、无品牌默认志高，均由系统自动补齐并在确认卡明示；用户口述任意项均以用户为准；若用户同时提供货品名称，须先核对与编码一致），update_guangdong_item/supplier/category_rules/watchlist=维护广东仓监控配置，update_inventory_settings=调整库存补货运营参数。",
     },
     title: { type: "string", minLength: 1, maxLength: 200, description: "操作标题（便于展示在回执卡或待确认卡）。" },
     summary: { type: "string", maxLength: 600, description: "操作摘要（仓库、采购员、品项数、总件数等）。" },
@@ -45,8 +45,8 @@ export const executeInventoryPlanInputSchema = {
     items: {
       type: "array",
       minItems: 1,
-      maxItems: 200,
-      description: "batch_create_plans 时的 1–200 条备货品项明细。",
+      maxItems: 300,
+      description: "batch_create_plans 为 1–200 条、submit_replenishment 为 1–300 条备货品项明细。",
       items: {
         type: "object",
         properties: {

@@ -49,9 +49,9 @@ class ReadRowsTests(TableCase):
         self.assertEqual([row["no"] for row in rows], ["备货3021", "备货3022"])
         self.assertEqual(rows[1], {
             "planId": second.id, "recordId": "rec3022", "no": "备货3022", "productCode": "P2",
-            "productName": "测试货品", "brand": "特睿思", "planType": "日常备货", "orderDate": "2026-09-03",
-            "stock": 3, "sales30d": 1, "quantity": 7, "coverageDays": 180, "arrivalDate": "2026-09-10",
-            "notes": rows[1]["notes"], "approvalStatus": "", "approvalUrl": "",
+            "productName": "测试货品", "brand": "特睿思", "supplier": "供应商甲", "planType": "日常备货",
+            "orderDate": "2026-09-03", "stock": 3, "sales30d": 1, "quantity": 7, "coverageDays": 180,
+            "arrivalDate": "2026-09-10", "notes": rows[1]["notes"], "approvalStatus": "", "approvalUrl": "",
         })
         self.assertIn(second.id, rows[1]["notes"])
 

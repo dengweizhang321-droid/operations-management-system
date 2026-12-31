@@ -8,8 +8,9 @@ from zoneinfo import ZoneInfo
 
 from django.utils import timezone
 
-from . import action_drafts, action_outcomes, business_actions, dingtalk, models as m, pi_full_auto
+from . import action_drafts, action_outcomes, business_actions, dingtalk, dingtalk_display, models as m, pi_full_auto
 from . import replenishment_actions, replenishment_ticker, system_actions
+from inventory import replenishment_submit
 from .policy import AiError
 from .project_models import AiConfirmedActionDraft
 from .test_business_actions import INV
@@ -716,3 +717,289 @@ class MinimalSubmitDefaultsTests(SubmitCase):
         self.assertEqual(normal_rows[0]["planType"], "常规")
         self.assertEqual(normal_rows[0]["department"], "")
         self.assertIsNone(normal_rows[0]["orderDate"])
+
+
+class Scale300AndThreeTierSummaryTests(SubmitCase):
+    """300 款跨厂合单确认卡三档自适应、第 299 款防篡改、超限拒单与大列表折叠测试。"""
+
+    def setUp(self):
+        super().setUp()
+        self.tamper_index: int | None = None
+        self.tamper_qty: int = 999
+        self.custom_suppliers: tuple[str, ...] = ("工厂A", "工厂B", "工厂C", "工厂D")
+        original_writer = self.writer
+
+        def multi_supplier_writer(payload):
+            if payload["action"] == "preview":
+                original_writer.calls.append(payload)
+                rows_out = []
+                auto_filled_out = []
+                for idx, row in enumerate(payload["rows"]):
+                    qty = self.tamper_qty if self.tamper_index == idx else row["plannedQuantity"]
+                    sup = self.custom_suppliers[idx % len(self.custom_suppliers)]
+                    out_row = {
+                        "productCode": row["productCode"],
+                        "productName": "货品" + row["productCode"],
+                        "brand": "志高",
+                        "supplier": sup,
+                        "warehouse": row["warehouse"],
+                        "buyer": row["buyer"],
+                        "operatorName": row["operatorName"],
+                        "department": row["department"],
+                        "planType": row["planType"],
+                        "orderDate": row["orderDate"],
+                        "requiresInspection": row["requiresInspection"],
+                        "plannedQuantity": qty,
+                        "sales30dQuantity": 0 if idx in getattr(self, "auto_zero_sales_indices", set()) else 30,
+                        "notes": row.get("notes") or "",
+                    }
+                    rows_out.append(out_row)
+                    af_fields = []
+                    if idx in getattr(self, "auto_zero_sales_indices", set()):
+                        af_fields.append("sales30dQuantity")
+                    if idx in getattr(self, "auto_brand_indices", set()):
+                        af_fields.append("brand")
+                    if af_fields:
+                        auto_filled_out.append({
+                            "productCode": row["productCode"],
+                            "warehouse": row["warehouse"],
+                            "fields": af_fields,
+                            "values": {"brand": "志高", "sales30dQuantity": 0},
+                        })
+                total = sum(r["plannedQuantity"] for r in rows_out)
+                groups = replenishment_submit.group_rows(rows_out)
+                approvals = [
+                    {
+                        "buyer": g.buyer,
+                        "operator": g.operator,
+                        "warehouse": g.warehouse,
+                        "supplier": g.supplier,
+                        "suppliers": list(g.suppliers),
+                        "department": g.department,
+                        "requiresInspection": g.requires_inspection,
+                        "count": len(g.rows),
+                        "quantity": sum(int(r["plannedQuantity"]) for r in g.rows),
+                        "mode": "click",
+                        "mainProductCode": g.rows[0]["productCode"],
+                        "productCodes": [r["productCode"] for r in g.rows],
+                    }
+                    for g in groups
+                ]
+                problems = list(original_writer.problems)
+                sha = replenishment_actions.digest({"rows": rows_out})
+                return {
+                    "ok": not problems,
+                    "problems": problems,
+                    "contentSha256": sha,
+                    "repeats": list(original_writer.repeats),
+                    "reminders": list(getattr(original_writer, "reminders", [])),
+                    "autoFilled": auto_filled_out,
+                    "totalQuantity": total,
+                    "rows": rows_out,
+                    "approvals": approvals,
+                    "group": {
+                        "name": "志高/特睿思备货计划群",
+                        "robot": "志高助手",
+                        "mentions": list(dict.fromkeys(r["buyer"] for r in rows_out)),
+                    },
+                }
+            return original_writer(payload)
+
+        self.multi_writer = multi_supplier_writer
+
+    def _request(self, method, base, path, principal, *, payload=None, query="", **kwargs):
+        if path == PATH:
+            return self.multi_writer(payload)
+        return super()._request(method, base, path, principal, payload=payload, query=query, **kwargs)
+
+    def _items(self, count: int, *, notes_at: dict[int, str] | None = None):
+        notes_at = notes_at or {}
+        return [
+            {
+                "productCode": f"P{i + 1:03d}",
+                "plannedQuantity": 10,
+                **({"notes": notes_at[i]} if i in notes_at else {}),
+            }
+            for i in range(count)
+        ]
+
+    def test_tier1_single_approval_cross_supplier_prints_supplier_headings(self):
+        self.custom_suppliers = ("工厂A", "工厂B")
+        summary = self.order((INV, {**ORDER[1], "items": self._items(2)}))
+        self.assertIn("发起 1 张审批", summary)
+        self.assertIn("工厂A：", summary)
+        self.assertIn("工厂B：", summary)
+        self.assertIn("工厂A、工厂B（共 2 家）", summary)
+
+    def test_tier2_medium_batch_lists_all_items_compactly_with_digest_and_dynamic_pages(self):
+        self.custom_suppliers = ("工厂A", "工厂B", "工厂C")
+        items = self._items(85)
+        draft = self.draft(INV, {**ORDER[1], "items": items})
+        summary = draft.summary
+        self.assertLessEqual(len(summary), 1800)
+        self.assertIn("全部 85 款已锁定（核验码", summary)
+        self.assertIn("全部明细做成 3 张图附上", summary)  # page_count(85) == 3
+        self.assertIn("P001×10", summary)
+        self.assertIn("P085×10", summary)
+
+    def test_tier3_300_items_submits_all_300_and_detects_item_299_tampering(self):
+        items = self._items(300, notes_at={5: "加急先发"})
+        summary = self.order((INV, {**ORDER[1], "items": items}))
+        draft = AiConfirmedActionDraft.objects.get()
+        self.assertLessEqual(len(draft.summary), 1800)
+        self.assertIn("共 300 款 3000 件已全量校验锁定（核验码", draft.summary)
+        self.assertIn("全部明细做成 8 张图附上", draft.summary)  # page_count(300) == 8
+        self.assertIn("加急先发", draft.summary)  # 非共享人工备注不折叠
+        self.assertIn("发起 1 张审批", draft.summary)
+
+        # 确认前第 299 款被篡改（位于档 3 折叠区间内）-> 核验码变化拦截执行！
+        self.tamper_index = 298
+        blocked = self.confirm()
+        self.assertEqual(self.writer.of("submit"), [])
+        self.assertNotIn("已开始", blocked)
+
+        # 恢复正常后确认执行 -> 完整下发全部 300 行
+        self.tamper_index = None
+        summary2 = self.order((INV, {**ORDER[1], "items": items}))
+        self.assertIn("确认", summary2)
+        reply = self.confirm()
+        self.assertIn("已开始", reply)
+        (sent,) = self.writer.of("submit")
+        self.assertEqual(len(sent["rows"]), 300)
+
+    def test_301_items_refused_and_35_problems_truncated_and_many_repeats_folded(self):
+        with self.assertRaisesMessage(AiError, "最多 300 个品项"):
+            self.draft(INV, {**ORDER[1], "items": self._items(301)})
+
+        self.writer.problems = [f"P{i:03d}：缺采购" for i in range(1, 36)]
+        with self.assertRaises(AiError) as ctx:
+            self.draft(INV, {**ORDER[1], "items": self._items(5)})
+        self.assertIn("P030：缺采购", str(ctx.exception))
+        self.assertNotIn("P031：缺采购", str(ctx.exception))
+        self.assertIn("另有 5 条问题", str(ctx.exception))
+
+        self.writer.problems = []
+        self.writer.repeats = [f"P{i:03d}（广东仓）：12-26 已随 备货3021 提交 10 件" for i in range(1, 21)]
+        self.writer.reminders = [f"P{i:03d}（广东仓）：另有未完成的计划 20 件" for i in range(1, 21)]
+        summary = self.order((INV, {**ORDER[1], "allowRepeat": True, "items": self._items(20)}), words="再备一次")
+        draft = AiConfirmedActionDraft.objects.get()
+        self.assertLessEqual(len(draft.summary), 1800)
+        self.assertIn("等共 20 项", draft.summary)
+
+    def test_tier3_never_silently_folds_anomalous_row_business_fields(self):
+        items = self._items(300)
+        items[250]["expectedArrivalDate"] = "2029-12-31"
+        items[250]["expectedConsumptionDays"] = 3650
+        draft = self.draft(INV, {**ORDER[1], "items": items})
+        self.assertLessEqual(len(draft.summary), 1800)
+        self.assertIn("P251", draft.summary)
+        self.assertIn("2029-12-31", draft.summary)
+        self.assertIn("3650", draft.summary)
+
+    def test_tier3_multi_approval_always_shows_non_shared_split_dimensions(self):
+        self.custom_suppliers = tuple(f"工厂{i:02d}" for i in range(1, 16))
+        items = self._items(300)
+        items[299]["requiresInspection"] = True
+        items[299]["department"] = "自品牌项目组"
+        items[299]["warehouse"] = "京东自营实物仓"
+        draft = self.draft(INV, {**ORDER[1], "items": items})
+        self.assertLessEqual(len(draft.summary), 1800)
+        self.assertIn("发起审批：2 张", draft.summary)
+        self.assertIn("需验货", draft.summary)
+        self.assertIn("自品牌项目组", draft.summary)
+        self.assertIn("京东自营实物仓", draft.summary)
+
+    def test_extreme_zero_note_300_item_cases_a_b_c_all_fit_summary_and_business_block(self):
+        # Case A：1 张审批、20 家 22 字中文供应商名、20 字符编码、8 款自动补齐销量/品牌 + 重复/未完成提醒
+        self.custom_suppliers = tuple(f"佛山市顺德区特睿思战略合作智能制造工厂第{i:02d}厂" for i in range(1, 21))
+        self.auto_zero_sales_indices = set(range(8))
+        self.auto_brand_indices = set(range(8))
+        self.writer.repeats = [f"LONG-CODE-20261230-{i:02d}（广东仓）：12-26 已随 备货3021 提交 10 件" for i in range(1, 10)]
+        self.writer.reminders = [f"LONG-CODE-20261230-{i:02d}（广东仓）：另有未完成的计划 20 件" for i in range(1, 10)]
+        items_a = [{"productCode": f"LONG-CODE-20261230-{i:03d}", "plannedQuantity": 10} for i in range(1, 301)]
+        self.order((INV, {**ORDER[1], "allowRepeat": True, "items": items_a}), words="再备一次")
+        draft_a = AiConfirmedActionDraft.objects.order_by("-created_at").first()
+        block_a = dingtalk_display.business_block(draft_a, "", False)
+        self.assertLessEqual(len(draft_a.summary), 1800)
+        self.assertLessEqual(len(block_a), 2600)
+        self.assertEqual(len(self.codes()), 1)
+
+        # Case B：1 张审批、12 家 35 字中文供应商名、46 字符编码
+        self.auto_zero_sales_indices = set()
+        self.auto_brand_indices = set()
+        self.writer.repeats = []
+        self.writer.reminders = []
+        self.custom_suppliers = tuple(
+            f"广东省佛山市顺德区容桂街道高新技术产业园特睿思核心协作智能家电总装制造有限公司第{i:02d}厂"[:35]
+            for i in range(1, 13)
+        )
+        items_b = [{"productCode": f"ULTRA-LONG-SKU-IDENTIFIER-20261230-BATCH-{i:05d}", "plannedQuantity": 10} for i in range(1, 301)]
+        draft_b = self.draft(INV, {**ORDER[1], "items": items_b})
+        block_b = dingtalk_display.business_block(draft_b, "", False)
+        self.assertLessEqual(len(draft_b.summary), 1800)
+        self.assertLessEqual(len(block_b), 2600)
+
+        # Case C：300 款跨 6 名采购拆 6 张审批、20 家供应商
+        self.custom_suppliers = tuple(f"协作工厂{i:02d}" for i in range(1, 21))
+        buyers = ("采购一", "采购二", "采购三", "采购四", "采购五", "采购六")
+        items_c = [
+            {"productCode": f"C{i:03d}", "plannedQuantity": 10, "buyer": buyers[i % 6]}
+            for i in range(1, 301)
+        ]
+        draft_c = self.draft(INV, {**ORDER[1], "items": items_c})
+        block_c = dingtalk_display.business_block(draft_c, "", False)
+        self.assertLessEqual(len(draft_c.summary), 1800)
+        self.assertLessEqual(len(block_c), 2600)
+        self.assertIn("发起审批：6 张", draft_c.summary)
+        for buyer in buyers:
+            self.assertIn(buyer, draft_c.summary)
+
+    def test_web_batch_create_plans_over_200_rejected_at_validation_without_failed_draft(self):
+        before = AiConfirmedActionDraft.objects.count()
+        items_201 = [{"productCode": f"W{i:03d}", "plannedQuantity": 5} for i in range(201)]
+        with self.assertRaisesMessage(AiError, "最多 200 条"):
+            action_drafts._validate_kind_payload(INV, {
+                "subAction": "batch_create_plans",
+                "warehouse": "广东仓",
+                "items": items_201,
+            })
+        self.assertEqual(AiConfirmedActionDraft.objects.count(), before)
+
+    def test_confirmed_reply_shows_long_wait_message_above_40_plans(self):
+        small_item = {"id": "d1", "receipt": {"result": {"subAction": "submit_replenishment", "planIds": ["p"] * 40}}}
+        large_item = {"id": "d2", "receipt": {"result": {"subAction": "submit_replenishment", "planIds": ["p"] * 41}}}
+        self.assertIn("大约几分钟", replenishment_actions.confirmed_reply(small_item, "1234", {}, self.a))
+        reply_large = replenishment_actions.confirmed_reply(large_item, "1234", {}, self.a)
+        self.assertIn("共 41 个货品", reply_large)
+        self.assertIn("需要较长时间", reply_large)
+
+    def test_tier3_always_exposes_plain_majority_mode_values_even_under_k0_collapse(self):
+        # 20 家 22 字中文厂名压迫 Tier 3 退化到 k=0 / supplier_cap 收敛：
+        # 第 1 款正常，第 2–300 款均为高危众数值，两者都必须显式出现在摘要中，不得静默隐身！
+        self.custom_suppliers = tuple(f"佛山市顺德区特睿思战略合作智能制造工厂第{i:02d}厂" for i in range(1, 21))
+        items = [
+            {
+                "productCode": "P001",
+                "plannedQuantity": 10,
+                "planType": "常规备货",
+                "expectedArrivalDate": "2027-01-10",
+                "expectedConsumptionDays": 30,
+            },
+            *[
+                {
+                    "productCode": f"P{i:03d}",
+                    "plannedQuantity": 10,
+                    "planType": "特批清仓备货",
+                    "expectedArrivalDate": "2099-12-31",
+                    "expectedConsumptionDays": 3650,
+                }
+                for i in range(2, 301)
+            ],
+        ]
+        draft = self.draft(INV, {**ORDER[1], "items": items})
+        block = dingtalk_display.business_block(draft, "", False)
+        self.assertLessEqual(len(draft.summary), 1800)
+        self.assertLessEqual(len(block), 2600)
+        for must_show in ("其余普通货品相同：", "特批清仓备货", "2099-12-31", "3650", "P001", "2027-01-10", "30"):
+            with self.subTest(must_show=must_show):
+                self.assertIn(must_show, draft.summary)

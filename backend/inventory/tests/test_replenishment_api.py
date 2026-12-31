@@ -71,8 +71,9 @@ class SubmitApiTests(RunCase):
         data = response.json()
         self.assertEqual(data["problems"], [])
         self.assertEqual(
-            [(a["supplier"], a["count"], a["quantity"], a["mode"], a["mainProductCode"]) for a in data["approvals"]],
-            [("供应商甲", 2, 15, "click", "P1"), ("供应商乙", 1, 7, "click", "P3")])
+            [(a["supplier"], a["suppliers"], a["count"], a["quantity"], a["mode"], a["mainProductCode"])
+             for a in data["approvals"]],
+            [("供应商甲、供应商乙（共 2 家）", ["供应商甲", "供应商乙"], 3, 22, "click", "P1")])
         self.assertEqual((data["totalQuantity"], data["group"]["mentions"], data["inventoryAsOf"]),
                          (22, ["采购甲"], "2026-12-26"))
         self.assertEqual([row["productName"] for row in data["rows"]], ["货品P1", "货品P2", "货品P3"])

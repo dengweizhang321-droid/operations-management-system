@@ -875,11 +875,11 @@ def _inspection(value: object, default: bool) -> bool:
     return value
 
 
-def batch_plan_rows(payload: dict[str, Any]) -> list[dict[str, Any]]:
+def batch_plan_rows(payload: dict[str, Any], *, max_items: int = 200) -> list[dict[str, Any]]:
     """The exact rows a batch creation writes; the DingTalk summary is written from them too."""
     raw_items = payload.get("items")
-    if not isinstance(raw_items, list) or not 1 <= len(raw_items) <= 200:
-        raise AiError("批量新建备货计划必须提供 1–200 条 items 明细", "invalid_request", 400)
+    if not isinstance(raw_items, list) or not 1 <= len(raw_items) <= max_items:
+        raise AiError(f"批量新建备货计划必须提供 1–{max_items} 条 items 明细", "invalid_request", 400)
     default_warehouse = text(str(payload.get("warehouse") or ""), "warehouse", 100, empty=True)
     default_buyer = text(str(payload.get("buyer") or ""), "buyer", 200, empty=True)
     default_operator = text(str(payload.get("operatorName") or ""), "operatorName", 200, empty=True)

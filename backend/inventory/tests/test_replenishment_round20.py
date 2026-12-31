@@ -443,7 +443,7 @@ class B16WordingAndRacesTests(Case):
         self.assertNotEqual(submission.status, "cancelled")
 
     def test_two_factories_wrong_one_does_not_mention_other_even_on_tick(self):
-        plans = self.plans("P1") + self.plans("P2", supplier="供应商乙")
+        plans = self.plans("P1") + self.plans("P2", requires_inspection=False, supplier="供应商乙")
         submission = self.drive(self.submit(plans))
         first, second = self.approvals(submission)
         first_rec, second_rec = self.records(first)[0], self.records(second)[0]
@@ -487,7 +487,7 @@ class B16WordingAndRacesTests(Case):
 class Round21RegressionTests(Case):
     def two_factories_a_wrong(self):
         plans_a = self.plans("P1")
-        plans_b = self.plans("P2", supplier="供应商乙")
+        plans_b = self.plans("P2", requires_inspection=False, supplier="供应商乙")
         submission = self.drive(self.submit(plans_a + plans_b))
         first, second = self.approvals(submission)
         first_rec, second_rec = self.records(first)[0], self.records(second)[0]

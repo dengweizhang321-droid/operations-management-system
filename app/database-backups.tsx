@@ -132,7 +132,7 @@ export default function DatabaseBackups({ canManage }: { canManage: boolean }) {
   const disabled = busy || !!active || !snapshot?.enabled || hasPending;
   return <div className="settings-backups">
     <section className="panel" style={{ padding: 24 }}>
-      <div className="section-header"><div><h2>数据库备份</h2><p>本机最多保留 3 个完整恢复点，受保护备份占用名额。新备份验证成功后再清理旧份。</p></div>
+      <div className="section-header"><div><h2>数据库备份</h2><p>本机日常滚动保留最新 3 个完整恢复点，受保护备份最多保留 2 份且单独计数（不挤占日常名额）。新备份验证成功后再清理旧份。</p></div>
         <button className="primary-button" disabled={disabled} onClick={() => void job("backup")}>立即备份</button></div>
       {snapshot && !snapshot.enabled && <p role="status">备份管理尚待受控上线启用，当前生产备份规则保持原状态。</p>}
       {error && <p className="inventory-feedback-error" role="alert">{error}</p>}

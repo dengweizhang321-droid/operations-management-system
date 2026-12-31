@@ -20,6 +20,8 @@ from .write_requests import lock_active_authority
 logger = logging.getLogger(__name__)
 PLAN_ID_RE = re.compile(r"[A-Za-z0-9._:-]{1,128}")
 MAX_PLAN_COUNT = 50
+GROUP_MARKDOWN_MAX_CHARS = 4600
+GROUP_MARKDOWN_MAX_BYTES = 18500
 APPROVED_GROUP_NAME = "志高/特睿思备货计划群"
 APPROVED_ROBOT_NAME = "志高助手"
 
@@ -166,9 +168,9 @@ class DingTalkGroupGateway:
         return payload
 
 
-def _normalize_plan_ids(value: object) -> list[str]:
-    if not isinstance(value, list) or not 1 <= len(value) <= MAX_PLAN_COUNT:
-        raise InventoryApiError(f"每次请选择 1 到 {MAX_PLAN_COUNT} 条备货计划")
+def _normalize_plan_ids(value: object, *, max_count: int = MAX_PLAN_COUNT) -> list[str]:
+    if not isinstance(value, list) or not 1 <= len(value) <= max_count:
+        raise InventoryApiError(f"每次请选择 1 到 {max_count} 条备货计划")
     result: list[str] = []
     seen: set[str] = set()
     for item in value:
@@ -197,18 +199,16 @@ def _load_plans(plan_ids: list[str]) -> list[ReplenishmentPlanItem]:
     return ordered
 
 
-def _message(
+def _group_plans(
     plans: list[ReplenishmentPlanItem],
-    mention_by_buyer: dict[str, str] | None = None,
-) -> tuple[str, list[str]]:
+) -> list[tuple[str, list[tuple[str, list[ReplenishmentPlanItem]]]]]:
     grouped: dict[str, dict[str, list[ReplenishmentPlanItem]]] = defaultdict(lambda: defaultdict(list))
     for plan in plans:
         buyer = next(name.strip() for name in NAME_SPLIT_RE.split(plan.buyer) if name.strip())
         grouped[buyer][plan.supplier.strip()].append(plan)
-    sections: list[str] = []
+    result: list[tuple[str, list[tuple[str, list[ReplenishmentPlanItem]]]]] = []
     for buyer in sorted(grouped, key=lambda value: value.casefold()):
-        mention = (mention_by_buyer or {}).get(buyer, buyer)
-        lines = [f"@{mention}"]
+        suppliers: list[tuple[str, list[ReplenishmentPlanItem]]] = []
         for supplier in sorted(
             grouped[buyer],
             key=lambda value: (
@@ -217,13 +217,265 @@ def _message(
             ),
         ):
             items = sorted(grouped[buyer][supplier], key=lambda plan: (plan.product_code.casefold(), plan.id))
+            suppliers.append((supplier, items))
+        result.append((buyer, suppliers))
+    return result
+
+
+def _message(
+    plans: list[ReplenishmentPlanItem],
+    mention_by_buyer: dict[str, str] | None = None,
+) -> tuple[str, list[str]]:
+    grouped = _group_plans(plans)
+    sections: list[str] = []
+    for buyer, suppliers in grouped:
+        mention = (mention_by_buyer or {}).get(buyer, buyer)
+        lines = [f"@{mention}"]
+        for supplier, items in suppliers:
             lines.append(f"**▸ {supplier}（{len(items)} 条）**")
             lines.extend(
                 f"{plan.product_code} {plan.product_name}，× {int(plan.planned_quantity)}台"
                 for plan in items
             )
         sections.append("  \n".join(lines))
-    return "\n\n".join(sections), sorted(grouped, key=lambda value: value.casefold())
+    return "\n\n".join(sections), [buyer for buyer, _ in grouped]
+
+
+def _wrap_header_footer(body: str, header: str, footer: str) -> str:
+    if header:
+        body = f"{header}\n\n{body}"
+    if footer:
+        body = f"{body}\n\n{footer}"
+    return body
+
+
+def _fits_group_budget(display: str, provider: str) -> bool:
+    return (
+        len(display) <= GROUP_MARKDOWN_MAX_CHARS
+        and len(provider) <= GROUP_MARKDOWN_MAX_CHARS
+        and len(display.encode("utf-8")) <= GROUP_MARKDOWN_MAX_BYTES
+        and len(provider.encode("utf-8")) <= GROUP_MARKDOWN_MAX_BYTES
+    )
+
+
+def _render_compact_body(
+    grouped: list[tuple[str, list[tuple[str, list[ReplenishmentPlanItem]]]]],
+    mention_by_buyer: dict[str, str] | None,
+    *,
+    limit_per_supplier: int | None,
+    supplier_cap: int | None = None,
+    drop_per_supplier_note: bool = False,
+) -> str:
+    sections: list[str] = []
+    for buyer, suppliers in grouped:
+        mention = (mention_by_buyer or {}).get(buyer, buyer)
+        lines = [f"@{mention}"]
+        shown_suppliers = suppliers if supplier_cap is None else suppliers[:supplier_cap]
+        hidden_suppliers = [] if supplier_cap is None else suppliers[supplier_cap:]
+        for supplier, items in shown_suppliers:
+            sum_qty = sum(int(plan.planned_quantity) for plan in items)
+            lines.append(f"**▸ {supplier}（{len(items)} 条，合计 {sum_qty} 台）**")
+            if limit_per_supplier is None or len(items) <= limit_per_supplier + 1:
+                if limit_per_supplier == 0:
+                    if not drop_per_supplier_note:
+                        lines.append(f"（共 {len(items)} 条、合计 {sum_qty} 台，完整明细见审批单批量附图）")
+                else:
+                    tokens = [f"{plan.product_code}×{int(plan.planned_quantity)}台" for plan in items]
+                    for start in range(0, len(tokens), 12):
+                        lines.append("、".join(tokens[start:start + 12]))
+            elif limit_per_supplier == 0:
+                if not drop_per_supplier_note:
+                    lines.append(f"（共 {len(items)} 条、合计 {sum_qty} 台，完整明细见审批单批量附图）")
+            else:
+                head_tokens = [
+                    f"{plan.product_code}×{int(plan.planned_quantity)}台"
+                    for plan in items[:limit_per_supplier]
+                ]
+                for start in range(0, len(head_tokens), 12):
+                    lines.append("、".join(head_tokens[start:start + 12]))
+                last = items[-1]
+                rest = len(items) - limit_per_supplier - 1
+                lines.append(
+                    f"… {last.product_code}×{int(last.planned_quantity)}台"
+                    f"（本厂其余 {rest} 条已同步钉钉备货管理表，完整明细见审批单批量附图）"
+                )
+        if hidden_suppliers:
+            rem_items = sum(len(items) for _, items in hidden_suppliers)
+            rem_qty = sum(int(p.planned_quantity) for _, items in hidden_suppliers for p in items)
+            lines.append(
+                f"… 另有 {len(hidden_suppliers)} 家供应商（共 {rem_items} 条、合计 {rem_qty} 台，完整明细见审批单批量附图）"
+            )
+        elif drop_per_supplier_note:
+            lines.append("（完整明细见审批单批量附图）")
+        sections.append("  \n".join(lines))
+    return "\n\n".join(sections)
+
+
+def _render_group_pair(
+    plans: list[ReplenishmentPlanItem],
+    buyers: list[str],
+    user_ids: list[str],
+    *,
+    header: str = "",
+    footer: str = "",
+) -> tuple[str, str]:
+    mention_map = dict(zip(buyers, user_ids))
+    # 档 1（默认）：与现行 _message 逐字一致
+    raw_display, _ = _message(plans)
+    raw_provider, _ = _message(plans, mention_map)
+    display1 = _wrap_header_footer(raw_display, header, footer)
+    provider1 = _wrap_header_footer(raw_provider, header, footer)
+    if _fits_group_budget(display1, provider1):
+        return display1, provider1
+
+    grouped = _group_plans(plans)
+    # 档 2（全量紧凑）
+    display2 = _wrap_header_footer(
+        _render_compact_body(grouped, None, limit_per_supplier=None), header, footer,
+    )
+    provider2 = _wrap_header_footer(
+        _render_compact_body(grouped, mention_map, limit_per_supplier=None), header, footer,
+    )
+    if _fits_group_budget(display2, provider2):
+        return display2, provider2
+
+    # 档 3（超长编码兜底）：二分求最大均匀可见条数 K，确保展示版与实发版严格同档同 K
+    max_len = max((len(items) for _, suppliers in grouped for _, items in suppliers), default=1)
+    lo, hi = 1, max(1, max_len - 1)
+    best_pair: tuple[str, str] | None = None
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        d_mid = _wrap_header_footer(
+            _render_compact_body(grouped, None, limit_per_supplier=mid), header, footer,
+        )
+        p_mid = _wrap_header_footer(
+            _render_compact_body(grouped, mention_map, limit_per_supplier=mid), header, footer,
+        )
+        if _fits_group_budget(d_mid, p_mid):
+            best_pair = (d_mid, p_mid)
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    if best_pair is not None:
+        return best_pair
+
+    # 极端多供应商：每厂仅保留标题 + 汇总提示
+    display0 = _wrap_header_footer(
+        _render_compact_body(grouped, None, limit_per_supplier=0), header, footer,
+    )
+    provider0 = _wrap_header_footer(
+        _render_compact_body(grouped, mention_map, limit_per_supplier=0), header, footer,
+    )
+    if _fits_group_budget(display0, provider0):
+        return display0, provider0
+
+    # 超极端兜底：去掉每厂重复提示句，仍超限时二分缩减供应商行数
+    display_min = _wrap_header_footer(
+        _render_compact_body(grouped, None, limit_per_supplier=0, drop_per_supplier_note=True),
+        header, footer,
+    )
+    provider_min = _wrap_header_footer(
+        _render_compact_body(grouped, mention_map, limit_per_supplier=0, drop_per_supplier_note=True),
+        header, footer,
+    )
+    if _fits_group_budget(display_min, provider_min):
+        return display_min, provider_min
+
+    max_sup = max((len(suppliers) for _, suppliers in grouped), default=1)
+    lo_s, hi_s = 1, max_sup
+    best_sup: tuple[str, str] | None = None
+    while lo_s <= hi_s:
+        mid_s = (lo_s + hi_s) // 2
+        d_s = _wrap_header_footer(
+            _render_compact_body(
+                grouped, None, limit_per_supplier=0, supplier_cap=mid_s, drop_per_supplier_note=True,
+            ),
+            header, footer,
+        )
+        p_s = _wrap_header_footer(
+            _render_compact_body(
+                grouped, mention_map, limit_per_supplier=0, supplier_cap=mid_s, drop_per_supplier_note=True,
+            ),
+            header, footer,
+        )
+        if _fits_group_budget(d_s, p_s):
+            best_sup = (d_s, p_s)
+            lo_s = mid_s + 1
+        else:
+            hi_s = mid_s - 1
+    if best_sup is not None:
+        return best_sup
+
+    # 最终采购桶收敛兜底：先缩更长的 header/footer，再对顶行可见 @采购 人数二分收敛（底层 --at-user-ids 仍传全量）
+    total_qty = sum(int(plan.planned_quantity) for plan in plans)
+    supplier_count = len({plan.supplier.strip() for plan in plans if plan.supplier.strip()})
+    summary_line = (
+        f"共 {len(plans)} 条备货计划、合计 {total_qty} 台"
+        f"（涉及 {len(buyers)} 名采购、{supplier_count} 家工厂，完整明细见审批单批量附图）"
+    )
+
+    def _clip(text: str, limit: int) -> str:
+        return text if len(text) <= limit else text[:limit - 1] + "…"
+
+    def _flat_pair(visible_buyers: int, hdr: str, ftr: str) -> tuple[str, str]:
+        if visible_buyers >= len(buyers):
+            d_head = " ".join(f"@{buyer}" for buyer in buyers)
+            p_head = " ".join(f"@{mention_map.get(buyer, buyer)}" for buyer in buyers)
+        elif visible_buyers > 0:
+            d_head = " ".join(f"@{buyer}" for buyer in buyers[:visible_buyers]) + f" 等 {len(buyers)} 名采购"
+            p_head = (
+                " ".join(f"@{mention_map.get(buyer, buyer)}" for buyer in buyers[:visible_buyers])
+                + f" 等 {len(buyers)} 名采购"
+            )
+        else:
+            d_head = p_head = f"涉及 {len(buyers)} 名采购"
+        return (
+            _wrap_header_footer(f"{d_head}  \n{summary_line}", hdr, ftr),
+            _wrap_header_footer(f"{p_head}  \n{summary_line}", hdr, ftr),
+        )
+
+    eff_header, eff_footer = header, footer
+    d_flat, p_flat = _flat_pair(len(buyers), eff_header, eff_footer)
+    if _fits_group_budget(d_flat, p_flat):
+        return d_flat, p_flat
+
+    for cap in (180, 80):
+        if len(eff_header) >= len(eff_footer):
+            if len(eff_header) > cap:
+                eff_header = _clip(eff_header, cap)
+                d_flat, p_flat = _flat_pair(len(buyers), eff_header, eff_footer)
+                if _fits_group_budget(d_flat, p_flat):
+                    return d_flat, p_flat
+            if len(eff_footer) > cap:
+                eff_footer = _clip(eff_footer, cap)
+                d_flat, p_flat = _flat_pair(len(buyers), eff_header, eff_footer)
+                if _fits_group_budget(d_flat, p_flat):
+                    return d_flat, p_flat
+        else:
+            if len(eff_footer) > cap:
+                eff_footer = _clip(eff_footer, cap)
+                d_flat, p_flat = _flat_pair(len(buyers), eff_header, eff_footer)
+                if _fits_group_budget(d_flat, p_flat):
+                    return d_flat, p_flat
+            if len(eff_header) > cap:
+                eff_header = _clip(eff_header, cap)
+                d_flat, p_flat = _flat_pair(len(buyers), eff_header, eff_footer)
+                if _fits_group_budget(d_flat, p_flat):
+                    return d_flat, p_flat
+
+    lo_m, hi_m = 0, len(buyers) - 1
+    best_flat: tuple[str, str] | None = None
+    while lo_m <= hi_m:
+        mid_m = (lo_m + hi_m) // 2
+        d_m, p_m = _flat_pair(mid_m, eff_header, eff_footer)
+        if _fits_group_budget(d_m, p_m):
+            best_flat = (d_m, p_m)
+            lo_m = mid_m + 1
+        else:
+            hi_m = mid_m - 1
+    if best_flat is not None:
+        return best_flat
+    return _flat_pair(0, eff_header, eff_footer)
 
 
 def _assert_send_receipt(payload: dict[str, object]) -> None:
@@ -264,8 +516,9 @@ def build_group_preview(
     chunk_suffix: str = "",
     footer: str = "",
     header: str = "",
+    max_plan_count: int = MAX_PLAN_COUNT,
 ) -> dict[str, object]:
-    plan_ids = _normalize_plan_ids(plan_ids_value)
+    plan_ids = _normalize_plan_ids(plan_ids_value, max_count=max_plan_count)
     group_name = _target_name(target_group_name, "钉钉群", 200)
     resolved_robot_name = _target_name(robot_name, "钉钉机器人", 160)
     if group_name != APPROVED_GROUP_NAME or resolved_robot_name != APPROVED_ROBOT_NAME:
@@ -275,20 +528,12 @@ def build_group_preview(
             status=409,
         )
     plans = _load_plans(plan_ids)
-    message, buyers = _message(plans)
-    if header:
-        message = f"{header}\n\n{message}"
-    if footer:
-        message = f"{message}\n\n{footer}"
+    _, buyers = _message(plans)
     active_gateway = gateway or DingTalkGroupGateway()
     group_id, robot_code, user_ids = active_gateway.preflight(group_name, resolved_robot_name, buyers)
     if len(user_ids) != len(buyers):
         raise InventoryApiError("钉钉采购人员解析结果不完整", code="service_unavailable", status=503)
-    provider_message, _ = _message(plans, dict(zip(buyers, user_ids)))
-    if header:
-        provider_message = f"{header}\n\n{provider_message}"
-    if footer:
-        provider_message = f"{provider_message}\n\n{footer}"
+    message, provider_message = _render_group_pair(plans, buyers, user_ids, header=header, footer=footer)
     token_payload: dict[str, object] = {
         "planIds": sorted(plan_ids),
         "targetGroupName": group_name,

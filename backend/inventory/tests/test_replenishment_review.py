@@ -88,7 +88,7 @@ class CheckTests(ReviewCase):
         self.assertEqual(len(self.fake.commands), before)  # 有结果了就不再读
 
     def test_all_waiting_main_rows_are_read_together_every_half_hour_from_9_to_21(self):
-        submission = self.launched("P1", more=self.plans("P2", supplier="供应商乙"))
+        submission = self.launched("P1", more=self.plans("P2", requires_inspection=False, supplier="供应商乙"))
         first, second = self.approvals(submission)
         start = len(self.reads())
         self.tick(20)
@@ -156,7 +156,7 @@ class CheckTests(ReviewCase):
         self.assertEqual(len(self.reads()), before)
 
     def test_only_the_rejected_one_of_two_is_mentioned(self):
-        submission = self.launched("P1", more=self.plans("P2", supplier="供应商乙"))
+        submission = self.launched("P1", more=self.plans("P2", requires_inspection=False, supplier="供应商乙"))
         first, second = self.approvals(submission)
         self.answer(second, "已撤销")
         (notice,) = self.tick(31)
@@ -164,7 +164,7 @@ class CheckTests(ReviewCase):
         self.assertNotIn(run.main_no(first), notice["text"])
 
     def test_two_rejected_at_once_arrive_in_one_message(self):
-        submission = self.launched("P1", more=self.plans("P2", supplier="供应商乙"))
+        submission = self.launched("P1", more=self.plans("P2", requires_inspection=False, supplier="供应商乙"))
         for approval in self.approvals(submission):
             self.answer(approval, "已撤销")
         (notice,) = self.tick(31)
@@ -213,7 +213,7 @@ class NotifyPurchaseTests(ReviewCase):
         self.assertEqual(len(self.group.sends), 2)
 
     def test_with_two_rejected_it_asks_which_one(self):
-        submission = self.launched("P1", more=self.plans("P2", supplier="供应商乙"))
+        submission = self.launched("P1", more=self.plans("P2", requires_inspection=False, supplier="供应商乙"))
         for approval in self.approvals(submission):
             self.answer(approval, "已撤销")
         self.tick(31)
