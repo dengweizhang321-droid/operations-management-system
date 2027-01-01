@@ -85,6 +85,44 @@ test("error classifier enforces 3-segment failure codes and separates needs_huma
   assert.equal(readback.errorClass, "JD_SELF_OPERATED_IMPORT_READBACK_FAILED");
 });
 
+test("京东自营自动导入：classifyJdSelfOperatedError 只把四个已提交密码/平台拒绝的 reason 判为需人工，其余四个按普通失败重试", () => {
+  for (const [reason, errorClass] of [
+    ["challenge_present", "JD_SELF_OPERATED_LOGIN_CHALLENGE_MANUAL_ACTION"],
+    ["credential_rejected", "JD_SELF_OPERATED_LOGIN_CREDENTIAL_REJECTED"],
+    ["temporarily_locked", "JD_SELF_OPERATED_LOGIN_LOCKED"],
+    ["post_submit_unconfirmed", "JD_SELF_OPERATED_LOGIN_SUBMISSION_UNKNOWN"],
+  ] as const) {
+    assert.deepEqual(
+      classifyJdSelfOperatedError(new JdLoginGateError(`waiting_login：x ${reason}`, reason)),
+      { needsHuman: true, errorClass },
+      reason,
+    );
+  }
+  // Real gate messages: "尚未登录，请先人工登录" would match the text fallback if the reason did not decide first.
+  for (const [reason, message] of [
+    ["surface_pending", "waiting_login：x 登录状态在有界等待后仍无法确认，需要人工检查"],
+    ["session_absent", "waiting_login：x 独立 Chromium 尚未登录，请先人工登录"],
+    ["login_form_missing", "waiting_login：x macOS 钥匙串自动登录未完成，请人工检查"],
+    ["login_control_unusable", "waiting_login：x 登录按钮缺失或不可用，请人工检查"],
+  ] as const) {
+    assert.deepEqual(
+      classifyJdSelfOperatedError(new JdLoginGateError(message, reason)),
+      { needsHuman: false, errorClass: "JD_SELF_OPERATED_RUN_LOGIN_NOT_COMPLETED" },
+      reason,
+    );
+  }
+});
+
+test("京东自营自动导入：classifyJdSelfOperatedError 对非登录闸错误仍按固定码和页面文案判需人工", () => {
+  for (const message of ["JD_SELF_OPERATED_LOGIN_MANUAL_ACTION: VC 商品列表未登录", "当前店铺尚未登录", "请重新登录后再试"]) {
+    assert.deepEqual(
+      classifyJdSelfOperatedError(new Error(message)),
+      { needsHuman: true, errorClass: "JD_SELF_OPERATED_LOGIN_MANUAL_ACTION" },
+      message,
+    );
+  }
+});
+
 test("downloaded manifest resumes locally with preserved collectedAt and SHA-256 verification without browser", async () => {
   const tempRoot = await mkdtemp(path.join(os.tmpdir(), "jd-selfop-resume-"));
   try {

@@ -135,6 +135,22 @@ export function parseJdSelfOperatedTaskHeader(header: unknown, executionId: stri
   };
 }
 
+/** Which source failures stop the whole attempt for a person.
+ *
+ * Login-gate failures (`jdLoginGateReason`) need a person only when the reason is
+ * `challenge_present`, `credential_rejected`, `temporarily_locked` or
+ * `post_submit_unconfirmed`. The last one means the password was already
+ * submitted: JD rules have no daily retry limit, so retrying would submit it
+ * again every hour. `surface_pending`/`session_absent`/`login_form_missing`/
+ * `login_control_unusable` are ordinary, retryable timing/contract issues (a
+ * page that never rendered raises them too). Same list as
+ * jd-customer-service-runner's `sessionNeedsHuman`.
+ *
+ * A login-gate failure is decided by its reason alone and returns before the
+ * message checks: several of the retryable messages say 尚未登录/请…登录, which
+ * `isJdInteractiveBrowserFailure` would read as needing a person. That text
+ * fallback, and the explicit `JD_SELF_OPERATED_LOGIN_MANUAL_ACTION` code the
+ * VC/B2B collectors throw on a login redirect, still apply to plain errors. */
 export function classifyJdSelfOperatedError(error: unknown): { needsHuman: boolean; errorClass: string } {
   const loginReason = jdLoginGateReason(error);
   if (loginReason === "credential_rejected") {
@@ -149,8 +165,8 @@ export function classifyJdSelfOperatedError(error: unknown): { needsHuman: boole
   if (loginReason === "challenge_present") {
     return { needsHuman: true, errorClass: "JD_SELF_OPERATED_LOGIN_CHALLENGE_MANUAL_ACTION" };
   }
-  if (loginReason === "session_absent" || loginReason === "login_form_missing" || loginReason === "login_control_unusable" || loginReason === "surface_pending") {
-    return { needsHuman: true, errorClass: "JD_SELF_OPERATED_LOGIN_MANUAL_ACTION" };
+  if (loginReason) {
+    return { needsHuman: false, errorClass: failureCode("JD_SELF_OPERATED", "RUN", error) };
   }
   const message = error instanceof Error ? error.message : String(error);
   if (/JD_SELF_OPERATED_LOGIN_MANUAL_ACTION/.test(message)) {
