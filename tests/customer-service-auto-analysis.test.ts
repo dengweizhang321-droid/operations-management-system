@@ -17,11 +17,21 @@ const {
   CUSTOMER_SERVICE_ANALYSIS_PROMPT_LIMIT,
   packCustomerServiceAnalysisBatches,
 } = await import("../lib/customer-service/analysis");
-const { backgroundParallelism, customerServiceAutoAnalysisSettings, runScheduledCustomerServiceAnalysis } = await import("../lib/customer-service/auto-analysis-scheduled");
+const {
+  backgroundParallelism,
+  CUSTOMER_SERVICE_AUTO_ANALYSIS_SKIP_LABELS,
+  CUSTOMER_SERVICE_BACKLOG_ANALYSIS_DEFAULT_DAILY_LIMIT,
+  customerServiceAutoAnalysisSettings,
+  deriveCustomerServiceAutoAnalysisStatus,
+  readLastCustomerServiceAutoAnalysisRun,
+  recordLastCustomerServiceAutoAnalysisRun,
+  resetLastCustomerServiceAutoAnalysisRunForTests,
+  runScheduledCustomerServiceAnalysis,
+} = await import("../lib/customer-service/auto-analysis-scheduled");
 const { PublicApiError } = await import("../lib/http/api-error");
 
 const admin: AppPrincipal = { email: "local-admin@teruisi.local", displayName: "本地管理员", role: "admin", scope: null };
-const settings = { enabled: true, owner: admin.email, dailyLimit: 800, backlogEnabled: true, backlogDailyLimit: 6000 };
+const settings = { enabled: true, owner: admin.email, dailyLimit: 800, backlogEnabled: true, backlogLockedByDefault: false, backlogDailyLimit: 6000 };
 
 type Candidates = Awaited<ReturnType<NonNullable<CustomerServiceAutoAnalysisDependencies["loadCandidates"]>>>;
 function lane(over: Partial<Candidates> = {}): Candidates {
@@ -48,17 +58,53 @@ function harness(overrides: CustomerServiceAutoAnalysisDependencies = {}) {
   return { calls, dependencies };
 }
 
-test("settings default to enabled, local admin, 800 new and 6000 backlog per day", () => {
-  assert.deepEqual(customerServiceAutoAnalysisSettings({}), { enabled: true, owner: "local-admin@teruisi.local", dailyLimit: 800, backlogEnabled: true, backlogDailyLimit: 6000 });
+test("settings default to enabled new lane (800/day) and opt-in locked backlog (200/day)", () => {
+  assert.equal(CUSTOMER_SERVICE_BACKLOG_ANALYSIS_DEFAULT_DAILY_LIMIT, 200);
+  assert.deepEqual(customerServiceAutoAnalysisSettings({}), {
+    enabled: true,
+    owner: "local-admin@teruisi.local",
+    dailyLimit: 800,
+    backlogEnabled: false,
+    backlogLockedByDefault: true,
+    backlogDailyLimit: 200,
+  });
   for (const off of ["off", "FALSE", " 0 "]) assert.equal(customerServiceAutoAnalysisSettings({ CUSTOMER_SERVICE_AUTO_ANALYSIS: off }).enabled, false);
   assert.equal(customerServiceAutoAnalysisSettings({ CUSTOMER_SERVICE_AUTO_ANALYSIS: "on" }).enabled, true);
-  assert.deepEqual(customerServiceAutoAnalysisSettings({ CUSTOMER_SERVICE_AUTO_ANALYSIS_OWNER: " a@b.c ", CUSTOMER_SERVICE_AUTO_ANALYSIS_DAILY_LIMIT: "16", CUSTOMER_SERVICE_BACKLOG_ANALYSIS_DAILY_LIMIT: "5000" }), { enabled: true, owner: "a@b.c", dailyLimit: 16, backlogEnabled: true, backlogDailyLimit: 5000 });
+  assert.deepEqual(
+    customerServiceAutoAnalysisSettings({
+      CUSTOMER_SERVICE_AUTO_ANALYSIS_OWNER: " a@b.c ",
+      CUSTOMER_SERVICE_AUTO_ANALYSIS_DAILY_LIMIT: "16",
+      CUSTOMER_SERVICE_BACKLOG_ANALYSIS: "on",
+      CUSTOMER_SERVICE_BACKLOG_ANALYSIS_DAILY_LIMIT: "5000",
+    }),
+    {
+      enabled: true,
+      owner: "a@b.c",
+      dailyLimit: 16,
+      backlogEnabled: true,
+      backlogLockedByDefault: false,
+      backlogDailyLimit: 5000,
+    },
+  );
   for (const bad of ["0", "-1", "abc", "1.5", ""]) {
     assert.equal(customerServiceAutoAnalysisSettings({ CUSTOMER_SERVICE_AUTO_ANALYSIS_DAILY_LIMIT: bad }).dailyLimit, 800);
-    assert.equal(customerServiceAutoAnalysisSettings({ CUSTOMER_SERVICE_BACKLOG_ANALYSIS_DAILY_LIMIT: bad }).backlogDailyLimit, 6000);
+    assert.equal(customerServiceAutoAnalysisSettings({ CUSTOMER_SERVICE_BACKLOG_ANALYSIS_DAILY_LIMIT: bad }).backlogDailyLimit, 200);
   }
-  for (const off of ["off", "FALSE", " 0 "]) assert.equal(customerServiceAutoAnalysisSettings({ CUSTOMER_SERVICE_BACKLOG_ANALYSIS: off }).backlogEnabled, false);
-  assert.equal(customerServiceAutoAnalysisSettings({ CUSTOMER_SERVICE_BACKLOG_ANALYSIS: "on" }).backlogEnabled, true);
+  for (const off of ["off", "FALSE", " 0 "]) {
+    const parsed = customerServiceAutoAnalysisSettings({ CUSTOMER_SERVICE_BACKLOG_ANALYSIS: off });
+    assert.equal(parsed.backlogEnabled, false);
+    assert.equal(parsed.backlogLockedByDefault, false);
+  }
+  for (const on of ["on", "TRUE", " 1 "]) {
+    const parsed = customerServiceAutoAnalysisSettings({ CUSTOMER_SERVICE_BACKLOG_ANALYSIS: on });
+    assert.equal(parsed.backlogEnabled, true);
+    assert.equal(parsed.backlogLockedByDefault, false);
+  }
+  for (const locked of ["", "  ", "maybe"]) {
+    const parsed = customerServiceAutoAnalysisSettings({ CUSTOMER_SERVICE_BACKLOG_ANALYSIS: locked });
+    assert.equal(parsed.backlogEnabled, false);
+    assert.equal(parsed.backlogLockedByDefault, true);
+  }
   // The backlog switch never re-enables the master switch.
   assert.equal(customerServiceAutoAnalysisSettings({ CUSTOMER_SERVICE_AUTO_ANALYSIS: "off", CUSTOMER_SERVICE_BACKLOG_ANALYSIS: "on" }).enabled, false);
 });
@@ -351,7 +397,11 @@ test("loadEffectiveState treats a non-boolean or failed analyze response as unkn
   const fn = view.slice(view.indexOf("async function loadEffectiveState"), view.indexOf("export default function"));
   assert.match(fn, /if \(!response\.ok\) return null;/);
   assert.match(fn, /if \(typeof auto\?\.enabled !== "boolean"\) return null;/);
-  assert.match(fn, /return \{ enabled: auto\.enabled, backlogEnabled: auto\.backlogEnabled === true \};/);
+  assert.match(fn, /enabled: auto\.enabled,/);
+  assert.match(fn, /backlogEnabled: auto\.backlogEnabled === true,/);
+  assert.match(fn, /backlogLockedByDefault: auto\.backlogLockedByDefault === true,/);
+  assert.match(fn, /skipReasonLabel: typeof auto\.skipReasonLabel === "string" \? auto\.skipReasonLabel : "",/);
+  assert.match(fn, /lastRun: parseLastRun\(auto\.lastRun\),/);
 });
 
 test("the admin DB switch gates the run: off skips, unreadable skips, backlog off keeps only the new lane", async () => {
@@ -364,4 +414,85 @@ test("the admin DB switch gates the run: off skips, unreadable skips, backlog of
   h = harness({ readSwitch: async () => ({ autoAnalysisEnabled: true, backlogEnabled: false }), loadCandidates: async (_w, _l, _s, which) => lane({ lane: which, ids: [] }) });
   assert.deepEqual(await runScheduledCustomerServiceAnalysis(h.dependencies), { skipped: "no_candidates", lane: "new" });
   assert.deepEqual(h.calls.lanes, ["new"]);
+});
+
+test("lastRun tracker records every tick outcome and deriveCustomerServiceAutoAnalysisStatus reports real live skip reasons", async () => {
+  resetLastCustomerServiceAutoAnalysisRunForTests();
+  assert.equal(readLastCustomerServiceAutoAnalysisRun(), null);
+
+  const tickAt = new Date("2026-11-19T02:00:00+08:00");
+  const hNoModel = harness({ now: () => tickAt, hasChatModel: async () => false });
+  assert.deepEqual(await runScheduledCustomerServiceAnalysis(hNoModel.dependencies), { skipped: "no_model" });
+  assert.deepEqual(readLastCustomerServiceAutoAnalysisRun(), {
+    at: tickAt.toISOString(),
+    skipped: "no_model",
+    skipReasonLabel: CUSTOMER_SERVICE_AUTO_ANALYSIS_SKIP_LABELS.no_model,
+  });
+
+  const hOk = harness({ now: () => tickAt });
+  await runScheduledCustomerServiceAnalysis(hOk.dependencies);
+  assert.deepEqual(readLastCustomerServiceAutoAnalysisRun(), {
+    at: tickAt.toISOString(),
+    skipped: null,
+    skipReasonLabel: "运行正常（仅受控分析近 72 小时有正文新会话）",
+    lane: "new",
+    analyzed: 3,
+    requested: 3,
+    conflicts: 0,
+    failed: 0,
+    pendingCount: 3,
+  });
+
+  const lastQuota = recordLastCustomerServiceAutoAnalysisRun({ skipped: "quota" }, tickAt);
+  assert.equal(
+    deriveCustomerServiceAutoAnalysisStatus({ envEnabled: false, switchState: { autoAnalysisEnabled: true, backlogEnabled: false }, configured: true, lastRun: null }).skipped,
+    "disabled",
+  );
+  assert.equal(
+    deriveCustomerServiceAutoAnalysisStatus({ envEnabled: true, switchState: null, configured: true, lastRun: null }).skipped,
+    "switch_unavailable",
+  );
+  assert.equal(
+    deriveCustomerServiceAutoAnalysisStatus({ envEnabled: true, switchState: { autoAnalysisEnabled: false, backlogEnabled: false }, configured: true, lastRun: null }).skipped,
+    "disabled",
+  );
+  assert.equal(
+    deriveCustomerServiceAutoAnalysisStatus({ envEnabled: true, switchState: { autoAnalysisEnabled: true, backlogEnabled: false }, configured: false, lastRun: null }).skipped,
+    "no_model",
+  );
+  assert.deepEqual(
+    deriveCustomerServiceAutoAnalysisStatus({ envEnabled: true, switchState: { autoAnalysisEnabled: true, backlogEnabled: false }, configured: true, lastRun: lastQuota }),
+    { skipped: "quota", skipReasonLabel: CUSTOMER_SERVICE_AUTO_ANALYSIS_SKIP_LABELS.quota },
+  );
+  assert.deepEqual(
+    deriveCustomerServiceAutoAnalysisStatus({ envEnabled: true, switchState: { autoAnalysisEnabled: true, backlogEnabled: false }, configured: true, lastRun: null }),
+    { skipped: null, skipReasonLabel: "运行正常（仅受控分析近 72 小时有正文新会话）" },
+  );
+  assert.deepEqual(
+    deriveCustomerServiceAutoAnalysisStatus({ envEnabled: true, switchState: { autoAnalysisEnabled: true, backlogEnabled: true }, configured: true, lastRun: null, backlogEnabled: true }),
+    { skipped: null, skipReasonLabel: "运行正常（受控分析近 72 小时新会话，并按限额处理历史积压）" },
+  );
+  resetLastCustomerServiceAutoAnalysisRunForTests();
+});
+
+test("runScheduledCustomerServiceAnalysis records tick_error into lastRun before rethrowing", async () => {
+  resetLastCustomerServiceAutoAnalysisRunForTests();
+  const okAt = new Date("2026-11-19T02:00:00+08:00");
+  const failAt = new Date("2026-11-19T02:05:00+08:00");
+  await runScheduledCustomerServiceAnalysis(harness({ now: () => okAt }).dependencies);
+  assert.equal(readLastCustomerServiceAutoAnalysisRun()?.skipped, null);
+
+  await assert.rejects(
+    runScheduledCustomerServiceAnalysis(harness({
+      now: () => failAt,
+      analyze: async () => { throw new Error("unexpected boom"); },
+    }).dependencies),
+    /unexpected boom/,
+  );
+  assert.deepEqual(readLastCustomerServiceAutoAnalysisRun(), {
+    at: failAt.toISOString(),
+    skipped: "tick_error",
+    skipReasonLabel: CUSTOMER_SERVICE_AUTO_ANALYSIS_SKIP_LABELS.tick_error,
+  });
+  resetLastCustomerServiceAutoAnalysisRunForTests();
 });

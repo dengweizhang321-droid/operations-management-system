@@ -31,6 +31,7 @@ type SelectedTarget =
 
 const COLLECTOR_STATE_LABELS: Record<string, string> = {
   completed: "已完成",
+  partial: "部分完成",
   running: "执行中",
   waiting: "等待中",
   pending: "排队中",
@@ -67,7 +68,7 @@ function formatRuleActualRange(rule: CollectorBlockItem["rules"][number]): strin
 
 function formatRuleStateLabel(rule: CollectorBlockItem["rules"][number]): string {
   if (rule.needsHuman) return "需人工介入";
-  if (rule.partial) return rule.state === "running" ? "执行中（部分完成）" : "部分完成";
+  if (rule.partial || rule.state === "partial") return rule.state === "running" ? "执行中（部分完成）" : "部分完成";
   return rule.state ? COLLECTOR_STATE_LABELS[rule.state] || rule.state : "—";
 }
 
@@ -619,7 +620,7 @@ export default function AiDingTalkScheduleTimeline<T extends TimelineScheduleInp
                           {rule.active ? "启用" : "停用"}
                           {rule.activeSource === "static_fallback" && <small>（静态默认）</small>}
                         </td>
-                        <td className={rule.needsHuman || rule.state === "failed" ? "is-rule-danger" : rule.partial ? "is-rule-warning" : ""}>
+                        <td className={rule.needsHuman || rule.state === "failed" ? "is-rule-danger" : (rule.partial || rule.state === "partial") ? "is-rule-warning" : ""}>
                           {formatRuleStateLabel(rule)}
                         </td>
                         <td>{formatRuleActualRange(rule)}</td>

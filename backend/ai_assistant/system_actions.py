@@ -272,7 +272,7 @@ def read_autoimport_status(principal) -> dict[str, Any]:
     requeueable = [
         r for r in recent_runs
         if r.get("overallStatus") in {"needs_human", "failed"}
-        or (r.get("overallStatus") == "finished" and r.get("finalOutcome") == "partial")
+        or (r.get("overallStatus") == "finished" and r.get("finalOutcome") in {"partial", "partial_aux_empty"})
     ]
     return {
         "helper5791": helper_health,
@@ -299,7 +299,7 @@ def trigger_autoimport(payload: dict[str, Any], principal) -> dict[str, Any]:
                 r for r in recent
                 if r.get("ruleKey") == rule_key and str(r.get("businessDate") or "") == latest_day and (
                     r.get("overallStatus") in {"needs_human", "failed"}
-                    or (r.get("overallStatus") == "finished" and r.get("finalOutcome") == "partial")
+                    or (r.get("overallStatus") == "finished" and r.get("finalOutcome") in {"partial", "partial_aux_empty"})
                 )
             ),
             None,

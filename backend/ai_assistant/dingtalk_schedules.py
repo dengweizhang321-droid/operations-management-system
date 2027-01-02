@@ -202,6 +202,155 @@ def listing(principal):
         for run in runs], "workTraceBridge": work_trace_bridge.health_probe(timeout=2.5)}
 
 
+_BENIGN_SCHEDULE_ALERT_CODES = frozenset({
+    "schedule_no_alerts",
+    "waiting_completeness",
+    "no_pending_mentions",
+})
+
+_ALLOWED_DELIVERY_OUTCOMES = frozenset({
+    "preparing",
+    "in_flight",
+    "not_sent",
+    "rejected",
+    "unknown",
+    "accepted",
+})
+
+
+def _delivery_observation(run) -> tuple[str, int | None]:
+    try:
+        details = json.loads(run.stage_details_json or "{}")
+    except (ValueError, TypeError):
+        return "", None
+    if not isinstance(details, dict):
+        return "", None
+    delivery = details.get("delivery")
+    if not isinstance(delivery, dict):
+        return "", None
+    obs = delivery.get("observation")
+    if not isinstance(obs, dict):
+        return "", None
+    raw_outcome = str(obs.get("outcome") or "").strip()
+    outcome = raw_outcome if raw_outcome in _ALLOWED_DELIVERY_OUTCOMES else ""
+    transport_info = obs.get("transport")
+    http_status = None
+    if isinstance(transport_info, dict):
+        raw_status = transport_info.get("httpStatus")
+        if isinstance(raw_status, int) and not isinstance(raw_status, bool):
+            http_status = raw_status
+    return outcome, http_status
+
+
+def _is_abnormal_schedule_run(run) -> bool:
+    code = (run.error_code or "").strip()
+    if code in _BENIGN_SCHEDULE_ALERT_CODES and run.delivery_status not in {"failed", "unknown"}:
+        return False
+    return (
+        run.status in {"failed", "denied", "unknown"}
+        or run.delivery_status in {"failed", "unknown"}
+        or code == "missed_window"
+    )
+
+
+def _classify_alert_category(run, delivery_outcome: str) -> str:
+    code = (run.error_code or "").strip()
+    if code == "missed_window":
+        return "missed_window"
+    if (
+        delivery_outcome == "rejected"
+        or code == "dingtalk_send_rejected"
+        or (run.status == "denied" and code != "missed_window")
+    ):
+        return "rejected"
+    if (
+        run.status == "unknown"
+        or run.delivery_status == "unknown"
+        or delivery_outcome == "unknown"
+    ):
+        return "unknown"
+    return "failed"
+
+
+def delivery_alerts(principal):
+    """Read-only summary of recent DingTalk schedule delivery anomalies (last 48h).
+    Runs on ai_reader; enforces operator/admin unscoped access and personal-mode
+    isolation, and never exposes target_id, sender_id, owner_email, tokens,
+    webhooks, or raw message bodies."""
+    if principal is None or principal.role not in {"operator", "admin"} or principal.scope is not None:
+        raise AiError("无权读取定时推送异常提醒", "access_denied", 403)
+    current = current_principal(principal)
+    if current.role not in {"operator", "admin"} or current.scope is not None:
+        raise AiError("无权读取定时推送异常提醒", "access_denied", 403)
+
+    now = timezone.now()
+    local_now = now.astimezone(SHANGHAI)
+    cutoff = now - timedelta(hours=48)
+    caller_email = current.email.lower()
+
+    runs = list(
+        m.AiDingTalkScheduleRun.objects.select_related("schedule")
+        .filter(scheduled_at__gte=cutoff)
+        .order_by("-scheduled_at", "-created_at", "-id")[:501]
+    )
+    truncated = len(runs) > 500
+    runs = runs[:500]
+
+    all_active_alerts: list[dict[str, object]] = []
+    recent_failures: list[dict[str, object]] = []
+    seen_schedules: set[str] = set()
+    for run in runs:
+        schedule = run.schedule
+        if schedule.execution_mode in PRIVATE_PERSONAL_MODES and schedule.owner_email.lower() != caller_email:
+            continue
+        if (
+            run.status in {"queued", "running", "ready", "sending"}
+            or (run.error_code or "").strip() == "waiting_completeness"
+        ):
+            continue
+        is_latest = schedule.id not in seen_schedules
+        if is_latest:
+            seen_schedules.add(schedule.id)
+        if not _is_abnormal_schedule_run(run):
+            continue
+        delivery_outcome, http_status = _delivery_observation(run)
+        category = _classify_alert_category(run, delivery_outcome)
+        item: dict[str, object] = {
+            "runId": run.id,
+            "scheduleId": schedule.id,
+            "scheduleName": schedule.name,
+            "executionMode": schedule.execution_mode,
+            "deliveryChannel": schedule.delivery_channel,
+            "scheduledAt": run.scheduled_at.astimezone(SHANGHAI).isoformat(),
+            "status": run.status,
+            "deliveryStatus": run.delivery_status,
+            "deliveryOutcome": delivery_outcome,
+            "category": category,
+            "errorCode": run.error_code or "",
+            "httpStatus": http_status,
+        }
+        if len(recent_failures) < 20:
+            recent_failures.append(item)
+        if is_latest and schedule.enabled:
+            all_active_alerts.append(item)
+
+    counts = {
+        "total": len(all_active_alerts),
+        "rejected": sum(1 for item in all_active_alerts if item["category"] == "rejected"),
+        "missedWindow": sum(1 for item in all_active_alerts if item["category"] == "missed_window"),
+        "failed": sum(1 for item in all_active_alerts if item["category"] == "failed"),
+        "unknown": sum(1 for item in all_active_alerts if item["category"] == "unknown"),
+    }
+    return {
+        "checkedAt": local_now.isoformat(),
+        "date": local_now.date().isoformat(),
+        "activeAlerts": all_active_alerts[:20],
+        "recentFailures": recent_failures,
+        "counts": counts,
+        "truncated": truncated,
+    }
+
+
 def save(body, principal):
     current_principal(principal, admin=True)
     required = {"name", "prompt", "cadence", "hour", "minute", "day", "targetType", "targetId", "senderId", "enabled"}

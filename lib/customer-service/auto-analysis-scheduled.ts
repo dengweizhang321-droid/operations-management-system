@@ -4,7 +4,7 @@ import { PublicApiError } from "@/lib/http/api-error";
 
 export const CUSTOMER_SERVICE_AUTO_ANALYSIS_DEFAULT_OWNER = "local-admin@teruisi.local";
 export const CUSTOMER_SERVICE_AUTO_ANALYSIS_DEFAULT_DAILY_LIMIT = 800;
-export const CUSTOMER_SERVICE_BACKLOG_ANALYSIS_DEFAULT_DAILY_LIMIT = 6000;
+export const CUSTOMER_SERVICE_BACKLOG_ANALYSIS_DEFAULT_DAILY_LIMIT = 200;
 export const CUSTOMER_SERVICE_AUTO_ANALYSIS_BATCH_SIZE = 8;
 /** Parallel model batches per tick; matches BACKGROUND_ANALYSIS_SLOTS in backend/ai_assistant/views.py. */
 export const CUSTOMER_SERVICE_AUTO_ANALYSIS_MAX_PARALLEL_BATCHES = 3;
@@ -29,6 +29,8 @@ export type CustomerServiceAutoAnalysisSettings = {
   /** Daily cap of the "new" lane (conversations first stored within 72 hours). */
   dailyLimit: number;
   backlogEnabled: boolean;
+  /** True when CUSTOMER_SERVICE_BACKLOG_ANALYSIS is neither explicitly on nor explicitly off. */
+  backlogLockedByDefault: boolean;
   /** Daily cap of the "backlog" lane (every other never-analyzed conversation). */
   backlogDailyLimit: number;
 };
@@ -41,11 +43,16 @@ function positiveLimit(value: unknown, fallback: number) {
 export function customerServiceAutoAnalysisSettings(environment: RuntimeEnvironment): CustomerServiceAutoAnalysisSettings {
   const text = (value: unknown) => (typeof value === "string" ? value.trim() : "");
   const off = ["off", "false", "0"];
+  const on = ["on", "true", "1"];
+  const rawBacklog = text(environment.CUSTOMER_SERVICE_BACKLOG_ANALYSIS).toLowerCase();
+  const backlogEnabled = on.includes(rawBacklog);
+  const backlogLockedByDefault = !backlogEnabled && !off.includes(rawBacklog);
   return {
     enabled: !off.includes(text(environment.CUSTOMER_SERVICE_AUTO_ANALYSIS).toLowerCase()),
     owner: text(environment.CUSTOMER_SERVICE_AUTO_ANALYSIS_OWNER) || CUSTOMER_SERVICE_AUTO_ANALYSIS_DEFAULT_OWNER,
     dailyLimit: positiveLimit(environment.CUSTOMER_SERVICE_AUTO_ANALYSIS_DAILY_LIMIT, CUSTOMER_SERVICE_AUTO_ANALYSIS_DEFAULT_DAILY_LIMIT),
-    backlogEnabled: !off.includes(text(environment.CUSTOMER_SERVICE_BACKLOG_ANALYSIS).toLowerCase()),
+    backlogEnabled,
+    backlogLockedByDefault,
     backlogDailyLimit: positiveLimit(environment.CUSTOMER_SERVICE_BACKLOG_ANALYSIS_DAILY_LIMIT, CUSTOMER_SERVICE_BACKLOG_ANALYSIS_DEFAULT_DAILY_LIMIT),
   };
 }
@@ -76,7 +83,33 @@ export type CustomerServiceAutoAnalysisDependencies = {
   analyze?: (ids: number[], principal: AppPrincipal, options: { background: true }) => Promise<{ analyzed: number; requested: number; conflicts: number; failed: number }>;
 };
 
-type SkipReason = "disabled" | "owner_unavailable" | "owner_invalid" | "daily_limit" | "no_candidates" | "no_model" | "quota" | "model_unavailable" | "switch_unavailable";
+export type SkipReason =
+  | "disabled"
+  | "owner_unavailable"
+  | "owner_invalid"
+  | "daily_limit"
+  | "no_candidates"
+  | "no_model"
+  | "quota"
+  | "model_unavailable"
+  | "switch_unavailable"
+  | "tick_error";
+
+export const CUSTOMER_SERVICE_AUTO_ANALYSIS_SKIP_LABELS: Record<SkipReason, string> = {
+  disabled: "自动分析已关闭（需环境变量与管理开关同时开启）",
+  switch_unavailable: "无法读取管理开关状态，自动分析已按关闭处理",
+  owner_unavailable: "自动分析执行账号服务暂时不可用，等待下次重试",
+  owner_invalid: "自动分析执行账号无效或数据范围受限，已跳过",
+  daily_limit: "已达到今日自动分析上限",
+  no_candidates: "近 72 小时暂无待分析的有正文新会话",
+  no_model: "尚未配置可用的默认对话模型",
+  quota: "模型调用配额已达上限，等待恢复后重试",
+  model_unavailable: "当前无可用文本或默认对话模型",
+  tick_error: "后台自动分析执行异常（请查看运行日志）",
+};
+
+const CUSTOMER_SERVICE_AUTO_ANALYSIS_ACTIVE_LABEL = "运行正常（仅受控分析近 72 小时有正文新会话）";
+const CUSTOMER_SERVICE_AUTO_ANALYSIS_ACTIVE_WITH_BACKLOG_LABEL = "运行正常（受控分析近 72 小时新会话，并按限额处理历史积压）";
 
 export type CustomerServiceAutoAnalysisResult =
   | { skipped: SkipReason; analyzedToday?: number; lane?: CustomerServiceAutoAnalysisLane }
@@ -88,23 +121,98 @@ export type CustomerServiceAutoAnalysisResult =
     batches: number; rejectedBatches: number;
   };
 
+export type CustomerServiceAutoAnalysisLastRun = {
+  at: string;
+  skipped: SkipReason | null;
+  skipReasonLabel: string;
+  lane?: CustomerServiceAutoAnalysisLane;
+  analyzed?: number;
+  requested?: number;
+  conflicts?: number;
+  failed?: number;
+  analyzedToday?: number;
+  pendingCount?: number;
+};
+
+let lastCustomerServiceAutoAnalysisRun: CustomerServiceAutoAnalysisLastRun | null = null;
+
+export function recordLastCustomerServiceAutoAnalysisRun(
+  result: CustomerServiceAutoAnalysisResult,
+  now: Date = new Date(),
+): CustomerServiceAutoAnalysisLastRun {
+  const entry: CustomerServiceAutoAnalysisLastRun = "skipped" in result
+    ? {
+      at: now.toISOString(),
+      skipped: result.skipped,
+      skipReasonLabel: CUSTOMER_SERVICE_AUTO_ANALYSIS_SKIP_LABELS[result.skipped],
+      ...(result.lane !== undefined ? { lane: result.lane } : {}),
+      ...(result.analyzedToday !== undefined ? { analyzedToday: result.analyzedToday } : {}),
+    }
+    : {
+      at: now.toISOString(),
+      skipped: null,
+      skipReasonLabel: CUSTOMER_SERVICE_AUTO_ANALYSIS_ACTIVE_LABEL,
+      lane: result.lane,
+      analyzed: result.analyzed,
+      requested: result.requested,
+      conflicts: result.conflicts,
+      failed: result.failed,
+      pendingCount: result.pendingCount,
+    };
+  lastCustomerServiceAutoAnalysisRun = entry;
+  return { ...entry };
+}
+
+export function readLastCustomerServiceAutoAnalysisRun(): CustomerServiceAutoAnalysisLastRun | null {
+  return lastCustomerServiceAutoAnalysisRun ? { ...lastCustomerServiceAutoAnalysisRun } : null;
+}
+
+export function resetLastCustomerServiceAutoAnalysisRunForTests(): void {
+  lastCustomerServiceAutoAnalysisRun = null;
+}
+
+export function deriveCustomerServiceAutoAnalysisStatus(input: {
+  envEnabled: boolean;
+  switchState: { autoAnalysisEnabled: boolean; backlogEnabled: boolean } | null;
+  configured: boolean;
+  lastRun: CustomerServiceAutoAnalysisLastRun | null;
+  backlogEnabled?: boolean;
+}): { skipped: SkipReason | null; skipReasonLabel: string } {
+  if (!input.envEnabled) {
+    return { skipped: "disabled", skipReasonLabel: CUSTOMER_SERVICE_AUTO_ANALYSIS_SKIP_LABELS.disabled };
+  }
+  if (input.switchState === null) {
+    return { skipped: "switch_unavailable", skipReasonLabel: CUSTOMER_SERVICE_AUTO_ANALYSIS_SKIP_LABELS.switch_unavailable };
+  }
+  if (!input.switchState.autoAnalysisEnabled) {
+    return { skipped: "disabled", skipReasonLabel: CUSTOMER_SERVICE_AUTO_ANALYSIS_SKIP_LABELS.disabled };
+  }
+  if (!input.configured) {
+    return { skipped: "no_model", skipReasonLabel: CUSTOMER_SERVICE_AUTO_ANALYSIS_SKIP_LABELS.no_model };
+  }
+  if (input.lastRun?.skipped) {
+    return {
+      skipped: input.lastRun.skipped,
+      skipReasonLabel: CUSTOMER_SERVICE_AUTO_ANALYSIS_SKIP_LABELS[input.lastRun.skipped],
+    };
+  }
+  return {
+    skipped: null,
+    skipReasonLabel: input.backlogEnabled === true
+      ? CUSTOMER_SERVICE_AUTO_ANALYSIS_ACTIVE_WITH_BACKLOG_LABEL
+      : CUSTOMER_SERVICE_AUTO_ANALYSIS_ACTIVE_LABEL,
+  };
+}
+
 function chunk<T>(items: T[], size: number) {
   const chunks: T[][] = [];
   for (let index = 0; index < items.length; index += size) chunks.push(items.slice(index, index + size));
   return chunks;
 }
 
-/**
- * One scheduler tick dispatches up to backgroundParallelism(now) batches of at most BATCH_SIZE conversations,
- * in parallel. The "new" lane (first stored within 72 hours) is filled first; the remaining batch slots go
- * to the "backlog" lane. Each lane has its own daily cap, counted from the lane-split analyzedToday* fields,
- * and the ids of all batches are disjoint. A failing batch never affects the others.
- *
- * Ticks cannot overlap: the local trigger supervisor starts the next tick only after the previous one
- * (which awaits this function) has finished, so at most that many model calls are in flight.
- */
-export async function runScheduledCustomerServiceAnalysis(
-  dependencies: CustomerServiceAutoAnalysisDependencies = {},
+async function executeScheduledCustomerServiceAnalysis(
+  dependencies: CustomerServiceAutoAnalysisDependencies,
+  getNow: () => Date,
 ): Promise<CustomerServiceAutoAnalysisResult> {
   const settings = await (dependencies.settings ?? readCustomerServiceAutoAnalysisSettings)();
   if (!settings.enabled) return { skipped: "disabled" };
@@ -123,7 +231,7 @@ export async function runScheduledCustomerServiceAnalysis(
   const switchState = await readSwitch();
   if (!switchState) return { skipped: "switch_unavailable" };
   if (!switchState.autoAnalysisEnabled) return { skipped: "disabled" };
-  settings.backlogEnabled = settings.backlogEnabled && switchState.backlogEnabled;
+  const effectiveBacklogEnabled = settings.backlogEnabled && switchState.backlogEnabled;
 
   const owner = await (dependencies.resolvePrincipal ?? (async (email: string) => {
     const { resolveAiBackgroundPrincipal } = await import("@/lib/ai/background-principal");
@@ -139,9 +247,9 @@ export async function runScheduledCustomerServiceAnalysis(
   const load = dependencies.loadCandidates ?? ((who, limit, signal, lane) =>
     requestDjangoCustomerServiceAutoAnalysisCandidates(who, limit, { signal }, lane));
 
-  const parallelism = backgroundParallelism((dependencies.now ?? (() => new Date()))());
+  const parallelism = backgroundParallelism(getNow());
   const lanes: Array<{ lane: CustomerServiceAutoAnalysisLane; limit: number }> = [{ lane: "new", limit: settings.dailyLimit }];
-  if (settings.backlogEnabled) lanes.push({ lane: "backlog", limit: settings.backlogDailyLimit });
+  if (effectiveBacklogEnabled) lanes.push({ lane: "backlog", limit: settings.backlogDailyLimit });
 
   const planned: Array<{ lane: CustomerServiceAutoAnalysisLane; ids: number[]; pendingCount: number }> = [];
   const taken = new Set<number>();
@@ -201,4 +309,28 @@ export async function runScheduledCustomerServiceAnalysis(
   // Other batches succeeded: report their work and keep the odd failure visible in the log.
   if (unexpected !== null) console.error(`customer service auto analysis: ${rejectedBatches} of ${settled.length} batches failed: ${unexpected instanceof Error ? unexpected.message.slice(0, 200) : "unknown error"}`);
   return { ...total, pendingCount: planned[0]!.pendingCount, lane: planned[0]!.lane, batches: settled.length, rejectedBatches };
+}
+
+/**
+ * One scheduler tick dispatches up to backgroundParallelism(now) batches of at most BATCH_SIZE conversations,
+ * in parallel. The "new" lane (first stored within 72 hours) is filled first; the remaining batch slots go
+ * to the "backlog" lane. Each lane has its own daily cap, counted from the lane-split analyzedToday* fields,
+ * and the ids of all batches are disjoint. A failing batch never affects the others.
+ *
+ * Ticks cannot overlap: the local trigger supervisor starts the next tick only after the previous one
+ * (which awaits this function) has finished, so at most that many model calls are in flight.
+ */
+export async function runScheduledCustomerServiceAnalysis(
+  dependencies: CustomerServiceAutoAnalysisDependencies = {},
+): Promise<CustomerServiceAutoAnalysisResult> {
+  const getNow = dependencies.now ?? (() => new Date());
+  let result: CustomerServiceAutoAnalysisResult;
+  try {
+    result = await executeScheduledCustomerServiceAnalysis(dependencies, getNow);
+  } catch (error) {
+    recordLastCustomerServiceAutoAnalysisRun({ skipped: "tick_error" }, getNow());
+    throw error;
+  }
+  recordLastCustomerServiceAutoAnalysisRun(result, getNow());
+  return result;
 }

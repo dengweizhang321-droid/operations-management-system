@@ -2,13 +2,29 @@
 
 from __future__ import annotations
 
-from django.db.models import Exists, Max, OuterRef, Q, Subquery, TextField, Value
+from datetime import date
+import re
+
+from django.db.models import (
+    BigIntegerField,
+    Case,
+    Exists,
+    F,
+    Max,
+    OuterRef,
+    Q,
+    Subquery,
+    Sum,
+    TextField,
+    Value,
+    When,
+)
 from django.db.models.functions import Coalesce
 
 from sales.auth import Principal
 
 from .errors import NetshopApiError
-from .models import NetshopImportBatch, NetshopRow
+from .models import NetshopImportBatch, NetshopPromotionShopDaily, NetshopRow
 
 
 OPERATIONS = frozenset(
@@ -20,8 +36,10 @@ OPERATIONS = frozenset(
         "market_projection_page",
         "market_projection_revision",
         "link_check_summary",
+        "daily_sales_report",
     }
 )
+ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
 def _platform_scope(principal: Principal) -> list[str] | None:
@@ -545,6 +563,236 @@ def _link_check_summary(principal: Principal, request: dict[str, object]) -> dic
     }
 
 
+def _daily_sales_report(principal: Principal, request: dict[str, object]) -> dict[str, object]:
+    """Return bounded SQL-aggregated promotion and visitor metrics for daily sales report."""
+    if principal.role not in {"operator", "admin"} or principal.scope is not None:
+        raise NetshopApiError(
+            "日报网店聚合仅允许无数据范围限制的管理员或运营读取",
+            status=403,
+            code="access_denied",
+        )
+    start_s = str(request["startDate"])
+    report_s = str(request["reportDate"])
+
+    promo_daily_qs = (
+        NetshopPromotionShopDaily.objects.filter(
+            business_date__gte=start_s,
+            business_date__lte=report_s,
+        )
+        .values("platform", "shop_name")
+        .annotate(
+            day_spend_cents=Coalesce(
+                Sum(
+                    Case(
+                        When(business_date=report_s, then=F("spend_cents")),
+                        default=Value(0),
+                        output_field=BigIntegerField(),
+                    )
+                ),
+                Value(0),
+                output_field=BigIntegerField(),
+            ),
+            mtd_spend_cents=Coalesce(
+                Sum("spend_cents"),
+                Value(0),
+                output_field=BigIntegerField(),
+            ),
+            mtd_order_cents=Coalesce(
+                Sum("net_transaction_amount_cents"),
+                Value(0),
+                output_field=BigIntegerField(),
+            ),
+        )
+        .order_by("platform", "shop_name")[:501]
+    )
+    promo_daily_rows = list(promo_daily_qs)
+
+    completed_batches = NetshopImportBatch.objects.filter(
+        id=OuterRef("last_import_batch_id"),
+        status="completed",
+    )
+    promo_raw_qs = (
+        NetshopRow.objects.filter(
+            source__in=["jd_promotion", "tmall_promotion"],
+            dataset__in=["ad", "promotion_daily"],
+            business_date__gte=start_s,
+            business_date__lte=report_s,
+        )
+        .filter(Exists(completed_batches))
+        .values("platform", "shop_name")
+        .annotate(
+            day_spend_cents=Coalesce(
+                Sum(
+                    Case(
+                        When(business_date=report_s, then=F("spend_cents")),
+                        default=Value(0),
+                        output_field=BigIntegerField(),
+                    )
+                ),
+                Value(0),
+                output_field=BigIntegerField(),
+            ),
+            mtd_spend_cents=Coalesce(
+                Sum("spend_cents"),
+                Value(0),
+                output_field=BigIntegerField(),
+            ),
+            mtd_order_cents=Coalesce(
+                Sum("net_transaction_amount_cents"),
+                Value(0),
+                output_field=BigIntegerField(),
+            ),
+        )
+        .order_by("platform", "shop_name")[:501]
+    )
+    promo_raw_rows = list(promo_raw_qs)
+
+    non_excl_completed_batches = completed_batches.exclude(id__startswith="excl-batch:")
+
+    tmall_visitor_rows = list(
+        NetshopRow.objects.filter(
+            platform="天猫",
+            source="tmall_product_daily",
+            dataset="spu_daily",
+            business_date__gte=start_s,
+            business_date__lte=report_s,
+        )
+        .filter(Exists(completed_batches))
+        .values("platform", "shop_name", "business_date")
+        .annotate(
+            total_visitors=Coalesce(Sum("visitors"), Value(0), output_field=BigIntegerField()),
+            total_buyers=Coalesce(Sum("transaction_customers"), Value(0), output_field=BigIntegerField()),
+            real_row_count=Coalesce(
+                Sum(
+                    Case(
+                        When(
+                            ~Q(source_row_key__startswith="EXCL|")
+                            & ~Q(last_import_batch_id__startswith="excl-batch:"),
+                            then=Value(1),
+                        ),
+                        default=Value(0),
+                        output_field=BigIntegerField(),
+                    )
+                ),
+                Value(0),
+                output_field=BigIntegerField(),
+            ),
+        )
+        .order_by("platform", "shop_name", "business_date")[:5001]
+    )
+
+    jd_overview_rows = list(
+        NetshopRow.objects.filter(
+            platform="京东",
+            source="jd_shop_overview",
+            dataset="trade_overview",
+            business_date__gte=start_s,
+            business_date__lte=report_s,
+            visitors__isnull=False,
+        )
+        .exclude(source_row_key__startswith="EXCL|")
+        .filter(Exists(non_excl_completed_batches))
+        .values("platform", "shop_name", "business_date")
+        .annotate(
+            total_visitors=Coalesce(Sum("visitors"), Value(0), output_field=BigIntegerField()),
+            total_buyers=Coalesce(Sum("transaction_customers"), Value(0), output_field=BigIntegerField()),
+        )
+        .order_by("platform", "shop_name", "business_date")[:5001]
+    )
+
+    jd_excl_rows = list(
+        NetshopRow.objects.filter(
+            platform="京东",
+            source="jd_sku_daily",
+            dataset="sku_daily",
+            source_row_key__startswith="EXCL|",
+            business_date__gte=start_s,
+            business_date__lte=report_s,
+        )
+        .filter(Exists(completed_batches))
+        .values("platform", "shop_name", "business_date")
+        .annotate(
+            total_visitors=Coalesce(Sum("visitors"), Value(0), output_field=BigIntegerField()),
+            total_buyers=Coalesce(Sum("transaction_customers"), Value(0), output_field=BigIntegerField()),
+        )
+        .order_by("platform", "shop_name", "business_date")[:5001]
+    )
+
+    visitor_daily_all: list[dict[str, object]] = [
+        {
+            "kind": "tmall_spu",
+            "platform": str(row.get("platform") or ""),
+            "shopName": str(row.get("shop_name") or ""),
+            "businessDate": str(row.get("business_date") or ""),
+            "visitors": int(row.get("total_visitors") or 0),
+            "buyers": int(row.get("total_buyers") or 0),
+            "hasRealDay": int(row.get("real_row_count") or 0) > 0,
+        }
+        for row in tmall_visitor_rows
+    ]
+    visitor_daily_all.extend(
+        {
+            "kind": "jd_overview",
+            "platform": str(row.get("platform") or ""),
+            "shopName": str(row.get("shop_name") or ""),
+            "businessDate": str(row.get("business_date") or ""),
+            "visitors": int(row.get("total_visitors") or 0),
+            "buyers": int(row.get("total_buyers") or 0),
+            "hasRealDay": True,
+        }
+        for row in jd_overview_rows
+    )
+    visitor_daily_all.extend(
+        {
+            "kind": "jd_excl",
+            "platform": str(row.get("platform") or ""),
+            "shopName": str(row.get("shop_name") or ""),
+            "businessDate": str(row.get("business_date") or ""),
+            "visitors": int(row.get("total_visitors") or 0),
+            "buyers": int(row.get("total_buyers") or 0),
+            "hasRealDay": False,
+        }
+        for row in jd_excl_rows
+    )
+
+    truncated = (
+        len(promo_daily_rows) > 500
+        or len(promo_raw_rows) > 500
+        or len(visitor_daily_all) > 5000
+    )
+    if truncated:
+        return {
+            "promotionDaily": [],
+            "promotionRaw": [],
+            "visitorDaily": [],
+            "truncated": True,
+        }
+    return {
+        "promotionDaily": [
+            {
+                "platform": str(row.get("platform") or ""),
+                "shopName": str(row.get("shop_name") or ""),
+                "daySpendCents": int(row.get("day_spend_cents") or 0),
+                "mtdSpendCents": int(row.get("mtd_spend_cents") or 0),
+                "mtdOrderCents": int(row.get("mtd_order_cents") or 0),
+            }
+            for row in promo_daily_rows[:500]
+        ],
+        "promotionRaw": [
+            {
+                "platform": str(row.get("platform") or ""),
+                "shopName": str(row.get("shop_name") or ""),
+                "daySpendCents": int(row.get("day_spend_cents") or 0),
+                "mtdSpendCents": int(row.get("mtd_spend_cents") or 0),
+                "mtdOrderCents": int(row.get("mtd_order_cents") or 0),
+            }
+            for row in promo_raw_rows[:500]
+        ],
+        "visitorDaily": visitor_daily_all[:5000],
+        "truncated": truncated,
+    }
+
+
 def execute_consumer_query(principal: Principal, request: dict[str, object]) -> dict[str, object]:
     operation = str(request["operation"])
     if operation == "row_search":
@@ -563,6 +811,8 @@ def execute_consumer_query(principal: Principal, request: dict[str, object]) -> 
         return _market_projection_page(principal, request)
     if operation == "link_check_summary":
         return _link_check_summary(principal, request)
+    if operation == "daily_sales_report":
+        return _daily_sales_report(principal, request)
     return _brand_options(principal, request)
 
 
@@ -580,10 +830,30 @@ def validate_consumer_request(payload: object) -> dict[str, object]:
         expected = {"operation", "query", "limit"}
     elif operation == "link_check_summary":
         expected = {"operation", "startDate", "endDate"}
+    elif operation == "daily_sales_report":
+        expected = {"operation", "startDate", "reportDate"}
     else:
         expected = {"operation", "query", "offset", "limit"}
     if set(payload) != expected:
         raise NetshopApiError("网店消费查询字段与契约不一致")
+    if operation == "daily_sales_report":
+        start_s = payload.get("startDate")
+        report_s = payload.get("reportDate")
+        if (
+            not isinstance(start_s, str)
+            or not isinstance(report_s, str)
+            or not ISO_DATE_RE.fullmatch(start_s)
+            or not ISO_DATE_RE.fullmatch(report_s)
+        ):
+            raise NetshopApiError("日报网店聚合日期必须是 YYYY-MM-DD 格式")
+        try:
+            s_d = date.fromisoformat(start_s)
+            r_d = date.fromisoformat(report_s)
+        except ValueError as err:
+            raise NetshopApiError("日报网店聚合日期无效") from err
+        if s_d > r_d or (r_d - s_d).days > 45:
+            raise NetshopApiError("日报网店聚合日期要求 startDate <= reportDate 且跨度不超过 45 天")
+        return {"operation": operation, "startDate": start_s, "reportDate": report_s}
     if operation == "link_check_summary":
         from datetime import date as _date
 

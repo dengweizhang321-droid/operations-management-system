@@ -205,6 +205,59 @@ class CustomerServiceApiTests(TestCase):
         self.assertEqual(self.annotation(), before)
 
     @patch.dict("os.environ", {"TERUISI_DJANGO_INTERNAL_SECRET": TEST_SECRET})
+    def test_update_annotation_rejects_ai_overwriting_manual_annotation(self) -> None:
+        from customer_service.errors import CustomerServiceApiError
+        from customer_service.query import update_annotation
+
+        self.assertEqual(self.post(body_for(), "manual-protect-import").status_code, 201)
+        row = self.annotate("manual")
+        before = self.annotation()
+        version_before = row.version
+
+        with self.assertRaises(CustomerServiceApiError) as caught:
+            update_annotation(
+                row.id,
+                version_before,
+                {
+                    "robotScope": "contains_robot",
+                    "problemType": "物流发货",
+                    "conversionStatus": "not_converted",
+                    "serviceIssues": "AI 尝试覆盖",
+                    "summaryText": "AI 覆盖摘要",
+                    "analysisSource": "ai",
+                },
+            )
+        self.assertEqual(caught.exception.status, 409)
+        self.assertEqual(caught.exception.code, "manual_protected")
+
+        # HTTP PATCH enforces the same 409 contract and leaves the row untouched.
+        patch_body = json.dumps({
+            "id": row.id,
+            "expectedVersion": version_before,
+            "summaryText": "AI 覆盖摘要",
+            "analysisSource": "ai",
+        }, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        response = self.client.patch(
+            "/api/customer-service/conversations",
+            data=patch_body,
+            content_type="application/json; charset=utf-8",
+            headers=signed_headers("/api/customer-service/conversations", method="PATCH", body=patch_body, request_id="manual-protect-patch"),
+        )
+        self.assertEqual(response.status_code, 409, response.content)
+        self.assertEqual(response.json()["code"], "manual_protected")
+
+        row.refresh_from_db()
+        self.assertEqual(row.version, version_before)
+        self.assertEqual(self.annotation(), before)
+
+        # Manual edits on a manual row still succeed.
+        updated = update_annotation(row.id, version_before, {"summaryText": "人工补充", "analysisSource": "manual"})
+        self.assertEqual(updated["version"], version_before + 1)
+        row.refresh_from_db()
+        self.assertEqual(row.summary_text, "人工补充")
+        self.assertEqual(row.analysis_source, "manual")
+
+    @patch.dict("os.environ", {"TERUISI_DJANGO_INTERNAL_SECRET": TEST_SECRET})
     def test_four_shop_import_scopes_and_duplicates_remain_isolated(self) -> None:
         # Identical source identities and shared agents must still belong to
         # separate shop scopes, including when raw bytes change on a retry.

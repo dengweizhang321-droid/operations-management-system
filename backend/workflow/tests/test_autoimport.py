@@ -1822,3 +1822,270 @@ class LateSiblingBackfillAndTrialPauseRequeueTests(TestCase):
                     self.assertIsNotNone(claimed_after_resume)
                     self.assertEqual(sorted(claimed_after_resume["sources"]), ["sku_daily", "spu_daily"])
 
+
+class AuxEmptyStopLossTests(TestCase):
+    PRODUCTS_WITH_SEARCH_WORDS_RULE = {
+        "ruleKey": "jd-products-equipment-daily",
+        "chain": "jd_products",
+        "accountKey": "jd-yiyong-director",
+        "browserGroup": "jd",
+        "sources": ["product_master", "sku_daily", "spu_daily", "search_words"],
+        "schedule": {"kind": "daily", "at": "10:00"},
+        "retry": {"intervalMinutes": 60, "until": "23:00", "maxAttempts": None},
+        "enabled": True,
+    }
+    RULES_CFG = {"rules": [PRODUCTS_WITH_SEARCH_WORDS_RULE]}
+
+    def test_jd_products_search_words_empty_stops_after_two_consecutive_attempts_and_allows_manual_requeue(self):
+        # Attempt 1: primary sources succeed, search_words returns JD_PRODUCTS_SEARCH_WORDS_EMPTY -> still partial
+        with _rules_file(self.RULES_CFG), _frozen_beijing_time(_beijing(2026, 12, 5, 10, 0)):
+            c1 = autoimport.tick_and_claim("helper-5791")
+            self.assertIsNotNone(c1)
+            for src in ("product_master", "sku_daily", "spu_daily"):
+                autoimport.report_source(c1["logicalRunId"], c1["attemptId"], {
+                    "kind": "source", "source": src, "status": "imported", "stage": "ok",
+                })
+            autoimport.report_source(c1["logicalRunId"], c1["attemptId"], {
+                "kind": "source", "source": "search_words", "status": "failed", "stage": "download",
+                "errorClass": "JD_PRODUCTS_SEARCH_WORDS_EMPTY",
+            })
+            autoimport.report_final(c1["logicalRunId"], c1["attemptId"], {"kind": "final", "outcome": "finished"})
+
+        run = AutomationLogicalRun.objects.get(logical_run_id=c1["logicalRunId"])
+        self.assertEqual(run.overall_status, "finished")
+        self.assertEqual(run.plan_summary["finalOutcome"], "partial")
+        self.assertNotIn("auxEmptyStoppedSources", run.plan_summary)
+
+        # Attempt 2 (1h later): search_words empty again -> transitions to partial_aux_empty stop-loss
+        with _rules_file(self.RULES_CFG), _frozen_beijing_time(_beijing(2026, 12, 5, 11, 5)):
+            c2 = autoimport.tick_and_claim("helper-5791")
+            self.assertIsNotNone(c2)
+            self.assertEqual(c2["sources"], ["search_words"])
+            autoimport.report_source(c2["logicalRunId"], c2["attemptId"], {
+                "kind": "source", "source": "search_words", "status": "failed", "stage": "download",
+                "errorClass": "JD_PRODUCTS_SEARCH_WORDS_EMPTY",
+            })
+            autoimport.report_final(c2["logicalRunId"], c2["attemptId"], {"kind": "final", "outcome": "finished"})
+
+        run.refresh_from_db()
+        self.assertEqual(run.overall_status, "finished")
+        self.assertEqual(run.plan_summary["finalOutcome"], "partial_aux_empty")
+        self.assertEqual(run.plan_summary["auxEmptyStoppedSources"], ["search_words"])
+        self.assertIn("主表已入库", run.plan_summary["auxEmptyStopReason"])
+        sw_row = AutomationModuleResult.objects.get(logical_run_id=run.logical_run_id, dataset="search_words")
+        self.assertEqual(sw_row.evidence_source, "aux_empty_stopped")
+
+        # Next retry interval must NOT auto-requeue and next_retry_at is None
+        with _rules_file(self.RULES_CFG), _frozen_beijing_time(_beijing(2026, 12, 5, 12, 15)):
+            self.assertIsNone(autoimport.next_retry_at(run, self.PRODUCTS_WITH_SEARCH_WORDS_RULE, _beijing(2026, 12, 5, 12, 15)))
+            self.assertIsNone(autoimport.tick_and_claim("helper-5791"))
+
+        # Query projection exposes stop-loss fields and classifies under partial (not finished)
+        with _rules_file(self.RULES_CFG):
+            partial_list = list_logical_runs(parse_run_list_options({"overallStatus": "partial"}, page=1, page_size=20))
+            self.assertEqual(len(partial_list["items"]), 1)
+            proj = partial_list["items"][0]
+            self.assertEqual(proj["finalOutcome"], "partial_aux_empty")
+            self.assertEqual(proj["auxEmptyStoppedSources"], ["search_words"])
+            self.assertIn("主表已入库", proj["auxEmptyStopReason"])
+            finished_list = list_logical_runs(parse_run_list_options({"overallStatus": "finished"}, page=1, page_size=20))
+            self.assertEqual(finished_list["items"], [])
+
+        # Yesterday's partial_aux_empty is NOT expired to failed/expired on the next day
+        with _rules_file(self.RULES_CFG), _frozen_beijing_time(_beijing(2026, 12, 6, 9, 0)):
+            autoimport.tick_and_claim("helper-5791")
+        run.refresh_from_db()
+        self.assertEqual(run.overall_status, "finished")
+        self.assertEqual(run.plan_summary["finalOutcome"], "partial_aux_empty")
+
+        # Admin manual requeue is allowed and clears stop-loss flags + evidence_source
+        with _rules_file(self.RULES_CFG), _frozen_beijing_time(_beijing(2026, 12, 5, 13, 0)):
+            res = autoimport.requeue(str(run.logical_run_id))
+            self.assertEqual(res, {"status": "pending_claim"})
+            run.refresh_from_db()
+            sw_row.refresh_from_db()
+            self.assertEqual(run.overall_status, "pending_claim")
+            self.assertNotIn("auxEmptyStoppedSources", run.plan_summary)
+            self.assertNotIn("auxEmptyStopReason", run.plan_summary)
+            self.assertEqual(sw_row.evidence_source, "")
+            c3 = autoimport.tick_and_claim("helper-5791")
+            self.assertIsNotNone(c3)
+            self.assertEqual(c3["sources"], ["search_words"])
+            autoimport.report_source(c3["logicalRunId"], c3["attemptId"], {
+                "kind": "source", "source": "search_words", "status": "imported", "stage": "ok",
+            })
+            autoimport.report_final(c3["logicalRunId"], c3["attemptId"], {"kind": "final", "outcome": "finished"})
+        run.refresh_from_db()
+        self.assertEqual(run.overall_status, "finished")
+        self.assertEqual(run.plan_summary["finalOutcome"], "finished")
+        self.assertNotIn("auxEmptyStoppedSources", run.plan_summary)
+
+    def test_aux_empty_stop_loss_does_not_fire_if_primary_failed_or_non_consecutive(self):
+        # Case 1: sku_daily also failed alongside search_words across 2 attempts -> stays partial
+        with _rules_file(self.RULES_CFG), _frozen_beijing_time(_beijing(2026, 12, 5, 10, 0)):
+            c1 = autoimport.tick_and_claim("helper-5791")
+            for src in ("product_master", "spu_daily"):
+                autoimport.report_source(c1["logicalRunId"], c1["attemptId"], {
+                    "kind": "source", "source": src, "status": "imported", "stage": "ok",
+                })
+            autoimport.report_source(c1["logicalRunId"], c1["attemptId"], {
+                "kind": "source", "source": "sku_daily", "status": "failed", "stage": "download",
+                "errorClass": "JD_PRODUCTS_SKU_TIMEOUT",
+            })
+            autoimport.report_source(c1["logicalRunId"], c1["attemptId"], {
+                "kind": "source", "source": "search_words", "status": "failed", "stage": "download",
+                "errorClass": "JD_PRODUCTS_SEARCH_WORDS_EMPTY",
+            })
+            autoimport.report_final(c1["logicalRunId"], c1["attemptId"], {"kind": "final", "outcome": "finished"})
+
+        with _rules_file(self.RULES_CFG), _frozen_beijing_time(_beijing(2026, 12, 5, 11, 5)):
+            c2 = autoimport.tick_and_claim("helper-5791")
+            autoimport.report_source(c2["logicalRunId"], c2["attemptId"], {
+                "kind": "source", "source": "sku_daily", "status": "failed", "stage": "download",
+                "errorClass": "JD_PRODUCTS_SKU_TIMEOUT",
+            })
+            autoimport.report_source(c2["logicalRunId"], c2["attemptId"], {
+                "kind": "source", "source": "search_words", "status": "failed", "stage": "download",
+                "errorClass": "JD_PRODUCTS_SEARCH_WORDS_EMPTY",
+            })
+            autoimport.report_final(c2["logicalRunId"], c2["attemptId"], {"kind": "final", "outcome": "finished"})
+
+        run = AutomationLogicalRun.objects.get(logical_run_id=c1["logicalRunId"])
+        self.assertEqual(run.plan_summary["finalOutcome"], "partial")
+
+        # Case 2: sku_daily now succeeds, but search_words had a different error in between -> non-consecutive
+        with _rules_file(self.RULES_CFG), _frozen_beijing_time(_beijing(2026, 12, 5, 12, 10)):
+            c3 = autoimport.tick_and_claim("helper-5791")
+            autoimport.report_source(c3["logicalRunId"], c3["attemptId"], {
+                "kind": "source", "source": "sku_daily", "status": "imported", "stage": "ok",
+            })
+            autoimport.report_source(c3["logicalRunId"], c3["attemptId"], {
+                "kind": "source", "source": "search_words", "status": "failed", "stage": "download",
+                "errorClass": "JD_PRODUCTS_SEARCH_WORDS_TIMEOUT",
+            })
+            autoimport.report_final(c3["logicalRunId"], c3["attemptId"], {"kind": "final", "outcome": "finished"})
+        run.refresh_from_db()
+        self.assertEqual(run.plan_summary["finalOutcome"], "partial")
+
+        with _rules_file(self.RULES_CFG), _frozen_beijing_time(_beijing(2026, 12, 5, 13, 15)):
+            c4 = autoimport.tick_and_claim("helper-5791")
+            autoimport.report_source(c4["logicalRunId"], c4["attemptId"], {
+                "kind": "source", "source": "search_words", "status": "failed", "stage": "download",
+                "errorClass": "JD_PRODUCTS_SEARCH_WORDS_EMPTY",
+            })
+            autoimport.report_final(c4["logicalRunId"], c4["attemptId"], {"kind": "final", "outcome": "finished"})
+        run.refresh_from_db()
+        # Only 1 consecutive EMPTY after TIMEOUT -> still partial!
+        self.assertEqual(run.plan_summary["finalOutcome"], "partial")
+
+        # Next attempt is second consecutive EMPTY -> now stop-loss triggers!
+        with _rules_file(self.RULES_CFG), _frozen_beijing_time(_beijing(2026, 12, 5, 14, 20)):
+            c5 = autoimport.tick_and_claim("helper-5791")
+            autoimport.report_source(c5["logicalRunId"], c5["attemptId"], {
+                "kind": "source", "source": "search_words", "status": "failed", "stage": "download",
+                "errorClass": "JD_PRODUCTS_SEARCH_WORDS_EMPTY",
+            })
+            autoimport.report_final(c5["logicalRunId"], c5["attemptId"], {"kind": "final", "outcome": "finished"})
+        run.refresh_from_db()
+        self.assertEqual(run.plan_summary["finalOutcome"], "partial_aux_empty")
+
+    def test_aux_empty_stop_loss_does_not_fire_on_failed_crash_after_primary_recovers_trigger_a(self):
+        # Attempt 1 & 2: sku_daily fails while search_words fails with EMPTY -> 2 stale EMPTY errors accumulated
+        with _rules_file(self.RULES_CFG), _frozen_beijing_time(_beijing(2026, 12, 5, 10, 0)):
+            c1 = autoimport.tick_and_claim("helper-5791")
+            for src in ("product_master", "spu_daily"):
+                autoimport.report_source(c1["logicalRunId"], c1["attemptId"], {
+                    "kind": "source", "source": src, "status": "imported", "stage": "ok",
+                })
+            autoimport.report_source(c1["logicalRunId"], c1["attemptId"], {
+                "kind": "source", "source": "sku_daily", "status": "failed", "stage": "download",
+                "errorClass": "JD_PRODUCTS_SKU_TIMEOUT",
+            })
+            autoimport.report_source(c1["logicalRunId"], c1["attemptId"], {
+                "kind": "source", "source": "search_words", "status": "failed", "stage": "download",
+                "errorClass": "JD_PRODUCTS_SEARCH_WORDS_EMPTY",
+            })
+            autoimport.report_final(c1["logicalRunId"], c1["attemptId"], {"kind": "final", "outcome": "finished"})
+
+        with _rules_file(self.RULES_CFG), _frozen_beijing_time(_beijing(2026, 12, 5, 11, 5)):
+            c2 = autoimport.tick_and_claim("helper-5791")
+            autoimport.report_source(c2["logicalRunId"], c2["attemptId"], {
+                "kind": "source", "source": "sku_daily", "status": "failed", "stage": "download",
+                "errorClass": "JD_PRODUCTS_SKU_TIMEOUT",
+            })
+            autoimport.report_source(c2["logicalRunId"], c2["attemptId"], {
+                "kind": "source", "source": "search_words", "status": "failed", "stage": "download",
+                "errorClass": "JD_PRODUCTS_SEARCH_WORDS_EMPTY",
+            })
+            autoimport.report_final(c2["logicalRunId"], c2["attemptId"], {"kind": "final", "outcome": "finished"})
+
+        # Attempt 3: sku_daily recovers, then runner crashes with outcome="failed" without probing search_words
+        with _rules_file(self.RULES_CFG), _frozen_beijing_time(_beijing(2026, 12, 5, 12, 10)):
+            c3 = autoimport.tick_and_claim("helper-5791")
+            autoimport.report_source(c3["logicalRunId"], c3["attemptId"], {
+                "kind": "source", "source": "sku_daily", "status": "imported", "stage": "ok",
+            })
+            autoimport.report_final(c3["logicalRunId"], c3["attemptId"], {
+                "kind": "final", "outcome": "failed", "errorClass": "JD_PRODUCTS_BROWSER_CRASH",
+            })
+
+        run = AutomationLogicalRun.objects.get(logical_run_id=c1["logicalRunId"])
+        sw_row = AutomationModuleResult.objects.get(logical_run_id=run.logical_run_id, dataset="search_words")
+        self.assertEqual(run.overall_status, "finished")
+        self.assertEqual(run.plan_summary["finalOutcome"], "partial")
+        self.assertNotIn("auxEmptyStoppedSources", run.plan_summary)
+        self.assertNotIn("auxEmptyStopReason", run.plan_summary)
+        self.assertNotEqual(sw_row.evidence_source, "aux_empty_stopped")
+
+    def test_aux_empty_stop_loss_requeue_clears_final_outcome_and_failed_retry_stays_partial_trigger_b(self):
+        # Reach partial_aux_empty across 2 attempts
+        with _rules_file(self.RULES_CFG), _frozen_beijing_time(_beijing(2026, 12, 5, 10, 0)):
+            c1 = autoimport.tick_and_claim("helper-5791")
+            for src in ("product_master", "sku_daily", "spu_daily"):
+                autoimport.report_source(c1["logicalRunId"], c1["attemptId"], {
+                    "kind": "source", "source": src, "status": "imported", "stage": "ok",
+                })
+            autoimport.report_source(c1["logicalRunId"], c1["attemptId"], {
+                "kind": "source", "source": "search_words", "status": "failed", "stage": "download",
+                "errorClass": "JD_PRODUCTS_SEARCH_WORDS_EMPTY",
+            })
+            autoimport.report_final(c1["logicalRunId"], c1["attemptId"], {"kind": "final", "outcome": "finished"})
+
+        with _rules_file(self.RULES_CFG), _frozen_beijing_time(_beijing(2026, 12, 5, 11, 5)):
+            c2 = autoimport.tick_and_claim("helper-5791")
+            autoimport.report_source(c2["logicalRunId"], c2["attemptId"], {
+                "kind": "source", "source": "search_words", "status": "failed", "stage": "download",
+                "errorClass": "JD_PRODUCTS_SEARCH_WORDS_EMPTY",
+            })
+            autoimport.report_final(c2["logicalRunId"], c2["attemptId"], {"kind": "final", "outcome": "finished"})
+
+        run = AutomationLogicalRun.objects.get(logical_run_id=c1["logicalRunId"])
+        self.assertEqual(run.plan_summary["finalOutcome"], "partial_aux_empty")
+
+        # Admin manual requeue must clear finalOutcome alongside stop-loss flags
+        with _rules_file(self.RULES_CFG), _frozen_beijing_time(_beijing(2026, 12, 5, 12, 0)):
+            res = autoimport.requeue(str(run.logical_run_id))
+            self.assertEqual(res, {"status": "pending_claim"})
+            run.refresh_from_db()
+            self.assertEqual(run.overall_status, "pending_claim")
+            self.assertNotIn("finalOutcome", run.plan_summary)
+            self.assertNotIn("auxEmptyStoppedSources", run.plan_summary)
+            self.assertNotIn("auxEmptyStopReason", run.plan_summary)
+
+            # Manual retry crashes with outcome="failed" without observing search_words empty again
+            c3 = autoimport.tick_and_claim("helper-5791")
+            self.assertIsNotNone(c3)
+            self.assertEqual(c3["sources"], ["search_words"])
+            autoimport.report_final(c3["logicalRunId"], c3["attemptId"], {
+                "kind": "final", "outcome": "failed", "errorClass": "JD_PRODUCTS_RUNNER_CRASH",
+            })
+
+        run.refresh_from_db()
+        sw_row = AutomationModuleResult.objects.get(logical_run_id=run.logical_run_id, dataset="search_words")
+        self.assertEqual(run.overall_status, "finished")
+        self.assertEqual(run.plan_summary["finalOutcome"], "partial")
+        self.assertNotIn("auxEmptyStoppedSources", run.plan_summary)
+        self.assertNotIn("auxEmptyStopReason", run.plan_summary)
+        self.assertNotEqual(sw_row.evidence_source, "aux_empty_stopped")
+
+

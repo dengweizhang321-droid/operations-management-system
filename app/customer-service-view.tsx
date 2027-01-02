@@ -86,7 +86,25 @@ function CustomerServiceView({ customStartDate, customEndDate, currentUser, onNa
   const [analysisProgress, setAnalysisProgress] = useState("");
   const [analysisNotice, setAnalysisNotice] = useState("");
   const [analysisReady, setAnalysisReady] = useState<boolean | null>(null);
-  const [autoAnalysis, setAutoAnalysis] = useState<{ enabled: boolean; dailyLimit: number; backlogDailyLimit: number | null } | null>(null);
+  const [autoAnalysis, setAutoAnalysis] = useState<{
+    enabled: boolean;
+    dailyLimit: number;
+    backlogEnabled: boolean;
+    backlogDailyLimit: number | null;
+    backlogLockedByDefault: boolean;
+    windowHours: number;
+    skipped: string | null;
+    skipReasonLabel: string;
+    lastRun: {
+      at: string;
+      skipped: string | null;
+      skipReasonLabel: string;
+      analyzed?: number;
+      requested?: number;
+      conflicts?: number;
+      failed?: number;
+    } | null;
+  } | null>(null);
   const [detailDraft, setDetailDraft] = useState({ serviceIssues: "", summaryText: "" });
   const [detailSaveNotice, setDetailSaveNotice] = useState("");
   const optionsLoadedRef = useRef(false);
@@ -179,11 +197,46 @@ function CustomerServiceView({ customStartDate, customEndDate, currentUser, onNa
     const controller = new AbortController();
     void fetch("/api/customer-service/analyze", { cache: "no-store", signal: controller.signal })
       .then(async (response) => {
-        const payload = await response.json().catch(() => null) as { configured?: boolean; autoAnalysis?: { enabled?: boolean; dailyLimit?: number; backlogEnabled?: boolean; backlogDailyLimit?: number } } | null;
+        const payload = await response.json().catch(() => null) as {
+          configured?: boolean;
+          autoAnalysis?: {
+            enabled?: boolean;
+            dailyLimit?: number;
+            backlogEnabled?: boolean;
+            backlogDailyLimit?: number;
+            backlogLockedByDefault?: boolean;
+            windowHours?: number;
+            skipped?: string | null;
+            skipReasonLabel?: string;
+            lastRun?: {
+              at: string;
+              skipped: string | null;
+              skipReasonLabel: string;
+              analyzed?: number;
+              requested?: number;
+              conflicts?: number;
+              failed?: number;
+            } | null;
+          };
+        } | null;
         if (!controller.signal.aborted) {
           setAnalysisReady(response.ok && payload?.configured === true);
           const auto = payload?.autoAnalysis;
-          setAutoAnalysis(response.ok && auto?.enabled === true && typeof auto.dailyLimit === "number" ? { enabled: true, dailyLimit: auto.dailyLimit, backlogDailyLimit: auto.backlogEnabled === true && typeof auto.backlogDailyLimit === "number" ? auto.backlogDailyLimit : null } : null);
+          if (response.ok && auto && typeof auto.enabled === "boolean" && typeof auto.dailyLimit === "number") {
+            setAutoAnalysis({
+              enabled: auto.enabled,
+              dailyLimit: auto.dailyLimit,
+              backlogEnabled: auto.backlogEnabled === true,
+              backlogDailyLimit: typeof auto.backlogDailyLimit === "number" ? auto.backlogDailyLimit : null,
+              backlogLockedByDefault: auto.backlogLockedByDefault === true,
+              windowHours: typeof auto.windowHours === "number" ? auto.windowHours : 72,
+              skipped: typeof auto.skipped === "string" ? auto.skipped : null,
+              skipReasonLabel: typeof auto.skipReasonLabel === "string" ? auto.skipReasonLabel : "",
+              lastRun: auto.lastRun && typeof auto.lastRun.at === "string" ? auto.lastRun : null,
+            });
+          } else {
+            setAutoAnalysis(null);
+          }
         }
       })
       .catch(() => { if (!controller.signal.aborted) setAnalysisReady(false); });
@@ -456,6 +509,7 @@ function CustomerServiceView({ customStartDate, customEndDate, currentUser, onNa
     let analyzedCount = 0;
     let requestedCount = 0;
     let conflictCount = 0;
+    let protectedManualCount = 0;
     let failedCount = 0;
     let incomplete = false;
     try {
@@ -463,18 +517,26 @@ function CustomerServiceView({ customStartDate, customEndDate, currentUser, onNa
         const batch = ids.slice(offset, offset + 8);
         setAnalysisProgress(`${Math.min(offset + batch.length, ids.length)}/${ids.length}`);
         const response = await fetch("/api/customer-service/analyze", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ids: batch }) });
-        const payload = await response.json().catch(() => null) as { analyzed?: number; requested?: number; conflicts?: number; failed?: number; incomplete?: number; results?: Array<{ id: number; status: "updated" | "conflict" | "not_found" | "failed" | "not_returned" }>; error?: string } | null;
+        const payload = await response.json().catch(() => null) as { analyzed?: number; requested?: number; conflicts?: number; protectedManual?: number; failed?: number; incomplete?: number; results?: Array<{ id: number; status: "updated" | "conflict" | "not_found" | "failed" | "not_returned"; code?: string }>; error?: string } | null;
         if (!response.ok || !payload || !Array.isArray(payload.results)) throw new Error(payload?.error || "AI 客服分析失败");
         analyzedCount += Number(payload.analyzed ?? 0);
         requestedCount += Number(payload.requested ?? batch.length);
         conflictCount += Number(payload.conflicts ?? payload.results.filter((item) => item.status === "conflict").length);
+        protectedManualCount += Number(payload.protectedManual ?? payload.results.filter((item) => item.code === "manual_protected").length);
         failedCount += Number(payload.failed ?? payload.results.filter((item) => ["not_found", "failed", "not_returned"].includes(item.status)).length);
         incomplete ||= Number(payload.incomplete ?? 0) > 0;
       }
       await latestLoadRef.current();
-      setAnalysisNotice(incomplete || conflictCount > 0 || failedCount > 0
-        ? `AI 分析完成 ${analyzedCount}/${requestedCount}，冲突 ${conflictCount}、失败 ${failedCount}；列表已刷新，请重试未完成项。`
-        : `AI 分析已完成 ${analyzedCount}/${requestedCount}，列表已刷新。`);
+      const nonManualConflictCount = Math.max(0, conflictCount - protectedManualCount);
+      setAnalysisNotice(
+        protectedManualCount > 0 && !incomplete && failedCount === 0
+          ? `AI 分析完成 ${analyzedCount}/${requestedCount}（已跳过 ${protectedManualCount} 条手工标注会话，未覆盖）；列表已刷新。`
+          : incomplete || nonManualConflictCount > 0 || failedCount > 0
+            ? protectedManualCount > 0
+              ? `AI 分析完成 ${analyzedCount}/${requestedCount}（已跳过手工标注 ${protectedManualCount}），冲突 ${nonManualConflictCount}、失败 ${failedCount}；列表已刷新，请重试未完成项。`
+              : `AI 分析完成 ${analyzedCount}/${requestedCount}，冲突 ${conflictCount}、失败 ${failedCount}；列表已刷新，请重试未完成项。`
+            : `AI 分析已完成 ${analyzedCount}/${requestedCount}，列表已刷新。`,
+      );
     } catch (reason) {
       const message = reason instanceof Error ? reason.message : "AI 客服分析失败";
       if (message.includes("尚未配置可用的文本模型")) setAnalysisReady(false);
@@ -493,7 +555,30 @@ function CustomerServiceView({ customStartDate, customEndDate, currentUser, onNa
     <section className="customer-service-data-source panel"><strong>客服会话数据</strong><span>可在本页直接导入；「数据导入 → 客服会话」也保留相同入口。</span><div className="customer-service-shop-select"><span>会话店铺筛选</span><SearchableMultiSelect values={shopNames} onChange={setShopNames} ariaLabel="客服店铺筛选" allLabel="全部店铺" searchPlaceholder="搜索店铺" options={(filterData?.shops ?? []).map((value) => ({ value, label: value }))} /></div></section>
     {analysisNotice && <section className="customer-service-feedback" role="status">{analysisNotice}</section>}
     {(annotationError || error) && <section className="customer-service-feedback error" role="alert">{[annotationError, error].filter(Boolean).join("；")}</section>}
-    {canAnnotate && analysisReady === true && autoAnalysis && <section className="customer-service-feedback" role="status"><span>导入后自动 AI 分析已开启（优先分析最新且有聊天记录的会话，每分钟最多 8 条，新增会话每日上限 {autoAnalysis.dailyLimit} 条{autoAnalysis.backlogDailyLimit !== null ? `，历史积压每日上限 ${autoAnalysis.backlogDailyLimit} 条` : ""}）</span></section>}
+    {canAnnotate && analysisReady === true && autoAnalysis?.enabled && (
+      <section className="customer-service-feedback" role="status">
+        <span>
+          导入后自动 AI 分析已开启（仅受控分析近 {autoAnalysis.windowHours ?? 72} 小时有正文新会话，保护已有手工标注不被覆盖；新增每日上限 {autoAnalysis.dailyLimit} 条
+          {autoAnalysis.backlogEnabled
+            ? `，历史积压每日上限 ${autoAnalysis.backlogDailyLimit} 条`
+            : autoAnalysis.backlogLockedByDefault
+              ? "，历史积压已默认锁定防爆"
+              : "，历史积压未开启"}）
+          {autoAnalysis.skipped ? ` · 最近跳过原因：${autoAnalysis.skipReasonLabel}（${autoAnalysis.skipped}）` : ""}
+          {autoAnalysis.lastRun
+            ? ` · 最近执行 ${formatDateTime(autoAnalysis.lastRun.at)}${autoAnalysis.lastRun.skipped ? "（已跳过）" : `（${autoAnalysis.lastRun.analyzed ?? 0}/${autoAnalysis.lastRun.requested ?? 0}）`}`
+            : ""}
+        </span>
+      </section>
+    )}
+    {canAnnotate && analysisReady === true && autoAnalysis && !autoAnalysis.enabled && autoAnalysis.skipped && (
+      <section className="customer-service-feedback" role="status">
+        <span>
+          后台自动分析当前未运行：{autoAnalysis.skipReasonLabel}（{autoAnalysis.skipped}）
+          {autoAnalysis.lastRun ? ` · 最近执行 ${formatDateTime(autoAnalysis.lastRun.at)}` : ""}
+        </span>
+      </section>
+    )}
     {canAnnotate && analysisReady === false && <section className="customer-service-feedback error customer-service-analysis-setup" role="status"><span>客服会话已导入；AI 标注尚缺文本模型。配置并测试成功后即可分批分析本页全部未标注记录。</span><button type="button" className="row-action" onClick={() => onNavigate("ai")}>前往 AI 助理配置</button></section>}
     <section className="customer-service-filters panel">
       <div className="global-period-context customer-global-period"><span>全局统计周期</span><strong>{startDate} 至 {endDate}</strong></div>
@@ -524,7 +609,7 @@ function CustomerServiceView({ customStartDate, customEndDate, currentUser, onNa
         <td><SearchableSelect className="customer-annotation-select" value={item.conversionStatus} disabled={!canAnnotate || busyId !== null} ariaLabel={`${item.id}订单转化`} searchPlaceholder="搜索转化状态" options={[{ value: "", label: "待标注", disabled: true }, ...customerConversionOptions]} onChange={(value) => void saveAnnotation(item, { conversionStatus: value as CustomerServiceConversation["conversionStatus"] })} /></td>
         <td><div className="customer-ai-summary"><strong title={item.serviceIssues}>{item.serviceIssues || "待 AI 分析服务问题"}</strong><small title={item.summaryText}>{item.summaryText || "暂无小结"}</small>{item.analyzedAt && <em>AI · {formatDateTime(item.analyzedAt)}</em>}</div></td>
         <td><span className={`customer-match customer-match-${item.matchStatus}`}>{customerServiceStatusLabel(item.matchStatus)}<small>{item.matchConfidence === "exact" ? "时间 + 顾客" : item.matchConfidence === "time_only" ? "仅时间" : "待补充"}</small></span></td>
-        <td><div className="customer-row-actions">{canAnnotate && <button type="button" className="row-action" disabled={busyId !== null || previousRead} onClick={() => void analyze([item.id], item.id)}>{busyId === item.id ? "分析中…" : "AI分析"}</button>}<button type="button" className="row-action" disabled={detailLoadingId !== null || busyId !== null} onClick={() => { if (canUseConversation(item.id)) void openConversation(item.id, item); }}>{detailLoadingId === item.id ? "读取中…" : item.messageTotalCount > 0 ? "查看会话" : "查看详情"}</button></div></td>
+        <td><div className="customer-row-actions">{canAnnotate && <button type="button" className="row-action" disabled={busyId !== null || previousRead || item.analysisSource === "manual"} title={item.analysisSource === "manual" ? "已有手工标注，AI 分析不会覆盖" : undefined} onClick={() => void analyze([item.id], item.id)}>{busyId === item.id ? "分析中…" : item.analysisSource === "manual" ? "手工已标注" : "AI分析"}</button>}<button type="button" className="row-action" disabled={detailLoadingId !== null || busyId !== null} onClick={() => { if (canUseConversation(item.id)) void openConversation(item.id, item); }}>{detailLoadingId === item.id ? "读取中…" : item.messageTotalCount > 0 ? "查看会话" : "查看详情"}</button></div></td>
       </tr>)}
     </tbody></table></div>{pageCount > 1 && <div className="customer-service-pagination"><button type="button" className="row-action" disabled={page <= 1} onClick={() => setPage((value) => value - 1)}>上一页</button><span>第 {page} / {pageCount} 页</span><button type="button" className="row-action" disabled={page >= pageCount} onClick={() => setPage((value) => value + 1)}>下一页</button></div>}</section>
     </StableReadContent>

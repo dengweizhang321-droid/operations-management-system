@@ -257,6 +257,16 @@ CHAIN_PROFILES: dict[str, dict[str, object]] = {
     },
 }
 
+AUX_EMPTY_STOP_LOSS_RULES: dict[str, dict[str, object]] = {
+    "jd_products": {
+        "sources": frozenset({"search_words"}),
+        "errorClasses": frozenset({"JD_PRODUCTS_SEARCH_WORDS_EMPTY"}),
+        "maxConsecutiveEmpty": 2,
+        "requiredPrimarySources": frozenset({"spu_daily", "sku_daily"}),
+    }
+}
+AUX_EMPTY_STOP_REASON = "主表已入库，辅助子源连续 2 次平台无数据，已停止当日自动重试以保护登录态"
+
 
 def _chain_profile(chain: str) -> dict[str, object]:
     profile = CHAIN_PROFILES.get(chain)
@@ -808,7 +818,7 @@ def _create_history_tasks(
         return
     finished = AutomationLogicalRun.objects.filter(
         chain_key__in=chains, plan_date=today, trigger_source="schedule",
-        overall_status="finished", plan_summary__finalOutcome__in=["finished", "partial"],
+        overall_status="finished", plan_summary__finalOutcome__in=["finished", "partial", "partial_aux_empty"],
     )
     with_gap = [(run, _history_gap(run)) for run in finished]
     with_gap = [(run, gap) for run, gap in with_gap if gap]
@@ -1017,9 +1027,12 @@ def _finalize_already_complete_run(run: AutomationLogicalRun) -> None:
     this never needs the needs_human/partial branches _finalize_logical_run
     has to handle for an attempt that is actually closing out right now."""
     run.overall_status = "finished"
-    run.plan_summary = {
+    plan_summary = {
         **run.plan_summary, "finalOutcome": "finished", "heartbeatAt": None, "currentAttemptId": "",
     }
+    plan_summary.pop("auxEmptyStoppedSources", None)
+    plan_summary.pop("auxEmptyStopReason", None)
+    run.plan_summary = plan_summary
     run.save(update_fields=["overall_status", "plan_summary", "updated_at"])
 
 
@@ -1517,7 +1530,67 @@ def report_source(logical_run_id: str, attempt_id: str, payload: dict[str, objec
         return {"source": source, "status": status}
 
 
-def _finalize_logical_run(run: AutomationLogicalRun, *, outcome: str, error_class: str | None) -> None:
+def _aux_empty_stopped_sources(
+    run: AutomationLogicalRun,
+    results: list[AutomationModuleResult],
+    plan_summary: dict[str, object],
+    *,
+    current_attempt_id: str | None = None,
+) -> list[str]:
+    """Bounded stop-loss for auxiliary sources that repeatedly return empty from
+    the upstream platform while all primary/non-auxiliary sources have already
+    succeeded. Applies only to scheduled runs whose chain declares a rule in
+    AUX_EMPTY_STOP_LOSS_RULES."""
+    if run.trigger_source != "schedule":
+        return []
+    cfg = AUX_EMPTY_STOP_LOSS_RULES.get(run.chain_key)
+    if cfg is None:
+        return []
+    aux_sources = cfg["sources"]
+    error_classes = cfg["errorClasses"]
+    max_consecutive = int(cfg["maxConsecutiveEmpty"])
+    required_primary = cfg["requiredPrimarySources"]
+
+    not_succeeded = [r for r in results if r.import_status != "succeeded"]
+    if not not_succeeded or any(r.dataset not in aux_sources for r in not_succeeded):
+        return []
+    primary_present = [r for r in results if r.dataset in required_primary]
+    if not primary_present or any(r.import_status != "succeeded" for r in primary_present):
+        return []
+
+    source_errors = plan_summary.get("sourceErrors")
+    if not isinstance(source_errors, dict):
+        return []
+    attempt_errors = plan_summary.get("attemptErrors")
+    if not isinstance(attempt_errors, list):
+        return []
+
+    for row in not_succeeded:
+        if source_errors.get(row.dataset) not in error_classes:
+            return []
+        consecutive_attempt_ids: set[str] = set()
+        for entry in reversed(attempt_errors):
+            if not isinstance(entry, dict) or entry.get("source") != row.dataset:
+                continue
+            if entry.get("errorClass") not in error_classes:
+                break
+            aid = str(entry.get("attemptId") or "")
+            if aid:
+                consecutive_attempt_ids.add(aid)
+        if len(consecutive_attempt_ids) < max_consecutive:
+            return []
+        if current_attempt_id is not None and current_attempt_id not in consecutive_attempt_ids:
+            return []
+    return sorted(row.dataset for row in not_succeeded)
+
+
+def _finalize_logical_run(
+    run: AutomationLogicalRun,
+    *,
+    outcome: str,
+    error_class: str | None,
+    current_attempt_id: str | None = None,
+) -> None:
     results = list(AutomationModuleResult.objects.filter(logical_run_id=run.logical_run_id))
     fully_succeeded = [r for r in results if r.import_status == "succeeded"]
     # jd_promotion's and jd_customer_service's single-row "partial" report
@@ -1541,6 +1614,8 @@ def _finalize_logical_run(run: AutomationLogicalRun, *, outcome: str, error_clas
         run.overall_status = "needs_human"
     elif outcome == "finished" and fully_succeeded and len(fully_succeeded) == len(results):
         plan_summary["finalOutcome"] = "finished"
+        plan_summary.pop("auxEmptyStoppedSources", None)
+        plan_summary.pop("auxEmptyStopReason", None)
         run.overall_status = "finished"
     elif any_progress:
         # 建议修1: overall_status stays "finished" (the attempt genuinely
@@ -1548,7 +1623,33 @@ def _finalize_logical_run(run: AutomationLogicalRun, *, outcome: str, error_clas
         # task eligible for _requeue_due_retries under the same
         # maxAttempts/until budget as an ordinary failure -- "finished" here
         # is not the same thing as "done for today".
-        plan_summary["finalOutcome"] = "partial"
+        # Bounded auxiliary-empty stop-loss: when only configured auxiliary
+        # sources remain and they repeatedly returned platform-empty while
+        # primary sources succeeded, stamp finalOutcome="partial_aux_empty"
+        # so automatic hourly retries stop for today.
+        stopped_aux = (
+            _aux_empty_stopped_sources(
+                run,
+                results,
+                plan_summary,
+                current_attempt_id=current_attempt_id,
+            )
+            if outcome == "finished"
+            else []
+        )
+        if stopped_aux:
+            plan_summary["finalOutcome"] = "partial_aux_empty"
+            plan_summary["auxEmptyStoppedSources"] = stopped_aux
+            plan_summary["auxEmptyStopReason"] = AUX_EMPTY_STOP_REASON
+            stopped_set = set(stopped_aux)
+            for row in results:
+                if row.dataset in stopped_set:
+                    row.evidence_source = "aux_empty_stopped"
+                    row.save(update_fields=["evidence_source", "updated_at"])
+        else:
+            plan_summary["finalOutcome"] = "partial"
+            plan_summary.pop("auxEmptyStoppedSources", None)
+            plan_summary.pop("auxEmptyStopReason", None)
         run.overall_status = "finished"
     else:
         plan_summary["finalOutcome"] = "failed"
@@ -1591,7 +1692,12 @@ def report_final(logical_run_id: str, attempt_id: str, payload: dict[str, object
         if error_class:
             attempt.error_class = error_class
         attempt.save(update_fields=["finished_at", "error_class"])
-        _finalize_logical_run(run, outcome=outcome, error_class=error_class)
+        _finalize_logical_run(
+            run,
+            outcome=outcome,
+            error_class=error_class,
+            current_attempt_id=str(attempt.attempt_id),
+        )
         return {"outcome": run.overall_status}
 
 
@@ -1651,7 +1757,8 @@ def requeue(logical_run_id: str) -> dict[str, object]:
             )
         except AutomationLogicalRun.DoesNotExist as error:
             raise WorkflowApiError("自动导入任务不存在", code="not_found", status=404) from error
-        is_partial = run.overall_status == "finished" and run.plan_summary.get("finalOutcome") == "partial"
+        final_outcome = run.plan_summary.get("finalOutcome") if isinstance(run.plan_summary, dict) else None
+        is_partial = run.overall_status == "finished" and final_outcome in {"partial", "partial_aux_empty"}
         if run.overall_status not in {"needs_human", "failed"} and not is_partial:
             raise WorkflowApiError("只能重新排队处于需人工、失败或部分完成状态的任务", code="conflict", status=409)
         if run.trigger_source == HISTORY_TRIGGER:
@@ -1666,7 +1773,14 @@ def requeue(logical_run_id: str) -> dict[str, object]:
             "noAutoRetry": False,
             "notBeforeAt": None,
         }
+        plan_summary.pop("finalOutcome", None)
         plan_summary.pop("trialPausedToday", None)
+        plan_summary.pop("auxEmptyStoppedSources", None)
+        plan_summary.pop("auxEmptyStopReason", None)
+        AutomationModuleResult.objects.filter(
+            logical_run_id=run.logical_run_id,
+            evidence_source="aux_empty_stopped",
+        ).update(evidence_source="")
         rule_key = plan_summary.get("ruleKey")
         run.overall_status = "pending_claim"
         run.plan_summary = plan_summary

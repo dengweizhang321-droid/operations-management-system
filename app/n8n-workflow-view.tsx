@@ -2,6 +2,7 @@
 
 import { useRef, type KeyboardEvent } from "react";
 import fullCatalog from "@/lib/imports/chain-catalog.generated.json";
+import DingTalkDeliveryAlertBanner from "./dingtalk-delivery-alert-banner";
 import ImportChainRulesView, {
   type AutomationPlatformFilter,
   type QueueJumpTarget,
@@ -98,6 +99,7 @@ export default function N8nWorkflowView({
           );
         })}
       </div>
+      <DingTalkDeliveryAlertBanner currentUser={currentUser} showManageLink />
       <div role="tabpanel" id={activePanelId} aria-labelledby={activeTabId}>
         {moduleView === "issues" ? <ShopFollowupView currentUser={currentUser} /> : <ImportChainRulesView
           key={moduleView}
