@@ -309,6 +309,37 @@ def _fetch_sales_report_consumer_http(start_day: date, report_day: date) -> dict
     return data
 
 
+def _fetch_netshop_report_consumer_http(month_start: date, report_date: date) -> dict[str, Any]:
+    path = "/api/netshop/consumers/query"
+    body = json.dumps(
+        {
+            "operation": "daily_sales_report",
+            "startDate": month_start.isoformat(),
+            "reportDate": report_date.isoformat(),
+        },
+        ensure_ascii=False,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    headers = _signed_internal_headers("POST", path, "", body)
+    req = urllib.request.Request(
+        f"{_netshop_reader_base()}{path}",
+        data=body,
+        headers=headers,
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        parsed = json.loads(resp.read(4 * 1024 * 1024).decode("utf-8"))
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("data"), dict):
+        raise RuntimeError("网店聚合接口返回无效数据")
+    data = parsed["data"]
+    if data.get("truncated") is True:
+        raise RuntimeError("网店聚合接口返回 truncated=True，拒绝使用残缺数据")
+    for key in ("promotionDaily", "promotionRaw", "visitorDaily"):
+        if not isinstance(data.get(key), list):
+            raise RuntimeError(f"网店聚合接口缺少有效字段 {key}")
+    return data
+
+
 _TARGET_COLUMNS = ["platform", "shop_name", "manager", "sales_target_cents", "promotion_fee_ratio_bps"]
 _UNREAD: Any = object()
 
@@ -1011,14 +1042,22 @@ def _load_targets_http(
 
 
 def _load_promotion_metrics(
-    shop_platforms: list[tuple[str, str]], month_start: date, report_date: date
+    shop_platforms: list[tuple[str, str]],
+    month_start: date,
+    report_date: date,
+    *,
+    consumer_data: dict[str, Any] | None = None,
 ) -> dict[str, dict[str, object]]:
     if _is_split_workflow_role():
-        return _load_promotion_metrics_http(shop_platforms, month_start, report_date)
+        return _load_promotion_metrics_http(
+            shop_platforms, month_start, report_date, consumer_data=consumer_data
+        )
     try:
         return _load_promotion_metrics_orm(shop_platforms, month_start, report_date)
     except ProgrammingError:
-        return _load_promotion_metrics_http(shop_platforms, month_start, report_date)
+        return _load_promotion_metrics_http(
+            shop_platforms, month_start, report_date, consumer_data=consumer_data
+        )
 
 
 def _load_promotion_metrics_orm(
@@ -1089,7 +1128,11 @@ def _load_promotion_metrics_orm(
 
 
 def _load_promotion_metrics_http(
-    shop_platforms: list[tuple[str, str]], month_start: date, report_date: date
+    shop_platforms: list[tuple[str, str]],
+    month_start: date,
+    report_date: date,
+    *,
+    consumer_data: dict[str, Any] | None = None,
 ) -> dict[str, dict[str, object]]:
     shops = [s for s, _p in shop_platforms]
     out: dict[str, dict[str, object]] = {
@@ -1100,86 +1143,62 @@ def _load_promotion_metrics_http(
         return out
 
     index = _netshop_shop_index(shop_platforms)
-
-    ms, rd = month_start.isoformat(), report_date.isoformat()
-    netshop_base = _netshop_reader_base()
-    agg_rows = _query_dataset_records_all(
-        netshop_base,
-        "rows_netshop_promotion_shop_daily",
-        columns=["platform", "shop_name", "business_date", "spend_cents", "net_transaction_amount_cents"],
-        filters=[
-            {"field": "business_date", "op": "gte", "value": ms},
-            {"field": "business_date", "op": "lte", "value": rd},
-        ],
+    data = (
+        consumer_data
+        if consumer_data is not None
+        else _fetch_netshop_report_consumer_http(month_start, report_date)
     )
     covered: set[tuple[str, str]] = set()
-    for row in agg_rows:
-        canon = index.get((str(row.get("platform") or ""), str(row.get("shop_name") or "").strip()))
+    for row in data.get("promotionDaily") or []:
+        if not isinstance(row, dict):
+            continue
+        platform = str(row.get("platform") or "")
+        shop_name = str(row.get("shopName") or "").strip()
+        canon = index.get((platform, shop_name))
         if canon not in out:
             continue
-        spend = int(row.get("spend_cents") or 0)
-        orders = int(row.get("net_transaction_amount_cents") or 0)
-        out[canon]["mtd_spend_cents"] += spend
-        out[canon]["mtd_order_cents"] += orders
+        out[canon]["day_spend_cents"] += int(row.get("daySpendCents") or 0)
+        out[canon]["mtd_spend_cents"] += int(row.get("mtdSpendCents") or 0)
+        out[canon]["mtd_order_cents"] += int(row.get("mtdOrderCents") or 0)
         out[canon]["has_source"] = True
-        covered.add((str(row.get("platform") or ""), canon))
-        if str(row.get("business_date") or "") == rd:
-            out[canon]["day_spend_cents"] += spend
+        covered.add((platform, canon))
 
     fallback = {key: s for key, s in index.items() if (key[0], s) not in covered}
-    if any((platform, s) not in covered for s, platform in shop_platforms):
-        batches = _query_dataset_records_all(
-            netshop_base,
-            "rows_netshop_import_batches",
-            columns=["id", "status"],
-            filters=[{"field": "status", "op": "eq", "value": "completed"}],
-        )
-        completed_ids = {str(b["id"]) for b in batches if b.get("id")}
-        raw_rows = _query_dataset_records_all(
-            netshop_base,
-            "rows_netshop_rows",
-            columns=[
-                "platform",
-                "shop_name",
-                "business_date",
-                "spend_cents",
-                "net_transaction_amount_cents",
-                "last_import_batch_id",
-            ],
-            filters=[
-                {"field": "source", "op": "in", "value": ["jd_promotion", "tmall_promotion"]},
-                {"field": "dataset", "op": "in", "value": ["ad", "promotion_daily"]},
-                {"field": "business_date", "op": "gte", "value": ms},
-                {"field": "business_date", "op": "lte", "value": rd},
-            ],
-        )
-        for row in raw_rows:
-            if str(row.get("last_import_batch_id") or "") not in completed_ids:
+    if fallback:
+        for row in data.get("promotionRaw") or []:
+            if not isinstance(row, dict):
                 continue
-            canon = fallback.get((str(row.get("platform") or ""), str(row.get("shop_name") or "").strip()))
+            platform = str(row.get("platform") or "")
+            shop_name = str(row.get("shopName") or "").strip()
+            canon = fallback.get((platform, shop_name))
             if canon not in out:
                 continue
-            spend = int(row.get("spend_cents") or 0)
-            orders = int(row.get("net_transaction_amount_cents") or 0)
-            out[canon]["mtd_spend_cents"] += spend
-            out[canon]["mtd_order_cents"] += orders
+            out[canon]["day_spend_cents"] += int(row.get("daySpendCents") or 0)
+            out[canon]["mtd_spend_cents"] += int(row.get("mtdSpendCents") or 0)
+            out[canon]["mtd_order_cents"] += int(row.get("mtdOrderCents") or 0)
             out[canon]["has_source"] = True
-            if str(row.get("business_date") or "") == rd:
-                out[canon]["day_spend_cents"] += spend
 
     return out
 
 
 def _load_visitor_conversion(
-    shop_platforms: list[tuple[str, str]], month_start: date, report_date: date
+    shop_platforms: list[tuple[str, str]],
+    month_start: date,
+    report_date: date,
+    *,
+    consumer_data: dict[str, Any] | None = None,
 ) -> dict[str, dict[str, object]]:
     """Compute per-shop visitor/buyer metrics & enforce blank conversion when days missing."""
     if _is_split_workflow_role():
-        return _load_visitor_conversion_http(shop_platforms, month_start, report_date)
+        return _load_visitor_conversion_http(
+            shop_platforms, month_start, report_date, consumer_data=consumer_data
+        )
     try:
         return _load_visitor_conversion_orm(shop_platforms, month_start, report_date)
     except ProgrammingError:
-        return _load_visitor_conversion_http(shop_platforms, month_start, report_date)
+        return _load_visitor_conversion_http(
+            shop_platforms, month_start, report_date, consumer_data=consumer_data
+        )
 
 
 # JD shop visitors are the de-duplicated UV of the trade overview; adding up SKU visitors counts
@@ -1255,76 +1274,61 @@ def _load_visitor_conversion_orm(
 
 
 def _load_visitor_conversion_http(
-    shop_platforms: list[tuple[str, str]], month_start: date, report_date: date
+    shop_platforms: list[tuple[str, str]],
+    month_start: date,
+    report_date: date,
+    *,
+    consumer_data: dict[str, Any] | None = None,
 ) -> dict[str, dict[str, object]]:
     expected_days = (report_date - month_start).days + 1
-    ms, rd = month_start.isoformat(), report_date.isoformat()
-    netshop_base = _netshop_reader_base()
-    batches = _query_dataset_records_all(
-        netshop_base,
-        "rows_netshop_import_batches",
-        columns=["id", "status"],
-        filters=[{"field": "status", "op": "eq", "value": "completed"}],
-        max_pages=200,
-    )
-    completed_ids = {str(b["id"]) for b in batches if b.get("id")}
-    non_excl_completed_ids = {bid for bid in completed_ids if not bid.startswith("excl-batch:")}
-    rows = _query_dataset_records_all(
-        netshop_base,
-        "rows_netshop_rows",
-        columns=[
-            "platform",
-            "shop_name",
-            "source",
-            "dataset",
-            "business_date",
-            "visitors",
-            "transaction_customers",
-            "last_import_batch_id",
-            "source_row_key",
-        ],
-        filters=[
-            {"field": "source", "op": "in", "value": ["jd_sku_daily", "jd_shop_overview", "tmall_product_daily"]},
-            {"field": "dataset", "op": "in", "value": ["sku_daily", "spu_daily", "trade_overview"]},
-            {"field": "business_date", "op": "gte", "value": ms},
-            {"field": "business_date", "op": "lte", "value": rd},
-        ],
-        max_pages=2000,
-    )
-    index = _netshop_shop_index(shop_platforms)
     out: dict[str, dict[str, object]] = {}
+    if not shop_platforms:
+        return out
+    data = (
+        consumer_data
+        if consumer_data is not None
+        else _fetch_netshop_report_consumer_http(month_start, report_date)
+    )
+    visitor_daily = [row for row in (data.get("visitorDaily") or []) if isinstance(row, dict)]
+    index = _netshop_shop_index(shop_platforms)
     for shop, platform in shop_platforms:
         is_tmall = "天猫" in (platform or "")
         wanted = "天猫" if is_tmall else "京东"
         candidates = {name for (plat, name), owner in index.items() if plat == wanted and owner == shop}
-        source, dataset = _VISITOR_SOURCES[wanted]
-        shop_rows = [
-            r
-            for r in rows
-            if str(r.get("last_import_batch_id") or "") in completed_ids
-            and r.get("platform") == wanted
-            and str(r.get("shop_name") or "").strip() in candidates
+        shop_entries = [
+            row
+            for row in visitor_daily
+            if str(row.get("platform") or "") == wanted
+            and str(row.get("shopName") or "").strip() in candidates
         ]
-        matched = [r for r in shop_rows if r.get("source") == source and r.get("dataset") == dataset]
-        real_matched = [
-            r
-            for r in matched
-            if not str(r.get("source_row_key") or "").startswith("EXCL|")
-            and str(r.get("last_import_batch_id") or "") in non_excl_completed_ids
-            and (is_tmall or r.get("visitors") is not None)
-        ]
-        covered_dates = {str(r["business_date"]) for r in real_matched if r.get("business_date")}
-        if not is_tmall:
-            matched = real_matched + [
-                r
-                for r in shop_rows
-                if r.get("source") == "jd_sku_daily"
-                and r.get("dataset") == "sku_daily"
-                and str(r.get("source_row_key") or "").startswith("EXCL|")
-                and str(r.get("business_date") or "") in covered_dates
+        if is_tmall:
+            tmall_entries = [row for row in shop_entries if row.get("kind") == "tmall_spu"]
+            covered_dates = {
+                str(row.get("businessDate") or "")
+                for row in tmall_entries
+                if row.get("hasRealDay") and row.get("businessDate")
+            }
+            counted = tmall_entries
+        else:
+            overview_entries = [
+                row
+                for row in shop_entries
+                if row.get("kind") == "jd_overview" and row.get("hasRealDay")
             ]
-        visitors = sum(int(r.get("visitors") or 0) for r in matched)
-        buyers = sum(int(r.get("transaction_customers") or 0) for r in matched)
+            covered_dates = {
+                str(row.get("businessDate") or "")
+                for row in overview_entries
+                if row.get("businessDate")
+            }
+            excl_entries = [
+                row
+                for row in shop_entries
+                if row.get("kind") == "jd_excl"
+                and str(row.get("businessDate") or "") in covered_dates
+            ]
+            counted = overview_entries + excl_entries
+        visitors = sum(int(row.get("visitors") or 0) for row in counted)
+        buyers = sum(int(row.get("buyers") or 0) for row in counted)
         missing_days = max(0, expected_days - len(covered_dates))
         has_missing_days = missing_days > 0
         conv_rate: float | None = None
@@ -1486,6 +1490,7 @@ def build(
     period_key = f"{day.year:04d}-{day.month:02d}"
 
     sales_agg_cache: dict[str, Any] | None = None
+    netshop_agg_cache: dict[str, Any] | None = None
     target_read_failed = False
     shop_platform_sets: dict[str, set[str]] = {}
     if _is_split_workflow_role():
@@ -1495,6 +1500,8 @@ def build(
         target_read_failed = target_rows is None
         shop_platforms = _discover_shops_http(month_start, day, period_key, sales_agg=sales_agg_cache, target_rows=target_rows, platforms=shop_platform_sets)
         targets = _load_targets_http(period_key, shop_platforms, target_rows=target_rows, platforms=shop_platform_sets)
+        if shop_platforms:
+            netshop_agg_cache = _fetch_netshop_report_consumer_http(month_start, day)
     else:
         shop_platforms = _discover_shops(month_start, day, period_key, platforms=shop_platform_sets)
         targets = _load_targets(period_key, shop_platforms, platforms=shop_platform_sets)
@@ -1505,8 +1512,10 @@ def build(
         for shop, platform in shop_platforms
         for value in sorted((v for v in shop_platform_sets.get(shop, ()) if "京东" in v or "天猫" in v), key=_platform_rank) or [platform]
     ]
-    ads = _load_promotion_metrics(ad_pairs, month_start, day)
-    visitors_by_shop = _load_visitor_conversion(shop_platforms, month_start, day)
+    ads = _load_promotion_metrics(ad_pairs, month_start, day, consumer_data=netshop_agg_cache)
+    visitors_by_shop = _load_visitor_conversion(
+        shop_platforms, month_start, day, consumer_data=netshop_agg_cache
+    )
 
     # Query SalesOrderLine for MTD & single day
     if sales_agg_cache is not None:

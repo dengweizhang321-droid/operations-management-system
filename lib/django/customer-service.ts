@@ -173,7 +173,7 @@ function upstreamError(status: number, data: unknown): PublicApiError {
     const message = typeof data.message === "string" ? data.message : typeof data.error === "string" ? data.error : "客服请求未通过校验。";
     const upstreamCode = typeof data.code === "string" ? data.code : "invalid_request";
     const publicStatus = (status === 401 ? 503 : status === 415 ? 422 : status) as PublicApiError["status"];
-    const code = (["invalid_request", "not_found", "conflict", "version_conflict", "payload_too_large", "service_unavailable", "access_denied"] as const)
+    const code = (["invalid_request", "not_found", "conflict", "version_conflict", "manual_protected", "payload_too_large", "service_unavailable", "access_denied"] as const)
       .find((candidate) => candidate === upstreamCode)
       ?? (status === 403 ? "access_denied" : status === 404 ? "not_found" : status === 409 ? "conflict" : status === 413 ? "payload_too_large" : status === 503 || status === 401 ? "service_unavailable" : "invalid_request");
     return new PublicApiError(publicStatus, code, message);

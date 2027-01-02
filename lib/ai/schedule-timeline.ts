@@ -606,7 +606,7 @@ function buildCollectorBlocks(
       active,
       activeSource: hasLiveActive ? "live" : "static_fallback",
       state: effectiveState,
-      partial: !isStaleCompleted && Boolean(liveItem?.partial),
+      partial: !isStaleCompleted && (Boolean(liveItem?.partial) || effectiveState === "partial"),
       needsHuman: Boolean(liveItem?.needsHuman || liveItem?.overallStatus === "needs_human"),
       completedToday,
       actualStartedAt,

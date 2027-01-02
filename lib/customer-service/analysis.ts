@@ -17,6 +17,7 @@ export async function applyCustomerServiceAnalysisResults(
   results: CustomerServiceAnalysisResult[],
   expectedVersions: ReadonlyMap<number, number>,
   principal: AppPrincipal,
+  updateAnnotation: typeof updateCustomerServiceConversationAnnotation = updateCustomerServiceConversationAnnotation,
 ): Promise<CustomerServiceAnalysisWriteResult[]> {
   const resultById = new Map(results.map((result) => [result.id, result]));
   const outcomes: CustomerServiceAnalysisWriteResult[] = [];
@@ -35,13 +36,17 @@ export async function applyCustomerServiceAnalysisResults(
       analysisSource: "ai",
     };
     try {
-      const updated = await updateCustomerServiceConversationAnnotation(id, annotation, expectedVersion, principal);
+      const updated = await updateAnnotation(id, annotation, expectedVersion, principal);
       outcomes.push({ id, status: "updated", version: updated.version, updatedAt: updated.updatedAt });
     } catch (error) {
       if (error instanceof PublicApiError) {
         outcomes.push({
           id,
-          status: error.code === "version_conflict" ? "conflict" : error.code === "not_found" ? "not_found" : "failed",
+          status: error.code === "version_conflict" || error.code === "conflict" || error.code === "manual_protected"
+            ? "conflict"
+            : error.code === "not_found"
+              ? "not_found"
+              : "failed",
           code: error.code,
         });
       } else {
@@ -104,14 +109,33 @@ export function packCustomerServiceAnalysisBatches(records: CustomerServiceAnaly
   return batches;
 }
 
-export async function analyzeCustomerServiceConversations(ids: unknown, principal: AppPrincipal, options: { background?: boolean } = {}) {
+export type AnalyzeCustomerServiceConversationsOptions = {
+  background?: boolean;
+  loadConversations?: typeof getCustomerServiceConversationsByIds;
+  generateReply?: typeof generateConfiguredAnalysisReply;
+  updateAnnotation?: typeof updateCustomerServiceConversationAnnotation;
+};
+
+export async function analyzeCustomerServiceConversations(
+  ids: unknown,
+  principal: AppPrincipal,
+  options: AnalyzeCustomerServiceConversationsOptions = {},
+) {
   const normalizedIds = normalizeCustomerServiceAnalysisIds(ids);
-  const conversations = await getCustomerServiceConversationsByIds(normalizedIds, principal);
+  const loadConversations = options.loadConversations ?? getCustomerServiceConversationsByIds;
+  const generateReply = options.generateReply ?? generateConfiguredAnalysisReply;
+  const updateAnnotation = options.updateAnnotation ?? updateCustomerServiceConversationAnnotation;
+  const conversations = await loadConversations(normalizedIds, principal);
   const conversationsById = new Map(conversations.map((item) => [item.id, item]));
   const missingResults: CustomerServiceAnalysisWriteResult[] = normalizedIds
     .filter((id) => !conversationsById.has(id))
     .map((id) => ({ id, status: "not_found", code: "not_found" }));
-  const records: CustomerServiceAnalysisRecord[] = conversations.map((item) => ({
+  // Defensive protection: manual annotations are never sent to the model and never overwritten by AI.
+  const manualResults: CustomerServiceAnalysisWriteResult[] = conversations
+    .filter((item) => item.analysisSource === "manual")
+    .map((item) => ({ id: item.id, status: "conflict", code: "manual_protected" }));
+  const eligibleConversations = conversations.filter((item) => item.analysisSource !== "manual");
+  const records: CustomerServiceAnalysisRecord[] = eligibleConversations.map((item) => ({
     id: item.id,
     shopName: item.shopName,
     consultedAt: item.consultedAt,
@@ -120,7 +144,7 @@ export async function analyzeCustomerServiceConversations(ids: unknown, principa
     consultationType: item.consultationType,
     messages: item.messages.slice(0, 24).map((message) => ({ sender: message.sender, sentAt: message.sentAt, content: message.content.slice(0, 300) })),
   }));
-  const versions = new Map(conversations.map((item) => [item.id, item.version]));
+  const versions = new Map(eligibleConversations.map((item) => [item.id, item.version]));
   const writeResults: CustomerServiceAnalysisWriteResult[] = [];
   // Django rejects prompts above 48,000 characters, so long conversations go to the model in several calls.
   const batches = packCustomerServiceAnalysisBatches(records);
@@ -129,7 +153,7 @@ export async function analyzeCustomerServiceConversations(ids: unknown, principa
     try {
       let reply: string;
       try {
-        reply = await generateConfiguredAnalysisReply({ prompt, principal, requestId: `customer-service-ai-${crypto.randomUUID()}`, background: options.background === true, auditArguments: { conversationIds: batch.map((item) => item.id), recordCount: batch.length } });
+        reply = await generateReply({ prompt, principal, requestId: `customer-service-ai-${crypto.randomUUID()}`, background: options.background === true, auditArguments: { conversationIds: batch.map((item) => item.id), recordCount: batch.length } });
       } catch (error) {
         if (error instanceof Error && error.message.startsWith("尚未配置可用的文本模型")) {
           throw new PublicApiError(503, "service_unavailable", error.message);
@@ -137,7 +161,7 @@ export async function analyzeCustomerServiceConversations(ids: unknown, principa
         throw error;
       }
       const results = parseCustomerServiceAnalysisReply(reply, new Set(batch.map((item) => item.id)));
-      writeResults.push(...await applyCustomerServiceAnalysisResults(results, new Map(batch.map((item) => [item.id, versions.get(item.id)!])), principal));
+      writeResults.push(...await applyCustomerServiceAnalysisResults(results, new Map(batch.map((item) => [item.id, versions.get(item.id)!])), principal, updateAnnotation));
     } catch (error) {
       // Nothing was saved yet: surface the failure as before. Otherwise keep what was already written
       // and report the rest as failed, so completed work is not hidden behind a thrown error.
@@ -146,18 +170,21 @@ export async function analyzeCustomerServiceConversations(ids: unknown, principa
       break;
     }
   }
-  const outcomeById = new Map([...missingResults, ...writeResults].map((result) => [result.id, result]));
+  const outcomeById = new Map([...missingResults, ...manualResults, ...writeResults].map((result) => [result.id, result]));
   const orderedResults = normalizedIds.map((id) => outcomeById.get(id)
     ?? ({ id, status: "failed", code: "internal_error" } satisfies CustomerServiceAnalysisWriteResult));
   const updated = orderedResults.filter((result) => result.status === "updated");
+  const protectedManual = orderedResults.filter((result) => result.status === "conflict" && result.code === "manual_protected").length;
   const conflicts = orderedResults.filter((result) => result.status === "conflict").length;
   const failed = orderedResults.length - updated.length - conflicts;
+  const incomplete = Math.max(0, normalizedIds.length - updated.length - protectedManual);
   return {
     analyzed: updated.length,
     requested: normalizedIds.length,
     conflicts,
+    protectedManual,
     failed,
-    incomplete: orderedResults.length - updated.length,
+    incomplete,
     ids: updated.map((item) => item.id),
     results: orderedResults,
   };

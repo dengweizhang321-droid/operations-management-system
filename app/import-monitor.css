@@ -145,8 +145,10 @@
 .import-source-bar { height: 7px; border-radius: 99px; background: var(--color-neutral-soft); overflow: hidden; display: flex; gap: 2px; }
 .import-source-seg { flex: 1; background: var(--color-neutral-border); }
 .import-source-seg.is-verified { background: var(--color-success); }
+.import-source-seg.is-warning { background: var(--color-warning); }
 .import-source-seg.is-failed { background: var(--color-danger); }
 .import-source-seg.is-running { background: var(--color-info); }
+.import-missing-sources { font-size: 12px; font-weight: 500; color: var(--color-warning); line-height: 1.45; }
 .import-timeline-right { display: flex; flex-direction: column; align-items: flex-end; gap: 6px; text-align: right; }
 .import-timeline-right-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; justify-content: flex-end; }
 

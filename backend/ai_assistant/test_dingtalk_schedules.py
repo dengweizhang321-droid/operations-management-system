@@ -613,3 +613,216 @@ class DingTalkScheduleTests(TestCase):
                     media.assert_not_called()
                 self.assertEqual(m.AiDingTalkScheduleRun.objects.get(pk=run["id"]).status,
                     {"success":"sent", "delivery_unknown":"unknown", "edit_during_capture":"denied", "capture_failed":"failed"}[scenario])
+
+    def test_delivery_alerts_permissions_classification_resolution_and_privacy_isolation(self):
+        operator = self.user("op@example.invalid", "operator", None)
+        scoped_operator = self.user("scoped-op@example.invalid", "operator", {"warehouses": ["A"], "channels": [], "platforms": []})
+        other_admin = self.user("admin2@example.invalid", "admin", None)
+
+        # Access control: viewer / analyst / scoped operator are denied
+        for denied_principal in (self.viewer, self.other, self.owner, scoped_operator):
+            with self.assertRaises(AiError) as ctx:
+                schedules.delivery_alerts(denied_principal)
+            self.assertEqual((ctx.exception.code, ctx.exception.status), ("access_denied", 403))
+            resp = tests.AiDomainTests.call(self, "/api/ai/dingtalk-delivery-alerts", principal=denied_principal, method="GET")
+            self.assertEqual(resp.status_code, 403)
+
+        now = datetime(2026, 12, 20, 4, 0, tzinfo=utc.utc)  # 2026-12-20 12:00 Shanghai
+        def make_sched(sid, name, *, mode="open_analysis", owner="local-admin@teruisi.local", enabled=True, target_type="group", target_id="secret-group-id"):
+            return m.AiDingTalkSchedule.objects.create(
+                id=sid, name=name, prompt="secret prompt body", execution_mode=mode,
+                delivery_channel="dingtalk", cadence="daily", hour=9, minute=0, day=1,
+                target_type=target_type, target_id=target_id, sender_id="secret-staff-id",
+                owner_email=owner, enabled=enabled, version=1,
+            )
+
+        s_rejected = make_sched("sched-rejected", "每日巡检")
+        s_missed = make_sched("sched-missed", "午间日报")
+        s_unknown = make_sched("sched-unknown", "补货播报")
+        s_failed = make_sched("sched-failed", "竞品哨兵")
+        s_resolved = make_sched("sched-resolved", "已恢复任务")
+        s_disabled = make_sched("sched-disabled", "已停用任务", enabled=False)
+        s_benign = make_sched("sched-benign", "无预警任务")
+        s_private_trace = make_sched(
+            "sched-trace", "私人工作痕迹", mode="daily_work_trace",
+            owner=ADMIN.email, target_type="person", target_id="secret-staff-id",
+        )
+        s_private_mention = make_sched(
+            "sched-mention", "私人艾特归档", mode="dingtalk_mention_archive",
+            owner=other_admin.email, target_type="person", target_id="secret-staff-id",
+        )
+
+        # Active rejected with HTTP 403
+        m.AiDingTalkScheduleRun.objects.create(
+            id="run-rejected", schedule=s_rejected, schedule_version=1,
+            scheduled_at=now - timedelta(hours=1), status="failed", delivery_status="failed",
+            error_code="dingtalk_send_rejected", content_text="secret message body",
+            stage_details_json=json.dumps({
+                "delivery": {"observation": {"stage": "send_request", "outcome": "rejected", "transport": {"httpStatus": 403}}}
+            }),
+        )
+        # Active missed_window
+        m.AiDingTalkScheduleRun.objects.create(
+            id="run-missed", schedule=s_missed, schedule_version=1,
+            scheduled_at=now - timedelta(hours=2), status="denied", delivery_status="not_required",
+            error_code="missed_window",
+        )
+        # Active unknown
+        m.AiDingTalkScheduleRun.objects.create(
+            id="run-unknown", schedule=s_unknown, schedule_version=1,
+            scheduled_at=now - timedelta(hours=3), status="unknown", delivery_status="unknown",
+            error_code="delivery_unknown",
+            stage_details_json=json.dumps({"delivery": {"observation": {"stage": "send_request", "outcome": "unknown"}}}),
+        )
+        # Active generic failed
+        m.AiDingTalkScheduleRun.objects.create(
+            id="run-failed", schedule=s_failed, schedule_version=1,
+            scheduled_at=now - timedelta(hours=4), status="failed", delivery_status="not_required",
+            error_code="provider_timeout",
+        )
+        # Old failure (>48h) must be excluded
+        m.AiDingTalkScheduleRun.objects.create(
+            id="run-too-old", schedule=s_failed, schedule_version=1,
+            scheduled_at=now - timedelta(hours=50), status="failed", delivery_status="failed",
+            error_code="provider_timeout",
+        )
+        # Resolved: failed yesterday, succeeded today -> NOT in activeAlerts, YES in recentFailures
+        m.AiDingTalkScheduleRun.objects.create(
+            id="run-resolved-old-fail", schedule=s_resolved, schedule_version=1,
+            scheduled_at=now - timedelta(hours=24), status="failed", delivery_status="failed",
+            error_code="provider_timeout",
+        )
+        m.AiDingTalkScheduleRun.objects.create(
+            id="run-resolved-now-ok", schedule=s_resolved, schedule_version=1,
+            scheduled_at=now - timedelta(minutes=30), status="sent", delivery_status="succeeded",
+            error_code="",
+        )
+        # Disabled schedule failure -> NOT in activeAlerts, YES in recentFailures
+        m.AiDingTalkScheduleRun.objects.create(
+            id="run-disabled-fail", schedule=s_disabled, schedule_version=1,
+            scheduled_at=now - timedelta(hours=5), status="failed", delivery_status="failed",
+            error_code="provider_timeout",
+        )
+        # Benign denied codes -> ignored completely
+        for idx, code in enumerate(("schedule_no_alerts", "waiting_completeness", "no_pending_mentions")):
+            m.AiDingTalkScheduleRun.objects.create(
+                id=f"run-benign-{idx}", schedule=s_benign, schedule_version=1,
+                scheduled_at=now - timedelta(hours=idx + 1), status="denied", delivery_status="not_required",
+                error_code=code,
+            )
+        # Private schedules
+        m.AiDingTalkScheduleRun.objects.create(
+            id="run-private-trace", schedule=s_private_trace, schedule_version=1,
+            scheduled_at=now - timedelta(hours=1), status="failed", delivery_status="failed",
+            error_code="work_trace_sources_unavailable",
+        )
+        m.AiDingTalkScheduleRun.objects.create(
+            id="run-private-mention", schedule=s_private_mention, schedule_version=1,
+            scheduled_at=now - timedelta(hours=1), status="denied", delivery_status="not_required",
+            error_code="missed_window",
+        )
+
+        with patch.object(schedules.timezone, "now", return_value=now):
+            # Unscoped operator sees public alerts only (neither private schedule)
+            op_res = schedules.delivery_alerts(operator)
+            self.assertEqual(op_res["date"], "2026-12-20")
+            self.assertEqual(op_res["counts"], {"total": 4, "rejected": 1, "missedWindow": 1, "failed": 1, "unknown": 1})
+            op_active_ids = {a["runId"] for a in op_res["activeAlerts"]}
+            self.assertEqual(op_active_ids, {"run-rejected", "run-missed", "run-unknown", "run-failed"})
+            op_recent_ids = {a["runId"] for a in op_res["recentFailures"]}
+            self.assertEqual(op_recent_ids, {"run-rejected", "run-missed", "run-unknown", "run-failed", "run-resolved-old-fail", "run-disabled-fail"})
+            rejected_item = next(a for a in op_res["activeAlerts"] if a["runId"] == "run-rejected")
+            self.assertEqual(rejected_item["category"], "rejected")
+            self.assertEqual(rejected_item["httpStatus"], 403)
+            self.assertEqual(rejected_item["deliveryOutcome"], "rejected")
+            # Ensure zero sensitive fields leaked
+            raw_json = json.dumps(op_res, ensure_ascii=False)
+            for secret in ("secret-group-id", "secret-staff-id", "secret message body", "secret prompt body", "ownerEmail", "targetId", "senderId", ADMIN.email):
+                self.assertNotIn(secret, raw_json)
+
+            # ADMIN sees own daily_work_trace, but NOT other_admin's dingtalk_mention_archive
+            admin_res = schedules.delivery_alerts(ADMIN)
+            self.assertEqual(admin_res["counts"]["total"], 5)
+            admin_active_ids = {a["runId"] for a in admin_res["activeAlerts"]}
+            self.assertIn("run-private-trace", admin_active_ids)
+            self.assertNotIn("run-private-mention", admin_active_ids)
+
+            # other_admin sees own dingtalk_mention_archive, but NOT ADMIN's daily_work_trace
+            other_res = schedules.delivery_alerts(other_admin)
+            other_active_ids = {a["runId"] for a in other_res["activeAlerts"]}
+            self.assertIn("run-private-mention", other_active_ids)
+            self.assertNotIn("run-private-trace", other_active_ids)
+
+            # HTTP endpoint via GET /api/ai/dingtalk-delivery-alerts succeeds for operator
+            http_resp = tests.AiDomainTests.call(self, "/api/ai/dingtalk-delivery-alerts", principal=operator, method="GET")
+            self.assertEqual(http_resp.status_code, 200, http_resp.content)
+            self.assertEqual(http_resp.json()["counts"]["total"], 4)
+            self.assertFalse(http_resp.json()["truncated"])
+
+    def test_delivery_alerts_in_progress_retry_does_not_hide_unresolved_failure_and_allowlists_outcome(self):
+        operator = self.user("op-retry@example.invalid", "operator", None)
+        now = datetime(2026, 12, 20, 4, 0, tzinfo=utc.utc)
+        s_running = m.AiDingTalkSchedule.objects.create(
+            id="sched-retry-running", name="重试中任务", prompt="p", execution_mode="open_analysis",
+            delivery_channel="dingtalk", cadence="daily", hour=9, minute=0, day=1,
+            target_type="group", target_id="g-1", sender_id="u-1",
+            owner_email=ADMIN.email, enabled=True, version=1,
+        )
+        s_queued = m.AiDingTalkSchedule.objects.create(
+            id="sched-retry-queued", name="排队中任务", prompt="p", execution_mode="open_analysis",
+            delivery_channel="dingtalk", cadence="daily", hour=9, minute=0, day=1,
+            target_type="group", target_id="g-1", sender_id="u-1",
+            owner_email=ADMIN.email, enabled=True, version=1,
+        )
+        s_waiting = m.AiDingTalkSchedule.objects.create(
+            id="sched-retry-waiting", name="等待完整性任务", prompt="p", execution_mode="open_analysis",
+            delivery_channel="dingtalk", cadence="daily", hour=9, minute=0, day=1,
+            target_type="group", target_id="g-1", sender_id="u-1",
+            owner_email=ADMIN.email, enabled=True, version=1,
+        )
+        # Prior unresolved failures
+        m.AiDingTalkScheduleRun.objects.create(
+            id="run-fail-before-running", schedule=s_running, schedule_version=1,
+            scheduled_at=now - timedelta(hours=2), status="failed", delivery_status="failed",
+            error_code="provider_timeout",
+            stage_details_json=json.dumps({
+                "delivery": {"observation": {"outcome": "unexpected_leaked_token"}}
+            }),
+        )
+        m.AiDingTalkScheduleRun.objects.create(
+            id="run-active-running", schedule=s_running, schedule_version=1,
+            scheduled_at=now - timedelta(minutes=5), status="running", delivery_status="pending",
+            error_code="",
+        )
+        m.AiDingTalkScheduleRun.objects.create(
+            id="run-fail-before-queued", schedule=s_queued, schedule_version=1,
+            scheduled_at=now - timedelta(hours=2), status="failed", delivery_status="failed",
+            error_code="provider_timeout",
+        )
+        m.AiDingTalkScheduleRun.objects.create(
+            id="run-active-queued", schedule=s_queued, schedule_version=1,
+            scheduled_at=now - timedelta(minutes=2), status="queued", delivery_status="pending",
+            error_code="",
+        )
+        m.AiDingTalkScheduleRun.objects.create(
+            id="run-fail-before-waiting", schedule=s_waiting, schedule_version=1,
+            scheduled_at=now - timedelta(hours=2), status="failed", delivery_status="failed",
+            error_code="provider_timeout",
+        )
+        m.AiDingTalkScheduleRun.objects.create(
+            id="run-active-waiting", schedule=s_waiting, schedule_version=1,
+            scheduled_at=now - timedelta(minutes=1), status="denied", delivery_status="not_required",
+            error_code="waiting_completeness",
+        )
+
+        with patch.object(schedules.timezone, "now", return_value=now):
+            res = schedules.delivery_alerts(operator)
+        self.assertFalse(res["truncated"])
+        active_by_id = {item["runId"]: item for item in res["activeAlerts"]}
+        self.assertEqual(
+            set(active_by_id.keys()),
+            {"run-fail-before-running", "run-fail-before-queued", "run-fail-before-waiting"},
+        )
+        self.assertEqual(active_by_id["run-fail-before-running"]["deliveryOutcome"], "")
+        self.assertEqual(res["counts"]["total"], 3)
+

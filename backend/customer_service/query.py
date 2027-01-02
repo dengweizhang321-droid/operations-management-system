@@ -322,6 +322,8 @@ def update_annotation(conversation_id: int, expected_version: int, payload: dict
             raise CustomerServiceApiError("客服会话不存在", code="not_found", status=404)
         if int(item.version) != expected_version:
             raise CustomerServiceApiError("客服会话已被其他操作更新，请刷新后重试", code="version_conflict", status=409)
+        if payload.get("analysisSource") == "ai" and item.analysis_source == "manual":
+            raise CustomerServiceApiError("该会话已有手工标注，AI 分析不得覆盖手工标注", code="manual_protected", status=409)
         if "robotScope" in payload:
             if payload["robotScope"] not in ROBOT_SCOPES:
                 raise CustomerServiceApiError("机器人标注无效", status=422)

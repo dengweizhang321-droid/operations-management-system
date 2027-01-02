@@ -8,7 +8,7 @@ from django.core.cache import cache
 from django.db import connection, transaction
 from django.test import TestCase, TransactionTestCase
 
-from netshop.models import NetshopDataRevision, NetshopImportBatch, NetshopRow
+from netshop.models import NetshopDataRevision, NetshopImportBatch, NetshopPromotionShopDaily, NetshopRow
 from sales.tests.factories import TEST_SECRET, signed_headers
 
 
@@ -61,14 +61,14 @@ class _NetshopFixtureMixin:
             NetshopDataRevision.objects.filter(domain="netshop").update(
                 revision=3, source_digest="a" * 64)
 
-    def query(self, payload: dict[str, object], *, scope=None, request_id="netshop-consumer"):
+    def query(self, payload: dict[str, object], *, scope=None, role="admin", request_id="netshop-consumer"):
         body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
         with patch.dict("os.environ", {"TERUISI_DJANGO_INTERNAL_SECRET": TEST_SECRET}):
             return self.client.post(
                 "/api/netshop/consumers/query", data=body, content_type="application/json",
                 headers=signed_headers(
                     "/api/netshop/consumers/query", method="POST", body=body,
-                    scope=scope, request_id=request_id,
+                    scope=scope, role=role, request_id=request_id,
                 ),
             )
 
@@ -625,3 +625,335 @@ class MarketProjectionRevisionProbeTests(_NetshopFixtureMixin, TestCase):
         body = response.json()
         self.assertEqual(body["operation"], "market_projection_revision")
         self.assertEqual(body["data"]["revision"], response["X-Netshop-Data-Revision"])
+
+
+class DailySalesReportConsumerTests(_NetshopFixtureMixin, TestCase):
+    def test_validation_and_authorization(self) -> None:
+        # Missing / extra fields
+        for idx, bad in enumerate(
+            [
+                {"operation": "daily_sales_report", "startDate": "2026-12-01"},
+                {
+                    "operation": "daily_sales_report",
+                    "startDate": "2026-12-01",
+                    "reportDate": "2026-12-02",
+                    "extra": 1,
+                },
+                {
+                    "operation": "daily_sales_report",
+                    "startDate": "20261201",
+                    "reportDate": "2026-12-02",
+                },
+                {
+                    "operation": "daily_sales_report",
+                    "startDate": "2026-02-30",
+                    "reportDate": "2026-03-01",
+                },
+                {
+                    "operation": "daily_sales_report",
+                    "startDate": "2026-12-05",
+                    "reportDate": "2026-12-01",
+                },
+                # 46-day span rejected (> 45)
+                {
+                    "operation": "daily_sales_report",
+                    "startDate": "2026-11-01",
+                    "reportDate": "2026-12-17",
+                },
+            ]
+        ):
+            resp = self.query(bad, request_id=f"dsr-bad-{idx}")
+            self.assertEqual(resp.status_code, 400, (bad, resp.content))
+
+        # Exact 45-day span allowed
+        ok_45 = self.query(
+            {
+                "operation": "daily_sales_report",
+                "startDate": "2026-11-01",
+                "reportDate": "2026-12-16",
+            },
+            request_id="dsr-ok-45",
+        )
+        self.assertEqual(ok_45.status_code, 200, ok_45.content)
+
+        # Viewer / analyst role denied with 403
+        for role in ("viewer", "analyst"):
+            denied = self.query(
+                {
+                    "operation": "daily_sales_report",
+                    "startDate": "2026-12-01",
+                    "reportDate": "2026-12-02",
+                },
+                role=role,
+                request_id=f"dsr-role-{role}",
+            )
+            self.assertEqual(denied.status_code, 403, denied.content)
+            self.assertEqual(denied.json()["code"], "access_denied")
+
+        # Scoped admin / operator denied with 403
+        scoped = self.query(
+            {
+                "operation": "daily_sales_report",
+                "startDate": "2026-12-01",
+                "reportDate": "2026-12-02",
+            },
+            role="admin",
+            scope={"warehouses": [], "channels": [], "platforms": ["京东"]},
+            request_id="dsr-scoped",
+        )
+        self.assertEqual(scoped.status_code, 403, scoped.content)
+        self.assertEqual(scoped.json()["code"], "access_denied")
+
+        # Unscoped operator allowed
+        operator_ok = self.query(
+            {
+                "operation": "daily_sales_report",
+                "startDate": "2026-12-01",
+                "reportDate": "2026-12-02",
+            },
+            role="operator",
+            request_id="dsr-operator",
+        )
+        self.assertEqual(operator_ok.status_code, 200, operator_ok.content)
+
+    def test_promotion_and_visitor_aggregation_and_exclusions(self) -> None:
+        def add_batch(
+            batch_id: str,
+            source: str,
+            dataset: str,
+            platform: str,
+            shop: str,
+            *,
+            status: str = "completed",
+        ) -> None:
+            NetshopImportBatch.objects.create(
+                id=batch_id,
+                source=source,
+                dataset=dataset,
+                platform=platform,
+                shop_name=shop,
+                file_name=f"{batch_id}.xlsx",
+                file_size_bytes=10,
+                file_hash=f"fh-{batch_id}",
+                raw_file_hash=f"rfh-{batch_id}",
+                content_hash=f"ch-{batch_id}",
+                scope_key=f"sk-{batch_id}",
+                status=status,
+                row_count=1,
+                created_at="2026-12-01T00:00:00Z",
+                completed_at="2026-12-01T00:01:00Z" if status == "completed" else None,
+            )
+
+        def add_row(
+            key: str,
+            batch_id: str,
+            source: str,
+            dataset: str,
+            platform: str,
+            shop: str,
+            bdate: str,
+            *,
+            spend_cents: int = 0,
+            net_txn_cents: int = 0,
+            visitors: int = 0,
+            buyers: int = 0,
+        ) -> None:
+            NetshopRow.objects.create(
+                source_row_key=key,
+                source_row_hash=f"h-{key}",
+                first_import_batch_id=batch_id,
+                last_import_batch_id=batch_id,
+                source_row_number=1,
+                source=source,
+                dataset=dataset,
+                platform=platform,
+                shop_name=shop,
+                business_date=bdate,
+                spend_cents=spend_cents,
+                net_transaction_amount_cents=net_txn_cents,
+                visitors=visitors,
+                transaction_customers=buyers,
+                created_at="2026-12-01T00:00:00Z",
+                updated_at="2026-12-01T00:00:00Z",
+            )
+
+        with transaction.atomic():
+            # 1. promotionDaily rows: Dec 1 + Dec 2 inside range, Nov 30 outside range
+            NetshopPromotionShopDaily.objects.create(
+                platform="京东",
+                shop_name="京东一店",
+                business_date="2026-11-30",
+                source="jd_promotion",
+                spend_cents=99_999,
+                net_transaction_amount_cents=999_999,
+                source_batch_id="p-old",
+                rebuilt_at="2026-12-01T00:00:00Z",
+            )
+            NetshopPromotionShopDaily.objects.create(
+                platform="京东",
+                shop_name="京东一店",
+                business_date="2026-12-01",
+                source="jd_promotion",
+                spend_cents=1_000,
+                net_transaction_amount_cents=5_000,
+                source_batch_id="p-1",
+                rebuilt_at="2026-12-02T00:00:00Z",
+            )
+            NetshopPromotionShopDaily.objects.create(
+                platform="京东",
+                shop_name="京东一店",
+                business_date="2026-12-02",
+                source="jd_promotion",
+                spend_cents=2_500,
+                net_transaction_amount_cents=12_000,
+                source_batch_id="p-2",
+                rebuilt_at="2026-12-03T00:00:00Z",
+            )
+
+            # 2. promotionRaw: completed vs processing batches
+            add_batch("promo-tm-ok", "tmall_promotion", "promotion_daily", "天猫", "天猫-一店")
+            add_batch("promo-tm-pending", "tmall_promotion", "promotion_daily", "天猫", "天猫-一店", status="processing")
+            add_row(
+                "pr-tm-1", "promo-tm-ok", "tmall_promotion", "promotion_daily", "天猫", "天猫-一店",
+                "2026-12-01", spend_cents=3_000, net_txn_cents=15_000,
+            )
+            add_row(
+                "pr-tm-2", "promo-tm-ok", "tmall_promotion", "promotion_daily", "天猫", "天猫-一店",
+                "2026-12-02", spend_cents=4_000, net_txn_cents=20_000,
+            )
+            add_row(
+                "pr-tm-pending", "promo-tm-pending", "tmall_promotion", "promotion_daily", "天猫", "天猫-一店",
+                "2026-12-02", spend_cents=88_888, net_txn_cents=888_888,
+            )
+
+            # 3. visitorDaily: JD trade_overview + JD EXCL| sku_daily + Tmall spu_daily + excl-batch:
+            add_batch("jd-ov-ok", "jd_shop_overview", "trade_overview", "京东", "京东一店")
+            add_batch("excl-batch:jd-ov", "jd_shop_overview", "trade_overview", "京东", "京东一店")
+            add_batch("jd-sku-ok", "jd_sku_daily", "sku_daily", "京东", "京东一店")
+            add_batch("excl-batch:jd-sku", "jd_sku_daily", "sku_daily", "京东", "京东一店")
+            add_batch("tm-spu-ok", "tmall_product_daily", "spu_daily", "天猫", "天猫-一店")
+            add_batch("excl-batch:tm-spu", "tmall_product_daily", "spu_daily", "天猫", "天猫-一店")
+            add_batch("tm-spu-pending", "tmall_product_daily", "spu_daily", "天猫", "天猫-一店", status="processing")
+
+            # JD real overview on Dec 1 & Dec 2
+            add_row("jd-ov-1", "jd-ov-ok", "jd_shop_overview", "trade_overview", "京东", "京东一店", "2026-12-01", visitors=100, buyers=5)
+            add_row("jd-ov-2", "jd-ov-ok", "jd_shop_overview", "trade_overview", "京东", "京东一店", "2026-12-02", visitors=200, buyers=10)
+            # JD excl-batch on overview must be excluded from jd_overview
+            add_row("jd-ov-excl-b", "excl-batch:jd-ov", "jd_shop_overview", "trade_overview", "京东", "京东一店", "2026-12-02", visitors=-50, buyers=-2)
+            # JD EXCL| on overview must be excluded from jd_overview
+            add_row("EXCL|jd-ov-2", "jd-ov-ok", "jd_shop_overview", "trade_overview", "京东", "京东一店", "2026-12-02", visitors=-30, buyers=-1)
+            # JD regular SKU row must NOT enter visitorDaily
+            add_row("jd-sku-normal", "jd-sku-ok", "jd_sku_daily", "sku_daily", "京东", "京东一店", "2026-12-01", visitors=999, buyers=99)
+            # JD confirmed exclusion on SKU daily enters as kind="jd_excl"
+            add_row("EXCL|jd-sku-1", "excl-batch:jd-sku", "jd_sku_daily", "sku_daily", "京东", "京东一店", "2026-12-01", visitors=-10, buyers=-1)
+
+            # Tmall Dec 1: real row + EXCL| row -> hasRealDay=True, net visitors=140, buyers=7
+            add_row("tm-spu-1", "tm-spu-ok", "tmall_product_daily", "spu_daily", "天猫", "天猫-一店", "2026-12-01", visitors=150, buyers=8)
+            add_row("EXCL|tm-spu-1", "excl-batch:tm-spu", "tmall_product_daily", "spu_daily", "天猫", "天猫-一店", "2026-12-01", visitors=-10, buyers=-1)
+            # Tmall Dec 2: ONLY excl-batch: row -> hasRealDay=False, visitors=-5, buyers=0
+            add_row("tm-spu-2-exclb", "excl-batch:tm-spu", "tmall_product_daily", "spu_daily", "天猫", "天猫-一店", "2026-12-02", visitors=-5, buyers=0)
+            # Tmall non-completed batch excluded
+            add_row("tm-spu-pending-2", "tm-spu-pending", "tmall_product_daily", "spu_daily", "天猫", "天猫-一店", "2026-12-02", visitors=500, buyers=50)
+
+            NetshopDataRevision.objects.filter(domain="netshop").update(
+                revision=10, source_digest="d" * 64
+            )
+
+        from django.test.utils import CaptureQueriesContext
+
+        with CaptureQueriesContext(connection) as queries:
+            resp = self.query(
+                {
+                    "operation": "daily_sales_report",
+                    "startDate": "2026-12-01",
+                    "reportDate": "2026-12-02",
+                },
+                request_id="dsr-agg-1",
+            )
+        self.assertEqual(resp.status_code, 200, resp.content)
+        agg_sqls = [
+            q["sql"]
+            for q in queries
+            if "netshop_promotion_shop_daily" in q["sql"] or "netshop_rows" in q["sql"]
+        ]
+        self.assertEqual(len(agg_sqls), 5, agg_sqls)
+        for sql in agg_sqls:
+            self.assertIn("GROUP BY", sql)
+            self.assertIn("LIMIT", sql)
+        data = resp.json()["data"]
+        self.assertFalse(data["truncated"])
+
+        self.assertEqual(
+            data["promotionDaily"],
+            [
+                {
+                    "platform": "京东",
+                    "shopName": "京东一店",
+                    "daySpendCents": 2_500,
+                    "mtdSpendCents": 3_500,
+                    "mtdOrderCents": 17_000,
+                }
+            ],
+        )
+        self.assertEqual(
+            data["promotionRaw"],
+            [
+                {
+                    "platform": "天猫",
+                    "shopName": "天猫-一店",
+                    "daySpendCents": 4_000,
+                    "mtdSpendCents": 7_000,
+                    "mtdOrderCents": 35_000,
+                }
+            ],
+        )
+        self.assertEqual(
+            data["visitorDaily"],
+            [
+                {
+                    "kind": "tmall_spu",
+                    "platform": "天猫",
+                    "shopName": "天猫-一店",
+                    "businessDate": "2026-12-01",
+                    "visitors": 140,
+                    "buyers": 7,
+                    "hasRealDay": True,
+                },
+                {
+                    "kind": "tmall_spu",
+                    "platform": "天猫",
+                    "shopName": "天猫-一店",
+                    "businessDate": "2026-12-02",
+                    "visitors": -5,
+                    "buyers": 0,
+                    "hasRealDay": False,
+                },
+                {
+                    "kind": "jd_overview",
+                    "platform": "京东",
+                    "shopName": "京东一店",
+                    "businessDate": "2026-12-01",
+                    "visitors": 100,
+                    "buyers": 5,
+                    "hasRealDay": True,
+                },
+                {
+                    "kind": "jd_overview",
+                    "platform": "京东",
+                    "shopName": "京东一店",
+                    "businessDate": "2026-12-02",
+                    "visitors": 200,
+                    "buyers": 10,
+                    "hasRealDay": True,
+                },
+                {
+                    "kind": "jd_excl",
+                    "platform": "京东",
+                    "shopName": "京东一店",
+                    "businessDate": "2026-12-01",
+                    "visitors": -10,
+                    "buyers": -1,
+                    "hasRealDay": False,
+                },
+            ],
+        )

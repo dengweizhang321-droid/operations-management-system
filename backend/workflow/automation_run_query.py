@@ -99,7 +99,7 @@ class RunListOptions:
     browser_group: str | None = None
 
 
-OVERALL_FILTER_VALUES = EXECUTION_VALUES | {"partial"}
+OVERALL_FILTER_VALUES = EXECUTION_VALUES | {"partial", "partial_aux_empty"}
 
 
 def parse_run_list_options(params: dict[str, str | None], *, page: int, page_size: int) -> RunListOptions:
@@ -242,9 +242,14 @@ def _run_filters(options: RunListOptions, rules_by_key: dict[str, dict[str, obje
         status_q = Q()
         for st in options.overall_statuses:
             if st == "partial":
-                status_q |= Q(overall_status="finished", plan_summary__finalOutcome="partial")
+                status_q |= Q(overall_status="finished", plan_summary__finalOutcome__in=["partial", "partial_aux_empty"])
+            elif st == "partial_aux_empty":
+                status_q |= Q(overall_status="finished", plan_summary__finalOutcome="partial_aux_empty")
             elif st == "finished":
-                status_q |= Q(overall_status="finished") & ~Q(plan_summary__finalOutcome="partial")
+                status_q |= Q(overall_status="finished") & (
+                    Q(plan_summary__finalOutcome__isnull=True)
+                    | ~Q(plan_summary__finalOutcome__in=["partial", "partial_aux_empty"])
+                )
             else:
                 status_q |= Q(overall_status=st)
         query &= status_q
@@ -363,6 +368,17 @@ def list_logical_runs(options: RunListOptions, *, now: datetime | None = None) -
                 if isinstance(raw_source_errors, dict)
                 else {}
             )
+            raw_aux_stopped = summary.get("auxEmptyStoppedSources")
+            aux_empty_stopped_sources = (
+                [str(item) for item in raw_aux_stopped if isinstance(item, str)]
+                if isinstance(raw_aux_stopped, list)
+                else []
+            )
+            aux_empty_stop_reason = (
+                summary.get("auxEmptyStopReason")
+                if isinstance(summary.get("auxEmptyStopReason"), str)
+                else ""
+            )
             items.append(
                 {
                     "logicalRunId": str(row.logical_run_id),
@@ -380,6 +396,8 @@ def list_logical_runs(options: RunListOptions, *, now: datetime | None = None) -
                     "rawNotBeforeAt": summary.get("notBeforeAt") if isinstance(summary.get("notBeforeAt"), str) else None,
                     "trialPausedToday": bool(summary.get("trialPausedToday")),
                     "sourceErrors": source_errors,
+                    "auxEmptyStoppedSources": aux_empty_stopped_sources,
+                    "auxEmptyStopReason": aux_empty_stop_reason,
                     "noAutoRetry": bool(summary.get("noAutoRetry")),
                     "historyMissingDays": _history_missing_days(summary),
                     "moduleResultCount": rc.get("moduleResultCount", 0),

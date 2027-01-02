@@ -30,6 +30,7 @@ import {
   isTrialPausedToday,
   isTrialRule,
   matchesBrowserGroupFilter,
+  missingSourceLabels,
   phaseTone,
   queuedStatus,
   retryLimitLabel,
@@ -96,6 +97,9 @@ function progressSummaryText(rule: Rule, item: ChainTodayItem | undefined, timez
     return queued === "排队待认领" ? "已进入队列 · 等待 10 秒轮询认领" : `已完成 ${done}/${total} 项 · 未到执行时间`;
   }
   if (status.bucket === "partial") {
+    if (item?.auxEmptyStopped) {
+      return `已完成 ${done}/${total} 项 · 辅源空返已止损（今日停重试）`;
+    }
     return item?.nextRetryAt
       ? `已完成 ${done}/${total} 项 · 预计 ${formatChainStatusTime(item.nextRetryAt, timezone)} 重试`
       : `已完成 ${done}/${total} 项 · 今日不再自动重试`;
@@ -178,6 +182,28 @@ export default function ImportChainRulesView({ currentUser, initialView = "timel
   const successByWorkflowId = new Map((success?.items ?? []).map((item) => [item.workflowId, item]));
   const entityByKey = new Map(catalog.entities.map((e) => [e.key, e]));
   const chainByKey = new Map<string, Chain>(catalog.chains.map((c) => [c.key, c]));
+  const scopedSummary = (() => {
+    if (!currentStatus) return null;
+    let totalSources = 0;
+    let succeededSources = 0;
+    let partialAuxEmpty = 0;
+    for (const rule of catalog.rules) {
+      const item = itemByWorkflowId.get(rule.workflowId);
+      if (item?.active === false || item?.completionTier === "disabled") continue;
+      if (item?.sourceSummary) {
+        totalSources += item.sourceSummary.total;
+        succeededSources += item.sourceSummary.succeeded;
+      } else {
+        const progress = sourceProgressCounts(rule, item);
+        totalSources += progress.total;
+        succeededSources += Math.min(progress.done, progress.total);
+      }
+      if (item?.completionTier === "partial_aux_empty" || item?.auxEmptyStopped === true) {
+        partialAuxEmpty += 1;
+      }
+    }
+    return { totalSources, succeededSources, partialAuxEmpty };
+  })();
 
   useEffect(() => {
     if (catalog.rules.length === 0) {
@@ -412,9 +438,9 @@ export default function ImportChainRulesView({ currentUser, initialView = "timel
 
   const summaryItems: Array<{ key: AutoimportSummaryBucket; label: string; value: number; toneClass: string }> = [
     { key: "all", label: "全部规则", value: counts.all, toneClass: "" },
-    { key: "completed", label: "今日已完成", value: counts.completed, toneClass: "is-success" },
+    { key: "completed", label: "完整完成", value: counts.completed, toneClass: "is-success" },
     { key: "active", label: "执行中 / 排队", value: counts.active, toneClass: "is-pending" },
-    { key: "partial", label: "部分完成 · 待重试", value: counts.partial, toneClass: "is-warning" },
+    { key: "partial", label: "部分完成 / 辅源止损", value: counts.partial, toneClass: "is-warning" },
     { key: "needs_human", label: "需人工介入", value: counts.needs_human, toneClass: "is-danger" },
     { key: "failed", label: "失败", value: counts.failed, toneClass: "is-danger" },
     { key: "disabled", label: "已停用", value: counts.disabled, toneClass: "" },
@@ -462,6 +488,7 @@ export default function ImportChainRulesView({ currentUser, initialView = "timel
           <h2>{controlledPlatform ? `${activePlatformLabel}工作流` : "工作流规则"}</h2>
           <span className="import-monitor-muted">
             {catalog.chains.length} 条链路 · {catalog.rules.length} 条任务表规则 · {currentStatus?.date || "本地日期待核实"}
+            {scopedSummary && scopedSummary.totalSources > 0 ? ` · 子源验真 ${scopedSummary.succeededSources}/${scopedSummary.totalSources}${scopedSummary.partialAuxEmpty > 0 ? ` · ${scopedSummary.partialAuxEmpty} 项辅源空返已止损` : ""}` : ""}
             {currentStatus?.source === "synthetic_n8n" ? " · 合成状态演示" : ""}
           </span>
         </div>
@@ -568,10 +595,16 @@ export default function ImportChainRulesView({ currentUser, initialView = "timel
                       const rulePausedToday = isTrialPausedToday(rule.ruleKey, pausedTrialRules);
                       const showPauseTrial = canPauseTrialToday(ruleIsTrial, rulePausedToday, canOperateTrial);
                       const showResumeTrial = canOperateTrial && ruleIsTrial && rulePausedToday;
+                      const missingLabels = visual.bucket === "partial" ? missingSourceLabels(item) : [];
                       return <div className={`import-rule-cell ${cellClass}`} key={rule.workflowId}>
                         <span className={`import-run-badge is-${visual.tone}`}>{loading && !currentStatus ? "读取今天状态…" : visual.label}</span>
                         {ruleIsTrial && <span className={`import-run-badge ${rulePausedToday ? "is-neutral" : "is-warning"}`}>{trialBadgeLabel(rulePausedToday)}</span>}
                         <div className="import-cell-progress">{loading && !currentStatus ? `每日 ${rule.scheduleAt}` : progressSummaryText(rule, item, currentStatus?.timezone)}</div>
+                        {missingLabels.length > 0 && (
+                          <div className="import-missing-sources">
+                            缺子表：{missingLabels.join("、")}{item?.auxEmptyStopped ? "（连续2次空返，已止损停重试）" : ""}
+                          </div>
+                        )}
                         <div className="import-cell-schedule">每日 {rule.scheduleAt} · {rule.retry.intervalMinutes}m重试至 {rule.retry.until}（{retryLimitLabel(rule.retry.maxAttempts)}）</div>
                         <div className="import-rule-success" title="最近 30 天自动完成率与首次完成率">近30天 <RuleSuccess counts={successByWorkflowId.get(rule.workflowId)} /></div>
                         <span className={`import-group-tag ${browserGroupClass(rule.browserGroup)}`}>{browserGroupLabel(rule.browserGroup)}</span>
@@ -627,6 +660,7 @@ export default function ImportChainRulesView({ currentUser, initialView = "timel
               const rulePausedToday = isTrialPausedToday(rule.ruleKey, pausedTrialRules);
               const showPauseTrial = canPauseTrialToday(ruleIsTrial, rulePausedToday, canOperateTrial);
               const showResumeTrial = canOperateTrial && ruleIsTrial && rulePausedToday;
+              const missingLabels = visual.bucket === "partial" ? missingSourceLabels(item) : [];
 
               return <article className={`import-timeline-card ${cardClass}`} key={rule.workflowId}>
                 <div className="import-timeline-time">{rule.scheduleAt}<small>北京时间</small></div>
@@ -649,14 +683,24 @@ export default function ImportChainRulesView({ currentUser, initialView = "timel
                       const sr = item?.sourceResults?.find((x) => x.source === srcKey);
                       const segTone = sr?.importStatus === "succeeded" || sr?.businessState === "verified"
                         ? "is-verified"
-                        : sr?.downloadStatus === "running" || sr?.importStatus === "running"
-                          ? "is-running"
-                          : sr?.importStatus === "failed" || sr?.businessState === "gap_remaining"
-                            ? "is-failed" : "";
-                      return <span key={srcKey} className={`import-source-seg ${segTone}`} title={`${sourceLabel(srcKey)}：${sr?.errorClass || sourceResultStateLabel(sr?.businessState, sr?.evidenceSource)}`} />;
+                        : sr?.evidenceSource === "aux_empty_stopped"
+                          ? "is-warning"
+                          : sr?.downloadStatus === "running" || sr?.importStatus === "running"
+                            ? "is-running"
+                            : sr?.importStatus === "failed" || sr?.businessState === "gap_remaining"
+                              ? "is-failed" : "";
+                      const segTitle = sr?.evidenceSource === "aux_empty_stopped"
+                        ? `${sourceLabel(srcKey)}：${sourceResultStateLabel(sr.businessState, sr.evidenceSource)}${sr.errorClass ? `（${sr.errorClass}）` : ""}`
+                        : `${sourceLabel(srcKey)}：${sr?.errorClass || sourceResultStateLabel(sr?.businessState, sr?.evidenceSource)}`;
+                      return <span key={srcKey} className={`import-source-seg ${segTone}`} title={segTitle} />;
                     })}
                   </div>
                   <div className="import-monitor-muted">{progressSummaryText(rule, item, currentStatus?.timezone)}</div>
+                  {missingLabels.length > 0 && (
+                    <div className="import-missing-sources">
+                      缺子表：{missingLabels.join("、")}{item?.auxEmptyStopped ? "（连续2次空返，已止损停重试）" : ""}
+                    </div>
+                  )}
                 </div>
                 <div className="import-timeline-success">
                   <span className="import-monitor-muted">近30天</span>
@@ -748,9 +792,18 @@ export default function ImportChainRulesView({ currentUser, initialView = "timel
           )}
           {selectedVisual.bucket === "partial" && (
             <div className="import-rule-callout is-info">
-              <strong>部分完成自动续跑：</strong>
-              已完成 {sourceProgressCounts(selection.rule, selectedStatus).done}/{selection.rule.sources.length} 项；
-              {selectedStatus?.nextRetryAt ? `预计 ${formatChainStatusTime(selectedStatus.nextRetryAt, currentStatus?.timezone)} 自动重试未完成来源。` : "今日不再自动重试，可由管理员重新排队补跑未完成来源。"}
+              {selectedStatus?.auxEmptyStopped ? (
+                <>
+                  <strong>部分完成 · 辅源空返已止损：</strong>
+                  主表已入库，{selectedStatus.auxEmptyStopReason || "辅助子源连续 2 次平台无数据，已停止当日自动重试以保护登录态"}。如需人工补采，可由管理员点击「重新排队」。
+                </>
+              ) : (
+                <>
+                  <strong>部分完成自动续跑：</strong>
+                  已完成 {sourceProgressCounts(selection.rule, selectedStatus).done}/{selection.rule.sources.length} 项；
+                  {selectedStatus?.nextRetryAt ? `预计 ${formatChainStatusTime(selectedStatus.nextRetryAt, currentStatus?.timezone)} 自动重试未完成来源。` : "今日不再自动重试，可由管理员重新排队补跑未完成来源。"}
+                </>
+              )}
             </div>
           )}
 

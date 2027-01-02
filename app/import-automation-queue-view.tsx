@@ -4,7 +4,6 @@ import { Fragment, useEffect, useRef, useState } from "react";
 import catalog from "@/lib/imports/chain-catalog.generated.json";
 import { requestJson } from "@/lib/http/api-client";
 import {
-  BUSINESS_STATE_LABELS,
   TRIGGER_SOURCE_LABELS,
   browserGroupClass,
   canPauseTrialToday,
@@ -17,6 +16,7 @@ import {
   shanghaiIsoDate,
   shortRunId,
   sourceLabel,
+  sourceResultStateLabel,
   trialBadgeLabel,
   type AutoimportTrialState,
 } from "@/lib/imports/autoimport-presentation";
@@ -43,6 +43,8 @@ type LogicalRunRow = {
   overallStatus: string;
   finalOutcome: string | null;
   lastErrorClass: string;
+  auxEmptyStoppedSources?: string[];
+  auxEmptyStopReason?: string;
   heartbeatAt: string | null;
   notBeforeAt?: string | null;
   noAutoRetry: boolean;
@@ -90,6 +92,7 @@ type ModuleResultRow = {
     deliveryState: string;
   };
   evidence: {
+    evidenceSource?: string;
     netshopImportBatchId?: string | null;
     customerServiceImportBatchId?: string | null;
     reusedBatchId?: string | null;
@@ -364,7 +367,8 @@ export default function ImportAutomationQueueView({ currentUser, initialFocus, o
           <option value="">全部状态</option>
           <option value="needs_human">需人工介入</option>
           <option value="failed">失败</option>
-          <option value="partial">部分完成</option>
+          <option value="partial">部分完成（含止损）</option>
+          <option value="partial_aux_empty">部分完成 · 辅源空返已止损</option>
           <option value="running">执行中</option>
           <option value="pending_claim">排队待认领</option>
           <option value="finished">已完成</option>
@@ -466,6 +470,11 @@ export default function ImportAutomationQueueView({ currentUser, initialFocus, o
                   <td>
                     <span className={`import-run-badge is-${visual.tone}`}>{visual.label}</span>
                     {ruleIsTrial && <span className={`import-run-badge ${rulePausedToday ? "is-neutral" : "is-warning"}`}>{trialBadgeLabel(rulePausedToday)}</span>}
+                    {row.finalOutcome === "partial_aux_empty" && row.auxEmptyStopReason && (
+                      <small className="import-monitor-muted" style={{ display: "block", marginTop: "4px", maxWidth: "240px" }}>
+                        {row.auxEmptyStopReason}
+                      </small>
+                    )}
                   </td>
                   <td className="import-mono"><strong>{row.verifiedModuleCount} / {row.moduleResultCount}</strong> 项验真
                     {row.historyMissingDays ? <small className="import-monitor-muted">旧缺口 {row.historyMissingDays} 天{row.triggerSource === "backfill" ? "待补" : ""}</small> : null}
@@ -562,7 +571,7 @@ export default function ImportAutomationQueueView({ currentUser, initialFocus, o
                                           <span className={`import-phase-dot ${phaseTone(mr.phaseStatus.verify)}`}>回查</span>
                                         </div>
                                       </td>
-                                      <td>{BUSINESS_STATE_LABELS[mr.axes.businessState] || mr.axes.businessState}</td>
+                                      <td>{sourceResultStateLabel(mr.axes.businessState, mr.evidence.evidenceSource)}</td>
                                       <td className="import-mono">{batchId}</td>
                                     </tr>;
                                   })}

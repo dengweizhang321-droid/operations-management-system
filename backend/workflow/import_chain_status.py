@@ -202,6 +202,8 @@ def _autoimport_heartbeat(plan_summary):
 def _compute_next_retry_at(run, rule, attempt_count, last_finished_at, today):
     status = run.overall_status
     summary = run.plan_summary if isinstance(run.plan_summary, dict) else {}
+    if summary.get("finalOutcome") == "partial_aux_empty" or summary.get("noAutoRetry") or summary.get("trialPausedToday"):
+        return None
     is_partial = status == "finished" and summary.get("finalOutcome") == "partial"
     if status != "failed" and not is_partial:
         return None
@@ -229,6 +231,7 @@ def _autoimport_item(rule_key, rule, today, *, run=None, attempts=None, module_r
         ).first()
     retry_cfg = rule.get("retry") or {}
     max_attempts = retry_cfg.get("maxAttempts", 6)
+    rule_sources = list(rule.get("sources") or [])
     base = {
         "workflowId": f"autoimport-{rule_key}",
         "ruleKey": rule_key,
@@ -244,6 +247,7 @@ def _autoimport_item(rule_key, rule, today, *, run=None, attempts=None, module_r
         "startedAt": None,
         "finishedAt": None,
         "overallStatus": None,
+        "finalOutcome": None,
         "attemptCount": 0,
         "maxAttempts": max_attempts,
         "heartbeatAt": None,
@@ -254,9 +258,22 @@ def _autoimport_item(rule_key, rule, today, *, run=None, attempts=None, module_r
         "sourceResults": [],
     }
     if run is None or not isinstance(run.plan_summary, dict) or run.plan_summary.get("ruleKey") != rule_key:
-        return {**base, "state": "no_record"}
+        return {
+            **base,
+            "state": "no_record",
+            "completionTier": "disabled" if not rule["enabled"] else "not_due",
+            "sourceSummary": {
+                "total": len(rule_sources),
+                "succeeded": 0,
+                "missing": list(rule_sources),
+                "auxEmptyStopped": [],
+                "failed": [],
+                "pending": list(rule_sources),
+            },
+        }
     status = run.overall_status
     summary = run.plan_summary
+    final_outcome = summary.get("finalOutcome") or None
     run_attempts = list(attempts) if attempts is not None else list(run.attempts.order_by("-created_at"))
     attempt = run_attempts[0] if run_attempts else None
     counted_attempts = sum(1 for a in run_attempts if not (a.error_class or "").startswith("ABANDONED_"))
@@ -268,7 +285,7 @@ def _autoimport_item(rule_key, rule, today, *, run=None, attempts=None, module_r
     results_by_dataset = {r.dataset: r for r in run_results}
     source_errors = summary.get("sourceErrors") if isinstance(summary.get("sourceErrors"), dict) else {}
     projected_sources = []
-    for src in rule.get("sources") or []:
+    for src in rule_sources:
         row = results_by_dataset.get(src)
         projected_sources.append({
             "source": src,
@@ -282,6 +299,49 @@ def _autoimport_item(rule_key, rule, today, *, run=None, attempts=None, module_r
             "evidenceSource": (row.evidence_source or "") if row else "",
             "errorClass": str(source_errors.get(src) or ""),
         })
+    raw_aux_stopped = summary.get("auxEmptyStoppedSources")
+    aux_stopped_cfg = (
+        {str(item) for item in raw_aux_stopped if isinstance(item, str)}
+        if final_outcome == "partial_aux_empty" and isinstance(raw_aux_stopped, list)
+        else set()
+    )
+    succeeded_sources = [
+        s["source"]
+        for s in projected_sources
+        if s["importStatus"] == "succeeded" or s["businessState"] == "verified"
+    ]
+    succeeded_set = set(succeeded_sources)
+    aux_empty_stopped_sources = [
+        s["source"]
+        for s in projected_sources
+        if s["source"] not in succeeded_set
+        and (s["evidenceSource"] == "aux_empty_stopped" or s["source"] in aux_stopped_cfg)
+    ]
+    aux_stopped_set = set(aux_empty_stopped_sources)
+    failed_sources = [
+        s["source"]
+        for s in projected_sources
+        if s["source"] not in succeeded_set
+        and s["source"] not in aux_stopped_set
+        and (s["importStatus"] == "failed" or s["businessState"] in {"failed", "gap_remaining", "partial"})
+    ]
+    failed_set = set(failed_sources)
+    pending_sources = [
+        s["source"]
+        for s in projected_sources
+        if s["source"] not in succeeded_set
+        and s["source"] not in aux_stopped_set
+        and s["source"] not in failed_set
+    ]
+    missing_sources = [s["source"] for s in projected_sources if s["source"] not in succeeded_set]
+    source_summary = {
+        "total": len(projected_sources),
+        "succeeded": len(succeeded_sources),
+        "missing": missing_sources,
+        "auxEmptyStopped": aux_empty_stopped_sources,
+        "failed": failed_sources,
+        "pending": pending_sources,
+    }
     last_error = str(
         summary.get("needsHumanReason")
         or summary.get("lastErrorClass")
@@ -294,6 +354,7 @@ def _autoimport_item(rule_key, rule, today, *, run=None, attempts=None, module_r
         "startedAt": _autoimport_instant(attempt.started_at) if attempt else None,
         "finishedAt": _autoimport_instant(attempt.finished_at) if attempt else None,
         "overallStatus": status,
+        "finalOutcome": final_outcome,
         "attemptCount": counted_attempts,
         "heartbeatAt": _autoimport_heartbeat(summary),
         "nextRetryAt": _compute_next_retry_at(run, rule, counted_attempts, last_finished, today),
@@ -301,23 +362,104 @@ def _autoimport_item(rule_key, rule, today, *, run=None, attempts=None, module_r
         "lastErrorClass": last_error,
         "noAutoRetry": bool(summary.get("noAutoRetry")),
         "sourceResults": projected_sources,
+        "sourceSummary": source_summary,
     }
     if status == "finished":
-        partial = summary.get("finalOutcome") == "partial"
-        item["state"] = "completed"
-        item["completedToday"] = True
-        # The front-end validator requires completedAt whenever completedToday
-        # is true; a run finalized without a finished attempt (all sources
-        # already complete) falls back to the run's own last update time.
-        item["completedAt"] = _autoimport_instant((attempt.finished_at if attempt else None) or run.updated_at)
-        if partial:
+        if final_outcome == "partial_aux_empty":
+            item["state"] = "partial"
+            item["completedToday"] = False
+            item["completedAt"] = None
             item["partial"] = True
+            item["auxEmptyStopped"] = True
+            item["auxEmptyStopReason"] = str(summary.get("auxEmptyStopReason") or "")
+            item["completionTier"] = "partial_aux_empty"
+        elif final_outcome == "partial":
+            item["state"] = "partial"
+            item["completedToday"] = False
+            item["completedAt"] = None
+            item["partial"] = True
+            item["completionTier"] = "partial"
+        else:
+            item["state"] = "completed"
+            item["completedToday"] = True
+            # The front-end validator requires completedAt whenever completedToday
+            # is true; a run finalized without a finished attempt (all sources
+            # already complete) falls back to the run's own last update time.
+            item["completedAt"] = _autoimport_instant((attempt.finished_at if attempt else None) or run.updated_at)
+            item["completionTier"] = "full"
     elif status == "needs_human":
         item["state"] = "failed"
         item["needsHuman"] = True
+        item["completionTier"] = "needs_human"
     else:
-        item["state"] = _AUTOIMPORT_STATE.get(status, "unknown")
+        mapped = _AUTOIMPORT_STATE.get(status, "unknown")
+        item["state"] = mapped
+        if mapped == "running":
+            item["completionTier"] = "running"
+        elif mapped == "pending":
+            item["completionTier"] = "pending"
+        elif mapped == "failed":
+            item["completionTier"] = "failed"
+        else:
+            item["completionTier"] = "disabled" if not rule["enabled"] else "not_due"
     return item
+
+
+def _summarize_today_items(items):
+    summary = {
+        "fullCompleted": 0,
+        "partial": 0,
+        "partialAuxEmpty": 0,
+        "needsHuman": 0,
+        "failed": 0,
+        "active": 0,
+        "notDue": 0,
+        "disabled": 0,
+        "totalSources": 0,
+        "succeededSources": 0,
+        "missingSources": 0,
+        "auxEmptyStoppedSources": 0,
+    }
+    for item in items:
+        tier = item.get("completionTier")
+        if tier is None:
+            if item.get("active") is False:
+                tier = "disabled"
+            elif item.get("needsHuman"):
+                tier = "needs_human"
+            elif item.get("state") == "completed":
+                tier = "full"
+            elif item.get("state") == "partial":
+                tier = "partial_aux_empty" if item.get("auxEmptyStopped") else "partial"
+            elif item.get("state") in {"running", "pending", "waiting"}:
+                tier = "running"
+            elif item.get("state") in {"failed", "cancelled"}:
+                tier = "failed"
+            else:
+                tier = "not_due"
+        if tier == "full":
+            summary["fullCompleted"] += 1
+        elif tier == "partial":
+            summary["partial"] += 1
+        elif tier == "partial_aux_empty":
+            summary["partialAuxEmpty"] += 1
+        elif tier == "needs_human":
+            summary["needsHuman"] += 1
+        elif tier == "failed":
+            summary["failed"] += 1
+        elif tier in {"running", "pending"}:
+            summary["active"] += 1
+        elif tier == "disabled":
+            summary["disabled"] += 1
+        else:
+            summary["notDue"] += 1
+        src_summary = item.get("sourceSummary")
+        if tier != "disabled" and isinstance(src_summary, dict):
+            summary["totalSources"] += int(src_summary.get("total") or 0)
+            summary["succeededSources"] += int(src_summary.get("succeeded") or 0)
+            summary["missingSources"] += len(src_summary.get("missing") or [])
+            summary["auxEmptyStoppedSources"] += len(src_summary.get("auxEmptyStopped") or [])
+    return summary
 
 
 def _autoimport_today_items(today, *, catalog=None):
@@ -450,4 +592,4 @@ def read_today_status(*, now=None):
     source = "autoimport_task_queue" if not workflow_ids else ("synthetic_n8n" if synthetic else "n8n_execution_metadata")
     return {"date": local_day.isoformat(), "timezone": "Asia/Shanghai", "checkedAt": now.astimezone(BEIJING).isoformat(),
             "dayStart": start.isoformat(), "dayEnd": end.isoformat(),
-            "source": source, "items": items}
+            "source": source, "summary": _summarize_today_items(items), "items": items}

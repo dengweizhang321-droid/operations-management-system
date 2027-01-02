@@ -28,6 +28,7 @@ export type PublicApiErrorCode =
   | "not_found"
   | "conflict"
   | "version_conflict"
+  | "manual_protected"
   | "payload_too_large"
   | "rate_limited"
   | "ai_chat_not_dispatched"

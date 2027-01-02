@@ -7,6 +7,7 @@ import time
 from datetime import timedelta
 from threading import BoundedSemaphore
 from django.conf import settings
+from django.db.models import Q
 from django.http import JsonResponse
 from django.utils import timezone
 from sales.auth import PrincipalEnvelopeError, verify_principal
@@ -251,6 +252,7 @@ def _dispatch(request, path=""):
             r"dingtalk-settings": {"GET", "PATCH"},
             r"execution-guardrails": {"GET", "PATCH", "POST"},
             r"dingtalk-schedules": {"GET", "POST"},
+            r"dingtalk-delivery-alerts": {"GET"},
             r"customer-service-auto-analysis-settings": {"GET", "PATCH"},
             r"dingtalk-schedules/run": {"POST"},
             r"datasets(?:/[a-z][a-z0-9_]{0,63})?": {"GET"},
@@ -861,6 +863,9 @@ def read(parts, params, principal):
     if root == "dingtalk-schedules":
         fields(params, set())
         return dingtalk_schedules.listing(principal)
+    if root == "dingtalk-delivery-alerts":
+        fields(params, set())
+        return dingtalk_schedules.delivery_alerts(principal)
     if root == "skill-packages":
         from . import skill_packages
         return skill_packages.handle_get(params, principal)
@@ -1266,6 +1271,8 @@ def consumer(payload, principal, request_id):
                 *configuration.MODEL_ADMIN_COLUMNS).filter(status="enabled")
             if payload.get("modelType") == "vision":
                 query = query.filter(model_type__in=["vision", "image"])
+            elif payload.get("modelType") == "text":
+                query = query.filter(Q(model_type="text") | Q(model_type="vision", is_default_text_model=1))
             elif payload.get("modelType"):
                 query = query.filter(model_type=payload["modelType"])
             return {
@@ -1282,6 +1289,8 @@ def consumer(payload, principal, request_id):
             )
             if payload.get("modelType") == "vision":
                 query = query.filter(model_type__in=["vision", "image"])
+            elif payload.get("modelType") == "text":
+                query = query.filter(Q(model_type="text") | Q(model_type="vision", is_default_text_model=1))
             elif payload.get("modelType"):
                 query = query.filter(model_type=payload["modelType"])
             model = query.first()

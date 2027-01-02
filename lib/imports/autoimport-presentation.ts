@@ -55,6 +55,7 @@ export const BUSINESS_STATE_LABELS: Record<string, string> = {
  * missing (not published yet, refused by JD, or the daily backfill round is used up), so they must
  * not read as 已验真; a later backfill fetches the rest. */
 export function sourceResultStateLabel(businessState: string | undefined, evidenceSource?: string) {
+  if (evidenceSource === "aux_empty_stopped") return "平台当日无数据（连续2次空返，已止损停重试）";
   if (evidenceSource === "not_ready") return "京东尚未出数（次日补采）";
   if (evidenceSource === "throttled") return "京东限流（次日补采）";
   if (evidenceSource === "no_permission") return "子账号无权限（需主账号开通）";
@@ -88,6 +89,19 @@ export type AutoimportVisualStatus = {
 
 export function sourceLabel(key: string): string {
   return AUTOIMPORT_SOURCE_LABELS[key] || key;
+}
+
+export function missingSourceLabels(item?: ChainTodayItem): string[] {
+  if (!item) return [];
+  if (item.sourceSummary && Array.isArray(item.sourceSummary.missing)) {
+    return item.sourceSummary.missing.map(sourceLabel);
+  }
+  if (Array.isArray(item.sourceResults)) {
+    return item.sourceResults
+      .filter((s) => s.importStatus !== "succeeded" && s.businessState !== "verified")
+      .map((s) => sourceLabel(s.source));
+  }
+  return [];
 }
 
 export function browserGroupClass(group?: string | null): string {
@@ -165,9 +179,14 @@ export function classifyChainItem(item?: ChainTodayItem, maxAttemptsFallback: Re
   if (item.state === "pending" || item.overallStatus === "pending_claim" || item.overallStatus === "queued") {
     return queuedStatus(item.notBeforeAt);
   }
-  if (item.partial) return partialStatus(item.attemptCount, maxAttempts);
+  if (item.auxEmptyStopped || item.completionTier === "partial_aux_empty" || item.finalOutcome === "partial_aux_empty") {
+    return { bucket: "partial", label: "部分完成 · 辅源空返已止损", tone: "warning" };
+  }
+  if (item.state === "partial" || item.partial || item.completionTier === "partial") {
+    return partialStatus(item.attemptCount, maxAttempts);
+  }
   if (item.state === "completed") {
-    return { bucket: "completed", label: "今日已完成", tone: "success" };
+    return { bucket: "completed", label: "完整完成", tone: "success" };
   }
   if (item.state === "failed" || item.overallStatus === "failed" || item.overallStatus === "result_unknown") {
     const exhausted = retriesExhausted(item.attemptCount ?? 0, maxAttempts);
@@ -198,8 +217,11 @@ export function classifyLogicalRunStatus(
   if (overallStatus === "needs_human") return { bucket: "needs_human", label: "需人工介入", tone: "danger" };
   if (overallStatus === "running") return { bucket: "active", label: "执行中", tone: "pending" };
   if (overallStatus === "pending_claim" || overallStatus === "queued") return queuedStatus(notBeforeAt);
+  if (overallStatus === "finished" && finalOutcome === "partial_aux_empty") {
+    return { bucket: "partial", label: "部分完成 · 辅源空返已止损", tone: "warning" };
+  }
   if (overallStatus === "finished" && finalOutcome === "partial") return partialStatus(countedAttempts, maxAttempts);
-  if (overallStatus === "finished") return { bucket: "completed", label: "已完成", tone: "success" };
+  if (overallStatus === "finished") return { bucket: "completed", label: "完整完成", tone: "success" };
   if (overallStatus === "failed" || overallStatus === "result_unknown") {
     const exhausted = retriesExhausted(countedAttempts, maxAttempts);
     return { bucket: "failed", label: exhausted ? "失败 · 重试已满" : "失败", tone: "danger" };

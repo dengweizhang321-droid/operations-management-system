@@ -182,3 +182,83 @@ class BackgroundAnalysisReplySwitchGateTests(TestCase):
     def test_background_without_any_surface_is_not_gated_by_the_switch(self):
         no_surface = {**REPLY, "background": True}
         self.assertEqual(self.run_reply(no_surface), {"reply": "ok"})
+
+
+@override_settings(DJANGO_PROCESS_ROLE="development", DJANGO_ENVIRONMENT="test")
+class DefaultVisionTextModelConsumerTests(TestCase):
+    """model-list and model-runtime with modelType='text' include a vision model only if is_default_text_model=1."""
+
+    user = support.AiDomainTests.user
+
+    def setUp(self):
+        support.AiDomainTests.setUp(self)
+        from . import models as m
+        m.AiModels.objects.all().delete()
+        self.default_vision = m.AiModels.objects.create(
+            id="vision-default-text",
+            name="Vision Default",
+            protocol="openai_compatible",
+            model_type="vision",
+            model_name="gpt-4o",
+            base_url="https://api.openai.com/v1",
+            status="enabled",
+            is_default_text_model=1,
+        )
+        self.non_default_vision = m.AiModels.objects.create(
+            id="vision-non-default",
+            name="Vision Only",
+            protocol="openai_compatible",
+            model_type="vision",
+            model_name="gpt-4o-mini",
+            base_url="https://api.openai.com/v1",
+            status="enabled",
+            is_default_text_model=0,
+        )
+        self.plain_text = m.AiModels.objects.create(
+            id="plain-text-model",
+            name="Plain Text",
+            protocol="openai_compatible",
+            model_type="text",
+            model_name="gpt-4.1-mini",
+            base_url="https://api.openai.com/v1",
+            status="enabled",
+            is_default_text_model=0,
+        )
+
+    def test_model_list_text_includes_default_vision_and_excludes_non_default_vision(self):
+        listed = views.consumer({"operation": "model-list", "modelType": "text"}, ADMIN, "req-list-text")
+        ids = [item["id"] for item in listed["items"]]
+        self.assertEqual(ids, ["vision-default-text", "plain-text-model"])
+        self.assertTrue(listed["items"][0]["isDefaultTextModel"])
+        self.assertNotIn("vision-non-default", ids)
+
+    def test_model_runtime_text_allows_default_vision_and_rejects_non_default_vision(self):
+        runtime = views.consumer(
+            {"operation": "model-runtime", "id": "vision-default-text", "modelType": "text"},
+            ADMIN,
+            "req-runtime-default",
+        )
+        self.assertEqual(runtime["model"]["id"], "vision-default-text")
+        self.assertEqual(runtime["model"]["model_type"], "vision")
+        self.assertEqual(runtime["model"]["is_default_text_model"], 1)
+
+        with self.assertRaises(AiError) as caught:
+            views.consumer(
+                {"operation": "model-runtime", "id": "vision-non-default", "modelType": "text"},
+                ADMIN,
+                "req-runtime-non-default",
+            )
+        self.assertEqual(caught.exception.code, "not_found")
+        self.assertEqual(caught.exception.status, 404)
+
+    def test_model_type_vision_behavior_remains_unchanged(self):
+        listed = views.consumer({"operation": "model-list", "modelType": "vision"}, ADMIN, "req-list-vision")
+        ids = [item["id"] for item in listed["items"]]
+        self.assertEqual(set(ids), {"vision-default-text", "vision-non-default"})
+        runtime = views.consumer(
+            {"operation": "model-runtime", "id": "vision-non-default", "modelType": "vision"},
+            ADMIN,
+            "req-runtime-vision",
+        )
+        self.assertEqual(runtime["model"]["id"], "vision-non-default")
+

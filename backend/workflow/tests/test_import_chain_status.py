@@ -589,12 +589,108 @@ class AutoimportTodayStatusTests(TestCase):
         )
         self.make_attempt(run, started_at=datetime(2026, 12, 7, 0, 50, tzinfo=timezone.utc),
                           finished_at=datetime(2026, 12, 7, 1, 0, tzinfo=timezone.utc))
+        for src in ("flow", "shop_products", "realtime_inventory"):
+            AutomationModuleResult.objects.create(
+                logical_run=run, module_key=f"jd_logistics.{src}", subject_key="jd-yiyong-director",
+                dataset=src, date_range="2026-12-07",
+                download_status="succeeded", validate_status="succeeded", import_status="succeeded",
+                business_state="verified",
+            )
+        AutomationModuleResult.objects.create(
+            logical_run=run, module_key="jd_logistics.inventory_snapshot", subject_key="jd-yiyong-director",
+            dataset="inventory_snapshot", date_range="2026-12-07",
+            import_status="failed", business_state="gap_remaining",
+        )
         item = self.item("jd-logistics-daily")
-        self.assertEqual(item["state"], "completed")
+        self.assertEqual(item["state"], "partial")
+        self.assertFalse(item["completedToday"])
+        self.assertIsNone(item["completedAt"])
         self.assertTrue(item["partial"])
+        self.assertEqual(item["completionTier"], "partial")
+        self.assertEqual(item["finalOutcome"], "partial")
         self.assertEqual(item["nextRetryAt"], "2026-12-07T10:00:00+08:00")
+        self.assertEqual(item["sourceSummary"], {
+            "total": 4,
+            "succeeded": 3,
+            "missing": ["inventory_snapshot"],
+            "auxEmptyStopped": [],
+            "failed": ["inventory_snapshot"],
+            "pending": [],
+        })
         snap = next(s for s in item["sourceResults"] if s["source"] == "inventory_snapshot")
         self.assertEqual(snap["errorClass"], "JD_LOGISTICS_TIMEOUT")
+
+    def test_finished_partial_aux_empty_and_top_level_summary(self):
+        run = self.make_run(
+            chain_key="jd_products", subject_key="jd-yiyong-director", rule_key="jd-products-equipment-daily",
+            overall_status="finished",
+            plan_summary={
+                "finalOutcome": "partial_aux_empty",
+                "auxEmptyStoppedSources": ["search_words"],
+                "auxEmptyStopReason": "主表已入库，辅助子源连续 2 次平台无数据，已停止当日自动重试以保护登录态",
+                "sourceErrors": {"search_words": "JD_PRODUCTS_SEARCH_WORDS_EMPTY"},
+            },
+        )
+        self.make_attempt(run, started_at=datetime(2026, 12, 7, 1, 0, tzinfo=timezone.utc),
+                          finished_at=datetime(2026, 12, 7, 1, 10, tzinfo=timezone.utc))
+        for src in ("product_master", "sku_assets", "sku_daily", "spu_daily", "trade_overview", "traffic_source", "cs_manager", "rank_locate"):
+            AutomationModuleResult.objects.create(
+                logical_run=run, module_key=f"jd_products.{src}", subject_key="jd-yiyong-director",
+                dataset=src, date_range="2026-12-07",
+                download_status="succeeded", validate_status="succeeded", import_status="succeeded",
+                business_state="verified",
+            )
+        AutomationModuleResult.objects.create(
+            logical_run=run, module_key="jd_products.search_words", subject_key="jd-yiyong-director",
+            dataset="search_words", date_range="2026-12-07",
+            import_status="failed", business_state="gap_remaining", evidence_source="aux_empty_stopped",
+        )
+        payload = read_today_status(now=self.now)
+        item = next(i for i in payload["items"] if i["ruleKey"] == "jd-products-equipment-daily")
+        self.assertEqual(item["state"], "partial")
+        self.assertFalse(item["completedToday"])
+        self.assertIsNone(item["completedAt"])
+        self.assertTrue(item["partial"])
+        self.assertTrue(item["auxEmptyStopped"])
+        self.assertIn("主表已入库", item["auxEmptyStopReason"])
+        self.assertEqual(item["completionTier"], "partial_aux_empty")
+        self.assertEqual(item["finalOutcome"], "partial_aux_empty")
+        self.assertIsNone(item["nextRetryAt"])
+        self.assertEqual(item["sourceSummary"], {
+            "total": 9,
+            "succeeded": 8,
+            "missing": ["search_words"],
+            "auxEmptyStopped": ["search_words"],
+            "failed": [],
+            "pending": [],
+        })
+        disabled_item = next(i for i in payload["items"] if i["ruleKey"] == "tmall-warehouse-daily")
+        self.assertEqual(disabled_item["completionTier"], "disabled")
+        self.assertEqual(disabled_item["sourceSummary"]["total"], 1)
+        not_due_item = next(i for i in payload["items"] if i["ruleKey"] == "jd-cs-equipment-daily")
+        self.assertEqual(not_due_item["completionTier"], "not_due")
+        self.assertEqual(not_due_item["sourceSummary"]["pending"], ["rolling_window"])
+        summary = payload["summary"]
+        self.assertEqual(summary["partialAuxEmpty"], 1)
+        self.assertEqual(summary["partial"], 0)
+        self.assertEqual(summary["disabled"], 1)
+        self.assertEqual(summary["succeededSources"], 8)
+        self.assertEqual(summary["auxEmptyStoppedSources"], 1)
+        self.assertEqual(summary["totalSources"], summary["succeededSources"] + summary["missingSources"])
+
+    def test_no_auto_retry_and_trial_paused_suppress_next_retry_at(self):
+        run = self.make_run(
+            chain_key="jd_logistics", subject_key="jd-yiyong-director", rule_key="jd-logistics-daily",
+            overall_status="failed",
+            plan_summary={"finalOutcome": "failed", "noAutoRetry": True},
+        )
+        self.make_attempt(run, started_at=datetime(2026, 12, 7, 0, 50, tzinfo=timezone.utc),
+                          finished_at=datetime(2026, 12, 7, 1, 0, tzinfo=timezone.utc))
+        self.assertIsNone(self.item("jd-logistics-daily")["nextRetryAt"])
+        run.plan_summary = {"ruleKey": "jd-logistics-daily", "finalOutcome": "partial", "trialPausedToday": True}
+        run.overall_status = "finished"
+        run.save(update_fields=["overall_status", "plan_summary"])
+        self.assertIsNone(self.item("jd-logistics-daily")["nextRetryAt"])
 
     def test_failed_is_failed(self):
         self.make_run(overall_status="failed", plan_summary={"finalOutcome": "failed", "lastErrorClass": "NET_TIMEOUT"})

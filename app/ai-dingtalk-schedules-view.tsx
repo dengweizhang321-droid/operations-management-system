@@ -6,6 +6,7 @@ import { consumeSchedulePrefillDraft, formatScheduleWeekday } from "@/lib/ai/ux-
 import { isCurrentChainDay, validateTodayStatus, type ChainTodayResponse } from "@/lib/imports/chain-status";
 import { ThinkingControl } from "./ai-composer-controls";
 import AiDingTalkScheduleTimeline from "./ai-dingtalk-schedule-timeline";
+import DingTalkDeliveryAlertBanner from "./dingtalk-delivery-alert-banner";
 
 type DeterministicExecutionMode =
   | "ops_jackyun_link_check"
@@ -519,6 +520,7 @@ export default function AiDingTalkSchedulesView() {
   const [models, setModels] = useState<Model[]>([]);
   const [chainStatus, setChainStatus] = useState<ChainTodayResponse | null>(null);
   const [chainStatusError, setChainStatusError] = useState("");
+  const [alertRefreshNonce, setAlertRefreshNonce] = useState(0);
   const [draft, setDraft] = useState<Draft>(empty);
   const [editing, setEditing] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -526,6 +528,7 @@ export default function AiDingTalkSchedulesView() {
   const [notice, setNotice] = useState("");
   const controller = useRef<AbortController | null>(null);
   const generation = useRef(0);
+  const initialLoadedRef = useRef(false);
   const chainStatusController = useRef<AbortController | null>(null);
   const chainStatusGeneration = useRef(0);
   const loadChainStatus = useCallback(async () => {
@@ -588,6 +591,11 @@ export default function AiDingTalkSchedulesView() {
       if (current !== generation.current || next.signal.aborted) return;
       setItems(schedules.items); setRuns(schedules.runs); setWorkTraceBridge(schedules.workTraceBridge ?? null); setGroups(settings.config.groups); setReports(reportList.items.filter(r => r.status === "completed" && !r.dryRun));
       setModels(modelList.items.filter(model => model.status === "enabled" && ["text", "vision"].includes(model.modelType)));
+      if (initialLoadedRef.current) {
+        setAlertRefreshNonce((n) => n + 1);
+      } else {
+        initialLoadedRef.current = true;
+      }
     } catch (reason) { if (!next.signal.aborted && current === generation.current) setError(reason instanceof Error ? reason.message : "读取定时任务失败"); }
   }, [loadChainStatus]);
   useEffect(() => {
@@ -899,6 +907,7 @@ export default function AiDingTalkSchedulesView() {
 
   return <section className="panel ai-admin-card ai-ding-schedules">
     <div className="section-header"><div><h3>AI定时任务</h3><p>按上海时间执行确定性巡检/日报播报、个人工作痕迹与 @我 归档、只读 AI 分析、系统页面截图或已复核 Excel 报告。文本非确定性任务支持直接写入系统「AI 对话」；工作流巡检与播报任务固定由「志高助手」发送到已批准群（测试群聊）。</p></div><div><button type="button" className="secondary-button" onClick={() => void load()} disabled={busy}>刷新状态</button><button type="button" className="secondary-button" onClick={() => { modeBaselineRef.current = null; lastGroupTargetIdRef.current = ""; setDraft(empty()); setEditing(true); }} disabled={busy}>新增任务</button></div></div>
+    <DingTalkDeliveryAlertBanner currentUser={{ role: "admin", scopeRestricted: false }} refreshNonce={alertRefreshNonce} />
     <div className="ai-ding-preset-strip" aria-label="一键创建确定性自动化巡检与播报任务" style={{ display: "flex", flexWrap: "wrap", gap: "8px", alignItems: "center", marginBottom: "12px" }}>
       <small style={{ fontWeight: 600 }}>快捷新建标准巡检/日报：</small>
       {DETERMINISTIC_PRESETS.filter(preset => !preset.hideQuickCreate).map(preset => (
