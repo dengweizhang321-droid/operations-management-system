@@ -1351,6 +1351,14 @@
   outline: none;
 }
 
+.ar-dialog-card .row-action,
+.ar-dialog-card .primary-button,
+.ar-dialog-card .secondary-button,
+.finance-target-actions button,
+.finance-target-row-actions button {
+  white-space: nowrap;
+}
+
 @media (max-width: 1260px) {
   .ar-t1-kpi-grid {
     grid-template-columns: repeat(3, minmax(0, 1fr));

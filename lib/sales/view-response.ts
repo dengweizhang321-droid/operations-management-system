@@ -63,6 +63,7 @@ export function validTargetOptions(value: unknown): boolean {
 
 export function validAnnualProgress(value: unknown, year: string, page: number): boolean {
   return record(value) && value.year === year && (value.cutoffMonth === null || typeof value.cutoffMonth === "string")
+    && (value.companyTarget === undefined || value.companyTarget === null || validFinanceTarget(value.companyTarget))
     && strings(value.missingMonths) && rows(value.items, (item) => record(item) && stringFields(item, ["key", "platform", "shopName", "manager"])
       && (item.target === null || validFinanceTarget(item.target)) && ["netSalesCents", "profitCents", "salesProgress", "profitProgress", "grossMarginBps",
         "grossMarginGapBps", "promotionFeeRatioBps", "promotionFeeGapBps"].every((key) => nullableNumber(item[key]))

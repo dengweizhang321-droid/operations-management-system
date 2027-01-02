@@ -99,6 +99,27 @@ class AnnualProgressTests(TestCase):
         url = "/api/finance/targets?view=annual&year=2026"
         self.assertEqual(self.client.get(url).status_code, 401)
 
+    def test_annual_endpoint_returns_company_target_while_annual_progress_stays_closed(self):
+        self.target()
+        # Core annual_progress() must keep its exact 6-key closed contract for netshop_finance_read_v1.
+        self.assertNotIn("companyTarget", annual_progress("2026", 1, 100))
+        url = "/api/finance/targets?view=annual&year=2026"
+        res_empty = self.client.get(url, headers=signed_headers(url, role="viewer"))
+        self.assertEqual(res_empty.status_code, 200, res_empty.content)
+        self.assertIsNone(res_empty.json()["companyTarget"])
+
+        company = upsert_target({
+            "periodType": "year", "periodKey": "2026", "platform": "", "shopName": "",
+            "manager": "邓伟章", "salesTargetCents": 13_500_000_000, "profitTargetCents": 910_000_000,
+            "grossMarginBps": 4_600, "promotionFeeRatioBps": 550,
+        })[0]
+        res_set = self.client.get(url, headers=signed_headers(url, role="viewer"))
+        self.assertEqual(res_set.status_code, 200, res_set.content)
+        payload = res_set.json()
+        self.assertEqual(payload["companyTarget"]["id"], company["id"])
+        self.assertEqual(payload["companyTarget"]["manager"], "邓伟章")
+        self.assertTrue(all(row["platform"] != "" for row in payload["items"]))
+
     def test_year_target_list_excludes_month_category_and_other_year(self):
         self.target()
         self.target(periodType="month", periodKey="2026-03")

@@ -6,6 +6,10 @@ import { useAiPageDetails } from "./ai-page-context-provider";
 import type { FinanceTarget } from "./module-view-shared";
 import { formatCurrencyFromCents, validateFinanceTargetDeletionReason } from "./module-view-shared";
 import { TARGET_BASIS_NOTE } from "@/lib/finance/target-basis-note";
+import {
+  buildSelectedAnnualReportWorkbook,
+  type AnnualReportRowExport,
+} from "@/lib/finance/annual-progress-export";
 import { validAnnualProgress } from "@/lib/sales/view-response";
 import { MonthCoverageDots } from "./ui/analytics/analytics-primitives";
 import { chartColorAt } from "./ui/charts/chart-utils";
@@ -38,8 +42,16 @@ type AnnualProgress = {
   year: string;
   cutoffMonth: string | null;
   missingMonths: string[];
+  companyTarget?: FinanceTarget | null;
   items: AnnualShop[];
   pagination: { total: number; truncated: boolean };
+};
+
+export type ProjectTargetDefaults = {
+  salesTargetCents: number;
+  profitTargetCents: number;
+  grossMarginBps: number;
+  promotionFeeRatioBps: number;
 };
 
 export type TargetColumnKey =
@@ -119,6 +131,88 @@ type AuditModalState = {
 const COLUMNS_STORAGE_KEY = "teruisi.financeTargets.columns.v1";
 const GROUPS_STORAGE_KEY = "teruisi.financeTargets.groups.v1";
 const HIDDEN_SHOPS_STORAGE_KEY = "teruisi.financeTargets.hiddenShopsByYear.v2";
+const REPORT_SECTIONS_STORAGE_KEY = "teruisi.financeTargets.reportSections.v1";
+
+type ReportSectionsConfig = {
+  kpiCards: boolean;
+  platformMix: boolean;
+  projectRow: boolean;
+  groupSubtotals: boolean;
+};
+
+const DEFAULT_REPORT_SECTIONS: ReportSectionsConfig = {
+  kpiCards: true,
+  platformMix: true,
+  projectRow: true,
+  groupSubtotals: true,
+};
+
+const REPORT_PRESETS: Array<{
+  id: string;
+  label: string;
+  desc: string;
+  sections: ReportSectionsConfig;
+  columns: TargetColumnKey[];
+}> = [
+  {
+    id: "standard",
+    label: "标准五维考核",
+    desc: "计分板 + 平台分布 + 树状分组 + 7 项核心列",
+    sections: { kpiCards: true, platformMix: true, projectRow: true, groupSubtotals: true },
+    columns: ["manager", "salesProg", "profitProg", "profitRate", "grossMargin", "promoRate", "coverage"],
+  },
+  {
+    id: "executive",
+    label: "精简汇报版",
+    desc: "聚焦销售、利润与纯利润率 4 项核心指标",
+    sections: { kpiCards: true, platformMix: true, projectRow: true, groupSubtotals: true },
+    columns: ["manager", "salesProg", "profitProg", "profitRate"],
+  },
+  {
+    id: "full",
+    label: "全量经营版",
+    desc: "展示全部板块与全部 10 项核心及扩展目标列",
+    sections: { kpiCards: true, platformMix: true, projectRow: true, groupSubtotals: true },
+    columns: [
+      "manager",
+      "salesProg",
+      "profitProg",
+      "profitRate",
+      "grossMargin",
+      "promoRate",
+      "coverage",
+      "smallMargin",
+      "inventoryCleanup",
+      "stagnantInventory",
+    ],
+  },
+  {
+    id: "flat",
+    label: "纯明细榜单",
+    desc: "隐藏顶部卡片与分组小计，按店铺平铺排行",
+    sections: { kpiCards: false, platformMix: false, projectRow: true, groupSubtotals: false },
+    columns: ["manager", "salesProg", "profitProg", "profitRate", "grossMargin", "promoRate"],
+  },
+];
+
+function readStoredReportSections(): ReportSectionsConfig {
+  if (typeof window === "undefined") return DEFAULT_REPORT_SECTIONS;
+  try {
+    const raw = window.localStorage.getItem(REPORT_SECTIONS_STORAGE_KEY);
+    if (!raw) return DEFAULT_REPORT_SECTIONS;
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return DEFAULT_REPORT_SECTIONS;
+    const obj = parsed as Record<string, unknown>;
+    return {
+      kpiCards: typeof obj.kpiCards === "boolean" ? obj.kpiCards : true,
+      platformMix: typeof obj.platformMix === "boolean" ? obj.platformMix : true,
+      projectRow: typeof obj.projectRow === "boolean" ? obj.projectRow : true,
+      groupSubtotals: typeof obj.groupSubtotals === "boolean" ? obj.groupSubtotals : true,
+    };
+  } catch {
+    return DEFAULT_REPORT_SECTIONS;
+  }
+}
 
 const ALL_COLUMN_DEFS: Array<{ key: TargetColumnKey; label: string; extended?: boolean }> = [
   { key: "manager", label: "负责人" },
@@ -559,6 +653,8 @@ export default function FinanceAnnualProgressView({
   canManageTargets,
   busy = false,
   onEdit,
+  onEditCompanyTarget,
+  onDeleteCompanyTarget,
   onCreateForPlatform,
   onDelete,
   onBatchDeleteTargets,
@@ -570,6 +666,8 @@ export default function FinanceAnnualProgressView({
   canManageTargets: boolean;
   busy?: boolean;
   onEdit: (row: AnnualShop) => void;
+  onEditCompanyTarget?: (companyTarget: FinanceTarget | null, defaults: ProjectTargetDefaults) => void;
+  onDeleteCompanyTarget?: (companyTarget: FinanceTarget) => void;
   onCreateForPlatform?: (platform: string) => void;
   onDelete: (row: AnnualShop) => void;
   onBatchDeleteTargets?: (request: BatchDeleteTargetsRequest) => Promise<BatchMutationResult>;
@@ -596,9 +694,10 @@ export default function FinanceAnnualProgressView({
   const [selectedKeys, setSelectedKeys] = useState<string[]>([]);
   const [openDropdown, setOpenDropdown] = useState<string | null>(null);
 
-  // 栏位 / 自定义分组 / 按年份隐藏无目标财报店铺（首帧用 SSR 安全默认值，挂载后从 localStorage 水合）
+  // 栏位 / 报表板块 / 自定义分组 / 按年份隐藏无目标财报店铺（首帧用 SSR 安全默认值，挂载后从 localStorage 水合）
   const [prefsHydrated, setPrefsHydrated] = useState(false);
   const [visibleColumns, setVisibleColumns] = useState<TargetColumnKey[]>(DEFAULT_VISIBLE_COLUMNS);
+  const [reportSections, setReportSections] = useState<ReportSectionsConfig>(DEFAULT_REPORT_SECTIONS);
   const [customGroups, setCustomGroups] = useState<CustomGroupDef[]>([]);
   const [hiddenShopsByYear, setHiddenShopsByYear] = useState<Record<string, string[]>>({});
   const hiddenShopKeys = useMemo(() => hiddenShopsByYear[year] ?? [], [hiddenShopsByYear, year]);
@@ -623,6 +722,7 @@ export default function FinanceAnnualProgressView({
 
   useEffect(() => {
     setVisibleColumns(readStoredColumns());
+    setReportSections(readStoredReportSections());
     setCustomGroups(readStoredGroups());
     setHiddenShopsByYear(readStoredHiddenByYear());
     setPrefsHydrated(true);
@@ -633,6 +733,11 @@ export default function FinanceAnnualProgressView({
     writeStoredJson(COLUMNS_STORAGE_KEY, visibleColumns);
     onVisibleColumnsChange?.(visibleColumns);
   }, [prefsHydrated, visibleColumns, onVisibleColumnsChange]);
+
+  useEffect(() => {
+    if (!prefsHydrated) return;
+    writeStoredJson(REPORT_SECTIONS_STORAGE_KEY, reportSections);
+  }, [prefsHydrated, reportSections]);
 
   useEffect(() => {
     if (!prefsHydrated) return;
@@ -994,16 +1099,6 @@ export default function FinanceAnnualProgressView({
     else setAuditError(res.error || "删除失败，请重试。");
   };
 
-  const handleClearSingleManager = (row: AnnualShop) => {
-    if (!canManageTargets || busy || !row.target || !onBatchUpdateManager) return;
-    void onBatchUpdateManager({
-      scope: "ids",
-      targets: [{ id: row.target.id, expectedVersion: row.target.version }],
-      manager: "",
-      label: `清除「${row.shopName}」负责人`,
-    });
-  };
-
   const handleDeleteShopRow = (row: AnnualShop, mode: "target_only" | "remove_row") => {
     setOpenDropdown(null);
     if (!canManageTargets || busy) return;
@@ -1128,12 +1223,338 @@ export default function FinanceAnnualProgressView({
   ).length;
 
   const activeWeightGroups = groupedData.filter((g) => g.agg.salesTargetSum > 0);
-  const scopePrefix = isPartialPage ? `本页（第 ${page} 页，非全司）` : "全司";
+  const companyTarget = data?.companyTarget ?? null;
+  const useCompany = Boolean(companyTarget && !isPartialPage);
+  const displayCompany = useCompany ? companyTarget : null;
+  const scopePrefix = isPartialPage ? `本页（第 ${page} 页）` : "志高项目组";
+
+  // 顶部「志高项目组目标」行与五维 KPI 计分板：单页完整且已设项目组独立目标（displayCompany）时，对应指标对齐 BI 全盘口径（基于 data.items 全部店铺实绩）；未设独立目标时沿用分店设标汇总口径。
+  const projectSummary = useMemo(() => {
+    if (!summaryStats || !data) return null;
+    const hasCompanySales = Boolean(displayCompany && displayCompany.salesTargetCents > 0);
+    const hasCompanyProfit = Boolean(displayCompany && displayCompany.profitTargetCents > 0);
+    const hasCompanyProfitRate = hasCompanySales && hasCompanyProfit;
+    const hasCompanyGm = Boolean(displayCompany && displayCompany.grossMarginBps > 0);
+    const hasCompanyPromo = Boolean(displayCompany && displayCompany.promotionFeeRatioBps > 0);
+
+    // 全盘实绩（含未设单店目标及视图隐藏店铺），对齐 backend/bi/cockpit.py 全盘口径。
+    let allSalesActualSum = 0;
+    let allSalesActualCount = 0;
+    let allProfitActualSum = 0;
+    let allProfitActualCount = 0;
+    let allPrSalesSum = 0;
+    let allPrProfitSum = 0;
+    let allPrCount = 0;
+    let allGmProfitSum = 0;
+    let allGmSalesSum = 0;
+    let allGmCount = 0;
+    let allPromoExpenseSum = 0;
+    let allPromoSalesSum = 0;
+    let allPromoCount = 0;
+
+    if (displayCompany) {
+      for (const row of data.items) {
+        if (row.netSalesCents !== null) {
+          allSalesActualSum += row.netSalesCents;
+          allSalesActualCount += 1;
+        }
+        if (row.profitCents !== null) {
+          allProfitActualSum += row.profitCents;
+          allProfitActualCount += 1;
+        }
+        if (row.netSalesCents !== null && row.profitCents !== null) {
+          allPrSalesSum += row.netSalesCents;
+          allPrProfitSum += row.profitCents;
+          allPrCount += 1;
+        }
+        if (
+          row.grossProfitCents !== null &&
+          row.grossProfitCents !== undefined &&
+          row.grossMarginSalesCents !== null &&
+          row.grossMarginSalesCents !== undefined
+        ) {
+          allGmProfitSum += row.grossProfitCents;
+          allGmSalesSum += row.grossMarginSalesCents;
+          allGmCount += 1;
+        }
+        if (
+          row.promotionExpenseCents !== null &&
+          row.promotionExpenseCents !== undefined &&
+          row.promotionSalesCents !== null &&
+          row.promotionSalesCents !== undefined
+        ) {
+          allPromoExpenseSum += row.promotionExpenseCents;
+          allPromoSalesSum += row.promotionSalesCents;
+          allPromoCount += 1;
+        }
+      }
+    }
+
+    const totalShopUniverse = data.items.length;
+    const salesTargetSum = hasCompanySales ? displayCompany!.salesTargetCents : summaryStats.salesTargetSum;
+    const salesActualSum = hasCompanySales ? allSalesActualSum : summaryStats.salesActualSum;
+    const salesActualCount = hasCompanySales ? allSalesActualCount : summaryStats.salesActualCount;
+    const salesShopCount = hasCompanySales ? totalShopUniverse : summaryStats.salesShopCount;
+    const salesMissingCount = hasCompanySales ? Math.max(0, totalShopUniverse - allSalesActualCount) : summaryStats.salesMissingCount;
+    const salesCompletion = hasCompanySales
+      ? allSalesActualCount > 0 && salesMissingCount === 0
+        ? allSalesActualSum / displayCompany!.salesTargetCents
+        : null
+      : summaryStats.salesCompletion;
+
+    const profitTargetSum = hasCompanyProfit ? displayCompany!.profitTargetCents : summaryStats.profitTargetSum;
+    const profitActualSum = hasCompanyProfit ? allProfitActualSum : summaryStats.profitActualSum;
+    const profitActualCount = hasCompanyProfit ? allProfitActualCount : summaryStats.profitActualCount;
+    const profitShopCount = hasCompanyProfit ? totalShopUniverse : summaryStats.profitShopCount;
+    const profitMissingCount = hasCompanyProfit ? Math.max(0, totalShopUniverse - allProfitActualCount) : summaryStats.profitMissingCount;
+    const profitCompletion = hasCompanyProfit
+      ? allProfitActualCount > 0 && profitMissingCount === 0
+        ? allProfitActualSum / displayCompany!.profitTargetCents
+        : null
+      : summaryStats.profitCompletion;
+
+    const comparableTargetProfitRateBps = hasCompanyProfitRate
+      ? Math.round((displayCompany!.profitTargetCents / displayCompany!.salesTargetCents) * 10_000)
+      : summaryStats.comparableTargetProfitRateBps;
+    const actualProfitRateBps = hasCompanyProfitRate
+      ? allPrCount > 0 && allPrSalesSum > 0
+        ? Math.round((allPrProfitSum / allPrSalesSum) * 10_000)
+        : null
+      : summaryStats.actualProfitRateBps;
+    const prNonPositiveSales = hasCompanyProfitRate ? allPrCount > 0 && allPrSalesSum <= 0 : summaryStats.prNonPositiveSales;
+    const prMatchedCount = hasCompanyProfitRate ? allPrCount : summaryStats.prMatchedCount;
+    const prTotalTargetCount = hasCompanyProfitRate ? totalShopUniverse : summaryStats.prTotalTargetCount;
+    const profitRateGapBps =
+      actualProfitRateBps !== null && comparableTargetProfitRateBps !== null
+        ? actualProfitRateBps - comparableTargetProfitRateBps
+        : null;
+
+    const comparableTargetGmBps = hasCompanyGm ? displayCompany!.grossMarginBps : summaryStats.comparableTargetGmBps;
+    const actualGmBps = hasCompanyGm
+      ? allGmCount > 0 && allGmSalesSum > 0
+        ? Math.round((allGmProfitSum / allGmSalesSum) * 10_000)
+        : null
+      : summaryStats.actualGmBps;
+    const gmNonPositiveSales = hasCompanyGm ? allGmCount > 0 && allGmSalesSum <= 0 : summaryStats.gmNonPositiveSales;
+    const gmActualCount = hasCompanyGm ? allGmCount : summaryStats.gmActualCount;
+    const gmTotalCount = hasCompanyGm ? totalShopUniverse : summaryStats.gmTotalCount;
+    const gmGapBps =
+      actualGmBps !== null && comparableTargetGmBps !== null ? actualGmBps - comparableTargetGmBps : null;
+
+    const comparableTargetPromoBps = hasCompanyPromo
+      ? displayCompany!.promotionFeeRatioBps
+      : summaryStats.comparableTargetPromoBps;
+    const actualPromoBps = hasCompanyPromo
+      ? allPromoCount > 0 && allPromoSalesSum > 0
+        ? Math.round((allPromoExpenseSum / allPromoSalesSum) * 10_000)
+        : null
+      : summaryStats.actualPromoBps;
+    const promoNonPositiveSales = hasCompanyPromo ? allPromoCount > 0 && allPromoSalesSum <= 0 : summaryStats.promoNonPositiveSales;
+    const promoActualCount = hasCompanyPromo ? allPromoCount : summaryStats.promoActualCount;
+    const promoTotalCount = hasCompanyPromo ? totalShopUniverse : summaryStats.promoTotalCount;
+    const promoGapBps =
+      actualPromoBps !== null && comparableTargetPromoBps !== null ? actualPromoBps - comparableTargetPromoBps : null;
+
+    return {
+      ...summaryStats,
+      salesTargetSum,
+      salesActualSum,
+      salesActualCount,
+      salesShopCount,
+      salesMissingCount,
+      salesCompletion,
+      profitTargetSum,
+      profitActualSum,
+      profitActualCount,
+      profitShopCount,
+      profitMissingCount,
+      profitCompletion,
+      comparableTargetProfitRateBps,
+      actualProfitRateBps,
+      prNonPositiveSales,
+      prMatchedCount,
+      prTotalTargetCount,
+      profitRateGapBps,
+      comparableTargetGmBps,
+      actualGmBps,
+      gmNonPositiveSales,
+      gmActualCount,
+      gmTotalCount,
+      gmGapBps,
+      comparableTargetPromoBps,
+      actualPromoBps,
+      promoNonPositiveSales,
+      promoActualCount,
+      promoTotalCount,
+      promoGapBps,
+    };
+  }, [summaryStats, displayCompany, data]);
 
   const colCount =
-    (canManageTargets ? 2 : 1) +
+    (canManageTargets ? 2 : 0) +
     1 +
     ALL_COLUMN_DEFS.filter((c) => visibleColumnSet.has(c.key)).length;
+
+  const hasProjectRow = Boolean(
+    reportSections.projectRow && projectSummary && (activeItems.length > 0 || displayCompany !== null),
+  );
+  const canExportReport = Boolean(data && (visibleFilteredRows.length > 0 || hasProjectRow));
+  const activeGroupName =
+    groupFilter === "all" ? null : (groupedData.find((g) => g.id === groupFilter)?.name ?? "已筛选分组");
+
+  const handleExportSelectedAnnualReport = () => {
+    if (!data || !canExportReport) return;
+    const rowsToExport: AnnualReportRowExport[] = [];
+    if (hasProjectRow && projectSummary) {
+      rowsToExport.push({
+        level: "项目组汇总",
+        platform: isPartialPage ? `志高项目组（第 ${page} 页）` : "志高项目组",
+        shopName: `志高项目组目标（${targetedCount}店铺）`,
+        manager: displayCompany?.manager ?? "",
+        salesTargetCents: projectSummary.salesTargetSum > 0 ? projectSummary.salesTargetSum : null,
+        netSalesCents: projectSummary.salesActualCount > 0 ? projectSummary.salesActualSum : null,
+        salesProgress: projectSummary.salesCompletion,
+        profitTargetCents: projectSummary.profitTargetSum > 0 ? projectSummary.profitTargetSum : null,
+        profitCents: projectSummary.profitActualCount > 0 ? projectSummary.profitActualSum : null,
+        profitProgress: projectSummary.profitCompletion,
+        targetProfitRateBps: projectSummary.comparableTargetProfitRateBps,
+        actualProfitRateBps: projectSummary.actualProfitRateBps,
+        profitRateGapBps: projectSummary.profitRateGapBps,
+        targetGmBps: projectSummary.comparableTargetGmBps,
+        actualGmBps: projectSummary.actualGmBps,
+        gmGapBps: projectSummary.gmGapBps,
+        targetPromoBps: projectSummary.comparableTargetPromoBps,
+        actualPromoBps: projectSummary.actualPromoBps,
+        promoGapBps: projectSummary.promoGapBps,
+        coverageText: data.cutoffMonth ? `截至 ${data.cutoffMonth}` : "暂无财报",
+        smallMarginBps: displayCompany && displayCompany.smallMarginBps > 0 ? displayCompany.smallMarginBps : null,
+        inventoryCleanupTargetCents:
+          displayCompany && displayCompany.inventoryCleanupTargetCents > 0
+            ? displayCompany.inventoryCleanupTargetCents
+            : null,
+        stagnantInventoryTargetCents:
+          displayCompany && displayCompany.stagnantInventoryTargetCents > 0
+            ? displayCompany.stagnantInventoryTargetCents
+            : null,
+      });
+    }
+
+    const pushShopRow = (row: AnnualShop) => {
+      const rowProfitRateBps =
+        row.netSalesCents !== null && row.netSalesCents > 0 && row.profitCents !== null
+          ? Math.round((row.profitCents / row.netSalesCents) * 10_000)
+          : null;
+      const rowTargetProfitRateBps =
+        (row.target?.salesTargetCents ?? 0) > 0
+          ? Math.round(((row.target?.profitTargetCents ?? 0) / row.target!.salesTargetCents) * 10_000)
+          : null;
+      const rowProfitRateGapBps =
+        rowProfitRateBps !== null && rowTargetProfitRateBps !== null && rowTargetProfitRateBps > 0
+          ? rowProfitRateBps - rowTargetProfitRateBps
+          : null;
+      const coverageLabel = row.availableMonths.length ? `已计 ${row.availableMonths.length} 个月` : "暂无财报";
+      const missingLabel =
+        row.missingMonths.length > 0 ? `缺 ${row.missingMonths.map((m) => Number(m.slice(5))).join("、")} 月` : "";
+      rowsToExport.push({
+        level: "店铺明细",
+        platform: row.platform,
+        shopName: row.shopName,
+        manager: row.manager,
+        salesTargetCents: row.target && row.target.salesTargetCents > 0 ? row.target.salesTargetCents : null,
+        netSalesCents: row.netSalesCents,
+        salesProgress: row.salesProgress,
+        profitTargetCents: row.target && row.target.profitTargetCents > 0 ? row.target.profitTargetCents : null,
+        profitCents: row.profitCents,
+        profitProgress: row.profitProgress,
+        targetProfitRateBps: rowTargetProfitRateBps,
+        actualProfitRateBps: rowProfitRateBps,
+        profitRateGapBps: rowProfitRateGapBps,
+        targetGmBps: row.target && row.target.grossMarginBps > 0 ? row.target.grossMarginBps : null,
+        actualGmBps: row.grossMarginBps,
+        gmGapBps: row.grossMarginGapBps,
+        targetPromoBps: row.target && row.target.promotionFeeRatioBps > 0 ? row.target.promotionFeeRatioBps : null,
+        actualPromoBps: row.promotionFeeRatioBps,
+        promoGapBps: row.promotionFeeGapBps,
+        coverageText: [coverageLabel, missingLabel].filter(Boolean).join(" · "),
+        smallMarginBps: row.target && row.target.smallMarginBps > 0 ? row.target.smallMarginBps : null,
+        inventoryCleanupTargetCents:
+          row.target && row.target.inventoryCleanupTargetCents > 0 ? row.target.inventoryCleanupTargetCents : null,
+        stagnantInventoryTargetCents:
+          row.target && row.target.stagnantInventoryTargetCents > 0 ? row.target.stagnantInventoryTargetCents : null,
+      });
+    };
+
+    if (reportSections.groupSubtotals) {
+      for (const g of groupedData) {
+        if (groupFilter !== "all" && g.id !== groupFilter) continue;
+        const children = sortRows(g.rows.filter(filterRow));
+        if (children.length === 0 && (kw || statusFilter !== "all" || !showUntargeted)) continue;
+        const gTargetCount = g.rows.filter((r) => r.target !== null).length;
+        rowsToExport.push({
+          level: "平台组小计",
+          platform: g.name,
+          shopName: `${g.name}（${gTargetCount}/${g.rows.length} 设标）`,
+          manager: "组全口径小计",
+          salesTargetCents: g.agg.salesTargetSum > 0 ? g.agg.salesTargetSum : null,
+          netSalesCents: g.agg.salesActualCount > 0 ? g.agg.salesActualSum : null,
+          salesProgress: g.agg.salesCompletion,
+          profitTargetCents: g.agg.profitTargetSum > 0 ? g.agg.profitTargetSum : null,
+          profitCents: g.agg.profitActualCount > 0 ? g.agg.profitActualSum : null,
+          profitProgress: g.agg.profitCompletion,
+          targetProfitRateBps: g.agg.comparableTargetProfitRateBps,
+          actualProfitRateBps: g.agg.actualProfitRateBps,
+          profitRateGapBps: g.agg.profitRateGapBps,
+          targetGmBps: g.agg.comparableTargetGmBps,
+          actualGmBps: g.agg.actualGmBps,
+          gmGapBps: g.agg.gmGapBps,
+          targetPromoBps: g.agg.comparableTargetPromoBps,
+          actualPromoBps: g.agg.actualPromoBps,
+          promoGapBps: g.agg.promoGapBps,
+          coverageText: `${gTargetCount}/${g.rows.length} 设标`,
+          smallMarginBps: null,
+          inventoryCleanupTargetCents: null,
+          stagnantInventoryTargetCents: null,
+        });
+        for (const child of children) pushShopRow(child);
+      }
+    } else {
+      for (const row of sortRows(visibleFilteredRows)) pushShopRow(row);
+    }
+
+    const orderedColumns = ALL_COLUMN_DEFS.map((c) => c.key).filter((k) => visibleColumnSet.has(k));
+    const scopeParts = [
+      isPartialPage ? `第 ${page} 页（当前页）` : "全量页面",
+      activeGroupName ? `平台组：${activeGroupName}` : "全部平台组",
+      statusFilter === "all" ? "全部状态" : `状态筛选(${statusFilter})`,
+      searchText.trim() ? `搜索词：${searchText.trim()}` : null,
+      showUntargeted ? "含未设目标店" : "仅看已设目标店",
+      reportSections.groupSubtotals ? "按平台组树状汇总（汇总与小计按全口径统计）" : "店铺平铺明细（汇总行按全口径统计）",
+    ].filter(Boolean);
+    const bytes = buildSelectedAnnualReportWorkbook({
+      year,
+      cutoffMonth: data.cutoffMonth,
+      columns: orderedColumns,
+      rows: rowsToExport,
+      scopeNote: scopeParts.join(" · "),
+    });
+    const arrayBuffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+    const blob = new Blob([arrayBuffer], {
+      type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    });
+    const url = URL.createObjectURL(blob);
+    try {
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = isPartialPage
+        ? `${year}年度目标进度报表_第${page}页.xlsx`
+        : `${year}年度目标进度报表.xlsx`;
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  };
 
   return (
     <section className="panel finance-shop-panel" aria-busy={loading}>
@@ -1158,52 +1579,67 @@ export default function FinanceAnnualProgressView({
       </div>
 
       {/* 五维考核计分板 */}
-      {data && summaryStats && (summaryStats.salesTargetSum > 0 || summaryStats.profitTargetSum > 0 || summaryStats.gmTotalCount > 0 || summaryStats.promoTotalCount > 0) && (
+      {data &&
+        reportSections.kpiCards &&
+        projectSummary &&
+        (projectSummary.salesTargetSum > 0 ||
+          projectSummary.profitTargetSum > 0 ||
+          projectSummary.gmTotalCount > 0 ||
+          projectSummary.promoTotalCount > 0 ||
+          (displayCompany !== null && (displayCompany.grossMarginBps > 0 || displayCompany.promotionFeeRatioBps > 0))) && (
         <section className="ar-t1-kpi-grid" aria-label="五维年度考核总览">
           <article className="ar-t1-kpi-card">
             <div className="ar-t1-kpi-top">
               <span>① {scopePrefix}销售进度</span>
               <span
                 className={`ar-badge ${
-                  summaryStats.salesCompletion === null
+                  projectSummary.salesCompletion === null
                     ? "ar-badge-neutral"
-                    : timePace !== null && summaryStats.salesCompletion < timePace
+                    : timePace !== null && projectSummary.salesCompletion < timePace
                       ? "ar-badge-warn"
                       : "ar-badge-ok"
                 }`}
               >
-                {summaryStats.salesCompletion === null ? "暂无财报" : `${(summaryStats.salesCompletion * 100).toFixed(1)}%`}
+                {projectSummary.salesCompletion === null
+                  ? projectSummary.salesTargetSum <= 0
+                    ? "未设目标"
+                    : projectSummary.salesActualCount > 0
+                      ? "缺店未算"
+                      : "暂无财报"
+                  : `${(projectSummary.salesCompletion * 100).toFixed(1)}%`}
               </span>
             </div>
             <div className="ar-t1-kpi-main">
               <strong className="ar-t1-kpi-val">
-                {summaryStats.salesActualCount > 0 ? formatCurrencyFromCents(summaryStats.salesActualSum) : "暂无财报"}
+                {projectSummary.salesActualCount > 0 ? formatCurrencyFromCents(projectSummary.salesActualSum) : "暂无财报"}
               </strong>
-              <span className="ar-t1-kpi-sub">/ {formatCurrencyFromCents(summaryStats.salesTargetSum)}</span>
+              <span className="ar-t1-kpi-sub">
+                / {projectSummary.salesTargetSum > 0 ? formatCurrencyFromCents(projectSummary.salesTargetSum) : "未设目标"}
+              </span>
             </div>
-            <MiniBullet value={summaryStats.salesCompletion} target={summaryStats.salesTargetSum} pace={timePace} tone="brand" />
+            <MiniBullet value={projectSummary.salesCompletion} target={projectSummary.salesTargetSum} pace={timePace} tone="brand" />
             <div className="ar-t1-kpi-foot">
               <span
                 className={
-                  summaryStats.salesCompletion !== null && timePace !== null && summaryStats.salesCompletion < timePace
+                  projectSummary.salesCompletion !== null && timePace !== null && projectSummary.salesCompletion < timePace
                     ? "ar-pace-warn"
                     : "ar-pace-ok"
                 }
               >
-                {summaryStats.salesCompletion === null
+                {projectSummary.salesCompletion === null
                   ? "无财报不补零"
                   : timePace !== null
-                    ? summaryStats.salesCompletion < timePace
-                      ? `落后 ${((timePace - summaryStats.salesCompletion) * 100).toFixed(1)}pp`
-                      : `领先 +${((summaryStats.salesCompletion - timePace) * 100).toFixed(1)}pp`
-                    : `${summaryStats.salesShopCount} 家设标`}
+                    ? projectSummary.salesCompletion < timePace
+                      ? `落后 ${((timePace - projectSummary.salesCompletion) * 100).toFixed(1)}pp`
+                      : `领先 +${((projectSummary.salesCompletion - timePace) * 100).toFixed(1)}pp`
+                    : `${projectSummary.salesShopCount} 家设标`}
               </span>
               <span>
-                {summaryStats.salesMissingCount > 0
-                  ? `${summaryStats.salesActualCount}/${summaryStats.salesShopCount} 店有财报（缺 ${summaryStats.salesMissingCount} 店不补零）`
-                  : remainingMonths > 0 && summaryStats.salesTargetSum > summaryStats.salesActualSum
-                    ? `余需 ${formatCurrencyFromCents(Math.round((summaryStats.salesTargetSum - summaryStats.salesActualSum) / remainingMonths))}/月`
-                    : `${summaryStats.salesShopCount} 家设标`}
+                {projectSummary.salesMissingCount > 0
+                  ? `${projectSummary.salesActualCount}/${projectSummary.salesShopCount} 店有财报（缺 ${projectSummary.salesMissingCount} 店不补零）`
+                  : projectSummary.salesActualCount > 0 && remainingMonths > 0 && projectSummary.salesTargetSum > projectSummary.salesActualSum
+                    ? `余需 ${formatCurrencyFromCents(Math.round((projectSummary.salesTargetSum - projectSummary.salesActualSum) / remainingMonths))}/月`
+                    : `${projectSummary.salesShopCount} 家设标`}
               </span>
             </div>
           </article>
@@ -1213,49 +1649,57 @@ export default function FinanceAnnualProgressView({
               <span>② {scopePrefix}纯利润进度</span>
               <span
                 className={`ar-badge ${
-                  summaryStats.profitCompletion === null
+                  projectSummary.profitCompletion === null
                     ? "ar-badge-neutral"
-                    : summaryStats.profitCompletion < 0
+                    : projectSummary.profitCompletion < 0
                       ? "ar-badge-danger"
-                      : timePace !== null && summaryStats.profitCompletion < timePace
+                      : timePace !== null && projectSummary.profitCompletion < timePace
                         ? "ar-badge-warn"
                         : "ar-badge-ok"
                 }`}
               >
-                {summaryStats.profitCompletion === null ? "暂无财报" : `${(summaryStats.profitCompletion * 100).toFixed(1)}%`}
+                {projectSummary.profitCompletion === null
+                  ? projectSummary.profitTargetSum <= 0
+                    ? "未设目标"
+                    : projectSummary.profitActualCount > 0
+                      ? "缺店未算"
+                      : "暂无财报"
+                  : `${(projectSummary.profitCompletion * 100).toFixed(1)}%`}
               </span>
             </div>
             <div className="ar-t1-kpi-main">
               <strong className="ar-t1-kpi-val">
-                {summaryStats.profitActualCount > 0 ? formatCurrencyFromCents(summaryStats.profitActualSum) : "暂无财报"}
+                {projectSummary.profitActualCount > 0 ? formatCurrencyFromCents(projectSummary.profitActualSum) : "暂无财报"}
               </strong>
-              <span className="ar-t1-kpi-sub">/ {formatCurrencyFromCents(summaryStats.profitTargetSum)}</span>
+              <span className="ar-t1-kpi-sub">
+                / {projectSummary.profitTargetSum > 0 ? formatCurrencyFromCents(projectSummary.profitTargetSum) : "未设目标"}
+              </span>
             </div>
-            <MiniBullet value={summaryStats.profitCompletion} target={summaryStats.profitTargetSum} pace={timePace} tone="teal" />
+            <MiniBullet value={projectSummary.profitCompletion} target={projectSummary.profitTargetSum} pace={timePace} tone="teal" />
             <div className="ar-t1-kpi-foot">
               <span
                 className={
-                  summaryStats.profitCompletion !== null && (summaryStats.profitCompletion < 0 || (timePace !== null && summaryStats.profitCompletion < timePace))
+                  projectSummary.profitCompletion !== null && (projectSummary.profitCompletion < 0 || (timePace !== null && projectSummary.profitCompletion < timePace))
                     ? "ar-pace-warn"
                     : "ar-pace-ok"
                 }
               >
-                {summaryStats.profitCompletion === null
+                {projectSummary.profitCompletion === null
                   ? "无财报不补零"
-                  : summaryStats.profitCompletion < 0
+                  : projectSummary.profitCompletion < 0
                     ? "当前累计亏损"
                     : timePace !== null
-                      ? summaryStats.profitCompletion < timePace
-                        ? `落后 ${((timePace - summaryStats.profitCompletion) * 100).toFixed(1)}pp`
-                        : `领先 +${((summaryStats.profitCompletion - timePace) * 100).toFixed(1)}pp`
-                      : `${summaryStats.profitShopCount} 家设标`}
+                      ? projectSummary.profitCompletion < timePace
+                        ? `落后 ${((timePace - projectSummary.profitCompletion) * 100).toFixed(1)}pp`
+                        : `领先 +${((projectSummary.profitCompletion - timePace) * 100).toFixed(1)}pp`
+                      : `${projectSummary.profitShopCount} 家设标`}
               </span>
               <span>
-                {summaryStats.profitMissingCount > 0
-                  ? `${summaryStats.profitActualCount}/${summaryStats.profitShopCount} 店有财报（缺 ${summaryStats.profitMissingCount} 店不补零）`
-                  : remainingMonths > 0 && summaryStats.profitTargetSum > summaryStats.profitActualSum
-                    ? `余需 ${formatCurrencyFromCents(Math.round((summaryStats.profitTargetSum - summaryStats.profitActualSum) / remainingMonths))}/月`
-                    : `${summaryStats.profitShopCount} 家设标`}
+                {projectSummary.profitMissingCount > 0
+                  ? `${projectSummary.profitActualCount}/${projectSummary.profitShopCount} 店有财报（缺 ${projectSummary.profitMissingCount} 店不补零）`
+                  : projectSummary.profitActualCount > 0 && remainingMonths > 0 && projectSummary.profitTargetSum > projectSummary.profitActualSum
+                    ? `余需 ${formatCurrencyFromCents(Math.round((projectSummary.profitTargetSum - projectSummary.profitActualSum) / remainingMonths))}/月`
+                    : `${projectSummary.profitShopCount} 家设标`}
               </span>
             </div>
           </article>
@@ -1265,110 +1709,110 @@ export default function FinanceAnnualProgressView({
               <span>③ 综合纯利润率</span>
               <span
                 className={`ar-badge ${
-                  summaryStats.profitRateGapBps === null
+                  projectSummary.profitRateGapBps === null
                     ? "ar-badge-neutral"
-                    : summaryStats.profitRateGapBps >= 0
+                    : projectSummary.profitRateGapBps >= 0
                       ? "ar-badge-ok"
                       : "ar-badge-warn"
                 }`}
               >
-                目标 {summaryStats.comparableTargetProfitRateBps !== null ? rate(summaryStats.comparableTargetProfitRateBps) : "未设"}
+                目标 {projectSummary.comparableTargetProfitRateBps !== null ? rate(projectSummary.comparableTargetProfitRateBps) : "未设"}
               </span>
             </div>
             <div className="ar-t1-kpi-main">
               <strong className="ar-t1-kpi-val">
-                {summaryStats.prNonPositiveSales ? "净销售非正" : rate(summaryStats.actualProfitRateBps)}
+                {projectSummary.prNonPositiveSales ? "净销售非正" : rate(projectSummary.actualProfitRateBps)}
               </strong>
-              <span className="ar-t1-kpi-sub">{gapText(summaryStats.profitRateGapBps)}</span>
+              <span className="ar-t1-kpi-sub">{gapText(projectSummary.profitRateGapBps)}</span>
             </div>
             <MiniBullet
-              value={summaryStats.actualProfitRateBps !== null ? Math.min(1, Math.max(0, summaryStats.actualProfitRateBps / 1500)) : null}
-              target={summaryStats.comparableTargetProfitRateBps ?? 0}
-              pace={summaryStats.comparableTargetProfitRateBps !== null ? Math.min(1, summaryStats.comparableTargetProfitRateBps / 1500) : null}
-              pinLabel={summaryStats.comparableTargetProfitRateBps !== null ? `同集目标利润率 ${rate(summaryStats.comparableTargetProfitRateBps)}` : undefined}
+              value={projectSummary.actualProfitRateBps !== null ? Math.min(1, Math.max(0, projectSummary.actualProfitRateBps / 1500)) : null}
+              target={projectSummary.comparableTargetProfitRateBps ?? 0}
+              pace={projectSummary.comparableTargetProfitRateBps !== null ? Math.min(1, projectSummary.comparableTargetProfitRateBps / 1500) : null}
+              pinLabel={projectSummary.comparableTargetProfitRateBps !== null ? `目标利润率 ${rate(projectSummary.comparableTargetProfitRateBps)}` : undefined}
             />
             <div className="ar-t1-kpi-foot">
               <span>同口径纯利润 ÷ 净销售</span>
               <span>
-                {summaryStats.prMatchedCount < summaryStats.prTotalTargetCount
-                  ? `同集 ${summaryStats.prMatchedCount}/${summaryStats.prTotalTargetCount} 店`
+                {projectSummary.prMatchedCount < projectSummary.prTotalTargetCount
+                  ? `同集 ${projectSummary.prMatchedCount}/${projectSummary.prTotalTargetCount} 店`
                   : "同集对齐"}
               </span>
             </div>
           </article>
 
-          <article className={`ar-t1-kpi-card ${summaryStats.gmGapBps !== null && summaryStats.gmGapBps < 0 ? "warn" : ""}`}>
+          <article className={`ar-t1-kpi-card ${projectSummary.gmGapBps !== null && projectSummary.gmGapBps < 0 ? "warn" : ""}`}>
             <div className="ar-t1-kpi-top">
               <span>④ 大毛利率考核</span>
               <span
                 className={`ar-badge ${
-                  summaryStats.gmGapBps === null
+                  projectSummary.gmGapBps === null
                     ? "ar-badge-neutral"
-                    : summaryStats.gmGapBps >= 0
+                    : projectSummary.gmGapBps >= 0
                       ? "ar-badge-ok"
                       : "ar-badge-warn"
                 }`}
               >
-                目标 {summaryStats.comparableTargetGmBps !== null ? `${(summaryStats.comparableTargetGmBps / 100).toFixed(2)}%` : "未设"}
+                目标 {projectSummary.comparableTargetGmBps !== null ? `${(projectSummary.comparableTargetGmBps / 100).toFixed(2)}%` : "未设"}
               </span>
             </div>
             <div className="ar-t1-kpi-main">
               <strong className="ar-t1-kpi-val">
-                {summaryStats.gmNonPositiveSales ? "净销售非正" : rate(summaryStats.actualGmBps)}
+                {projectSummary.gmNonPositiveSales ? "净销售非正" : rate(projectSummary.actualGmBps)}
               </strong>
-              <span className="ar-t1-kpi-sub">{gapText(summaryStats.gmGapBps)}</span>
+              <span className="ar-t1-kpi-sub">{gapText(projectSummary.gmGapBps)}</span>
             </div>
             <MiniBullet
-              value={summaryStats.actualGmBps !== null ? Math.min(1, Math.max(0, (summaryStats.actualGmBps - 2500) / 3500)) : null}
-              target={summaryStats.comparableTargetGmBps ?? 0}
-              pace={summaryStats.comparableTargetGmBps !== null ? Math.min(1, Math.max(0, (summaryStats.comparableTargetGmBps - 2500) / 3500)) : null}
-              pinLabel={summaryStats.comparableTargetGmBps !== null ? `同集大毛利率目标 ${(summaryStats.comparableTargetGmBps / 100).toFixed(2)}%` : undefined}
+              value={projectSummary.actualGmBps !== null ? Math.min(1, Math.max(0, (projectSummary.actualGmBps - 2500) / 3500)) : null}
+              target={projectSummary.comparableTargetGmBps ?? 0}
+              pace={projectSummary.comparableTargetGmBps !== null ? Math.min(1, Math.max(0, (projectSummary.comparableTargetGmBps - 2500) / 3500)) : null}
+              pinLabel={projectSummary.comparableTargetGmBps !== null ? `大毛利率目标 ${(projectSummary.comparableTargetGmBps / 100).toFixed(2)}%` : undefined}
             />
             <div className="ar-t1-kpi-foot">
-              <span>达标 {summaryStats.gmPassCount}/{summaryStats.gmTotalCount} 店</span>
+              <span>达标 {projectSummary.gmPassCount}/{projectSummary.gmTotalCount} 店</span>
               <span>
-                {summaryStats.gmActualCount < summaryStats.gmTotalCount
-                  ? `同集 ${summaryStats.gmActualCount}/${summaryStats.gmTotalCount} 店`
+                {projectSummary.gmActualCount < projectSummary.gmTotalCount
+                  ? `同集 ${projectSummary.gmActualCount}/${projectSummary.gmTotalCount} 店`
                   : "大毛利÷大毛销售"}
               </span>
             </div>
           </article>
 
-          <article className={`ar-t1-kpi-card ${summaryStats.promoGapBps !== null && summaryStats.promoGapBps > 0 ? "danger" : ""}`}>
+          <article className={`ar-t1-kpi-card ${projectSummary.promoGapBps !== null && projectSummary.promoGapBps > 0 ? "danger" : ""}`}>
             <div className="ar-t1-kpi-top">
               <span>⑤ 推广费率控费</span>
               <span
                 className={`ar-badge ${
-                  summaryStats.promoGapBps === null
+                  projectSummary.promoGapBps === null
                     ? "ar-badge-neutral"
-                    : summaryStats.promoGapBps <= 0
+                    : projectSummary.promoGapBps <= 0
                       ? "ar-badge-ok"
                       : "ar-badge-danger"
                 }`}
               >
-                ≤ {summaryStats.comparableTargetPromoBps !== null ? `${(summaryStats.comparableTargetPromoBps / 100).toFixed(2)}%` : "未设"}
+                ≤ {projectSummary.comparableTargetPromoBps !== null ? `${(projectSummary.comparableTargetPromoBps / 100).toFixed(2)}%` : "未设"}
               </span>
             </div>
             <div className="ar-t1-kpi-main">
               <strong className="ar-t1-kpi-val">
-                {summaryStats.promoNonPositiveSales ? "净销售非正" : rate(summaryStats.actualPromoBps)}
+                {projectSummary.promoNonPositiveSales ? "净销售非正" : rate(projectSummary.actualPromoBps)}
               </strong>
-              <span className="ar-t1-kpi-sub">{gapText(summaryStats.promoGapBps)}</span>
+              <span className="ar-t1-kpi-sub">{gapText(projectSummary.promoGapBps)}</span>
             </div>
             <MiniBullet
-              value={summaryStats.actualPromoBps !== null ? Math.min(1, Math.max(0, summaryStats.actualPromoBps / 1200)) : null}
-              target={summaryStats.comparableTargetPromoBps ?? 0}
-              pace={summaryStats.comparableTargetPromoBps !== null ? Math.min(1, summaryStats.comparableTargetPromoBps / 1200) : null}
+              value={projectSummary.actualPromoBps !== null ? Math.min(1, Math.max(0, projectSummary.actualPromoBps / 1200)) : null}
+              target={projectSummary.comparableTargetPromoBps ?? 0}
+              pace={projectSummary.comparableTargetPromoBps !== null ? Math.min(1, projectSummary.comparableTargetPromoBps / 1200) : null}
               lowerIsBetter
-              pinLabel={summaryStats.comparableTargetPromoBps !== null ? `同集推广费率上限 ${(summaryStats.comparableTargetPromoBps / 100).toFixed(2)}%（越低越优）` : undefined}
+              pinLabel={projectSummary.comparableTargetPromoBps !== null ? `推广费率上限 ${(projectSummary.comparableTargetPromoBps / 100).toFixed(2)}%（越低越优）` : undefined}
             />
             <div className="ar-t1-kpi-foot">
-              <span className={summaryStats.promoGapBps !== null && summaryStats.promoGapBps > 0 ? "ar-up" : "ar-pace-ok"}>
-                控费达标 {summaryStats.promoPassCount}/{summaryStats.promoTotalCount} 店
+              <span className={projectSummary.promoGapBps !== null && projectSummary.promoGapBps > 0 ? "ar-up" : "ar-pace-ok"}>
+                控费达标 {projectSummary.promoPassCount}/{projectSummary.promoTotalCount} 店
               </span>
               <span>
-                {summaryStats.promoActualCount < summaryStats.promoTotalCount
-                  ? `同集 ${summaryStats.promoActualCount}/${summaryStats.promoTotalCount} 店`
+                {projectSummary.promoActualCount < projectSummary.promoTotalCount
+                  ? `同集 ${projectSummary.promoActualCount}/${projectSummary.promoTotalCount} 店`
                   : "推广费÷同口径销售"}
               </span>
             </div>
@@ -1377,7 +1821,7 @@ export default function FinanceAnnualProgressView({
       )}
 
       {/* 平台组盘子权重堆叠条（点击联动筛选） */}
-      {data && activeWeightGroups.length > 0 && summaryStats && summaryStats.salesTargetSum > 0 && (
+      {data && reportSections.platformMix && activeWeightGroups.length > 0 && summaryStats && summaryStats.salesTargetSum > 0 && (
         <div className="ar-t1-mix-box">
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, marginBottom: 7 }}>
             <strong style={{ fontSize: 13 }}>平台组盘子分布（点击任意组联动筛选下方矩阵）</strong>
@@ -1387,7 +1831,7 @@ export default function FinanceAnnualProgressView({
               </button>
             ) : (
               <span className="ar-badge ar-badge-brand">
-                {scopePrefix}目标 {formatCurrencyFromCents(summaryStats.salesTargetSum)}
+                分店设标合计 {formatCurrencyFromCents(summaryStats.salesTargetSum)}
               </span>
             )}
           </div>
@@ -1480,6 +1924,16 @@ export default function FinanceAnnualProgressView({
               />
               显示未设目标店 ({untargetedCount})
             </label>
+            {activeGroupName && (
+              <button
+                type="button"
+                className="row-action"
+                onClick={() => setGroupFilter("all")}
+                title="清除当前平台组筛选"
+              >
+                平台组：{activeGroupName} ✕
+              </button>
+            )}
             {hiddenActiveCount > 0 && (
               <button
                 type="button"
@@ -1494,25 +1948,38 @@ export default function FinanceAnnualProgressView({
 
           <div className="ar-t1-toolbar-group">
             <button type="button" className="row-action" onClick={() => setManageModalOpen(true)}>
-              栏位与分组
-            </button>
-            <button type="button" className="row-action" onClick={() => setManagersModalOpen(true)}>
-              负责人管理 ({managerSummaries.length})
-            </button>
-            <button type="button" className="row-action" onClick={() => setCollapsedGroups({})}>
-              全部展开
+              报表内容选择 ({visibleColumns.length}/{ALL_COLUMN_DEFS.length})
             </button>
             <button
               type="button"
               className="row-action"
-              onClick={() => {
-                const next: Record<string, boolean> = {};
-                for (const g of groupedData) next[g.id] = true;
-                setCollapsedGroups(next);
-              }}
+              disabled={!canExportReport}
+              onClick={handleExportSelectedAnnualReport}
+              title="按当前勾选的板块、层级与指标列导出年度进度 Excel 报表"
             >
-              仅看分组
+              {isPartialPage ? "导出本页报表" : "导出所选报表"}
             </button>
+            <button type="button" className="row-action" onClick={() => setManagersModalOpen(true)}>
+              负责人管理 ({managerSummaries.length})
+            </button>
+            {reportSections.groupSubtotals && (
+              <>
+                <button type="button" className="row-action" onClick={() => setCollapsedGroups({})}>
+                  全部展开
+                </button>
+                <button
+                  type="button"
+                  className="row-action"
+                  onClick={() => {
+                    const next: Record<string, boolean> = {};
+                    for (const g of groupedData) next[g.id] = true;
+                    setCollapsedGroups(next);
+                  }}
+                >
+                  仅看分组
+                </button>
+              </>
+            )}
             {canManageTargets && (
               <div className="ar-t1-dd">
                 <button
@@ -1692,66 +2159,79 @@ export default function FinanceAnnualProgressView({
                 </tr>
               </thead>
               <tbody>
-                {/* 全司 / 本页汇总行 */}
-                {summaryStats && activeItems.length > 0 && (
+                {/* 志高项目组目标行（支持像店铺一样编辑/删除项目组独立目标） */}
+                {hasProjectRow && projectSummary && (
                   <tr className="ar-t1-tree-total">
                     {canManageTargets && <td />}
                     <td>
-                      <strong>{scopePrefix}考核汇总</strong>
-                      <small>{targetedCount} 家已设目标 / 共 {activeItems.length} 家</small>
+                      <strong style={{ display: "block" }}>
+                        {isPartialPage ? `志高项目组目标（第 ${page} 页）` : "志高项目组目标"}
+                      </strong>
+                      <small style={{ display: "block" }}>
+                        {targetedCount}店铺{activeItems.length > targetedCount ? ` / 共 ${activeItems.length} 家` : ""}
+                        {displayCompany ? " · 独立目标" : ""}
+                      </small>
                     </td>
-                    {visibleColumnSet.has("manager") && <td>—</td>}
+                    {visibleColumnSet.has("manager") && (
+                      <td>
+                        {displayCompany?.manager ? (
+                          <span className="ar-t1-mgr-chip">{displayCompany.manager}</span>
+                        ) : (
+                          "—"
+                        )}
+                      </td>
+                    )}
                     {visibleColumnSet.has("salesProg") && (
                       <td>
                         <AmountMetric
-                          target={summaryStats.salesTargetSum}
-                          actual={summaryStats.salesActualCount > 0 ? summaryStats.salesActualSum : null}
-                          progress={summaryStats.salesCompletion}
+                          target={projectSummary.salesTargetSum}
+                          actual={projectSummary.salesActualCount > 0 ? projectSummary.salesActualSum : null}
+                          progress={projectSummary.salesCompletion}
                           pace={timePace}
-                          missingNote={summaryStats.salesMissingCount > 0 ? `缺${summaryStats.salesMissingCount}店未补零` : undefined}
+                          missingNote={projectSummary.salesMissingCount > 0 ? `缺${projectSummary.salesMissingCount}店未补零` : undefined}
                         />
                       </td>
                     )}
                     {visibleColumnSet.has("profitProg") && (
                       <td>
                         <AmountMetric
-                          target={summaryStats.profitTargetSum}
-                          actual={summaryStats.profitActualCount > 0 ? summaryStats.profitActualSum : null}
-                          progress={summaryStats.profitCompletion}
+                          target={projectSummary.profitTargetSum}
+                          actual={projectSummary.profitActualCount > 0 ? projectSummary.profitActualSum : null}
+                          progress={projectSummary.profitCompletion}
                           pace={timePace}
                           tone="teal"
-                          missingNote={summaryStats.profitMissingCount > 0 ? `缺${summaryStats.profitMissingCount}店未补零` : undefined}
+                          missingNote={projectSummary.profitMissingCount > 0 ? `缺${projectSummary.profitMissingCount}店未补零` : undefined}
                         />
                       </td>
                     )}
                     {visibleColumnSet.has("profitRate") && (
                       <td>
                         <RateMetric
-                          target={summaryStats.comparableTargetProfitRateBps ?? 0}
-                          actual={summaryStats.actualProfitRateBps}
-                          difference={summaryStats.profitRateGapBps}
-                          actualEmptyLabel={summaryStats.prNonPositiveSales ? "净销售非正" : "暂无财报"}
+                          target={projectSummary.comparableTargetProfitRateBps ?? 0}
+                          actual={projectSummary.actualProfitRateBps}
+                          difference={projectSummary.profitRateGapBps}
+                          actualEmptyLabel={projectSummary.prNonPositiveSales ? "净销售非正" : "暂无财报"}
                         />
                       </td>
                     )}
                     {visibleColumnSet.has("grossMargin") && (
                       <td>
                         <RateMetric
-                          target={summaryStats.comparableTargetGmBps ?? 0}
-                          actual={summaryStats.actualGmBps}
-                          difference={summaryStats.gmGapBps}
-                          actualEmptyLabel={summaryStats.gmNonPositiveSales ? "净销售非正" : "暂无财报"}
+                          target={projectSummary.comparableTargetGmBps ?? 0}
+                          actual={projectSummary.actualGmBps}
+                          difference={projectSummary.gmGapBps}
+                          actualEmptyLabel={projectSummary.gmNonPositiveSales ? "净销售非正" : "暂无财报"}
                         />
                       </td>
                     )}
                     {visibleColumnSet.has("promoRate") && (
                       <td>
                         <RateMetric
-                          target={summaryStats.comparableTargetPromoBps ?? 0}
-                          actual={summaryStats.actualPromoBps}
-                          difference={summaryStats.promoGapBps}
+                          target={projectSummary.comparableTargetPromoBps ?? 0}
+                          actual={projectSummary.actualPromoBps}
+                          difference={projectSummary.promoGapBps}
                           lowerIsBetter
-                          actualEmptyLabel={summaryStats.promoNonPositiveSales ? "净销售非正" : "暂无财报"}
+                          actualEmptyLabel={projectSummary.promoNonPositiveSales ? "净销售非正" : "暂无财报"}
                         />
                       </td>
                     )}
@@ -1762,24 +2242,285 @@ export default function FinanceAnnualProgressView({
                         </span>
                       </td>
                     )}
-                    {visibleColumnSet.has("smallMargin") && <td>—</td>}
-                    {visibleColumnSet.has("inventoryCleanup") && <td>—</td>}
-                    {visibleColumnSet.has("stagnantInventory") && <td>—</td>}
-                    {canManageTargets && <td>—</td>}
+                    {visibleColumnSet.has("smallMargin") && (
+                      <td className="ar-num">
+                        {(displayCompany?.smallMarginBps ?? 0) > 0
+                          ? `${(displayCompany!.smallMarginBps / 100).toFixed(2)}%`
+                          : "—"}
+                      </td>
+                    )}
+                    {visibleColumnSet.has("inventoryCleanup") && (
+                      <td className="ar-num">
+                        {(displayCompany?.inventoryCleanupTargetCents ?? 0) > 0
+                          ? formatCurrencyFromCents(displayCompany!.inventoryCleanupTargetCents)
+                          : "—"}
+                      </td>
+                    )}
+                    {visibleColumnSet.has("stagnantInventory") && (
+                      <td className="ar-num">
+                        {(displayCompany?.stagnantInventoryTargetCents ?? 0) > 0
+                          ? formatCurrencyFromCents(displayCompany!.stagnantInventoryTargetCents)
+                          : "—"}
+                      </td>
+                    )}
+                    {canManageTargets && (
+                      <td>
+                        <div className="finance-target-row-actions">
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() =>
+                              onEditCompanyTarget?.(
+                                companyTarget,
+                                isPartialPage
+                                  ? {
+                                      salesTargetCents: 0,
+                                      profitTargetCents: 0,
+                                      grossMarginBps: 0,
+                                      promotionFeeRatioBps: 0,
+                                    }
+                                  : {
+                                      salesTargetCents: summaryStats?.salesTargetSum ?? 0,
+                                      profitTargetCents: summaryStats?.profitTargetSum ?? 0,
+                                      grossMarginBps: summaryStats?.targetGmBps ?? 0,
+                                      promotionFeeRatioBps: summaryStats?.targetPromoBps ?? 0,
+                                    },
+                              )
+                            }
+                          >
+                            编辑
+                          </button>
+                          {companyTarget && onDeleteCompanyTarget && (
+                            <button
+                              type="button"
+                              className="danger"
+                              disabled={busy}
+                              onClick={() => onDeleteCompanyTarget(companyTarget)}
+                            >
+                              删除
+                            </button>
+                          )}
+                        </div>
+                      </td>
+                    )}
                   </tr>
                 )}
 
-                {/* 平台组树状层级 */}
-                {groupedData.map((g) => {
-                  if (groupFilter !== "all" && g.id !== groupFilter) return null;
-                  const filteredChildren = sortRows(g.rows.filter(filterRow));
-                  if (filteredChildren.length === 0 && (kw || statusFilter !== "all" || !showUntargeted)) return null;
-                  const collapsed = Boolean(collapsedGroups[g.id]);
-                  const groupSelected =
-                    filteredChildren.length > 0 && filteredChildren.every((r) => selectedSet.has(r.key));
-                  const groupTargetCount = g.rows.filter((r) => r.target !== null).length;
-                  const visibleGroupTargetCount = filteredChildren.filter((r) => r.target !== null).length;
+                {/* 平台组树状层级 或 店铺平铺榜单 */}
+                {(reportSections.groupSubtotals
+                  ? groupedData.flatMap((g) => {
+                      if (groupFilter !== "all" && g.id !== groupFilter) return [];
+                      const filteredChildren = sortRows(g.rows.filter(filterRow));
+                      if (filteredChildren.length === 0 && (kw || statusFilter !== "all" || !showUntargeted)) return [];
+                      const collapsed = Boolean(collapsedGroups[g.id]);
+                      const groupSelected =
+                        filteredChildren.length > 0 && filteredChildren.every((r) => selectedSet.has(r.key));
+                      const groupTargetCount = g.rows.filter((r) => r.target !== null).length;
+                      const visibleGroupTargetCount = filteredChildren.filter((r) => r.target !== null).length;
+                      return [{ kind: "group" as const, g, filteredChildren, collapsed, groupSelected, groupTargetCount, visibleGroupTargetCount }];
+                    })
+                  : [{ kind: "flat" as const, rows: sortRows(visibleFilteredRows) }]
+                ).flatMap((section) => {
+                  const renderShopRow = (row: AnnualShop, indented: boolean) => {
+                    const coverageLabel = row.availableMonths.length ? `已计 ${row.availableMonths.length} 个月` : "暂无财报";
+                    const missingLabel =
+                      row.missingMonths.length > 0
+                        ? `缺 ${row.missingMonths.map((m) => Number(m.slice(5))).join("、")} 月`
+                        : "";
+                    const filterVal = [
+                      coverageLabel,
+                      missingLabel,
+                      row.missingGrossMarginMonths.length > 0 ? "大毛利率口径不全" : "",
+                    ]
+                      .filter(Boolean)
+                      .join(" · ");
+                    const rowProfitRateBps =
+                      row.netSalesCents !== null && row.netSalesCents > 0 && row.profitCents !== null
+                        ? Math.round((row.profitCents / row.netSalesCents) * 10_000)
+                        : null;
+                    const rowTargetProfitRateBps =
+                      (row.target?.salesTargetCents ?? 0) > 0
+                        ? Math.round(((row.target?.profitTargetCents ?? 0) / row.target!.salesTargetCents) * 10_000)
+                        : 0;
+                    const rowProfitRateGapBps =
+                      rowProfitRateBps !== null && rowTargetProfitRateBps > 0
+                        ? rowProfitRateBps - rowTargetProfitRateBps
+                        : null;
+                    const ddKey = `row_${row.key}`;
 
+                    return (
+                      <tr
+                        key={row.key}
+                        className={selectedSet.has(row.key) ? "ar-t1-tree-selected" : undefined}
+                      >
+                        {canManageTargets && (
+                          <td>
+                            <input
+                              type="checkbox"
+                              checked={selectedSet.has(row.key)}
+                              aria-label={`选择${row.shopName}`}
+                              onChange={(event) => {
+                                setSelectedKeys((prev) =>
+                                  event.target.checked
+                                    ? Array.from(new Set([...prev, row.key]))
+                                    : prev.filter((k) => k !== row.key),
+                                );
+                              }}
+                            />
+                          </td>
+                        )}
+                        <td style={indented ? { paddingLeft: 26 } : undefined}>
+                          <strong style={{ display: "block" }}>{row.shopName}</strong>
+                          <small style={{ display: "block" }}>{row.platform}</small>
+                        </td>
+                        {visibleColumnSet.has("manager") && (
+                          <td>
+                            {row.manager ? (
+                              <span className="ar-t1-mgr-chip">{row.manager}</span>
+                            ) : (
+                              "—"
+                            )}
+                          </td>
+                        )}
+                        {visibleColumnSet.has("salesProg") && (
+                          <td>
+                            <AmountMetric
+                              target={row.target?.salesTargetCents ?? 0}
+                              actual={row.netSalesCents}
+                              progress={row.salesProgress}
+                              pace={timePace}
+                            />
+                          </td>
+                        )}
+                        {visibleColumnSet.has("profitProg") && (
+                          <td>
+                            <AmountMetric
+                              target={row.target?.profitTargetCents ?? 0}
+                              actual={row.profitCents}
+                              progress={row.profitProgress}
+                              pace={timePace}
+                              tone="teal"
+                            />
+                          </td>
+                        )}
+                        {visibleColumnSet.has("profitRate") && (
+                          <td>
+                            <RateMetric
+                              target={rowTargetProfitRateBps}
+                              actual={rowProfitRateBps}
+                              difference={rowProfitRateGapBps}
+                              actualEmptyLabel={row.netSalesCents !== null && row.netSalesCents <= 0 ? "净销售非正" : "暂无财报"}
+                            />
+                          </td>
+                        )}
+                        {visibleColumnSet.has("grossMargin") && (
+                          <td>
+                            <RateMetric
+                              target={row.target?.grossMarginBps ?? 0}
+                              actual={row.grossMarginBps}
+                              difference={row.grossMarginGapBps}
+                            />
+                          </td>
+                        )}
+                        {visibleColumnSet.has("promoRate") && (
+                          <td>
+                            <RateMetric
+                              target={row.target?.promotionFeeRatioBps ?? 0}
+                              actual={row.promotionFeeRatioBps}
+                              difference={row.promotionFeeGapBps}
+                              lowerIsBetter
+                            />
+                          </td>
+                        )}
+                        {visibleColumnSet.has("coverage") && (
+                          <td data-column-filter-values={filterVal}>
+                            <MonthCoverageDots
+                              year={year}
+                              availableMonths={row.availableMonths}
+                              missingMonths={row.missingMonths}
+                              yearEnded={isPastYear}
+                            />
+                            <small style={{ display: "block", marginTop: 3 }}>
+                              {coverageLabel}
+                              {missingLabel ? ` · ${missingLabel}` : ""}
+                            </small>
+                            {row.missingGrossMarginMonths.length > 0 && (
+                              <small title={row.missingGrossMarginMonths.join("、")} style={{ display: "block" }}>
+                                大毛利率口径不全
+                              </small>
+                            )}
+                          </td>
+                        )}
+                        {visibleColumnSet.has("smallMargin") && (
+                          <td className="ar-num">
+                            {(row.target?.smallMarginBps ?? 0) > 0
+                              ? `${(row.target!.smallMarginBps / 100).toFixed(2)}%`
+                              : "—"}
+                          </td>
+                        )}
+                        {visibleColumnSet.has("inventoryCleanup") && (
+                          <td className="ar-num">
+                            {(row.target?.inventoryCleanupTargetCents ?? 0) > 0
+                              ? formatCurrencyFromCents(row.target!.inventoryCleanupTargetCents)
+                              : "—"}
+                          </td>
+                        )}
+                        {visibleColumnSet.has("stagnantInventory") && (
+                          <td className="ar-num">
+                            {(row.target?.stagnantInventoryTargetCents ?? 0) > 0
+                              ? formatCurrencyFromCents(row.target!.stagnantInventoryTargetCents)
+                              : "—"}
+                          </td>
+                        )}
+                        {canManageTargets && (
+                          <td>
+                            <div className="finance-target-row-actions">
+                              <button type="button" disabled={busy} onClick={() => onEdit(row)}>
+                                {row.target ? "编辑" : "填写目标"}
+                              </button>
+                              {row.target && <button type="button" className="danger" disabled={busy} onClick={() => onDelete(row)}>删除</button>}
+                              <div className="ar-t1-dd">
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  aria-haspopup="menu"
+                                  aria-expanded={openDropdown === ddKey}
+                                  onClick={(event) => {
+                                    event.stopPropagation();
+                                    setOpenDropdown((cur) => (cur === ddKey ? null : ddKey));
+                                  }}
+                                >
+                                  更多 ▾
+                                </button>
+                                {openDropdown === ddKey && (
+                                  <div className="ar-t1-dd-menu" role="menu">
+                                    <button
+                                      type="button"
+                                      className="ar-t1-dd-item danger"
+                                      onClick={() => handleDeleteShopRow(row, "remove_row")}
+                                    >
+                                      <strong>{row.availableMonths.length > 0 ? "删目标并移出视图" : "删除店铺条目"}</strong>
+                                      <small>
+                                        {row.availableMonths.length > 0
+                                          ? "底层财报只读受保护，可随时恢复显示"
+                                          : "无财报记录，删除后立即从列表移除"}
+                                      </small>
+                                    </button>
+                                  </div>
+                                )}
+                              </div>
+                            </div>
+                          </td>
+                        )}
+                      </tr>
+                    );
+                  };
+
+                  if (section.kind === "flat") {
+                    return section.rows.map((row) => renderShopRow(row, false));
+                  }
+
+                  const { g, filteredChildren, collapsed, groupSelected, groupTargetCount, visibleGroupTargetCount } = section;
                   return [
                     <tr key={`grp-${g.id}`} className="ar-t1-tree-group">
                       {canManageTargets && (
@@ -1919,236 +2660,7 @@ export default function FinanceAnnualProgressView({
                         </td>
                       )}
                     </tr>,
-                    ...(!collapsed
-                      ? filteredChildren.map((row) => {
-                          const coverageLabel = row.availableMonths.length ? `已计 ${row.availableMonths.length} 个月` : "暂无财报";
-                          const missingLabel =
-                            row.missingMonths.length > 0
-                              ? `缺 ${row.missingMonths.map((m) => Number(m.slice(5))).join("、")} 月`
-                              : "";
-                          const filterVal = [
-                            coverageLabel,
-                            missingLabel,
-                            row.missingGrossMarginMonths.length > 0 ? "大毛利率口径不全" : "",
-                          ]
-                            .filter(Boolean)
-                            .join(" · ");
-                          const rowProfitRateBps =
-                            row.netSalesCents !== null && row.netSalesCents > 0 && row.profitCents !== null
-                              ? Math.round((row.profitCents / row.netSalesCents) * 10_000)
-                              : null;
-                          const rowTargetProfitRateBps =
-                            (row.target?.salesTargetCents ?? 0) > 0
-                              ? Math.round(((row.target?.profitTargetCents ?? 0) / row.target!.salesTargetCents) * 10_000)
-                              : 0;
-                          const rowProfitRateGapBps =
-                            rowProfitRateBps !== null && rowTargetProfitRateBps > 0
-                              ? rowProfitRateBps - rowTargetProfitRateBps
-                              : null;
-                          const ddKey = `row_${row.key}`;
-
-                          return (
-                            <tr
-                              key={row.key}
-                              className={selectedSet.has(row.key) ? "ar-t1-tree-selected" : undefined}
-                            >
-                              {canManageTargets && (
-                                <td>
-                                  <input
-                                    type="checkbox"
-                                    checked={selectedSet.has(row.key)}
-                                    aria-label={`选择${row.shopName}`}
-                                    onChange={(event) => {
-                                      setSelectedKeys((prev) =>
-                                        event.target.checked
-                                          ? Array.from(new Set([...prev, row.key]))
-                                          : prev.filter((k) => k !== row.key),
-                                      );
-                                    }}
-                                  />
-                                </td>
-                              )}
-                              <td style={{ paddingLeft: 26 }}>
-                                <strong>{row.shopName}</strong>
-                                <small>{row.platform}</small>
-                              </td>
-                              {visibleColumnSet.has("manager") && (
-                                <td>
-                                  {row.manager ? (
-                                    <span className="ar-t1-mgr-chip">
-                                      <button
-                                        type="button"
-                                        className="ar-t1-mgr-link"
-                                        onClick={() => setManagersModalOpen(true)}
-                                        title="点击管理该负责人名下全部店铺"
-                                      >
-                                        {row.manager}
-                                      </button>
-                                      {canManageTargets && row.target && (
-                                        <button
-                                          type="button"
-                                          className="ar-t1-mgr-x"
-                                          disabled={busy}
-                                          title={`清除 ${row.shopName} 负责人`}
-                                          aria-label={`清除 ${row.shopName} 负责人`}
-                                          onClick={() => handleClearSingleManager(row)}
-                                        >
-                                          ✕
-                                        </button>
-                                      )}
-                                    </span>
-                                  ) : (
-                                    "—"
-                                  )}
-                                </td>
-                              )}
-                              {visibleColumnSet.has("salesProg") && (
-                                <td>
-                                  <AmountMetric
-                                    target={row.target?.salesTargetCents ?? 0}
-                                    actual={row.netSalesCents}
-                                    progress={row.salesProgress}
-                                    pace={timePace}
-                                  />
-                                </td>
-                              )}
-                              {visibleColumnSet.has("profitProg") && (
-                                <td>
-                                  <AmountMetric
-                                    target={row.target?.profitTargetCents ?? 0}
-                                    actual={row.profitCents}
-                                    progress={row.profitProgress}
-                                    pace={timePace}
-                                    tone="teal"
-                                  />
-                                </td>
-                              )}
-                              {visibleColumnSet.has("profitRate") && (
-                                <td>
-                                  <RateMetric
-                                    target={rowTargetProfitRateBps}
-                                    actual={rowProfitRateBps}
-                                    difference={rowProfitRateGapBps}
-                                    actualEmptyLabel={row.netSalesCents !== null && row.netSalesCents <= 0 ? "净销售非正" : "暂无财报"}
-                                  />
-                                </td>
-                              )}
-                              {visibleColumnSet.has("grossMargin") && (
-                                <td>
-                                  <RateMetric
-                                    target={row.target?.grossMarginBps ?? 0}
-                                    actual={row.grossMarginBps}
-                                    difference={row.grossMarginGapBps}
-                                  />
-                                </td>
-                              )}
-                              {visibleColumnSet.has("promoRate") && (
-                                <td>
-                                  <RateMetric
-                                    target={row.target?.promotionFeeRatioBps ?? 0}
-                                    actual={row.promotionFeeRatioBps}
-                                    difference={row.promotionFeeGapBps}
-                                    lowerIsBetter
-                                  />
-                                </td>
-                              )}
-                              {visibleColumnSet.has("coverage") && (
-                                <td data-column-filter-values={filterVal}>
-                                  <MonthCoverageDots
-                                    year={year}
-                                    availableMonths={row.availableMonths}
-                                    missingMonths={row.missingMonths}
-                                    yearEnded={isPastYear}
-                                  />
-                                  <small style={{ display: "block", marginTop: 3 }}>
-                                    {coverageLabel}
-                                    {missingLabel ? ` · ${missingLabel}` : ""}
-                                  </small>
-                                  {row.missingGrossMarginMonths.length > 0 && (
-                                    <small title={row.missingGrossMarginMonths.join("、")} style={{ display: "block" }}>
-                                      大毛利率口径不全
-                                    </small>
-                                  )}
-                                </td>
-                              )}
-                              {visibleColumnSet.has("smallMargin") && (
-                                <td className="ar-num">
-                                  {(row.target?.smallMarginBps ?? 0) > 0
-                                    ? `${(row.target!.smallMarginBps / 100).toFixed(2)}%`
-                                    : "—"}
-                                </td>
-                              )}
-                              {visibleColumnSet.has("inventoryCleanup") && (
-                                <td className="ar-num">
-                                  {(row.target?.inventoryCleanupTargetCents ?? 0) > 0
-                                    ? formatCurrencyFromCents(row.target!.inventoryCleanupTargetCents)
-                                    : "—"}
-                                </td>
-                              )}
-                              {visibleColumnSet.has("stagnantInventory") && (
-                                <td className="ar-num">
-                                  {(row.target?.stagnantInventoryTargetCents ?? 0) > 0
-                                    ? formatCurrencyFromCents(row.target!.stagnantInventoryTargetCents)
-                                    : "—"}
-                                </td>
-                              )}
-                              {canManageTargets && (
-                                <td>
-                                  <div className="finance-target-row-actions">
-                                    <button type="button" disabled={busy} onClick={() => onEdit(row)}>
-                                      {row.target ? "编辑" : "填写目标"}
-                                    </button>
-                                    {row.target && <button type="button" className="danger" disabled={busy} onClick={() => onDelete(row)}>删除</button>}
-                                    <div className="ar-t1-dd">
-                                      <button
-                                        type="button"
-                                        disabled={busy}
-                                        aria-haspopup="menu"
-                                        aria-expanded={openDropdown === ddKey}
-                                        onClick={(event) => {
-                                          event.stopPropagation();
-                                          setOpenDropdown((cur) => (cur === ddKey ? null : ddKey));
-                                        }}
-                                      >
-                                        更多 ▾
-                                      </button>
-                                      {openDropdown === ddKey && (
-                                        <div className="ar-t1-dd-menu" role="menu">
-                                          {row.target && row.manager && (
-                                            <button
-                                              type="button"
-                                              className="ar-t1-dd-item"
-                                              onClick={() => {
-                                                setOpenDropdown(null);
-                                                handleClearSingleManager(row);
-                                              }}
-                                            >
-                                              <strong>清除负责人「{row.manager}」</strong>
-                                              <small>仅清空负责人字段，目标保留</small>
-                                            </button>
-                                          )}
-                                          <button
-                                            type="button"
-                                            className="ar-t1-dd-item danger"
-                                            onClick={() => handleDeleteShopRow(row, "remove_row")}
-                                          >
-                                            <strong>{row.availableMonths.length > 0 ? "删目标并移出视图" : "删除店铺条目"}</strong>
-                                            <small>
-                                              {row.availableMonths.length > 0
-                                                ? "底层财报只读受保护，可随时恢复显示"
-                                                : "无财报记录，删除后立即从列表移除"}
-                                            </small>
-                                          </button>
-                                        </div>
-                                      )}
-                                    </div>
-                                  </div>
-                                </td>
-                              )}
-                            </tr>
-                          );
-                        })
-                      : []),
+                    ...(!collapsed ? filteredChildren.map((row) => renderShopRow(row, true)) : []),
                   ];
                 })}
 
@@ -2183,27 +2695,113 @@ export default function FinanceAnnualProgressView({
         </>
       )}
 
-      {/* 弹窗 1：栏位与分组管理 */}
+      {/* 弹窗 1：年度报表内容选择与平台分组 */}
       <Dialog
         open={manageModalOpen}
         onClose={() => setManageModalOpen(false)}
         dialogId="finance-targets-cols-groups-dialog"
-        ariaLabel="管理展示栏位与平台分组"
+        ariaLabel="年度报表内容选择与平台分组"
         className="ar-dialog-card"
       >
-        <div className="panel" style={{ width: "min(680px, 92vw)", maxHeight: "84vh", overflowY: "auto" }}>
+        <div className="panel" style={{ width: "min(720px, 92vw)", maxHeight: "86vh", overflowY: "auto" }}>
           <div className="finance-panel-heading">
             <div>
-              <span className="eyebrow">COLUMNS &amp; GROUPS</span>
-              <h2>栏位显隐与平台分组管理</h2>
-              <p>可增删表格显示的考核栏位（含系统原生扩展目标列），也可自定义平台展示分组。</p>
+              <span className="eyebrow">ANNUAL REPORT CONTENT SELECTOR</span>
+              <h2>年度报表内容选择与分组管理</h2>
+              <p>可自由勾选 {year} 年度报表展示板块、指标栏位与自定义分组，并按当前所选内容直接导出 Excel 报表。</p>
             </div>
-            <button type="button" className="row-action" onClick={() => setManageModalOpen(false)}>
-              关闭
-            </button>
+            <div style={{ display: "flex", gap: 8 }}>
+              <button
+                type="button"
+                className="secondary-button"
+                disabled={!canExportReport}
+                onClick={handleExportSelectedAnnualReport}
+              >
+                {isPartialPage ? "导出本页报表 (.xlsx)" : "导出所选报表 (.xlsx)"}
+              </button>
+              <button type="button" className="row-action" onClick={() => setManageModalOpen(false)}>
+                关闭
+              </button>
+            </div>
           </div>
 
-          <h3 style={{ fontSize: 13.5, margin: "8px 0" }}>一、展示栏位（勾选即增删显示）</h3>
+          <h3 style={{ fontSize: 13.5, margin: "8px 0" }}>一、快速报表方案（一键切换）</h3>
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))", gap: 8, marginBottom: 14 }}>
+            {REPORT_PRESETS.map((preset) => (
+              <button
+                key={preset.id}
+                type="button"
+                className="ar-t1-mix-card"
+                style={{ flexDirection: "column", alignItems: "flex-start", gap: 3, padding: "8px 10px" }}
+                onClick={() => {
+                  setReportSections(preset.sections);
+                  setVisibleColumns(preset.columns);
+                }}
+              >
+                <strong style={{ fontSize: 12.5 }}>{preset.label}</strong>
+                <small className="ar-muted" style={{ fontSize: 11 }}>{preset.desc}</small>
+              </button>
+            ))}
+          </div>
+
+          <h3 style={{ fontSize: 13.5, margin: "10px 0 8px" }}>二、报表展示板块与层级</h3>
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginBottom: 14 }}>
+            {(
+              [
+                { key: "kpiCards", label: "五维考核计分板" },
+                { key: "platformMix", label: "平台组盘子分布" },
+                { key: "projectRow", label: "志高项目组目标汇总行" },
+                { key: "groupSubtotals", label: "平台组树状小计行" },
+              ] as const
+            ).map((sec) => {
+              const checked = reportSections[sec.key];
+              return (
+                <label
+                  key={sec.key}
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 6,
+                    padding: "5px 10px",
+                    borderRadius: 8,
+                    border: "1px solid var(--color-border-strong)",
+                    background: checked ? "var(--color-brand-soft)" : "var(--color-bg-surface)",
+                    fontSize: 12.5,
+                    cursor: "pointer",
+                  }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={checked}
+                    onChange={(event) =>
+                      setReportSections((prev) => ({ ...prev, [sec.key]: event.target.checked }))
+                    }
+                  />
+                  <span>{sec.label}</span>
+                </label>
+              );
+            })}
+          </div>
+
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", margin: "10px 0 8px" }}>
+            <h3 style={{ fontSize: 13.5, margin: 0 }}>三、报表指标栏位（勾选即增删显示与导出）</h3>
+            <div style={{ display: "flex", gap: 6 }}>
+              <button
+                type="button"
+                className="row-action"
+                onClick={() => setVisibleColumns(ALL_COLUMN_DEFS.map((c) => c.key))}
+              >
+                全选
+              </button>
+              <button
+                type="button"
+                className="row-action"
+                onClick={() => setVisibleColumns(DEFAULT_VISIBLE_COLUMNS)}
+              >
+                仅核心 7 列
+              </button>
+            </div>
+          </div>
           <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginBottom: 14 }}>
             {ALL_COLUMN_DEFS.map((col) => {
               const checked = visibleColumnSet.has(col.key);
@@ -2240,7 +2838,7 @@ export default function FinanceAnnualProgressView({
             })}
           </div>
 
-          <h3 style={{ fontSize: 13.5, margin: "10px 0 8px" }}>二、自定义展示分组（新增 / 删除）</h3>
+          <h3 style={{ fontSize: 13.5, margin: "10px 0 8px" }}>四、自定义展示分组（新增 / 删除）</h3>
           {customGroups.length > 0 && (
             <div style={{ display: "grid", gap: 6, marginBottom: 10 }}>
               {customGroups.map((cg) => (
@@ -2323,12 +2921,13 @@ export default function FinanceAnnualProgressView({
                 type="button"
                 className="row-action"
                 onClick={() => {
+                  setReportSections(DEFAULT_REPORT_SECTIONS);
                   setVisibleColumns(DEFAULT_VISIBLE_COLUMNS);
                   setCustomGroups([]);
                   setGroupFilter("all");
                 }}
               >
-                恢复默认栏位与分组
+                恢复默认报表内容与分组
               </button>
               <button
                 type="button"
@@ -2360,6 +2959,7 @@ export default function FinanceAnnualProgressView({
           setManagersModalOpen(false);
           setHandoverDraft(null);
           setClearManagerDraft(null);
+          setManagersModalError("");
         }}
         dialogId="finance-targets-managers-dialog"
         ariaLabel="负责人批量管理"
@@ -2380,6 +2980,7 @@ export default function FinanceAnnualProgressView({
                 setManagersModalOpen(false);
                 setHandoverDraft(null);
                 setClearManagerDraft(null);
+                setManagersModalError("");
               }}
             >
               关闭

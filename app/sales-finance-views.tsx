@@ -1179,6 +1179,29 @@ export function FinanceTargetSettingsView({ canManageTargets }: { canManageTarge
           setEditorOpen(true);
         }
       }}
+      onEditCompanyTarget={(companyTarget, defaults) => {
+        if (anyBusy) return;
+        setMessage(null);
+        if (companyTarget) {
+          editTarget(companyTarget);
+          return;
+        }
+        setStickyExtendedFields({ smallMargin: false, inventoryCleanup: false, stagnantInventory: false });
+        setForm({
+          ...emptyFinanceTargetForm(),
+          periodType: "year",
+          periodKey: targetYear,
+          shopKey: COMPANY_SCOPE,
+          platform: "",
+          shopName: "",
+          salesTarget: defaults.salesTargetCents > 0 ? String(defaults.salesTargetCents / 100) : "",
+          profitTarget: defaults.profitTargetCents > 0 ? String(defaults.profitTargetCents / 100) : "",
+          grossMargin: defaults.grossMarginBps > 0 ? String(defaults.grossMarginBps / 100) : "",
+          promotionFeeRatio: defaults.promotionFeeRatioBps > 0 ? String(defaults.promotionFeeRatioBps / 100) : "",
+        });
+        setEditorOpen(true);
+      }}
+      onDeleteCompanyTarget={(companyTarget) => { void removeTarget(companyTarget); }}
       onCreateForPlatform={(platform) => {
         if (anyBusy) return;
         setMessage(null);

@@ -20,7 +20,7 @@ from .consumers import execute_consumer_query, parse_consumer_body
 from .errors import FinanceApiError
 from .import_service import import_finance_payload, list_import_batches
 from .models import FinanceDataRevision, FinanceWriteRequestReceipt
-from .annual_progress import annual_progress, validate_year
+from .annual_progress import annual_progress, company_annual_target, validate_year
 from . import business_evidence_page as evidence_page
 from . import drive_ingest
 from . import raw_workbook_attestation_v2 as workbook_attestation
@@ -336,7 +336,7 @@ def targets(request: HttpRequest) -> JsonResponse:
 
             def load() -> dict[str, object]:
                 if view == "annual":
-                    return annual_progress(year, page, page_size)
+                    return {**annual_progress(year, page, page_size), "companyTarget": company_annual_target(year)}
                 target_filters = {
                     "period_type": period_type,
                     "period_key": period_key,

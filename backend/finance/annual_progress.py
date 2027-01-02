@@ -17,6 +17,14 @@ def validate_year(year: str) -> str:
     return year
 
 
+def company_annual_target(year: str) -> dict[str, object] | None:
+    validate_year(year)
+    company_goal = FinanceTarget.objects.filter(
+        period_type="year", period_key=year, platform="", shop_name="", category=""
+    ).first()
+    return target_payload(company_goal) if company_goal else None
+
+
 def annual_progress(year: str, page: int, page_size: int, *, shop_pairs: list[tuple[str, str]] | None = None) -> dict[str, object]:
     validate_year(year)
     months = list(FinanceMonth.objects.filter(status="completed", month__startswith=f"{year}-").order_by("month").values_list("month", flat=True))
