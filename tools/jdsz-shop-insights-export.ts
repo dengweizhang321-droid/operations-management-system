@@ -358,14 +358,175 @@ async function fetchTrafficSourceRows(
   return rows;
 }
 
+export function jdszInsightCapturePattern(kind: JdszShopInsightKind): string {
+  if (kind === "trade_overview") return "tradeSummary/summary/getSummary.ajax";
+  if (kind === "traffic_source") return "flowSource/sourceTable/table.ajax";
+  if (kind === "rank_locate") return "rankLocation/offlineKeywordRank/table.ajax";
+  return "searchKeywordAnalysis/offlineKeywordRank/table.ajax";
+}
+
+export function tryCaptureJdszPostRequest(
+  capturePattern: string,
+  req: { url(): string; method(): string; headers(): Record<string, string>; postData(): string | null },
+  captured: { headers: Record<string, string> | null; body: Record<string, unknown> | null },
+): boolean {
+  if (captured.headers && captured.body) return false;
+  if (req.method().toUpperCase() !== "POST") return false;
+  if (!req.url().includes(capturePattern)) return false;
+  const rawPost = req.postData();
+  if (!rawPost) return false;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawPost);
+  } catch {
+    return false;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
+  captured.headers = req.headers();
+  captured.body = parsed as Record<string, unknown>;
+  return true;
+}
+
+export function buildSearchWordsReplayHeaders(captured: Record<string, string> | null | undefined): Record<string, string> {
+  return {
+    model: "offlineKeywordRank",
+    menucode: "searchKeywordAnalysis",
+    resappkey: "sr-squid",
+    ...jdszReplayHeaders(captured),
+  };
+}
+
+export function jdszSearchWordsHeaderErrorCode(payload: unknown): string | null {
+  if (!payload || typeof payload !== "object") return null;
+  const header = (payload as { header?: unknown }).header;
+  if (!header || typeof header !== "object") return null;
+  const rawCode = (header as { code?: unknown }).code;
+  if (rawCode === undefined || rawCode === null) return null;
+  if (typeof rawCode === "number") {
+    if (!Number.isFinite(rawCode)) return "JDSZ_SEARCH_WORDS_API_ERROR";
+    if (rawCode === 0) return null;
+    const intCode = Math.trunc(rawCode);
+    if (intCode === 0 || !Number.isSafeInteger(intCode)) return "JDSZ_SEARCH_WORDS_API_ERROR";
+    return intCode < 0
+      ? `JDSZ_SEARCH_WORDS_API_CODE_NEG_${Math.abs(intCode)}`
+      : `JDSZ_SEARCH_WORDS_API_CODE_${intCode}`;
+  }
+  if (typeof rawCode === "string") {
+    const trimmed = rawCode.trim();
+    if (!trimmed) return null;
+    if (/^-?\d+$/.test(trimmed)) {
+      const intCode = Number(trimmed);
+      if (intCode === 0) return null;
+      if (!Number.isSafeInteger(intCode)) return "JDSZ_SEARCH_WORDS_API_ERROR";
+      return intCode < 0
+        ? `JDSZ_SEARCH_WORDS_API_CODE_NEG_${Math.abs(intCode)}`
+        : `JDSZ_SEARCH_WORDS_API_CODE_${intCode}`;
+    }
+    return "JDSZ_SEARCH_WORDS_API_ERROR";
+  }
+  return "JDSZ_SEARCH_WORDS_API_ERROR";
+}
+
+export function parseSearchWordsSceneResponse(
+  raw: { status: number; data: unknown },
+  targetDate: string,
+  sceneName: string,
+): { rows: string[][]; listLength: number; headerCode: string | number | null } {
+  if (raw.status !== 200 || !raw.data || typeof raw.data !== "object") {
+    throw new Error(`JDSZ_SEARCH_WORDS_HTTP_${raw.status}`);
+  }
+  const headerError = jdszSearchWordsHeaderErrorCode(raw.data);
+  if (headerError) throw new Error(headerError);
+  const payload = raw.data as {
+    header?: { code?: unknown };
+    body?: unknown[];
+    content?: { data?: unknown[]; list?: unknown[] };
+    data?: { list?: unknown[] } | unknown[];
+  };
+  const list = Array.isArray(payload.body)
+    ? payload.body
+    : Array.isArray(payload.content?.data)
+      ? payload.content!.data!
+      : Array.isArray(payload.content?.list)
+        ? payload.content!.list!
+        : Array.isArray(payload.data)
+          ? payload.data!
+          : Array.isArray((payload.data as { list?: unknown[] } | undefined)?.list)
+            ? (payload.data as { list: unknown[] }).list
+            : [];
+  const rows: string[][] = [];
+  for (const item of list) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    const keyword = unwrapMetricValue(rec.keyword ?? rec.searchWord ?? rec.word ?? rec["搜索词"]);
+    if (!keyword) continue;
+    rows.push([
+      targetDate,
+      sceneName,
+      keyword,
+      unwrapMetricValue(rec.uv ?? rec.searchUsers ?? rec.searchUv ?? rec["搜索人数"]),
+      unwrapMetricValue(rec.skuExpoNum ?? rec.impressions ?? rec.expoPv ?? rec["曝光次数"]),
+      unwrapMetricValue(rec.expoUv ?? rec["曝光人数"]),
+      unwrapMetricValue(rec.clickPv ?? rec.clicks ?? rec["点击次数"]),
+      unwrapMetricValue(rec.clickUv ?? rec["点击人数"]),
+      unwrapMetricValue(rec.dealOrdAmt ?? rec.ordAmt ?? rec.transactionAmount ?? rec["成交金额"]),
+      unwrapMetricValue(rec.subOrderNumCj ?? rec.ordNum ?? rec.transactionOrders ?? rec["成交单量"]),
+      unwrapMetricValue(rec.dealOrdSkuNum ?? rec.ordProNum ?? rec.transactionQuantity ?? rec["成交件数"]),
+      unwrapMetricValue(rec.dealOrdUv ?? rec.ordCustNum ?? rec.transactionCustomers ?? rec["成交人数"]),
+      unwrapMetricValue(rec.ctr ?? rec.searchCtr ?? rec["搜索点击率"]),
+      unwrapMetricValue(rec.cvrCj ?? rec.cvr ?? rec.searchCvr ?? rec["搜索转化率"]),
+      unwrapMetricValue(rec.pctCj ?? rec.avgPrice ?? rec.orderAvgPrice ?? rec["成交客单价"]),
+    ]);
+  }
+  const rawHeaderCode = payload.header?.code;
+  const headerCode = typeof rawHeaderCode === "number" && Number.isFinite(rawHeaderCode)
+    ? rawHeaderCode
+    : typeof rawHeaderCode === "string" && /^-?0+$/.test(rawHeaderCode.trim())
+      ? "0"
+      : null;
+  return { rows, listLength: list.length, headerCode };
+}
+
+export async function waitForSearchWordsReadyDates(options: {
+  sortedDates: readonly string[];
+  hasCapturedHeaders: () => boolean;
+  getCapturedBody: () => Record<string, unknown> | null;
+  getPageUrl: () => string;
+  wait: (ms: number) => Promise<unknown>;
+  maxWaitMs?: number;
+  pollIntervalMs?: number;
+}): Promise<string[]> {
+  const maxWaitMs = options.maxWaitMs ?? 12_000;
+  const pollIntervalMs = options.pollIntervalMs && options.pollIntervalMs > 0 ? options.pollIntervalMs : 500;
+  const isCaptured = () => options.hasCapturedHeaders() && options.getCapturedBody() !== null;
+  for (let waited = 0; waited < maxWaitMs && !isCaptured(); waited += pollIntervalMs) {
+    if (/passport\.jd\.com|login/i.test(options.getPageUrl())) {
+      throw new Error("JD_SHOP_INSIGHTS_LOGIN_REQUIRED: 商智页面跳转到登录页，需要人工完成登录验证");
+    }
+    await options.wait(pollIntervalMs);
+  }
+  if (/passport\.jd\.com|login/i.test(options.getPageUrl())) {
+    throw new Error("JD_SHOP_INSIGHTS_LOGIN_REQUIRED: 商智页面跳转到登录页，需要人工完成登录验证");
+  }
+  if (!isCaptured()) {
+    throw new Error("JDSZ_SEARCH_WORDS_CAPTURE_MISSING");
+  }
+  const readyDates = jdszReadyDates(options.sortedDates, options.getCapturedBody());
+  if (readyDates.length === 0) {
+    throw new Error(`JDSZ_SEARCH_WORDS${JDSZ_NOT_READY_MARKER}`);
+  }
+  return readyDates;
+}
+
 async function fetchSearchWordsRows(
   page: import("playwright-core").Page,
   targetDate: string,
   captured?: { headers: Record<string, string> | null; body: Record<string, unknown> | null },
 ) {
-  const hdrs = captured?.headers ?? {};
+  const hdrs = buildSearchWordsReplayHeaders(captured?.headers);
   const prevDate = previousIsoDate(targetDate);
   const rows: string[][] = [];
+  const sceneDiagnostics: Array<{ sceneCode: number; status: number; headerCode: string | number | null; listLength: number; parsedRows: number }> = [];
   for (const [sceneCode, sceneName] of [[1, "店外搜索"], [2, "店内搜索"]] as const) {
     const raw = await withJdPageRequestTimeout("JDSZ_SEARCH_WORDS", page.evaluate(
       async ([day, prev, sc, h, baseBody]) => {
@@ -378,17 +539,7 @@ async function fetchSearchWordsRows(
         const res = await fetch("https://szgateway.jd.com/api/squidajax/paasf/v1/searchKeywordAnalysis/offlineKeywordRank/table.ajax", {
           method: "POST",
           credentials: "include",
-          headers: {
-            "content-type": "application/json",
-            accept: "application/json, text/plain, */*",
-            "x-requested-with": "XMLHttpRequest",
-            "user-mnp": h["user-mnp"] ?? "",
-            "user-mup": h["user-mup"] ?? "",
-            uuid: h["uuid"] ?? "",
-            model: h["model"] ?? "offlineKeywordRank",
-            menucode: h["menucode"] ?? "searchKeywordAnalysis",
-            resappkey: h["resappkey"] ?? "sr-squid",
-          },
+          headers: h,
           body: JSON.stringify({
             ...(baseBody ?? {}),
             filters: {
@@ -411,50 +562,27 @@ async function fetchSearchWordsRows(
       },
       [targetDate, prevDate, sceneCode, hdrs, captured?.body ?? null] as const,
     ));
-    if (raw.status !== 200 || !raw.data) {
-      throw new Error(`JDSZ_SEARCH_WORDS_HTTP_${raw.status}`);
-    }
-    const payload = raw.data as {
-      body?: unknown[];
-      content?: { data?: unknown[]; list?: unknown[] };
-      data?: { list?: unknown[] } | unknown[];
-    };
-    const list = Array.isArray(payload.body)
-      ? payload.body
-      : Array.isArray(payload.content?.data)
-        ? payload.content!.data!
-        : Array.isArray(payload.content?.list)
-          ? payload.content!.list!
-          : Array.isArray(payload.data)
-            ? payload.data!
-            : Array.isArray((payload.data as { list?: unknown[] } | undefined)?.list)
-              ? (payload.data as { list: unknown[] }).list
-              : [];
-    for (const item of list) {
-      if (!item || typeof item !== "object") continue;
-      const rec = item as Record<string, unknown>;
-      const keyword = unwrapMetricValue(rec.keyword ?? rec.searchWord ?? rec.word ?? rec["搜索词"]);
-      if (!keyword) continue;
-      rows.push([
-        targetDate,
-        sceneName,
-        keyword,
-        unwrapMetricValue(rec.uv ?? rec.searchUsers ?? rec.searchUv ?? rec["搜索人数"]),
-        unwrapMetricValue(rec.skuExpoNum ?? rec.impressions ?? rec.expoPv ?? rec["曝光次数"]),
-        unwrapMetricValue(rec.expoUv ?? rec["曝光人数"]),
-        unwrapMetricValue(rec.clickPv ?? rec.clicks ?? rec["点击次数"]),
-        unwrapMetricValue(rec.clickUv ?? rec["点击人数"]),
-        unwrapMetricValue(rec.dealOrdAmt ?? rec.ordAmt ?? rec.transactionAmount ?? rec["成交金额"]),
-        unwrapMetricValue(rec.subOrderNumCj ?? rec.ordNum ?? rec.transactionOrders ?? rec["成交单量"]),
-        unwrapMetricValue(rec.dealOrdSkuNum ?? rec.ordProNum ?? rec.transactionQuantity ?? rec["成交件数"]),
-        unwrapMetricValue(rec.dealOrdUv ?? rec.ordCustNum ?? rec.transactionCustomers ?? rec["成交人数"]),
-        unwrapMetricValue(rec.ctr ?? rec.searchCtr ?? rec["搜索点击率"]),
-        unwrapMetricValue(rec.cvrCj ?? rec.cvr ?? rec.searchCvr ?? rec["搜索转化率"]),
-        unwrapMetricValue(rec.pctCj ?? rec.avgPrice ?? rec.orderAvgPrice ?? rec["成交客单价"]),
-      ]);
-    }
+    const parsed = parseSearchWordsSceneResponse(raw, targetDate, sceneName);
+    sceneDiagnostics.push({
+      sceneCode,
+      status: raw.status,
+      headerCode: parsed.headerCode,
+      listLength: parsed.listLength,
+      parsedRows: parsed.rows.length,
+    });
+    rows.push(...parsed.rows);
   }
-  if (rows.length === 0) throw new Error("JDSZ_SEARCH_WORDS_EMPTY");
+  if (rows.length === 0) {
+    const validEndDay = extractValidEndDay(captured?.body);
+    console.warn(`[jdsz-search-words] empty ${JSON.stringify({
+      date: targetDate,
+      capturedHeaders: captured?.headers !== null && captured?.headers !== undefined,
+      capturedBody: captured?.body !== null && captured?.body !== undefined,
+      validEndDay,
+      scenes: sceneDiagnostics,
+    })}`);
+    throw new Error("JDSZ_SEARCH_WORDS_EMPTY");
+  }
   return rows;
 }
 
@@ -505,14 +633,18 @@ export function jdszReplayHeaders(captured: Record<string, string> | null | unde
  * The runner treats it as "not out yet", not as a failure: the day is picked up by a later backfill. */
 export const JDSZ_NOT_READY_MARKER = "_NOT_READY";
 
-/** Dates the 商智 page says are queryable: those on or before its own request's `filters.validEndDay`.
- * When the captured request has no usable `validEndDay`, every date is kept (behaviour unchanged). */
-export function jdszReadyDates(dates: readonly string[], capturedBody: Record<string, unknown> | null | undefined): string[] {
+function extractValidEndDay(capturedBody: Record<string, unknown> | null | undefined): string | null {
   const filters = capturedBody && typeof capturedBody.filters === "object" && capturedBody.filters !== null
     ? capturedBody.filters as Record<string, unknown>
     : null;
   const cell = filters?.validEndDay as Record<string, unknown> | undefined;
-  const validEnd = typeof cell?.value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(cell.value) ? cell.value : null;
+  return typeof cell?.value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(cell.value) ? cell.value : null;
+}
+
+/** Dates the 商智 page says are queryable: those on or before its own request's `filters.validEndDay`.
+ * When the captured request has no usable `validEndDay`, every date is kept (behaviour unchanged). */
+export function jdszReadyDates(dates: readonly string[], capturedBody: Record<string, unknown> | null | undefined): string[] {
+  const validEnd = extractValidEndDay(capturedBody);
   return validEnd ? dates.filter((day) => day <= validEnd) : [...dates];
 }
 
@@ -667,23 +799,10 @@ export async function runJdszShopInsightExportAndImport(options: {
             headers: null as Record<string, string> | null,
             body: null as Record<string, unknown> | null,
           };
-          const capturePattern = options.kind === "trade_overview"
-            ? "tradeSummary/summary/getSummary.ajax"
-            : options.kind === "traffic_source"
-              ? "flowSource/sourceTable/table.ajax"
-              : options.kind === "rank_locate"
-                ? "rankLocation/offlineKeywordRank/table.ajax"
-                : "offlineKeywordRank/table.ajax";
+          const capturePattern = jdszInsightCapturePattern(options.kind);
           if (capturePattern) {
             page.on("request", (req) => {
-              if (req.url().includes(capturePattern) && !captured.headers) {
-                captured.headers = req.headers();
-                try {
-                  captured.body = JSON.parse(req.postData() ?? "{}");
-                } catch {
-                  captured.body = null;
-                }
-              }
+              tryCaptureJdszPostRequest(capturePattern, req, captured);
             });
           }
           await page.goto(PAGE_URL_BY_KIND[options.kind], { waitUntil: "domcontentloaded", timeout: 45_000 });
@@ -695,6 +814,14 @@ export async function runJdszShopInsightExportAndImport(options: {
             // The rank page itself defaults to the day before yesterday: yesterday may not be out at 10:00.
             fetchDates = jdszReadyDates(sortedDates, captured.body);
             if (fetchDates.length === 0) throw new Error(`JDSZ_RANK_LOCATE${JDSZ_NOT_READY_MARKER}`);
+          } else if (options.kind === "search_words") {
+            fetchDates = await waitForSearchWordsReadyDates({
+              sortedDates,
+              hasCapturedHeaders: () => captured.headers !== null,
+              getCapturedBody: () => captured.body,
+              getPageUrl: () => page.url(),
+              wait: (ms) => page.waitForTimeout(ms),
+            });
           }
           if (options.kind === "rank_locate") {
             const collected = await collectRankLocateDays({
