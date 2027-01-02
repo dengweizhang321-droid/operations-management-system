@@ -79,12 +79,14 @@ async function getDjangoTargets(
   principal: Awaited<ReturnType<typeof requireAppPrincipal>>,
   params: URLSearchParams,
   signal: AbortSignal,
+  onRevision?: (revision: string | null) => void,
 ) {
   const view = readFinanceTargetView(params.getAll("view"));
   if (view === "annual") {
     const result = await createDjangoFinanceService().request<Record<string, unknown>>(
       principal, { method: "GET", path: FINANCE_TARGETS_PATH, query: params, service: "reader" }, { signal },
     );
+    onRevision?.(result.revision);
     return requireDjangoRecord(result.data);
   }
   if (view === "items") {
@@ -93,6 +95,7 @@ async function getDjangoTargets(
       { method: "GET", path: FINANCE_TARGETS_PATH, query: params, service: "reader" },
       { signal },
     );
+    onRevision?.(result.revision);
     return requireDjangoRecord(result.data);
   }
   const [financeResult, salesCategories] = await Promise.all([
@@ -140,7 +143,11 @@ export async function GET(request: Request) {
     readFinanceTargetView(params.getAll("view"));
     parsePositiveIntegerQuery(params.get("page"), 1, "page", 10_000);
     parsePositiveIntegerQuery(params.get("pageSize"), 50, "pageSize", 100);
-    return Response.json(await getDjangoTargets(principal, params, request.signal), { headers: { "cache-control": "no-store" } });
+    let revision: string | null = null;
+    const payload = await getDjangoTargets(principal, params, request.signal, (value) => { revision = value; });
+    const headers = new Headers({ "cache-control": "no-store" });
+    if (revision) headers.set("x-finance-data-revision", revision);
+    return Response.json(payload, { headers });
   } catch (error) {
     const authResponse = authorizationErrorResponse(error);
     if (authResponse) return authResponse;

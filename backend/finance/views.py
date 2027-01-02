@@ -24,7 +24,7 @@ from .annual_progress import annual_progress, validate_year
 from . import business_evidence_page as evidence_page
 from . import drive_ingest
 from . import raw_workbook_attestation_v2 as workbook_attestation
-from .target_service import delete_target, import_annual_targets, list_targets, target_options, upsert_target
+from .target_service import batch_mutate_targets, delete_target, import_annual_targets, list_targets, target_options, upsert_target
 from business_analysis.contracts import canonical
 
 
@@ -396,6 +396,20 @@ def target_import(request: HttpRequest) -> JsonResponse:
         return _replay_fenced_write(request, principal, execute)
     except Exception as error:
         return _error(error, "店铺年度目标导入失败。")
+
+
+@require_POST
+def target_batch(request: HttpRequest) -> JsonResponse:
+    try:
+        principal = _principal(request, {"admin"})
+        payload = _body(request)
+
+        def execute() -> tuple[dict[str, object], int]:
+            return batch_mutate_targets(payload, principal.email), 200
+
+        return _replay_fenced_write(request, principal, execute)
+    except Exception as error:
+        return _error(error, "批量操作经营目标失败。")
 
 
 @require_POST

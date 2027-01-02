@@ -86,3 +86,19 @@ test("annual target workbook accepts the new 销售目标 header exported by the
     promotionFeeRatioBps: 500,
   });
 });
+
+test("annual target workbook skips department and group subtotal rows (including summed group rates)", () => {
+  const parsed = parseAnnualTargetWorkbook(workbookBytes([
+    ["店铺", "负责人", "销售目标", "利润目标", "2027利润率", "大毛利率目标", "推广费目标"],
+    ["志高事业部", "邓伟章", 13500, 910, 0.0674, 0.46, 0.055],
+    ["志高事业部-志高天猫组", null, 6700, 490, 0.0731, null, 0.32],
+    ["志高事业部-分销组", null, null, null, null, null, null],
+    ["天猫-志高亿用专卖店", "刘志坚", 1800, 135, 0.075, 0.46, 0.0525],
+  ]));
+  assert.equal(parsed.sourceRowCount, 4);
+  assert.equal(parsed.skippedRowCount, 3);
+  assert.equal(parsed.rows.length, 1);
+  assert.equal(parsed.rows[0].storeLabel, "天猫-志高亿用专卖店");
+  assert.equal(parsed.rows[0].salesTargetCents, 1_800_000_000);
+  assert.equal(parsed.rows[0].profitTargetCents, 135_000_000);
+});

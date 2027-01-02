@@ -399,7 +399,7 @@ def import_annual_targets(payload: object) -> dict[str, object]:
             (item.platform, item.shop_name): item
             for item in FinanceTarget.objects.select_for_update().filter(
                 period_type="year", period_key=year, category=""
-            )
+            ).order_by("id")
         }
         for row in resolved:
             pair = (str(row["platform"]), str(row["shopName"]))
@@ -505,3 +505,291 @@ def delete_target(
         target.delete()
         _bump_revision(f"target:delete:{identifier}:{expected_version}")
     return {"deleted": True, "auditId": str(audit.audit_id)}
+
+
+MAX_BATCH_TARGET_MUTATIONS = 500
+
+
+def _validate_period(period_type: str, period_key: str) -> tuple[str, str]:
+    if period_type not in {"month", "year"}:
+        raise FinanceApiError("批量操作的目标周期类型必须为 month 或 year")
+    if period_type == "year" and not re.fullmatch(r"(?:19|20|21)\d{2}", period_key):
+        raise FinanceApiError("年度目标周期应为 YYYY")
+    if period_type == "month" and not re.fullmatch(r"(?:19|20|21)\d{2}-(?:0[1-9]|1[0-2])", period_key):
+        raise FinanceApiError("月度目标周期应为真实的 YYYY-MM")
+    return period_type, period_key
+
+
+def _parse_versioned_target_refs(raw_refs: object) -> list[tuple[str, int]]:
+    if not isinstance(raw_refs, list) or not raw_refs or len(raw_refs) > MAX_BATCH_TARGET_MUTATIONS:
+        raise FinanceApiError(f"目标列表必须包含 1 到 {MAX_BATCH_TARGET_MUTATIONS} 项")
+    refs: list[tuple[str, int]] = []
+    seen: set[str] = set()
+    for entry in raw_refs:
+        if not isinstance(entry, dict) or set(entry) != {"id", "expectedVersion"}:
+            raise FinanceApiError("目标引用必须仅包含 id 与 expectedVersion")
+        identifier = _text(entry.get("id"), "目标 ID", 128, required=True)
+        expected_version = entry.get("expectedVersion")
+        if (
+            isinstance(expected_version, bool)
+            or not isinstance(expected_version, int)
+            or expected_version < 1
+            or expected_version > JS_SAFE_INTEGER
+        ):
+            raise FinanceApiError("目标引用必须提供有效的 expectedVersion")
+        if identifier in seen:
+            raise FinanceApiError(f"目标 ID 重复：{identifier}")
+        seen.add(identifier)
+        refs.append((identifier, expected_version))
+    return refs
+
+
+def _verify_expected_revision(raw_revision: object) -> str:
+    expected = _text(raw_revision, "数据版本", 64, required=True)
+    if not re.fullmatch(r"\d+:[a-f0-9]{12}", expected):
+        raise FinanceApiError("数据版本格式无效，请刷新页面后重试")
+    row = FinanceDataRevision.objects.select_for_update().filter(domain="finance").first()
+    if row is None or row.revision < 0 or len(row.source_digest) != 64:
+        raise FinanceApiError("财务数据版本不可用", code="service_unavailable", status=503)
+    current = f"{row.revision}:{row.source_digest[:12]}"
+    if current != expected:
+        raise FinanceApiError(
+            "经营目标数据已被其他人更新，请刷新后重试",
+            status=409,
+            code="version_conflict",
+        )
+    return current
+
+
+def batch_mutate_targets(payload: object, actor: str) -> dict[str, object]:
+    normalized_actor = actor.strip().lower()
+    if not normalized_actor or len(normalized_actor) > 320:
+        raise FinanceApiError("批量操作缺少有效执行人")
+    if not isinstance(payload, dict):
+        raise FinanceApiError("请求内容不是有效 JSON")
+    action = _text(payload.get("action"), "批量动作", 32, required=True)
+    scope = _text(payload.get("scope"), "操作范围", 32, required=True)
+    now_text = timezone.now().isoformat()
+
+    if action == "delete_targets":
+        reason = _text(payload.get("reason"), "删除原因", 200, required=True)
+        if scope == "ids":
+            if set(payload) != {"action", "scope", "reason", "targets"}:
+                raise FinanceApiError("按 ID 批量删除包含未知或缺失字段")
+            refs = _parse_versioned_target_refs(payload.get("targets"))
+            with transaction.atomic():
+                assert_active_authority()
+                locked = {
+                    item.id: item
+                    for item in FinanceTarget.objects.select_for_update().filter(
+                        id__in=[identifier for identifier, _ in refs]
+                    ).order_by("id")
+                }
+                audits = []
+                for identifier, expected_version in refs:
+                    target = locked.get(identifier)
+                    if target is None:
+                        raise FinanceApiError("部分经营目标不存在或已被删除，请刷新后重试", status=404, code="not_found")
+                    if target.version != expected_version:
+                        raise FinanceApiError("部分经营目标已被其他人更新，请刷新后重试", status=409, code="version_conflict")
+                for identifier, expected_version in refs:
+                    target = locked[identifier]
+                    audit = FinanceTargetDeletionAudit.objects.create(
+                        target_id=target.id,
+                        period_type=target.period_type,
+                        period_key=target.period_key,
+                        platform=target.platform,
+                        shop_name=target.shop_name,
+                        category=target.category,
+                        actor=normalized_actor,
+                        old_version=target.version,
+                        expected_version=expected_version,
+                        reason=reason,
+                    )
+                    audits.append({
+                        "auditId": str(audit.audit_id),
+                        "targetId": target.id,
+                        "periodType": target.period_type,
+                        "periodKey": target.period_key,
+                        "platform": target.platform,
+                        "shopName": target.shop_name,
+                        "reason": reason,
+                    })
+                    target.delete()
+                _bump_revision(f"target:batch-delete:ids:{len(audits)}")
+            return {"ok": True, "action": action, "scope": scope, "deletedCount": len(audits), "audits": audits}
+
+        if scope == "platform":
+            if set(payload) != {"action", "scope", "reason", "periodType", "periodKey", "platform", "expectedRevision"}:
+                raise FinanceApiError("按平台批量删除包含未知或缺失字段")
+            period_type, period_key = _validate_period(
+                _text(payload.get("periodType"), "目标周期类型", 16, required=True),
+                _text(payload.get("periodKey"), "目标周期", 100, required=True),
+            )
+            platform = _text(payload.get("platform"), "平台", 100, required=True)
+            with transaction.atomic():
+                assert_active_authority()
+                # Lock FinanceTarget rows in deterministic id order before checking FinanceDataRevision to avoid lock inversion.
+                targets = list(
+                    FinanceTarget.objects.select_for_update()
+                    .filter(period_type=period_type, period_key=period_key, platform=platform, category="")
+                    .exclude(platform="")
+                    .order_by("id")[: MAX_BATCH_TARGET_MUTATIONS + 1]
+                )
+                _verify_expected_revision(payload.get("expectedRevision"))
+                if len(targets) > MAX_BATCH_TARGET_MUTATIONS:
+                    raise FinanceApiError(f"单次批量删除超过 {MAX_BATCH_TARGET_MUTATIONS} 条上限", status=400)
+                if not targets:
+                    return {"ok": True, "action": action, "scope": scope, "deletedCount": 0, "audits": []}
+                audits = []
+                for target in targets:
+                    audit = FinanceTargetDeletionAudit.objects.create(
+                        target_id=target.id,
+                        period_type=target.period_type,
+                        period_key=target.period_key,
+                        platform=target.platform,
+                        shop_name=target.shop_name,
+                        category=target.category,
+                        actor=normalized_actor,
+                        old_version=target.version,
+                        expected_version=target.version,
+                        reason=reason,
+                    )
+                    audits.append({
+                        "auditId": str(audit.audit_id),
+                        "targetId": target.id,
+                        "periodType": target.period_type,
+                        "periodKey": target.period_key,
+                        "platform": target.platform,
+                        "shopName": target.shop_name,
+                        "reason": reason,
+                    })
+                    target.delete()
+                _bump_revision(f"target:batch-delete:platform:{period_key}:{platform}:{len(audits)}")
+            return {"ok": True, "action": action, "scope": scope, "deletedCount": len(audits), "audits": audits}
+
+        if scope == "all_period":
+            if set(payload) != {"action", "scope", "reason", "periodType", "periodKey", "confirmPhrase", "expectedRevision"}:
+                raise FinanceApiError("清空全周期目标包含未知或缺失字段")
+            period_type, period_key = _validate_period(
+                _text(payload.get("periodType"), "目标周期类型", 16, required=True),
+                _text(payload.get("periodKey"), "目标周期", 100, required=True),
+            )
+            confirm_phrase = _text(payload.get("confirmPhrase"), "确认词", 100, required=True)
+            expected_phrase = f"清空{period_key}全部目标"
+            if confirm_phrase != expected_phrase:
+                raise FinanceApiError(f"高危确认词不匹配，请输入「{expected_phrase}」")
+            with transaction.atomic():
+                assert_active_authority()
+                # Match the annual shop matrix strictly: whole-shop targets only (exclude company-wide platform="" and category goals).
+                targets = list(
+                    FinanceTarget.objects.select_for_update()
+                    .filter(period_type=period_type, period_key=period_key, category="")
+                    .exclude(platform="")
+                    .order_by("id")[: MAX_BATCH_TARGET_MUTATIONS + 1]
+                )
+                _verify_expected_revision(payload.get("expectedRevision"))
+                if len(targets) > MAX_BATCH_TARGET_MUTATIONS:
+                    raise FinanceApiError(f"单次全量清空超过 {MAX_BATCH_TARGET_MUTATIONS} 条上限", status=400)
+                if not targets:
+                    return {"ok": True, "action": action, "scope": scope, "deletedCount": 0, "audits": []}
+                audits = []
+                for target in targets:
+                    audit = FinanceTargetDeletionAudit.objects.create(
+                        target_id=target.id,
+                        period_type=target.period_type,
+                        period_key=target.period_key,
+                        platform=target.platform,
+                        shop_name=target.shop_name,
+                        category=target.category,
+                        actor=normalized_actor,
+                        old_version=target.version,
+                        expected_version=target.version,
+                        reason=reason,
+                    )
+                    audits.append({
+                        "auditId": str(audit.audit_id),
+                        "targetId": target.id,
+                        "periodType": target.period_type,
+                        "periodKey": target.period_key,
+                        "platform": target.platform,
+                        "shopName": target.shop_name,
+                        "reason": reason,
+                    })
+                    target.delete()
+                _bump_revision(f"target:batch-delete:all:{period_type}:{period_key}:{len(audits)}")
+            return {"ok": True, "action": action, "scope": scope, "deletedCount": len(audits), "audits": audits}
+
+        raise FinanceApiError("不支持的批量删除范围")
+
+    if action == "update_manager":
+        if scope == "ids":
+            if set(payload) != {"action", "scope", "targets", "manager"}:
+                raise FinanceApiError("按 ID 批量更新负责人包含未知或缺失字段")
+            refs = _parse_versioned_target_refs(payload.get("targets"))
+            manager = _text(payload.get("manager"), "负责人", 120)
+            with transaction.atomic():
+                assert_active_authority()
+                locked = {
+                    item.id: item
+                    for item in FinanceTarget.objects.select_for_update().filter(
+                        id__in=[identifier for identifier, _ in refs]
+                    ).order_by("id")
+                }
+                for identifier, expected_version in refs:
+                    target = locked.get(identifier)
+                    if target is None:
+                        raise FinanceApiError("部分经营目标不存在或已被删除，请刷新后重试", status=404, code="not_found")
+                    if target.version != expected_version:
+                        raise FinanceApiError("部分经营目标已被其他人更新，请刷新后重试", status=409, code="version_conflict")
+                updated_items = []
+                for identifier, _ in refs:
+                    target = locked[identifier]
+                    if target.manager == manager:
+                        continue
+                    target.manager = manager
+                    target.version += 1
+                    target.updated_at = now_text
+                    target.save(update_fields=["manager", "version", "updated_at"])
+                    updated_items.append(target_payload(target))
+                if updated_items:
+                    _bump_revision(f"target:batch-manager:ids:{len(updated_items)}")
+            return {"ok": True, "action": action, "scope": scope, "updatedCount": len(updated_items), "items": updated_items}
+
+        if scope == "by_manager":
+            if set(payload) != {"action", "scope", "periodType", "periodKey", "fromManager", "toManager", "expectedRevision"}:
+                raise FinanceApiError("按负责人批量变更包含未知或缺失字段")
+            period_type, period_key = _validate_period(
+                _text(payload.get("periodType"), "目标周期类型", 16, required=True),
+                _text(payload.get("periodKey"), "目标周期", 100, required=True),
+            )
+            from_manager = _text(payload.get("fromManager"), "原负责人", 120, required=True)
+            to_manager = _text(payload.get("toManager"), "新负责人", 120)
+            with transaction.atomic():
+                assert_active_authority()
+                # Whole-shop targets only (exclude category and company-wide goals) to match annual shop progress table.
+                targets = list(
+                    FinanceTarget.objects.select_for_update()
+                    .filter(period_type=period_type, period_key=period_key, category="", manager=from_manager)
+                    .exclude(platform="")
+                    .order_by("id")[: MAX_BATCH_TARGET_MUTATIONS + 1]
+                )
+                _verify_expected_revision(payload.get("expectedRevision"))
+                if len(targets) > MAX_BATCH_TARGET_MUTATIONS:
+                    raise FinanceApiError(f"单次批量变更负责人超过 {MAX_BATCH_TARGET_MUTATIONS} 条上限", status=400)
+                if from_manager == to_manager:
+                    return {"ok": True, "action": action, "scope": scope, "updatedCount": 0, "items": []}
+                updated_items = []
+                for target in targets:
+                    target.manager = to_manager
+                    target.version += 1
+                    target.updated_at = now_text
+                    target.save(update_fields=["manager", "version", "updated_at"])
+                    updated_items.append(target_payload(target))
+                if updated_items:
+                    _bump_revision(f"target:batch-manager:by-manager:{period_key}:{len(updated_items)}")
+            return {"ok": True, "action": action, "scope": scope, "updatedCount": len(updated_items), "items": updated_items}
+
+        raise FinanceApiError("不支持的负责人批量更新范围")
+
+    raise FinanceApiError("不支持的批量目标动作")

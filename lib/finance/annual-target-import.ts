@@ -66,6 +66,11 @@ function rateToBps(value: XlsxCellValue | undefined, rowNumber: number, label: s
   return { present: parsed.present, value: bps };
 }
 
+function isDepartmentSummaryLabel(label: string): boolean {
+  if (/(?:店|自营|商城|超市|卖场)$/.test(label)) return false;
+  return /^(?:[^-\s]+事业部(?:-[^-\s]+组)?|(?:全司|部门|平台|组|分组)?(?:总计|合计|小计|汇总))$/.test(label);
+}
+
 export function parseAnnualTargetWorkbook(input: ArrayBuffer | Uint8Array): ParsedAnnualTargetWorkbook {
   const [sheet] = parseXlsxFirstSheets(input, 1, {
     maxCompressedBytes: MAX_ANNUAL_TARGET_FILE_BYTES,
@@ -88,12 +93,23 @@ export function parseAnnualTargetWorkbook(input: ArrayBuffer | Uint8Array): Pars
   const seenLabels = new Map<string, number>();
   let skippedRowCount = 0;
   let sourceRowCount = 0;
+  // Older files may carry an unrelated 平台 column; identity applies only when both columns exist.
+  const hasIdentityColumns = header.indices.has("平台") && header.indices.has("店铺名称");
   for (const row of sheet.rows) {
     if (row.rowNumber <= header.row.rowNumber) continue;
     const storeLabel = normalizedText(row.cells[header.indices.get("店铺")!]);
     if (!storeLabel) continue;
     sourceRowCount += 1;
     if (storeLabel.length > 200) throw new Error(`第 ${row.rowNumber} 行店铺名称超过 200 字`);
+    // Identity must stay byte-for-byte as exported, so no whitespace collapsing here.
+    const identityText = (label: string) => hasIdentityColumns ? String(row.cells[header.indices.get(label)!] ?? "").trim() : "";
+    const platform = identityText("平台");
+    const shopName = identityText("店铺名称");
+    // Skip department/group subtotal rows (e.g. "志高事业部", "志高事业部-志高天猫组") so SUM-based group rates never fail import.
+    if (!platform && !shopName && isDepartmentSummaryLabel(storeLabel)) {
+      skippedRowCount += 1;
+      continue;
+    }
     const manager = normalizedText(row.cells[header.indices.get("负责人")!]);
     if (manager.length > 120) throw new Error(`第 ${row.rowNumber} 行负责人超过 120 字`);
     const profit = moneyWanToCents(row.cells[header.indices.get("利润目标")!], row.rowNumber, "利润目标");
@@ -105,12 +121,6 @@ export function parseAnnualTargetWorkbook(input: ArrayBuffer | Uint8Array): Pars
       skippedRowCount += 1;
       continue;
     }
-    // Older files may carry an unrelated 平台 column; identity applies only when both columns exist.
-    const hasIdentityColumns = header.indices.has("平台") && header.indices.has("店铺名称");
-    // Identity must stay byte-for-byte as exported, so no whitespace collapsing here.
-    const identityText = (label: string) => hasIdentityColumns ? String(row.cells[header.indices.get(label)!] ?? "").trim() : "";
-    const platform = identityText("平台");
-    const shopName = identityText("店铺名称");
     if (Boolean(platform) !== Boolean(shopName)) throw new Error(`第 ${row.rowNumber} 行“平台”和“店铺名称”须同时填写或同时留空`);
     if (platform && (platform.length > 100 || shopName.length > 100)) throw new Error(`第 ${row.rowNumber} 行平台或店铺名称超过 100 字`);
     if (platform && normalizedText(annualTargetShopLabel(platform, shopName)) !== storeLabel) {

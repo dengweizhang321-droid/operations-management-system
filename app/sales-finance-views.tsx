@@ -1,7 +1,12 @@
 "use client";
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { useAiPageDetails } from "./ai-page-context-provider";
-import FinanceAnnualProgressView from "./finance-annual-progress-view";
+import FinanceAnnualProgressView, {
+  type BatchDeleteTargetsRequest,
+  type BatchMutationResult,
+  type BatchUpdateManagerRequest,
+  type TargetColumnKey,
+} from "./finance-annual-progress-view";
 import { StableReadContent } from "./ui/stable-read-content";
 import { SearchableSelect } from "./ui/searchable-select";
 import { buildSmoothAreaPath, buildSmoothPath } from "./ui/charts/chart-utils";
@@ -727,9 +732,14 @@ export function FinanceTargetSettingsView({ canManageTargets }: { canManageTarge
   const [saving, setSaving] = useState(false);
   const [importing, setImporting] = useState(false);
   const [exporting, setExporting] = useState(false);
+  const [batchBusy, setBatchBusy] = useState(false);
   const [deletingTargetId, setDeletingTargetId] = useState<string | null>(null);
   const [editorOpen, setEditorOpen] = useState(false);
+  const [visibleTargetColumns, setVisibleTargetColumns] = useState<TargetColumnKey[]>([]);
+  const [stickyExtendedFields, setStickyExtendedFields] = useState<{ smallMargin: boolean; inventoryCleanup: boolean; stagnantInventory: boolean }>({ smallMargin: false, inventoryCleanup: false, stagnantInventory: false });
+  const [sessionAudits, setSessionAudits] = useState<Array<{ id: string; time: string; action: string; tone: "danger" | "brand"; scope: string; reason: string }>>([]);
   const [message, setMessage] = useState<{ tone: "success" | "error"; text: string } | null>(null);
+  const auditSeqRef = useRef(0);
   const targetRequestGenerationRef = useRef(0);
   const targetRequestControllerRef = useRef<AbortController | null>(null);
   const optionsRequestGenerationRef = useRef(0);
@@ -824,6 +834,7 @@ export function FinanceTargetSettingsView({ canManageTargets }: { canManageTarge
   const toBps = (value: string) => Number.isFinite(Number(value)) ? Math.max(0, Math.round(Number(value) * 100)) : 0;
   const saveTarget = async () => {
     if (!canManageTargets || saving || importing || deletingTargetId !== null) return;
+    if (batchBusy) return;
     setSaving(true);
     setMessage(null);
     try {
@@ -850,8 +861,10 @@ export function FinanceTargetSettingsView({ canManageTargets }: { canManageTarge
       });
       const payload = await response.json().catch(() => null) as { item?: FinanceTarget; error?: string } | null;
       if (!response.ok || !payload?.item) {
-        if (response.status === 409) {
+        if (response.status === 409 || response.status === 404) {
           await loadTargets();
+          setAnnualRefresh((value) => value + 1);
+          if (response.status === 404) throw new Error(payload?.error || "经营目标不存在或已被删除，列表已刷新。");
           if (!form.id) throw new Error(payload?.error || "同周期、同范围的目标已存在，请在台账中编辑。");
           throw new Error("目标已被其他人更新，列表已刷新；请重新进入编辑后再保存。");
         }
@@ -872,6 +885,12 @@ export function FinanceTargetSettingsView({ canManageTargets }: { canManageTarge
   };
   const editTarget = (item: FinanceTarget) => {
     if (!canManageTargets || saving || importing || deletingTargetId !== null) return;
+    if (batchBusy) return;
+    setStickyExtendedFields({
+      smallMargin: item.smallMarginBps > 0,
+      inventoryCleanup: item.inventoryCleanupTargetCents > 0,
+      stagnantInventory: item.stagnantInventoryTargetCents > 0,
+    });
     setForm({
       id: item.id,
       expectedVersion: item.version,
@@ -894,6 +913,7 @@ export function FinanceTargetSettingsView({ canManageTargets }: { canManageTarge
   };
   const removeTarget = async (item: FinanceTarget) => {
     if (!canManageTargets || saving || importing || deletingTargetId !== null) return;
+    if (batchBusy) return;
     const confirmed = window.confirm(`确认删除“${item.periodKey}”经营目标？此操作不可撤销。`);
     if (!confirmed) return;
     const providedReason = window.prompt("请输入删除原因（1—200 个字符）：", "");
@@ -915,9 +935,10 @@ export function FinanceTargetSettingsView({ canManageTargets }: { canManageTarge
       const response = await fetch(`/api/finance/targets?${query.toString()}`, { method: "DELETE" });
       const payload = await response.json().catch(() => null) as { error?: string } | null;
       if (!response.ok) {
-        if (response.status === 409) {
+        if (response.status === 409 || response.status === 404) {
           await loadTargets();
-          setMessage({ tone: "error", text: "目标已被其他人更新，列表已刷新；请核对最新内容后重试。" });
+          setAnnualRefresh((value) => value + 1);
+          setMessage({ tone: "error", text: response.status === 404 ? "目标不存在或已被删除，列表已刷新。" : "目标已被其他人更新，列表已刷新；请核对最新内容后重试。" });
           return;
         }
         setMessage({ tone: "error", text: payload?.error || "目标删除失败" });
@@ -940,6 +961,7 @@ export function FinanceTargetSettingsView({ canManageTargets }: { canManageTarge
 
   const importAnnualTargets = async (file: File) => {
     if (!canManageTargets || importing || saving || deletingTargetId !== null) return;
+    if (batchBusy) return;
     if (!/\.xlsx$/i.test(file.name)) {
       setMessage({ tone: "error", text: "年度目标仅支持 .xlsx 文件。" });
       return;
@@ -963,7 +985,7 @@ export function FinanceTargetSettingsView({ canManageTargets }: { canManageTarge
       }
       setMessage({
         tone: "success",
-        text: `${targetYear} 年目标已导入 ${payload?.importedCount ?? 0} 家店铺（新增 ${payload?.createdCount ?? 0}、更新 ${payload?.updatedCount ?? 0}、空白目标跳过 ${payload?.skippedCount ?? 0}）。未出现在文件中的原目标保持不变。`,
+        text: `${targetYear} 年目标已导入 ${payload?.importedCount ?? 0} 家店铺（新增 ${payload?.createdCount ?? 0}、更新 ${payload?.updatedCount ?? 0}、空白或汇总行跳过 ${payload?.skippedCount ?? 0}）。未出现在文件中的原目标保持不变。`,
       });
       setAnnualRefresh((value) => value + 1);
       if (targetPage !== 1) setTargetPage(1);
@@ -976,7 +998,7 @@ export function FinanceTargetSettingsView({ canManageTargets }: { canManageTarge
   };
 
   const exportAnnualTargets = async () => {
-    if (exporting || saving || importing || deletingTargetId !== null) return;
+    if (exporting || saving || importing || batchBusy || deletingTargetId !== null) return;
     setExporting(true);
     setMessage(null);
     try {
@@ -1008,6 +1030,101 @@ export function FinanceTargetSettingsView({ canManageTargets }: { canManageTarge
     }
   };
 
+  const appendSessionAudit = (action: string, tone: "danger" | "brand", scope: string, reason: string) => {
+    const time = new Date().toLocaleTimeString("zh-CN", { hour12: false });
+    const seq = ++auditSeqRef.current;
+    setSessionAudits((prev) => [{ id: `AUD-${seq}`, time, action, tone, scope, reason }, ...prev].slice(0, 50));
+  };
+
+  const batchDeleteTargets = async (request: BatchDeleteTargetsRequest): Promise<BatchMutationResult> => {
+    if (!canManageTargets || saving || importing || batchBusy || deletingTargetId !== null) {
+      return { ok: false, error: "当前存在其他进行中的操作，请稍后再试。" };
+    }
+    setBatchBusy(true);
+    setMessage(null);
+    try {
+      const payload = request.scope === "ids"
+        ? { action: "delete_targets", scope: "ids", targets: request.targets, reason: request.reason }
+        : request.scope === "platform"
+          ? { action: "delete_targets", scope: "platform", periodType: request.periodType, periodKey: request.periodKey, platform: request.platform, expectedRevision: request.expectedRevision, reason: request.reason }
+          : { action: "delete_targets", scope: "all_period", periodType: request.periodType, periodKey: request.periodKey, confirmPhrase: request.confirmPhrase, expectedRevision: request.expectedRevision, reason: request.reason };
+      const response = await fetch("/api/finance/targets/batch", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const result = await response.json().catch(() => null) as { deletedCount?: number; error?: string } | null;
+      if (!response.ok || !Number.isSafeInteger(result?.deletedCount)) {
+        if (response.status === 409 || response.status === 404) {
+          await loadTargets();
+          setAnnualRefresh((value) => value + 1);
+          const conflictMsg = result?.error || "部分目标已被其他人修改或删除，列表已刷新；请重试。";
+          setMessage({ tone: "error", text: conflictMsg });
+          return { ok: false, error: conflictMsg };
+        }
+        throw new Error(result?.error || "批量删除目标失败");
+      }
+      const deletedCount = result?.deletedCount ?? 0;
+      appendSessionAudit("批量删除目标", "danger", `${request.label}（${deletedCount} 条）`, request.reason);
+      setMessage({ tone: "success", text: deletedCount > 0 ? `已删除 ${deletedCount} 条经营目标并写入删除审计。` : "所选范围内当前没有已设目标。" });
+      setAnnualRefresh((value) => value + 1);
+      await loadTargets();
+      return { ok: true };
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : "批量删除目标失败";
+      setMessage({ tone: "error", text: msg });
+      return { ok: false, error: msg };
+    } finally {
+      setBatchBusy(false);
+    }
+  };
+
+  const batchUpdateManager = async (request: BatchUpdateManagerRequest): Promise<BatchMutationResult> => {
+    if (!canManageTargets || saving || importing || batchBusy || deletingTargetId !== null) {
+      return { ok: false, error: "当前存在其他进行中的操作，请稍后再试。" };
+    }
+    setBatchBusy(true);
+    setMessage(null);
+    try {
+      const payload = request.scope === "ids"
+        ? { action: "update_manager", scope: "ids", targets: request.targets, manager: request.manager }
+        : { action: "update_manager", scope: "by_manager", periodType: request.periodType, periodKey: request.periodKey, fromManager: request.fromManager, toManager: request.toManager, expectedRevision: request.expectedRevision };
+      const response = await fetch("/api/finance/targets/batch", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const result = await response.json().catch(() => null) as { updatedCount?: number; error?: string } | null;
+      if (!response.ok || !Number.isSafeInteger(result?.updatedCount)) {
+        if (response.status === 409 || response.status === 404) {
+          await loadTargets();
+          setAnnualRefresh((value) => value + 1);
+          const conflictMsg = result?.error || "部分目标已被其他人修改或删除，列表已刷新；请重试。";
+          setMessage({ tone: "error", text: conflictMsg });
+          return { ok: false, error: conflictMsg };
+        }
+        throw new Error(result?.error || "批量更新负责人失败");
+      }
+      const updatedCount = result?.updatedCount ?? 0;
+      appendSessionAudit("负责人变更", "brand", `${request.label}（${updatedCount} 条）`, "目标进度情况页批量更新负责人");
+      setMessage({ tone: "success", text: `已更新 ${updatedCount} 条目标的负责人信息。` });
+      setAnnualRefresh((value) => value + 1);
+      await loadTargets();
+      return { ok: true };
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : "批量更新负责人失败";
+      setMessage({ tone: "error", text: msg });
+      return { ok: false, error: msg };
+    } finally {
+      setBatchBusy(false);
+    }
+  };
+
+  const anyBusy = saving || importing || batchBusy || deletingTargetId !== null;
+  const showSmallMarginField = visibleTargetColumns.includes("smallMargin") || stickyExtendedFields.smallMargin || Boolean(form.smallMargin);
+  const showCleanupField = visibleTargetColumns.includes("inventoryCleanup") || stickyExtendedFields.inventoryCleanup || Boolean(form.inventoryCleanupTarget);
+  const showStagnantField = visibleTargetColumns.includes("stagnantInventory") || stickyExtendedFields.stagnantInventory || Boolean(form.stagnantInventoryTarget);
+
   const formatYuanToWanHint = (value: string) => {
     const num = Number(value);
     if (!value.trim() || !Number.isFinite(num) || num <= 0) return "";
@@ -1029,7 +1146,7 @@ export function FinanceTargetSettingsView({ canManageTargets }: { canManageTarge
         <h2 className="ar-ctx-title">目标进度情况</h2>
         <label className="ar-ctx-meta" style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
           目标年份
-          <select aria-label="目标年份" value={targetYear} disabled={saving || importing || deletingTargetId !== null} onChange={(event) => { setLedgerMonth(""); setItems([]); setTargetsLoaded(false); setTargetPagination({ page: 1, pageSize: 100, total: 0, returned: 0, truncated: false }); setTargetYear(event.target.value); setTargetPage(1); setForm({ ...emptyFinanceTargetForm(), periodKey: event.target.value }); setEditorOpen(false); }}>
+          <select aria-label="目标年份" value={targetYear} disabled={anyBusy} onChange={(event) => { setLedgerMonth(""); setItems([]); setTargetsLoaded(false); setTargetPagination({ page: 1, pageSize: 100, total: 0, returned: 0, truncated: false }); setTargetYear(event.target.value); setTargetPage(1); setStickyExtendedFields({ smallMargin: false, inventoryCleanup: false, stagnantInventory: false }); setForm({ ...emptyFinanceTargetForm(), periodKey: event.target.value }); setEditorOpen(false); }}>
             {Array.from({ length: 201 }, (_, index) => String(1900 + index)).map((year) => <option key={year} value={year}>{year} 年</option>)}
           </select>
         </label>
@@ -1037,8 +1154,8 @@ export function FinanceTargetSettingsView({ canManageTargets }: { canManageTarge
       </div>
       <div className="ar-ctx-right">
         <a className="secondary-button" href="/api/finance/targets/import" download>下载导入模板</a>
-        <button type="button" className="secondary-button" disabled={saving || importing || deletingTargetId !== null} onClick={() => void exportAnnualTargets()}>{exporting ? "导出中…" : "导出年度目标"}</button>
-        {canManageTargets && <><input ref={annualTargetFileRef} className="file-input-hidden" type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" onChange={(event) => { const file = event.currentTarget.files?.[0]; event.currentTarget.value = ""; if (file) void importAnnualTargets(file); }} /><button type="button" className="secondary-button" disabled={importing || saving || deletingTargetId !== null} onClick={() => annualTargetFileRef.current?.click()}>{importing ? "导入中…" : "导入年度目标"}</button><button type="button" className="primary-button" disabled={saving || importing || deletingTargetId !== null} onClick={() => { setMessage(null); setForm({ ...emptyFinanceTargetForm(), periodKey: targetYear }); setEditorOpen(true); }}>+ 新增目标</button></>}
+        <button type="button" className="secondary-button" disabled={anyBusy || exporting} onClick={() => void exportAnnualTargets()}>{exporting ? "导出中…" : "导出年度目标"}</button>
+        {canManageTargets && <><input ref={annualTargetFileRef} className="file-input-hidden" type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" onChange={(event) => { const file = event.currentTarget.files?.[0]; event.currentTarget.value = ""; if (file) void importAnnualTargets(file); }} /><button type="button" className="secondary-button" disabled={anyBusy} onClick={() => annualTargetFileRef.current?.click()}>{importing ? "导入中…" : "导入年度目标"}</button><button type="button" className="primary-button" disabled={anyBusy} onClick={() => { setMessage(null); setStickyExtendedFields({ smallMargin: false, inventoryCleanup: false, stagnantInventory: false }); setForm({ ...emptyFinanceTargetForm(), periodKey: targetYear }); setEditorOpen(true); }}>+ 新增目标</button></>}
       </div>
     </section>
     {message && !editorOpen && <div className={`inline-feedback ${message.tone}`}><strong>{message.tone === "success" ? "操作成功" : "操作失败"}</strong><span>{message.text}</span></div>}
@@ -1046,31 +1163,61 @@ export function FinanceTargetSettingsView({ canManageTargets }: { canManageTarge
     {canManageTargets && optionsLoading && <div className="inline-feedback" role="status"><strong>管理选项加载中</strong><span>目标列表已独立读取；正在后台加载店铺和品类选项…</span></div>}
     {canManageTargets && optionsError && <div className="inline-feedback error" role="alert"><strong>管理选项加载失败</strong><span>{optionsError}</span><button type="button" className="row-action" onClick={() => void loadOptions()}>重试加载</button></div>}
     {options.pagination?.shops.truncated && <div className="inline-feedback warning" role="status"><strong>店铺选项已设上限</strong><span>当前展示 {options.pagination.shops.returned} / {options.pagination.shops.total} 个平台店铺，请先在财报数据中核对目标店铺或缩小历史数据范围。</span></div>}
-    <FinanceAnnualProgressView key={targetYear} year={targetYear} refreshKey={annualRefresh} canManageTargets={canManageTargets} busy={saving || importing || deletingTargetId !== null} onEdit={(row) => { if (saving || importing || deletingTargetId !== null) return; setMessage(null); if (row.target) editTarget(row.target); else { setForm({ ...emptyFinanceTargetForm(), periodKey: targetYear, shopKey: row.key, platform: row.platform, shopName: row.shopName }); setEditorOpen(true); } }} onDelete={(row) => { if (!row.target) return; void removeTarget(row.target); }} />
+    <FinanceAnnualProgressView
+      key={targetYear}
+      year={targetYear}
+      refreshKey={annualRefresh}
+      canManageTargets={canManageTargets}
+      busy={anyBusy}
+      onEdit={(row) => {
+        if (anyBusy) return;
+        setMessage(null);
+        if (row.target) editTarget(row.target);
+        else {
+          setStickyExtendedFields({ smallMargin: false, inventoryCleanup: false, stagnantInventory: false });
+          setForm({ ...emptyFinanceTargetForm(), periodKey: targetYear, shopKey: row.key, platform: row.platform, shopName: row.shopName });
+          setEditorOpen(true);
+        }
+      }}
+      onCreateForPlatform={(platform) => {
+        if (anyBusy) return;
+        setMessage(null);
+        setStickyExtendedFields({ smallMargin: false, inventoryCleanup: false, stagnantInventory: false });
+        setForm({ ...emptyFinanceTargetForm(), periodKey: targetYear, platform });
+        setEditorOpen(true);
+      }}
+      onDelete={(row) => { if (!row.target) return; void removeTarget(row.target); }}
+      onBatchDeleteTargets={batchDeleteTargets}
+      onBatchUpdateManager={batchUpdateManager}
+      onVisibleColumnsChange={setVisibleTargetColumns}
+    />
     <AnalyticsSlideDrawer
       open={editorOpen}
       narrow
       title={form.id ? "编辑目标" : "新增目标"}
-      subtitle="金额输入单位为「元」，右侧自动换算为万元以防填错量级；支持年度、月度与公司整体目标。"
-      onClose={() => { if (!saving) setEditorOpen(false); }}
+      subtitle="金额输入单位为「元」，右侧自动换算为万元；每项均可点击「清空」单字段清零。"
+      onClose={() => { if (!anyBusy) setEditorOpen(false); }}
     >
       {message && <div className={`inline-feedback ${message.tone}`} role={message.tone === "error" ? "alert" : "status"} style={{ marginBottom: 12 }}><strong>{message.tone === "success" ? "操作成功" : "保存失败"}</strong><span>{message.text}</span></div>}
       {canManageTargets ? <section className="panel finance-target-form-panel">
-        <div id="annual-target-editor" className="finance-panel-heading"><div><span className="eyebrow">{form.id ? "EDIT TARGET" : "NEW TARGET"}</span><h2>{form.id ? "编辑目标" : "新增目标"}</h2><p>金额单位为元；同周期、同平台、同店铺只设置一组目标。{TARGET_BASIS_NOTE}</p></div>{form.id && <button type="button" className="secondary-button" onClick={() => { setMessage(null); setForm({ ...emptyFinanceTargetForm(), periodKey: targetYear }); }}>重置为新增</button>}</div>
+        <div id="annual-target-editor" className="finance-panel-heading"><div><span className="eyebrow">{form.id ? "EDIT TARGET" : "NEW TARGET"}</span><h2>{form.id ? "编辑目标" : "新增目标"}</h2><p>金额单位为元；同周期、同平台、同店铺只设置一组目标。{TARGET_BASIS_NOTE}</p></div>{form.id && <button type="button" className="secondary-button" disabled={anyBusy} onClick={() => { setMessage(null); setStickyExtendedFields({ smallMargin: false, inventoryCleanup: false, stagnantInventory: false }); setForm({ ...emptyFinanceTargetForm(), periodKey: targetYear }); }}>重置为新增</button>}</div>
         <div className="finance-target-form-grid" style={{ gridTemplateColumns: "1fr" }}>
           <label><span>目标周期</span><select aria-label="目标周期类型" value={form.periodType} disabled={saving || Boolean(form.id)} onChange={(event) => patchForm(event.target.value === "month" ? { periodType: "month", periodKey: defaultMonthKey() } : { periodType: "year", periodKey: targetYear })}><option value="year">年度目标</option><option value="month">月度目标（销售日报使用）</option></select></label>
           {form.periodType === "month"
             ? <label><span>目标月份</span><select aria-label="目标月份" value={form.periodKey} disabled={saving || Boolean(form.id)} onChange={(event) => patchForm({ periodKey: event.target.value })}>{Array.from({ length: 12 }, (_, index) => `${targetYear}-${String(index + 1).padStart(2, "0")}`).map((month) => <option key={month} value={month}>{month}</option>)}</select></label>
             : <label><span>目标年份</span><input type="text" value={form.periodKey} readOnly /></label>}
           <label><span>平台 · 店铺</span><SearchableSelect value={form.shopKey} onChange={(value) => { if (value === COMPANY_SCOPE) { patchForm({ shopKey: value, platform: "", shopName: "", category: "" }); return; } const selected = options.shops.find((item) => item.key === value); patchForm({ shopKey: value, platform: selected?.platform ?? form.platform, shopName: selected?.name ?? form.shopName }); }} ariaLabel="经营目标平台与店铺" searchPlaceholder="搜索平台或店铺" options={[{ value: COMPANY_SCOPE, label: "公司整体 · 全项目整盘目标" }, ...shopSelectOptions]} /></label>
-          <label><span>店长 / 负责人</span><input value={form.manager} onChange={(event) => patchForm({ manager: event.target.value })} placeholder="输入姓名" /></label>
-          <label><span>{form.periodType === "month" ? "月度" : "全年"}销售目标（元） {formatYuanToWanHint(form.salesTarget) && <b className="ar-wan-hint">{formatYuanToWanHint(form.salesTarget)}</b>}</span><input type="number" min="0" step="0.01" value={form.salesTarget} onChange={(event) => patchForm({ salesTarget: event.target.value })} /></label>
-          <label><span>{form.periodType === "month" ? "月度" : "全年"}利润目标（元） {formatYuanToWanHint(form.profitTarget) && <b className="ar-wan-hint">{formatYuanToWanHint(form.profitTarget)}</b>}</span><input type="number" min="0" step="0.01" value={form.profitTarget} onChange={(event) => patchForm({ profitTarget: event.target.value })} /></label>
-          <label><span>大毛利率目标（%）</span><input type="number" min="0" max="100" step="0.01" value={form.grossMargin} onChange={(event) => patchForm({ grossMargin: event.target.value })} /></label>
-          <label><span>推广费目标（%）</span><input type="number" min="0" max="100" step="0.01" value={form.promotionFeeRatio} onChange={(event) => patchForm({ promotionFeeRatio: event.target.value })} /></label>
+          <label><span style={{ display: "flex", alignItems: "center", gap: 6 }}>店长 / 负责人{form.manager && <button type="button" className="ar-field-clear" onClick={() => patchForm({ manager: "" })}>清空</button>}</span><input value={form.manager} onChange={(event) => patchForm({ manager: event.target.value })} placeholder="输入姓名" /></label>
+          <label><span style={{ display: "flex", alignItems: "center", gap: 6 }}>{form.periodType === "month" ? "月度" : "全年"}销售目标（元） {formatYuanToWanHint(form.salesTarget) && <b className="ar-wan-hint">{formatYuanToWanHint(form.salesTarget)}</b>}{form.salesTarget && <button type="button" className="ar-field-clear" onClick={() => patchForm({ salesTarget: "" })}>清空</button>}</span><input type="number" min="0" step="0.01" value={form.salesTarget} onChange={(event) => patchForm({ salesTarget: event.target.value })} /></label>
+          <label><span style={{ display: "flex", alignItems: "center", gap: 6 }}>{form.periodType === "month" ? "月度" : "全年"}利润目标（元） {formatYuanToWanHint(form.profitTarget) && <b className="ar-wan-hint">{formatYuanToWanHint(form.profitTarget)}</b>}{form.profitTarget && <button type="button" className="ar-field-clear" onClick={() => patchForm({ profitTarget: "" })}>清空</button>}</span><input type="number" min="0" step="0.01" value={form.profitTarget} onChange={(event) => patchForm({ profitTarget: event.target.value })} /></label>
+          <label><span style={{ display: "flex", alignItems: "center", gap: 6 }}>大毛利率目标（%）{form.grossMargin && <button type="button" className="ar-field-clear" onClick={() => patchForm({ grossMargin: "" })}>清空</button>}</span><input type="number" min="0" max="100" step="0.01" value={form.grossMargin} onChange={(event) => patchForm({ grossMargin: event.target.value })} /></label>
+          <label><span style={{ display: "flex", alignItems: "center", gap: 6 }}>推广费目标（%）{form.promotionFeeRatio && <button type="button" className="ar-field-clear" onClick={() => patchForm({ promotionFeeRatio: "" })}>清空</button>}</span><input type="number" min="0" max="100" step="0.01" value={form.promotionFeeRatio} onChange={(event) => patchForm({ promotionFeeRatio: event.target.value })} /></label>
+          {showSmallMarginField && <label><span style={{ display: "flex", alignItems: "center", gap: 6 }}>小毛利率目标（%）{form.smallMargin && <button type="button" className="ar-field-clear" onClick={() => patchForm({ smallMargin: "" })}>清空</button>}</span><input type="number" min="0" max="100" step="0.01" value={form.smallMargin} onChange={(event) => patchForm({ smallMargin: event.target.value })} /></label>}
+          {showCleanupField && <label><span style={{ display: "flex", alignItems: "center", gap: 6 }}>库存清理目标（元） {formatYuanToWanHint(form.inventoryCleanupTarget) && <b className="ar-wan-hint">{formatYuanToWanHint(form.inventoryCleanupTarget)}</b>}{form.inventoryCleanupTarget && <button type="button" className="ar-field-clear" onClick={() => patchForm({ inventoryCleanupTarget: "" })}>清空</button>}</span><input type="number" min="0" step="0.01" value={form.inventoryCleanupTarget} onChange={(event) => patchForm({ inventoryCleanupTarget: event.target.value })} /></label>}
+          {showStagnantField && <label><span style={{ display: "flex", alignItems: "center", gap: 6 }}>呆滞库存目标（元） {formatYuanToWanHint(form.stagnantInventoryTarget) && <b className="ar-wan-hint">{formatYuanToWanHint(form.stagnantInventoryTarget)}</b>}{form.stagnantInventoryTarget && <button type="button" className="ar-field-clear" onClick={() => patchForm({ stagnantInventoryTarget: "" })}>清空</button>}</span><input type="number" min="0" step="0.01" value={form.stagnantInventoryTarget} onChange={(event) => patchForm({ stagnantInventoryTarget: event.target.value })} /></label>}
         </div>
         <datalist id="finance-category-options">{options.categories.map((item) => <option key={item} value={item} />)}</datalist><datalist id="finance-project-options">{options.projects.map((item) => <option key={item} value={item} />)}</datalist>
-        <div className="finance-target-actions"><span>整店目标不区分品类；实际完成值按各页面标注口径读取</span><div style={{ display: "flex", gap: 8 }}><button type="button" className="secondary-button" disabled={saving} onClick={() => setEditorOpen(false)}>取消</button><button type="button" className="primary-button" disabled={saving || importing || (form.periodType !== "project" && !form.shopKey)} onClick={() => void saveTarget()}>{saving ? "保存中…" : form.id ? "保存修改" : "保存目标"}</button></div></div>
+        <div className="finance-target-actions"><span>整店目标不区分品类；实际完成值按各页面标注口径读取</span><div style={{ display: "flex", gap: 8 }}><button type="button" className="secondary-button" disabled={anyBusy} onClick={() => setEditorOpen(false)}>取消</button><button type="button" className="primary-button" disabled={anyBusy || (form.periodType !== "project" && !form.shopKey)} onClick={() => void saveTarget()}>{saving ? "保存中…" : form.id ? "保存修改" : "保存目标"}</button></div></div>
       </section> : null}
     </AnalyticsSlideDrawer>
     <details className="panel finance-target-list-panel data-refresh-region" aria-busy={loading}>
@@ -1080,15 +1227,23 @@ export function FinanceTargetSettingsView({ canManageTargets }: { canManageTarge
       </summary>
       <div style={{ marginTop: 12 }}>
         {targetLoadError && <div className="inline-feedback error" role="alert">{targetLoadError}<button type="button" className="row-action" onClick={() => void loadTargets()}>重试目标列表</button></div>}
-        <div className="finance-panel-heading"><div><span className="eyebrow">TARGET LIST</span><h2>已设置目标</h2><p>{TARGET_BASIS_NOTE}上方进度表与导出仅含年度整店目标。</p></div><div className="ar-ctx-right"><select aria-label="台账周期" value={ledgerMonth} disabled={saving || importing || deletingTargetId !== null} onChange={(event) => showLedgerPeriod(event.target.value)}><option value="">{targetYear} 年度</option>{Array.from({ length: 12 }, (_, index) => `${targetYear}-${String(index + 1).padStart(2, "0")}`).map((month) => <option key={month} value={month}>{month} 月度</option>)}</select><span className="soft-tag">本页 {targetPagination.returned} / 共 {targetPagination.total} 项</span><button type="button" className="row-action" disabled={loading} onClick={() => { void loadTargets(); setAnnualRefresh((value) => value + 1); }}>刷新目标列表</button></div></div>
+        <div className="finance-panel-heading"><div><span className="eyebrow">TARGET LIST</span><h2>已设置目标</h2><p>{TARGET_BASIS_NOTE}上方进度表与导出仅含年度整店目标。</p></div><div className="ar-ctx-right"><select aria-label="台账周期" value={ledgerMonth} disabled={anyBusy} onChange={(event) => showLedgerPeriod(event.target.value)}><option value="">{targetYear} 年度</option>{Array.from({ length: 12 }, (_, index) => `${targetYear}-${String(index + 1).padStart(2, "0")}`).map((month) => <option key={month} value={month}>{month} 月度</option>)}</select><span className="soft-tag">本页 {targetPagination.returned} / 共 {targetPagination.total} 项</span><button type="button" className="row-action" disabled={loading} onClick={() => { void loadTargets(); setAnnualRefresh((value) => value + 1); }}>刷新目标列表</button></div></div>
         {loading && targetsLoaded && <div className="table-state" role="status">正在刷新当前目标列表，成功结果仍保留…</div>}
         {!targetsLoaded ? <div className="table-state" role="status">{targetLoadError ? "目标列表未完成读取。" : "正在读取目标…"}</div> : <>
           <div className="data-table-wrap"><table className="data-table finance-target-table"><thead><tr><th>目标周期</th><th>范围</th><th>负责人</th><th>销售目标</th><th>利润目标</th><th>大毛利率目标</th><th>推广费目标</th><th>{canManageTargets ? "操作" : "权限"}</th></tr></thead><tbody>
-            {items.map((item) => <tr key={item.id}><td><strong>{item.periodType === "month" ? "月度" : item.periodType === "year" ? "年度" : "项目"}</strong><small>{item.periodKey}</small></td><td><strong>{item.periodType === "project" ? item.periodKey : !item.platform && !item.shopName ? "公司整体" : item.shopName}</strong><small>{item.periodType === "project" ? "呆滞库存" : !item.platform && !item.shopName ? "全项目整盘目标" : `${item.platform || "旧目标 · 平台待确认"}${item.category ? ` · ${item.category}` : " · 整店"}`}</small></td><td>{item.manager || "—"}</td><td>{item.periodType === "project" ? "—" : formatCurrencyFromCents(item.salesTargetCents)}</td><td>{item.periodType === "project" ? "—" : formatCurrencyFromCents(item.profitTargetCents)}</td><td>{item.periodType === "project" || item.grossMarginBps <= 0 ? "—" : `${(item.grossMarginBps / 100).toFixed(1)}%`}</td><td>{item.periodType === "project" || item.promotionFeeRatioBps <= 0 ? "—" : `${(item.promotionFeeRatioBps / 100).toFixed(1)}%`}</td><td>{canManageTargets ? <div className="finance-target-row-actions"><button type="button" disabled={saving || importing || deletingTargetId !== null} onClick={() => editTarget(item)}>编辑</button><button type="button" className="danger" disabled={saving || importing || deletingTargetId !== null} onClick={() => void removeTarget(item)}>{deletingTargetId === item.id ? "删除中…" : "删除"}</button></div> : <span className="soft-text">只读</span>}</td></tr>)}
+            {items.map((item) => <tr key={item.id}><td><strong>{item.periodType === "month" ? "月度" : item.periodType === "year" ? "年度" : "项目"}</strong><small>{item.periodKey}</small></td><td><strong>{item.periodType === "project" ? item.periodKey : !item.platform && !item.shopName ? "公司整体" : item.shopName}</strong><small>{item.periodType === "project" ? "呆滞库存" : !item.platform && !item.shopName ? "全项目整盘目标" : `${item.platform || "旧目标 · 平台待确认"}${item.category ? ` · ${item.category}` : " · 整店"}`}</small></td><td>{item.manager || "—"}</td><td>{item.periodType === "project" ? "—" : formatCurrencyFromCents(item.salesTargetCents)}</td><td>{item.periodType === "project" ? "—" : formatCurrencyFromCents(item.profitTargetCents)}</td><td>{item.periodType === "project" || item.grossMarginBps <= 0 ? "—" : `${(item.grossMarginBps / 100).toFixed(1)}%`}</td><td>{item.periodType === "project" || item.promotionFeeRatioBps <= 0 ? "—" : `${(item.promotionFeeRatioBps / 100).toFixed(1)}%`}</td><td>{canManageTargets ? <div className="finance-target-row-actions"><button type="button" disabled={anyBusy} onClick={() => editTarget(item)}>编辑</button><button type="button" className="danger" disabled={anyBusy} onClick={() => void removeTarget(item)}>{deletingTargetId === item.id ? "删除中…" : "删除"}</button></div> : <span className="soft-text">只读</span>}</td></tr>)}
             {items.length === 0 && <tr><td colSpan={8}><div className="table-state">{canManageTargets ? "该周期还没有目标，可在上方新增；年度店铺目标也支持导入。" : "当前没有可查看的经营目标。"}</div></td></tr>}
           </tbody></table></div>
           {(targetPage > 1 || targetPagination.truncated) && <div className="customer-service-pagination"><button type="button" className="row-action" disabled={targetPage <= 1} onClick={() => setTargetPage((value) => value - 1)}>上一页</button><span>第 {targetPage} 页 · 每页最多 100 项</span><button type="button" className="row-action" disabled={!targetPagination.truncated} onClick={() => setTargetPage((value) => value + 1)}>下一页</button></div>}
         </>}
+        {sessionAudits.length > 0 && (
+          <div style={{ marginTop: 14, paddingTop: 12, borderTop: "1px dashed var(--color-border-default)" }}>
+            <div className="finance-panel-heading"><div><span className="eyebrow">SESSION AUDIT TRAIL</span><h2>本次会话批量删除与变更记录</h2></div><span className="soft-tag">{sessionAudits.length} 条</span></div>
+            <div className="data-table-wrap"><table className="data-table"><thead><tr><th>时间</th><th>动作</th><th>影响范围</th><th>原因说明</th></tr></thead><tbody>
+              {sessionAudits.map((row) => <tr key={row.id}><td>{row.time}</td><td><span className={`ar-badge ${row.tone === "brand" ? "ar-badge-brand" : "ar-badge-danger"}`}>{row.action}</span></td><td><strong>{row.scope}</strong></td><td>{row.reason}</td></tr>)}
+            </tbody></table></div>
+          </div>
+        )}
       </div>
     </details>
   </div>;
