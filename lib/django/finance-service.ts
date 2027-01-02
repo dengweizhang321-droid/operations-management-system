@@ -12,6 +12,7 @@ export const FINANCE_RAW_WORKBOOK_ATTEST_PATH = "/api/finance/imports/raw-attest
 export const FINANCE_ANALYSIS_PATH = "/api/finance/analysis";
 export const FINANCE_ERP_TARGETS_PATH = "/api/finance/erp-targets";
 export const FINANCE_TARGETS_PATH = "/api/finance/targets";
+export const FINANCE_TARGET_MONTHLY_PATH = "/api/finance/targets/monthly";
 export const FINANCE_TARGET_IMPORT_PATH = "/api/finance/targets/import";
 export const FINANCE_TARGET_BATCH_PATH = "/api/finance/targets/batch";
 export const FINANCE_CONSUMER_QUERY_PATH = "/api/finance/consumers/query";
@@ -24,6 +25,7 @@ const FINANCE_PATHS = new Set([
   FINANCE_IMPORTS_PATH,
   FINANCE_ANALYSIS_PATH,
   FINANCE_TARGETS_PATH,
+  FINANCE_TARGET_MONTHLY_PATH,
   FINANCE_TARGET_IMPORT_PATH,
   FINANCE_TARGET_BATCH_PATH,
   FINANCE_CONSUMER_QUERY_PATH,

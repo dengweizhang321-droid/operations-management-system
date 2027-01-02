@@ -120,6 +120,46 @@ class AnnualProgressTests(TestCase):
         self.assertEqual(payload["companyTarget"]["manager"], "邓伟章")
         self.assertTrue(all(row["platform"] != "" for row in payload["items"]))
 
+    def test_monthly_trend_returns_12_months_for_shop_platform_and_project(self):
+        from urllib.parse import urlencode
+
+        self.target()
+        url = "/api/finance/targets/monthly?" + urlencode({"year": "2026", "platform": "京东", "shopName": "同名店"})
+        res = self.client.get(url, headers=signed_headers(url, role="viewer"))
+        self.assertEqual(res.status_code, 200, res.content)
+        payload = res.json()
+        self.assertEqual(payload["scope"], "shop")
+        self.assertEqual(len(payload["months"]), 12)
+        jan = payload["months"][0]
+        feb = payload["months"][1]
+        mar = payload["months"][2]
+        self.assertTrue(jan["hasData"])
+        self.assertFalse(feb["hasData"])
+        self.assertIsNone(feb["netSalesCents"])
+        self.assertTrue(mar["hasData"])
+        self.assertEqual(payload["totals"]["netSalesCents"], 180_000)
+        self.assertEqual(payload["totals"]["profitCents"], 45_000)
+        self.assertEqual(payload["totals"]["availableMonthCount"], 2)
+        self.assertIn("2026", payload["factYears"])
+
+        # Platform-wide monthly trend sums across matching platform shops.
+        plat_url = "/api/finance/targets/monthly?" + urlencode({"year": "2026", "platform": "京东"})
+        plat_res = self.client.get(plat_url, headers=signed_headers(plat_url, role="viewer"))
+        self.assertEqual(plat_res.status_code, 200, plat_res.content)
+        self.assertEqual(plat_res.json()["scope"], "platform")
+        self.assertEqual(plat_res.json()["totals"]["netSalesCents"], 180_000)
+
+        # Project-wide monthly trend sums across all shops.
+        proj_url = "/api/finance/targets/monthly?year=2026"
+        proj_res = self.client.get(proj_url, headers=signed_headers(proj_url, role="viewer"))
+        self.assertEqual(proj_res.status_code, 200, proj_res.content)
+        self.assertEqual(proj_res.json()["scope"], "project")
+        self.assertEqual(proj_res.json()["totals"]["netSalesCents"], 300_000)
+
+        # Missing platform when shopName is supplied must fail 400.
+        bad_url = "/api/finance/targets/monthly?" + urlencode({"year": "2026", "shopName": "同名店"})
+        self.assertEqual(self.client.get(bad_url, headers=signed_headers(bad_url, role="viewer")).status_code, 400)
+
     def test_year_target_list_excludes_month_category_and_other_year(self):
         self.target()
         self.target(periodType="month", periodKey="2026-03")

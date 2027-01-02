@@ -14,6 +14,7 @@ import { validAnnualProgress } from "@/lib/sales/view-response";
 import { MonthCoverageDots } from "./ui/analytics/analytics-primitives";
 import { chartColorAt } from "./ui/charts/chart-utils";
 import Dialog from "./ui/dialog";
+import FinanceShopMonthlyDrawer, { type MonthlyDrillTarget } from "./finance-shop-monthly-drawer";
 
 export type AnnualShop = {
   key: string;
@@ -573,6 +574,45 @@ function computeAggregate(rows: AnnualShop[]) {
     }
   }
 
+  // 当整组/整年均未设置单店目标（如 2025 历史财报年）时，仍汇总全部有财报店铺的实际经营数据，便于查看历史年度表现。
+  if (salesShopCount === 0 && profitShopCount === 0 && gmTotalCount === 0 && promoTotalCount === 0) {
+    for (const row of rows) {
+      if (row.netSalesCents !== null) {
+        salesActualSum += row.netSalesCents;
+        salesActualCount += 1;
+      }
+      if (row.profitCents !== null) {
+        profitActualSum += row.profitCents;
+        profitActualCount += 1;
+      }
+      if (row.netSalesCents !== null && row.profitCents !== null) {
+        prMatchedCount += 1;
+        prActualSalesSum += row.netSalesCents;
+        prActualProfitSum += row.profitCents;
+      }
+      if (
+        row.grossProfitCents !== null &&
+        row.grossProfitCents !== undefined &&
+        row.grossMarginSalesCents !== null &&
+        row.grossMarginSalesCents !== undefined
+      ) {
+        gmActualCount += 1;
+        gmActualProfitSum += row.grossProfitCents;
+        gmActualSalesSum += row.grossMarginSalesCents;
+      }
+      if (
+        row.promotionExpenseCents !== null &&
+        row.promotionExpenseCents !== undefined &&
+        row.promotionSalesCents !== null &&
+        row.promotionSalesCents !== undefined
+      ) {
+        promoActualCount += 1;
+        promoActualExpenseSum += row.promotionExpenseCents;
+        promoActualSalesSum += row.promotionSalesCents;
+      }
+    }
+  }
+
   const targetProfitRateBps = prTargetSalesSum > 0 ? Math.round((prTargetProfitSum / prTargetSalesSum) * 10_000) : null;
   const matchedTargetProfitRateBps =
     prMatchedTargetSalesSum > 0 ? Math.round((prMatchedTargetProfitSum / prMatchedTargetSalesSum) * 10_000) : null;
@@ -652,6 +692,7 @@ export default function FinanceAnnualProgressView({
   refreshKey,
   canManageTargets,
   busy = false,
+  onYearChange,
   onEdit,
   onEditCompanyTarget,
   onDeleteCompanyTarget,
@@ -665,6 +706,7 @@ export default function FinanceAnnualProgressView({
   refreshKey: number;
   canManageTargets: boolean;
   busy?: boolean;
+  onYearChange?: (year: string) => void;
   onEdit: (row: AnnualShop) => void;
   onEditCompanyTarget?: (companyTarget: FinanceTarget | null, defaults: ProjectTargetDefaults) => void;
   onDeleteCompanyTarget?: (companyTarget: FinanceTarget) => void;
@@ -719,6 +761,7 @@ export default function FinanceAnnualProgressView({
   const [auditReason, setAuditReason] = useState("");
   const [auditPhrase, setAuditPhrase] = useState("");
   const [auditError, setAuditError] = useState("");
+  const [monthlyDrill, setMonthlyDrill] = useState<MonthlyDrillTarget | null>(null);
 
   useEffect(() => {
     setVisibleColumns(readStoredColumns());
@@ -1238,6 +1281,14 @@ export default function FinanceAnnualProgressView({
     const hasCompanyPromo = Boolean(displayCompany && displayCompany.promotionFeeRatioBps > 0);
 
     // 全盘实绩（含未设单店目标及视图隐藏店铺），对齐 backend/bi/cockpit.py 全盘口径。
+    // 当年份尚无任何单店目标（与 computeAggregate 回退条件完全一致）时，同样基于全盘实绩展示年度销售与利润汇总。
+    const fallbackToFullActuals =
+      !isPartialPage &&
+      !displayCompany &&
+      summaryStats.salesShopCount === 0 &&
+      summaryStats.profitShopCount === 0 &&
+      summaryStats.gmTotalCount === 0 &&
+      summaryStats.promoTotalCount === 0;
     let allSalesActualSum = 0;
     let allSalesActualCount = 0;
     let allProfitActualSum = 0;
@@ -1252,7 +1303,7 @@ export default function FinanceAnnualProgressView({
     let allPromoSalesSum = 0;
     let allPromoCount = 0;
 
-    if (displayCompany) {
+    if (displayCompany || fallbackToFullActuals) {
       for (const row of data.items) {
         if (row.netSalesCents !== null) {
           allSalesActualSum += row.netSalesCents;
@@ -1291,11 +1342,17 @@ export default function FinanceAnnualProgressView({
     }
 
     const totalShopUniverse = data.items.length;
+    const useFullSales = hasCompanySales || fallbackToFullActuals;
+    const useFullProfit = hasCompanyProfit || fallbackToFullActuals;
+    const useFullProfitRate = hasCompanyProfitRate || fallbackToFullActuals;
+    const useFullGm = hasCompanyGm || fallbackToFullActuals;
+    const useFullPromo = hasCompanyPromo || fallbackToFullActuals;
+
     const salesTargetSum = hasCompanySales ? displayCompany!.salesTargetCents : summaryStats.salesTargetSum;
-    const salesActualSum = hasCompanySales ? allSalesActualSum : summaryStats.salesActualSum;
-    const salesActualCount = hasCompanySales ? allSalesActualCount : summaryStats.salesActualCount;
-    const salesShopCount = hasCompanySales ? totalShopUniverse : summaryStats.salesShopCount;
-    const salesMissingCount = hasCompanySales ? Math.max(0, totalShopUniverse - allSalesActualCount) : summaryStats.salesMissingCount;
+    const salesActualSum = useFullSales ? allSalesActualSum : summaryStats.salesActualSum;
+    const salesActualCount = useFullSales ? allSalesActualCount : summaryStats.salesActualCount;
+    const salesShopCount = useFullSales ? totalShopUniverse : summaryStats.salesShopCount;
+    const salesMissingCount = useFullSales ? Math.max(0, totalShopUniverse - allSalesActualCount) : summaryStats.salesMissingCount;
     const salesCompletion = hasCompanySales
       ? allSalesActualCount > 0 && salesMissingCount === 0
         ? allSalesActualSum / displayCompany!.salesTargetCents
@@ -1303,10 +1360,10 @@ export default function FinanceAnnualProgressView({
       : summaryStats.salesCompletion;
 
     const profitTargetSum = hasCompanyProfit ? displayCompany!.profitTargetCents : summaryStats.profitTargetSum;
-    const profitActualSum = hasCompanyProfit ? allProfitActualSum : summaryStats.profitActualSum;
-    const profitActualCount = hasCompanyProfit ? allProfitActualCount : summaryStats.profitActualCount;
-    const profitShopCount = hasCompanyProfit ? totalShopUniverse : summaryStats.profitShopCount;
-    const profitMissingCount = hasCompanyProfit ? Math.max(0, totalShopUniverse - allProfitActualCount) : summaryStats.profitMissingCount;
+    const profitActualSum = useFullProfit ? allProfitActualSum : summaryStats.profitActualSum;
+    const profitActualCount = useFullProfit ? allProfitActualCount : summaryStats.profitActualCount;
+    const profitShopCount = useFullProfit ? totalShopUniverse : summaryStats.profitShopCount;
+    const profitMissingCount = useFullProfit ? Math.max(0, totalShopUniverse - allProfitActualCount) : summaryStats.profitMissingCount;
     const profitCompletion = hasCompanyProfit
       ? allProfitActualCount > 0 && profitMissingCount === 0
         ? allProfitActualSum / displayCompany!.profitTargetCents
@@ -1316,42 +1373,42 @@ export default function FinanceAnnualProgressView({
     const comparableTargetProfitRateBps = hasCompanyProfitRate
       ? Math.round((displayCompany!.profitTargetCents / displayCompany!.salesTargetCents) * 10_000)
       : summaryStats.comparableTargetProfitRateBps;
-    const actualProfitRateBps = hasCompanyProfitRate
+    const actualProfitRateBps = useFullProfitRate
       ? allPrCount > 0 && allPrSalesSum > 0
         ? Math.round((allPrProfitSum / allPrSalesSum) * 10_000)
         : null
       : summaryStats.actualProfitRateBps;
-    const prNonPositiveSales = hasCompanyProfitRate ? allPrCount > 0 && allPrSalesSum <= 0 : summaryStats.prNonPositiveSales;
-    const prMatchedCount = hasCompanyProfitRate ? allPrCount : summaryStats.prMatchedCount;
-    const prTotalTargetCount = hasCompanyProfitRate ? totalShopUniverse : summaryStats.prTotalTargetCount;
+    const prNonPositiveSales = useFullProfitRate ? allPrCount > 0 && allPrSalesSum <= 0 : summaryStats.prNonPositiveSales;
+    const prMatchedCount = useFullProfitRate ? allPrCount : summaryStats.prMatchedCount;
+    const prTotalTargetCount = useFullProfitRate ? totalShopUniverse : summaryStats.prTotalTargetCount;
     const profitRateGapBps =
       actualProfitRateBps !== null && comparableTargetProfitRateBps !== null
         ? actualProfitRateBps - comparableTargetProfitRateBps
         : null;
 
     const comparableTargetGmBps = hasCompanyGm ? displayCompany!.grossMarginBps : summaryStats.comparableTargetGmBps;
-    const actualGmBps = hasCompanyGm
+    const actualGmBps = useFullGm
       ? allGmCount > 0 && allGmSalesSum > 0
         ? Math.round((allGmProfitSum / allGmSalesSum) * 10_000)
         : null
       : summaryStats.actualGmBps;
-    const gmNonPositiveSales = hasCompanyGm ? allGmCount > 0 && allGmSalesSum <= 0 : summaryStats.gmNonPositiveSales;
-    const gmActualCount = hasCompanyGm ? allGmCount : summaryStats.gmActualCount;
-    const gmTotalCount = hasCompanyGm ? totalShopUniverse : summaryStats.gmTotalCount;
+    const gmNonPositiveSales = useFullGm ? allGmCount > 0 && allGmSalesSum <= 0 : summaryStats.gmNonPositiveSales;
+    const gmActualCount = useFullGm ? allGmCount : summaryStats.gmActualCount;
+    const gmTotalCount = useFullGm ? totalShopUniverse : summaryStats.gmTotalCount;
     const gmGapBps =
       actualGmBps !== null && comparableTargetGmBps !== null ? actualGmBps - comparableTargetGmBps : null;
 
     const comparableTargetPromoBps = hasCompanyPromo
       ? displayCompany!.promotionFeeRatioBps
       : summaryStats.comparableTargetPromoBps;
-    const actualPromoBps = hasCompanyPromo
+    const actualPromoBps = useFullPromo
       ? allPromoCount > 0 && allPromoSalesSum > 0
         ? Math.round((allPromoExpenseSum / allPromoSalesSum) * 10_000)
         : null
       : summaryStats.actualPromoBps;
-    const promoNonPositiveSales = hasCompanyPromo ? allPromoCount > 0 && allPromoSalesSum <= 0 : summaryStats.promoNonPositiveSales;
-    const promoActualCount = hasCompanyPromo ? allPromoCount : summaryStats.promoActualCount;
-    const promoTotalCount = hasCompanyPromo ? totalShopUniverse : summaryStats.promoTotalCount;
+    const promoNonPositiveSales = useFullPromo ? allPromoCount > 0 && allPromoSalesSum <= 0 : summaryStats.promoNonPositiveSales;
+    const promoActualCount = useFullPromo ? allPromoCount : summaryStats.promoActualCount;
+    const promoTotalCount = useFullPromo ? totalShopUniverse : summaryStats.promoTotalCount;
     const promoGapBps =
       actualPromoBps !== null && comparableTargetPromoBps !== null ? actualPromoBps - comparableTargetPromoBps : null;
 
@@ -1388,7 +1445,7 @@ export default function FinanceAnnualProgressView({
       promoTotalCount,
       promoGapBps,
     };
-  }, [summaryStats, displayCompany, data]);
+  }, [summaryStats, displayCompany, data, isPartialPage]);
 
   const colCount =
     (canManageTargets ? 2 : 0) +
@@ -1567,6 +1624,36 @@ export default function FinanceAnnualProgressView({
           </p>
         </div>
         <div className="ar-ctx-right">
+          {onYearChange && (
+            <div className="ar-year-switcher" role="group" aria-label="切换统计年份">
+              <div className="ar-pills">
+                {Array.from(new Set(["2025", "2026", "2027", "2028", year])).sort().map((y) => (
+                  <button
+                    key={y}
+                    type="button"
+                    className={year === y ? "active" : ""}
+                    disabled={busy}
+                    onClick={() => onYearChange(y)}
+                  >
+                    {y}年
+                  </button>
+                ))}
+              </div>
+              <select
+                aria-label="切换年度报表年份"
+                className="ar-year-select"
+                value={year}
+                disabled={busy}
+                onChange={(event) => onYearChange(event.target.value)}
+              >
+                {Array.from(new Set([...Array.from({ length: 16 }, (_, i) => String(2020 + i)), year]))
+                  .sort()
+                  .map((y) => (
+                    <option key={y} value={y}>{y} 年</option>
+                  ))}
+              </select>
+            </div>
+          )}
           <span className="soft-tag">
             {data?.cutoffMonth
               ? `财报截至 ${data.cutoffMonth}${timePace !== null ? `（${isPastYear ? "年度已结束 100.0%" : `时间进度 ${(timePace * 100).toFixed(1)}%`}）` : ""}`
@@ -1584,6 +1671,8 @@ export default function FinanceAnnualProgressView({
         projectSummary &&
         (projectSummary.salesTargetSum > 0 ||
           projectSummary.profitTargetSum > 0 ||
+          projectSummary.salesActualCount > 0 ||
+          projectSummary.profitActualCount > 0 ||
           projectSummary.gmTotalCount > 0 ||
           projectSummary.promoTotalCount > 0 ||
           (displayCompany !== null && (displayCompany.grossMarginBps > 0 || displayCompany.promotionFeeRatioBps > 0))) && (
@@ -1626,20 +1715,24 @@ export default function FinanceAnnualProgressView({
                     : "ar-pace-ok"
                 }
               >
-                {projectSummary.salesCompletion === null
-                  ? "无财报不补零"
-                  : timePace !== null
-                    ? projectSummary.salesCompletion < timePace
-                      ? `落后 ${((timePace - projectSummary.salesCompletion) * 100).toFixed(1)}pp`
-                      : `领先 +${((projectSummary.salesCompletion - timePace) * 100).toFixed(1)}pp`
-                    : `${projectSummary.salesShopCount} 家设标`}
+                {projectSummary.salesTargetSum <= 0
+                  ? "未设目标，仅展示实际"
+                  : projectSummary.salesCompletion === null
+                    ? "无财报不补零"
+                    : timePace !== null
+                      ? projectSummary.salesCompletion < timePace
+                        ? `落后 ${((timePace - projectSummary.salesCompletion) * 100).toFixed(1)}pp`
+                        : `领先 +${((projectSummary.salesCompletion - timePace) * 100).toFixed(1)}pp`
+                      : `${projectSummary.salesShopCount} 家设标`}
               </span>
               <span>
-                {projectSummary.salesMissingCount > 0
-                  ? `${projectSummary.salesActualCount}/${projectSummary.salesShopCount} 店有财报（缺 ${projectSummary.salesMissingCount} 店不补零）`
-                  : projectSummary.salesActualCount > 0 && remainingMonths > 0 && projectSummary.salesTargetSum > projectSummary.salesActualSum
-                    ? `余需 ${formatCurrencyFromCents(Math.round((projectSummary.salesTargetSum - projectSummary.salesActualSum) / remainingMonths))}/月`
-                    : `${projectSummary.salesShopCount} 家设标`}
+                {projectSummary.salesTargetSum <= 0
+                  ? `${projectSummary.salesActualCount}/${projectSummary.salesShopCount} 店有财报`
+                  : projectSummary.salesMissingCount > 0
+                    ? `${projectSummary.salesActualCount}/${projectSummary.salesShopCount} 店有财报（缺 ${projectSummary.salesMissingCount} 店不补零）`
+                    : projectSummary.salesActualCount > 0 && remainingMonths > 0 && projectSummary.salesTargetSum > projectSummary.salesActualSum
+                      ? `余需 ${formatCurrencyFromCents(Math.round((projectSummary.salesTargetSum - projectSummary.salesActualSum) / remainingMonths))}/月`
+                      : `${projectSummary.salesShopCount} 家设标`}
               </span>
             </div>
           </article>
@@ -1684,22 +1777,26 @@ export default function FinanceAnnualProgressView({
                     : "ar-pace-ok"
                 }
               >
-                {projectSummary.profitCompletion === null
-                  ? "无财报不补零"
-                  : projectSummary.profitCompletion < 0
-                    ? "当前累计亏损"
-                    : timePace !== null
-                      ? projectSummary.profitCompletion < timePace
-                        ? `落后 ${((timePace - projectSummary.profitCompletion) * 100).toFixed(1)}pp`
-                        : `领先 +${((projectSummary.profitCompletion - timePace) * 100).toFixed(1)}pp`
-                      : `${projectSummary.profitShopCount} 家设标`}
+                {projectSummary.profitTargetSum <= 0
+                  ? "未设目标，仅展示实际"
+                  : projectSummary.profitCompletion === null
+                    ? "无财报不补零"
+                    : projectSummary.profitCompletion < 0
+                      ? "当前累计亏损"
+                      : timePace !== null
+                        ? projectSummary.profitCompletion < timePace
+                          ? `落后 ${((timePace - projectSummary.profitCompletion) * 100).toFixed(1)}pp`
+                          : `领先 +${((projectSummary.profitCompletion - timePace) * 100).toFixed(1)}pp`
+                        : `${projectSummary.profitShopCount} 家设标`}
               </span>
               <span>
-                {projectSummary.profitMissingCount > 0
-                  ? `${projectSummary.profitActualCount}/${projectSummary.profitShopCount} 店有财报（缺 ${projectSummary.profitMissingCount} 店不补零）`
-                  : projectSummary.profitActualCount > 0 && remainingMonths > 0 && projectSummary.profitTargetSum > projectSummary.profitActualSum
-                    ? `余需 ${formatCurrencyFromCents(Math.round((projectSummary.profitTargetSum - projectSummary.profitActualSum) / remainingMonths))}/月`
-                    : `${projectSummary.profitShopCount} 家设标`}
+                {projectSummary.profitTargetSum <= 0
+                  ? `${projectSummary.profitActualCount}/${projectSummary.profitShopCount} 店有财报`
+                  : projectSummary.profitMissingCount > 0
+                    ? `${projectSummary.profitActualCount}/${projectSummary.profitShopCount} 店有财报（缺 ${projectSummary.profitMissingCount} 店不补零）`
+                    : projectSummary.profitActualCount > 0 && remainingMonths > 0 && projectSummary.profitTargetSum > projectSummary.profitActualSum
+                      ? `余需 ${formatCurrencyFromCents(Math.round((projectSummary.profitTargetSum - projectSummary.profitActualSum) / remainingMonths))}/月`
+                      : `${projectSummary.profitShopCount} 家设标`}
               </span>
             </div>
           </article>
@@ -1769,7 +1866,11 @@ export default function FinanceAnnualProgressView({
               pinLabel={projectSummary.comparableTargetGmBps !== null ? `大毛利率目标 ${(projectSummary.comparableTargetGmBps / 100).toFixed(2)}%` : undefined}
             />
             <div className="ar-t1-kpi-foot">
-              <span>达标 {projectSummary.gmPassCount}/{projectSummary.gmTotalCount} 店</span>
+              <span>
+                {projectSummary.comparableTargetGmBps === null
+                  ? "未设考核目标"
+                  : `达标 ${projectSummary.gmPassCount}/${projectSummary.gmTotalCount} 店`}
+              </span>
               <span>
                 {projectSummary.gmActualCount < projectSummary.gmTotalCount
                   ? `同集 ${projectSummary.gmActualCount}/${projectSummary.gmTotalCount} 店`
@@ -1808,7 +1909,9 @@ export default function FinanceAnnualProgressView({
             />
             <div className="ar-t1-kpi-foot">
               <span className={projectSummary.promoGapBps !== null && projectSummary.promoGapBps > 0 ? "ar-up" : "ar-pace-ok"}>
-                控费达标 {projectSummary.promoPassCount}/{projectSummary.promoTotalCount} 店
+                {projectSummary.comparableTargetPromoBps === null
+                  ? "未设考核目标"
+                  : `控费达标 ${projectSummary.promoPassCount}/${projectSummary.promoTotalCount} 店`}
               </span>
               <span>
                 {projectSummary.promoActualCount < projectSummary.promoTotalCount
@@ -1891,6 +1994,21 @@ export default function FinanceAnnualProgressView({
       {data && (
         <div className="ar-t1-toolbar" aria-label="目标筛选与增删管理工具栏">
           <div className="ar-t1-toolbar-group">
+            {onYearChange && (
+              <select
+                aria-label="工具栏切换年份"
+                className="ar-year-select"
+                value={year}
+                disabled={busy}
+                onChange={(event) => onYearChange(event.target.value)}
+              >
+                {Array.from(new Set([...Array.from({ length: 16 }, (_, i) => String(2020 + i)), year]))
+                  .sort()
+                  .map((y) => (
+                    <option key={y} value={y}>{y} 年</option>
+                  ))}
+              </select>
+            )}
             <div className="ar-pills" role="group" aria-label="状态快筛">
               <button type="button" className={statusFilter === "all" ? "active" : ""} onClick={() => setStatusFilter("all")}>
                 全部 ({activeItems.length})
@@ -2108,7 +2226,7 @@ export default function FinanceAnnualProgressView({
               <thead>
                 <tr>
                   {canManageTargets && (
-                    <th style={{ width: 32 }} data-column-filter-disabled="true">
+                    <th className="ar-t1-col-check" data-column-filter-disabled="true">
                       <input
                         type="checkbox"
                         checked={allVisibleSelected}
@@ -2120,7 +2238,7 @@ export default function FinanceAnnualProgressView({
                       />
                     </th>
                   )}
-                  <th>平台 / 店铺</th>
+                  <th className="ar-t1-col-shop">平台 / 店铺</th>
                   {visibleColumnSet.has("manager") && <th>负责人</th>}
                   {visibleColumnSet.has("salesProg") && (
                     <th aria-sort={sortCol === "salesProg" ? (sortDir === "asc" ? "ascending" : "descending") : "none"}>
@@ -2159,14 +2277,28 @@ export default function FinanceAnnualProgressView({
                 </tr>
               </thead>
               <tbody>
-                {/* 志高项目组目标行（支持像店铺一样编辑/删除项目组独立目标） */}
+                {/* 志高项目组目标行（支持像店铺一样编辑/删除项目组独立目标，点击名称查看月度趋势） */}
                 {hasProjectRow && projectSummary && (
                   <tr className="ar-t1-tree-total">
-                    {canManageTargets && <td />}
-                    <td>
-                      <strong style={{ display: "block" }}>
-                        {isPartialPage ? `志高项目组目标（第 ${page} 页）` : "志高项目组目标"}
-                      </strong>
+                    {canManageTargets && <td className="ar-t1-col-check" />}
+                    <td className="ar-t1-col-shop">
+                      <button
+                        type="button"
+                        className="ar-shop-drill-btn"
+                        title="点击查看志高项目组 1—12 月销售与利润趋势及明细"
+                        onClick={() =>
+                          setMonthlyDrill({
+                            scope: "project",
+                            title: "志高项目组",
+                            subtitle: `${targetedCount}店铺${activeItems.length > targetedCount ? ` / 共 ${activeItems.length} 家` : ""}`,
+                            platform: "",
+                            shopName: "",
+                          })
+                        }
+                      >
+                        <span>{isPartialPage ? `志高项目组目标（第 ${page} 页）` : "志高项目组目标"}</span>
+                        <span className="ar-shop-drill-chevron" aria-hidden="true">›</span>
+                      </button>
                       <small style={{ display: "block" }}>
                         {targetedCount}店铺{activeItems.length > targetedCount ? ` / 共 ${activeItems.length} 家` : ""}
                         {displayCompany ? " · 独立目标" : ""}
@@ -2354,7 +2486,7 @@ export default function FinanceAnnualProgressView({
                         className={selectedSet.has(row.key) ? "ar-t1-tree-selected" : undefined}
                       >
                         {canManageTargets && (
-                          <td>
+                          <td className="ar-t1-col-check">
                             <input
                               type="checkbox"
                               checked={selectedSet.has(row.key)}
@@ -2369,8 +2501,24 @@ export default function FinanceAnnualProgressView({
                             />
                           </td>
                         )}
-                        <td style={indented ? { paddingLeft: 26 } : undefined}>
-                          <strong style={{ display: "block" }}>{row.shopName}</strong>
+                        <td className="ar-t1-col-shop" style={indented ? { paddingLeft: 22 } : undefined}>
+                          <button
+                            type="button"
+                            className="ar-shop-drill-btn"
+                            title={`点击查看「${row.shopName}」1—12 月销售与利润趋势及明细`}
+                            onClick={() =>
+                              setMonthlyDrill({
+                                scope: "shop",
+                                title: row.shopName,
+                                subtitle: `${row.platform}${row.manager ? ` · 负责人 ${row.manager}` : ""}`,
+                                platform: row.platform,
+                                shopName: row.shopName,
+                              })
+                            }
+                          >
+                            <span>{row.shopName}</span>
+                            <span className="ar-shop-drill-chevron" aria-hidden="true">›</span>
+                          </button>
                           <small style={{ display: "block" }}>{row.platform}</small>
                         </td>
                         {visibleColumnSet.has("manager") && (
@@ -2524,7 +2672,7 @@ export default function FinanceAnnualProgressView({
                   return [
                     <tr key={`grp-${g.id}`} className="ar-t1-tree-group">
                       {canManageTargets && (
-                        <td>
+                        <td className="ar-t1-col-check">
                           <input
                             type="checkbox"
                             checked={groupSelected}
@@ -2540,7 +2688,7 @@ export default function FinanceAnnualProgressView({
                           />
                         </td>
                       )}
-                      <td>
+                      <td className="ar-t1-col-shop">
                         <div style={{ display: "flex", alignItems: "center" }}>
                           <button
                             type="button"
@@ -2552,19 +2700,49 @@ export default function FinanceAnnualProgressView({
                             {collapsed ? "+" : "−"}
                           </button>
                           <div>
-                            <strong>
-                              <span
-                                style={{
-                                  display: "inline-block",
-                                  width: 8,
-                                  height: 8,
-                                  borderRadius: "50%",
-                                  background: g.color,
-                                  marginRight: 6,
-                                }}
-                              />
-                              {g.name}
-                            </strong>
+                            {g.platformList.length === 1 ? (
+                              <button
+                                type="button"
+                                className="ar-shop-drill-btn"
+                                title={`点击查看「${g.name}」1—12 月销售与利润趋势及明细`}
+                                onClick={() =>
+                                  setMonthlyDrill({
+                                    scope: "platform",
+                                    title: g.name,
+                                    subtitle: `${g.rows.length} 家店铺汇总`,
+                                    platform: g.platformList[0],
+                                    shopName: "",
+                                  })
+                                }
+                              >
+                                <span
+                                  style={{
+                                    display: "inline-block",
+                                    width: 8,
+                                    height: 8,
+                                    borderRadius: "50%",
+                                    background: g.color,
+                                    flexShrink: 0,
+                                  }}
+                                />
+                                <span>{g.name}</span>
+                                <span className="ar-shop-drill-chevron" aria-hidden="true">›</span>
+                              </button>
+                            ) : (
+                              <strong>
+                                <span
+                                  style={{
+                                    display: "inline-block",
+                                    width: 8,
+                                    height: 8,
+                                    borderRadius: "50%",
+                                    background: g.color,
+                                    marginRight: 6,
+                                  }}
+                                />
+                                {g.name}
+                              </strong>
+                            )}
                             <small style={{ display: "block" }}>
                               {filteredChildren.length} 店显示 · {groupTargetCount} 店已设目标
                             </small>
@@ -3370,6 +3548,13 @@ export default function FinanceAnnualProgressView({
           </div>
         )}
       </Dialog>
+      {/* 抽屉：点击店铺/平台组/项目组查看 1—12 月销售与利润趋势及明细 */}
+      <FinanceShopMonthlyDrawer
+        key={monthlyDrill ? JSON.stringify([year, monthlyDrill.scope, monthlyDrill.platform, monthlyDrill.shopName]) : "closed"}
+        target={monthlyDrill}
+        initialYear={year}
+        onClose={() => setMonthlyDrill(null)}
+      />
     </section>
   );
 }

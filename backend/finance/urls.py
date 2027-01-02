@@ -10,6 +10,7 @@ read_patterns = [
     path("analysis", require_GET(views.analysis), name="finance-analysis"),
     path("imports", require_GET(views.imports), name="finance-imports"),
     path("targets", require_GET(views.targets), name="finance-targets"),
+    path("targets/monthly", require_GET(views.target_monthly), name="finance-targets-monthly-read"),
     path("consumers/query", require_POST(views.consumer_query), name="finance-consumer-query"),
     path("business-evidence/page", require_POST(views.business_evidence_page), name="finance-business-evidence-page"),
 ]
@@ -33,6 +34,7 @@ development_patterns = [
     path("targets/import", views.target_import, name="finance-target-import"),
     path("targets/batch", views.target_batch, name="finance-target-batch"),
     path("targets", views.targets, name="finance-targets"),
+    path("targets/monthly", views.target_monthly, name="finance-targets-monthly"),
     path("consumers/query", views.consumer_query, name="finance-consumer-query"),
     path("business-evidence/page", views.business_evidence_page, name="finance-business-evidence-page"),
     path("drive-ingest/poll", views.drive_ingest_poll, name="finance-drive-ingest-poll"),

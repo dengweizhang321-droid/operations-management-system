@@ -870,13 +870,32 @@ export function FinanceTargetSettingsView({ canManageTargets }: { canManageTarge
         }
         throw new Error(payload?.error || "目标保存失败");
       }
-      setMessage({ tone: "success", text: form.periodType === "month" ? `${form.periodKey} 月度目标已保存。` : "全年目标已保存，年累计进度已同步更新。" });
+      const savedYear = form.periodType === "year" ? form.periodKey : targetYear;
+      const yearChanged = form.periodType === "year" && form.periodKey !== targetYear;
+      setMessage({
+        tone: "success",
+        text: form.periodType === "month"
+          ? `${form.periodKey} 月度目标已保存。`
+          : yearChanged
+            ? `${savedYear} 全年目标已保存，已自动切换至 ${savedYear} 年查看。`
+            : "全年目标已保存，年累计进度已同步更新。",
+      });
       setAnnualRefresh((value) => value + 1);
-      setForm({ ...emptyFinanceTargetForm(), periodKey: targetYear });
+      setStickyExtendedFields({ smallMargin: false, inventoryCleanup: false, stagnantInventory: false });
+      setForm({ ...emptyFinanceTargetForm(), periodKey: savedYear });
       setEditorOpen(false);
-      const savedMonth = form.periodType === "month" ? form.periodKey : "";
-      if (savedMonth === ledgerMonth) await loadTargets();
-      else showLedgerPeriod(savedMonth);
+      if (yearChanged) {
+        setLedgerMonth("");
+        setItems([]);
+        setTargetsLoaded(false);
+        setTargetPagination({ page: 1, pageSize: 100, total: 0, returned: 0, truncated: false });
+        setTargetYear(savedYear);
+        setTargetPage(1);
+      } else {
+        const savedMonth = form.periodType === "month" ? form.periodKey : "";
+        if (savedMonth === ledgerMonth) await loadTargets();
+        else showLedgerPeriod(savedMonth);
+      }
     } catch (error) {
       setMessage({ tone: "error", text: error instanceof Error ? error.message : "目标保存失败" });
     } finally {
@@ -1139,18 +1158,61 @@ export function FinanceTargetSettingsView({ canManageTargets }: { canManageTarge
     return base;
   }, [options.shops, form.shopKey, form.platform, form.shopName]);
 
+  const handleTargetYearChange = (nextYear: string) => {
+    if (anyBusy || nextYear === targetYear) return;
+    setLedgerMonth("");
+    setItems([]);
+    setTargetsLoaded(false);
+    setTargetPagination({ page: 1, pageSize: 100, total: 0, returned: 0, truncated: false });
+    setTargetYear(nextYear);
+    setTargetPage(1);
+    setStickyExtendedFields({ smallMargin: false, inventoryCleanup: false, stagnantInventory: false });
+    setForm({ ...emptyFinanceTargetForm(), periodKey: nextYear });
+    setEditorOpen(false);
+  };
+
+  const quickYears = useMemo(() => {
+    const base = ["2025", "2026", "2027", "2028"];
+    if (!base.includes(targetYear)) return [...base, targetYear].sort();
+    return base;
+  }, [targetYear]);
+
+  const selectableYears = useMemo(() => {
+    const set = new Set<string>(Array.from({ length: 16 }, (_, idx) => String(2020 + idx)));
+    set.add(targetYear);
+    return Array.from(set).sort();
+  }, [targetYear]);
+
   return <div className="finance-target-page">
     <section className="ar-ctx-bar" aria-label="年度目标进度控制条">
       <div className="ar-ctx-left">
         <span className="ar-live-dot" aria-hidden="true" />
         <h2 className="ar-ctx-title">目标进度情况</h2>
-        <label className="ar-ctx-meta" style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-          目标年份
-          <select aria-label="目标年份" value={targetYear} disabled={anyBusy} onChange={(event) => { setLedgerMonth(""); setItems([]); setTargetsLoaded(false); setTargetPagination({ page: 1, pageSize: 100, total: 0, returned: 0, truncated: false }); setTargetYear(event.target.value); setTargetPage(1); setStickyExtendedFields({ smallMargin: false, inventoryCleanup: false, stagnantInventory: false }); setForm({ ...emptyFinanceTargetForm(), periodKey: event.target.value }); setEditorOpen(false); }}>
-            {Array.from({ length: 201 }, (_, index) => String(1900 + index)).map((year) => <option key={year} value={year}>{year} 年</option>)}
+        <div className="ar-year-switcher" role="group" aria-label="快速切换目标年份">
+          <div className="ar-pills">
+            {quickYears.map((y) => (
+              <button
+                key={y}
+                type="button"
+                className={targetYear === y ? "active" : ""}
+                disabled={anyBusy}
+                onClick={() => handleTargetYearChange(y)}
+              >
+                {y} 年
+              </button>
+            ))}
+          </div>
+          <select
+            aria-label="目标年份"
+            className="ar-year-select"
+            value={targetYear}
+            disabled={anyBusy}
+            onChange={(event) => handleTargetYearChange(event.target.value)}
+          >
+            {selectableYears.map((year) => <option key={year} value={year}>{year} 年</option>)}
           </select>
-        </label>
-        <span className="ar-ctx-meta">实际完成情况自动累计财报数据 · 模板金额单位：万元</span>
+        </div>
+        <span className="ar-ctx-meta">点击任意店铺可查看 1—12 月销售与利润趋势</span>
       </div>
       <div className="ar-ctx-right">
         <a className="secondary-button" href="/api/finance/targets/import" download>下载导入模板</a>
@@ -1169,6 +1231,7 @@ export function FinanceTargetSettingsView({ canManageTargets }: { canManageTarge
       refreshKey={annualRefresh}
       canManageTargets={canManageTargets}
       busy={anyBusy}
+      onYearChange={handleTargetYearChange}
       onEdit={(row) => {
         if (anyBusy) return;
         setMessage(null);
@@ -1228,7 +1291,9 @@ export function FinanceTargetSettingsView({ canManageTargets }: { canManageTarge
           <label><span>目标周期</span><select aria-label="目标周期类型" value={form.periodType} disabled={saving || Boolean(form.id)} onChange={(event) => patchForm(event.target.value === "month" ? { periodType: "month", periodKey: defaultMonthKey() } : { periodType: "year", periodKey: targetYear })}><option value="year">年度目标</option><option value="month">月度目标（销售日报使用）</option></select></label>
           {form.periodType === "month"
             ? <label><span>目标月份</span><select aria-label="目标月份" value={form.periodKey} disabled={saving || Boolean(form.id)} onChange={(event) => patchForm({ periodKey: event.target.value })}>{Array.from({ length: 12 }, (_, index) => `${targetYear}-${String(index + 1).padStart(2, "0")}`).map((month) => <option key={month} value={month}>{month}</option>)}</select></label>
-            : <label><span>目标年份</span><input type="text" value={form.periodKey} readOnly /></label>}
+            : !form.id && form.periodType === "year"
+              ? <label><span>目标年份</span><select aria-label="编辑目标年份" value={form.periodKey} disabled={saving} onChange={(event) => patchForm({ periodKey: event.target.value })}>{selectableYears.map((y) => <option key={y} value={y}>{y} 年</option>)}</select></label>
+              : <label><span>{form.periodType === "project" ? "项目名称" : "目标年份"}</span><input type="text" value={form.periodKey} readOnly /></label>}
           <label><span>平台 · 店铺</span><SearchableSelect value={form.shopKey} onChange={(value) => { if (value === COMPANY_SCOPE) { patchForm({ shopKey: value, platform: "", shopName: "", category: "" }); return; } const selected = options.shops.find((item) => item.key === value); patchForm({ shopKey: value, platform: selected?.platform ?? form.platform, shopName: selected?.name ?? form.shopName }); }} ariaLabel="经营目标平台与店铺" searchPlaceholder="搜索平台或店铺" options={[{ value: COMPANY_SCOPE, label: "公司整体 · 全项目整盘目标" }, ...shopSelectOptions]} /></label>
           <label><span style={{ display: "flex", alignItems: "center", gap: 6 }}>店长 / 负责人{form.manager && <button type="button" className="ar-field-clear" onClick={() => patchForm({ manager: "" })}>清空</button>}</span><input value={form.manager} onChange={(event) => patchForm({ manager: event.target.value })} placeholder="输入姓名" /></label>
           <label><span style={{ display: "flex", alignItems: "center", gap: 6 }}>{form.periodType === "month" ? "月度" : "全年"}销售目标（元） {formatYuanToWanHint(form.salesTarget) && <b className="ar-wan-hint">{formatYuanToWanHint(form.salesTarget)}</b>}{form.salesTarget && <button type="button" className="ar-field-clear" onClick={() => patchForm({ salesTarget: "" })}>清空</button>}</span><input type="number" min="0" step="0.01" value={form.salesTarget} onChange={(event) => patchForm({ salesTarget: event.target.value })} /></label>

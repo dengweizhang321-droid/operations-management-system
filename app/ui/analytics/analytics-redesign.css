@@ -614,7 +614,7 @@
 }
 
 .annual-target-progress-table {
-  min-width: 0;
+  min-width: 1020px;
   width: 100%;
 }
 
@@ -624,20 +624,37 @@
   padding-right: 7px;
 }
 
-.annual-target-progress-table th:first-child,
-.annual-target-progress-table td:first-child {
-  min-width: 168px;
-  max-width: 210px;
+.finance-shop-table.annual-target-progress-table th:first-child,
+.finance-shop-table.annual-target-progress-table td:first-child {
+  min-width: 0;
+  max-width: none;
+}
+
+.finance-shop-table.annual-target-progress-table th.ar-t1-col-check,
+.finance-shop-table.annual-target-progress-table td.ar-t1-col-check {
+  width: 34px;
+  min-width: 34px;
+  max-width: 34px;
+  padding-left: 4px;
+  padding-right: 4px;
+  text-align: center;
+}
+
+.finance-shop-table.annual-target-progress-table th.ar-t1-col-shop,
+.finance-shop-table.annual-target-progress-table td.ar-t1-col-shop {
+  min-width: 176px;
+  max-width: 230px;
+  text-align: left;
   white-space: normal;
   word-break: break-word;
 }
 
 .annual-target-progress-table .annual-target-metric {
-  min-width: 116px;
+  min-width: 108px;
 }
 
 .annual-target-progress-table .annual-rate-metric {
-  min-width: 94px;
+  min-width: 82px;
 }
 
 .annual-target-progress-table .table-progress {
@@ -1357,6 +1374,149 @@
 .finance-target-actions button,
 .finance-target-row-actions button {
   white-space: nowrap;
+}
+
+.ar-year-switcher {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.ar-year-select {
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--color-bg-surface);
+  color: var(--color-text-primary);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.ar-shop-drill-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  text-align: left;
+  color: var(--color-text-primary);
+  font: inherit;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.ar-shop-drill-btn:hover {
+  color: var(--color-brand);
+  text-decoration: underline;
+}
+
+.ar-shop-drill-chevron {
+  font-size: 13px;
+  color: var(--color-brand);
+  opacity: 0.72;
+  transition: transform 140ms ease;
+}
+
+.ar-shop-drill-btn:hover .ar-shop-drill-chevron {
+  transform: translateX(2px);
+  opacity: 1;
+}
+
+.ar-monthly-drawer-body {
+  display: grid;
+  gap: 14px;
+}
+
+.ar-monthly-yearbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border: 1px solid var(--color-border-default);
+  border-radius: var(--radius-md);
+  background: var(--color-bg-subtle);
+}
+
+.ar-monthly-kpi-strip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.ar-monthly-kpi {
+  padding: 10px 12px;
+  border: 1px solid var(--color-border-default);
+  border-radius: var(--radius-md);
+  background: var(--color-bg-surface);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.ar-monthly-kpi span {
+  font-size: 11.5px;
+  color: var(--color-text-muted);
+}
+
+.ar-monthly-kpi strong {
+  font-size: 15px;
+  color: var(--color-text-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+.ar-monthly-kpi small {
+  font-size: 11px;
+  color: var(--color-text-muted);
+}
+
+.ar-monthly-chart-wrap {
+  border: 1px solid var(--color-border-default);
+  border-radius: var(--radius-md);
+  background: var(--color-bg-surface);
+  padding: 10px 12px;
+}
+
+.ar-monthly-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  font-size: 11.5px;
+  color: var(--color-text-secondary);
+  margin-bottom: 6px;
+}
+
+.ar-monthly-legend span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.ar-monthly-legend i {
+  width: 9px;
+  height: 9px;
+  border-radius: 2px;
+  display: inline-block;
+}
+
+.ar-monthly-svg {
+  width: 100%;
+  height: auto;
+  display: block;
+}
+
+.ar-monthly-table {
+  font-size: 12.5px;
+}
+
+@media (max-width: 900px) {
+  .ar-monthly-kpi-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }
 
 @media (max-width: 1260px) {

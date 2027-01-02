@@ -20,7 +20,7 @@ from .consumers import execute_consumer_query, parse_consumer_body
 from .errors import FinanceApiError
 from .import_service import import_finance_payload, list_import_batches
 from .models import FinanceDataRevision, FinanceWriteRequestReceipt
-from .annual_progress import annual_progress, company_annual_target, validate_year
+from .annual_progress import annual_progress, company_annual_target, shop_monthly_trend, validate_year
 from . import business_evidence_page as evidence_page
 from . import drive_ingest
 from . import raw_workbook_attestation_v2 as workbook_attestation
@@ -396,6 +396,28 @@ def target_import(request: HttpRequest) -> JsonResponse:
         return _replay_fenced_write(request, principal, execute)
     except Exception as error:
         return _error(error, "店铺年度目标导入失败。")
+
+
+@require_GET
+def target_monthly(request: HttpRequest) -> JsonResponse:
+    try:
+        _principal(request, {"viewer", "analyst", "operator", "admin"})
+        year_values = request.GET.getlist("year")
+        if len(year_values) != 1:
+            raise FinanceApiError("月度趋势必须提供唯一年份")
+        year = validate_year(year_values[0])
+        platform_values = request.GET.getlist("platform")
+        shop_values = request.GET.getlist("shopName")
+        if len(platform_values) > 1 or len(shop_values) > 1:
+            raise FinanceApiError("platform 或 shopName 不能重复")
+        platform = platform_values[0] if platform_values else ""
+        shop_name = shop_values[0] if shop_values else ""
+        payload, revision = _consistent_read(
+            lambda: shop_monthly_trend(year, platform=platform, shop_name=shop_name)
+        )
+        return _json(payload, revision=revision)
+    except Exception as error:
+        return _error(error, "月度销售与利润趋势读取失败。")
 
 
 @require_POST
